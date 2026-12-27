@@ -43,9 +43,33 @@
 //! appends to the recipe
 //! (`org.openbuildservice.disturl`), as a typed
 //! `--label` overriding any recipe label of the same
-//! key, beside the sidecar field. The stock
-//! `.packages`/`.basepackages` sidecars are not
-//! generated. `Dockerfile.<flavor>` recipes
+//! key, beside the sidecar field. The stock package
+//! sidecars ride beside the archive: `<stem>.packages`
+//! always, `<stem>.basepackages` with a base container,
+//! and `<stem>.pkgsummaries` when the staged sources
+//! carry the stock `repos/.pkgsummaries` marker, each
+//! introspected from the image rootfs in stock
+//! `create_container_package_list` shape. Stock's
+//! `SOURCES/repos/UPLOAD` copy branch is the common
+//! path, not an unreachable one: `patchdockerfile`
+//! inserts `obs-docker-support --upload-packages` for
+//! every non-scratch last section (the
+//! `#!DisableOBSContainerSupport` opt-out refuses as an
+//! unmodelled directive), uploading basepackages at
+//! install and packages/pkgsummaries at uninstall
+//! whenever the image carries rpm, with or without
+//! `#!UseOBSRepositories:`. Introspecting the finished
+//! image and the pristine base instead is
+//! outcome-equivalent for plausible shapes: identical
+//! query formats over the same pristine-base and final
+//! rpmdb. The bounds are exotic: a `COPY` modifying
+//! the rpmdb after a trailing `USER` nonroot (stock's
+//! uninstall upload already ran), `USER root` after an
+//! rpmdb-modifying `RUN` (stock uploads basepackages
+//! after the modification), and a base without rpm
+//! gaining one by `COPY` (stock's UPLOAD branch then
+//! has no basepackages file to copy; this model always
+//! generates one). `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
 //! request variant at init. No entry is claimed: a claim
 //! requires a clean dual-run corpus leg against stock
@@ -59,7 +83,7 @@
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,
-    Output, PlanContext, RecipeBackend, recipe_inside_sources, staged_dependencies,
+    Output, PlanContext, RecipeBackend, inside_sources, recipe_inside_sources, staged_dependencies,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
@@ -535,12 +559,79 @@ fn artifact_stem(
     .map_err(|error| unsupported(error.to_string()))
 }
 
+/// The package sidecars stock writes beside the archive
+/// in the introspection branch, in stock order:
+/// `.packages` always, `.pkgsummaries` when summaries
+/// are enabled, `.basepackages` with a base container.
+/// Summaries enablement is the stock marker file
+/// `SOURCES/repos/.pkgsummaries` in the staged sources,
+/// judged with follow-metadata as stock `test -e`
+/// judges it: an absent or broken marker (dangling
+/// symlink, symlink loop) disables summaries, while a
+/// marker resolving outside the source tree refuses
+/// instead of being followed.
+fn package_sidecars(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+) -> Result<Vec<&'static str>, BackendError> {
+    let marker = request.sources().join("repos/.pkgsummaries");
+    let summaries = match std::fs::metadata(&marker) {
+        Ok(_) => {
+            inside_sources(request, &marker, "pkgsummaries marker")?;
+            true
+        }
+        // NotFound covers the dangling symlink; ELOOP
+        // (40 on unix, no stable ErrorKind for it) the
+        // symlink loop. Other platforms fail closed on a
+        // loop instead of disabling summaries.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || (cfg!(unix) && error.raw_os_error() == Some(40)) =>
+        {
+            false
+        }
+        Err(error) => {
+            return Err(unsupported(format!(
+                "docker pkgsummaries marker cannot be judged: {error}; refusing"
+            )));
+        }
+    };
+    let mut sidecars = vec!["packages"];
+    if summaries {
+        sidecars.push("pkgsummaries");
+    }
+    if recipe.base.is_some() {
+        sidecars.push("basepackages");
+    }
+    Ok(sidecars)
+}
+
 fn declaration(
     request: &BuildRequest,
     recipe: &DockerRecipe,
     flavor: Option<&str>,
+    sidecars: &[&str],
 ) -> Result<Declaration, BackendError> {
     let stem = artifact_stem(request, recipe, flavor)?;
+    let mut outputs = vec![
+        Output {
+            name: recipe.tags[0].clone(),
+            kind: "container-image".into(),
+            name_is_placeholder: false,
+        },
+        Output {
+            name: format!("{stem}.containerinfo"),
+            kind: "containerinfo".into(),
+            name_is_placeholder: false,
+        },
+    ];
+    for sidecar in sidecars {
+        outputs.push(Output {
+            name: format!("{stem}.{sidecar}"),
+            kind: (*sidecar).into(),
+            name_is_placeholder: false,
+        });
+    }
     Ok(Declaration {
         inputs: vec![Input {
             name: "recipe".into(),
@@ -554,18 +645,7 @@ fn declaration(
                 constraint: Some(base.tag.clone()),
             })
             .collect(),
-        outputs: vec![
-            Output {
-                name: recipe.tags[0].clone(),
-                kind: "container-image".into(),
-                name_is_placeholder: false,
-            },
-            Output {
-                name: format!("{stem}.containerinfo"),
-                kind: "containerinfo".into(),
-                name_is_placeholder: false,
-            },
-        ],
+        outputs,
     })
 }
 
@@ -673,6 +753,82 @@ fn staged_base_image(
     Ok(staged.into_iter().next().map(|(_, _, path)| path))
 }
 
+/// Stock `create_container_package_list` query formats:
+/// `.packages`/`.basepackages` carry disturl and license,
+/// `.pkgsummaries` the summary instead.
+const PACKAGES_QUERY: &str =
+    "[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}\\n]";
+const SUMMARIES_QUERY: &str = "[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\\n]";
+
+/// One package-sidecar step: introspect an image rootfs
+/// the way stock `create_container_package_list` judges
+/// the saved archive (skopeo/umoci unpack there, podman
+/// export of the same image here; the rootfs judged is
+/// identical). The image's own rpm runs chrooted when
+/// present, as stock runs it, so its rpmdb format is read
+/// by its own tool; otherwise the root rpm queries the
+/// unpacked rootfs, and an image with no rpmdb yields the
+/// empty list stock writes. A rootfs that cannot unpack
+/// or an rpm that cannot read its database fails the step
+/// instead of shipping an empty or partial list. Paths
+/// ride as argv so no shell quoting is approximated; the
+/// export lands in a file first so no pipeline masks a
+/// podman failure behind tar's status.
+///
+/// The step stays a build-user step like the podman
+/// load/build/save steps around it: the image lives in
+/// the build user's podman storage, which a root step
+/// would not see, and root extraction would chown to
+/// image uids and restore device/setuid nodes. A plain
+/// build-user `chroot` is EPERM and `CAP_SYS_CHROOT` is
+/// never granted to build-user steps, so the chroot
+/// runs inside a nested user namespace
+/// (`unshare --user --map-root-user`), declared via
+/// `nested_userns` like the other podman steps; no
+/// `sys_chroot` is declared. Extraction pins
+/// `--no-same-owner` explicitly so an identity change
+/// cannot silently reintroduce chown/device failures,
+/// the trap removes the container with its anonymous
+/// volumes (`rm -fv`) and restores write permission
+/// before removing the unpacked rootfs (image directory
+/// modes can be read-only), and a failed `mktemp` fails
+/// the step instead of writing into the build root.
+fn packages_step(sidecar: &str, image: &str, out: &std::path::Path) -> Result<Step, BackendError> {
+    let query = if sidecar == "pkgsummaries" {
+        SUMMARIES_QUERY
+    } else {
+        PACKAGES_QUERY
+    };
+    Ok(Step::build(
+        format!("podman-{sidecar}"),
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(
+                    "image=$1; out=$2; qf=$3; tmp=$(mktemp -d) || exit 1; cid=; \
+                     trap 'test -z \"$cid\" || podman rm -fv \"$cid\" >/dev/null 2>&1; \
+                     chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"' EXIT; \
+                     cid=$(podman create --network=none \"$image\") && \
+                     podman export --output \"$tmp/rootfs.tar\" \"$cid\" && \
+                     mkdir \"$tmp/rootfs\" && \
+                     tar -xf \"$tmp/rootfs.tar\" -C \"$tmp/rootfs\" --no-same-owner \
+                     --exclude=dev/'*' --exclude=proc/'*' --exclude=sys/'*' && \
+                     if test -x \"$tmp/rootfs/usr/bin/rpm\"; then \
+                     unshare --user --map-root-user \
+                     chroot \"$tmp/rootfs\" /usr/bin/rpm -qa --qf \"$qf\" > \"$out\"; \
+                     else rpm --root \"$tmp/rootfs\" -qa --qf \"$qf\" > \"$out\"; fi",
+                ),
+                StepText::literal("sh"),
+                StepText::literal(image.to_owned()),
+                StepText::root_path(workdir(out)?),
+                StepText::literal(query),
+            ],
+        )?,
+    )
+    .with_nested_userns(true))
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -729,7 +885,13 @@ impl RecipeBackend for DockerBackend {
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
-        declaration(request, &recipe, name.strip_prefix("Dockerfile."))
+        let sidecars = package_sidecars(request, &recipe)?;
+        declaration(
+            request,
+            &recipe,
+            name.strip_prefix("Dockerfile."),
+            &sidecars,
+        )
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -820,18 +982,42 @@ impl RecipeBackend for DockerBackend {
         }
         steps.push(build_step);
         steps.push(save_step);
-        let plan = BuildPlan::new(declaration(request, &recipe, flavor)?, context.mode())
-            .with_directories(vec![other.clone()])
-            .with_config_files(vec![ConfigFile {
-                path: other.join(format!("{stem}.containerinfo")),
-                contents: containerinfo(request, &recipe, &stem)?,
-                mode: 0o644,
-            }])
-            .with_build_steps(steps)
-            .with_artifact_specs(vec![
-                other_artifact_spec(request, "container-image", &format!("{stem}.tar"))?,
-                other_artifact_spec(request, "containerinfo", &format!("{stem}.containerinfo"))?,
-            ]);
+        let mut artifact_specs = vec![
+            other_artifact_spec(request, "container-image", &format!("{stem}.tar"))?,
+            other_artifact_spec(request, "containerinfo", &format!("{stem}.containerinfo"))?,
+        ];
+        // Judged once: outputs, steps, and specs all
+        // carry this one list, so a marker appearing or
+        // disappearing mid-plan cannot drift them apart.
+        let sidecars = package_sidecars(request, &recipe)?;
+        for sidecar in &sidecars {
+            let image = match *sidecar {
+                "basepackages" => {
+                    let base = recipe.base.as_ref().expect("basepackages implies a base");
+                    format!("{}:{}", base.name, base.tag)
+                }
+                _ => recipe.tags[0].clone(),
+            };
+            let out = other.join(format!("{stem}.{sidecar}"));
+            steps.push(packages_step(sidecar, &image, &out)?);
+            artifact_specs.push(other_artifact_spec(
+                request,
+                sidecar,
+                &format!("{stem}.{sidecar}"),
+            )?);
+        }
+        let plan = BuildPlan::new(
+            declaration(request, &recipe, flavor, &sidecars)?,
+            context.mode(),
+        )
+        .with_directories(vec![other.clone()])
+        .with_config_files(vec![ConfigFile {
+            path: other.join(format!("{stem}.containerinfo")),
+            contents: containerinfo(request, &recipe, &stem)?,
+            mode: 0o644,
+        }])
+        .with_build_steps(steps)
+        .with_artifact_specs(artifact_specs);
         plan.validate()?;
         Ok(plan)
     }
@@ -1130,7 +1316,7 @@ mod tests {
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.artifact_specs().len(), 2);
+        assert_eq!(plan.artifact_specs().len(), 3);
         let info = plan
             .config_files()
             .iter()
@@ -1328,5 +1514,279 @@ mod tests {
         let (_dir, request) = request_with("Dockerfile", &text);
         let error = DockerBackend::new().declare(&request).unwrap_err();
         assert!(error.to_string().contains("--from"), "{error}");
+    }
+    #[test]
+    fn packages_sidecar_declared_and_introspected_from_scratch() {
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.name == "example-app-latest.x86_64.packages"
+                    && output.kind == "packages"),
+            "stem .packages output declared: {:?}",
+            declared.outputs
+        );
+        assert!(
+            !declared
+                .outputs
+                .iter()
+                .any(|output| output.kind == "basepackages" || output.kind == "pkgsummaries"),
+            "scratch without summaries marker declares no base/summaries sidecar: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(ids, ["podman-build", "podman-save", "podman-packages"]);
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "packages"),
+            "packages artifact spec collected"
+        );
+        let args = plan.build_steps()[2]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Stock create_container_package_list query format,
+        // byte for byte.
+        assert!(
+            args.contains(
+                "[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}\\n]"
+            ),
+            "stock packages query format: {args}"
+        );
+        assert!(
+            args.contains("example/app:latest"),
+            "introspected image: {args}"
+        );
+        assert!(
+            args.contains("example-app-latest.x86_64.packages"),
+            "sidecar path: {args}"
+        );
+    }
+
+    #[test]
+    fn basepackages_sidecar_introspects_base_image() {
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&resolved).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.kind == "basepackages"
+                    && output.name.ends_with(".basepackages")),
+            "basepackages output declared: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "podman-load",
+                "podman-build",
+                "podman-save",
+                "podman-packages",
+                "podman-basepackages"
+            ]
+        );
+        let args = plan.build_steps()[4]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            args.contains("registry.example.invalid/base:1.2"),
+            "base image introspected: {args}"
+        );
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "basepackages"),
+            "basepackages artifact spec collected"
+        );
+    }
+
+    #[test]
+    fn pkgsummaries_sidecar_only_with_stock_marker() {
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.kind == "pkgsummaries"
+                    && output.name.ends_with(".pkgsummaries")),
+            "pkgsummaries output declared: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "podman-pkgsummaries")
+            .expect("pkgsummaries step");
+        let args = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            args.contains("[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\\n]"),
+            "stock summaries query format: {args}"
+        );
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "pkgsummaries"),
+            "pkgsummaries artifact spec collected"
+        );
+    }
+    #[test]
+    fn combined_base_and_summaries_sidecars_pin_stock_order_and_executor_shape() {
+        use buildcrab_core::runner::RunAs;
+        let (dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        let backend = DockerBackend::new();
+        // Stock order packages, pkgsummaries, basepackages
+        // across outputs, steps, and specs together.
+        let declared = backend.declare(&resolved).unwrap();
+        let output_kinds: Vec<&str> = declared
+            .outputs
+            .iter()
+            .map(|output| output.kind.as_str())
+            .collect();
+        assert_eq!(
+            output_kinds,
+            [
+                "container-image",
+                "containerinfo",
+                "packages",
+                "pkgsummaries",
+                "basepackages"
+            ]
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "podman-load",
+                "podman-build",
+                "podman-save",
+                "podman-packages",
+                "podman-pkgsummaries",
+                "podman-basepackages"
+            ]
+        );
+        let spec_kinds: Vec<&str> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.kind())
+            .collect();
+        assert_eq!(
+            spec_kinds,
+            [
+                "container-image",
+                "containerinfo",
+                "packages",
+                "pkgsummaries",
+                "basepackages"
+            ]
+        );
+        // Executor shape: build-user steps (the image lives
+        // in the build user's podman storage) with a nested
+        // user namespace for the chroot, never sys_chroot
+        // (refused for build-user steps by the container
+        // executor; a plain build-user chroot is EPERM).
+        for step in &plan.build_steps()[3..] {
+            assert_eq!(step.run_as, RunAs::BuildUser, "{}", step.id);
+            assert!(step.nested_userns, "{}", step.id);
+            assert!(!step.sys_chroot, "{}", step.id);
+            let args = step
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for shape in [
+                "tmp=$(mktemp -d) || exit 1",
+                "podman rm -fv",
+                "--no-same-owner",
+                "unshare --user --map-root-user",
+            ] {
+                assert!(args.contains(shape), "{}: {shape} in {args}", step.id);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pkgsummaries_broken_or_looping_marker_disables_summaries() {
+        // Stock `test -e` follows the link: a dangling
+        // marker symlink and a symlink loop both read as
+        // summaries disabled, never as an escape refusal.
+        for target in ["absent-target", ".pkgsummaries"] {
+            let (dir, request) = request_with("Dockerfile", RECIPE);
+            std::fs::create_dir_all(dir.join("repos")).unwrap();
+            std::os::unix::fs::symlink(target, dir.join("repos/.pkgsummaries")).unwrap();
+            let declared = DockerBackend::new().declare(&request).unwrap();
+            assert!(
+                !declared
+                    .outputs
+                    .iter()
+                    .any(|output| output.kind == "pkgsummaries"),
+                "marker -> {target} disables summaries: {:?}",
+                declared.outputs
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pkgsummaries_marker_escaping_sources_refuses() {
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+        let error = DockerBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("pkgsummaries"), "{error}");
     }
 }

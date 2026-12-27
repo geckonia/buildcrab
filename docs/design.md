@@ -205,7 +205,27 @@ Target supported set (not yet supported):
   build tags; the base image loads offline from the one
   staged noinstall archive dependency, podman build/save
   `--pull=never`, stock-stem `<stem>.tar` beside a
-  `<stem>.containerinfo` sidecar in stock shape
+  `<stem>.containerinfo` sidecar in stock shape and
+  the stock package sidecars (`<stem>.packages`
+  always, `<stem>.basepackages` with a base container,
+  `<stem>.pkgsummaries` with the staged
+  `repos/.pkgsummaries` marker), introspected from the
+  image rootfs in stock `create_container_package_list`
+  query shape; stock's `repos/UPLOAD` copy branch is
+  the common path (`patchdockerfile` inserts
+  `obs-docker-support --upload-packages` for every
+  non-scratch last section, uploading basepackages at
+  install and packages/pkgsummaries at uninstall
+  whenever the image carries rpm), and introspecting
+  the finished image and pristine base instead is
+  outcome-equivalent for plausible shapes (identical
+  query formats over the same pristine-base and final
+  rpmdb), bounded by exotic shapes: rpmdb-modifying
+  `COPY` after a trailing `USER` nonroot, `USER root`
+  after an rpmdb-modifying `RUN`, and a base without
+  rpm gaining one by `COPY` (stock then has no
+  basepackages file to copy; the model always
+  generates one)
   (BuildName/BuildVersion/Milestone/BuildTag plus
   scheduler release and metadata buildtime/disturl,
   the disturl also stamped as the

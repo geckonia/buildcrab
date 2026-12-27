@@ -73,6 +73,36 @@ carries `manifest.json`, `docker import` under the
 repositories prepared under `SOURCES/repos` and
 `--network=host`; the modelled buildcrab core refuses
 that shape by name instead.
+The modelled core generates the package sidecars by
+introspection (podman export of the built/base image,
+the image rpm chrooted inside a nested user namespace
+when present — the step is a build-user step, as the
+image lives in the build user's podman storage, and a
+plain build-user chroot is EPERM — else the root rpm
+over the unpacked rootfs; empty list for an image with
+no rpmdb) in the stock query formats
+`NAME|EPOCH|VERSION|RELEASE|ARCH|DISTURL|LICENSE` and,
+for summaries, `NAME|EPOCH|VERSION|RELEASE|ARCH|SUMMARY`.
+Stock's `UPLOAD` copy branch is the common path, not an
+unreachable one: `patchdockerfile` inserts
+`obs-docker-support --upload-packages` for every
+non-scratch last section (the
+`#!DisableOBSContainerSupport` opt-out refuses as an
+unmodelled directive), uploading basepackages at
+install and packages/pkgsummaries at uninstall whenever
+the image carries rpm, with or without
+`#!UseOBSRepositories:`. Introspection is
+outcome-equivalent for plausible shapes — identical
+query formats over the same pristine-base and final
+rpmdb — bounded by exotic shapes: a `COPY` modifying
+the rpmdb after a trailing `USER` nonroot (stock's
+uninstall upload already ran), `USER root` after an
+rpmdb-modifying `RUN` (stock uploads basepackages after
+the modification), and a base without rpm gaining one
+by `COPY` (stock's UPLOAD branch then has no
+basepackages file to copy; the model always generates
+one). Summaries enablement is judged from the staged
+`repos/.pkgsummaries` marker, as stock judges it.
 
 ## Corpus packages
 

@@ -3185,24 +3185,30 @@ echo gcc
     #[test]
     fn modelled_literal_define_expands_package_name() {
         // Real specs version library subpackages through a
-        // literal define before Name: (libjq%{jq_sover}).
+        // literal define before Name: (libjq%{jq_soversion}).
         let summary = parse_spec(
-            "%define sover 1\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{sover}\nSummary: lib\n",
+            "%define soversion 1\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{soversion}\nSummary: lib\n",
         )
         .unwrap();
-        assert_eq!(summary.defines, [("sover".to_owned(), "1".to_owned())]);
+        assert_eq!(summary.defines, [("soversion".to_owned(), "1".to_owned())]);
         assert_eq!(
-            summary.expanded_package_name("libdemo%{sover}").unwrap(),
+            summary
+                .expanded_package_name("libdemo%{soversion}")
+                .unwrap(),
             "libdemo1"
         );
         // A repeated definition is outside the modelled
         // bound: no value is derived.
         let summary = parse_spec(
-            "%define sover 1\n%define sover 2\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{sover}\nSummary: lib\n",
+            "%define soversion 1\n%define soversion 2\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{soversion}\nSummary: lib\n",
         )
         .unwrap();
         assert!(summary.defines.is_empty());
-        assert!(summary.expanded_package_name("libdemo%{sover}").is_err());
+        assert!(
+            summary
+                .expanded_package_name("libdemo%{soversion}")
+                .is_err()
+        );
     }
 
     #[test]

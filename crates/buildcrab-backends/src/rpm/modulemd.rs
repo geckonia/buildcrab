@@ -1644,4 +1644,107 @@ data:
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pst_sidecar_bound_covers_precedence_siblings() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // The .pst bound is precedence-shaped, not just
+        // presence-shaped: stock `test -s` picks the last
+        // non-empty name in .yml/.yaml/.pst order, so a
+        // non-empty .pst refuses even beside a valid YAML
+        // sidecar, while an empty or dangling .pst never
+        // shadows the YAML stock would stamp.
+        fn probe(
+            case: &str,
+            setup: impl Fn(&std::path::Path),
+        ) -> Result<Option<ModulemdSidecar>, BackendError> {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-modulemd-pst-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            setup(&dir);
+            let request = BuildRequest::new(
+                None,
+                "demo.spec",
+                dir.clone(),
+                "x86_64",
+                DistroConfig::new("example").unwrap(),
+                RootLayout::new(crate::test_root()).unwrap(),
+            )
+            .unwrap();
+            let result = modulemd_for_request(&request, "demo", true);
+            let _ = std::fs::remove_dir_all(&dir);
+            result
+        }
+
+        let yaml = |dir: &std::path::Path| {
+            std::fs::write(dir.join("_modulemd.yaml"), SIDECAR).unwrap();
+        };
+        // Non-empty .pst wins over a valid .yaml: refuse.
+        let error = probe("pst-over-yaml", |dir| {
+            yaml(dir);
+            std::fs::write(dir.join("_modulemd.pst"), b"storable").unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("_modulemd.pst"),
+            "pst precedence refusal names the file: {error}"
+        );
+        // A .pst directory is present to stock and wins
+        // the same way; it refuses as not a regular file.
+        let error = probe("pst-dir-over-yaml", |dir| {
+            yaml(dir);
+            std::fs::create_dir(dir.join("_modulemd.pst")).unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("_modulemd.pst"),
+            "pst directory refusal names the file: {error}"
+        );
+        // Empty .pst is absent to stock `test -s`: the
+        // YAML sidecar stamps as if it were not there.
+        let sidecar = probe("empty-pst", |dir| {
+            yaml(dir);
+            std::fs::write(dir.join("_modulemd.pst"), b"").unwrap();
+        })
+        .unwrap()
+        .expect("yaml sidecar beside empty pst");
+        assert_eq!(sidecar.file_name, "_modulemd.yaml");
+        // Every name empty: no sidecar, no artifact.
+        let none = probe("all-empty", |dir| {
+            for name in ["_modulemd.yml", "_modulemd.yaml", "_modulemd.pst"] {
+                std::fs::write(dir.join(name), b"").unwrap();
+            }
+        })
+        .unwrap();
+        assert!(none.is_none(), "empty sidecars stamp nothing: {none:?}");
+        #[cfg(unix)]
+        {
+            // A dangling .pst symlink is absent to stock
+            // `test -s`; the YAML sidecar still stamps.
+            let sidecar = probe("dangling-pst", |dir| {
+                yaml(dir);
+                std::os::unix::fs::symlink(dir.join("missing"), dir.join("_modulemd.pst")).unwrap();
+            })
+            .unwrap()
+            .expect("yaml sidecar beside dangling pst symlink");
+            assert_eq!(sidecar.file_name, "_modulemd.yaml");
+            // A .pst symlink to a regular file is the
+            // non-empty .pst stock picks: refuse, never
+            // follow it into a stamp.
+            let error = probe("pst-symlink", |dir| {
+                yaml(dir);
+                std::fs::write(dir.join("payload"), b"storable").unwrap();
+                std::os::unix::fs::symlink(dir.join("payload"), dir.join("_modulemd.pst")).unwrap();
+            })
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("_modulemd.pst"),
+                "pst symlink refusal names the file: {error}"
+            );
+        }
+    }
 }

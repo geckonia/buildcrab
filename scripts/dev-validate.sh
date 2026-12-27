@@ -27,11 +27,13 @@ for b in rpm deb arch flatpak apk; do
   tier_packages "$b" real; real=("${PACKAGES[@]}")
   [ "${#smoke[@]}" -gt 0 ] && [ "${#real[@]}" -gt 0 ]
   [ "${#full[@]}" -gt "${#smoke[@]}" ]
-  for tier in smoke full real; do
-    declare -n pkgs="$tier"
-    [ "$(printf "%s\n" "${pkgs[@]}" | sort -u | wc -l)" -eq "${#pkgs[@]}" ]
-    unset -n pkgs
-  done
+  # Uniqueness via "$@", never declare -n namerefs:
+  # macOS ships bash 3.2, which has no namerefs, and
+  # this loop must run there as well as in CI.
+  unique() { [ "$(printf "%s\n" "$@" | sort -u | wc -l)" -eq "$#" ]; }
+  unique "${smoke[@]}"
+  unique "${full[@]}"
+  unique "${real[@]}"
   for pkg in "${smoke[@]}"; do
     printf "%s\n" "${full[@]}" | grep -qx "$pkg"
   done

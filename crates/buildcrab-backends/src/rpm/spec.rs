@@ -83,6 +83,14 @@ pub struct SpecSummary {
     /// `None`, and macro-bearing package names then fail
     /// closed instead of deriving from a guessed flavor.
     pub flavor: Option<String>,
+    /// Modelled literal definitions: every unconditional
+    /// `%define`/`%global <name> <literal>` before the
+    /// `Name:` tag that is the only definition construct
+    /// for its name in the spec, under the same bound as
+    /// the modelled flavor. A package name segment
+    /// `%{<name>}` expands from here; anything outside
+    /// the bound is absent and fails closed.
+    pub defines: Vec<(String, String)>,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
     /// A main-package `BuildArch:` value sits inside a
@@ -153,20 +161,39 @@ impl SpecSummary {
         while let Some(index) = rest.find('%') {
             expanded.push_str(&rest[..index]);
             rest = &rest[index..];
-            let (segment, value) = if let Some(after) = rest.strip_prefix("%{?flavor:-%{flavor}}") {
-                (after, true)
-            } else if let Some(after) = rest.strip_prefix("%{flavor}") {
-                (after, false)
-            } else if let Some(after) = rest.strip_prefix("%{?flavor}") {
-                (after, false)
-            } else {
-                return Err(BackendError::Unsupported(
-                    "package name carries macros outside the modelled flavor forms; \
-                     expected artifact names cannot be derived without expansion"
-                        .into(),
-                ));
-            };
-            let Some(flavor) = &self.flavor else {
+            // A modelled literal define segment `%{<name>}`:
+            // the name is an identifier and the summary
+            // carries its one modelled literal value.
+            let define_segment = rest
+                .strip_prefix("%{")
+                .and_then(|after| after.split_once('}'))
+                .filter(|(ident, _)| {
+                    !ident.is_empty()
+                        && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+                .and_then(|(ident, after)| {
+                    self.defines
+                        .iter()
+                        .find(|(name, _)| name == ident)
+                        .map(|(_, value)| (after, value.clone()))
+                });
+            let (segment, prefix, value) =
+                if let Some(after) = rest.strip_prefix("%{?flavor:-%{flavor}}") {
+                    (after, "-", self.flavor.clone())
+                } else if let Some(after) = rest.strip_prefix("%{flavor}") {
+                    (after, "", self.flavor.clone())
+                } else if let Some(after) = rest.strip_prefix("%{?flavor}") {
+                    (after, "", self.flavor.clone())
+                } else if let Some((after, value)) = define_segment {
+                    (after, "", Some(value))
+                } else {
+                    return Err(BackendError::Unsupported(
+                        "package name carries macros outside the modelled flavor forms; \
+                         expected artifact names cannot be derived without expansion"
+                            .into(),
+                    ));
+                };
+            let Some(value) = value else {
                 return Err(BackendError::Unsupported(
                     "package name carries the flavor macro but the spec carries no \
                      modelled flavor definition; expected artifact names cannot be \
@@ -174,17 +201,15 @@ impl SpecSummary {
                         .into(),
                 ));
             };
-            validate_flavor_literal(flavor).map_err(|_| {
+            validate_flavor_literal(&value).map_err(|_| {
                 BackendError::Unsupported(
                     "modelled flavor definition is not a literal; expected artifact \
                      names cannot be derived without expansion"
                         .into(),
                 )
             })?;
-            if value {
-                expanded.push('-');
-            }
-            expanded.push_str(flavor);
+            expanded.push_str(prefix);
+            expanded.push_str(&value);
             rest = segment;
         }
         expanded.push_str(rest);
@@ -256,7 +281,11 @@ struct Partial {
 /// multibuild flavor reaches this shape through
 /// `@BUILD_FLAVOR@` substitution before parsing, so the value
 /// read here is the value rpmbuild expands.
-fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Option<String> {
+fn modelled_literal_define(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+    define_name: &str,
+) -> Option<String> {
     // Construct tails after a single `%`, in one pass that
     // consumes `%%` pairs as the literal percent they are: an
     // odd percent run ends in a real construct, an even run
@@ -290,7 +319,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
         Some((
-            &after[..name_len] == "flavor",
+            &after[..name_len] == define_name,
             construct.contains("global") || expand || global,
         ))
     };
@@ -329,7 +358,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             let name_len = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(after.len());
-            &after[..name_len] == "flavor"
+            &after[..name_len] == define_name
         })
     });
     if malformed_flavor {
@@ -391,7 +420,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
                 let name_len = after
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .unwrap_or(after.len());
-                if &after[..name_len] == "flavor" {
+                if &after[..name_len] == define_name {
                     definitions += 1;
                 }
                 rest = &rest[index + construct.len()..];
@@ -434,8 +463,9 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
         let mut tokens = trimmed
             .split(crate::rpm::scan::is_separator_whitespace)
             .filter(|token| !token.is_empty());
-        if let (Some("%define" | "%global"), Some("flavor"), Some(value), None) =
+        if let (Some("%define" | "%global"), Some(name), Some(value), None) =
             (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+            && name == define_name
         {
             if scanned.conditional_depth != 0 || validate_flavor_literal(value).is_err() {
                 return None;
@@ -470,6 +500,44 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
         }
     }
     None
+}
+
+/// Every modelled literal definition in the spec: candidate
+/// names come from unconditional `%define`/`%global` lines
+/// before the `Name:` tag, and each candidate is judged by
+/// the same bound as the modelled flavor, so a repeated,
+/// conditional, or hazard-shadowed definition is absent.
+fn modelled_literal_defines(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+) -> Vec<(String, String)> {
+    let mut candidates: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let mut tokens = trimmed
+            .split(crate::rpm::scan::is_separator_whitespace)
+            .filter(|token| !token.is_empty());
+        match (tokens.next(), tokens.next(), tokens.next(), tokens.next()) {
+            (Some("%define" | "%global"), Some(name), Some(_), None)
+                if macro_name_valid(name) && !candidates.iter().any(|c| c == name) =>
+            {
+                candidates.push(name.to_owned());
+            }
+            _ => {}
+        }
+        let tag_len = trimmed
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(trimmed.len());
+        if trimmed[..tag_len].eq_ignore_ascii_case("name")
+            && trimmed[tag_len..].trim_start().starts_with(':')
+        {
+            break;
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|name| modelled_literal_define(source, scan, &name).map(|value| (name, value)))
+        .collect()
 }
 
 /// Whether a line carries an unescaped `%{` generation
@@ -953,7 +1021,8 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         version,
         release,
         epoch: partial.epoch,
-        flavor: modelled_flavor(source, &scan),
+        flavor: modelled_literal_define(source, &scan, "flavor"),
+        defines: modelled_literal_defines(source, &scan),
         build_arch: partial.build_arch,
         build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
@@ -3111,6 +3180,29 @@ echo gcc
                 format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{form}");
             assert!(parse_spec(&spec).is_ok(), "{form:?}");
         }
+    }
+
+    #[test]
+    fn modelled_literal_define_expands_package_name() {
+        // Real specs version library subpackages through a
+        // literal define before Name: (libjq%{jq_sover}).
+        let summary = parse_spec(
+            "%define sover 1\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{sover}\nSummary: lib\n",
+        )
+        .unwrap();
+        assert_eq!(summary.defines, [("sover".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            summary.expanded_package_name("libdemo%{sover}").unwrap(),
+            "libdemo1"
+        );
+        // A repeated definition is outside the modelled
+        // bound: no value is derived.
+        let summary = parse_spec(
+            "%define sover 1\n%define sover 2\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package -n libdemo%{sover}\nSummary: lib\n",
+        )
+        .unwrap();
+        assert!(summary.defines.is_empty());
+        assert!(summary.expanded_package_name("libdemo%{sover}").is_err());
     }
 
     #[test]

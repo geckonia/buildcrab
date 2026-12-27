@@ -2781,6 +2781,7 @@ PROSE_PUNCT_TOKENS = {
 }
 SCRIPT_PUNCT_TOKENS = PROSE_PUNCT_TOKENS | {
     "&&", "||", ">>", "<<", ";;", ";;&", ";&", "[[", "]]",
+    "];", "};", ");", "]];", "done;", "fi;", "esac;",
     "((", "))", "$@", "$*", "$?", "$#", "$!", "$-", "$$",
     "$_", "!", "&>", ">&", "<&", "*)", "+=", "-=", "*=",
     "/=", "%=", ":=", "===", "!==", "##", "%%", "#!",
@@ -3285,7 +3286,7 @@ def script_line_ok(line):
     ):
         return False
     stripped = line.strip()
-    if not stripped or stripped in ("}", ")", ";;", "EOF"):
+    if not stripped or stripped in ("}", ")", ";;", "EOF", ":"):
         return True
     if not any(char.isalnum() for char in stripped):
         return False

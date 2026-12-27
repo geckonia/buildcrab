@@ -522,6 +522,7 @@ VARIANT_PROJECTS = {
     "tumbleweed": None,
     "leap": "buildcrab:stage2-rpm-leap",
     "factory-aarch64": "buildcrab:stage2-rpm-aarch64",
+    "factory-i586": "buildcrab:stage2-rpm-i586",
 }
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"
@@ -550,6 +551,13 @@ FIXTURE_VARIANTS = {
         "backends": frozenset({"rpm"}),
         "default_arch": "aarch64",
         "arches": frozenset({"aarch64"}),
+    },
+    # The baselibs leg: rpm-only, fixed i586, unclaimed
+    # until its dual-run compares clean.
+    "factory-i586": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "i586",
+        "arches": frozenset({"i586"}),
     },
 }
 

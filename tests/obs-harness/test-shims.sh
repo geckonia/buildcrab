@@ -5773,7 +5773,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
-    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd" ] || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd" ] || exit 1
     # The real tier is pinned real source packages per
     # claimed entry; every backend names its slice, its
     # manifest files, and well-formed pins.
@@ -5843,16 +5843,19 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(fixture_variant_status rpm tumbleweed)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm factory-aarch64)" = ok ] || exit 1
+    [ "$(fixture_variant_status rpm factory-i586)" = ok ] || exit 1
     [ "$(fixture_variant_status deb leap)" = unknown ] || exit 1
     [ "$(fixture_variant_status rpm bogus)" = unknown ] || exit 1
     [ "$(fixture_project rpm tumbleweed)" = "buildcrab:stage2" ] || exit 1
     [ "$(fixture_project rpm leap)" = "buildcrab:stage2-rpm-leap" ] || exit 1
     [ "$(fixture_project rpm factory-aarch64)" = "buildcrab:stage2-rpm-aarch64" ] || exit 1
+    [ "$(fixture_project rpm factory-i586)" = "buildcrab:stage2-rpm-i586" ] || exit 1
     [ "$(fixture_project deb tumbleweed)" = "buildcrab:stage2-deb" ] || exit 1
     ! fixture_project deb leap || exit 1
     [ "$(variant_arch tumbleweed)" = x86_64 ] || exit 1
     [ "$(variant_arch leap)" = x86_64 ] || exit 1
     [ "$(variant_arch factory-aarch64)" = aarch64 ] || exit 1
+    [ "$(variant_arch factory-i586)" = i586 ] || exit 1
     ! variant_arch bogus || exit 1
     # The shared identity decision: an empty arch
     # resolves from the variant; an invalid variant, a
@@ -5862,6 +5865,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         || exit 1
     [ "$(validate_fixture_identity rpm factory-aarch64 '')" \
         = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity rpm factory-i586 '')" \
+        = i586 ] || exit 1
     [ "$(validate_fixture_identity deb tumbleweed x86_64)" \
         = x86_64 ] || exit 1
     ! validate_fixture_identity rpm bogus '' 2>/dev/null \
@@ -5890,6 +5895,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-aarch64 x86_64 \
         2>/dev/null || exit 1
+    ! validate_fixture_identity rpm factory-i586 x86_64 \
+        2>/dev/null || exit 1
     # The variant repositories are pinned exact, the one
     # source the provisioner serves from.
     [ "$(variant_dod_url tumbleweed)" = \
@@ -5900,6 +5907,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         || exit 1
     [ "$(variant_dod_url factory-aarch64)" = \
         "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url factory-i586)" = \
+        "https://downloadcontentcdn.opensuse.org/ports/i586/tumbleweed/repo/oss/" ] \
         || exit 1
     [ -s "$HARNESS_DIR/corpus/leap.conf" ] || exit 1
     grep -q '^%suse_version 1600$' "$HARNESS_DIR/corpus/leap.conf" || exit 1
@@ -5944,6 +5954,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! variant_arch_allowed leap aarch64 || exit 1
     variant_arch_allowed factory-aarch64 aarch64 || exit 1
     ! variant_arch_allowed factory-aarch64 x86_64 || exit 1
+    variant_arch_allowed factory-i586 i586 || exit 1
+    ! variant_arch_allowed factory-i586 x86_64 || exit 1
     for arch in noarch src banana ""; do
         ! modelled_binary_arch "$arch" || exit 1
         ! variant_arch_allowed tumbleweed "$arch" || exit 1
@@ -6043,7 +6055,7 @@ for backend in ("rpm", "deb", "arch", "flatpak", "apk"):
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         assert out == table[backend], (function, backend, out)
-for variant in ("leap", "factory-aarch64"):
+for variant in ("leap", "factory-aarch64", "factory-i586"):
     out = subprocess.run(
         ["bash", "-c",
          '. "$1/corpus.sh"; fixture_project rpm "$2"',

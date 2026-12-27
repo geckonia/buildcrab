@@ -26,9 +26,9 @@
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them), and every other
 //! `#!` directive. Containerinfo repos/SBOM/disturl
-//! fields and `Dockerfile.<flavor>` detection in the
-//! JSON detect path (explicit backend selection works)
-//! stay unmodelled. No entry is claimed: a claim
+//! fields stay unmodelled. `Dockerfile.<flavor>` recipes
+//! detect as docker, with the flavour judged against the
+//! request variant at init. No entry is claimed: a claim
 //! requires a clean dual-run corpus leg against stock
 //! obs-build, and until then every docker target
 //! refuses at the claimed-entry check.
@@ -581,7 +581,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
-        &["Dockerfile"]
+        &["Dockerfile", "Dockerfile.*"]
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
@@ -757,6 +757,14 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "podman");
         assert_eq!(plan.build_steps()[1].id, "podman-save");
+    }
+
+    #[test]
+    fn flavor_recipe_is_detected_by_pattern() {
+        assert_eq!(
+            DockerBackend::new().recipe_patterns(),
+            ["Dockerfile", "Dockerfile.*"]
+        );
     }
 
     #[test]

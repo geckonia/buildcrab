@@ -1203,10 +1203,15 @@ pub trait RecipeBackend: Send + Sync {
 
     /// Recipe names this backend claims, for detection. Pattern
     /// syntax is deliberately minimal: a leading `*` matches by
-    /// suffix (`*.spec`), anything else matches the whole string
-    /// or a trailing path (`debian/control` matches
-    /// `sub/debian/control`). There is no glob semantics beyond
-    /// that. Empty means explicit selection only.
+    /// suffix (`*.spec`), a trailing `*` matches by prefix with
+    /// a non-empty remainder inside the final path component
+    /// (`Dockerfile.*` matches `Dockerfile.extra` and
+    /// `sub/Dockerfile.extra`, never `Dockerfile.` or
+    /// `Dockerfile.extra/recipe`), and anything else matches
+    /// the whole string or a trailing path (`debian/control`
+    /// matches `sub/debian/control`). There is no glob
+    /// semantics beyond that. Empty means explicit selection
+    /// only.
     fn recipe_patterns(&self) -> &'static [&'static str];
 
     /// Fixed recipe name the backend's build tool requires, if
@@ -1470,17 +1475,9 @@ impl Registry {
         recipe_file_name: &str,
     ) -> Result<Option<(&'static str, &dyn RecipeBackend)>, BackendError> {
         let mut matches = self.entries().filter(|(_, b)| {
-            b.recipe_patterns().iter().any(|pattern| {
-                pattern
-                    .strip_prefix('*')
-                    .map(|suffix| recipe_file_name.ends_with(suffix))
-                    .unwrap_or_else(|| {
-                        recipe_file_name == *pattern
-                            || recipe_file_name
-                                .strip_suffix(pattern)
-                                .is_some_and(|prefix| prefix.ends_with('/'))
-                    })
-            })
+            b.recipe_patterns()
+                .iter()
+                .any(|pattern| pattern_matches(pattern, recipe_file_name))
         });
         match (matches.next(), matches.next()) {
             (None, _) => Ok(None),
@@ -1495,6 +1492,34 @@ impl Registry {
             }
         }
     }
+}
+
+/// Whether one recipe pattern claims a recipe path, under
+/// the syntax [`RecipeBackend::recipe_patterns`] documents.
+fn pattern_matches(pattern: &str, recipe_file_name: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        return recipe_file_name.ends_with(suffix);
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        // The prefix sits at the path start or after a
+        // component boundary, and the wildcard remainder is
+        // non-empty inside that final component: a flavour
+        // name, never an empty or path-spanning one.
+        let rest = recipe_file_name.strip_prefix(prefix).or_else(|| {
+            recipe_file_name
+                .match_indices(prefix)
+                .find_map(|(index, _)| {
+                    recipe_file_name[..index]
+                        .ends_with('/')
+                        .then(|| &recipe_file_name[index + prefix.len()..])
+                })
+        });
+        return rest.is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    }
+    recipe_file_name == pattern
+        || recipe_file_name
+            .strip_suffix(pattern)
+            .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 #[cfg(test)]
@@ -1859,6 +1884,27 @@ mod tests {
         assert_eq!(detected_id(&registry, "control"), None);
         assert_eq!(detected_id(&registry, "x/debian/control"), Some("deb"));
         assert_eq!(detected_id(&registry, "xdebian/control"), None);
+    }
+
+    #[test]
+    fn prefix_patterns_match_a_nonempty_final_component() {
+        let mut registry = Registry::new();
+        registry
+            .register(Box::new(StubBackend::new("docker", &["Dockerfile.*"])))
+            .unwrap();
+        assert_eq!(detected_id(&registry, "Dockerfile.extra"), Some("docker"));
+        assert_eq!(
+            detected_id(&registry, "sub/Dockerfile.extra"),
+            Some("docker")
+        );
+        // The wildcard is the flavour itself: empty, glued to
+        // another name, or spanning a path component is no
+        // flavour recipe.
+        assert_eq!(detected_id(&registry, "Dockerfile."), None);
+        assert_eq!(detected_id(&registry, "Dockerfile"), None);
+        assert_eq!(detected_id(&registry, "xDockerfile.extra"), None);
+        assert_eq!(detected_id(&registry, "Dockerfile.extra/recipe"), None);
+        assert_eq!(detected_id(&registry, "sub/Dockerfile."), None);
     }
 
     #[test]

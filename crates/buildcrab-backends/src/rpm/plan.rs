@@ -611,6 +611,38 @@ mod tests {
     }
 
     #[test]
+    fn sle_slfo_cross_corpus_fixtures_are_consumed() {
+        // The sle/slfo/cross corpus spec+changes are fixture
+        // truth, not drifting copies: each spec parses as
+        // buildcrab-hello, the identity payload it records
+        // matches its leg, and its changes carries the
+        // corpus entry. SLE/SLFO pin noarch (identity is
+        // build-config data); cross declares no BuildArch,
+        // so it builds for the scheduler target.
+        let corpus =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/obs-harness/corpus");
+        for (dir, build_arch, payload) in [
+            ("sle", vec!["noarch"], "%{?sle_version}"),
+            ("slfo", vec!["noarch"], "%{?suse_version}"),
+            ("cross", vec![], "%{_target_cpu}"),
+        ] {
+            let spec =
+                std::fs::read_to_string(corpus.join(dir).join("buildcrab-hello.spec")).unwrap();
+            let summary = parse_spec(&spec).unwrap();
+            assert_eq!(summary.name, "buildcrab-hello", "{dir}");
+            assert_eq!(summary.build_arch, build_arch, "{dir}");
+            assert!(spec.contains(payload), "{dir}: payload {payload}");
+            assert!(
+                spec.contains("%dir %{_docdir}/%{name}"),
+                "{dir}: payload directory owned"
+            );
+            let changes =
+                std::fs::read_to_string(corpus.join(dir).join("buildcrab-hello.changes")).unwrap();
+            assert!(changes.contains("- corpus package"), "{dir}: changes entry");
+        }
+    }
+
+    #[test]
     fn cross_targets_stage_by_arch_data() {
         // The cross corpus target list is data: every
         // modelled pair target stages through the same plan

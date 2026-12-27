@@ -375,8 +375,10 @@ rpm (`<package>.spec`) and under
 6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
-   `buildcrab-modulemd` — rpm full; a `_modulemd.yaml`
-   sidecar beside the spec, stamped into
+   `buildcrab-modulemd` — rpm full; a `_modulemd.yml`
+   sidecar beside the spec (the `.yaml` spelling is an
+   OBS module-definition package and never dispatches),
+   stamped into
    `OTHER/_modulemd.yaml` with the built NEVRAs.
 7. `buildcrab-transform-diff`, `buildcrab-transform-quilt`,
    `buildcrab-transform-archive` — deb full; debtransform
@@ -396,7 +398,7 @@ rpm (`<package>.spec`) and under
    claimed entry (above).
 
 Upload forms: rpm `.spec` plus every manifest source file
-for a real-tier package and the `_modulemd.yaml` sidecar
+for a real-tier package and the `_modulemd.yml` sidecar
 for the modulemd package; deb `.dsc` plus its source set
 (native tarball, quilt orig/debian, 1.0 orig/diff,
 clearsigned, `build.script` and `baselibs-deb.conf`

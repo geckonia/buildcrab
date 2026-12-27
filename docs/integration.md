@@ -61,10 +61,11 @@ One engine, two caller surfaces:
   narrowed to exactly one
   `32bit` or `64bit` target — generates the baselibs package
   in the root after `rpmbuild`: the source package's library
-  payload (`.so`, `.so.*`, `.o`, `.a`, `.la` under the
-  target's library directories) at the same paths, a
+  payload (`.so`, `.so.*`, `.o`, `.a`, `.la`, `.pc` under
+  the target's library directories) at the same paths, a
   `%ghost` symlink kept as a ghost symlink with its recorded
-  target, pkgconfig `.pc` files excluded by default, and
+  target, pkgconfig `.pc` files carried as stock's global
+  filter carries them, and
   auto-requires/provides with an ldconfig scriptlet pair.
   Changelog, file-flag/capability metadata, explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
@@ -78,8 +79,8 @@ One engine, two caller surfaces:
   directives or filter rules) refuses
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability. Baselibs targets are not
-  claimed: no baselibs architecture is in the dual-run
-  corpus.
+  claimed: the factory-i586 variant is the baselibs
+  dual-run leg, unclaimed until it compares clean.
   Lifecycle verbs are marker-safe: `--wipe` removes only a
   marked root with no tied processes, no mount under it, and
   the caller standing

@@ -7,7 +7,7 @@ BuildArch:      noarch
 
 %description
 Exercises the modulemd sidecar end to end: the
-_modulemd.yaml beside this spec stamps into
+_modulemd.yml beside this spec stamps into
 OTHER/_modulemd.yaml with the built NEVRAs, the package
 licenses, and the disturl component ref.
 

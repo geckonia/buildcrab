@@ -7,9 +7,8 @@ License:        MIT
 %description
 Library package with an update-alternatives %ghost symlink
 and a pkgconfig file. Full-tier dual-run corpus package:
-on x86_64 baselibs generation is the stock no-op, and the
-generation shape is compared once a baselibs architecture
-joins the corpus.
+on i586 baselibs generation produces the 32bit package
+for x86_64; on x86_64 it is the stock no-op.
 
 %install
 mkdir -p %{buildroot}%{_libdir}/buildcrab-baselibs
@@ -20,7 +19,9 @@ ln -s /etc/alternatives/libbuildcrab-baselibs.so.1 %{buildroot}%{_libdir}/libbui
 echo pc > %{buildroot}%{_libdir}/pkgconfig/buildcrab-baselibs.pc
 
 %files
+%dir %{_libdir}/buildcrab-baselibs
 %{_libdir}/buildcrab-baselibs/libbuildcrab-baselibs.so.1.0
 %{_libdir}/buildcrab-baselibs/libbuildcrab-baselibs.so.1
 %ghost %{_libdir}/libbuildcrab-baselibs.so.1
+%dir %{_libdir}/pkgconfig
 %{_libdir}/pkgconfig/buildcrab-baselibs.pc

@@ -41,9 +41,12 @@
 //! point: a `%ghost` symlink (the update-alternatives shape)
 //! stays a ghost symlink with its recorded target, never
 //! the 0-byte regular file stock `mkbaselibs` creates, and
-//! pkgconfig `.pc` files are excluded by default — an
-//! explicit inclusion directive is generation-shaping and
-//! refuses instead of being guessed at. Anything outside
+//! pkgconfig `.pc` files under the library directories are
+//! carried, as the stock global filter
+//! (`+.*/lib(64|ilp32)?/.*\.(so\..*|so|o|a|la|pc)$`)
+//! carries them — a filter rule in the local config is
+//! generation-shaping and refuses instead of being guessed
+//! at. Anything outside
 //! the modelled core refuses at init naming it, instead of
 //! silently building without the baselibs packages stock
 //! would create. Where stock generation creates nothing —
@@ -629,7 +632,8 @@ fn conf_generation(
 /// quadruple after the
 /// topdir argument, derive the baselibs package from the
 /// built source package. Library payload paths are carried
-/// at the same paths; `.pc` files are excluded; a `%ghost`
+/// at the same paths, `.pc` files included as stock's
+/// global filter carries them; a `%ghost`
 /// symlink is recreated as a symlink with its recorded
 /// target (never a 0-byte regular file); config files,
 /// non-root owners, and paths carrying whitespace or `%`
@@ -703,7 +707,6 @@ while [ $# -gt 0 ]; do
     else
       case "$path" in /lib64/*|/usr/lib64/*) ;; *) continue ;; esac
     fi
-    case "$path" in *.pc|*/pkgconfig|*/pkgconfig/*) continue ;; esac
     case "$path" in *-config)
       printf '%s\n' "baselibs: *-config relocation is not modelled: $path; refusing" >&2; exit 1 ;;
     esac
@@ -711,7 +714,7 @@ while [ $# -gt 0 ]; do
       printf '%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" >> "$work/dirs"
       continue
     fi
-    case "$path" in *.so|*.so.*|*.o|*.a|*.la) ;; *) continue ;; esac
+    case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
     printf '%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" >> "$work/kept"
   done < "$work/files"
   if [ ! -s "$work/kept" ]; then
@@ -2305,13 +2308,14 @@ mod tests {
     }
 
     #[test]
-    fn generation_script_keeps_ghost_symlink_and_drops_pc() {
+    fn generation_script_keeps_ghost_symlink_and_carries_pc() {
         // End to end where the root tools exist: build a
         // package carrying an update-alternatives %ghost
         // symlink and a .pc file, generate its 32bit package,
         // and read the result back. The ghost entry stays a
         // symlink with its recorded target (never a 0-byte
-        // regular file) and the .pc file is excluded.
+        // regular file) and the .pc file is carried, as
+        // stock's global filter carries it.
         for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
             if std::process::Command::new(tool)
                 .arg("--version")
@@ -2392,7 +2396,10 @@ mod tests {
             listing.contains("/usr/lib/demo/libdemo.so.1.0"),
             "library payload carried: {listing}"
         );
-        assert!(!listing.contains(".pc"), ".pc excluded: {listing}");
+        assert!(
+            listing.contains("/usr/lib/pkgconfig/demo.pc"),
+            ".pc carried: {listing}"
+        );
         assert!(
             !listing.contains("demo-data.txt"),
             "non-library payload excluded: {listing}"
@@ -2556,15 +2563,18 @@ mod tests {
                      /lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n\
                      /usr/lib/demo/libdemo.so.1.0|41471|libdemo.so.1|64|root|root\n\
                      /usr/lib/libdemo.a|33188||64|root|root\n\
-                     /usr/lib64/pkgconfig/demo.pc|33188||0|root|root\n\
-                     /usr/lib/pkgconfig/demo.pc|33188||0|root|root\n\
+                     /usr/lib64/pkgconfig|16877||0|root|root\n\
+                     /usr/lib/pkgconfig|16877||0|root|root\n\
+                     /usr/lib64/pkgconfig/demo.pc|33188||64|root|root\n\
+                     /usr/lib/pkgconfig/demo.pc|33188||64|root|root\n\
                      /usr/lib64/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root\n\
                      /usr/lib/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root\n\
                      /usr/lib64/demo-data.txt|33188||0|root|root\n\
                      /usr/lib/demo-data.txt|33188||0|root|root\n";
         let modes = "16877\n16877\n16877\n16877\n16877\n16877\n\
                      41471\n41471\n33188\n41471\n41471\n33188\n\
-                     33188\n33188\n41471\n41471\n33188\n33188\n";
+                     16877\n16877\n33188\n33188\n41471\n41471\n\
+                     33188\n33188\n";
         for (generated, target_arch, target_type, expected, config) in [
             (
                 "demo-64bit",
@@ -2574,7 +2584,10 @@ mod tests {
                     "%ghost %attr(777,root,root) /lib64/libdemo.so.1",
                     "%ghost %attr(777,root,root) /usr/lib64/demo/libdemo.so.1.0",
                     "%ghost %attr(644,root,root) /usr/lib64/libdemo.a",
+                    "%ghost %attr(644,root,root) /usr/lib64/pkgconfig/demo.pc",
+                    "%ghost %attr(777,root,root) /usr/lib64/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib64/demo",
+                    "%dir %attr(755,root,root) /usr/lib64/pkgconfig",
                 ],
                 "/usr/lib/demo-config",
             ),
@@ -2586,7 +2599,10 @@ mod tests {
                     "%ghost %attr(777,root,root) /lib/libdemo.so.1",
                     "%ghost %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
                     "%ghost %attr(644,root,root) /usr/lib/libdemo.a",
+                    "%ghost %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
+                    "%ghost %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib/demo",
+                    "%dir %attr(755,root,root) /usr/lib/pkgconfig",
                 ],
                 "/usr/lib64/demo-config",
             ),
@@ -2612,11 +2628,12 @@ mod tests {
                 spec.contains(&format!("BuildArch: {target_arch}\n")),
                 "{target_type}: {spec}"
             );
-            // Exact line set: retained files and directory
-            // with their %ghost/%dir/%attr markers, and
-            // nothing else -- no mirror-tree entry, bare
-            // library directory, .pc or pkgconfig payload,
-            // data file, or unselected *-config script.
+            // Exact line set: retained files and directories
+            // with their %ghost/%dir/%attr markers, .pc and
+            // pkgconfig payload included as stock carries
+            // them, and nothing else -- no mirror-tree entry,
+            // bare library directory, data file, or
+            // unselected *-config script.
             let files_list = files_list.expect("generated file list captured");
             let mut lines: Vec<&str> = files_list.lines().collect();
             lines.sort_unstable();
@@ -2839,13 +2856,14 @@ mod tests {
     }
 
     #[test]
-    fn baselibs_i586_corpus_fixture_generates_32bit() {
-        // The i586 corpus fixture is the exact baselibs leg
-        // shape: narrowed naming generates the 32bit package
-        // for x86_64 on i586, is the stock no-op on x86_64,
-        // and refuses beside debuginfo generation.
+    fn baselibs_corpus_fixture_generates_32bit_on_i586() {
+        // The corpus baselibs fixture is the one baselibs
+        // leg shape, harness upload and unit test alike:
+        // narrowed naming generates the 32bit package for
+        // x86_64 on i586, is the stock no-op on x86_64, and
+        // refuses beside debuginfo generation.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/obs-harness/corpus/baselibs-i586");
+            .join("../../tests/obs-harness/corpus/baselibs");
         let spec = std::fs::read_to_string(dir.join("buildcrab-baselibs.spec")).unwrap();
         let summary = parse_spec(&spec).unwrap();
         let packages = baselibs_generation(

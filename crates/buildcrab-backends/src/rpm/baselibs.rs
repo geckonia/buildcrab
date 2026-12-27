@@ -678,8 +678,20 @@ fn conf_generation(
 /// through `printf`, never `echo`: POSIX echo backslash
 /// handling is unspecified, and a dash `sh` would expand a
 /// literal `\n` in a tag into an injected spec line.
-/// Tools are the root's own `rpm`, `rpm2cpio`, `cpio`,
-/// and `rpmbuild`.
+/// The source changelog is carried into the generated
+/// package, as stock `mkbaselibs` copies it, with each
+/// entry dated by the UTC date of its recorded time:
+/// rpm stores changelog dates at noon UTC, so a
+/// noon-UTC entry time round-trips exactly and any
+/// other time re-stores as noon UTC on the same UTC
+/// date, where stock's localtime rendering shifts the
+/// date a day east of UTC. An unmodelled changelog
+/// record (unparsable date, control or separator
+/// characters in a field, a text line that would
+/// reparse as a new entry) refuses naming it instead
+/// of dropping or mangling the entry. Tools are
+/// the root's own `rpm`, `rpm2cpio`, `cpio`, `awk`, and
+/// `rpmbuild`.
 pub const BASELIBS_GENERATION_SCRIPT: &str = r#"set -e
 topdir=$1; shift
 while [ $# -gt 0 ]; do
@@ -862,6 +874,58 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "baselibs: SOURCERPM is not modelled: $sourcerpm" >&2; exit 1 ;;
   esac
   if [ "$(cat "$work/description")" = "(none)" ]; then : > "$work/description"; fi
+  # Carry the source changelog as stock mkbaselibs does.
+  # Records are separator-delimited (0x1e between fields,
+  # 0x1f between entries, interpolated literally because
+  # rpm queryformat does not interpret octal escapes) so
+  # multiline entry text survives the query. The entry
+  # count is cross-checked against a separate time query,
+  # so a separator inside a field refuses instead of
+  # splitting or forging an entry, as does a control
+  # character in a field or a text line starting with *
+  # (it would reparse as a new entry). Dates render from
+  # rpm's own date format under UTC -- no awk strftime,
+  # which stock macOS awk lacks: rpm stores changelog
+  # dates at noon UTC, so the recorded entry date
+  # round-trips instead of shifting a day east of UTC as
+  # stock's localtime rendering does.
+  fs=$(printf '\036'); rs=$(printf '\037')
+  LC_ALL=C TZ=UTC rpm -qp --queryformat "[%{CHANGELOGTIME:date}$fs%{CHANGELOGNAME}$fs%{CHANGELOGTEXT}$rs]" "$src" > "$work/changelog.raw" || exit 1
+  rpm -qp --queryformat '[%{CHANGELOGTIME}\n]' "$src" > "$work/changelog.times" || exit 1
+  expected=$(awk 'END { print NR + 0 }' "$work/changelog.times") || exit 1
+  LC_ALL=C awk -v expected="$expected" '
+    BEGIN { RS = "\037"; FS = "\036" }
+    NF != 3 || $2 == "" || $2 ~ /[[:cntrl:]]/ {
+      print "baselibs: changelog record is not modelled" > "/dev/stderr"; bad = 1; exit
+    }
+    {
+      count++
+      if (split($1, d, " ") != 5 ||
+          d[1] !~ /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat)$/ ||
+          d[2] !~ /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/ ||
+          d[3] !~ /^[0-9][0-9]?$/ || d[3] < 1 || d[3] > 31 ||
+          d[4] !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ ||
+          d[5] !~ /^[0-9][0-9][0-9][0-9]$/) {
+        print "baselibs: changelog record is not modelled" > "/dev/stderr"; bad = 1; exit
+      }
+      text = $3
+      stripped = text; gsub(/[\n\t]/, "", stripped)
+      if (stripped ~ /[[:cntrl:]]/ || text ~ /(^|\n)\*/) {
+        print "baselibs: changelog record is not modelled" > "/dev/stderr"; bad = 1; exit
+      }
+      if (!seen) { print ""; print "%changelog"; seen = 1 }
+      name = $2; gsub(/%/, "%%", name); gsub(/%/, "%%", text)
+      day = d[3]; if (length(day) == 1) day = "0" day
+      printf "* %s %s %s %s %s\n", d[1], d[2], day, d[5], name
+      if (text != "") print text
+    }
+    END {
+      if (!bad && count + 0 != expected) {
+        print "baselibs: changelog record is not modelled" > "/dev/stderr"; bad = 1
+      }
+      exit bad
+    }
+  ' "$work/changelog.raw" > "$work/changelog.spec" || exit 1
   esc() { printf '%s' "$1" > "$work/esc.in" && sed 's/%/%%/g' "$work/esc.in"; }
   summary=$(esc "$summary") || exit 1
   license=$(esc "$license") || exit 1
@@ -904,6 +968,7 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "%post -n $gen -p /sbin/ldconfig"
     printf '%s\n' "%postun -n $gen -p /sbin/ldconfig"
     printf '%s\n' "%files -n $gen -f $work/files.list"
+    cat "$work/changelog.spec"
   } > "$work/gen.spec"
   rpmbuild -bb --target "$tarch" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" "$work/gen.spec" || exit 1
   rm -rf "$work"; trap - EXIT
@@ -2417,7 +2482,7 @@ mod tests {
         // symlink with its recorded target (never a 0-byte
         // regular file) and the .pc file is carried, as
         // stock's global filter carries it.
-        for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
+        for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio", "awk"] {
             if std::process::Command::new(tool)
                 .arg("--version")
                 .output()
@@ -2448,7 +2513,10 @@ mod tests {
                     printf '#!/bin/sh\\n' > %{buildroot}/usr/bin/kde-config; chmod +x %{buildroot}/usr/bin/kde-config\n\n%files\n\
                     /usr/lib/demo/libdemo.so.1.0\n/usr/lib/demo/libdemo.so.1\n\
                     %ghost /usr/lib/libdemo.so.1\n%ghost /usr/lib/libdash.so\n/usr/lib/pkgconfig/demo.pc\n/usr/lib/demo-data.txt\n\
-                    /opt/demo/lib/libopt.so.1\n/usr/bin/demo-config\n/usr/bin/kde-config\n";
+                    /opt/demo/lib/libopt.so.1\n/usr/bin/demo-config\n/usr/bin/kde-config\n\
+                    %changelog\n* Wed Dec 24 2025 Jane Doe <jane@example.com> - 1-1\n\
+                    - fix 100% thing\n- second line\n\
+                    * Mon Dec 01 2025 John Roe <john@example.com> - 0.9-1\n- initial\n";
         std::fs::write(topdir.join("SPECS/demo.spec"), spec).unwrap();
         let run = |args: &[&str]| {
             let output = std::process::Command::new(args[0])
@@ -2565,6 +2633,24 @@ mod tests {
             scripts.contains("postuninstall program: /sbin/ldconfig"),
             "{scripts}"
         );
+        // The source changelog is carried into the generated
+        // package, as stock mkbaselibs copies it: same entry
+        // times, names, and text.
+        let changelog = |rpm: &std::path::Path| {
+            run(&[
+                "rpm",
+                "-qp",
+                "--queryformat",
+                "[%{CHANGELOGTIME}|%{CHANGELOGNAME}|%{CHANGELOGTEXT}\n===\n]",
+                rpm.to_str().unwrap(),
+            ])
+        };
+        assert_eq!(changelog(&generated), changelog(&source));
+        assert!(
+            changelog(&generated).contains("Jane Doe <jane@example.com> - 1-1"),
+            "changelog carried: {}",
+            changelog(&generated)
+        );
     }
 
     // Stubbed root tools: record validation and metadata
@@ -2641,6 +2727,8 @@ mod tests {
              *'%{PACKAGER}'*) printf %s \"$STUB_PACKAGER\" ;;\n\
              *'%{DISTURL}'*) printf %s \"$STUB_DISTURL\" ;;\n\
              *'%{SOURCERPM}'*) printf %s \"${STUB_SOURCERPM-demo-1-1.src.rpm}\" ;;\n\
+             *CHANGELOGTIME:date*) printf %s \"$STUB_CHANGELOG\" ;;\n\
+             *CHANGELOGTIME*) printf %s \"$STUB_CHANGELOG_TIMES\" ;;\n\
              *'%{DESCRIPTION}'*) printf %s \"$STUB_DESCRIPTION\" ;;\n\
              *) exit 1 ;;\nesac\n",
         );
@@ -2707,7 +2795,9 @@ mod tests {
             .env("STUB_VENDOR", "(none)")
             .env("STUB_PACKAGER", "(none)")
             .env("STUB_DISTURL", "(none)")
-            .env("STUB_DESCRIPTION", "demo");
+            .env("STUB_DESCRIPTION", "demo")
+            .env("STUB_CHANGELOG", "")
+            .env("STUB_CHANGELOG_TIMES", "");
         for (name, value) in tags {
             command.env(name, value);
         }
@@ -3096,6 +3186,76 @@ mod tests {
             assert!(
                 stderr.contains("SOURCERPM is not modelled"),
                 "{bad:?}: {stderr}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_carries_changelog() {
+        // Stock mkbaselibs copies the source changelog into
+        // the generated package. Entries render with the UTC
+        // date of the recorded time (rpm stores changelog
+        // dates at noon UTC, so the entry time round-trips;
+        // stock's localtime rendering shifts the date east
+        // of UTC) and % escaped in name and text.
+        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root\n";
+        let entries = "Wed Dec 24 12:00:00 2025\u{1e}Jane 100% Doe <jane@example.com> - 1-1\u{1e}\
+                       - fix 100% thing\n- second line\u{1f}\
+                       Mon Dec  1 12:00:00 2025\u{1e}John Roe <john@example.com> - 0.9-1\u{1e}- initial\u{1f}";
+        let (ok, stderr, spec) = generation_stub(
+            ghost,
+            "41471\n",
+            &[
+                ("STUB_CHANGELOG", entries),
+                ("STUB_CHANGELOG_TIMES", "1766577600\n1764590400\n"),
+            ],
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        assert!(
+            spec.contains(
+                "%changelog\n\
+                 * Wed Dec 24 2025 Jane 100%% Doe <jane@example.com> - 1-1\n\
+                 - fix 100%% thing\n- second line\n\
+                 * Mon Dec 01 2025 John Roe <john@example.com> - 0.9-1\n\
+                 - initial\n"
+            ),
+            "{spec}"
+        );
+        // No source changelog, no %changelog section.
+        let (ok, stderr, spec) = generation_stub(ghost, "41471\n", &[]);
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        assert!(!spec.contains("%changelog"), "{spec}");
+        // Unmodelled records refuse instead of silently
+        // dropping or mangling an entry: an unparsable
+        // date, a newline in the entry name, a text line
+        // that would reparse as a new entry, a separator
+        // inside a field, and a separator in text forging
+        // a well-formed extra entry (the count cross-check
+        // against the separate time query catches it).
+        for entries in [
+            "soon\u{1e}Jane <jane@example.com>\u{1e}- fix\u{1f}",
+            "Wed Dec 24 12:00:00 2025\u{1e}Jane\nBuildArch: ppc\u{1e}- fix\u{1f}",
+            "Wed Dec 24 12:00:00 2025\u{1e}Jane <jane@example.com>\u{1e}* Wed Dec 24 2025 Eve <eve@example.com>\u{1f}",
+            "Wed Dec 24 12:00:00 2025\u{1e}Jane\u{1e}fix\u{1e}more\u{1f}",
+            "Wed Dec 24 12:00:00 2025\u{1e}Jane <jane@example.com>\u{1e}- fix\u{1f}\
+             Mon Dec  1 12:00:00 2025\u{1e}Eve <eve@example.com>\u{1e}- forged\u{1f}",
+            "Wed Dec 24 12:00:00 2025\u{1e}Jane <jane@example.com>\u{1e}- fix\u{1f}\u{1f}",
+        ] {
+            let (ok, stderr, _spec) = generation_stub(
+                ghost,
+                "41471\n",
+                &[
+                    ("STUB_CHANGELOG", entries),
+                    ("STUB_CHANGELOG_TIMES", "1766577600\n"),
+                ],
+            );
+            assert!(!ok, "{entries:?}: accepted");
+            assert!(
+                stderr.contains("changelog record is not modelled"),
+                "{entries:?}: {stderr}"
             );
         }
     }

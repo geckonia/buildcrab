@@ -194,14 +194,29 @@ impl StagedReport {
 fn destination_name(origin: &InputSource) -> Option<String> {
     let name = match origin {
         InputSource::File(path) => path.file_name()?.to_str()?.to_owned(),
-        // The destination is the URL path's last segment; a query
-        // or fragment is not part of the file name.
-        InputSource::Url(url) => url::Url::parse(url)
-            .ok()?
-            .path_segments()?
-            .next_back()
-            .filter(|segment| !segment.is_empty())?
-            .to_owned(),
+        // The destination is the fragment's last segment
+        // when the URL carries one (`.../v1.tar.gz#/name-1.tar.gz`
+        // is the rpm rename form: rpmbuild reads the source
+        // under the fragment name), else the URL path's last
+        // segment. A query is not part of the file name.
+        InputSource::Url(url) => {
+            let parsed = url::Url::parse(url).ok()?;
+            match parsed
+                .fragment()
+                .filter(|fragment| fragment.starts_with('/') && fragment.len() > 1)
+            {
+                Some(fragment) => fragment
+                    .rsplit('/')
+                    .next()
+                    .filter(|segment| !segment.is_empty())?
+                    .to_owned(),
+                None => parsed
+                    .path_segments()?
+                    .next_back()
+                    .filter(|segment| !segment.is_empty())?
+                    .to_owned(),
+            }
+        }
         InputSource::Generated => return None,
     };
     literal_name(name)
@@ -326,13 +341,41 @@ mod tests {
 
     #[test]
     fn macro_named_input_is_reported_unresolved_not_dropped() {
+        // A macro outside the modelled name/version segments
+        // stays unresolved, never dropped.
         let summary =
-            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: %{name}-1.tar.gz\n").unwrap();
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: %{other}-1.tar.gz\n").unwrap();
         let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
         assert_eq!(plan.unresolved().len(), 1);
         let report = plan.verify(&[]);
         assert_eq!(report.unresolved, ["Source0"]);
         assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn modelled_name_version_inputs_stage_literally() {
+        // Real specs name sources through %{name}/%{version}
+        // and rename URL downloads through the fragment.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1.2\nRelease: 1\n\
+             Source0: https://example.invalid/v%{version}.tar.gz#/%{name}-%{version}.tar.gz\n\
+             Source1: %{name}.service\n",
+        )
+        .unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        let destinations: Vec<Option<&Path>> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.destination.as_deref())
+            .collect();
+        assert_eq!(
+            destinations,
+            [
+                Some(Path::new("topdir/SPECS/demo.spec")),
+                Some(Path::new("topdir/SOURCES/demo-1.2.tar.gz")),
+                Some(Path::new("topdir/SOURCES/demo.service")),
+            ]
+        );
     }
 
     #[test]

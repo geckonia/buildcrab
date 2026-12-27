@@ -1761,6 +1761,17 @@ pub(crate) fn input_source(
         }
         return Ok(InputSource::Url(value.to_owned()));
     }
+    // Modelled %{name}/%{version} segments expand in a file
+    // input exactly as in a URL input: real specs name
+    // sources `%{name}.service`. Any other macro stays in
+    // the value and the checks below judge it.
+    let expanded;
+    let value = if value.contains("%{name}") || value.contains("%{version}") {
+        expanded = expand_modelled_url_macros(summary, value)?;
+        &expanded
+    } else {
+        value
+    };
     // A macro in any directory component could expand to a scheme,
     // an absolute path, or `..` and escape the source tree, so the
     // input cannot be classified as confined. A macro inside the

@@ -3,10 +3,9 @@
 Stock shape probed from the installed obs-build
 (`Build/Rpm.pm` `parse`, `build-recipe-preinstallimage`,
 `init_buildsystem`, `build`, `build-vm`), not from
-documentation. No package is claimed and no harness leg
-exists yet: the fixtures are prep evidence until the
-backend archive/info shape, the comparator, and the
-harness wiring land and a clean full dual-run claims
+documentation. No package is claimed: the fixtures are
+prep evidence until the backend archive/info shape
+reaches stock parity and a clean full dual-run claims
 the entry.
 
 ## Stock recipe parsing
@@ -85,10 +84,28 @@ Closing the gap needs the header-md5 source decided
 staged rpm files), the host-side compression point and
 the resulting artifact naming modelled, and the tar
 top-level set judged against the engine root layout.
-That modelling, the harness leg (`corpus.sh`, project
-provisioning, comparator archive/info shape), and the
-clean dual-run are the claim work; none of it is
-claimed here.
+That modelling and the clean dual-run are the claim
+work; none of it is claimed here.
+
+The corpus leg is wired: the preinstallimage backend in
+`corpus.sh` (smoke hello/unresolvable, full adds extra,
+project, recipe, package files, variant; the real tier
+refuses, no pinned recipe), fixture provisioning into
+the rpm-shaped `buildcrab:stage2-preinstallimage`
+project (stock finds a single-file `_preinstallimage`
+package in a Tumbleweed project and derives the build
+type from the recipe name, so the project carries the
+maintained Tumbleweed config and download element, with
+no auxiliary project), and comparator wiring that
+models the exact stock artifact names
+(`preinstallimage.info` beside one
+`preinstallimage.tar.zst`/`tar.gz`) and digest-compares
+them, diffing any other name or shape instead of
+normalizing it. Left for the claiming change: the
+archive/info parity above, a clean full-tier dual-run
+against stock obs-build, and the comparator shape that
+report observes. The claimed entry, README status, and
+integration status move only with that report.
 
 ## Corpus packages
 

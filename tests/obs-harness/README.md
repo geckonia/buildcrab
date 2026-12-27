@@ -74,10 +74,14 @@ build root through the host `qemu-aarch64` binfmt (or a
 native aarch64 host).
 
 Backends: rpm, deb, arch, flatpak,
-apk, and kiwi (unclaimed prep evidence: smoke and full
-tiers dual-run against stock and report differences, the
-engine refusing the unclaimed entry at init; no real tier
-is pinned and no CI leg gates it),
+apk, kiwi, and preinstallimage (kiwi and preinstallimage
+are unclaimed prep evidence: smoke and full tiers
+dual-run against stock and report differences, the
+engine refusing the unclaimed entry at init; no real
+tier is pinned for either and no CI leg gates them.
+Preinstallimage has no failing package -- the stock
+build only tars the installed root -- so its smoke tier
+is hello/unresolvable and full adds extra),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and
@@ -118,7 +122,13 @@ repository carries the Tumbleweed download element under
 the reduced Tumbleweed config (its top-level
 `kiwi-image:oem`/`iso` substitutes resolve the stock
 virtuals; the engine declaration carries none, which the
-dual-run judges). The arch project config carries the
+dual-run judges); preinstallimage is one rpm-shaped
+project (`buildcrab:stage2-preinstallimage`) whose
+repository carries the Tumbleweed download element under
+the maintained Tumbleweed config, because stock finds a
+single-file `_preinstallimage` package in a Tumbleweed
+project and derives the build type from the recipe
+name. The arch project config carries the
 `Release: <CI_CNT>.<B_CNT>` template: the engine stamps
 pkgrel with the scheduler incarnation while stock leaves
 the recipe pkgrel (openSUSE/obs-build#984), a named waived
@@ -129,7 +139,9 @@ project names are single-sourced in
 flatpak's is only the type/support lines, the Tumbleweed
 closure inherited through the repository path; apk's
 carries the Alpine 3.20 `RepoURL`, the single source the
-download element must agree with). The arch
+download element must agree with); rpm and
+preinstallimage carry the maintained Tumbleweed config
+instead of a corpus config. The arch
 shape is live-proven by the full-tier corpus: hello, extra,
 failing, and unresolvable compare clean, as are the deb
 shape on Debian 13, the flatpak shape on the
@@ -170,7 +182,7 @@ warm between runs:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full rpm
-# deb/arch/flatpak/apk/kiwi full tiers, one backend at a time:
+# deb/arch/flatpak/apk/kiwi/preinstallimage full tiers, one backend at a time:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb

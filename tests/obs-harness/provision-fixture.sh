@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
 # one project per backend (FIXTURE_BACKEND=rpm, the default, is
-# buildcrab:stage2; deb/arch/flatpak/apk/kiwi are
-# buildcrab:stage2-<backend>)
+# buildcrab:stage2; deb/arch/flatpak/apk/kiwi/
+# preinstallimage are buildcrab:stage2-<backend>)
 # with a download-on-demand repository for that backend, the
 # backend build config as _config, and the corpus packages for
 # the tier (FIXTURE_TIER=smoke, the default, is
@@ -12,8 +12,14 @@
 # source packages of the backend fetch-real-corpus.sh
 # downloads and digest-verifies into REAL_CORPUS_CACHE).
 # The deb/arch/flatpak/apk/kiwi repository and config shapes
-# follow the OBS user guide. Claimed entries (the README
-# status line) compare clean on their smoke legs; the
+# follow the OBS user guide. Preinstallimage is rpm-shaped:
+# stock finds a single-file _preinstallimage package in a
+# Tumbleweed project and derives the build type from the
+# recipe name, so its project carries the Tumbleweed
+# config and download element directly, with no auxiliary
+# project and no corpus/<backend>.conf of its own.
+# Claimed entries (the README status line) compare
+# clean on their smoke legs; the
 # full-tier corpus is local promotion evidence only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
@@ -43,7 +49,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \
-    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, or kiwi: got '$FIXTURE_BACKEND'" \
+    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, or preinstallimage: got '$FIXTURE_BACKEND'" \
     || exit 1
 # The fixture identity validates through corpus.sh like
 # every caller: an unknown FIXTURE_VARIANT or an arch the
@@ -115,7 +121,7 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
-    flatpak|kiwi)
+    flatpak|kiwi|preinstallimage)
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
         ;;
@@ -166,6 +172,10 @@ case "$FIXTURE_BACKEND" in
     flatpak|kiwi)
         : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the $FIXTURE_BACKEND backend}"
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
+        ;;
+    preinstallimage)
+        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the preinstallimage backend}"
+        FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
         ;;
     *)
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
@@ -271,15 +281,16 @@ config_identity_values() {
         }' "$2"
 }
 # validate_config_identity <backend> <conf>: deb, arch,
-# flatpak, and apk configs carry exactly their backend's
-# Type/BinaryType and no other; a second backend's
-# lines beside the wanted ones are another identity,
-# not a superset. The rpm config is the maintained
-# distro config (its Type lines are conditional or
-# productcompose), so rpm refuses another backend's
-# Type/BinaryType instead of requiring its own. The
-# flatpak auxiliary runtime builds against the rpm
-# config, so it validates under the same rpm rule.
+# flatpak, kiwi, and apk configs carry exactly their
+# backend's Type/BinaryType and no other; a second
+# backend's lines beside the wanted ones are another
+# identity, not a superset. The rpm and preinstallimage
+# config is the maintained distro config (its Type lines
+# are conditional or productcompose), so those backends
+# refuse another backend's Type/BinaryType instead of
+# requiring their own. The flatpak auxiliary runtime
+# builds against the rpm config, so it validates under
+# the same rpm rule.
 validate_config_identity() {
     local want_type="" want_binary="" types binaries value
     if [ ! -f "$2" ] || [ ! -s "$2" ]; then
@@ -292,7 +303,7 @@ validate_config_identity() {
         flatpak) want_type=flatpak; want_binary=rpm ;;
         kiwi) want_type=kiwi; want_binary=rpm ;;
         apk) want_type=apk; want_binary=apk ;;
-        rpm) ;;
+        rpm|preinstallimage) ;;
         *)
             echo "fixture config identity for unknown backend $1: $2; refusing" >&2
             exit 1
@@ -404,12 +415,13 @@ validate_fixture_config_identity() {
     case "$FIXTURE_BACKEND" in
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
-        flatpak|kiwi) want_url=/tumbleweed/repo/oss/ ;;
+        flatpak|kiwi|preinstallimage) want_url=/tumbleweed/repo/oss/ ;;
         apk) want_url=/v3.20/main/"$ARCH"/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
-    if [ "$FIXTURE_BACKEND" = rpm ]; then
-        # The rpm variant is one identity: a DOD_URL
+    if [ "$FIXTURE_BACKEND" = rpm ] \
+        || [ "$FIXTURE_BACKEND" = preinstallimage ]; then
+        # The rpm-shaped variant is one identity: a DOD_URL
         # override naming another variant's repository,
         # or a FIXTURE_CONF override whose suse_version
         # names another variant, would provision a
@@ -669,12 +681,15 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # spelling would reject valid indented or
     # trailing-space overrides that validator accepts.
 fi
-# The kiwi leg is unclaimed prep evidence modelled on
-# x86_64 only: a foreign FIXTURE_ARCH would provision a
-# leg shape no fixture or stock probe covers, so it
-# refuses by name instead of dual-running unjudged.
-if [ "$FIXTURE_BACKEND" = kiwi ] && [ "$ARCH" != x86_64 ]; then
-    echo "FIXTURE_ARCH $ARCH is not the modelled kiwi leg arch x86_64; refusing" >&2
+# The kiwi and preinstallimage legs are unclaimed prep
+# evidence modelled on x86_64 only: a foreign
+# FIXTURE_ARCH would provision a leg shape no fixture or
+# stock probe covers, so it refuses by name instead of
+# dual-running unjudged.
+if { [ "$FIXTURE_BACKEND" = kiwi ] \
+    || [ "$FIXTURE_BACKEND" = preinstallimage ]; } \
+    && [ "$ARCH" != x86_64 ]; then
+    echo "FIXTURE_ARCH $ARCH is not the modelled $FIXTURE_BACKEND leg arch x86_64; refusing" >&2
     exit 1
 fi
 # Provision waits are tier-bounded and draw from the run's

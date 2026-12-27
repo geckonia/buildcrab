@@ -5,7 +5,7 @@
 #
 #   bash run-harness.sh smoke        # rpm, 3 tiny packages
 #   bash run-harness.sh full         # rpm whole corpus
-#   bash run-harness.sh smoke deb    # deb/arch/flatpak/apk/kiwi smoke
+#   bash run-harness.sh smoke deb    # other-backend smoke
 #   bash run-harness.sh full arch    # local promotion tier
 #   bash run-harness.sh smoke rpm engine
 #                                    # CI gate: engine arm only
@@ -19,8 +19,8 @@
 #
 # The backend argument defaults to rpm; deb, arch,
 # flatpak, and apk are the other claimed backends; kiwi
-# is unclaimed prep evidence (differences reported, no
-# claim). Each
+# and preinstallimage are unclaimed prep evidence
+# (differences reported, no claim). Each
 # backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
 # <package>/, so run one backend at a time and
@@ -104,7 +104,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
@@ -113,7 +113,7 @@ MODE="${3:-dual}"
 case "$MODE" in
     dual|engine) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
+        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
         exit 1
         ;;
 esac
@@ -126,10 +126,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" \
+    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -774,7 +774,7 @@ classify_argv() {
         fi
     elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
         case "$RECIPE" in
-            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml|*.kiwi)
+            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml|*.kiwi|_preinstallimage|*/_preinstallimage)
                 CLASS=build
                 ;;
             *) CLASS=bad ;;
@@ -951,8 +951,9 @@ $quoted
                 */"$want_recipe"|"$want_recipe") ;;
                 *) continue ;;
             esac
-            # Arch and flatpak recipes share one name across
-            # packages, so the recorded recipe content must
+            # Arch, flatpak, apk, and preinstallimage
+            # recipes share one name across packages, so
+            # the recorded recipe content must
             # also name this package. Only a recorded recipe
             # naming another package is another package's
             # dispatch: a missing, symlinked, non-regular,
@@ -967,7 +968,7 @@ $quoted
             # refusal also returns 1 and must not read as
             # another package.
             case "$BACKEND" in
-                arch|flatpak|apk)
+                arch|flatpak|apk|preinstallimage)
                     if [ -L "$d/inputs/$want_recipe" ] \
                         || [ ! -f "$d/inputs/$want_recipe" ] \
                         || [ ! -r "$d/inputs/$want_recipe" ] \
@@ -1093,7 +1094,7 @@ $quoted
         case "$recipe" in
             */"$want_recipe"|"$want_recipe")
                 case "$BACKEND" in
-                    arch|flatpak|apk)
+                    arch|flatpak|apk|preinstallimage)
                         # The recorded recipe content names
                         # the package. A symlinked inputs
                         # directory, or a missing, symlinked,
@@ -1467,6 +1468,24 @@ PYEOF
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
                     ;;
+                preinstallimage)
+                    # The stock archive/info shape: the
+                    # info file beside the
+                    # host-compressed tar (zstd where
+                    # present, else gzip). A succeeded
+                    # baseline listing neither is broken,
+                    # not an engine difference; exactly
+                    # one archive, the exact names, and
+                    # the digests compare cross-arm.
+                    budget_run_bounded 30 grep -qx \
+                        'preinstallimage.info' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack preinstallimage.info"
+                    budget_run_bounded 30 grep -qE \
+                        '^preinstallimage\.tar\.(zst|gz)$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a preinstallimage tar archive"
+                    ;;
             esac
             [ -s "$dir/log.txt" ] \
                 || stock_shape_fail "$arm $pkg empty build log"
@@ -1511,7 +1530,8 @@ PYEOF
             || stock_shape_fail "$arm $pkg binaries lack _generated_buildreqs"
     fi
     if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ] \
-        && [ "$BACKEND" != kiwi ]; then
+        && [ "$BACKEND" != kiwi ] \
+        && [ "$BACKEND" != preinstallimage ]; then
         # The richer full-tier package splits in deb/arch: two
         # binary artifacts, not one.
         # grep -c prints the count even when it is zero

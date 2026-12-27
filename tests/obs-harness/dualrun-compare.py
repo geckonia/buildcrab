@@ -192,8 +192,8 @@ shapes (succeeded, failed, unresolvable) are claimable results;
 any other terminal result is a difference, never parity.
 
 The backend is FIXTURE_BACKEND (rpm default; deb/arch/
-flatpak/apk select the corpus project and format
-evidence).
+flatpak/apk/kiwi/preinstallimage select the corpus
+project and format evidence).
 FIXTURE_VARIANT (tumbleweed default) and FIXTURE_ARCH
 select the fixture identity, validated against the
 corpus.sh fixture-variant table mirror below: an unknown
@@ -519,6 +519,16 @@ BACKEND_DESCRIPTORS = {
         "buildtype": "kiwi",
         "project": "buildcrab:stage2-kiwi",
         "aux_project": "buildcrab:stage2-kiwi-tw",
+    },
+    # Unclaimed prep evidence: the archive/info names are
+    # the stock shape (host-compressed tar beside the
+    # info file), compared by content digest; a name or
+    # digest difference reports, never normalizes.
+    "preinstallimage": {
+        "recipe": "_preinstallimage",
+        "buildtype": "preinstallimage",
+        "project": "buildcrab:stage2-preinstallimage",
+        "aux_project": "",
     },
 }
 BACKEND_RECIPES = {
@@ -1110,6 +1120,15 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
              or name.startswith(f"{base}-"))
             and re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) is not None
+        )
+    if backend == "preinstallimage":
+        # The exact stock artifact names only: the info
+        # file and the host-compressed tar. Any other
+        # name is unmodelled, never digest parity.
+        return name in (
+            "preinstallimage.info",
+            "preinstallimage.tar.zst",
+            "preinstallimage.tar.gz",
         )
     fmt = binary_format(name)
     if fmt is None or fmt != backend:
@@ -8318,10 +8337,16 @@ def compare(
                             f"{label} binary {raw!r} {problem}"
                         )
                         reported.add(label)
-                elif SOURCE_TARBALL_RE.search(identity):
+                elif (SOURCE_TARBALL_RE.search(identity)
+                        and backend != "preinstallimage"):
                     # Regenerated source tarball: payload rows
                     # within the evidence bounds, or the
-                    # named problem as the difference.
+                    # named problem as the difference. The
+                    # preinstallimage archive is a root tar
+                    # with no single top directory and a zstd
+                    # form this reader cannot decompress, so
+                    # it compares by content digest below
+                    # until its payload shape is modelled.
                     rows, problem = source_tarball_rows(
                         path, raw, buildenv_by_label[label][1])
                     contents[label] = rows
@@ -8538,6 +8563,37 @@ def compare(
                     f"{snap['binaries']!r}"
                 )
             for required in ("_buildenv", "_statistics"):
+                if required not in snap["binaries"]:
+                    diffs.append(
+                        f"{label} succeeded but lists no {required}: "
+                        f"{snap['binaries']!r}"
+                    )
+            if "building" not in markers:
+                diffs.append(
+                    f"{label} succeeded but log lacks building marker"
+                )
+            continue
+        if backend == "preinstallimage":
+            # Succeeded means the bookkeeping pair, the
+            # info file, and exactly one host-compressed
+            # tar archive; exact names and digests
+            # compare cross-arm above. A bookkeeping-only
+            # or info-only success is absence in both
+            # arms, never parity.
+            archives = [
+                name for name in snap["binaries"]
+                if name in ("preinstallimage.tar.zst",
+                            "preinstallimage.tar.gz")
+            ]
+            if len(archives) != 1:
+                diffs.append(
+                    f"{label} succeeded but lists "
+                    f"{len(archives)} preinstallimage tar "
+                    f"archives of {arm_package!r}: "
+                    f"{snap['binaries']!r}"
+                )
+            for required in ("_buildenv", "_statistics",
+                             "preinstallimage.info"):
                 if required not in snap["binaries"]:
                     diffs.append(
                         f"{label} succeeded but lists no {required}: "

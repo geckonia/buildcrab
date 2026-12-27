@@ -13,15 +13,19 @@
 //! beside the `.dsc`, opaque to declaration, in the unsigned
 //! or the PGP-clearsigned spelling, and the debtransform
 //! form: a
-//! `.dsc` template (`1.0`, `3.0 (native)`, or `3.0 (quilt)`)
-//! beside sibling `debian.*` files and/or
-//! `DEBTRANSFORM-TAR` / `DEBTRANSFORM-FILES-TAR` /
-//! `DEBTRANSFORM-FILES` / `DEBTRANSFORM-SERIES` /
-//! `DEBTRANSFORM-RELEASE` fields, modelled as a typed
-//! declaration plus an in-root transform step that generates
-//! the `1.0` diff or quilt debian-tarball source package
-//! stock debtransform generates, then extracts and builds it
-//! the native way. A stock quilt `DEBTRANSFORM-FILES` (the
+//! `.dsc` template (`1.0`, `3.0 (native)`, or `3.0 (quilt)`),
+//! unsigned or PGP-clearsigned (stock strips the armor and
+//! generates an unsigned `.dsc`), beside sibling `debian.*`
+//! files and/or `DEBTRANSFORM-TAR` /
+//! `DEBTRANSFORM-FILES-TAR` / `DEBTRANSFORM-FILES` /
+//! `DEBTRANSFORM-SERIES` / `DEBTRANSFORM-RELEASE` fields,
+//! whose file names may carry a relative path under the
+//! sources (series patches resolve beside the series file),
+//! modelled as a typed declaration plus an in-root transform
+//! step that generates the `1.0` diff or quilt
+//! debian-tarball source package stock debtransform
+//! generates, then extracts and builds it the native way.
+//! A stock quilt `DEBTRANSFORM-FILES` (the
 //! listed orig/debian set beside the `.dsc`, no other
 //! `debian.*` sibling) only adds `--include-binaries` to
 //! the source rebuild, as stock does. A sibling
@@ -36,9 +40,9 @@
 //! same conflict rules as a debian tarball. `3.0 (custom)`
 //! is not a source format a generated `.dsc` carries (the
 //! generated file names the target format), so it and every
-//! other unlisted format, unknown `DEBTRANSFORM*` fields,
-//! and a PGP-signed debtransform template fail closed naming
-//! the construct. Beside `debian/control` a sibling
+//! other unlisted format and unknown `DEBTRANSFORM*` fields
+//! fail closed naming the construct. Beside
+//! `debian/control` a sibling
 //! `debian.control` / `debian.changelog` is the stock overlay
 //! moved over `debian/` before the build, and every other
 //! `debian.*` sibling refuses.
@@ -2118,6 +2122,28 @@ fn validate_manifest_name(what: &str, name: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// A transform input name stock joins onto the source
+/// directory: a relative path of clean components, so a
+/// named tarball, debian archive, series, or patch may sit
+/// in a subdirectory of the sources. Absolute, traversal,
+/// dot, empty, space, backslash, or leading-dash components
+/// fail closed naming the field.
+fn validate_transform_path(what: &str, name: &str) -> Result<(), BackendError> {
+    let clean = !name.is_empty()
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.starts_with('-')
+                && !part.contains([' ', '\\'])
+        });
+    if !clean {
+        return Err(BackendError::Unsupported(format!(
+            "{what} {name:?} is not modelled; transform file names are relative paths without spaces or dot components"
+        )));
+    }
+    validate_manifest_name(what, name)
+}
+
 /// A regular file beside the `.dsc`, declared as an input:
 /// the source-tree-relative path and the physical path.
 fn beside_input(
@@ -2310,8 +2336,7 @@ fn declare_transform(
     if let Some(list) = fields.get("DEBTRANSFORM-FILES-TAR") {
         let mut seen = HashSet::new();
         for name in list.split_whitespace() {
-            validate_bare_filename("DEBTRANSFORM-FILES-TAR file name", name)?;
-            validate_manifest_name("DEBTRANSFORM-FILES-TAR file", name)?;
+            validate_transform_path("DEBTRANSFORM-FILES-TAR file", name)?;
             check_unique(&mut seen, "DEBTRANSFORM-FILES-TAR file", name)?;
             if !matches!(
                 archive_extension(name),
@@ -2352,8 +2377,7 @@ fn declare_transform(
     // discovered here.
     let tarball = if let Some(name) = fields.get("DEBTRANSFORM-TAR") {
         let name = name.trim();
-        validate_bare_filename("DEBTRANSFORM-TAR file name", name)?;
-        validate_manifest_name("DEBTRANSFORM-TAR file", name)?;
+        validate_transform_path("DEBTRANSFORM-TAR file", name)?;
         if archive_extension(name).is_none() {
             return Err(BackendError::Unsupported(format!(
                 ".dsc: DEBTRANSFORM-TAR file {name:?} is not modelled; source archives are .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .tar.zst, or .zip"
@@ -2437,17 +2461,7 @@ fn declare_transform(
     if let Some(list) = fields.get("DEBTRANSFORM-FILES") {
         let mut seen = HashSet::new();
         for name in list.split_whitespace() {
-            validate_manifest_name("DEBTRANSFORM-FILES file", name)?;
-            let components: Vec<&str> = name.split('/').collect();
-            if name.starts_with('/')
-                || components.iter().any(|part| {
-                    part.is_empty() || matches!(*part, "." | "..") || part.contains(' ')
-                })
-            {
-                return Err(BackendError::Unsupported(format!(
-                    ".dsc: DEBTRANSFORM-FILES file {name:?} is not modelled; extra files are relative paths without spaces or dot components"
-                )));
-            }
+            validate_transform_path(".dsc: DEBTRANSFORM-FILES file", name)?;
             check_unique(&mut seen, "DEBTRANSFORM-FILES file", name)?;
             beside_input(request, parent, name, "DEBTRANSFORM-FILES file")?;
             files.push(name.to_owned());
@@ -2463,7 +2477,7 @@ fn declare_transform(
     // `debian.series`, else `patches.series`, as stock.
     let series_name = if let Some(name) = fields.get("DEBTRANSFORM-SERIES") {
         let name = name.trim();
-        validate_bare_filename("DEBTRANSFORM-SERIES file name", name)?;
+        validate_transform_path("DEBTRANSFORM-SERIES file", name)?;
         beside_input(request, parent, name, "DEBTRANSFORM-SERIES file")?;
         Some(name.to_owned())
     } else if sibling("debian.series").is_some_and(|entry| entry.regular) {
@@ -2479,8 +2493,17 @@ fn declare_transform(
     } else {
         None
     };
-    let mut patches: Vec<(String, u32)> = Vec::new();
+    // Each patch: its source path under the sources (the
+    // series-relative name resolved beside the series file,
+    // as stock reads it), the series-relative destination
+    // under `debian/patches` in the quilt form, and its
+    // strip level for the diff form.
+    let mut patches: Vec<(String, String, u32)> = Vec::new();
     if let Some(series_name) = &series_name {
+        let series_dir = series_name
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or_default();
         let physical = inside_sources(request, &parent.join(series_name), "patch series")?;
         let text = std::fs::read_to_string(&physical).map_err(|error| {
             BackendError::InvalidRecipe(format!("cannot read patch series: {error}"))
@@ -2497,8 +2520,7 @@ fn declare_transform(
             let Some(patch) = tokens.next() else {
                 continue;
             };
-            validate_bare_filename("series patch name", patch)?;
-            validate_manifest_name("series patch", patch)?;
+            validate_transform_path("series patch", patch)?;
             check_unique(&mut seen, "series patch", patch)?;
             let mut level = 1;
             for option in tokens {
@@ -2515,8 +2537,13 @@ fn declare_transform(
                     }
                 }
             }
-            beside_input(request, parent, patch, "series patch")?;
-            patches.push((patch.to_owned(), level));
+            let source = if series_dir.is_empty() {
+                patch.to_owned()
+            } else {
+                format!("{series_dir}/{patch}")
+            };
+            beside_input(request, parent, &source, "series patch")?;
+            patches.push((source, patch.to_owned(), level));
         }
     }
 
@@ -2530,7 +2557,7 @@ fn declare_transform(
             && !debtars.contains(name)
             && !files.contains(name)
             && series_name.as_deref() != Some(name.as_str())
-            && !patches.iter().any(|(patch, _)| patch == name)
+            && !patches.iter().any(|(patch, _, _)| patch == name)
     });
 
     // Outputs and dependencies: `debian.control` when the
@@ -2752,7 +2779,7 @@ fn declare_transform(
 
     let generated_series = if quilt && !patches.is_empty() {
         let mut series = String::new();
-        for (patch, level) in &patches {
+        for (_, patch, level) in &patches {
             if *level == 1 {
                 series.push_str(&format!("{patch}\n"));
             } else {
@@ -2794,8 +2821,8 @@ fn declare_transform(
     for name in &files {
         line("file", name);
     }
-    for (patch, level) in &patches {
-        line("patch", &format!("{level}\t{patch}"));
+    for (source, patch, level) in &patches {
+        line("patch", &format!("{level}\t{source}\t{patch}"));
     }
     line(
         "changelog",
@@ -2845,7 +2872,7 @@ fn declare_transform(
             name: format!("series:{series_name}"),
             source: InputSource::File(parent.join(series_name)),
         });
-        for (patch, _) in &patches {
+        for (patch, _, _) in &patches {
             inputs.push(Input {
                 name: format!("patch:{patch}"),
                 source: InputSource::File(parent.join(patch)),
@@ -3263,18 +3290,18 @@ if [ "$format" = quilt ]; then
   printf '3.0 (quilt)\n' > "$staging/debian/source/format"
   while IFS= read -r line <&3 || [ -n "$line" ]; do
     case $line in "patch$tab"*) rest=${line#*"$tab"} ;; *) continue ;; esac
-    patch=${rest#*"$tab"}
+    rest=${rest#*"$tab"}; patch_src=${rest%%"$tab"*}; patch=${rest#*"$tab"}
     in_debtar "debian/patches/$patch" \
       && fail "patch $patch exists in both a debian archive and the series"
     in_provided "debian/patches/$patch" \
       && fail "patch $patch exists in both the package sources and the series"
-    mkdir -p "$staging/debian/patches"
     dest=$staging/debian/patches/$patch
+    case $patch in */*) mkdir -p "$staging/debian/patches/${patch%/*}" ;; *) mkdir -p "$staging/debian/patches" ;; esac
     if [ -e "$dest" ] || [ -L "$dest" ]; then
       [ -f "$dest" ] && [ ! -L "$dest" ] \
         || fail "patch $patch destination is not a regular file"
     fi
-    cp -p "$src/$patch" "$dest"
+    cp -p "$src/$patch_src" "$dest"
     printf 'debian/patches/%s\n' "$patch" >> "$out/.provided-files"
   done 3< "$manifest"
   if [ -f "$out/generated-series" ]; then
@@ -3353,7 +3380,7 @@ else
   done 3< "$out/.staging-files"
   while IFS= read -r line <&3 || [ -n "$line" ]; do
     case $line in "patch$tab"*) rest=${line#*"$tab"} ;; *) continue ;; esac
-    level=${rest%%"$tab"*}; patch=${rest#*"$tab"}
+    level=${rest%%"$tab"*}; rest=${rest#*"$tab"}; patch=${rest%%"$tab"*}
     awk -v level="$level" -v top="$top" '
       function rewrite(line,    kind, path, i) {
         kind = substr(line, 1, 4); path = substr(line, 5);
@@ -3454,7 +3481,6 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
-    let signed = text.starts_with("-----BEGIN PGP");
     let text = unsigned_dsc_text(&text)?;
     let dsc = parse(&text, ".dsc")?;
     let mut paragraphs = dsc.paragraphs();
@@ -3585,12 +3611,10 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         && (!transform_fields.is_empty() || debian_sibling)
         && !(stock_listing && !debian_sibling);
     if transform_shape {
-        if signed {
-            return Err(BackendError::Unsupported(
-                ".dsc: PGP-signed debtransform template is not modelled; only an unsigned template generates, a clearsigned stock .dsc builds as signed"
-                    .into(),
-            ));
-        }
+        // A clearsigned template generates like an unsigned
+        // one: declaration read the unsigned body, and the
+        // generated .dsc the transform writes carries no
+        // signature, as stock debtransform strips the armor.
         return declare_transform(
             request,
             &paragraph,
@@ -6442,19 +6466,26 @@ mod tests {
         // the file start, an empty signature, junk after the
         // end marker, and a begin marker that is not a whole
         // line.
-        // A PGP-signed debtransform template refuses naming
-        // the signed template; generation rewrites the .dsc,
-        // so the signature cannot carry over.
+        // A PGP-signed debtransform template generates like
+        // an unsigned one: stock strips the armor and the
+        // rewritten .dsc carries no signature.
         let signed_template = format!(
             "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n",
             TRANSFORM_DSC
         );
-        let error = dsc_err(&signed_template, &["hello-1.0.tar.gz", "debian.control"]);
-        assert!(
-            matches!(&error, BackendError::Unsupported(message)
-                if message.contains("PGP-signed debtransform template")),
-            "{error}"
+        let (dir, request) = transform_fixture(
+            &signed_template,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
         );
+        assert_eq!(
+            DebBackend::new().declare(&request).unwrap().outputs.len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(dir);
         for bad in [
             format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}"),
             format!(
@@ -8168,6 +8199,136 @@ mod tests {
     }
 
     #[test]
+    fn debtransform_signed_template_and_relative_paths() {
+        // Stock debtransform strips a clearsigned template's
+        // armor and generates an unsigned .dsc, and joins
+        // DEBTRANSFORM-TAR / DEBTRANSFORM-FILES-TAR /
+        // DEBTRANSFORM-SERIES names onto the source directory,
+        // so each may carry a relative path; series patches
+        // resolve beside the series file and keep their
+        // series-relative path under debian/patches.
+        let body = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: any\nVersion: 1.0-2\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nDEBTRANSFORM-TAR: upstream/hello-1.0.tar.gz\nDEBTRANSFORM-FILES-TAR: archives/debian.tar.gz\nDEBTRANSFORM-SERIES: patches/series\n";
+        let dsc = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{body}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
+        );
+        let (dir, request) = transform_fixture(
+            &dsc,
+            &[
+                ("upstream/hello-1.0.tar.gz", "opaque"),
+                ("archives/debian.tar.gz", "opaque"),
+                ("patches/series", "sub/fix.patch -p0\n"),
+                ("patches/sub/fix.patch", "--- a/x\n+++ b/x\n"),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        for expected in [
+            "source:upstream/hello-1.0.tar.gz",
+            "debian-archive:archives/debian.tar.gz",
+            "series:patches/series",
+            "patch:patches/sub/fix.patch",
+        ] {
+            assert!(
+                input_names.contains(&expected),
+                "{expected}: {input_names:?}"
+            );
+        }
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let skeleton = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("hello_1.0-2.dsc"))
+            .expect("generated .dsc skeleton");
+        assert!(!skeleton.contents.contains("PGP"), "{}", skeleton.contents);
+        assert!(
+            !skeleton.contents.contains("DEBTRANSFORM"),
+            "{}",
+            skeleton.contents
+        );
+        let series = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("generated-series"))
+            .expect("generated series");
+        assert_eq!(series.contents, "sub/fix.patch -p0\n");
+        let manifest = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("manifest"))
+            .expect("transform manifest");
+        assert!(
+            manifest
+                .contents
+                .contains("tar\tupstream/hello-1.0.tar.gz\n"),
+            "{}",
+            manifest.contents
+        );
+        assert!(
+            manifest
+                .contents
+                .contains("patch\t0\tpatches/sub/fix.patch\tsub/fix.patch\n"),
+            "{}",
+            manifest.contents
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Traversal, absolute, and dot-component paths refuse
+        // naming the field instead of escaping the sources.
+        for (field, value) in [
+            ("DEBTRANSFORM-TAR", "../hello-1.0.tar.gz"),
+            ("DEBTRANSFORM-TAR", "/hello-1.0.tar.gz"),
+            ("DEBTRANSFORM-FILES-TAR", "archives/../debian.tar.gz"),
+            ("DEBTRANSFORM-SERIES", "./patches/series"),
+        ] {
+            let dsc = TRANSFORM_DSC.replace(
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
+                &format!("DEBTRANSFORM-TAR: hello-1.0.tar.gz\n{field}: {value}\n"),
+            );
+            let dsc = if field == "DEBTRANSFORM-TAR" {
+                TRANSFORM_DSC.replace("hello-1.0.tar.gz", value)
+            } else {
+                dsc
+            };
+            let (dir, request) = transform_fixture(
+                &dsc,
+                &[
+                    ("hello-1.0.tar.gz", "opaque"),
+                    ("debian.control", TRANSFORM_CONTROL),
+                    ("debian.changelog", TRANSFORM_CHANGELOG),
+                ],
+            );
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A series patch escaping its series directory refuses.
+        let dsc = TRANSFORM_DSC.replace(
+            "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
+            "DEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-SERIES: patches/series\n",
+        );
+        let (dir, request) = transform_fixture(
+            &dsc,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("patches/series", "../fix.patch\n"),
+                ("fix.patch", "--- a/x\n+++ b/x\n"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("series patch"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn debtransform_discovery_and_generated_changelog() {
         // No DEBTRANSFORM-TAR: the single tarball beside the
         // recipe is discovered, and a Debian-format .changes
@@ -8637,6 +8798,78 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn debtransform_script_relative_paths() {
+        // The transform step reads a named tarball and a
+        // series in subdirectories of the sources, resolves
+        // patches beside the series file, and carries a
+        // series-relative patch path under debian/patches
+        // in the quilt form; the diff form applies the same
+        // patch from its subdirectory source.
+        let quilt = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: any\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nDEBTRANSFORM-TAR: upstream/hello-1.0.tar.gz\nDEBTRANSFORM-SERIES: patches/series\n";
+        let (dir, output) = run_transform(
+            quilt,
+            &[
+                ("upstream/hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+                ("patches/series", "sub/fix.patch\n"),
+                (
+                    "patches/sub/fix.patch",
+                    "--- a/src/hello.txt\n+++ b/src/hello.txt\n@@ -1 +1 @@\n-hello\n+patched\n",
+                ),
+            ],
+            "upstream/hello-1.0.tar.gz",
+            &[("src/hello.txt", "hello\n")],
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing = std::process::Command::new("tar")
+            .args(["-tzf"])
+            .arg(dir.join("build/deb-transform/hello_1.0-1.debian.tar.gz"))
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(
+            listing.contains("debian/patches/sub/fix.patch"),
+            "{listing}"
+        );
+        assert!(listing.contains("debian/patches/series"), "{listing}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let diff = quilt.replace("3.0 (quilt)", "1.0");
+        let (dir, output) = run_transform(
+            &diff,
+            &[
+                ("upstream/hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+                ("patches/series", "sub/fix.patch\n"),
+                (
+                    "patches/sub/fix.patch",
+                    "--- a/src/hello.txt\n+++ b/src/hello.txt\n@@ -1 +1 @@\n-hello\n+patched\n",
+                ),
+            ],
+            "upstream/hello-1.0.tar.gz",
+            &[("src/hello.txt", "hello\n")],
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diff = gunzip(&dir.join("build/deb-transform/hello_1.0-1.diff.gz"));
+        assert!(diff.contains("+patched"), "{diff}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_quilt_seeds_orig_debian_and_carries_glob_files() {

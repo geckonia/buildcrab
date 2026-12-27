@@ -212,8 +212,11 @@ Target supported set (not yet supported):
   multi-stage, digest/port bases, remote assets, OBS
   repositories, and other `#!` directives refuse by
   name; containerinfo repos/base-registry fields stay
-  empty and no SBOM is generated, because the shapes
-  filling them refuse; `Dockerfile.<flavor>` detection
+  empty because the shapes filling them refuse, and
+  SBOM generation is not modelled: the `sbom:<format>`
+  buildflag refuses by name (as for kiwi, whose stock
+  recipe also generates it) instead of dropping;
+  `Dockerfile.<flavor>` detection
   with the flavour judged against the variant),
   unclaimed
 - preinstallimage — narrow core modelled

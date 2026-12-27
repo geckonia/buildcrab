@@ -1128,10 +1128,23 @@ export LC_ALL=C
 topdir=$1; template=$2; out=$3
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
-find "$topdir/RPMS" "$topdir/SRPMS" -type f -name '*.rpm' 2>/dev/null | sort > "$work/rpms" || true
+# Fail closed on an artifact tree that cannot be read in
+# full: a missing directory, an unreadable subtree, a
+# symlinked rpm, or no built rpms at all refuses naming
+# the shape instead of stamping a document with artifacts
+# silently dropped. A tree whose only rpm is the empty
+# module hack still stamps with no artifacts.
+for dir in "$topdir/RPMS" "$topdir/SRPMS"; do
+  [ -d "$dir" ] || { echo "modulemd: artifact directory missing: $dir" >&2; exit 1; }
+done
+find "$topdir/RPMS" "$topdir/SRPMS" \( -type f -o -type l \) -name '*.rpm' > "$work/rpms.unsorted" || { echo "modulemd: cannot read artifact tree under $topdir; refusing" >&2; exit 1; }
+sort "$work/rpms.unsorted" > "$work/rpms" || exit 1
+[ -s "$work/rpms" ] || { echo "modulemd: no built rpms under $topdir; refusing" >&2; exit 1; }
 : > "$work/artifacts"; : > "$work/licenses"
 while IFS= read -r rpm; do
   [ -n "$rpm" ] || continue
+  [ -L "$rpm" ] && { echo "modulemd: built rpm is a symlink: $rpm" >&2; exit 1; }
+  [ -f "$rpm" ] || { echo "modulemd: built rpm is not a regular file: $rpm" >&2; exit 1; }
   rec=$(rpm -qp --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}' "$rpm") || exit 1
   license=$(rpm -qp --queryformat '%{LICENSE}' "$rpm") || exit 1
   name=${rec%%|*}; rest=${rec#*|}
@@ -1643,6 +1656,83 @@ data:
             Some(3)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The stamp script fails closed on an artifact tree it
+    // cannot fully read: a missing RPMS/SRPMS directory, a
+    // symlinked rpm, or no built rpms at all refuses naming
+    // the shape instead of stamping a document with the
+    // unread artifacts silently dropped.
+    #[cfg(unix)]
+    #[test]
+    fn stamp_script_refuses_unreadable_artifact_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn run(case: &str, setup: impl Fn(&std::path::Path)) -> (bool, String) {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-modulemd-stamp-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let topdir = dir.join("topdir");
+            std::fs::create_dir_all(topdir.join("RPMS/x86_64")).unwrap();
+            std::fs::create_dir_all(topdir.join("SRPMS")).unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm"), b"rpm").unwrap();
+            std::fs::write(topdir.join("SRPMS/demo-1-1.src.rpm"), b"rpm").unwrap();
+            setup(&topdir);
+            let stub = dir.join("bin/rpm");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let template = render_template(SIDECAR, "demo", None).unwrap();
+            let template_path = dir.join("template.yaml");
+            std::fs::write(&template_path, &template).unwrap();
+            let out = topdir.join("OTHER/_modulemd.yaml");
+            let path = format!(
+                "{}:{}",
+                dir.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    MODULEMD_STAMP_SCRIPT,
+                    "buildcrab-modulemd",
+                    topdir.to_str().unwrap(),
+                    template_path.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                ])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let _ = std::fs::remove_dir_all(&dir);
+            (output.status.success(), stderr)
+        }
+
+        let (ok, stderr) = run("intact", |_| {});
+        assert!(ok, "intact tree stamps: {stderr}");
+        let (ok, stderr) = run("missing-srpms", |topdir| {
+            std::fs::remove_dir_all(topdir.join("SRPMS")).unwrap();
+        });
+        assert!(!ok && stderr.contains("SRPMS"), "missing SRPMS: {stderr}");
+        let (ok, stderr) = run("symlinked-rpm", |topdir| {
+            std::os::unix::fs::symlink(
+                topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm"),
+                topdir.join("RPMS/x86_64/demo-link-1-1.x86_64.rpm"),
+            )
+            .unwrap();
+        });
+        assert!(!ok && stderr.contains("symlink"), "symlinked rpm: {stderr}");
+        let (ok, stderr) = run("empty-tree", |topdir| {
+            std::fs::remove_file(topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm")).unwrap();
+            std::fs::remove_file(topdir.join("SRPMS/demo-1-1.src.rpm")).unwrap();
+        });
+        assert!(!ok && stderr.contains("no built rpms"), "empty: {stderr}");
     }
 
     #[test]

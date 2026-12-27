@@ -446,7 +446,11 @@ evidence and diff); and the log stage-marker sequence
 finished/failed). The scheduler release incarnation
 (counter and bcnt) is scheduler state: each arm's fresh
 fixture project resets the counter for the same srcmd5,
-while bcnt depends on settle dispatch. Binary identity,
+while bcnt depends on settle dispatch, so the counter,
+the srcmd5, and the `_buildenv` bdep closure compare
+exact across arms and only the bcnt drops -- a differing
+counter is a retained fixture project, a differing
+srcmd5 or closure is fixture drift. Binary identity,
 Wrote markers, and the
 modelled meta fields carrying the incarnation compare
 normalized, the SRPM spec digest drops and its size

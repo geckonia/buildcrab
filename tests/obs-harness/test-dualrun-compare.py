@@ -1087,8 +1087,10 @@ def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
     return overrides
 
 
-# Sequential arms on one instance: the scheduler incarnation
-# increments between stock and engine, the SRPM spec carries
+# Sequential arms on one instance, each provisioning a
+# fresh fixture project: the scheduler counter resets to
+# the same value for the same srcmd5, only the build count
+# can differ with settle dispatch, the SRPM spec carries
 # the stamped release, and the worker download statistics
 # reflect cache state. None of that is engine behaviour; the
 # deep evidence (meta, payload) still compares paired by
@@ -1096,7 +1098,7 @@ def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
 run_case(
     "incarnation-clean",
     incarnation_overrides(
-        10,
+        1, bcnt=2,
         spec_digest="b" * 64,
         statistics=STATISTICS_REAL.replace(
             "    <size unit=\"k\">182834</size>\n"
@@ -1120,18 +1122,54 @@ run_case(
     "rpm meta differs",
     stock_overrides=incarnation_overrides(1),
 )
-# The build count is scheduler state too: on a fresh
-# instance the stock arm's provision dispatch settles at
-# 2.1 and its baseline rebuild lands at 2.2, while the
-# engine arm's re-upload of the same srcmd5 dispatches no
-# settle build and its baseline lands at 4.1. Neither bcnt
-# is engine behaviour; each arm's release stays pinned to
-# its _buildenv below.
+# The build count is scheduler state: the stock arm's
+# provision dispatch settles and its baseline rebuild lands
+# at 2.2, while the engine arm's fresh fixture dispatches
+# no settle build and its baseline lands at 2.1. Neither
+# bcnt is engine behaviour; each arm's release stays pinned
+# to its _buildenv below, and the counter both arms reset
+# to is the same.
 run_case(
     "incarnation-bcnt-clean",
-    incarnation_overrides(4, bcnt=1),
+    incarnation_overrides(2, bcnt=1),
     True,
     stock_overrides=incarnation_overrides(2, bcnt=2),
+)
+# A differing counter is a retained fixture project (the
+# #164 root cause): the arms did not build the same source
+# revision, however clean the normalized evidence pairs.
+run_case(
+    "incarnation-counter-differs",
+    incarnation_overrides(2),
+    False,
+    "counter differs",
+    stock_overrides=incarnation_overrides(1),
+)
+# A differing srcmd5 is fixture drift: the arms built
+# different sources, never parity.
+_srcmd5 = incarnation_overrides(1)
+_srcmd5["buildenv"] = _srcmd5["buildenv"].replace(
+    "<srcmd5>" + "b" * 32 + "</srcmd5>",
+    "<srcmd5>" + "e" * 32 + "</srcmd5>",
+)
+run_case(
+    "buildenv-srcmd5-differs",
+    _srcmd5,
+    False,
+    "srcmd5 differs",
+    stock_overrides=incarnation_overrides(1),
+)
+# A differing bdep closure is fixture drift the same way:
+# the arms resolved different build inputs.
+_bdep = incarnation_overrides(1)
+_bdep["buildenv"] = _bdep["buildenv"].replace(
+    'version="5.3.20"', 'version="5.3.21"')
+run_case(
+    "buildenv-bdep-closure-differs",
+    _bdep,
+    False,
+    "bdep closure differs",
+    stock_overrides=incarnation_overrides(1),
 )
 # The incarnation is scheduler-assigned: binaries whose
 # release disagrees with the _buildenv release diff.
@@ -5379,7 +5417,7 @@ try:
             snap_dir = tmp / f"bdep-release-{backend}-{label}"
             (snap_dir / "files").mkdir(parents=True)
             (snap_dir / "files" / "_buildenv").write_text(text)
-            problems, stamp = (
+            problems, stamp, _identity = (
                 compare_mod.buildenv_problems_and_stamp(
                     {"dir": snap_dir,
                      "binaries": ["_buildenv"]},
@@ -5614,13 +5652,13 @@ try:
         stock = stamped_snapshot(
             tmp / f"{fmt}-stamp-stock", fmt, "2.2")
         engine = stamped_snapshot(
-            tmp / f"{fmt}-stamp-engine", fmt, "4.1")
+            tmp / f"{fmt}-stamp-engine", fmt, "2.1")
         _package, diffs = compare_mod.compare(
             stock, engine, backend=fmt)
         assert not diffs, (fmt, diffs)
         wrong = stamped_snapshot(
             tmp / f"{fmt}-stamp-wrong", fmt, "9.9",
-            buildenv_stamp="4.1")
+            buildenv_stamp="2.1")
         _package, diffs = compare_mod.compare(
             stock, wrong, backend=fmt)
         assert any(
@@ -5705,7 +5743,7 @@ try:
     # diffs as identity, deb Version likewise.
     stock = stamped_snapshot(tmp / "arch-meta-stamp-stock", "arch", "2.2")
     engine = stamped_snapshot(
-        tmp / "arch-meta-stamp-engine", "arch", "4.1")
+        tmp / "arch-meta-stamp-engine", "arch", "2.1")
     meta_path = next((engine / "arch").glob("*.meta"))
     meta_path.write_text(frame_arch(
         FORMAT_CASES["arch"][1].format(size=9).replace(
@@ -8720,7 +8758,7 @@ try:
         tmp / "transform-stock", "6.2",
         "Sat, 26 Dec 2026 14:20:19 +0000", "a" * 64)
     engine = transform_snapshot(
-        tmp / "transform-engine", "7.3",
+        tmp / "transform-engine", "6.3",
         "Sun, 27 Dec 2026 09:00:00 +0000", "b" * 64)
     _package, diffs = compare_mod.compare(
         stock, engine, backend="deb")
@@ -8728,12 +8766,12 @@ try:
     # A bookkeeping stamp the _buildenv does not assign
     # diffs, however the rest pairs.
     wrong_dsc = "buildcrab-hello_1.0-2+9.9.dsc"
-    (engine / "files" / "buildcrab-hello_1.0-2+7.3.dsc").rename(
+    (engine / "files" / "buildcrab-hello_1.0-2+6.3.dsc").rename(
         engine / "files" / wrong_dsc)
     for listing in ("binaries.txt", "binaries.tsv"):
         listing_path = engine / listing
         listing_path.write_text(listing_path.read_text().replace(
-            "buildcrab-hello_1.0-2+7.3.dsc", wrong_dsc))
+            "buildcrab-hello_1.0-2+6.3.dsc", wrong_dsc))
     _package, diffs = compare_mod.compare(
         stock, engine, backend="deb")
     assert diffs and any(

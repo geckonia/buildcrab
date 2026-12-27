@@ -62,12 +62,14 @@
 //! exported beside the source root before the build: each
 //! tarball gzips to the artifact directory, or recreates
 //! through its pristine-tar delta when one is present, and
-//! the directory leaves the tree. Stock source siblings
-//! that change the build without a modelled form (a
-//! `baselibs-deb.conf` generation shape beside either form,
-//! a control-form `build.script` stock misses after moving
-//! the source tree) refuse naming the file instead of being
-//! silently ignored.
+//! the directory leaves the tree. A `baselibs-deb.conf`
+//! beside either form forces baselibs in stock: where no
+//! named output has a target it is the no-op stock makes of
+//! it, and a named `32bit`/`64bit` target generates the
+//! renamed package after the build, as stock `mkbaselibs`
+//! does for debs. A control-form `build.script`, which
+//! stock misses after moving the source tree, refuses
+//! naming the file instead of being silently ignored.
 //! Provider-owns-root delegates to `sbuild
 //! --chroot-mode=unshare` instead: sbuild creates the chroot
 //! from its tarball, resolves build dependencies from the
@@ -76,8 +78,8 @@
 //! rewrites an extracted changelog engine-side), a
 //! `build.script`, a `debian.control` /
 //! `debian.changelog` overlay, a `debian.obscpio` overlay,
-//! and a `build.origtar` export refuse in that mode, as
-//! sbuild honours none of them.
+//! a `build.origtar` export, and baselibs generation refuse
+//! in that mode, as sbuild honours none of them.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -1043,6 +1045,7 @@ struct SourceSiblings {
     overlays: Vec<String>,
     obscpio: Option<Vec<ObscpioEntry>>,
     origtar: Vec<OrigtarEntry>,
+    baselibs: Option<BaselibsConfig>,
 }
 
 /// One judged control-form `build.origtar` export: the
@@ -1316,6 +1319,314 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
     Ok(entries)
 }
 
+/// A parsed `baselibs-deb.conf`: the packages it names, the
+/// targets it declares, and the generation-shaping
+/// directives it carries, each with the package section it
+/// sits in (`None` before any package section, or in a regex
+/// section, where it can apply to any named package).
+#[derive(Debug, Default)]
+struct BaselibsConfig {
+    named: Vec<BaselibsNamed>,
+    blocked: Vec<BaselibsNamed>,
+    targets: Vec<(Option<String>, String, String)>,
+    shaping: Vec<(Option<String>, String)>,
+}
+
+/// One `baselibs-deb.conf` package naming (or `block!`),
+/// narrowed by the `arch` / `targettype` / `targetarch`
+/// prefixes stock strips in that order.
+#[derive(Debug, Clone)]
+struct BaselibsNamed {
+    name: String,
+    arch: Option<String>,
+    targettype: Option<String>,
+    targetarch: Option<String>,
+}
+
+impl BaselibsNamed {
+    fn matches(&self, name: &str, arch: &str, targetarch: &str, targettype: &str) -> bool {
+        self.name == name
+            && self.arch.as_deref().is_none_or(|value| value == arch)
+            && self
+                .targettype
+                .as_deref()
+                .is_none_or(|value| value == targettype)
+            && self
+                .targetarch
+                .as_deref()
+                .is_none_or(|value| value == targetarch)
+    }
+}
+
+/// One baselibs generation the plan runs: the built package
+/// and architecture, and the target package stock
+/// `mkbaselibs` writes beside it.
+#[derive(Debug, Clone)]
+struct BaselibsPair {
+    package: String,
+    arch: String,
+    targetarch: String,
+    targettype: String,
+}
+
+/// Parse a `baselibs-deb.conf` in the shape stock
+/// `mkbaselibs` reads: blank and comment lines, `arch <arch>
+/// targets <target>...` declarations, package namings (bare
+/// or `package <name>`, narrowed by prefixes), `block!`, and
+/// section directives. Directives the deb generation ignores
+/// (payload filters, `extension`, `configdir`, `targetname`,
+/// `legacyversion`, `autoreqprov`) parse and drop, as stock
+/// drops them for debs; generation-shaping directives
+/// (relations, maintainer scripts, `prefix`) are recorded
+/// for the judge. A line stock cannot read refuses naming
+/// it, as stock dies on it.
+fn parse_baselibs_config(text: &str, what: &str) -> Result<BaselibsConfig, BackendError> {
+    let mut config = BaselibsConfig::default();
+    let mut section: Option<String> = None;
+    let mut regex_section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // Target declarations: `arch <arch> targets ...` or
+        // a bare `targets ...` applying to every arch.
+        let target_decl = match tokens.as_slice() {
+            ["arch", arch, "targets", rest @ ..] if !rest.is_empty() => {
+                Some((Some((*arch).to_owned()), rest))
+            }
+            ["targets", rest @ ..] if !rest.is_empty() => Some((None, rest)),
+            _ => None,
+        };
+        if let Some((arch, rest)) = target_decl {
+            for target in rest {
+                let (targetarch, targettype) = match target.split_once(':') {
+                    Some((targetarch, targettype)) => (targetarch, targettype),
+                    None => (*target, ""),
+                };
+                if targetarch.is_empty() {
+                    return Err(BackendError::Unsupported(format!(
+                        "{what}: baselibs-deb.conf target {} is not modelled; targets are <arch>:<type>",
+                        named_value(target)
+                    )));
+                }
+                config
+                    .targets
+                    .push((arch.clone(), targetarch.to_owned(), targettype.to_owned()));
+            }
+            continue;
+        }
+        // Prefixes, stripped once each in stock order.
+        let mut rest = tokens.as_slice();
+        let mut prefixes: [Option<String>; 3] = [None, None, None];
+        for (index, keyword) in ["arch", "targettype", "targetarch"].iter().enumerate() {
+            if rest.len() > 2 && rest[0] == *keyword {
+                prefixes[index] = Some(rest[1].to_owned());
+                rest = &rest[2..];
+            }
+        }
+        let [arch, targettype, targetarch] = prefixes;
+        let named = |name: &str| BaselibsNamed {
+            name: name.to_owned(),
+            arch: arch.clone(),
+            targettype: targettype.clone(),
+            targetarch: targetarch.clone(),
+        };
+        match rest {
+            ["package", name] | [name] if valid_package_name(name) => {
+                config.named.push(named(name));
+                section = Some((*name).to_owned());
+                regex_section = false;
+            }
+            ["package", name] if name.starts_with('/') && name.ends_with('/') => {
+                section = None;
+                regex_section = true;
+            }
+            ["block!"] => {
+                if regex_section {
+                    config.shaping.push((None, "block!".into()));
+                } else if let Some(name) = &section {
+                    config.blocked.push(named(name));
+                } else {
+                    config.shaping.push((None, "block!".into()));
+                }
+            }
+            [keyword, ..]
+                if matches!(
+                    *keyword,
+                    "requires"
+                        | "provides"
+                        | "prereq"
+                        | "obsoletes"
+                        | "conflicts"
+                        | "recommends"
+                        | "supplements"
+                        | "suggests"
+                        | "pre"
+                        | "prein"
+                        | "post"
+                        | "postin"
+                        | "preun"
+                        | "postun"
+                        | "prefix"
+                ) =>
+            {
+                config.shaping.push((
+                    if regex_section { None } else { section.clone() },
+                    (*keyword).to_owned(),
+                ));
+            }
+            [keyword, ..]
+                if matches!(
+                    *keyword,
+                    "baselib"
+                        | "config"
+                        | "extension"
+                        | "configdir"
+                        | "targetname"
+                        | "legacyversion"
+                        | "autoreqprov"
+                ) =>
+            {
+                // The deb generation ignores these, as stock
+                // does: payload filters never filter a deb.
+            }
+            [first, ..] if first.starts_with(['+', '-', '"']) => {
+                // A payload filter line; ignored for debs.
+            }
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: baselibs-deb.conf line {} is not modelled; stock mkbaselibs cannot read it either",
+                    named_value(line)
+                )));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Judge a parsed `baselibs-deb.conf` against the declared
+/// outputs (name and `.deb` architecture each): the
+/// generations stock runs after the build. Stock forces
+/// baselibs when the file is present, then `mkbaselibs`
+/// generates only for a named built package whose
+/// architecture has a target, from the global deb config
+/// plus the targets the local config declares. Where no
+/// named output has a target the file is the no-op stock
+/// makes of it. The modelled generation is the narrow
+/// core: a `32bit` or `64bit` target with no local
+/// generation-shaping directive in scope; the global
+/// config's own shaping (the `-devel` dependency, the
+/// non-`-devel` postinst) is modelled in the step. An `x86`
+/// target, a shaping directive, and a generated name
+/// colliding with a declared output refuse naming the
+/// construct instead of generating a different package.
+fn baselibs_pairs(
+    config: Option<&BaselibsConfig>,
+    outputs: &[(String, String)],
+    what: &str,
+) -> Result<Vec<BaselibsPair>, BackendError> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    // The stock global deb config targets, keyed by the
+    // built package architecture.
+    const GLOBAL: &[(&str, &str, &str)] = &[
+        ("i586", "x86_64", "32bit"),
+        ("i586", "ia64", "x86"),
+        ("i686", "x86_64", "32bit"),
+        ("i686", "ia64", "x86"),
+        ("s390", "s390x", "32bit"),
+        ("ppc", "ppc64", "32bit"),
+        ("ppc64", "ppc", "64bit"),
+    ];
+    let mut pairs: Vec<BaselibsPair> = Vec::new();
+    for (name, arch) in outputs {
+        let mut targets: Vec<(String, String)> = GLOBAL
+            .iter()
+            .filter(|(source, _, _)| source == arch)
+            .map(|(_, targetarch, targettype)| ((*targetarch).to_owned(), (*targettype).to_owned()))
+            .collect();
+        for (declared_arch, targetarch, targettype) in &config.targets {
+            if declared_arch.as_deref().is_none_or(|value| value == arch)
+                && !targets.iter().any(|(seen_arch, seen_type)| {
+                    seen_arch == targetarch && seen_type == targettype
+                })
+            {
+                targets.push((targetarch.clone(), targettype.clone()));
+            }
+        }
+        for (targetarch, targettype) in targets {
+            if !config
+                .named
+                .iter()
+                .any(|named| named.matches(name, arch, &targetarch, &targettype))
+            {
+                continue;
+            }
+            if config
+                .blocked
+                .iter()
+                .any(|blocked| blocked.matches(name, arch, &targetarch, &targettype))
+            {
+                continue;
+            }
+            if !matches!(targettype.as_str(), "32bit" | "64bit") {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: baselibs-deb.conf generation for {name} ({arch}) to {targetarch}:{targettype} is not modelled; only 32bit and 64bit targets generate"
+                )));
+            }
+            if let Some((_, directive)) = config
+                .shaping
+                .iter()
+                .find(|(section, _)| section.as_deref().is_none_or(|value| value == name))
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: baselibs-deb.conf {directive} directive shaping {name} generation is not modelled"
+                )));
+            }
+            let generated = format!("{name}-{targettype}");
+            if outputs.iter().any(|(output, _)| output == &generated)
+                || pairs
+                    .iter()
+                    .any(|pair| format!("{}-{}", pair.package, pair.targettype) == generated)
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: baselibs-deb.conf generated package {generated} collides with a declared output"
+                )));
+            }
+            pairs.push(BaselibsPair {
+                package: name.clone(),
+                arch: arch.clone(),
+                targetarch,
+                targettype,
+            });
+        }
+    }
+    Ok(pairs)
+}
+
+/// Judge baselibs generation for the declared outputs and
+/// append the generated packages to the declaration, as
+/// stock creates them beside the built packages.
+fn baselibs_outputs(
+    config: Option<&BaselibsConfig>,
+    outputs: &mut Vec<Output>,
+    arches: &[(String, String)],
+    what: &str,
+) -> Result<Vec<BaselibsPair>, BackendError> {
+    let pairs = baselibs_pairs(config, arches, what)?;
+    for pair in &pairs {
+        outputs.push(Output {
+            name: format!("{}-{}", pair.package, pair.targettype),
+            kind: "deb".into(),
+            name_is_placeholder: false,
+        });
+    }
+    Ok(pairs)
+}
+
 /// Judge a control-form `build.origtar` directory: stock
 /// exports every `*.tar` in it beside the source root,
 /// recreating through a `<tar>*.delta` pristine-tar delta
@@ -1534,10 +1845,11 @@ fn check_source_siblings(
                 )));
             }
             b"baselibs-deb.conf" => {
-                return Err(BackendError::Unsupported(format!(
-                    "{what}: sibling {} is not modelled; it forces baselibs generation in stock builds",
-                    named_value(&String::from_utf8_lossy(&bytes))
-                )));
+                regular(&entry)?;
+                let text = std::fs::read_to_string(entry.path()).map_err(|error| {
+                    BackendError::InvalidRecipe(format!("cannot read baselibs-deb.conf: {error}"))
+                })?;
+                siblings.baselibs = Some(parse_baselibs_config(&text, what)?);
             }
             b"build.origtar" if control_form => {
                 siblings.origtar = judge_origtar(&entry.path(), what)?;
@@ -1562,6 +1874,7 @@ struct DscDeclared {
     include_binaries: bool,
     obscpio: Option<Vec<ObscpioEntry>>,
     transform: Option<Debtransform>,
+    baselibs: Vec<BaselibsPair>,
 }
 
 /// A parsed `debian/control` (or sibling `debian.control`):
@@ -2225,7 +2538,7 @@ fn declare_transform(
     // else `Binary` + `Architecture` (per-package
     // architectures unknown, so no invented `.deb` names).
     let mut deps = build_dependencies(paragraph, ".dsc")?;
-    let (outputs, output_arches, control_names, control_aggregate) = if overlays
+    let (mut outputs, output_arches, control_names, control_aggregate) = if overlays
         .iter()
         .any(|name| name == "debian.control")
     {
@@ -2551,6 +2864,49 @@ fn declare_transform(
             source: InputSource::File(parent.join("build.script")),
         });
     }
+    // Baselibs generation judges against the outputs whose
+    // architecture declaration knows; a named output with an
+    // unknown architecture and a target for the request
+    // architecture could generate or not depending on its
+    // real architecture, so it refuses naming the package.
+    let baselibs = if stock_siblings.baselibs.is_some() {
+        inputs.push(Input {
+            name: "baselibs-deb.conf".into(),
+            source: InputSource::File(parent.join("baselibs-deb.conf")),
+        });
+        let known: Vec<(String, String)> = outputs
+            .iter()
+            .zip(&output_arches)
+            .filter_map(|(output, arch)| arch.clone().map(|arch| (output.name.clone(), arch)))
+            .collect();
+        let pairs = baselibs_outputs(
+            stock_siblings.baselibs.as_ref(),
+            &mut outputs,
+            &known,
+            ".dsc",
+        )?;
+        if let Some(config) = &stock_siblings.baselibs {
+            for (output, arch) in outputs.iter().zip(&output_arches) {
+                if arch.is_none()
+                    && config.named.iter().any(|named| named.name == output.name)
+                    && !baselibs_pairs(
+                        Some(config),
+                        &[(output.name.clone(), dpkg_arch(request.arch()).to_owned())],
+                        ".dsc",
+                    )?
+                    .is_empty()
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: baselibs-deb.conf generation for {} is not modelled; its architecture is not declared, so whether stock generates is unknown",
+                        output.name
+                    )));
+                }
+            }
+        }
+        pairs
+    } else {
+        Vec::new()
+    };
 
     Ok(DscDeclared {
         declaration: Declaration {
@@ -2574,6 +2930,7 @@ fn declare_transform(
             generated_changelog,
             generated_series,
         }),
+        baselibs,
     })
 }
 
@@ -3254,7 +3611,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     };
     let deps = build_dependencies(&paragraph, ".dsc")?;
     let DscPackages {
-        outputs,
+        mut outputs,
         output_arches,
         names: package_names,
         aggregate_architectures,
@@ -3338,6 +3695,11 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             source: InputSource::File(parent.join("debian.obscpio")),
         });
     }
+    let baselibs_arches: Vec<(String, String)> = outputs
+        .iter()
+        .map(|output| output.name.clone())
+        .zip(output_arches.iter().cloned())
+        .collect();
     // The release stamp is recipe opt-in, as stock: only
     // `OBS-DCH-RELEASE: 1` stamps, and a tag that cannot be
     // honoured refuses instead of building unstamped. An
@@ -3405,6 +3767,20 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             )));
         }
     };
+    let baselibs = if siblings.baselibs.is_some() {
+        inputs.push(Input {
+            name: "baselibs-deb.conf".into(),
+            source: InputSource::File(parent.join("baselibs-deb.conf")),
+        });
+        baselibs_outputs(
+            siblings.baselibs.as_ref(),
+            &mut outputs,
+            &baselibs_arches,
+            ".dsc",
+        )?
+    } else {
+        Vec::new()
+    };
     Ok(DscDeclared {
         declaration: Declaration {
             inputs,
@@ -3416,12 +3792,21 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         include_binaries,
         obscpio: siblings.obscpio,
         transform: None,
+        baselibs,
     })
 }
 
 fn declare_control(
     request: &BuildRequest,
-) -> Result<(Declaration, Vec<String>, Vec<OrigtarEntry>), BackendError> {
+) -> Result<
+    (
+        Declaration,
+        Vec<String>,
+        Vec<OrigtarEntry>,
+        Vec<BaselibsPair>,
+    ),
+    BackendError,
+> {
     validate_request(request)?;
     // The control form carries no stamp opt-in: a scheduler
     // release counter is accepted and the recipe version
@@ -3475,14 +3860,35 @@ fn declare_control(
             });
         }
     }
+    let mut outputs = control.outputs;
+    let baselibs = if siblings.baselibs.is_some() {
+        inputs.push(Input {
+            name: "baselibs-deb.conf".into(),
+            source: InputSource::File(root.join("baselibs-deb.conf")),
+        });
+        let arches: Vec<(String, String)> = outputs
+            .iter()
+            .map(|output| output.name.clone())
+            .zip(control.output_arches.iter().cloned())
+            .collect();
+        baselibs_outputs(
+            siblings.baselibs.as_ref(),
+            &mut outputs,
+            &arches,
+            "debian/control",
+        )?
+    } else {
+        Vec::new()
+    };
     Ok((
         Declaration {
             inputs,
             dependencies: finish_dependencies(control.deps),
-            outputs: control.outputs,
+            outputs,
         },
         siblings.overlays,
         siblings.origtar,
+        baselibs,
     ))
 }
 
@@ -3842,6 +4248,88 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
     .with_workdir(workdir(extracted)?))
 }
 
+/// The baselibs generation step: for each judged pair,
+/// repackage the built `.deb` in the artifact directory as
+/// stock `mkbaselibs` does for debs — payload unchanged, the
+/// control package renamed `<name>-<targettype>`, the
+/// architecture forced to the target, relation fields reset
+/// (the global config's `-devel` dependency on the base
+/// package at the same version is the one relation kept),
+/// maintainer scripts and conffiles dropped, and the global
+/// config's postinst written for non-`-devel` packages. The
+/// built `.deb` is the single `<package>_*_<arch>.deb`
+/// beside the source; zero or several refuse naming the
+/// package, as does an export name already present. Values
+/// travel as positional parameters, package/arch/targetarch/
+/// targettype quadruples, never interpolated.
+fn baselibs_step(pairs: &[BaselibsPair], artifact_dir: &Path) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"baselibs-deb generation: $1\" >&2; exit 1; }; \
+        command -v dpkg-deb >/dev/null 2>&1 \
+        || fail 'dpkg-deb is not installed in the build root'; \
+        while [ $# -ge 4 ]; do \
+        package=$1; arch=$2; targetarch=$3; targettype=$4; shift 4; \
+        count=0; deb=; \
+        for candidate in \"${package}\"_*\"_${arch}.deb\"; do \
+        [ -f \"$candidate\" ] || continue; \
+        count=$((count + 1)); deb=$candidate; done; \
+        [ \"$count\" -eq 1 ] \
+        || fail \"expected exactly one ${package} .deb for $arch, found $count\"; \
+        version=$(dpkg-deb -f \"$deb\" Version) \
+        || fail \"cannot read the version of $deb\"; \
+        case $version in *[!A-Za-z0-9.+~:-]*) \
+        fail \"version of $deb is not a Debian version\" ;; esac; \
+        output=\"${package}-${targettype}_${version}_${targetarch}.deb\"; \
+        test ! -e \"$output\" || fail \"$output already exists\"; \
+        test ! -L \"$output\" || fail \"$output is a symlink\"; \
+        tmp=$(mktemp -d \"./.buildcrab-baselibs.XXXXXX\") \
+        || fail 'cannot create a temporary directory'; \
+        dpkg-deb -R \"$deb\" \"$tmp/root\" \
+        || { rm -rf \"$tmp\"; fail \"cannot unpack $deb\"; }; \
+        awk -v package=\"$package\" -v targettype=\"$targettype\" \
+        -v targetarch=\"$targetarch\" -v version=\"$version\" ' \
+        BEGIN { drop = 0 } \
+        /^[^ ]/ { \
+        field = $0; sub(/:.*/, \"\", field); \
+        drop = (field == \"Depends\" || field == \"Pre-Depends\" || \
+        field == \"Provides\" || field == \"Recommends\" || \
+        field == \"Suggests\" || field == \"Replaces\" || \
+        field == \"Conflicts\" || field == \"Enhances\"); \
+        if (field == \"Package\") { \
+        print \"Package: \" package \"-\" targettype; next } \
+        if (field == \"Architecture\") { \
+        print \"Architecture: \" targetarch; next } } \
+        !drop { print } \
+        END { if (package ~ /-devel$/) \
+        print \"Depends: \" package \" = \" version }' \
+        \"$tmp/root/DEBIAN/control\" > \"$tmp/control\" \
+        || { rm -rf \"$tmp\"; fail \"cannot rewrite the control of $deb\"; }; \
+        mv \"$tmp/control\" \"$tmp/root/DEBIAN/control\"; \
+        rm -f \"$tmp/root/DEBIAN/conffiles\" \"$tmp/root/DEBIAN/postinst\" \
+        \"$tmp/root/DEBIAN/postrm\" \"$tmp/root/DEBIAN/preinst\" \
+        \"$tmp/root/DEBIAN/prerm\" \"$tmp/root/DEBIAN/md5sums\"; \
+        case $package in *-devel) ;; *) \
+        printf '#!/bin/sh\\n' > \"$tmp/root/DEBIAN/postinst\"; \
+        chmod 755 \"$tmp/root/DEBIAN/postinst\" ;; esac; \
+        dpkg-deb --build \"$tmp/root\" \"$output\" >/dev/null \
+        || { rm -rf \"$tmp\"; fail \"cannot build $output\"; }; \
+        rm -rf \"$tmp\"; \
+        test -f \"$output\" || fail \"$output was not generated\"; \
+        done";
+    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-baselibs".into()];
+    for pair in pairs {
+        args.push(pair.package.clone());
+        args.push(pair.arch.clone());
+        args.push(pair.targetarch.clone());
+        args.push(pair.targettype.clone());
+    }
+    let mut step = Step::build("deb-baselibs", BuildCommand::new("/bin/sh", args)?);
+    if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
+        step = step.with_workdir(workdir(artifact_dir)?);
+    }
+    Ok(step)
+}
+
 /// The post-build lintian step, as stock build-recipe-dsc
 /// runs it: after a successful build, `lintian -i` over the
 /// `.changes` file beside the source, and a lintian failure
@@ -3966,27 +4454,38 @@ fn provider_sbuild_plan(
     let dist = sbuild_dist(request)?;
     let packages = provider_local_packages(request, "deb", Some("--extra-package"))?;
     let form = recipe_form(request)?;
-    let (declaration, stamp, build_script, overlays, obscpio, transform, origtar) = match form {
-        RecipeForm::Control => {
-            let (declaration, overlays, origtar) = declare_control(request)?;
-            (declaration, None, false, overlays, false, false, origtar)
-        }
-        RecipeForm::Dsc => {
-            let declared = declare_dsc(request)?;
-            // A quilt DEBTRANSFORM-FILES only adds
-            // --include-binaries to the source rebuild;
-            // sbuild runs --no-source, so nothing is dropped.
-            (
-                declared.declaration,
-                declared.stamp,
-                declared.build_script,
-                Vec::new(),
-                declared.obscpio.is_some(),
-                declared.transform.is_some(),
-                Vec::new(),
-            )
-        }
-    };
+    let (declaration, stamp, build_script, overlays, obscpio, transform, origtar, baselibs) =
+        match form {
+            RecipeForm::Control => {
+                let (declaration, overlays, origtar, baselibs) = declare_control(request)?;
+                (
+                    declaration,
+                    None,
+                    false,
+                    overlays,
+                    false,
+                    false,
+                    origtar,
+                    baselibs,
+                )
+            }
+            RecipeForm::Dsc => {
+                let declared = declare_dsc(request)?;
+                // A quilt DEBTRANSFORM-FILES only adds
+                // --include-binaries to the source rebuild;
+                // sbuild runs --no-source, so nothing is dropped.
+                (
+                    declared.declaration,
+                    declared.stamp,
+                    declared.build_script,
+                    Vec::new(),
+                    declared.obscpio.is_some(),
+                    declared.transform.is_some(),
+                    Vec::new(),
+                    declared.baselibs,
+                )
+            }
+        };
     if request.source_date_epoch().is_some() {
         return Err(BackendError::Unsupported(
             "deb source_date_epoch cannot be honoured in \
@@ -4033,6 +4532,15 @@ fn provider_sbuild_plan(
             "deb debian.obscpio overlay cannot be honoured in \
              provider-owns-root mode: stock unpacks it over debian/ \
              before the build and sbuild has no equivalent option"
+                .into(),
+        ));
+    }
+    if !baselibs.is_empty() {
+        return Err(BackendError::Unsupported(
+            "deb baselibs-deb.conf generation cannot be honoured in \
+             provider-owns-root mode: stock generates the baselibs \
+             packages after the build and sbuild has no equivalent \
+             option"
                 .into(),
         ));
     }
@@ -4164,7 +4672,9 @@ impl RecipeBackend for DebBackend {
         validate_request(request)?;
         super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
-            RecipeForm::Control => declare_control(request).map(|(declaration, _, _)| declaration),
+            RecipeForm::Control => {
+                declare_control(request).map(|(declaration, _, _, _)| declaration)
+            }
             RecipeForm::Dsc => declare_dsc(request).map(|declared| declared.declaration),
         }?;
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
@@ -4249,9 +4759,10 @@ impl RecipeBackend for DebBackend {
             obscpio,
             transform,
             origtar,
+            baselibs,
         ) = match form {
             RecipeForm::Control => {
-                let (declaration, overlays, origtar) = declare_control(request)?;
+                let (declaration, overlays, origtar, baselibs) = declare_control(request)?;
                 (
                     declaration,
                     None,
@@ -4261,6 +4772,7 @@ impl RecipeBackend for DebBackend {
                     None,
                     None,
                     origtar,
+                    baselibs,
                 )
             }
             RecipeForm::Dsc => {
@@ -4274,6 +4786,7 @@ impl RecipeBackend for DebBackend {
                     declared.obscpio,
                     declared.transform,
                     Vec::new(),
+                    declared.baselibs,
                 )
             }
         };
@@ -4625,6 +5138,13 @@ impl RecipeBackend for DebBackend {
             };
             build_steps.push(lintian_step(&artifact_dir, exact_changes)?);
         }
+        // Baselibs generation after the build and lintian,
+        // as stock creates the packages after the recipe
+        // build: each generated .deb lands beside the built
+        // packages in the artifact directory.
+        if !baselibs.is_empty() {
+            build_steps.push(baselibs_step(&baselibs, &artifact_dir)?);
+        }
         // A stamped build declares its artifact names
         // exactly, stamped version and all, and requires the
         // rebuilt .dsc, .changes, and source tarball -sa
@@ -4632,7 +5152,7 @@ impl RecipeBackend for DebBackend {
         // collection instead of misfiling. The tarball
         // compression is dpkg-source's choice, so its name
         // stays a glob over the stamped prefix.
-        let artifact_specs = if let Some(transform) = &transform {
+        let mut artifact_specs = if let Some(transform) = &transform {
             // A transformed build declares the generated
             // source package and .changes exactly; .deb names
             // are exact where declaration knows each output
@@ -4754,6 +5274,16 @@ impl RecipeBackend for DebBackend {
                 }
             }
         };
+        for pair in &baselibs {
+            artifact_specs.push(spec(
+                &artifact_dir,
+                "deb",
+                &format!(
+                    "{}-{}_*_{}.deb",
+                    pair.package, pair.targettype, pair.targetarch
+                ),
+            )?);
+        }
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_config_files(config_files)
@@ -8421,16 +8951,14 @@ mod tests {
 
     #[test]
     fn stock_build_siblings_modelled_and_refused() {
-        // A baselibs-deb.conf forces baselibs in stock
-        // builds beside either recipe form and refuses
-        // naming it; a build.origtar that is not a directory
-        // refuses naming it (the directory form exports, in
-        // the origtar test below). A build.script beside a
+        // A build.origtar that is not a directory refuses
+        // naming it (the directory form exports, in the
+        // origtar test below). A build.script beside a
         // .dsc replaces the build command and is modelled;
         // in the control form, where stock misses it after
         // moving the source tree, it refuses rather than
         // being silently ignored.
-        for sibling in ["build.script", "baselibs-deb.conf", "build.origtar"] {
+        for sibling in ["build.script", "build.origtar"] {
             let (dir, request) =
                 fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
             std::fs::write(dir.join(sibling), "opaque").unwrap();
@@ -8442,12 +8970,17 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
-        let error = dsc_err(DSC, &["hello_1.0.tar.gz", "baselibs-deb.conf"]);
+        // A baselibs-deb.conf stock cannot read refuses
+        // naming the line, beside either form.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(dir.join("baselibs-deb.conf"), "frobnicate the thing\n").unwrap();
+        let error = DebBackend::new().declare(&request).unwrap_err();
         assert!(
             matches!(&error, BackendError::Unsupported(message)
                 if message.contains("baselibs-deb.conf")),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(dir);
         // Stock exports build.origtar only in the control
         // form; beside a .dsc it is ignored, as stock does.
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.origtar"]);
@@ -8489,6 +9022,123 @@ mod tests {
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
         std::fs::create_dir(dir.join("build.script")).unwrap();
         assert!(DebBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn baselibs_deb_conf_noop_generation_and_refusals() {
+        // No target for the built architecture: the file
+        // stock forces baselibs with generates nothing on
+        // amd64, declaration carries it as an input and the
+        // outputs stay the built packages.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(dir.join("baselibs-deb.conf"), "hello\n").unwrap();
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 2);
+        assert!(
+            declaration
+                .inputs
+                .iter()
+                .any(|input| input.name == "baselibs-deb.conf")
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            !plan
+                .build_steps()
+                .iter()
+                .any(|step| step.id == "deb-baselibs")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A declared target for a named package generates:
+        // the generated package joins the outputs, the step
+        // runs after lintian, and its artifact is required.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(
+            dir.join("baselibs-deb.conf"),
+            "arch amd64 targets arm64:64bit\nhello\n",
+        )
+        .unwrap();
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let output_names: Vec<_> = declaration
+            .outputs
+            .iter()
+            .map(|output| output.name.as_str())
+            .collect();
+        assert_eq!(output_names, ["hello", "hello-data", "hello-64bit"]);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps.last().unwrap().id, "deb-baselibs");
+        assert_eq!(steps[steps.len() - 2].id, "lintian");
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            patterns.contains(&"BUILD/hello-64bit_*_arm64.deb"),
+            "{patterns:?}"
+        );
+        // Provider-owns-root refuses generation.
+        assert!(matches!(
+            DebBackend::new().plan(&PlanContext::new(
+                &request,
+                ExecutionMode::ProviderOwnsRoot
+            )),
+            Err(BackendError::Unsupported(message)) if message.contains("baselibs")
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A blocked package generates nothing, as stock.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(
+            dir.join("baselibs-deb.conf"),
+            "arch amd64 targets arm64:64bit\nhello\nblock!\n",
+        )
+        .unwrap();
+        assert_eq!(
+            DebBackend::new().declare(&request).unwrap().outputs.len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Generation shapes outside the narrow core refuse
+        // naming the construct: an x86 target, a shaping
+        // directive in the package section, a generated name
+        // colliding with a declared output.
+        for config in [
+            "arch amd64 targets ia64:x86\nhello\n",
+            "arch amd64 targets arm64:64bit\nhello\nrequires \"libc6\"\n",
+        ] {
+            let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+            std::fs::write(dir.join("baselibs-deb.conf"), config).unwrap();
+            assert!(
+                matches!(
+                    DebBackend::new().declare(&request),
+                    Err(BackendError::Unsupported(_))
+                ),
+                "{config}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A generated name colliding with a declared output
+        // refuses instead of shadowing it.
+        let (dir, request) = fixture(
+            "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n\nPackage: hello-64bit\nArchitecture: amd64\nDescription: hi\n",
+        );
+        std::fs::write(
+            dir.join("baselibs-deb.conf"),
+            "arch amd64 targets arm64:64bit\nhello\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            DebBackend::new().declare(&request),
+            Err(BackendError::Unsupported(message)) if message.contains("collides")
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8536,7 +9186,10 @@ mod tests {
             .iter()
             .map(|spec| spec.pattern())
             .collect();
-        for pattern in ["usr/src/packages/data_1.0.tar.gz", "usr/src/packages/hello_1.0.orig.tar.xz"] {
+        for pattern in [
+            "usr/src/packages/data_1.0.tar.gz",
+            "usr/src/packages/hello_1.0.orig.tar.xz",
+        ] {
             assert!(patterns.contains(&pattern), "{pattern}: {patterns:?}");
         }
         // Provider-owns-root refuses the export: sbuild

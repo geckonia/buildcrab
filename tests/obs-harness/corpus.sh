@@ -5,7 +5,11 @@
 # an arm provisions one corpus and compares another.
 # Sourced, not executed.
 #
-# Backends: rpm, deb, arch, flatpak, and apk.
+# Backends: rpm, deb, arch, flatpak, apk, and kiwi.
+# Kiwi is unclaimed prep evidence: its leg dual-runs
+# against stock and reports differences (the engine
+# refuses the unclaimed entry at init) until a clean
+# full-tier report claims it; no real tier is pinned.
 #
 # Cost shape: the dev loop is fixture validation only
 # (scripts/dev-validate.sh, 5-minute bound); smoke is CI;
@@ -46,7 +50,7 @@
 # backend_status <backend>: echoes ok or unknown.
 backend_status() {
     case "$1" in
-        rpm|deb|arch|flatpak|apk) echo ok ;;
+        rpm|deb|arch|flatpak|apk|kiwi) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -94,7 +98,7 @@ tier_budget_seconds() {
 # shellcheck disable=SC2034
 tier_packages() {
     case "$1:$2" in
-        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke|apk:smoke)
+        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke|apk:smoke|kiwi:smoke)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-failing
@@ -157,7 +161,7 @@ tier_packages() {
                 buildcrab-unresolvable
             )
             ;;
-        arch:full|flatpak:full|apk:full)
+        arch:full|flatpak:full|apk:full|kiwi:full)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-extra
@@ -176,7 +180,7 @@ tier_packages() {
 backend_project() {
     case "$1" in
         rpm) echo "buildcrab:stage2" ;;
-        deb|arch|flatpak|apk) echo "buildcrab:stage2-$1" ;;
+        deb|arch|flatpak|apk|kiwi) echo "buildcrab:stage2-$1" ;;
         *) return 1 ;;
     esac
 }
@@ -193,6 +197,7 @@ backend_aux_project() {
         rpm|deb|apk) echo "" ;;
         arch) echo "buildcrab:stage2-arch-extra" ;;
         flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
+        kiwi) echo "buildcrab:stage2-kiwi-tw" ;;
         *) return 1 ;;
     esac
 }
@@ -219,6 +224,7 @@ backend_recipe() {
         arch) echo "PKGBUILD" ;;
         flatpak) echo "flatpak.yaml" ;;
         apk) echo "APKBUILD" ;;
+        kiwi) echo "$base.kiwi" ;;
         *) return 1 ;;
     esac
 }
@@ -403,6 +409,9 @@ package_files() {
                     ;;
             esac
             ;;
+        kiwi)
+            FILES=("$base.kiwi")
+            ;;
         *)
             return 1
             ;;
@@ -529,7 +538,7 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
 }

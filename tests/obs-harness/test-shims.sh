@@ -5935,6 +5935,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status arch)" = ok ] || exit 1
     [ "$(backend_status flatpak)" = ok ] || exit 1
     [ "$(backend_status apk)" = ok ] || exit 1
+    [ "$(backend_status kiwi)" = ok ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -5993,7 +5994,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ "${FILES[0]}" = "$pkg.spec" ] || exit 1
         export FIXTURE_VARIANT=tumbleweed
     done
-    for backend in deb arch flatpak apk; do
+    for backend in deb arch flatpak apk kiwi; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
         tier_packages "$backend" full || exit 1
@@ -6099,12 +6100,13 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_aux_project arch)" = "buildcrab:stage2-arch-extra" ] || exit 1
     [ "$(backend_aux_project flatpak)" = "buildcrab:stage2-flatpak-runtime" ] || exit 1
     [ "$(backend_aux_project apk)" = "" ] || exit 1
+    [ "$(backend_aux_project kiwi)" = "buildcrab:stage2-kiwi-tw" ] || exit 1
     ! backend_aux_project bogus || exit 1
     # Fixture identity: tumbleweed is the modelled variant
     # for every backend and arch-orthogonal over the
     # modelled binary arches. An unknown variant, an
     # unmodelled arch, and noarch/src refuse.
-    for backend in rpm deb arch flatpak apk; do
+    for backend in rpm deb arch flatpak apk kiwi; do
         [ "$(fixture_variant_status "$backend" tumbleweed)" = ok ] || exit 1
         [ "$(fixture_variant_status "$backend" banana)" = unknown ] || exit 1
         [ "$(validate_fixture_identity "$backend" tumbleweed)" = x86_64 ] || exit 1
@@ -6157,6 +6159,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
     [ "$(backend_recipe apk buildcrab-hello)" = "APKBUILD" ] || exit 1
+    [ "$(backend_recipe kiwi buildcrab-hello)" = "buildcrab-hello.kiwi" ] || exit 1
+    # Kiwi is unclaimed prep evidence: no real tier is
+    # pinned, so the real tier refuses instead of
+    # inventing a pinned recipe.
+    ! tier_packages kiwi real || exit 1
+    ! real_package kiwi buildcrab-hello || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1

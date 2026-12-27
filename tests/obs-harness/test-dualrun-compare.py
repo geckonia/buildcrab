@@ -4973,6 +4973,56 @@ def add_apk_waived(engine):
         "".join(f"{name}\t{rows[name]}\n" for name in names))
 
 
+# Kiwi prep leg: no modelled artifact format, so the
+# image binary compares by content digest; identical
+# arms compare clean, a differing image or a
+# bookkeeping-only success diffs by name.
+kiwi_tmp = Path(tempfile.mkdtemp())
+try:
+    kiwi_image = "buildcrab-hello.x86_64-1.0.0.raw.xz"
+    kiwi_kwargs = dict(
+        binaries=["_buildenv", "_statistics", kiwi_image],
+        buildenv=BUILDENV.replace(
+            "buildcrab:stage2", "buildcrab:stage2-kiwi"),
+        statistics=(
+            "<buildstatistics><times><total>"
+            '<time unit="s">6</time></total></times>'
+            "<info><workerid>w1</workerid>"
+            "<hostarch>x86_64</hostarch>"
+            "<file>buildcrab-hello.kiwi</file>"
+            "<buildtype>kiwi</buildtype>"
+            "</info></buildstatistics>\n"
+        ),
+        log=(
+            '[    0s] started "build buildcrab-hello.kiwi" at now\n'
+            "[    1s] ----- building buildcrab-hello.kiwi "
+            "(user abuild)\n"
+            '[    6s] finished "build buildcrab-hello.kiwi" at now\n'
+        ),
+        other={kiwi_image: b"kiwi-image-bytes\n"},
+    )
+    kiwi_stock = write_snapshot(kiwi_tmp / "stock", **kiwi_kwargs)
+    kiwi_engine = write_snapshot(kiwi_tmp / "engine", **kiwi_kwargs)
+    _package, diffs = compare_mod.compare(
+        kiwi_stock, kiwi_engine, backend="kiwi")
+    assert not diffs, diffs
+    kiwi_other = write_snapshot(
+        kiwi_tmp / "other",
+        **{**kiwi_kwargs, "other": {kiwi_image: b"other-bytes\n"}})
+    _package, diffs = compare_mod.compare(
+        kiwi_stock, kiwi_other, backend="kiwi")
+    assert diffs, "kiwi image digest difference compared clean"
+    kiwi_bare = write_snapshot(
+        kiwi_tmp / "bare",
+        **{**kiwi_kwargs,
+           "binaries": ["_buildenv", "_statistics"],
+           "other": {}})
+    _package, diffs = compare_mod.compare(
+        kiwi_bare, kiwi_bare, backend="kiwi")
+    assert any("no kiwi image artifact" in d for d in diffs), diffs
+finally:
+    shutil.rmtree(kiwi_tmp, ignore_errors=True)
+
 tmp = Path(tempfile.mkdtemp())
 try:
     for fmt, (binary, meta_template, _recipe, _wrote) in FORMAT_CASES.items():

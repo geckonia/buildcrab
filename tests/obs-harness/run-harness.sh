@@ -5,7 +5,7 @@
 #
 #   bash run-harness.sh smoke        # rpm, 3 tiny packages
 #   bash run-harness.sh full         # rpm whole corpus
-#   bash run-harness.sh smoke deb    # deb/arch/flatpak/apk smoke
+#   bash run-harness.sh smoke deb    # deb/arch/flatpak/apk/kiwi smoke
 #   bash run-harness.sh full arch    # local promotion tier
 #   bash run-harness.sh smoke rpm engine
 #                                    # CI gate: engine arm only
@@ -18,7 +18,9 @@
 # so CI does not re-run the stock arm on every change.
 #
 # The backend argument defaults to rpm; deb, arch,
-# flatpak, and apk are the other claimed backends. Each
+# flatpak, and apk are the other claimed backends; kiwi
+# is unclaimed prep evidence (differences reported, no
+# claim). Each
 # backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
 # <package>/, so run one backend at a time and
@@ -102,7 +104,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
@@ -111,7 +113,7 @@ MODE="${3:-dual}"
 case "$MODE" in
     dual|engine) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
         exit 1
         ;;
 esac
@@ -124,10 +126,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" \
+    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -772,7 +774,7 @@ classify_argv() {
         fi
     elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
         case "$RECIPE" in
-            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml)
+            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml|*.kiwi)
                 CLASS=build
                 ;;
             *) CLASS=bad ;;
@@ -1450,14 +1452,39 @@ PYEOF
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack an .apk"
                     ;;
+                kiwi)
+                    # The stock kiwi artifact shape is
+                    # leg evidence, not modelled here:
+                    # a succeeded baseline must publish
+                    # at least one binary beyond the
+                    # bookkeeping pair, and the exact
+                    # names compare cross-arm (digest
+                    # comparison for unmodelled
+                    # suffixes) instead of being
+                    # asserted from a guessed suffix.
+                    budget_run_bounded 30 grep -qvE \
+                        '^(_buildenv|_statistics)$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
+                    ;;
             esac
             [ -s "$dir/log.txt" ] \
                 || stock_shape_fail "$arm $pkg empty build log"
             ;;
         failed)
-            budget_run_bounded 30 grep -q \
-                'buildcrab harness deliberate failure' "$dir/log.txt" \
-                || stock_shape_fail "$arm $pkg log lacks the deliberate failure"
+            if [ "$BACKEND" = kiwi ]; then
+                # No deliberate-failure marker is
+                # modelled for kiwi-ng: the baseline
+                # asserts the failed result with a
+                # non-empty log, and the arms compare
+                # by result and log markers.
+                [ -s "$dir/log.txt" ] \
+                    || stock_shape_fail "$arm $pkg empty build log"
+            else
+                budget_run_bounded 30 grep -q \
+                    'buildcrab harness deliberate failure' "$dir/log.txt" \
+                    || stock_shape_fail "$arm $pkg log lacks the deliberate failure"
+            fi
             ;;
         unresolvable)
             [ ! -s "$dir/binaries.txt" ] \
@@ -1483,7 +1510,8 @@ PYEOF
             "$dir/binaries.txt" \
             || stock_shape_fail "$arm $pkg binaries lack _generated_buildreqs"
     fi
-    if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ]; then
+    if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ] \
+        && [ "$BACKEND" != kiwi ]; then
         # The richer full-tier package splits in deb/arch: two
         # binary artifacts, not one.
         # grep -c prints the count even when it is zero

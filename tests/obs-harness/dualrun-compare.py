@@ -504,6 +504,17 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-flatpak",
         "aux_project": "buildcrab:stage2-flatpak-runtime",
     },
+    # Unclaimed prep evidence: kiwi image artifacts
+    # carry no modelled format suffix, so they compare
+    # by content digest and any arm difference reports;
+    # no normalization is invented before a clean
+    # dual-run observes the stock shape.
+    "kiwi": {
+        "recipe": "{package}.kiwi",
+        "buildtype": "kiwi",
+        "project": "buildcrab:stage2-kiwi",
+        "aux_project": "buildcrab:stage2-kiwi-tw",
+    },
 }
 BACKEND_RECIPES = {
     backend: descriptor["recipe"]
@@ -1061,6 +1072,19 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
             return True
     if not package or "/" in name:
         return False
+    if backend == "kiwi":
+        # No modelled kiwi artifact suffix set yet: an
+        # own-image name (the recipe image name is the
+        # package name) with a sane suffix is evidence
+        # judged by content digest; a foreign name is
+        # unmodelled, never digest parity.
+        base = source_package(package)
+        return (
+            (name.startswith(f"{base}.")
+             or name.startswith(f"{base}-"))
+            and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) is not None
+        )
     fmt = binary_format(name)
     if fmt is None or fmt != backend:
         return False
@@ -7510,7 +7534,7 @@ def compare(
     An unmodelled backend is a difference, never a
     comparison under another backend's model.
     """
-    if backend not in FORMATS:
+    if backend not in BACKEND_DESCRIPTORS:
         return "?", [f"backend is not modelled: {backend!r}"]
     if project is None:
         project = BACKEND_PROJECTS[backend]
@@ -8313,7 +8337,11 @@ def compare(
     # The failing corpus package must fail at its fixture, in
     # both arms: matching stage markers and status alone let an
     # unrelated failure in the same section look equivalent.
-    if source_package(package) == "buildcrab-failing":
+    # Kiwi carries no modelled deliberate-failure
+    # marker (kiwi-ng failure text is leg evidence);
+    # its failing shape judges by result and markers.
+    if (source_package(package) == "buildcrab-failing"
+            and backend != "kiwi"):
         for label, snap in (("stock", stock), ("engine", engine)):
             if "buildcrab harness deliberate failure" not in snap["log.txt"]:
                 diffs.append(
@@ -8349,6 +8377,33 @@ def compare(
         if snap["result"].get("result_code") != "succeeded":
             continue
         arm_package = snap["result"].get("package") or package
+        if backend == "kiwi":
+            # No modelled kiwi artifact suffix or wrote
+            # marker yet: succeeded means the
+            # bookkeeping pair plus at least one image
+            # artifact binary; exact names and digests
+            # compare cross-arm above.
+            artifacts = [
+                name for name in snap["binaries"]
+                if name not in ("_buildenv", "_statistics")
+            ]
+            if not artifacts:
+                diffs.append(
+                    f"{label} succeeded but lists no kiwi "
+                    f"image artifact of {arm_package!r}: "
+                    f"{snap['binaries']!r}"
+                )
+            for required in ("_buildenv", "_statistics"):
+                if required not in snap["binaries"]:
+                    diffs.append(
+                        f"{label} succeeded but lists no {required}: "
+                        f"{snap['binaries']!r}"
+                    )
+            if "building" not in markers:
+                diffs.append(
+                    f"{label} succeeded but log lacks building marker"
+                )
+            continue
         if backend != "rpm":
             artifacts = [
                 name for name in snap["binaries"]
@@ -8665,7 +8720,7 @@ def main(argv):
     # refused by name when unmodelled, like everywhere a
     # backend is taken.
     backend = os.environ.get("FIXTURE_BACKEND") or "rpm"
-    if backend not in FORMATS:
+    if backend not in BACKEND_DESCRIPTORS:
         print(f"dualrun: ?: FIXTURE_BACKEND is not modelled: {backend!r}")
         return 1
     # The driver's fixture identity (run-harness.sh

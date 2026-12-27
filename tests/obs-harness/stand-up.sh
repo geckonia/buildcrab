@@ -34,7 +34,7 @@
 #     (whole corpus; the default smoke tier is
 #     hello/failing/unresolvable)
 #   FIXTURE_BACKEND=deb bash stand-up.sh
-#     (deb/arch/flatpak/apk corpus project instead of rpm)
+#     (deb/arch/flatpak/apk/kiwi corpus project instead of rpm)
 #   FIXTURE_VARIANT=<variant> FIXTURE_ARCH=<arch> bash stand-up.sh
 #     (fixture identity, validated through corpus.sh; the
 #     default variant is tumbleweed, its default arch
@@ -60,7 +60,7 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 require_backend stand-up "$FIXTURE_BACKEND" \
-    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, flatpak, or apk: got '$FIXTURE_BACKEND'" \
+    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, or kiwi: got '$FIXTURE_BACKEND'" \
     || exit 1
 # shellcheck disable=SC2034 # tier_packages output; validation only here
 PACKAGES=()

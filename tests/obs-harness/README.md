@@ -74,7 +74,10 @@ build root through the host `qemu-aarch64` binfmt (or a
 native aarch64 host).
 
 Backends: rpm, deb, arch, flatpak,
-and apk,
+apk, and kiwi (unclaimed prep evidence: smoke and full
+tiers dual-run against stock and report differences, the
+engine refusing the unclaimed entry at init; no real tier
+is pinned and no CI leg gates it),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and
@@ -108,14 +111,21 @@ repository carries the Tumbleweed download element and
 builds the corpus runtime packages
 (`corpus/flatpak/runtime`, against the reduced Tumbleweed
 config), which then enter the main repository as
-aggregates. The arch project config carries the
+aggregates; kiwi is two projects -- the main
+`buildcrab:stage2-kiwi` repository paths only to the
+auxiliary `buildcrab:stage2-kiwi-tw` project, whose
+repository carries the Tumbleweed download element under
+the reduced Tumbleweed config (its top-level
+`kiwi-image:oem`/`iso` substitutes resolve the stock
+virtuals; the engine declaration carries none, which the
+dual-run judges). The arch project config carries the
 `Release: <CI_CNT>.<B_CNT>` template: the engine stamps
 pkgrel with the scheduler incarnation while stock leaves
 the recipe pkgrel (openSUSE/obs-build#984), a named waived
 difference the comparator pins on the engine arm. The aux
 project names are single-sourced in
 `corpus.sh` (`backend_aux_project`). Project configs are
-`corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`/`apk`;
+`corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`/`apk`/`kiwi`;
 flatpak's is only the type/support lines, the Tumbleweed
 closure inherited through the repository path; apk's
 carries the Alpine 3.20 `RepoURL`, the single source the
@@ -160,7 +170,7 @@ warm between runs:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full rpm
-# deb/arch/flatpak/apk full tiers, one backend at a time:
+# deb/arch/flatpak/apk/kiwi full tiers, one backend at a time:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
 # one project per backend (FIXTURE_BACKEND=rpm, the default, is
-# buildcrab:stage2; deb/arch/flatpak/apk are buildcrab:stage2-<backend>)
+# buildcrab:stage2; deb/arch/flatpak/apk/kiwi are
+# buildcrab:stage2-<backend>)
 # with a download-on-demand repository for that backend, the
 # backend build config as _config, and the corpus packages for
 # the tier (FIXTURE_TIER=smoke, the default, is
@@ -10,7 +11,7 @@
 # baselibs, and genbuildreqs; real is the pinned real
 # source packages of the backend fetch-real-corpus.sh
 # downloads and digest-verifies into REAL_CORPUS_CACHE).
-# The deb/arch/flatpak/apk repository and config shapes
+# The deb/arch/flatpak/apk/kiwi repository and config shapes
 # follow the OBS user guide. Claimed entries (the README
 # status line) compare clean on their smoke legs; the
 # full-tier corpus is local promotion evidence only. A wrong
@@ -42,7 +43,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \
-    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, or apk: got '$FIXTURE_BACKEND'" \
+    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, or kiwi: got '$FIXTURE_BACKEND'" \
     || exit 1
 # The fixture identity validates through corpus.sh like
 # every caller: an unknown FIXTURE_VARIANT or an arch the
@@ -114,7 +115,7 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
-    flatpak)
+    flatpak|kiwi)
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
         ;;
@@ -162,9 +163,9 @@ case "$FIXTURE_BACKEND" in
             FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
         fi
         ;;
-    flatpak)
-        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the flatpak backend}"
-        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/flatpak.conf}"
+    flatpak|kiwi)
+        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the $FIXTURE_BACKEND backend}"
+        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
         ;;
     *)
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
@@ -289,6 +290,7 @@ validate_config_identity() {
         deb) want_type=dsc; want_binary=deb ;;
         arch) want_type=arch; want_binary=arch ;;
         flatpak) want_type=flatpak; want_binary=rpm ;;
+        kiwi) want_type=kiwi; want_binary=rpm ;;
         apk) want_type=apk; want_binary=apk ;;
         rpm) ;;
         *)
@@ -402,7 +404,7 @@ validate_fixture_config_identity() {
     case "$FIXTURE_BACKEND" in
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
-        flatpak) want_url=/tumbleweed/repo/oss/ ;;
+        flatpak|kiwi) want_url=/tumbleweed/repo/oss/ ;;
         apk) want_url=/v3.20/main/"$ARCH"/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
@@ -469,7 +471,8 @@ validate_fixture_config_identity() {
     else
         validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
     fi
-    if [ "$FIXTURE_BACKEND" = flatpak ]; then
+    if [ "$FIXTURE_BACKEND" = flatpak ] \
+        || [ "$FIXTURE_BACKEND" = kiwi ]; then
         validate_config_identity rpm "$TUMBLEWEED_CONF"
     fi
     if [ -n "$AUX_DOD_URL" ]; then
@@ -665,6 +668,14 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # and BinaryType: rpm, and a grep for the untrimmed
     # spelling would reject valid indented or
     # trailing-space overrides that validator accepts.
+fi
+# The kiwi leg is unclaimed prep evidence modelled on
+# x86_64 only: a foreign FIXTURE_ARCH would provision a
+# leg shape no fixture or stock probe covers, so it
+# refuses by name instead of dual-running unjudged.
+if [ "$FIXTURE_BACKEND" = kiwi ] && [ "$ARCH" != x86_64 ]; then
+    echo "FIXTURE_ARCH $ARCH is not the modelled kiwi leg arch x86_64; refusing" >&2
+    exit 1
 fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
@@ -2217,7 +2228,8 @@ if [ -n "$AUX_PROJECT" ]; then
     # The auxiliary config is generated and validated
     # before any mutation: a reduction the model
     # refuses never reaches a created project.
-    if [ "${#AUX_PACKAGES[@]}" -gt 0 ]; then
+    if [ "${#AUX_PACKAGES[@]}" -gt 0 ] \
+        || [ "$FIXTURE_BACKEND" = kiwi ]; then
         # The auxiliary config is the Tumbleweed config
         # reduced to its top-level directives plus the
         # base closure: the main project inherits it
@@ -2420,12 +2432,14 @@ if [ -n "$AUX_PROJECT" ]; then
   </repository>
 </project>
 XML
-    if [ "${#AUX_PACKAGES[@]}" -gt 0 ]; then
+    if [ -n "$aux_conf" ]; then
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
             --data-binary @"$aux_conf" \
             "$BASE_URL/source/$AUX_PROJECT/_config"
         rm -f "$aux_conf"
         aux_conf=""
+    fi
+    if [ "${#AUX_PACKAGES[@]}" -gt 0 ]; then
         for pkg in "${AUX_PACKAGES[@]}"; do
             echo "Creating auxiliary fixture package $pkg ..."
             curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
@@ -2484,7 +2498,8 @@ main_download="<download arch=\"$ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/
 if [ -n "$AUX_PROJECT" ]; then
     aux_path="<path project=\"$AUX_PROJECT\" repository=\"$REPO\"/>"
 fi
-if [ "$FIXTURE_BACKEND" = flatpak ]; then
+if [ "$FIXTURE_BACKEND" = flatpak ] \
+    || [ "$FIXTURE_BACKEND" = kiwi ]; then
     # A repository carrying a download element resolves
     # against download-on-demand sources only; the built
     # runtime packages in the auxiliary project are
@@ -2649,7 +2664,7 @@ XML
     done
 fi
 
-# A path-only repository (flatpak) has no download
+# A path-only repository (flatpak, kiwi) has no download
 # element of its own and no cookie stamps; the buildinfo
 # wait below covers its auxiliary packages.
 if [ -n "$main_download" ]; then

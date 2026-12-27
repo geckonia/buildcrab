@@ -1,0 +1,125 @@
+# Reproducible builds
+
+Reproducibility is a claim axis beside parity, and conjunctive
+with it: a tuple counts as claimed for release purposes only
+when it is parity-clean and hash-exact. The core surface is
+`buildcrab-core::reproducible`; no backend consumes it yet and
+no tuple carries a reproducibility claim. Claimed entries are
+the README status line, unchanged by this document.
+
+## Definitions
+
+- Declared inputs: source tree and revision, build-environment
+  closure, release string, build counter, base-image digest,
+  milestone, tool and compressor versions, and the
+  reproducibility profile. Everything else is ambient and is
+  faked or scrubbed.
+- Hash-exact: identical declared inputs produce byte-identical
+  unsigned artifacts, proven by a second run under a perturbed
+  outer environment (wall time, hostname, build path, uid, gid,
+  username, umask, timezone, locale, CPU count, directory
+  order, `HOME`, `TMPDIR`, junk environment) compared with zero
+  normalization.
+- Only artifacts are claimed. Logs, `_statistics`, and
+  `_buildenv`/`_buildinfo` are run records, reported
+  separately, never normalized into an artifact hash.
+- The hash boundary is the unsigned artifact. Signing is a
+  post-step and never feeds back; signed forms are outside the
+  boundary. In-payload signing is a separate class and is not
+  claimed.
+
+## Canonical environment
+
+One `SOURCE_DATE_EPOCH`, always set, derived from declared
+inputs only: latest changelog entry epoch, else source-control
+commit time, else a directly declared epoch, else the fixed
+fallback `315532800`. Present inputs that disagree refuse; a
+derived epoch in the future refuses; wall clock and checkout
+mtimes are never inputs. A backend profile that counts
+rebuilds into the epoch adds the build counter, itself a
+declared input, and records it in the derivation.
+
+The canonical environment is fixed: hostname `reproducible`,
+user `abuild` (uid/gid 1000), `HOME=/home/abuild`, build path
+`/home/abuild/build`, `TZ=UTC`, `LC_ALL=C.UTF-8`, umask `022`,
+`PYTHONHASHSEED=0`, `PERL_HASH_SEED=0`, `PERL_PERTURB_KEYS=0`,
+`ZERO_AR_DATE=1`, fixed `PATH` and `TMPDIR`. Scrubbing an
+outer environment keeps nothing ambient, including canonical
+keys carrying non-canonical values. A proposed environment
+that differs from the canonical profile is a profile override:
+the result is stamped not-reproducible, never silently passed.
+Payload mtimes clamp to the epoch, older intentional mtimes
+preserved; generated metadata timestamps equal the epoch.
+Directory entries, archive members, and artifact lists sort
+bytewise. Identifiers are derived from namespace, label,
+epoch, and input hash, never zeroed and never random.
+
+## Bound
+
+Canonical identity plus detection is the claimed bound.
+Metadata and epoch-aware or careless software are covered by
+the canonical environment and deterministic writers. A recipe
+embedding wall time, randomness, or a fresh UUID into payload
+content cannot be post-normalized semantically, and
+cryptographic randomness is never faked. Such escapes fail the
+perturbed-rerun gate or go through the escape hatch; they are
+never comparator-normalized. Clock virtualization is not part
+of the bound.
+
+## Hash manifest
+
+Two documents per build. The repro manifest is deterministic
+and canonical, with no ambient timestamps or host values:
+schema version, backend, declared-input hash, epoch and
+derivation, canonical environment, tool and compressor
+versions, backend profile values, and per-artifact path, SHA-256, size, role,
+reproducibility class, exclusions, and sub-hashes. The run
+record carries ambient detail for debugging and is never
+hashed.
+
+Reproducibility class is `exact`, `exact-unsigned`, or `none`
+through the escape hatch. The escape hatch requires a reason
+(`crypto-random`, `signing-key`, `mount-populated-fs`,
+`upstream-tool-nondet`) and a linked tracking issue, stamped
+into the manifest so consumers can refuse or warn. An exact
+class with exclusions refuses; a `none` class without a
+linked issue refuses. Unknown backend or format shapes refuse
+by name; a newly found nondeterminism source suspends the
+claim until faked or hatched.
+
+## Verification
+
+Two gates, kept separate:
+
+- Repro gate: perturbed-environment rerun, byte-identical
+  manifest, zero normalization. Failure names the first
+  differing artifact. Parity waivers never apply here.
+- Parity gate: the dual-run comparator. Hash comparison only
+  under matched profiles (macros, epoch derivation including
+  counter, compression and thread settings, debuginfo macros,
+  signatures stripped); otherwise semantic comparison with the
+  explicit waiver allowlist, minimal and shrinking.
+
+Adversarial fixtures embed wall time, hostname, randomness,
+fresh UUIDs, directory order, umask-created files, and
+locale-sorted lists, and assert each shape is faked to
+identical output or detected by the gate. Writer-level unit
+tests and one tiny synthetic fixture per backend run in the
+dev loop; the corpus tiers carry full dual-run parity and
+perturbed rerun per case on demand.
+
+## Backend profiles
+
+Each backend profile records its macros, epoch derivation,
+counter handling, compression type and level with thread
+settings pinned, and tool versions in the manifest. The
+engine sets the profile itself instead of trusting project
+configuration to carry it; configuration that unsets the
+profile stamps the result not-reproducible. Payload files are
+never silently post-processed to force reproducibility; the
+environment is fixed and the package is flagged. Writer-owned
+formats sort and clamp archive members with numeric owners and
+deterministic compression. Mount-populated filesystem images
+are not bit-identical under an epoch alone and refuse by name
+or go through the escape hatch; offline-populated image types
+are the claimable shape.

@@ -13,6 +13,7 @@ pub mod engine;
 pub mod install;
 pub mod metrics;
 pub(crate) mod paths;
+pub mod reproducible;
 pub mod runner;
 pub mod sccache;
 

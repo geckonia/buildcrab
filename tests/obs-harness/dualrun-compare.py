@@ -3783,9 +3783,11 @@ def _normalized_baselibs_meta(text, parsed):
     The SCRIPTS section canonicalizes only when it consists
     solely of one judged ldconfig form (stock's shell
     postinstall running /sbin/ldconfig, or the program
-    postinstall+postuninstall pair); the interpreter
-    requires those forms generate canonicalize with it. A
-    generated -devel package's base requires canonicalizes
+    postinstall+postuninstall pair) and each exact
+    interpreter require that form generates occurs
+    exactly once; a missing or duplicated interpreter
+    require compares verbatim. A generated -devel
+    package's base requires canonicalizes
     only at sense = with the stock version-only value or
     the exact-EVR value bound to this package's own EPOCH
     head field (epoch:version-release, or version-release
@@ -3839,27 +3841,34 @@ def _normalized_baselibs_meta(text, parsed):
             "postinstall program: /sbin/ldconfig",
             "postuninstall program: /sbin/ldconfig",
         ]
-        if section in (stock, pair):
+        # Interpreter requires the judged forms generate,
+        # at the raw REQUIREFLAGS rpm emits (interp bit
+        # plus script bit): /bin/sh 1280 for stock's shell
+        # postinstall, /sbin/ldconfig 1280 + 4352 for the
+        # program pair. The section canonicalizes only
+        # when each exact interpreter line the matched
+        # form generates occurs exactly once: a missing
+        # interpreter require (an AutoReq-suppression
+        # regression) or a duplicate is wrong metadata
+        # and compares verbatim, as do a versioned
+        # interpreter require and the other form's line.
+        # Trailing space from an empty REQUIREVERSION is
+        # not part of the line.
+        interpreters = (
+            ["REQUIRES /bin/sh 1280"] if section == stock
+            else ["REQUIRES /sbin/ldconfig 1280",
+                  "REQUIRES /sbin/ldconfig 4352"]
+        )
+        if section in (stock, pair) and all(
+            sum(1 for line in lines
+                if line.rstrip() == interpreter) == 1
+            for interpreter in interpreters
+        ):
             lines = (
                 lines[:start]
                 + ["postinstall+postuninstall ldconfig "
                    "(intentional divergence)"]
                 + lines[end:]
-            )
-            # Interpreter requires the judged forms
-            # generate, at the raw REQUIREFLAGS rpm emits
-            # (interp bit plus script bit): /bin/sh 1280 for
-            # stock's shell postinstall, /sbin/ldconfig
-            # 1280 + 4352 for the program pair. Drop one
-            # occurrence of each exact line the matched form
-            # generates; a versioned interpreter require, a
-            # duplicate, or the other form's line still
-            # diffs. Trailing space from an empty
-            # REQUIREVERSION is not part of the line.
-            interpreters = (
-                ["REQUIRES /bin/sh 1280"] if section == stock
-                else ["REQUIRES /sbin/ldconfig 1280",
-                      "REQUIRES /sbin/ldconfig 4352"]
             )
             for interpreter in interpreters:
                 for index, line in enumerate(lines):

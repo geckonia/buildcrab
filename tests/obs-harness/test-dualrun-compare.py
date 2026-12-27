@@ -4633,6 +4633,39 @@ assert compare_mod.normalized_meta(
     _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
 ) != compare_mod.normalized_meta(
     _engine_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# A judged section whose exact interpreter require is
+# missing or duplicated is wrong metadata, not the judged
+# divergence: it compares verbatim and still diffs against
+# the complete other arm, in both forms.
+_bad = _stock_base.replace("REQUIRES /bin/sh 1280\n", "")
+assert compare_mod.normalized_meta(
+    _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _engine_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+for _missing in ("REQUIRES /sbin/ldconfig 1280\n",
+                 "REQUIRES /sbin/ldconfig 4352\n"):
+    _bad = _engine_base.replace(_missing, "")
+    assert compare_mod.normalized_meta(
+        _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+    ) != compare_mod.normalized_meta(
+        _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo"), _missing
+_bad = _engine_base.replace(
+    "REQUIRES /sbin/ldconfig 1280\n", "").replace(
+    "REQUIRES /sbin/ldconfig 4352\n", "")
+assert compare_mod.normalized_meta(
+    _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+for _dup, _arm, _other in (
+    ("REQUIRES /bin/sh 1280\n", _stock_base, _engine_base),
+    ("REQUIRES /sbin/ldconfig 1280\n", _engine_base, _stock_base),
+    ("REQUIRES /sbin/ldconfig 4352\n", _engine_base, _stock_base),
+):
+    _bad = _arm.replace(_dup, _dup + _dup)
+    assert compare_mod.normalized_meta(
+        _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+    ) != compare_mod.normalized_meta(
+        _other, "demo-devel-32bit-1-1.x86_64.rpm", "demo"), _dup
 # A non-generated package never canonicalizes.
 assert compare_mod.normalized_meta(
     _engine_base, "demo-devel-1-1.x86_64.rpm", "demo",

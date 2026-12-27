@@ -343,10 +343,12 @@ fn check_nested_keys(
 /// while product-composer would still build a tree for
 /// it beside the valid architectures.
 fn validate_architecture(arch: &str) -> Result<(), BackendError> {
-    let valid = arch
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    let valid = arch.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && arch
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && !arch.contains("__")
         && arch
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -568,7 +570,7 @@ fn parse_productcompose(
             })?;
             if !value.is_mapping() {
                 return Err(unsupported(format!(
-                    "productcompose flavor {variant} is not a mapping; \
+                    "productcompose flavor {variant:?} is not a mapping; \
                      refusing"
                 )));
             }
@@ -1480,6 +1482,14 @@ packagesets:
         let text = text.replace("x86-64", "X86_64");
         let error = declare_error(&text, None);
         assert!(error.contains("X86_64"), "{error}");
+        // Neither are digit-start or underscore-edge
+        // shapes: no scheduler arch name looks like
+        // those, so they refuse by name too.
+        for bogus in ["9x86", "x86_64_", "x86__64"] {
+            let text = text.replace("X86_64", bogus);
+            let error = declare_error(&text, None);
+            assert!(error.contains(bogus), "{bogus}: {error}");
+        }
         // A bogus global list a flavor overrides is not
         // the effective exclarch for the flavor job; the
         // unflavored job refuses it.
@@ -1529,7 +1539,7 @@ packagesets:
                 "name: example\narchitectures: [x86_64]\nflavors:\n  {flavor}\npackagesets:\n- packages: [main-package]\n"
             );
             let error = declare_error(&text, Some("extra"));
-            assert!(error.contains("flavor extra"), "{flavor}: {error}");
+            assert!(error.contains("flavor \"extra\""), "{flavor}: {error}");
         }
 
         // A variant naming no declared flavor refuses

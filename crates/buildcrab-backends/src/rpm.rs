@@ -2103,7 +2103,7 @@ impl RecipeBackend for RpmBackend {
         // nothing is the proven no-op it plans as, and the
         // shapes stay plannable for unclaimed tuples, which
         // the engine claim match refuses as targets.
-        if claimed_tuple(self.claimed(), self.id(), request) {
+        if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
             build::validate_recipe_path(request.recipe())?;
             let path = recipe_inside_sources(request)?;
             let raw_source = std::fs::read_to_string(&path).map_err(|error| {
@@ -3920,6 +3920,25 @@ stray prose
                 .unwrap(),
         );
         assert!(backend.validate_init(&leap).is_err());
+        // The Factory entries claim any release (release
+        // None is a wildcard in engine claim matching), so
+        // a Factory request carrying a release is claimed
+        // and the modulemd shape refuses there too, on
+        // both claimed architectures.
+        for arch in ["x86_64", "aarch64"] {
+            let factory_release = base.clone().with_arch(arch).unwrap().with_distro(
+                DistroConfig::new("openSUSE:Factory")
+                    .unwrap()
+                    .with_release("20261227")
+                    .unwrap(),
+            );
+            let error = backend.validate_init(&factory_release).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains("modulemd") && message.contains("not claimed")),
+                "{arch}: {error}"
+            );
+        }
         std::fs::remove_file(dir.join("_modulemd.yaml")).unwrap();
         std::fs::write(
             dir.join("baselibs.conf"),
@@ -3938,9 +3957,38 @@ stray prose
         );
         assert!(
             backend
-                .validate_init(&base.with_baselibs_internal(true))
+                .validate_init(&base.clone().with_baselibs_internal(true))
                 .is_ok()
         );
+        // Baselibs generation on a Factory request carrying
+        // a release refuses the same way, on both claimed
+        // architectures: the claimed release is a wildcard.
+        for (arch, config) in [
+            ("x86_64", "arch x86_64 targets i586:32bit\ndemo\n"),
+            (
+                "aarch64",
+                "arch aarch64 targets aarch64_ilp32:64bit\ndemo\n",
+            ),
+        ] {
+            std::fs::write(dir.join("baselibs.conf"), config).unwrap();
+            let factory_release = base
+                .clone()
+                .with_arch(arch)
+                .unwrap()
+                .with_distro(
+                    DistroConfig::new("openSUSE:Factory")
+                        .unwrap()
+                        .with_release("20261227")
+                        .unwrap(),
+                )
+                .with_baselibs_internal(true);
+            let error = backend.validate_init(&factory_release).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains("baselibs") && message.contains("not claimed")),
+                "{arch}: {error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

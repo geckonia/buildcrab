@@ -60,19 +60,34 @@ use buildcrab_core::runner::{PosixPath, StepText};
 
 /// Whether a request matches one of a backend's claimed
 /// entries by tuple: format, distro, release, arch, and
-/// mode (engine-root when the request names none). Engine
+/// mode (the backend's `default_mode` when the request
+/// names none). The field judgements mirror engine claim
+/// matching (`ClaimedEntry::matches`): a claimed release
+/// of `None` and an empty claimed arch list claim any
+/// value, every other field matches by equality. Engine
 /// claim matching judges the tuple only, so a shape the
 /// claimed entry's evidence does not cover is enforced by
 /// the backend at the claim boundary `validate_init` runs
-/// on before that match, through this one judgement.
-pub(crate) fn claimed_tuple(claimed: &[Claimed], format: &str, request: &BuildRequest) -> bool {
-    let mode = request
-        .execution_mode()
-        .unwrap_or(ExecutionMode::EngineRoot);
+/// on before that match, through this one judgement. Two
+/// `matches` judgements are deliberately not mirrored:
+/// arch-token validity and evidence validity. Both can
+/// only make this gate refuse a shape on a tuple the
+/// engine would not claim, never let an unproven shape
+/// through on a claimed tuple, and every claimed entry
+/// names concrete architectures.
+pub(crate) fn claimed_tuple(
+    claimed: &[Claimed],
+    format: &str,
+    default_mode: ExecutionMode,
+    request: &BuildRequest,
+) -> bool {
+    let mode = request.execution_mode().unwrap_or(default_mode);
     claimed.iter().any(|claimed| {
         claimed.format == format
             && claimed.distro == request.distro().id()
-            && claimed.release == request.distro().release()
+            && claimed
+                .release
+                .is_none_or(|release| Some(release) == request.distro().release())
             && (claimed.arches.is_empty() || claimed.arches.contains(&request.arch()))
             && claimed.mode == mode
     })

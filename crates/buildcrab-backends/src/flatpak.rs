@@ -1401,7 +1401,7 @@ impl RecipeBackend for FlatpakBackend {
         // instead of executing unproven. Those shapes stay
         // plannable for unclaimed tuples, which the engine
         // claim match refuses as targets.
-        if claimed_tuple(self.claimed(), self.id(), request) {
+        if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
             return Err(unproven_claimed_shape(
                 "flatpak",
                 request,

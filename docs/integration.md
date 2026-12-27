@@ -72,7 +72,16 @@ One engine, two caller surfaces:
   ones (without a filesystem package, parents stay owned
   where stock refuses to generate at all), a `%ghost`
   symlink kept as a ghost symlink with its recorded target, and auto-requires/provides with an
-  ldconfig scriptlet pair. Prefixed bare naming
+  ldconfig scriptlet pair. Two metadata shapes deliberately
+  diverge from stock's loose forms, recorded as intentional
+  divergences by the dual-run comparator: the ldconfig
+  `%post`/`%postun` program pair (stock emits a shell
+  `%post` only, so removal leaves a stale linker cache) and
+  a generated `-devel` package requiring its base at the
+  exact EVR (stock requires the version only, dropping epoch
+  and release). `SOURCERPM` matches stock: the generated
+  spec's main package carries the original source name and
+  EVR, so provenance names the original source rpm. Prefixed bare naming
   (`targettype 32bit demo`) generates here although stock
   `mkbaselibs` silently drops it — its package collection
   never picks that form up — a deliberate divergence from

@@ -4558,6 +4558,41 @@ _wrapped = compare_mod.normalized_meta(
     stamp="2.1", own_names={"buildcrab-hello"})
 assert "python3dist(buildcrab-hello) 8 1.0-incarnation" in _wrapped
 assert "python3dist(external) 8 1.0-2.1" in _wrapped
+# Judged baselibs divergences canonicalize in both arms:
+# stock shell post-only ldconfig + version-only devel
+# requires, and the program pair + exact-EVR requires,
+# compare equal; any other scriptlet shape still diffs.
+_stock_base = (
+    "REQUIRES /bin/sh 1024\n"
+    "REQUIRES demo-devel 8 1\n"
+    "SCRIPTS\n"
+    "postinstall scriptlet (using /bin/sh):\n"
+    "/sbin/ldconfig\n"
+    "TRIGGERS\nFILETRIGGERS\n"
+)
+_engine_base = (
+    "REQUIRES /sbin/ldconfig 1536\n"
+    "REQUIRES demo-devel 8 2:1-1\n"
+    "SCRIPTS\n"
+    "postinstall program: /sbin/ldconfig\n"
+    "postuninstall program: /sbin/ldconfig\n"
+    "TRIGGERS\nFILETRIGGERS\n"
+)
+assert compare_mod.normalized_meta(
+    _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) == compare_mod.normalized_meta(
+    _engine_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+_other_script = _engine_base.replace(
+    "postuninstall program: /sbin/ldconfig",
+    "postuninstall scriptlet (using /bin/sh):\n/bin/true")
+assert compare_mod.normalized_meta(
+    _other_script, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# A non-generated package never canonicalizes.
+assert compare_mod.normalized_meta(
+    _engine_base, "demo-devel-1-1.x86_64.rpm", "demo",
+) == _engine_base
 
 # Presence is modelled on the success shape: absence
 # identical in both arms (no binary rpm, a subpackage-only

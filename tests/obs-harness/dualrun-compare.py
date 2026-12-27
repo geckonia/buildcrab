@@ -3753,6 +3753,87 @@ def payload_problems_and_rows(text, filename, package):
     return problems, rows
 
 
+def _normalized_baselibs_meta(text, parsed):
+    """Canonicalize the judged baselibs divergence shapes.
+
+    The SCRIPTS section canonicalizes only when it consists
+    solely of one judged ldconfig form (stock's shell
+    postinstall running /sbin/ldconfig, or the program
+    postinstall+postuninstall pair); the interpreter
+    requires those forms generate canonicalize with it. A
+    generated -devel package's base requires canonicalizes
+    only at sense = with the stock version-only value or
+    the exact-EVR value at this package's version/release.
+    """
+    lines = text.splitlines()
+    # Devel base requires.
+    name = parsed["name"]
+    base = name.rsplit("-", 1)[0]
+    if base.endswith("-devel"):
+        version = parsed["version"]
+        release = parsed["release"]
+        judged = {
+            version,
+            f"{version}-{release}",
+        }
+        out = []
+        for line in lines:
+            parts = line.split(" ")
+            if (
+                len(parts) == 4
+                and parts[0] == "REQUIRES"
+                and parts[1] == base
+                and parts[2] == "8"
+                and (
+                    parts[3] in judged
+                    or (
+                        parts[3].partition(":")[2]
+                        == f"{version}-{release}"
+                        and parts[3].partition(":")[0].isdigit()
+                    )
+                )
+            ):
+                line = f"REQUIRES {base} 8 {version}"
+            out.append(line)
+        lines = out
+    # Ldconfig scriptlets: locate the SCRIPTS section.
+    if "SCRIPTS" in lines:
+        start = lines.index("SCRIPTS") + 1
+        end = start
+        while end < len(lines) and lines[end] not in (
+                "TRIGGERS", "FILETRIGGERS"):
+            end += 1
+        section = lines[start:end]
+        stock = [
+            "postinstall scriptlet (using /bin/sh):",
+            "/sbin/ldconfig",
+        ]
+        pair = [
+            "postinstall program: /sbin/ldconfig",
+            "postuninstall program: /sbin/ldconfig",
+        ]
+        if section in (stock, pair):
+            lines = (
+                lines[:start]
+                + ["postinstall+postuninstall ldconfig "
+                   "(intentional divergence)"]
+                + lines[end:]
+            )
+            # Interpreter requires the judged forms
+            # generate: /bin/sh for stock's shell postinstall
+            # (script bits), /sbin/ldconfig for the program
+            # pair. Drop only those exact lines; any other
+            # interpreter require still diffs.
+            lines = [
+                line for line in lines
+                if not (
+                    line.startswith("REQUIRES /bin/sh ")
+                    or line.startswith("REQUIRES /sbin/ldconfig ")
+                )
+            ]
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
 def normalized_meta(text, filename, package, stamp=None,
                     own_names=None):
     """Meta text with the scheduler incarnation dropped.
@@ -3765,8 +3846,24 @@ def normalized_meta(text, filename, package, stamp=None,
     other meta difference, still diffs.
     """
     parsed = parse_rpm_filename(filename)
-    if parsed is None or not verified_stamp(
-            parsed["release"], stamp):
+    if parsed is None:
+        return text
+    # Intentional baselibs divergences (buildcrab#209),
+    # recorded here so the dual-run compares them as judged
+    # shapes, never as parity failures -- and only for a
+    # generated baselibs package, only in the exact judged
+    # forms: the ldconfig %post/%postun program pair where
+    # stock emits a shell %post only (removal would leave a
+    # stale linker cache), and a generated -devel package
+    # requiring its base at the exact EVR where stock
+    # requires the version only (epoch/release dropped, so
+    # a mismatched release satisfies it). Any other
+    # scriptlet or dependency shape compares verbatim.
+    baselibs_generated = parsed["name"].endswith(
+        ("-32bit", "-64bit"))
+    if baselibs_generated:
+        text = _normalized_baselibs_meta(text, parsed)
+    if not verified_stamp(parsed["release"], stamp):
         return text
     own_evr = f"{parsed['version']}-{parsed['release']}"
     norm_evr = f"{parsed['version']}-incarnation"

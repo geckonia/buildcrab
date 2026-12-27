@@ -813,13 +813,13 @@ while [ $# -gt 0 ]; do
   q() { rpm -qp --queryformat "%{$1}" "$src"; }
   name=$(q NAME) || exit 1; version=$(q VERSION) || exit 1; release=$(q RELEASE) || exit 1
   epoch=$(q EPOCH) || exit 1; license=$(q LICENSE) || exit 1; summary=$(q SUMMARY) || exit 1
-  group=$(q GROUP) || exit 1; url=$(q URL) || exit 1
+  group=$(q GROUP) || exit 1; url=$(q URL) || exit 1; sourcerpm=$(q SOURCERPM) || exit 1
   q DESCRIPTION > "$work/description" || exit 1
   # Single-line tags are interpolated into the generated
   # spec; a newline in one would inject spec lines, and an
   # absent required tag (rpm renders it "(none)") would
   # generate literal "(none)" metadata.
-  for tag in name version release epoch license summary group url; do
+  for tag in name version release epoch license summary group url sourcerpm; do
     eval "value=\$$tag"
     case "$value" in *"
 "*) printf '%s\n' "baselibs: $tag is not modelled: $value" >&2; exit 1 ;; esac
@@ -831,6 +831,25 @@ while [ $# -gt 0 ]; do
     fi
   done
   case "$epoch" in ''|"(none)") epoch= ;; *[!0-9]*) printf '%s\n' "baselibs: epoch is not modelled: $epoch" >&2; exit 1 ;; esac
+  # SOURCERPM provenance as stock shapes it: the main
+  # package is the original source name/EVR and the
+  # generated package is its subpackage, so the generated
+  # rpm names the original source rpm. An absent or
+  # unparseable SOURCERPM refuses instead of inventing
+  # provenance (stock dies on both shapes too).
+  case "$sourcerpm" in
+    *.nosrc.rpm) srcstem=${sourcerpm%.nosrc.rpm} ;;
+    *.src.rpm) srcstem=${sourcerpm%.src.rpm} ;;
+    *) printf '%s\n' "baselibs: SOURCERPM is not modelled: $sourcerpm" >&2; exit 1 ;;
+  esac
+  srcrelease=${srcstem##*-}; srcstem=${srcstem%-*}
+  srcversion=${srcstem##*-}; srcname=${srcstem%-*}
+  if [ -z "$srcname" ] || [ -z "$srcversion" ] || [ -z "$srcrelease" ] || [ "$srcname" = "$srcstem" ]; then
+    printf '%s\n' "baselibs: SOURCERPM is not modelled: $sourcerpm" >&2; exit 1
+  fi
+  case "$srcname$srcversion$srcrelease" in *[!A-Za-z0-9._+~-]*)
+    printf '%s\n' "baselibs: SOURCERPM is not modelled: $sourcerpm" >&2; exit 1 ;;
+  esac
   if [ "$(cat "$work/description")" = "(none)" ]; then : > "$work/description"; fi
   esc() { printf '%s' "$1" > "$work/esc.in" && sed 's/%/%%/g' "$work/esc.in"; }
   summary=$(esc "$summary") || exit 1
@@ -838,7 +857,15 @@ while [ $# -gt 0 ]; do
   group=$(esc "$group") || exit 1
   url=$(esc "$url") || exit 1
   {
-    printf '%s\n' "Name: $gen"
+    printf '%s\n' "Name: $srcname"
+    printf '%s\n' "Version: $srcversion"
+    printf '%s\n' "Release: $srcrelease"
+    printf '%s\n' "Summary: $summary"
+    printf '%s\n' "License: $license"
+    printf '%s\n' "BuildArch: $tarch"
+    printf '%s\n' "%description"
+    printf '%s\n' "Unneeded main package. Ignore."
+    printf '%s\n' "%package -n $gen"
     printf '%s\n' "Version: $version"
     printf '%s\n' "Release: $release"
     if [ -n "$epoch" ]; then printf '%s\n' "Epoch: $epoch"; fi
@@ -846,18 +873,17 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "License: $license"
     if [ -n "$group" ] && [ "$group" != "(none)" ]; then printf '%s\n' "Group: $group"; fi
     if [ -n "$url" ] && [ "$url" != "(none)" ]; then printf '%s\n' "URL: $url"; fi
-    printf '%s\n' "BuildArch: $tarch"
     if [ -n "$epoch" ]; then printf '%s\n' "Provides: $gen = $epoch:$version-$release"; else printf '%s\n' "Provides: $gen = $version-$release"; fi
     case "$name" in *-devel)
       if [ -n "$epoch" ]; then printf '%s\n' "Requires: $name = $epoch:$version-$release"; else printf '%s\n' "Requires: $name = $version-$release"; fi ;;
     esac
-    printf '%s\n' "%description"
+    printf '%s\n' "%description -n $gen"
     sed 's/%/%%/g' "$work/description"; printf '\n'
     printf '%s\n' "%install"
     printf '%s\n' "mkdir -p %{buildroot} && cp -a $work/buildroot/. %{buildroot}/"
-    printf '%s\n' "%post -p /sbin/ldconfig"
-    printf '%s\n' "%postun -p /sbin/ldconfig"
-    printf '%s\n' "%files -f $work/files.list"
+    printf '%s\n' "%post -n $gen -p /sbin/ldconfig"
+    printf '%s\n' "%postun -n $gen -p /sbin/ldconfig"
+    printf '%s\n' "%files -n $gen -f $work/files.list"
   } > "$work/gen.spec"
   rpmbuild -bb --target "$tarch" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" "$work/gen.spec" || exit 1
   rm -rf "$work"; trap - EXIT
@@ -2476,6 +2502,27 @@ mod tests {
             !listing.contains("kde-config"),
             "kde-config excluded as stock excludes it: {listing}"
         );
+        // SOURCERPM provenance names the original source
+        // rpm as stock shapes it, never the generated
+        // package; the ldconfig pair is the judged
+        // divergence from stock's post-only shell scriptlet.
+        let meta = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "%{SOURCERPM}\n",
+            generated.to_str().unwrap(),
+        ]);
+        assert_eq!(meta.trim(), "demo-1-1.src.rpm");
+        let scripts = run(&["rpm", "-qp", "--scripts", generated.to_str().unwrap()]);
+        assert!(
+            scripts.contains("postinstall program: /sbin/ldconfig"),
+            "{scripts}"
+        );
+        assert!(
+            scripts.contains("postuninstall program: /sbin/ldconfig"),
+            "{scripts}"
+        );
     }
 
     // Stubbed root tools: record validation and metadata
@@ -2547,6 +2594,7 @@ mod tests {
              *'%{SUMMARY}'*) printf %s \"$STUB_SUMMARY\" ;;\n\
              *'%{GROUP}'*) printf %s \"$STUB_GROUP\" ;;\n\
              *'%{URL}'*) printf %s \"$STUB_URL\" ;;\n\
+             *'%{SOURCERPM}'*) printf %s \"${STUB_SOURCERPM-demo-1-1.src.rpm}\" ;;\n\
              *'%{DESCRIPTION}'*) printf %s \"$STUB_DESCRIPTION\" ;;\n\
              *) exit 1 ;;\nesac\n",
         );
@@ -2707,7 +2755,7 @@ mod tests {
             assert!(ok, "{target_type}: {stderr}");
             let spec = spec.expect("generated spec captured");
             assert!(
-                spec.contains(&format!("Name: {generated}\n")),
+                spec.contains(&format!("%package -n {generated}\n")),
                 "{target_type}: {spec}"
             );
             assert!(
@@ -2922,7 +2970,10 @@ mod tests {
         assert!(!spec.contains("Group:"), "{spec}");
         assert!(!spec.contains("URL:"), "{spec}");
         assert!(spec.contains("Summary: demo"), "{spec}");
-        assert!(spec.contains("%description\n\n%install"), "{spec}");
+        assert!(
+            spec.contains("%description -n demo-32bit\n\n%install"),
+            "{spec}"
+        );
         // A backslash sequence and a percent in a tag stay
         // literal in the generated spec: printf, never echo
         // (dash expands \\n into an injected spec line), and
@@ -2939,6 +2990,60 @@ mod tests {
             "{spec}"
         );
         assert!(!spec.contains("\nBuildArch: ppc"), "{spec}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_metadata_shapes_judged() {
+        // The three stock-vs-buildcrab metadata shapes,
+        // judged per shape: SOURCERPM provenance matches
+        // stock (main package is the original source
+        // name/EVR, generated package its subpackage); the
+        // ldconfig %post/%postun program pair and the exact
+        // EVR -devel Requires deliberately diverge from
+        // stock's post-only shell scriptlet and version-only
+        // requires. An absent or unparseable SOURCERPM
+        // refuses instead of inventing provenance.
+        let ghost = "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n";
+        let (ok, stderr, spec, _files) = generation_stub_target(
+            ghost,
+            "41471\n",
+            &[
+                ("STUB_NAME", "demo-devel"),
+                ("STUB_EPOCH", "2"),
+                ("STUB_SOURCERPM", "demo-1-1.src.rpm"),
+            ],
+            "topdir",
+            "demo-devel-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        for want in [
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+            "%package -n demo-devel-32bit\nVersion: 1\nRelease: 1\nEpoch: 2\n",
+            "Requires: demo-devel = 2:1-1\n",
+            "%post -n demo-devel-32bit -p /sbin/ldconfig\n",
+            "%postun -n demo-devel-32bit -p /sbin/ldconfig\n",
+            "%files -n demo-devel-32bit -f ",
+        ] {
+            assert!(spec.contains(want), "missing {want:?}: {spec}");
+        }
+        for bad in [
+            "(none)",
+            "",
+            "demo-1.src.rpm",
+            "demo-1-1.rpm",
+            "demo 1-1.src.rpm",
+        ] {
+            let (ok, stderr, _spec) = generation_stub(ghost, "41471\n", &[("STUB_SOURCERPM", bad)]);
+            assert!(!ok, "{bad:?}: accepted");
+            assert!(
+                stderr.contains("SOURCERPM is not modelled"),
+                "{bad:?}: {stderr}"
+            );
+        }
     }
 
     #[cfg(unix)]

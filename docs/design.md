@@ -215,8 +215,15 @@ Target supported set (not yet supported):
   enablement, carried as the `package_summaries`
   request field, the staged `repos/.pkgsummaries`
   marker stock judges, or a marker-only
-  `--repos-directory`, refuses by name instead of
-  shipping without the `.pkgsummaries` sidecar),
+  `--repos-directory`, generates `<stem>.pkgsummaries`
+  for the container types by introspecting the saved
+  container archive in stock summaries shape, failing
+  closed where stock leaves an empty sidecar on
+  introspection failure (deliberate divergence,
+  recorded for the dual-run comparator as intentional);
+  the marker alone on a non-container type writes no
+  sidecar, as stock, and the request field there
+  refuses instead of being dropped),
   unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with

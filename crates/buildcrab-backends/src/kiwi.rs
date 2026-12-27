@@ -48,7 +48,18 @@
 //! ignore/file package entries in an active set, other
 //! package-set types, and unknown top-level elements
 //! refuse by name instead of building a different image
-//! than the recipe describes. The engine never fetches:
+//! than the recipe describes. When the staged sources
+//! carry the stock `repos/.pkgsummaries` marker, a step
+//! after kiwi-ng generates `<stem>.pkgsummaries` beside
+//! each `.packages`/`.containerinfo` pair by
+//! introspecting the saved container archive in stock
+//! `create_container_package_list --summaries` shape;
+//! a marker escaping the source tree refuses instead of
+//! being followed. Deliberate divergence: stock ignores
+//! the introspection exit status and the shell
+//! redirection leaves an empty sidecar on failure;
+//! the modelled step fails closed and writes no
+//! sidecar it did not introspect. The engine never fetches:
 //! a repository element naming anything but
 //! `obsrepositories:/` would make kiwi-ng resolve
 //! outside the offline closure, so it refuses.
@@ -62,7 +73,7 @@
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, recipe_inside_sources,
+    PlanContext, RecipeBackend, inside_sources, recipe_inside_sources,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
@@ -508,7 +519,107 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
     })
 }
 
-fn declaration(request: &BuildRequest, recipe: &KiwiRecipe) -> Declaration {
+/// Summaries enablement is the stock marker file
+/// `SOURCES/repos/.pkgsummaries` in the staged sources;
+/// a marker escaping the source tree refuses instead of
+/// being followed, and an unjudgeable marker refuses
+/// rather than silently shipping without the sidecar.
+fn summaries_enabled(request: &BuildRequest) -> Result<bool, BackendError> {
+    let marker = request.sources().join("repos/.pkgsummaries");
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => {
+            inside_sources(request, &marker, "kiwi pkgsummaries marker")?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(unsupported(format!(
+            "kiwi pkgsummaries marker cannot be judged: {error}; refusing"
+        ))),
+    }
+}
+
+/// Stock `create_container_package_list --summaries`
+/// query format, byte for byte.
+const SUMMARIES_QUERY: &str = "[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\\n]";
+
+/// One summaries step after kiwi-ng, in stock
+/// `build-recipe-kiwi` shape: for each `.packages` in
+/// the target directory, the first matching
+/// `.containerinfo` names the saved container archive
+/// (`<stem>.tar`, oci when the stem ends `.oci`), which
+/// is unpacked with skopeo/umoci and judged by the
+/// image's own rpm chrooted when present, as stock
+/// runs it, else the root rpm over the unpacked
+/// rootfs. An image with no rpmdb yields the empty
+/// list stock writes. Unlike stock, an unpack or rpm
+/// failure fails the step and leaves no sidecar, and a
+/// container type producing no pair fails instead of
+/// silently shipping without summaries; a
+/// non-container type writes no sidecar, as stock.
+fn pkgsummaries_step(target_dir: &std::path::Path, image_type: &str) -> Result<Step, BackendError> {
+    Ok(Step::build(
+        "kiwi-pkgsummaries",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(
+                    "dir=$1; type=$2; qf=$3; found=0; \
+                     for pkgs in \"$dir\"/*.packages; do \
+                     test -e \"$pkgs\" || continue; \
+                     stem=${pkgs%.packages}; \
+                     for info in \"$stem\"*.containerinfo; do \
+                     test -e \"$info\" || continue; \
+                     rr=${info%.containerinfo}; fmt=docker-archive; \
+                     case \"$rr\" in *.oci) fmt=oci-archive;; esac; \
+                     tar=\"$rr.tar\"; \
+                     if ! test -s \"$tar\"; then \
+                     echo \"kiwi pkgsummaries: no saved container archive beside $info\" >&2; \
+                     exit 1; fi; \
+                     tmp=$(mktemp -d); \
+                     if skopeo copy \"$fmt:$tar\" \"oci:$tmp/image:latest\" >/dev/null && \
+                     umoci unpack --image \"$tmp/image:latest\" \"$tmp/unpack\" >/dev/null && \
+                     { if test -x \"$tmp/unpack/rootfs/usr/bin/rpm\"; then \
+                     chroot \"$tmp/unpack/rootfs\" rpm -qa --qf \"$qf\" > \"$tmp/out\"; \
+                     else rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\"; \
+                     fi; } && mv \"$tmp/out\" \"$stem.pkgsummaries\"; then \
+                     rm -rf \"$tmp\"; found=1; \
+                     else rm -rf \"$tmp\"; \
+                     echo \"kiwi pkgsummaries: introspection of $tar failed\" >&2; \
+                     exit 1; fi; \
+                     break; done; done; \
+                     case \"$type\" in docker|oci) \
+                     test \"$found\" = 1 || { \
+                     echo \"kiwi pkgsummaries: no .packages/.containerinfo pair in $dir\" >&2; \
+                     exit 1; };; esac",
+                ),
+                StepText::literal("sh"),
+                StepText::root_path(workdir(target_dir)?),
+                StepText::literal(image_type.to_owned()),
+                StepText::literal(SUMMARIES_QUERY),
+            ],
+        )?,
+    )
+    .with_nested_userns(true)
+    .with_sys_chroot(true))
+}
+
+fn declaration(request: &BuildRequest, recipe: &KiwiRecipe, summaries: bool) -> Declaration {
+    let mut outputs = vec![Output {
+        name: recipe.name.clone(),
+        kind: "kiwi-image".into(),
+        name_is_placeholder: false,
+    }];
+    if summaries {
+        // The stem is kiwi-ng's artifact naming, unknown
+        // until it runs; declared under the recipe name
+        // like the image output, collected by spec glob.
+        outputs.push(Output {
+            name: format!("{}.pkgsummaries", recipe.name),
+            kind: "pkgsummaries".into(),
+            name_is_placeholder: false,
+        });
+    }
     Declaration {
         inputs: vec![Input {
             name: "recipe".into(),
@@ -522,11 +633,7 @@ fn declaration(request: &BuildRequest, recipe: &KiwiRecipe) -> Declaration {
                 constraint: None,
             })
             .collect(),
-        outputs: vec![Output {
-            name: recipe.name.clone(),
-            kind: "kiwi-image".into(),
-            name_is_placeholder: false,
-        }],
+        outputs,
     }
 }
 
@@ -613,7 +720,7 @@ impl RecipeBackend for KiwiBackend {
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
-        Ok(declaration(request, &recipe))
+        Ok(declaration(request, &recipe, summaries_enabled(request)?))
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -674,11 +781,22 @@ impl RecipeBackend for KiwiBackend {
             )])),
             None => step,
         };
-        let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
+        let summaries = summaries_enabled(request)?;
+        let mut steps = vec![step];
+        let mut specs = vec![other_artifact_spec(request, "kiwi-image", "kiwi/**")?];
+        if summaries {
+            steps.push(pkgsummaries_step(&target_dir, &recipe.image_type)?);
+            specs.push(other_artifact_spec(
+                request,
+                "pkgsummaries",
+                "kiwi/*.pkgsummaries",
+            )?);
+        }
+        let plan = BuildPlan::new(declaration(request, &recipe, summaries), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other, target_dir])
-            .with_build_steps(vec![step])
-            .with_artifact_specs(vec![other_artifact_spec(request, "kiwi-image", "kiwi/**")?]);
+            .with_build_steps(steps)
+            .with_artifact_specs(specs);
         plan.validate()?;
         Ok(plan)
     }
@@ -1384,5 +1502,62 @@ mod tests {
                 "bash"
             ]
         );
+    }
+
+    #[test]
+    fn pkgsummaries_sidecar_only_with_stock_marker() {
+        let (dir, request) = request_with(RECIPE);
+        let backend = KiwiBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            !declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "no marker, no sidecar: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "marker declares sidecar: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["kiwi-ng", "kiwi-pkgsummaries"]);
+        let args = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|a| a.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Stock create_container_package_list --summaries
+        // query format, byte for byte, over the saved
+        // container archive beside its .containerinfo.
+        assert!(
+            args.contains("[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\\n]"),
+            "stock summaries query: {args}"
+        );
+        assert!(args.contains(".containerinfo"), "stock pairing: {args}");
+        assert!(args.contains(".pkgsummaries"), "sidecar name: {args}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pkgsummaries_marker_escaping_sources_refuses() {
+        let (dir, request) = request_with(RECIPE);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+        let error = KiwiBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

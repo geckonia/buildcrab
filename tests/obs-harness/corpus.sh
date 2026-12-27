@@ -265,6 +265,10 @@ package_files() {
                             CVE-2024-23337.patch \
                             CVE-2024-53427.patch)
                         ;;
+                    buildcrab-modulemd)
+                        FILES=(buildcrab-modulemd.spec \
+                            _modulemd.yml)
+                        ;;
                     *)
                         FILES=("$base.spec")
                         ;;
@@ -287,7 +291,7 @@ package_files() {
                         ;;
                     buildcrab-modulemd)
                         FILES=(buildcrab-modulemd.spec \
-                            _modulemd.yaml)
+                            _modulemd.yml)
                         ;;
                     *)
                         FILES=("$base.spec")

@@ -2656,7 +2656,7 @@ for meta_pkg in buildcrab-flavor buildcrab-genbuildreqs \
         || fail_test "full provision sent no _meta for $meta_pkg"
 done
 for upload in buildcrab-modulemd.spec \
-        buildcrab-modulemd.changes _modulemd.yaml; do
+        buildcrab-modulemd.changes _modulemd.yml; do
     upload_body="$(provision_body "$tmp/prov-full" \
         "/source/buildcrab:stage2/buildcrab-modulemd/$upload")" \
         || fail_test "full provision sent no $upload"
@@ -5940,6 +5940,19 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd" ] || exit 1
+    # The modulemd sidecar uploads as _modulemd.yml on
+    # every rpm variant: the .yaml spelling is an OBS
+    # module-definition package and never dispatches, and
+    # the leap list omitting it would build unshaped.
+    for variant in tumbleweed leap factory-aarch64 factory-i586; do
+        export FIXTURE_VARIANT="$variant"
+        FILES=()
+        package_files rpm buildcrab-modulemd || exit 1
+        [ "${FILES[*]}" = "buildcrab-modulemd.spec _modulemd.yml" ] || exit 1
+    done
+    export FIXTURE_VARIANT=tumbleweed
+    [ -f "$HARNESS_DIR/corpus/modulemd/_modulemd.yml" ] || exit 1
+    [ ! -e "$HARNESS_DIR/corpus/modulemd/_modulemd.yaml" ] || exit 1
     # The real tier is pinned real source packages per
     # claimed entry; every backend names its slice, its
     # manifest files, and well-formed pins.

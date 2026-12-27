@@ -177,7 +177,7 @@ wildcard.
 Target supported set (not yet supported):
 
 - rpm/spec — incl. baselibs, flavors, modulemd sidecar
-  (`_modulemd.yaml` beside the recipe, stamped into
+  (`_modulemd.yml` beside the recipe, stamped into
   `OTHER/_modulemd.yaml` from the built RPMs in stock
   `writemodulemd` rendering shape — document markers,
   template key order, inline lists, folded description;

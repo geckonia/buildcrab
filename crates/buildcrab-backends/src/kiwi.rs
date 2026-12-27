@@ -68,6 +68,11 @@ fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
             "preferences" => {
+                if child.attribute("profiles").is_some() {
+                    return Err(unsupported(
+                        "kiwi profiles are not modelled; refusing".into(),
+                    ));
+                }
                 for pref in child.children().filter(|node| node.is_element()) {
                     match pref.tag_name().name() {
                         "type" => {
@@ -78,6 +83,11 @@ fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
                             {
                                 return Err(unsupported(
                                     "kiwi containerconfig is not modelled; refusing".into(),
+                                ));
+                            }
+                            if pref.attribute("profiles").is_some() {
+                                return Err(unsupported(
+                                    "kiwi profiles are not modelled; refusing".into(),
                                 ));
                             }
                             if pref.attribute("derived_from").is_some() {
@@ -125,6 +135,11 @@ fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
                             "kiwi packages element {:?} is not modelled; refusing",
                             package.tag_name().name()
                         )));
+                    }
+                    if package.attribute("profiles").is_some() {
+                        return Err(unsupported(
+                            "kiwi profiles are not modelled; refusing".into(),
+                        ));
                     }
                     let package_name = package.attribute("name").ok_or_else(|| {
                         BackendError::InvalidRecipe("kiwi <package> carries no name".into())
@@ -256,6 +271,11 @@ impl RecipeBackend for KiwiBackend {
                 vec![
                     StepText::literal("--type"),
                     StepText::literal(recipe.image_type.clone()),
+                    // Without --target-arch kiwi-ng builds the
+                    // host architecture; a modelled cross
+                    // target must name its arch explicitly.
+                    StepText::literal("--target-arch"),
+                    StepText::literal(request.arch()),
                     StepText::literal("system"),
                     StepText::literal("build"),
                     StepText::literal("--description"),
@@ -367,5 +387,36 @@ mod tests {
             let error = KiwiBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
+    }
+
+    #[test]
+    fn profiles_attribute_and_target_arch() {
+        for text in [
+            RECIPE.replace(
+                "<type image=\"oem\" filesystem=\"ext4\"/>",
+                "<type image=\"oem\" profiles=\"x\"/>",
+            ),
+            RECIPE.replace(
+                "<package name=\"bash\"/>",
+                "<package name=\"bash\" profiles=\"x\"/>",
+            ),
+            RECIPE.replace("<preferences>", "<preferences profiles=\"x\">"),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let error = KiwiBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains("profiles"), "{error}");
+        }
+        let (_dir, request) = request_with(RECIPE);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("--target-arch")),
+            "plan must pin the target arch, not default to host"
+        );
     }
 }

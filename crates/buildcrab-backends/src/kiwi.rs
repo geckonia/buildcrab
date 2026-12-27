@@ -51,7 +51,11 @@
 //! than the recipe describes. The engine never fetches:
 //! a repository element naming anything but
 //! `obsrepositories:/` would make kiwi-ng resolve
-//! outside the offline closure, so it refuses. No entry
+//! outside the offline closure, so it refuses.
+//! Package-summaries enablement (the request field or
+//! the staged `repos/.pkgsummaries` marker) refuses by
+//! name instead of shipping without the
+//! `.pkgsummaries` sidecar stock writes. No entry
 //! is claimed: a claim requires a clean dual-run corpus
 //! leg against stock obs-build, and until then every
 //! kiwi target refuses at the claimed-entry check.
@@ -66,8 +70,9 @@ use buildcrab_core::runner::StepText;
 
 use super::{
     BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag,
-    other_artifact_spec, read_recipe, resolve_container_timestamp, rpm_install_plan,
-    staged_recipe_dir, validate_bare_name, validate_image_init, validate_image_plan, workdir,
+    judge_package_summaries, other_artifact_spec, read_recipe, resolve_container_timestamp,
+    rpm_install_plan, staged_recipe_dir, validate_bare_name, validate_image_init,
+    validate_image_plan, workdir,
 };
 
 /// The kiwi backend.
@@ -566,6 +571,7 @@ impl RecipeBackend for KiwiBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "kiwi")?;
+        judge_package_summaries(request, "kiwi")?;
         // Judge the container timestamp whole at init
         // when the recipe is readable (the chosen type
         // decides consumption); an unreadable recipe
@@ -603,6 +609,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        judge_package_summaries(request, "kiwi")?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
@@ -866,6 +873,26 @@ mod tests {
         let (_dir, request) = request_with(RECIPE);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
         assert!(KiwiBackend::new().declare(&request).is_err());
+    }
+
+    #[test]
+    fn package_summaries_enablement_is_judged_not_dropped() {
+        let (dir, request) = request_with(RECIPE);
+        let backend = KiwiBackend::new();
+        let enabled = request.clone().with_package_summaries(true);
+        for error in [
+            backend.validate_init(&enabled).unwrap_err(),
+            backend.declare(&enabled).unwrap_err(),
+            backend
+                .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        }
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("pkgsummaries"), "{error}");
     }
 
     #[test]

@@ -236,12 +236,61 @@ pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "varia
 /// Request fields the container image backends (docker,
 /// kiwi) honour: the image fields plus the typed
 /// `source_date_epoch` the `container-timestamp:
-/// source_date_epoch` buildflag resolves through. The
-/// other image backends keep [`IMAGE_REQUEST_FIELDS`], so
-/// an epoch travelling to them refuses instead of
-/// dropping.
-pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] =
-    &["metadata", "release", "variant", "source_date_epoch"];
+/// source_date_epoch` buildflag resolves through and
+/// the package summaries enablement stock carries as
+/// the `repos/.pkgsummaries` marker. The other image
+/// backends keep [`IMAGE_REQUEST_FIELDS`], so either
+/// field travelling to them refuses instead of
+/// dropping; no other stock recipe writes the sidecar.
+pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
+    "metadata",
+    "release",
+    "variant",
+    "source_date_epoch",
+    "package_summaries",
+];
+
+/// Package-summaries enablement for a container backend:
+/// the request field, or the staged stock marker
+/// `repos/.pkgsummaries` judged as stock `test -e`
+/// judges it (a dangling or looping marker disables
+/// summaries). A marker resolving outside the staged
+/// sources refuses instead of being followed: only its
+/// existence is judged, never outside content.
+pub(crate) fn package_summaries_enabled(
+    request: &BuildRequest,
+    label: &str,
+) -> Result<bool, BackendError> {
+    let marker = request.sources().join("repos/.pkgsummaries");
+    let staged = marker.exists();
+    if staged
+        && let Ok(canonical) = marker.canonicalize()
+        && let Ok(root) = request.sources().canonicalize()
+        && !canonical.starts_with(&root)
+    {
+        return Err(BackendError::Unsupported(format!(
+            "{label} repos/.pkgsummaries marker escapes the staged sources; refusing"
+        )));
+    }
+    Ok(request.package_summaries() || staged)
+}
+
+/// Judge package-summaries enablement where sidecar
+/// generation is not modelled: enabled summaries refuse
+/// by name instead of shipping without the
+/// `.pkgsummaries` sidecar stock writes.
+pub(crate) fn judge_package_summaries(
+    request: &BuildRequest,
+    label: &str,
+) -> Result<(), BackendError> {
+    if package_summaries_enabled(request, label)? {
+        return Err(BackendError::Unsupported(format!(
+            "{label} package summaries (.pkgsummaries) generation is not modelled; \
+             refusing instead of shipping without the sidecar"
+        )));
+    }
+    Ok(())
+}
 
 /// Dependency flags the rpm-closure image backends
 /// honour, shared with the rpm backend's closure shape.

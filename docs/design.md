@@ -211,7 +211,13 @@ Target supported set (not yet supported):
   unknown top-level elements refuse by name; a judged
   `container-timestamp`
   buildflag stamps the kiwi-ng `SOURCE_DATE_EPOCH` for
-  the docker/oci container types), unclaimed
+  the docker/oci container types; package-summaries
+  enablement, carried as the `package_summaries`
+  request field, the staged `repos/.pkgsummaries`
+  marker stock judges, or a marker-only
+  `--repos-directory`, refuses by name instead of
+  shipping without the `.pkgsummaries` sidecar),
+  unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
@@ -260,7 +266,14 @@ Target supported set (not yet supported):
   `--timestamp=<epoch>`, garbage and a missing named
   input refusing instead of stock warn-and-continue;
   `Dockerfile.<flavor>` detection
-  with the flavour judged against the variant),
+  with the flavour judged against the variant;
+  package-summaries enablement, carried as the
+  `package_summaries` request field, the staged
+  `repos/.pkgsummaries` marker, or a marker-only
+  `--repos-directory`, refuses by name instead of
+  shipping without the `.pkgsummaries` sidecar stock
+  writes, and the field refuses on every backend but
+  docker and kiwi),
   unclaimed
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:` with the

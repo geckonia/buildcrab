@@ -3083,6 +3083,16 @@ pub struct BuildRequest {
     /// nothing, and refuses where it would produce packages.
     #[serde(skip_serializing_if = "is_false")]
     baselibs_internal: bool,
+    /// Package summaries requested: the scheduler
+    /// enablement stock carries as the
+    /// `SOURCES/repos/.pkgsummaries` marker, which the
+    /// docker and kiwi recipes judge to write a
+    /// `<stem>.pkgsummaries` sidecar. The marker is
+    /// scheduler state, not package source, so the
+    /// enablement travels in the request for dispatches
+    /// whose staged sources do not carry it.
+    #[serde(skip_serializing_if = "is_false")]
+    package_summaries: bool,
     /// Compiler-cache store archive, caller-side file path. A
     /// network store is not representable: the engine never fetches.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3173,6 +3183,8 @@ struct RawBuildRequest {
     #[serde(default)]
     baselibs_internal: bool,
     #[serde(default)]
+    package_summaries: bool,
+    #[serde(default)]
     sccache_store: Option<PathBuf>,
     #[serde(default)]
     sccache_create_archive: bool,
@@ -3244,6 +3256,7 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
             request = request.with_source_date_epoch(epoch)?;
         }
         request.baselibs_internal = raw.baselibs_internal;
+        request.package_summaries = raw.package_summaries;
         if let Some(sccache_store) = raw.sccache_store {
             request = request.with_sccache_store(sccache_store)?;
         }
@@ -3324,6 +3337,7 @@ impl BuildRequest {
             changelog: None,
             source_date_epoch: None,
             baselibs_internal: false,
+            package_summaries: false,
             sccache_store: None,
             sccache_create_archive: false,
             oldpackages_dir: None,
@@ -3497,6 +3511,12 @@ impl BuildRequest {
     /// Request internal baselibs generation.
     pub fn with_baselibs_internal(mut self, baselibs_internal: bool) -> Self {
         self.baselibs_internal = baselibs_internal;
+        self
+    }
+
+    /// Request the package-summaries sidecar.
+    pub fn with_package_summaries(mut self, package_summaries: bool) -> Self {
+        self.package_summaries = package_summaries;
         self
     }
 
@@ -3736,6 +3756,11 @@ impl BuildRequest {
     /// Whether internal baselibs generation was requested.
     pub fn baselibs_internal(&self) -> bool {
         self.baselibs_internal
+    }
+
+    /// Whether the package-summaries sidecar was requested.
+    pub fn package_summaries(&self) -> bool {
+        self.package_summaries
     }
 
     /// Compiler-cache store archive, when declared.
@@ -6447,6 +6472,7 @@ mod tests {
             .with_source_date_epoch(1_765_972_800)
             .unwrap()
             .with_baselibs_internal(true)
+            .with_package_summaries(true)
             .with_sccache_store("cache/sccache.tar")
             .unwrap()
             .with_preinstall_image("images/preinstall.tar")

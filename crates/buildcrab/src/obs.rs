@@ -277,6 +277,7 @@ pub struct ObsArgs {
     sccache_archive: Option<String>,
     sccache_create_archive: bool,
     oldpackages: Vec<String>,
+    repos_directory: Option<String>,
     staging: StagingMode,
     wipe: bool,
     kill: bool,
@@ -385,8 +386,8 @@ fn refused_flag(name: &str) -> Option<&'static str> {
         "overlay" | "rsync-src" | "rsync-dest" => {
             "copying an untrusted tree into the root is not supported"
         }
-        // Directory inputs with no request field to carry them.
-        "repos-directory" | "containers-directory" => {
+        // Directory input with no request field to carry it.
+        "containers-directory" => {
             "no request field honours this flag; refusing instead of ignoring it"
         }
         // VM disk spellings that are not inert plumbing this
@@ -740,6 +741,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 out.sccache_create_archive = true;
             }
             "oldpackages" => out.oldpackages.push(take_value(&mut index)?),
+            "repos-directory" => out.repos_directory = Some(take_value(&mut index)?),
             "copy-sources-asis" => {
                 no_value(&inline)?;
                 out.staging = StagingMode::CopyAsIs;
@@ -938,6 +940,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 out.sccache || out.sccache_create_archive || out.ccache_bare,
             ),
             ("--oldpackages", !out.oldpackages.is_empty()),
+            ("--repos-directory", out.repos_directory.is_some()),
             (
                 "--copy-sources-asis/--linksources",
                 out.staging != StagingMode::Copy,
@@ -6352,6 +6355,77 @@ fn declared_url_file_name(url: &str) -> Option<String> {
     Some(name)
 }
 
+/// Package-summaries enablement the adapter carries into
+/// the request: the staged `repos/.pkgsummaries` marker
+/// for the docker and kiwi recipes stock judges it in,
+/// or the marker in a `--repos-directory` the worker
+/// passes beside the sources (stock copies that
+/// directory to `SOURCES/repos` for the docker and
+/// kiwi recipes; `-` names no directory and drops
+/// nothing on any recipe). A repos directory carrying
+/// anything but the marker refuses naming the entry:
+/// repository definitions in it are not modelled and
+/// must not be dropped. A directory beside any other
+/// recipe refuses instead of being ignored, as no
+/// stock recipe but docker and kiwi writes the
+/// sidecar.
+fn package_summaries(
+    args: &ObsArgs,
+    env: &Env,
+    backend: &str,
+    view: &SourceView,
+) -> Result<bool, String> {
+    let container = matches!(backend, "docker" | "kiwi");
+    let mut enabled = container && view.path.join("repos/.pkgsummaries").exists();
+    match args.repos_directory.as_deref() {
+        None => {}
+        Some("-") => {}
+        Some(directory) => {
+            if !container {
+                return Err(format!(
+                    "--repos-directory is not supported for a {backend} recipe; \
+                     refusing instead of ignoring it"
+                ));
+            }
+            let directory = absolutize(env, Path::new(directory));
+            let entries = fs::read_dir(&directory).map_err(|error| {
+                format!(
+                    "--repos-directory {} cannot be read: {error}; refusing",
+                    directory.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "--repos-directory {} cannot be read: {error}; refusing",
+                        directory.display()
+                    )
+                })?;
+                if entry.file_name() != ".pkgsummaries" {
+                    return Err(format!(
+                        "--repos-directory entry {:?} is not modelled; \
+                         refusing instead of dropping it",
+                        entry.file_name()
+                    ));
+                }
+                let marker = entry.path();
+                if marker.exists() {
+                    if let Ok(canonical) = marker.canonicalize()
+                        && let Ok(root) = directory.canonicalize()
+                        && !canonical.starts_with(&root)
+                    {
+                        return Err("--repos-directory .pkgsummaries marker escapes the \
+                             directory; refusing"
+                            .to_owned());
+                    }
+                    enabled = true;
+                }
+            }
+        }
+    }
+    Ok(enabled)
+}
+
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -6749,6 +6823,9 @@ fn build_request(
     }
     if let Some(checks) = args.checks {
         request = request.with_checks(checks);
+    }
+    if package_summaries(args, env, backend, view)? {
+        request = request.with_package_summaries(true);
     }
     request = request.with_staging_mode(args.staging);
     if let Some((uid, gid)) = args.uid {
@@ -11009,9 +11086,96 @@ Source: demo
     }
 
     #[test]
+    fn repos_directory_marker_carries_package_summaries() {
+        // The worker enablement stock stages as
+        // repos/.pkgsummaries reaches the request field
+        // for docker; generation is not modelled, so the
+        // build refuses naming pkgsummaries before the
+        // root is adopted instead of shipping without
+        // the sidecar.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("Dockerfile");
+        fs::write(&recipe, "#!BuildTag: example/app:latest\nFROM scratch\n").unwrap();
+        let repos = dir.path().join("repos");
+        fs::create_dir_all(&repos).unwrap();
+        fs::write(repos.join(".pkgsummaries"), "").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--arch",
+                "x86_64",
+                "--root",
+                root.to_str().unwrap(),
+                "--repos-directory",
+                repos.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join("keep").exists(), "refusal deletes nothing");
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("pkgsummaries"), "{log}");
+        // A repos directory carrying repository
+        // definitions refuses naming the entry instead
+        // of dropping it.
+        fs::write(repos.join("demo.repo"), "[demo]\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--arch",
+                "x86_64",
+                "--root",
+                root.to_str().unwrap(),
+                "--repos-directory",
+                repos.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join("keep").exists(), "refusal deletes nothing");
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("--repos-directory"), "{log}");
+        assert!(log.contains("demo.repo"), "{log}");
+        assert!(
+            parse_ok(&["--repos-directory=-"])
+                .repos_directory
+                .as_deref()
+                == Some("-")
+        );
+        // A repos directory beside a recipe stock never
+        // writes summaries for refuses naming the flag.
+        let spec = sources.join("demo.spec");
+        fs::write(&spec, "Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        fs::remove_file(repos.join("demo.repo")).unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--arch",
+                "x86_64",
+                "--root",
+                root.to_str().unwrap(),
+                "--repos-directory",
+                repos.to_str().unwrap(),
+                spec.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join("keep").exists(), "refusal deletes nothing");
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("--repos-directory"), "{log}");
+    }
+
+    #[test]
     fn silent_drops_refuse_naming_the_flag() {
         for (args, flag) in [
-            (vec!["--repos-directory", "/repos"], "--repos-directory"),
             (
                 vec!["--containers-directory", "/containers"],
                 "--containers-directory",

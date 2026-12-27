@@ -20,7 +20,7 @@ b=$!
 run bash -c '
 set -e
 . tests/obs-harness/corpus.sh
-for b in rpm deb arch flatpak apk; do
+for b in rpm deb arch flatpak apk kiwi; do
   validate_fixture_identity "$b" tumbleweed >/dev/null
   tier_packages "$b" smoke; smoke=("${PACKAGES[@]}")
   tier_packages "$b" full; full=("${PACKAGES[@]}")
@@ -38,14 +38,12 @@ for b in rpm deb arch flatpak apk; do
     printf "%s\n" "${full[@]}" | grep -qx "$pkg"
   done
 done
-# Kiwi is unclaimed prep evidence: identity, smoke and
-# full tiers validate; the real tier refuses (no pinned
-# real recipe) instead of being invented for the loop.
-validate_fixture_identity kiwi tumbleweed >/dev/null
+# Kiwi is unclaimed prep evidence: the loop above
+# validates smoke/full/real (real pins the upstream
+# Tumbleweed container description); the aarch64
+# identity validates here too.
 validate_fixture_identity kiwi factory-aarch64 >/dev/null
-tier_packages kiwi smoke; [ "${#PACKAGES[@]}" -gt 0 ]
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
-if tier_packages kiwi real; then exit 1; fi
 # Preinstallimage is unclaimed prep evidence with no
 # failing package: identity, smoke and full tiers
 # validate (full strictly extends smoke); the real tier

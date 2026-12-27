@@ -6035,11 +6035,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ -f "$HARNESS_DIR/corpus/modulemd/_modulemd.yml" ] || exit 1
     [ ! -e "$HARNESS_DIR/corpus/modulemd/_modulemd.yaml" ] || exit 1
     # The real tier is pinned real source packages per
-    # claimed entry; every backend names its slice, its
+    # entry; every backend names its slice, its
     # manifest files, and well-formed pins.
     [ "$(tier_budget_seconds real)" = "5400" ] || exit 1
     for spec in "rpm cowsay haveged jq" "deb netbase hostname" \
-        "arch cowsay" "flatpak converternow" "apk tree"; do
+        "arch cowsay" "flatpak converternow" "apk tree" \
+        "kiwi tumbleweed-container"; do
         read -r backend pkgs <<<"$spec"
         tier_packages "$backend" real || exit 1
         [ "${PACKAGES[*]}" = "$pkgs" ] || exit 1
@@ -6253,10 +6254,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
     [ "$(backend_recipe apk buildcrab-hello)" = "APKBUILD" ] || exit 1
     [ "$(backend_recipe kiwi buildcrab-hello)" = "buildcrab-hello.kiwi" ] || exit 1
-    # Kiwi is unclaimed prep evidence: no real tier is
-    # pinned, so the real tier refuses instead of
-    # inventing a pinned recipe.
-    ! tier_packages kiwi real || exit 1
+    # Kiwi is unclaimed prep evidence; its pinned real
+    # tier claims nothing, and synthetic packages are
+    # never real-tier packages.
     ! real_package kiwi buildcrab-hello || exit 1
     # Preinstallimage is unclaimed prep evidence with no
     # failing package (the stock build only tars the
@@ -6280,6 +6280,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ ! -e "$HARNESS_DIR/corpus/preinstallimage.conf" ] || exit 1
     ! tier_packages preinstallimage real || exit 1
     ! real_package preinstallimage buildcrab-hello || exit 1
+    ! real_pins kiwi tumbleweed buildcrab-hello || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1

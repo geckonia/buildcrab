@@ -51,7 +51,8 @@ shape refuses by name.
 The corpus legs are wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, projects, recipe, package
 files, tumbleweed x86_64 and factory-aarch64 aarch64
-variants; the real tier refuses, no pinned recipe),
+variants; the real tier pins the upstream
+kiwi-descriptions Tumbleweed container description),
 `corpus/kiwi.conf` with the auxiliary Tumbleweed project
 per leg (the aarch64 auxiliary carrying the ports
 repository identity) pathing the reduced config whose

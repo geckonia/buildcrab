@@ -69,8 +69,9 @@ One engine, two caller surfaces:
   (kde-config excluded, a relocated-name collision
   refusing instead of stock's silent overwrite), parent
   directories `%dir` 0755 root except filesystem-owned
-  ones, a `%ghost` symlink kept as a ghost symlink with
-  its recorded target, and auto-requires/provides with an
+  ones (without a filesystem package, parents stay owned
+  where stock refuses to generate at all), a `%ghost`
+  symlink kept as a ghost symlink with its recorded target, and auto-requires/provides with an
   ldconfig scriptlet pair. Prefixed bare naming
   (`targettype 32bit demo`) generates here although stock
   `mkbaselibs` silently drops it — its package collection

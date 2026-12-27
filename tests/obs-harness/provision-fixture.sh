@@ -819,7 +819,8 @@ check_baselibs_conf() {
     # names the expected target and fixture whole, in the
     # prefixed package form stock mkbaselibs collects: the
     # prefixed bare form is silently dropped by stock, so
-    # both arms could do nothing and agree. Missing or wrong content there,
+    # both arms could do nothing and agree. Missing or
+    # wrong content there,
     # or a stray config beside any other package, refuses
     # before any PUT instead of silently skipping the
     # upload or sending it. The read draws from the

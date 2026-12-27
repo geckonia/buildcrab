@@ -556,6 +556,7 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
             )));
         }
         let mut architecture = None;
+        let mut essential_seen = false;
         for field in &fields[4..] {
             let Some((key, value)) = field.split_once('=') else {
                 return Err(BackendError::InvalidRecipe(
@@ -570,6 +571,24 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
                     return Err(BackendError::InvalidRecipe(
                         ".dsc Package-List line repeats arch=".into(),
                     ));
+                }
+                // Essential is binary-package metadata the
+                // build carries into the .deb control; it does
+                // not change the declared output set, so the
+                // modelled values are yes and no, once.
+                "essential" if !essential_seen && matches!(value, "yes" | "no") => {
+                    essential_seen = true;
+                }
+                "essential" if essential_seen => {
+                    return Err(BackendError::InvalidRecipe(
+                        ".dsc Package-List line repeats essential=".into(),
+                    ));
+                }
+                "essential" => {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        ".dsc Package-List essential value {} is not yes or no",
+                        named_value(value)
+                    )));
                 }
                 // A profile-restricted package is not built
                 // without its profile; the output set depends on
@@ -6274,6 +6293,36 @@ mod tests {
         let error = DebBackend::new().declare(&request).unwrap_err();
         let _ = std::fs::remove_dir_all(dir);
         error
+    }
+
+    #[test]
+    fn dsc_package_list_essential_is_modelled() {
+        // hostname's real .dsc carries essential=yes; it is
+        // binary metadata, not an output-set change. A bad
+        // value and a repeat refuse by name.
+        for value in ["yes", "no"] {
+            let essential = DSC.replace(
+                "hello deb misc optional arch=amd64",
+                &format!("hello deb misc optional arch=amd64 essential={value}"),
+            );
+            let (dir, request) = dsc_fixture(&essential, &["hello_1.0.tar.gz"]);
+            let declaration = DebBackend::new()
+                .declare(&request)
+                .unwrap_or_else(|error| panic!("essential={value} modelled: {error}"));
+            assert_eq!(declaration.outputs.len(), 2);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for bad in ["essential=maybe", "essential=yes essential=no"] {
+            let dsc = DSC.replace(
+                "hello deb misc optional arch=amd64",
+                &format!("hello deb misc optional arch=amd64 {bad}"),
+            );
+            let error = dsc_err(&dsc, &["hello_1.0.tar.gz"]);
+            assert!(
+                error.to_string().contains("essential"),
+                "{bad} must refuse naming essential: {error}"
+            );
+        }
     }
 
     const QUILT: &str = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n";

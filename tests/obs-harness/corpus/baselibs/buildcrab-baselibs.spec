@@ -10,6 +10,10 @@ and a pkgconfig file. Full-tier dual-run corpus package:
 on i586 baselibs generation produces the 32bit package
 for x86_64; on x86_64 it is the stock no-op.
 
+%prep
+
+%build
+
 %install
 mkdir -p %{buildroot}%{_libdir}/buildcrab-baselibs
 mkdir -p %{buildroot}%{_libdir}/pkgconfig

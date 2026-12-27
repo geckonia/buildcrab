@@ -3910,11 +3910,14 @@ sed -n -e '/^fixture_package_dir() {/,/^}/p' \
 [ -s "$tmp/provision-package.sh" ] \
     || fail_test "provision-fixture.sh has no provision_fixture_package"
 provision_case() {
-    # $1 = package, $2 = script dir, $3 = record file;
+    # $1 = package, $2 = script dir, $3 = record file,
+    # $4 = backend (default rpm);
     # curl_bounded records argv and uploaded file content,
     # failing on a missing upload file as curl does.
     (
         # shellcheck disable=SC2034 # read by the extracted function
+        FIXTURE_BACKEND="${4:-rpm}"
+        # shellcheck disable=SC2034
         SCRIPT_DIR="$2"
         # shellcheck disable=SC2034
         BASE_URL="http://127.0.0.1:9"
@@ -3960,6 +3963,20 @@ grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/baselibs.conf http://127
 grep -qx "targettype 32bit buildcrab-baselibs" \
     "$tmp/provision-baselibs.record" \
     || fail_test "uploaded baselibs.conf content differs"
+# The deb corpus package of the same name carries
+# baselibs-deb.conf, not the rpm baselibs.conf: the
+# selector is backend-gated, so deb provisioning uploads
+# the deb sibling and never demands the rpm config.
+: > "$tmp/provision-deb-baselibs.record"
+provision_case buildcrab-baselibs "$HARNESS_DIR" \
+    "$tmp/provision-deb-baselibs.record" deb \
+    || fail_test "provisioning deb buildcrab-baselibs failed"
+grep -q -- "--data-binary @$HARNESS_DIR/corpus/deb/buildcrab-baselibs/baselibs-deb.conf http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-baselibs/baselibs-deb.conf" \
+    "$tmp/provision-deb-baselibs.record" \
+    || fail_test "deb baselibs-deb.conf not uploaded"
+if grep -q "/baselibs.conf" "$tmp/provision-deb-baselibs.record"; then
+    fail_test "deb baselibs uploaded an rpm baselibs.conf"
+fi
 : > "$tmp/provision-hello.record"
 provision_case buildcrab-hello "$HARNESS_DIR" \
     "$tmp/provision-hello.record" \

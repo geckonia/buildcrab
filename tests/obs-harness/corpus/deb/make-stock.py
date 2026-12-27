@@ -156,8 +156,11 @@ def upload_set(package):
                 src, f"{package}-{upstream}", skip_debian=True
             )
             if not component
-            or not entry[0].startswith(
-                f"{package}-{upstream}/data"
+            or not (
+                entry[0] == f"{package}-{upstream}/data"
+                or entry[0].startswith(
+                    f"{package}-{upstream}/data/"
+                )
             )
         ]
         orig = tarball_bytes(orig_entries, "w:gz")

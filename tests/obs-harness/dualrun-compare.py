@@ -951,16 +951,31 @@ def modulemd_problem(text, stamp=None):
             ):
         return "_modulemd.yaml is not printable LF text"
     unquoted = text.replace("'", "").replace('"', "")
-    release = stamp if verified_stamp(stamp, stamp) else "1"
-    tokens = (
-        "document: modulemd",
-        "name: buildcrab-modulemd",
-        "stream: stable",
-        "MIT",
-        f"buildcrab-modulemd-0:1.0-{release}.noarch",
-        f"buildcrab-modulemd-0:1.0-{release}.src",
+    # The verified stamp is the arm's _buildenv release;
+    # a canonical counter.bcnt is the only release the
+    # NEVRAs may carry beside the plain fixture release.
+    release = (
+        stamp
+        if stamp is not None
+        and release_incarnation(stamp)[0] is not None
+        else "1"
     )
-    missing = [token for token in tokens if token not in unquoted]
+    # Line-anchored tokens: a token hiding inside a
+    # longer value (name: buildcrab-modulemd-evil, a
+    # NEVRA with a trailing suffix) is not the fixture
+    # document, however identical both arms are.
+    tokens = (
+        r"^document: modulemd$",
+        r"^  name: buildcrab-modulemd$",
+        r"^  stream: stable$",
+        r"^\s*- MIT$",
+        rf"^\s*- buildcrab-modulemd-0:1\.0-{re.escape(release)}\.noarch$",
+        rf"^\s*- buildcrab-modulemd-0:1\.0-{re.escape(release)}\.src$",
+    )
+    missing = [
+        token for token in tokens
+        if re.search(token, unquoted, re.MULTILINE) is None
+    ]
     if missing:
         return (
             "_modulemd.yaml does not carry the fixture "
@@ -977,7 +992,8 @@ def normalized_modulemd(text, stamp=None):
     byte compares as written, so a rendering difference
     between stock and engine diffs instead of hiding.
     """
-    if verified_stamp(stamp, stamp):
+    if stamp is not None \
+            and release_incarnation(stamp)[0] is not None:
         return text.replace(f"-{stamp}.", "-incarnation.")
     return text
 

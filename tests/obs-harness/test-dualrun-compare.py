@@ -2797,6 +2797,13 @@ for name, content in (
         MODULEMD_TEXT.replace("1.0-1.", "1.0-9.9."),
     ),
     (
+        "modulemd-token-hiding-both",
+        MODULEMD_TEXT.replace(
+            "name: buildcrab-modulemd",
+            "name: buildcrab-modulemd-evil",
+        ),
+    ),
+    (
         "modulemd-missing-src-nevra-both",
         MODULEMD_TEXT.replace(
             "      - 'buildcrab-modulemd-0:1.0-1.src'\n", ""

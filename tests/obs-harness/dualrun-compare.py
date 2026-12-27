@@ -57,7 +57,11 @@ engine output. Each arm provisions a fresh fixture project
 (a retained project is deleted first), so the source
 revision counter resets and both arms build the same
 srcmd5 at the same counter; the build count can still
-differ with settle dispatch. Binary names, log Wrote
+differ with settle dispatch. The counter, the srcmd5,
+and the _buildenv bdep closure therefore compare exact
+across arms -- a differing counter is a retained fixture
+project, a differing srcmd5 or closure is fixture drift,
+and only the bcnt drops. Binary names, log Wrote
 markers, and the modelled
 meta fields carrying the incarnation (rpm RELEASE,
 SOURCERPM, and own-package dependency EVRs; arch pkgver;
@@ -2089,32 +2093,39 @@ def buildenv_problems(snap, expected):
 
 
 def buildenv_problems_and_stamp(snap, expected):
-    """(problems, verified stamp|None) for files/_buildenv.
+    """(problems, verified stamp|None, identity|None).
 
-    _buildenv compares by presence only (its content names the
-    build host and time), but the content must still be the
-    buildinfo document OBS serves for the expected identity
-    (package/project/repository/arch, threaded from compare):
-    garbage identical in both arms, or a plausible identity
-    for another cell, is broken evidence, not presence. The
-    stamp is the scheduler release incarnation, returned
-    only when the whole document is problem-free: it is
-    the licence to drop that exact stamp from binary
-    names and meta lines, and nothing else drops.
+    _buildenv compares by presence in the binary list (its
+    content names the build host and time), but the content
+    must still be the buildinfo document OBS serves for the
+    expected identity (package/project/repository/arch,
+    threaded from compare): garbage identical in both arms,
+    or a plausible identity for another cell, is broken
+    evidence, not presence. The stamp is the scheduler
+    release incarnation, returned only when the whole
+    document is problem-free: it is the licence to drop
+    that exact stamp from binary names and meta lines, and
+    nothing else drops. The identity -- counter (with its
+    distro prefix), srcmd5, and the full bdep closure --
+    is likewise returned only problem-free, for compare()
+    to assert exact across arms: each arm provisions a
+    fresh fixture project, so the counter resets to the
+    same value for the same source, and only the bcnt may
+    differ with settle dispatch.
     """
     if "_buildenv" not in snap["binaries"]:
-        return [], None
+        return [], None, None
     path = snap["dir"] / "files" / "_buildenv"
     try:
         data = read_regular_bytes(path)
     except (OSError, ValueError) as error:
-        return [f"_buildenv listed but unreadable: {error!r}"], None
+        return [f"_buildenv listed but unreadable: {error!r}"], None, None
     root, problem = parse_xml_evidence(data, "_buildenv")
     if problem:
-        return [problem], None
+        return [problem], None, None
     problems = []
     if root.tag != "buildinfo":
-        return [f"_buildenv root is {root.tag!r}, not buildinfo"], None
+        return [f"_buildenv root is {root.tag!r}, not buildinfo"], None, None
     if set(root.attrib) != {"project", "repository", "package"}:
         problems.append(f"_buildenv attributes are unmodelled: {root.attrib!r}")
     else:
@@ -2131,6 +2142,7 @@ def buildenv_problems_and_stamp(snap, expected):
     values = {}
     seen = []
     bdep_names = []
+    bdep_closure = []
     for child in root:
         if child.tag == "bdep":
             # The same name may close from two path
@@ -2141,6 +2153,7 @@ def buildenv_problems_and_stamp(snap, expected):
                 child.attrib.get("project", ""),
                 child.attrib.get("arch", ""),
             ))
+            bdep_closure.append(tuple(sorted(child.attrib.items())))
             # Epoch is optional in the scheduler
             # spelling. Release is optional only for a
             # deb/arch/apk bdep, whose native version may
@@ -2343,7 +2356,19 @@ def buildenv_problems_and_stamp(snap, expected):
                 )
         if counter is not None and not problems:
             stamp = values["release"]
-    return problems, stamp
+    identity = None
+    if not problems:
+        counter = None
+        if stamp is not None:
+            parts = stamp.split(".")
+            prefix = parts[0] if len(parts) == 3 else ""
+            counter = (prefix, release_incarnation(stamp)[0])
+        identity = {
+            "counter": counter,
+            "srcmd5": values.get("srcmd5"),
+            "bdeps": tuple(sorted(bdep_closure)),
+        }
+    return problems, stamp, identity
 
 
 # The rpmlint check-time report shape: the exact header and
@@ -7677,6 +7702,45 @@ def compare(
         }
         buildenv_by_label[label] = buildenv_problems_and_stamp(
             snap, expected)
+    # Fresh fixture per arm: the counter resets to the same
+    # value for the same source and the closure resolves
+    # against the same repositories, so counter, srcmd5,
+    # and bdep closure are exact across arms and only the
+    # bcnt drops. A differing counter is a retained fixture
+    # project; a differing srcmd5 or closure is fixture
+    # drift. Either is broken evidence, never parity --
+    # without this assert the normalized names pair clean
+    # over it. An arm with no problem-free _buildenv has no
+    # identity to assert; its absence or problems diff at
+    # their usual places.
+    stock_identity = buildenv_by_label["stock"][2]
+    engine_identity = buildenv_by_label["engine"][2]
+    if stock_identity is not None and engine_identity is not None:
+        if stock_identity["counter"] != engine_identity["counter"]:
+            diffs.append(
+                f"scheduler counter differs: stock "
+                f"{stock_identity['counter']!r} engine "
+                f"{engine_identity['counter']!r} (retained "
+                f"fixture project)"
+            )
+        if stock_identity["srcmd5"] != engine_identity["srcmd5"]:
+            diffs.append(
+                f"_buildenv srcmd5 differs: stock "
+                f"{stock_identity['srcmd5']!r} engine "
+                f"{engine_identity['srcmd5']!r} (fixture drift)"
+            )
+        if stock_identity["bdeps"] != engine_identity["bdeps"]:
+            drifted = sorted({
+                dict(entry)["name"]
+                for entry in (
+                    set(stock_identity["bdeps"])
+                    ^ set(engine_identity["bdeps"])
+                )
+            })
+            diffs.append(
+                f"_buildenv bdep closure differs: {drifted!r} "
+                f"(fixture drift)"
+            )
     # Arch pkgrel parity-compat pin: stock leaves the
     # recipe pkgrel (openSUSE/obs-build#984) and the
     # comparison drops the slot, so the engine arm is

@@ -12,7 +12,31 @@ run python3 tests/obs-harness/test-dualrun-compare.py &
 a=$!
 run python3 tests/obs-harness/test-snapshot-extract.py &
 b=$!
-run bash -c 'set -e; . tests/obs-harness/corpus.sh; for b in rpm deb arch flatpak apk; do tier_packages "$b" smoke; [ "${#PACKAGES[@]}" -eq 3 ]; validate_fixture_identity "$b" tumbleweed >/dev/null; done; tier_packages rpm full; [ "${#PACKAGES[@]}" -eq 6 ]' &
+# Corpus tier shape is derived from corpus.sh, never a
+# hardcoded count: a tier addition must not break this
+# loop the way baselibs broke the rpm-full count. Full
+# strictly extends smoke, every tier is unique and
+# non-empty, and each backend identity validates.
+run bash -c '
+set -e
+. tests/obs-harness/corpus.sh
+for b in rpm deb arch flatpak apk; do
+  validate_fixture_identity "$b" tumbleweed >/dev/null
+  tier_packages "$b" smoke; smoke=("${PACKAGES[@]}")
+  tier_packages "$b" full; full=("${PACKAGES[@]}")
+  tier_packages "$b" real; real=("${PACKAGES[@]}")
+  [ "${#smoke[@]}" -gt 0 ] && [ "${#real[@]}" -gt 0 ]
+  [ "${#full[@]}" -gt "${#smoke[@]}" ]
+  for tier in smoke full real; do
+    declare -n pkgs="$tier"
+    [ "$(printf "%s\n" "${pkgs[@]}" | sort -u | wc -l)" -eq "${#pkgs[@]}" ]
+    unset -n pkgs
+  done
+  for pkg in "${smoke[@]}"; do
+    printf "%s\n" "${full[@]}" | grep -qx "$pkg"
+  done
+done
+' &
 c=$!
 rc=0
 for pid in $a $b $c; do wait "$pid" || rc=1; done

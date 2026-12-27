@@ -20,7 +20,11 @@
 # every manifest file is reused without a download.
 # Arch and flatpak recipes carry a network source
 # upstream; exactly that source is rewritten to the
-# uploaded pinned file, any other shape refuses.
+# uploaded pinned file, any other shape refuses. The
+# kiwi description carries a network repository
+# upstream; exactly that repository element is dropped
+# (the OBS project path supplies the fixture
+# repository), any other repository shape refuses.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -101,10 +105,11 @@ transformed = 0
 for line in extra:
     parts = line.split()
     if len(parts) == 3 and parts[0] == "transformed":
-        # Only the arch/flatpak recipe is rewritten; its
+        # Only the arch/flatpak/kiwi recipe is rewritten; its
         # post-transform digest replaces the pin exactly
         # once. Any other transformed claim refuses.
-        recipe = {"arch": "PKGBUILD", "flatpak": "flatpak.yaml"}.get(backend)
+        recipe = {"arch": "PKGBUILD", "flatpak": "flatpak.yaml",
+                  "kiwi": f"{pkg}.kiwi"}.get(backend)
         if recipe is None or parts[2] != recipe or transformed:
             sys.exit(1)
         transformed += 1
@@ -186,7 +191,24 @@ def sub(path, old, new):
         sys.exit(f"fetch-real-corpus: {path.name} does not carry the pinned {old!r} exactly once; refusing")
     path.write_text(text.replace(old, new))
 
-if backend == "arch" and pkg == "cowsay":
+if backend == "kiwi" and pkg == "tumbleweed-container":
+    recipe = root / "tumbleweed-container.kiwi"
+    text = recipe.read_text()
+    repository = (
+        '    <repository type="rpm-md" alias="Tumbleweed">\n'
+        '        <source path="https://download.opensuse.org/'
+        'tumbleweed/repo/oss"/>\n'
+        '    </repository>\n'
+    )
+    if text.count(repository) != 1:
+        sys.exit("fetch-real-corpus: tumbleweed-container.kiwi "
+                 "repository shape refused")
+    text = text.replace(repository, "")
+    if "<repository" in text or "<source" in text:
+        sys.exit("fetch-real-corpus: tumbleweed-container.kiwi "
+                 "still names a repository; refusing")
+    recipe.write_text(text)
+elif backend == "arch" and pkg == "cowsay":
     recipe = root / "PKGBUILD"
     sub(recipe, "makedepends=('git')", "makedepends=()")
     sub(recipe, "source=(\"git+https://github.com/cowsay-org/cowsay.git#tag=v${pkgver}\")",
@@ -270,10 +292,17 @@ PYEOF
                 exit 1
             }
             ;;
+        kiwi)
+            grep -qE '<image schemaversion="[^"]+" name="Tumbleweed-container">' \
+                "$work/src/$recipe" || {
+                echo "fetch-real-corpus: $recipe does not name the pinned image; refusing" >&2
+                exit 1
+            }
+            ;;
     esac
     printf '%s\n' "$pins" > "$work/src/.pinned"
     case "$BACKEND" in
-        arch|flatpak)
+        arch|flatpak|kiwi)
             recipe_file="$(backend_recipe "$BACKEND" "$pkg")"
             printf 'transformed %s %s\n' \
                 "$(sha256sum "$work/src/$recipe_file" | cut -d' ' -f1)" \

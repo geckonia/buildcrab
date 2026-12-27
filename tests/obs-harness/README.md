@@ -39,12 +39,15 @@ under the same assertions, never proof, and it has no CI
 leg until claimed.
 
 The real tier (`run-harness.sh real <backend>`) dual-runs
-pinned real source packages per claimed entry under the
+pinned real source packages per entry under the
 same assertions: rpm `cowsay`/`haveged`/`jq` (Factory
 pins; Leap 16.0 pins under the leap variant, Factory
 pins on factory-aarch64), deb `netbase`/`hostname`
 (Debian 13 native), arch `cowsay`, apk `tree` (Alpine
 3.20), and flatpak `converternow` (Freedesktop 24.08).
+Kiwi's real tier pins `tumbleweed-container` the same
+way as unclaimed prep evidence; it claims nothing
+until a clean dual-run reads it.
 The synthetic corpus cannot cover real recipe shapes --
 large dependency closures, scriptlets, `%check`,
 debuginfo, subpackages -- so a drop-in claim needs this
@@ -59,6 +62,9 @@ refuses before provisioning. Arch and flatpak recipes
 carry a network source upstream; the fetch rewrites
 exactly that source to the uploaded pinned file and
 refuses any other shape, so the build fetches nothing.
+The kiwi description carries a network repository
+upstream; the fetch drops exactly that repository
+element and refuses any other repository shape.
 Each rpm package carries the checked-in fixed `.changes`
 entry under `corpus/real/`, so both arms build with the
 same `SOURCE_DATE_EPOCH`. The real tier is local
@@ -81,11 +87,15 @@ Backends: rpm, deb, arch, flatpak,
 apk, kiwi, and preinstallimage (kiwi and preinstallimage
 are unclaimed prep evidence: smoke and full tiers
 dual-run against stock and report differences, the
-engine refusing the unclaimed entry at init; no real
-tier is pinned for either and no CI leg gates them.
-Preinstallimage has no failing package -- the stock
-build only tars the installed root -- so its smoke tier
-is hello/unresolvable and full adds extra),
+engine refusing the unclaimed entry at init, and no CI
+leg gates them. Kiwi's real tier pins the upstream
+kiwi-descriptions Tumbleweed container description, its
+network repository dropped at fetch since the OBS project
+path supplies the fixture repository; no real tier is
+pinned for preinstallimage. Preinstallimage has no
+failing package -- the stock build only tars the
+installed root -- so its smoke tier is
+hello/unresolvable and full adds extra),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and

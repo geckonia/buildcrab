@@ -10,11 +10,14 @@
 # unclaimed prep evidence: their legs dual-run against
 # stock and report differences (the engine refuses the
 # unclaimed entry at init) until a clean full-tier
-# report claims them; no real tier is pinned for either.
-# Preinstallimage has no failing package: the stock
-# build only tars the installed root, so its smoke tier
-# is the success and no-dispatch shapes and full adds
-# the richer extra package.
+# report claims them. Kiwi's real tier pins one small
+# upstream description as prep evidence, which claims
+# nothing until a clean dual-run reads it; no real tier
+# is pinned for preinstallimage. Preinstallimage has no
+# failing package: the stock build only tars the
+# installed root, so its smoke tier is the success and
+# no-dispatch shapes and full adds the richer extra
+# package.
 #
 # Cost shape: the dev loop is fixture validation only
 # (scripts/dev-validate.sh, 5-minute bound); smoke is CI;
@@ -29,7 +32,7 @@
 # multibuild flavor, genbuildreqs, and modulemd; deb:
 # debtransform
 # diff/quilt/archive/zst shapes).
-# Real dual-runs pinned real source packages per claimed
+# Real dual-runs pinned real source packages per
 # entry: the synthetic corpus cannot cover real recipe
 # shapes (large dependency closures, scriptlets, %check,
 # debuginfo, subpackages), so a drop-in claim needs this
@@ -38,13 +41,21 @@
 # Leap 16.0 pins under the leap variant, Factory pins on
 # aarch64), deb netbase/hostname (Debian 13 native), arch
 # cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
-# (Freedesktop 24.08). Sources are not checked in;
+# (Freedesktop 24.08), kiwi tumbleweed-container (the
+# upstream kiwi-descriptions Tumbleweed container
+# description, unclaimed prep evidence). Sources are
+# not checked in;
 # fetch-real-corpus.sh downloads every pinned file,
 # verifies its sha256, and materialises exactly the
 # manifest file list. Arch and flatpak recipes carry a
 # network source upstream; the fetch rewrites exactly
 # that source to the uploaded pinned file and refuses
 # any other shape, so the build itself fetches nothing.
+# The kiwi description carries a network repository
+# upstream; the fetch drops exactly that repository
+# element (the OBS project path supplies the fixture
+# repository, as in the synthetic kiwi corpus) and
+# refuses any other repository shape.
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Package names repeat
@@ -147,6 +158,11 @@ tier_packages() {
         apk:real)
             PACKAGES=(
                 tree
+            )
+            ;;
+        kiwi:real)
+            PACKAGES=(
+                tumbleweed-container
             )
             ;;
         deb:full)
@@ -473,7 +489,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow|tumbleweed-container)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;
@@ -491,6 +507,7 @@ real_package() {
         rpm:cowsay|rpm:haveged|rpm:jq) return 0 ;;
         deb:netbase|deb:hostname) return 0 ;;
         arch:cowsay|apk:tree|flatpak:converternow) return 0 ;;
+        kiwi:tumbleweed-container) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -544,6 +561,9 @@ real_pins() {
             echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/linux/io.github.ferraridamiano.ConverterNOW.desktop 225477c8e79ca5a0e943fa79cf2c8e8315daa59504bdac48c288f7ee60433f63 io.github.ferraridamiano.ConverterNOW.desktop"
             echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/linux/io.github.ferraridamiano.ConverterNOW.appdata.xml f055f0b7a6d21ef5bb14b1d725b0e8a8762fd3b26b2654cbee51ce6859aa675b io.github.ferraridamiano.ConverterNOW.appdata.xml"
             echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/assets/app_icons/logo.svg ac810a8e92ad1babd6fdb6a4c999d5a41b3cd9af3de9e557f22106c96759a129 logo.svg"
+            ;;
+        kiwi:tumbleweed:tumbleweed-container)
+            echo "https://raw.githubusercontent.com/OSInside/kiwi-descriptions/dcd200e9af3d30de4686ca77579babb5adb384b0/suse/x86_64/suse-tumbleweed-docker/appliance.kiwi 476c00f769fec36b636f794f77a476734612f83ca9ccdc29a553e6f7874ccd3c tumbleweed-container.kiwi"
             ;;
         *) return 1 ;;
     esac

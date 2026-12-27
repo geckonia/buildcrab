@@ -178,7 +178,11 @@ Target supported set (not yet supported):
 
 - rpm/spec — incl. baselibs, flavors, modulemd sidecar
   (`_modulemd.yaml` beside the recipe, stamped into
-  `OTHER/_modulemd.yaml` from the built RPMs), cross/qemu arch
+  `OTHER/_modulemd.yaml` from the built RPMs; a `.pst`
+  sidecar and unmodelled document kinds refuse, and the
+  shape is corpus-modelled in the rpm full tier, not
+  claim evidence until a clean dual-run updates the
+  evidence tuple), cross/qemu arch
 - flatpak — manifest parse
   (app-id/runtime/sdk), archive-source URL rewrite to local files
   for offline build, runtime/SDK tarball unpack, flatpak-builder +

@@ -235,11 +235,12 @@ pub(crate) fn other_artifact_spec(
 }
 
 /// A bare package or image name: one token, no path, no
-/// glob, no leading dash, no whitespace or control. The
+/// glob, no leading dash or bang (the stock packdep
+/// drop/conflict forms), no whitespace or control. The
 /// refused value is never echoed.
 pub(crate) fn validate_bare_name(what: &str, name: &str) -> Result<(), BackendError> {
     if name.is_empty()
-        || name.starts_with('-')
+        || name.starts_with(['-', '!'])
         || name.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '*' | '?' | '[' | ']')
         })

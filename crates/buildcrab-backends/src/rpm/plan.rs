@@ -609,4 +609,42 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cross_targets_stage_by_arch_data() {
+        // The cross corpus target list is data: every
+        // modelled pair target stages through the same plan
+        // shape and lands under its own RPMS arch directory.
+        // A traversal spelling refuses instead of escaping
+        // the topdir.
+        let targets = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/obs-harness/corpus/cross/targets.txt"),
+        )
+        .unwrap();
+        let summary = parse_spec("Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        let arches: Vec<&str> = targets.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            arches,
+            ["aarch64", "ppc64le", "s390x", "riscv64", "i586", "i686"]
+        );
+        for arch in arches {
+            let request = BuildRequest::new(
+                None,
+                "demo.spec",
+                "sources",
+                arch,
+                buildcrab_core::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+                buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+            )
+            .unwrap();
+            let plan = staging_plan(&RpmConfig::default(), &request, &summary).unwrap();
+            assert_eq!(
+                plan.layout.rpms_for_arch(arch).unwrap(),
+                PathBuf::from(format!("topdir/RPMS/{arch}")),
+                "{arch}"
+            );
+            assert!(plan.layout.rpms_for_arch(&format!("../{arch}")).is_err());
+        }
+    }
 }

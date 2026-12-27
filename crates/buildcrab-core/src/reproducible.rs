@@ -908,7 +908,7 @@ mod tests {
         assert_ne!(one, derived_uuid("demo", "rootfs", &sde, HASH_B).unwrap());
         assert_ne!(one, derived_uuid("demo", "other", &sde, HASH_A).unwrap());
         assert_ne!(one, "00000000-0000-0000-0000-000000000000");
-        assert_eq!(&one[14..15], "5", "version bits: {one}");
+        assert_eq!(&one[14..15], "5", "version bits");
         assert!(derived_uuid("demo", "rootfs", &sde, "xyz").is_err());
         assert!(derived_uuid("", "rootfs", &sde, HASH_A).is_err());
     }

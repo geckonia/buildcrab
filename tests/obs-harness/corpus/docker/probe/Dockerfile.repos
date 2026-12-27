@@ -1,0 +1,6 @@
+#!BuildTag: example/app:latest
+#!BuildTag: example/app:2.0
+FROM registry.example.invalid/base:1.2
+RUN zypper ar -p 90 https://example.invalid/repo/ example-repo && zypper install -y bash
+RUN obs_pkg_mgr add_repo https://example.invalid/other/
+COPY app /app

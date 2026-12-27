@@ -1,0 +1,13 @@
+{
+   "buildtime" : 1700000000,
+   "disturl" : "obs://example.invalid/demo/example-app",
+   "file" : "example-app-1.2.3.x86_64-7.tar",
+   "milestone" : "1",
+   "name" : "example-app",
+   "release" : "7",
+   "tags" : [
+      "example/app:1.2.3-4",
+      "example/app:latest"
+   ],
+   "version" : "1.2.3"
+}

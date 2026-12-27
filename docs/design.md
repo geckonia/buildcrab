@@ -250,7 +250,9 @@ Target supported set (not yet supported):
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:` with the
   stock keyword casing, comma tokenisation, and alias
-  lines, unknown `#!` directives refusing by name;
+  lines, version constraints and rich dependencies
+  declared, arch/project qualifiers and scheduler
+  directives refusing by name;
   root tar and info file from the root rpmdb, not yet
   the stock uncompressed tar, header-md5 info lines,
   and host-side zstd/gzip compression), unclaimed

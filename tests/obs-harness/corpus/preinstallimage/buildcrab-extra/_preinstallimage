@@ -1,0 +1,3 @@
+Name: buildcrab-extra
+BuildRequires: bash, coreutils, grep
+#!buildignore: grep

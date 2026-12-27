@@ -212,8 +212,11 @@ Target supported set (not yet supported):
   with the flavour judged against the variant),
   unclaimed
 - preinstallimage — narrow core modelled
-  (`Name:`/`BuildRequires:`/`#!BuildIgnore:`, root tar and
-  info file from the root rpmdb), unclaimed
+  (`Name:`/`BuildRequires:`/`#!BuildIgnore:` with the
+  stock keyword casing, comma tokenisation, and alias
+  lines; root tar and info file from the root rpmdb,
+  not yet the stock uncompressed tar, header-md5 info
+  lines, and host-side zstd/gzip compression), unclaimed
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
   with flavor/architecture-filtered set resolution,

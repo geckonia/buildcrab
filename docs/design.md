@@ -189,9 +189,13 @@ Target supported set (not yet supported):
   build-bundle delegation, single unsigned `.flatpak` bundle
   artifact in `OTHER/`
 - kiwi images — narrow core modelled (one appliance
-  type, image/bootstrap package sets, kiwi-ng delegation
-  over the offline closure; product type, repository,
-  profiles, and containerconfig refuse by name), unclaimed
+  type or one primary among several, bootstrap/image and
+  matching build-type package sets, delete/uninstall
+  removals, arch filters on preferences and packages,
+  kiwi-ng delegation over the offline closure; product
+  type, repository, profiles, containerconfig, include,
+  containers, extension, and unknown top-level elements
+  refuse by name), unclaimed
 - docker/podman container recipes — narrow core modelled
   (`FROM scratch` with build tags, podman build/save
   offline; registry bases, remote assets, and OBS

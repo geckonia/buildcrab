@@ -1,18 +1,29 @@
 //! Kiwi backend: image build delegated to `kiwi-ng` in
 //! the prepared root over the caller-resolved rpm closure.
 //!
-//! Narrow core: one appliance type, the `image` and
-//! `bootstrap` package sets, and the image name. Product
-//! type, repository and instsource elements, profiles,
-//! containerconfig, derived containers, multiple types,
-//! and package-set shapes outside image/bootstrap refuse
-//! by name instead of building a different image than the
-//! recipe describes. The engine never fetches: a
-//! repository element would make kiwi-ng resolve outside
-//! the offline closure, so it refuses. No entry is
-//! claimed: a claim requires a clean dual-run corpus leg
-//! against stock obs-build, and until then every kiwi
-//! target refuses at the claimed-entry check.
+//! Modelled core: one appliance type (or several types
+//! with exactly one `primary`), `bootstrap`/`image` and
+//! matching build-type package sets as dependencies,
+//! `delete`/`uninstall` sets as removals that are not
+//! dependencies, and `arch` filters on `preferences`
+//! blocks and `package` entries judged against the host
+//! arch. Description, certificates, users, drivers, and
+//! strip sections delegate to kiwi-ng over the staged
+//! description. Product type, repository and instsource
+//! elements, profiles anywhere, containerconfig,
+//! derived containers, include (the included description
+//! is not a declared input), containers (registry fetch),
+//! extension content, patternType/bootstrap_package
+//! package-set attributes, collection/product/archive/
+//! ignore/file package entries in an active set, other
+//! package-set types, and unknown top-level elements
+//! refuse by name instead of building a different image
+//! than the recipe describes. The engine never fetches:
+//! a repository element would make kiwi-ng resolve
+//! outside the offline closure, so it refuses. No entry
+//! is claimed: a claim requires a clean dual-run corpus
+//! leg against stock obs-build, and until then every
+//! kiwi target refuses at the claimed-entry check.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -50,7 +61,33 @@ fn unsupported(message: String) -> BackendError {
     BackendError::Unsupported(message)
 }
 
-fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
+/// Package-set types kiwi installs only when the named
+/// image type is built.
+const BUILD_TYPE_SETS: &[&str] = &["docker", "iso", "kis", "oci", "oem", "pxe"];
+
+/// One entry of a packages set, judged only when the set
+/// is active for the chosen type: an inactive build-type
+/// set is excluded whole, collection entries included.
+enum PackageEntry {
+    Package { name: String, arch: Option<String> },
+    Other(String),
+}
+
+fn arch_applies(filter: Option<&str>, host_arch: &str) -> Result<bool, BackendError> {
+    match filter {
+        None => Ok(true),
+        Some(list) => {
+            let mut applies = false;
+            for arch in list.split(',') {
+                validate_bare_name("kiwi arch filter", arch)?;
+                applies |= arch == host_arch;
+            }
+            Ok(applies)
+        }
+    }
+}
+
+fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
     let document = roxmltree::Document::parse(text)
         .map_err(|error| BackendError::InvalidRecipe(format!("kiwi XML: {error}")))?;
     let root = document.root_element();
@@ -59,97 +96,108 @@ fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
             "kiwi recipe root is not <image>".into(),
         ));
     }
+    // Profiles, containerconfig, and derived containers
+    // refuse wherever they appear: a profile-gated section
+    // the declaration ignored would build a different
+    // image than the recipe describes, and the variant
+    // that would select it is not modelled.
+    for node in root.descendants().filter(|node| node.is_element()) {
+        if node.attribute("profiles").is_some()
+            || matches!(node.tag_name().name(), "profile" | "profiles")
+        {
+            return Err(unsupported(
+                "kiwi profiles are not modelled; refusing".into(),
+            ));
+        }
+        if node.attribute("containerconfig").is_some()
+            || node.tag_name().name() == "containerconfig"
+        {
+            return Err(unsupported(
+                "kiwi containerconfig is not modelled; refusing".into(),
+            ));
+        }
+        if node.attribute("derived_from").is_some() {
+            return Err(unsupported(
+                "kiwi derived_from container is not modelled; refusing".into(),
+            ));
+        }
+    }
     let name = root
         .attribute("name")
         .ok_or_else(|| BackendError::InvalidRecipe("kiwi <image> carries no name".into()))?;
     validate_bare_name("kiwi image name", name)?;
-    let mut types = Vec::new();
-    let mut packages = Vec::new();
+    let mut types: Vec<(String, bool)> = Vec::new();
+    let mut sets: Vec<(String, Vec<PackageEntry>)> = Vec::new();
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
             "preferences" => {
-                if child.attribute("profiles").is_some() {
-                    return Err(unsupported(
-                        "kiwi profiles are not modelled; refusing".into(),
-                    ));
+                if !arch_applies(child.attribute("arch"), host_arch)? {
+                    continue;
                 }
                 for pref in child.children().filter(|node| node.is_element()) {
-                    match pref.tag_name().name() {
-                        "type" => {
-                            if pref.attribute("containerconfig").is_some()
-                                || pref
-                                    .children()
-                                    .any(|node| node.tag_name().name() == "containerconfig")
-                            {
-                                return Err(unsupported(
-                                    "kiwi containerconfig is not modelled; refusing".into(),
-                                ));
-                            }
-                            if pref.attribute("profiles").is_some() {
-                                return Err(unsupported(
-                                    "kiwi profiles are not modelled; refusing".into(),
-                                ));
-                            }
-                            if pref.attribute("derived_from").is_some() {
-                                return Err(unsupported(
-                                    "kiwi derived_from container is not modelled; refusing".into(),
-                                ));
-                            }
-                            let image_type = pref.attribute("image").ok_or_else(|| {
-                                BackendError::InvalidRecipe(
-                                    "kiwi <type> carries no image attribute".into(),
-                                )
-                            })?;
-                            if image_type == "product" {
-                                return Err(unsupported(
-                                    "kiwi product type is not modelled; refusing".into(),
-                                ));
-                            }
-                            validate_bare_name("kiwi image type", image_type)?;
-                            types.push(image_type.to_owned());
-                        }
-                        "profile" | "profiles" => {
-                            return Err(unsupported(
-                                "kiwi profiles are not modelled; refusing".into(),
+                    if pref.tag_name().name() != "type" {
+                        continue;
+                    }
+                    let image_type = pref.attribute("image").ok_or_else(|| {
+                        BackendError::InvalidRecipe("kiwi <type> carries no image attribute".into())
+                    })?;
+                    if image_type == "product" {
+                        return Err(unsupported(
+                            "kiwi product type is not modelled; refusing".into(),
+                        ));
+                    }
+                    validate_bare_name("kiwi image type", image_type)?;
+                    let primary = match pref.attribute("primary") {
+                        None | Some("false") => false,
+                        Some("true") => true,
+                        Some(_) => {
+                            return Err(BackendError::InvalidRecipe(
+                                "kiwi <type> primary is not true or false".into(),
                             ));
                         }
-                        _ => {}
-                    }
+                    };
+                    types.push((image_type.to_owned(), primary));
                 }
             }
             "packages" => {
                 let set = child.attribute("type").unwrap_or_default();
-                if !matches!(set, "image" | "bootstrap") {
+                if !matches!(set, "bootstrap" | "image" | "delete" | "uninstall")
+                    && !BUILD_TYPE_SETS.contains(&set)
+                {
                     return Err(unsupported(format!(
                         "kiwi packages type {set:?} is not modelled; refusing"
                     )));
                 }
-                if child.attribute("profiles").is_some() {
-                    return Err(unsupported(
-                        "kiwi profiles are not modelled; refusing".into(),
-                    ));
-                }
-                for package in child.children().filter(|node| node.is_element()) {
-                    if package.tag_name().name() != "package" {
+                for attribute in ["patternType", "bootstrap_package"] {
+                    if child.attribute(attribute).is_some() {
                         return Err(unsupported(format!(
-                            "kiwi packages element {:?} is not modelled; refusing",
-                            package.tag_name().name()
+                            "kiwi packages {attribute} is not modelled; refusing"
                         )));
                     }
-                    if package.attribute("profiles").is_some() {
-                        return Err(unsupported(
-                            "kiwi profiles are not modelled; refusing".into(),
-                        ));
+                }
+                let mut entries = Vec::new();
+                for package in child.children().filter(|node| node.is_element()) {
+                    if package.tag_name().name() != "package" {
+                        entries.push(PackageEntry::Other(package.tag_name().name().to_owned()));
+                        continue;
                     }
                     let package_name = package.attribute("name").ok_or_else(|| {
                         BackendError::InvalidRecipe("kiwi <package> carries no name".into())
                     })?;
                     validate_bare_name("kiwi package name", package_name)?;
-                    if !packages.iter().any(|seen: &String| seen == package_name) {
-                        packages.push(package_name.to_owned());
-                    }
+                    let arch = package.attribute("arch");
+                    arch_applies(arch, host_arch)?;
+                    entries.push(PackageEntry::Package {
+                        name: package_name.to_owned(),
+                        arch: arch.map(str::to_owned),
+                    });
                 }
+                sets.push((set.to_owned(), entries));
             }
+            // Delegated to kiwi-ng over the staged
+            // description; none of these add dependencies
+            // or fetch outside the offline closure.
+            "description" | "certificates" | "users" | "drivers" | "strip" => {}
             "repository" | "instsource" => {
                 return Err(unsupported(format!(
                     "kiwi {} is not modelled: the engine builds over the offline \
@@ -157,30 +205,92 @@ fn parse_kiwi(text: &str) -> Result<KiwiRecipe, BackendError> {
                     child.tag_name().name()
                 )));
             }
-            "profiles" | "profile" => {
+            "include" => {
                 return Err(unsupported(
-                    "kiwi profiles are not modelled; refusing".into(),
+                    "kiwi include is not modelled: the included description \
+                     is not a declared input; refusing"
+                        .into(),
                 ));
             }
-            _ => {}
+            "containers" => {
+                return Err(unsupported(
+                    "kiwi containers is not modelled: registry fetch is \
+                     outside the offline closure; refusing"
+                        .into(),
+                ));
+            }
+            "extension" => {
+                return Err(unsupported(
+                    "kiwi extension is not modelled; refusing".into(),
+                ));
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "kiwi element {other:?} is not modelled; refusing"
+                )));
+            }
         }
     }
-    if types.len() != 1 {
-        return Err(unsupported(format!(
-            "kiwi recipe carries {} appliance types; exactly one is modelled, refusing",
-            types.len()
-        )));
+    let image_type = match types.len() {
+        1 => types.remove(0).0,
+        _ => {
+            let mut primaries = types.iter().filter(|(_, primary)| *primary);
+            match (primaries.next(), primaries.next()) {
+                (Some((image_type, _)), None) => image_type.clone(),
+                _ => {
+                    return Err(unsupported(format!(
+                        "kiwi recipe carries {} appliance types; exactly one \
+                         type or one primary type is modelled, refusing",
+                        types.len()
+                    )));
+                }
+            }
+        }
+    };
+    let mut packages = Vec::new();
+    for (set, entries) in &sets {
+        let installs = matches!(set.as_str(), "bootstrap" | "image") || set == &image_type;
+        let removes = matches!(set.as_str(), "delete" | "uninstall");
+        if !installs && !removes {
+            continue;
+        }
+        for entry in entries {
+            match entry {
+                PackageEntry::Other(element) => {
+                    return Err(unsupported(format!(
+                        "kiwi packages element {element:?} is not modelled; refusing"
+                    )));
+                }
+                PackageEntry::Package { name, arch } => {
+                    if installs
+                        && arch_applies(arch.as_deref(), host_arch)?
+                        && !packages.iter().any(|seen: &String| seen == name)
+                    {
+                        packages.push(name.clone());
+                    }
+                }
+            }
+        }
     }
     if packages.is_empty() {
         return Err(BackendError::InvalidRecipe(
-            "kiwi recipe declares no image or bootstrap packages".into(),
+            "kiwi recipe declares no modelled install packages for the \
+             chosen type and host arch"
+                .into(),
         ));
     }
     Ok(KiwiRecipe {
         name: name.to_owned(),
-        image_type: types.remove(0),
+        image_type,
         packages,
     })
+}
+
+fn host_arch(request: &BuildRequest) -> &str {
+    request
+        .metadata()
+        .host_arch()
+        .unwrap_or_else(|| request.arch())
 }
 
 fn declaration(request: &BuildRequest, recipe: &KiwiRecipe) -> Declaration {
@@ -242,7 +352,7 @@ impl RecipeBackend for KiwiBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         recipe_inside_sources(request)?;
-        let recipe = parse_kiwi(&read_recipe(request)?)?;
+        let recipe = parse_kiwi(&read_recipe(request)?, host_arch(request))?;
         Ok(declaration(request, &recipe))
     }
 
@@ -257,7 +367,7 @@ impl RecipeBackend for KiwiBackend {
         validate_image_plan(request, "kiwi")?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
-        let recipe = parse_kiwi(&read_recipe(request)?)?;
+        let recipe = parse_kiwi(&read_recipe(request)?, host_arch(request))?;
         let other = request.root_layout().other().to_owned();
         let target_dir = other.join("kiwi");
         // kiwi-ng builds the image from the staged
@@ -372,8 +482,8 @@ mod tests {
                 "exactly one",
             ),
             (
-                RECIPE.replace("type=\"image\"", "type=\"delete\""),
-                "delete",
+                RECIPE.replace("type=\"image\"", "type=\"systemfiles\""),
+                "systemfiles",
             ),
             (
                 RECIPE.replace(
@@ -418,5 +528,117 @@ mod tests {
                 .any(|arg| arg.contains("--target-arch")),
             "plan must pin the target arch, not default to host"
         );
+    }
+    fn deps_of(text: &str) -> Vec<String> {
+        let (_dir, request) = request_with(text);
+        KiwiBackend::new()
+            .declare(&request)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn delete_uninstall_and_build_type_sets_resolve() {
+        let text = RECIPE.replace(
+            "</image>",
+            "<packages type=\"delete\"><package name=\"vim\"/></packages>             <packages type=\"uninstall\"><package name=\"emacs\"/></packages>             <packages type=\"oem\"><package name=\"grub2\"/></packages>             <packages type=\"iso\"><package name=\"isolinux\"/>             <namedCollection name=\"base\"/></packages></image>",
+        );
+        assert_eq!(deps_of(&text), ["filesystem", "bash", "grub2"]);
+    }
+
+    #[test]
+    fn arch_filters_and_primary_type_resolve() {
+        let text = RECIPE
+            .replace(
+                "<type image=\"oem\" filesystem=\"ext4\"/>",
+                "<type image=\"iso\"/><type image=\"oem\" primary=\"true\"/>",
+            )
+            .replace(
+                "<package name=\"bash\"/>",
+                "<package name=\"bash\"/><package name=\"shim\" arch=\"aarch64,x86_64\"/>                 <package name=\"grub2-arm64-efi\" arch=\"aarch64\"/>",
+            )
+            .replace(
+                "</image>",
+                "<preferences arch=\"aarch64\"><type image=\"product\"/></preferences></image>",
+            );
+        assert_eq!(deps_of(&text), ["filesystem", "bash", "shim"]);
+        let (_dir, request) = request_with(&text);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("oem")),
+            "primary type is the planned type"
+        );
+    }
+
+    #[test]
+    fn unmodelled_top_level_and_attributes_refuse_by_name() {
+        for (text, needle) in [
+            (
+                RECIPE.replace("</image>", "<include from=\"file://other.xml\"/></image>"),
+                "include",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<containers source=\"registry.example.invalid\" backend=\"podman\"/></image>",
+                ),
+                "containers",
+            ),
+            (
+                RECIPE.replace("</image>", "<extension><x/></extension></image>"),
+                "extension",
+            ),
+            (RECIPE.replace("</image>", "<bogus/></image>"), "bogus"),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<users profiles=\"x\"><user name=\"root\"/></users></image>",
+                ),
+                "profiles",
+            ),
+            (
+                RECIPE.replace(
+                    "<packages type=\"image\">",
+                    "<packages type=\"image\" patternType=\"onlyRequired\">",
+                ),
+                "patternType",
+            ),
+            (
+                RECIPE.replace(
+                    "<packages type=\"bootstrap\">",
+                    "<packages type=\"bootstrap\" bootstrap_package=\"base\">",
+                ),
+                "bootstrap_package",
+            ),
+            (
+                RECIPE.replace(
+                    "<package name=\"bash\"/>",
+                    "<namedCollection name=\"base\"/>",
+                ),
+                "namedCollection",
+            ),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let error = KiwiBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn delegated_sections_are_accepted() {
+        let text = RECIPE.replace(
+            "</image>",
+            "<description type=\"system\"><author>a</author></description>             <users><user name=\"root\"/></users>             <drivers><file name=\"driver.ko\"/></drivers>             <strip type=\"tools\"><file name=\"/usr/bin/gcc\"/></strip>             <certificates target_distribution=\"suse\">             <certificate name=\"ca.pem\"/></certificates></image>",
+        );
+        assert_eq!(deps_of(&text), ["filesystem", "bash"]);
     }
 }

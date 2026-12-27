@@ -471,6 +471,9 @@ pub fn sbom_formats_from_buildflags(
 ) -> Result<Vec<SbomFormat>, ContainerInfoError> {
     let mut formats = Vec::new();
     for flag in flags {
+        if flag != "sbom" && !flag.starts_with("sbom:") {
+            continue;
+        }
         let Some(value) = flag.strip_prefix("sbom") else {
             continue;
         };
@@ -563,11 +566,18 @@ impl SbomInvocation {
             "--format".into(),
             self.format.as_str().into(),
         ];
-        if let Some(vcs) = &self.vcs {
-            argv.push(format!("--vcs={vcs}"));
-        }
-        if let Some(disturl) = &self.disturl {
-            argv.push(format!("--disturl={disturl}"));
+        // Stock omits empty stamps; an empty or
+        // control-bearing stamp refuses instead of
+        // emitting `--vcs=` stock never passes.
+        for (what, stamp) in [("vcs", &self.vcs), ("disturl", &self.disturl)] {
+            if let Some(stamp) = stamp {
+                if stamp.is_empty() || stamp.chars().any(|c| c.is_control()) {
+                    return Err(refuse(format!(
+                        "docker sbom {what} is not a modelled value; refusing"
+                    )));
+                }
+                argv.push(format!("--{what}={stamp}"));
+            }
         }
         if let Some(buildtime) = self.buildtime {
             argv.push(format!("--buildtime={buildtime}"));

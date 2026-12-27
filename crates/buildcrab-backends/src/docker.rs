@@ -247,8 +247,21 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
     let mut release = None;
     let mut milestone = None;
     let mut sbom_no_files_generation = false;
-    for line in text.lines() {
-        let line = line.trim();
+    for raw_line in text.lines() {
+        // Stock judges this directive by exact line
+        // (`^#!SbomNoFilesGeneration\s*$`): leading
+        // whitespace, a space after `#!`, or a trailing
+        // colon is a line stock ignores, so it must not
+        // set the flag here either. Judge the raw line
+        // before the trim every other directive gets.
+        if raw_line
+            .strip_prefix("#!SbomNoFilesGeneration")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_whitespace()))
+        {
+            sbom_no_files_generation = true;
+            continue;
+        }
+        let line = raw_line.trim();
         if line.ends_with('\\') {
             return Err(unsupported(
                 "docker line continuation is not modelled; refusing".into(),
@@ -282,14 +295,6 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
                             "docker recipe repeats #!{key}:; refusing"
                         )));
                     }
-                }
-                // Stock judges the directive by exact
-                // line (`^#!SbomNoFilesGeneration\s*$`):
-                // no value, repeats idempotent. A value
-                // is not the stock directive and refuses
-                // instead of being read as one.
-                "SbomNoFilesGeneration" if value.is_empty() => {
-                    sbom_no_files_generation = true;
                 }
                 "UseOBSRepositories" => {
                     return Err(unsupported(

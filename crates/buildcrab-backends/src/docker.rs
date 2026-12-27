@@ -32,13 +32,13 @@
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them, `obs_pkg_mgr`
 //! included), and every other `#!` directive, SBOM
-//! directives included. SBOM generation is not
-//! modelled: the `sbom:<format>` buildflag the stock
-//! recipe generates from refuses by name in the shared
-//! buildflag policy instead of being consumed and
-//! dropped, and containerinfo repos/base-registry
-//! fields stay
-//! empty because the shapes filling them refuse above.
+//! directives included. SBOM generation and build
+//! arguments are not modelled: the `sbom:<format>` and
+//! `dockerarg:NAME=value` buildflags the stock recipe
+//! consumes refuse by name in the shared buildflag
+//! policy instead of being consumed and dropped.
+//! Containerinfo repos/base-registry fields stay empty
+//! because the shapes filling them refuse above.
 //! The disturl image label stock appends is not
 //! modelled; the sidecar field is. The stock
 //! `.packages`/`.basepackages` sidecars are not

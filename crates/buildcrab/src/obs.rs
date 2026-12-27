@@ -2267,15 +2267,18 @@ fn resolve_distro(
         // stock recipes generate the SBOM beside the build
         // artifacts and no plan models that generation;
         // the other backends' SBOM is publisher-generated.
+        // Docker additionally refuses `dockerarg`: the
+        // stock docker recipe passes it as `--build-arg`
+        // and no plan models build arguments; no other
+        // stock recipe consumes it.
         // Spec buildflags travel to the rpm backend, which
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
         // below like every other unapplied setting.
         if build_type != BuildType::Spec && build_type.backend().is_some() {
             let policy = match build_type {
-                BuildType::Docker | BuildType::Kiwi => {
-                    buildcrab_backends::BuildflagPolicy::scheduler_only_sbom_refused()
-                }
+                BuildType::Docker => buildcrab_backends::BuildflagPolicy::docker(),
+                BuildType::Kiwi => buildcrab_backends::BuildflagPolicy::kiwi(),
                 _ => buildcrab_backends::BuildflagPolicy::scheduler_only(),
             };
             let mut retained = Vec::new();
@@ -12477,6 +12480,73 @@ Source: demo
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None).unwrap();
             assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
         }
+    }
+
+    #[test]
+    fn buildconfig_dockerarg_buildflag_refuses_for_docker_only() {
+        // Stock build-recipe-docker passes each
+        // dockerarg:NAME=value as --build-arg (a stock
+        // config default, e.g. TARGETARCH) and the docker
+        // plan models no build arguments, so the flag
+        // refuses naming it instead of being consumed and
+        // dropped. Stock kiwi does not consume it, so it
+        // still passes there.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
+        let write = |build_type: BuildType, flags: &str| {
+            fs::write(
+                &dist,
+                format!(
+                    "Type: {}\nBuildFlags: {flags}\n\
+                     Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                    build_type.name()
+                ),
+            )
+            .unwrap();
+        };
+        for flag in [
+            "dockerarg:TARGETARCH=amd64",
+            "dockerarg:banana",
+            "dockerarg",
+        ] {
+            write(BuildType::Docker, flag);
+            let error = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Docker,
+                None,
+                "x86_64",
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("dockerarg"), "{flag}: {error}");
+            assert!(!error.contains("amd64"), "{flag}: {error}");
+        }
+        // Plain docker without dockerarg still resolves.
+        write(BuildType::Docker, "genmetaalgo:1");
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Docker,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // Kiwi does not consume dockerarg: unchanged.
+        write(BuildType::Kiwi, "dockerarg:TARGETARCH=amd64");
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Kiwi,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert!(distro.settings().is_empty(), "{distro:?}");
     }
 
     #[test]

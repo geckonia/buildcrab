@@ -11,7 +11,17 @@
 //! resolve recursively over the declared sets. A flavor
 //! overrides architectures, name, content, unpack, and
 //! iso fields; a declared-but-inapplicable set resolves
-//! empty, as stock does. Source, debug, build_options,
+//! empty, as stock does. The declared output name
+//! follows the flavor name override product-composer
+//! stamps on the product directory, where the stock
+//! scheduler parser keeps the top-level name. A dotted
+//! flavor refuses: the scheduler parser selects it in
+//! full while product-composer truncates `--flavor` at
+//! the dot, so the declared and built flavors would
+//! differ. Effective architectures must be scheduler
+//! arch names; another entry can never be scheduled
+//! and product-composer would build a tree for it.
+//! Source, debug, build_options,
 //! scc, repodata, installcheck, and every other
 //! top-level or flavor key refuse by name. The `__all__`
 //! set refuses when applicable: it names the whole
@@ -230,6 +240,14 @@ fn check_nested_keys(
         ],
         "",
     )?;
+    if mapping
+        .get("flavors")
+        .is_some_and(|value| !value.is_null() && !value.is_mapping())
+    {
+        return Err(unsupported(
+            "productcompose flavors is not a mapping; refusing".into(),
+        ));
+    }
     // A bare key reads as an empty list in stock
     // recipes; judged overrides refuse it instead of
     // falling back to the global value or the default
@@ -315,6 +333,46 @@ fn check_nested_keys(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Effective architectures are the stock exclarch list:
+/// scheduler arch names are lowercase identifiers, and
+/// an entry outside that shape can never be scheduled
+/// while product-composer would still build a tree for
+/// it beside the valid architectures.
+fn validate_architecture(arch: &str) -> Result<(), BackendError> {
+    let valid = arch
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && arch
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(unsupported(format!(
+            "productcompose architecture {arch:?} is not a scheduler \
+             arch name; refusing"
+        )))
+    }
+}
+
+/// A dotted flavor selects in full in the stock
+/// scheduler parser while product-composer truncates
+/// `--flavor` at the dot; refuse it at init and at
+/// declare/plan instead of building another flavor.
+fn check_flavor_variant(variant: Option<&str>) -> Result<(), BackendError> {
+    if let Some(variant) = variant
+        && variant.contains('.')
+    {
+        return Err(unsupported(format!(
+            "productcompose flavor {variant:?} contains a dot: \
+             product-composer truncates --flavor at the dot, \
+             refusing"
+        )));
     }
     Ok(())
 }
@@ -502,11 +560,18 @@ fn parse_productcompose(
 
     let flavor: Option<Flavor> = match variant {
         Some(variant) => {
+            check_flavor_variant(Some(variant))?;
             let value = parsed.flavors.get(variant).ok_or_else(|| {
                 unsupported(format!(
                     "productcompose flavor {variant:?} is not declared; refusing"
                 ))
             })?;
+            if !value.is_mapping() {
+                return Err(unsupported(format!(
+                    "productcompose flavor {variant} is not a mapping; \
+                     refusing"
+                )));
+            }
             Some(yaml_serde::from_value(value.clone()).map_err(|error| {
                 BackendError::InvalidRecipe(format!("productcompose YAML: {error}"))
             })?)
@@ -562,7 +627,7 @@ fn parse_productcompose(
         .and_then(|flavor| flavor.architectures.clone())
         .unwrap_or_else(|| parsed.architectures.clone());
     for seen in &architectures {
-        validate_bare_name("productcompose architecture", seen)?;
+        validate_architecture(seen)?;
     }
     if !architectures.iter().any(|seen| seen == arch) {
         return Err(unsupported(format!(
@@ -588,12 +653,26 @@ fn parse_productcompose(
     for set in &parsed.packagesets {
         validate_bare_name("productcompose packageset name", set.name())?;
         for seen in &set.architectures {
-            validate_bare_name("productcompose architecture", seen)?;
+            validate_architecture(seen)?;
         }
-        if set.flavors.iter().any(|seen| seen.is_empty()) {
-            return Err(BackendError::InvalidRecipe(
-                "productcompose packageset flavor filter is empty".into(),
-            ));
+        for seen in &set.flavors {
+            let valid = seen
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && seen
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && seen
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+            if !valid {
+                return Err(unsupported(format!(
+                    "productcompose packageset flavor filter {seen:?} \
+                     is not a flavor name; refusing"
+                )));
+            }
         }
     }
 
@@ -704,7 +783,9 @@ impl RecipeBackend for ProductComposeBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         // The flavor variant is judged against the recipe
-        // at declare/plan time, where the flavors are read.
+        // at declare/plan time, where the flavors are
+        // read; a dotted variant refuses here already.
+        check_flavor_variant(request.variant())?;
         validate_image_init(request, "productcompose")
     }
 
@@ -1310,5 +1391,199 @@ packagesets:
         );
         let (_dir, request) = request_with(&text);
         assert_eq!(deps(&request), ["main-package", "skelcd-example"]);
+    }
+
+    #[test]
+    fn flavor_and_exclarch_stock_fixtures() {
+        // Stock exclarch is the effective architecture
+        // list: a flavor list replaces the global list, a
+        // flavor without one inherits it, and a global
+        // list is optional when every flavor names its
+        // own. The unflavored job then has no exclarch
+        // and refuses, as stock reports it excluded.
+        let text = "\
+name: example
+flavors:
+  extra:
+    architectures: [x86_64]
+  plain: {}
+packagesets:
+- packages: [main-package]
+";
+        let (_dir, request) = request_with_variant(text, Some("extra"));
+        assert_eq!(deps(&request), ["main-package"]);
+        let error = declare_error(text, None);
+        assert!(error.contains("architectures"), "{error}");
+        let error = declare_error(text, Some("plain"));
+        assert!(error.contains("architectures"), "{error}");
+
+        let text = "\
+name: example
+architectures: [x86_64]
+flavors:
+  plain: {}
+packagesets:
+- packages: [main-package]
+";
+        let (_dir, request) = request_with_variant(text, Some("plain"));
+        assert_eq!(deps(&request), ["main-package"]);
+
+        // A dotted flavor selects in full in the stock
+        // scheduler parser, but product-composer splits
+        // --flavor at the dot and builds the truncated
+        // flavor: declaring one flavor and building
+        // another is refused instead of replicated.
+        let text = "\
+name: example
+architectures: [x86_64]
+flavors:
+  extra:
+    content: [extraset]
+  extra.foo:
+    content: [fooset]
+packagesets:
+- name: extraset
+  packages: [extra-package]
+- name: fooset
+  packages: [foo-package]
+";
+        let error = declare_error(text, Some("extra.foo"));
+        assert!(error.contains("flavor"), "{error}");
+        assert!(error.contains("dot"), "{error}");
+        let (_dir, request) = request_with_variant(text, Some("extra.foo"));
+        let error = ProductComposeBackend::new()
+            .validate_init(&request)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dot"), "{error}");
+
+        // An effective architecture that is not a
+        // scheduler arch name can never be scheduled,
+        // yet product-composer would build a tree for
+        // it beside the valid architectures; refuse it
+        // by name instead of unioning its sets.
+        let text = "\
+name: example
+architectures: [x86_64, x86-64]
+content: [main, bogusset]
+packagesets:
+- name: main
+  packages: [main-package]
+- name: bogusset
+  architectures: [x86-64]
+  packages: [bogus-package]
+";
+        let error = declare_error(text, None);
+        assert!(error.contains("architecture"), "{error}");
+        assert!(error.contains("x86-64"), "{error}");
+        // Uppercase is not a scheduler arch name either.
+        let text = text.replace("x86-64", "X86_64");
+        let error = declare_error(&text, None);
+        assert!(error.contains("X86_64"), "{error}");
+        // A bogus global list a flavor overrides is not
+        // the effective exclarch for the flavor job; the
+        // unflavored job refuses it.
+        let text = "\
+name: example
+architectures: [x86-64]
+flavors:
+  extra:
+    architectures: [x86_64]
+packagesets:
+- packages: [main-package]
+";
+        let (_dir, request) = request_with_variant(text, Some("extra"));
+        assert_eq!(deps(&request), ["main-package"]);
+        let error = declare_error(text, None);
+        assert!(error.contains("x86-64"), "{error}");
+        // A packageset filter naming no scheduler arch
+        // or no selectable flavor would silently drop
+        // the set in stock and product-composer alike.
+        let text = "\
+name: example
+architectures: [x86_64]
+content: [main]
+packagesets:
+- name: main
+  packages: [main-package]
+  add: [extraset]
+- name: extraset
+  architectures: [x86-64]
+  packages: [extra-package]
+";
+        let error = declare_error(text, None);
+        assert!(error.contains("x86-64"), "{error}");
+        for filter in ["extra.foo", "extra foo", ""] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: [extraset]\n- name: extraset\n  flavors: [{filter:?}]\n  packages: [extra-package]\n"
+            );
+            let error = declare_error(&text, None);
+            assert!(error.contains("flavor filter"), "{filter:?}: {error}");
+        }
+
+        // A selected flavor that is not a mapping
+        // refuses naming the flavor, as stock reports
+        // the flavor not found for a bare flavor key.
+        for flavor in ["extra:", "extra: hello", "extra: [x86_64]"] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64]\nflavors:\n  {flavor}\npackagesets:\n- packages: [main-package]\n"
+            );
+            let error = declare_error(&text, Some("extra"));
+            assert!(error.contains("flavor extra"), "{flavor}: {error}");
+        }
+
+        // A variant naming no declared flavor refuses
+        // even when no flavors are declared at all: the
+        // stock scheduler parser ignores the variant
+        // then, but product-composer dies on the missing
+        // flavor, so the shape fails closed here.
+        for flavors in ["", "flavors:\n", "flavors: {}\n"] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64]\n{flavors}packagesets:\n- packages: [main-package]\n"
+            );
+            let error = declare_error(&text, Some("extra"));
+            assert!(error.contains("flavor"), "{flavors:?}: {error}");
+        }
+
+        // Flavors itself not a mapping refuses by name
+        // with or without a variant, as the
+        // product-composer schema rejects the shape.
+        let text = "\
+name: example
+architectures: [x86_64]
+flavors: hello
+packagesets:
+- packages: [main-package]
+";
+        for variant in [None, Some("extra")] {
+            let error = declare_error(text, variant);
+            assert!(error.contains("flavors"), "{error}");
+        }
+
+        // An empty flavor name override is ambiguous
+        // between the scheduler parser and
+        // product-composer, which both keep the global
+        // name; refuse it like the bare-key shape.
+        let text = FLAVORED.replace("name: example-extra", "name: \"\"");
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("name"), "{error}");
+
+        // Stock unions the declared sets over every
+        // listed architecture, local included, and a
+        // repeated architecture declares its sets once.
+        let text = "\
+name: example
+architectures: [local, x86_64, x86_64]
+content: [main, localset]
+packagesets:
+- name: main
+  packages: [main-package]
+- name: localset
+  architectures: [local]
+  packages: [local-package]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["main-package", "local-package"]);
+        assert!(ProductComposeBackend::new().claimed().is_empty());
     }
 }

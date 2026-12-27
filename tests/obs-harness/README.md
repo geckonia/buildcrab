@@ -373,10 +373,12 @@ rpm (`<package>.spec`) and under
    template shapes (1.0 diff with generated changelog,
    3.0 (quilt) with FILES-TAR/series/binary file/release
    stamp, debian-in-archive with overlay control).
-8. `buildcrab-quilt`, `buildcrab-diff`,
-   `buildcrab-clearsigned`, `buildcrab-buildscript`,
-   `buildcrab-baselibs` — deb full; stock shapes (quilt
-   orig/debian tarballs, 1.0 orig plus diff, a clearsigned
+8. `buildcrab-quilt`, `buildcrab-component`,
+   `buildcrab-diff`, `buildcrab-clearsigned`,
+   `buildcrab-buildscript`, `buildcrab-baselibs` — deb
+   full; stock shapes (quilt orig/debian tarballs, a
+   quilt component orig tarball, 1.0 orig plus diff, a
+   clearsigned
    `.dsc`, a `build.script` replacing the build command, a
    `baselibs-deb.conf` with no target for the built
    architecture).

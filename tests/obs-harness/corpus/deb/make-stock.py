@@ -3,7 +3,8 @@
 
 Each package holds its source tree under src/ and the
 checked-in upload set beside it: the quilt orig/debian
-tarballs, the 1.0 orig tarball plus diff, the clearsigned
+tarballs, the quilt component orig tarball set, the 1.0
+orig tarball plus diff, the clearsigned
 native pair, and the native pairs the build.script and
 baselibs-deb.conf siblings sit beside. Archives are
 deterministic (sorted entries, uid/gid 0, mtime 0) so
@@ -30,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 # package -> (format, version)
 SHAPES = {
     "buildcrab-quilt": ("3.0 (quilt)", "1.0-1"),
+    "buildcrab-component": ("3.0 (quilt)", "1.0-1"),
     "buildcrab-diff": ("1.0", "1.0-1"),
     "buildcrab-clearsigned": ("3.0 (native)", "1.0"),
     "buildcrab-buildscript": ("3.0 (native)", "1.0"),
@@ -44,7 +46,11 @@ def tarball_bytes(entries, mode):
     the executable bit, as in make-dsc.py.
     """
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode=mode) as tar:
+    # Gzip through gzip_bytes (mtime 0): tarfile's w:gz
+    # stamps the wall clock into the header, so the
+    # checked-in set could never pass --check twice.
+    tar_mode = "w" if mode == "w:gz" else mode
+    with tarfile.open(fileobj=buffer, mode=tar_mode) as tar:
         for arcname, path in sorted(entries):
             info = tarfile.TarInfo(arcname)
             info.uid = info.gid = 0
@@ -59,6 +65,8 @@ def tarball_bytes(entries, mode):
                 info.size = len(data)
                 info.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
                 tar.addfile(info, io.BytesIO(data))
+    if mode == "w:gz":
+        return gzip_bytes(buffer.getvalue())
     return buffer.getvalue()
 
 
@@ -136,16 +144,39 @@ def upload_set(package):
         raise ValueError(f"debian/changelog does not name {package} {version}")
     upstream = version.rsplit("-", 1)[0]
     if format_name == "3.0 (quilt)":
-        orig = tarball_bytes(
-            tree_entries(src, f"{package}-{upstream}", skip_debian=True), "w:gz"
-        )
+        # The component package carries its data/ tree in
+        # the component orig tarball, not the main orig:
+        # dpkg-source extracts it into data/ beside the
+        # main tree, so the source tree on disk is the
+        # extracted shape and the upload set splits it.
+        component = package == "buildcrab-component"
+        orig_entries = [
+            entry
+            for entry in tree_entries(
+                src, f"{package}-{upstream}", skip_debian=True
+            )
+            if not component
+            or not entry[0].startswith(
+                f"{package}-{upstream}/data"
+            )
+        ]
+        orig = tarball_bytes(orig_entries, "w:gz")
         debian = tarball_bytes(
             tree_entries(src / "debian", "debian"), "w:gz"
         )
-        files = [
-            (f"{package}_{upstream}.orig.tar.gz", orig),
-            (f"{package}_{version}.debian.tar.gz", debian),
-        ]
+        files = [(f"{package}_{upstream}.orig.tar.gz", orig)]
+        if component:
+            files.append(
+                (
+                    f"{package}_{upstream}.orig-data.tar.gz",
+                    tarball_bytes(
+                        tree_entries(src / "data", "data"), "w:gz"
+                    ),
+                )
+            )
+        files.append(
+            (f"{package}_{version}.debian.tar.gz", debian)
+        )
     elif format_name == "1.0":
         orig = tarball_bytes(
             tree_entries(src, f"{package}-{upstream}", skip_debian=True), "w:gz"

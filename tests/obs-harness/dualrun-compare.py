@@ -1199,13 +1199,15 @@ def parse_deb_bookkeeping_name(name, package=None):
     """(kind, package, version, arch, suffix) or None.
 
     Kind is dsc, buildinfo, changes, tarball (native),
-    orig, debian, or diff; suffix is the exact modelled
-    suffix (.debian.tar.xz, .diff.gz, ...). The orig
-    tarball carries the upstream version and never a
-    stamp; every other kind may carry the one stamp
-    _deb_version_parts admits. Component tarballs
-    (.orig-foo.tar.*) and unmodelled compressions
-    (.tar.zst, .diff.xz) do not parse.
+    orig, component, debian, or diff; suffix is the exact
+    modelled suffix (.debian.tar.xz, .diff.gz, ...). The
+    orig and component tarballs carry the upstream
+    version and never a stamp; every other kind may carry
+    the one stamp _deb_version_parts admits. A component
+    tarball (.orig-<component>.tar.*) names its component
+    as dpkg-source recognises it: lowercase/digit/hyphen,
+    neither starting nor ending with a hyphen. Unmodelled
+    compressions (.tar.zst, .diff.xz) do not parse.
     """
     if not name or "/" in name:
         return None
@@ -1233,6 +1235,24 @@ def parse_deb_bookkeeping_name(name, package=None):
                     break
             if kind is not None:
                 break
+        if kind is None:
+            # Component orig tarball:
+            # <package>_<upstream>.orig-<component>.tar.*
+            # The component is one modelled token; a
+            # malformed component (empty, hyphen-led or
+            # -trailed, uppercase, underscore) is
+            # unmodelled evidence, never a component.
+            match = re.search(
+                r"\.orig-([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)"
+                r"\.tar\.(" + "|".join(DEB_TARBALL_EXTS) + r")$",
+                name,
+            )
+            if match is not None:
+                kind = "component"
+                suffix = (
+                    f".orig-{match.group(1)}"
+                    f".tar.{match.group(2)}"
+                )
         if kind is None and name.endswith(".diff.gz"):
             kind, suffix = "diff", ".diff.gz"
         if kind is None and name.endswith(".dsc"):
@@ -1255,7 +1275,7 @@ def parse_deb_bookkeeping_name(name, package=None):
     parts = _deb_version_parts(version)
     if parts is None:
         return None
-    if kind == "orig" and parts[1] is not None:
+    if kind in ("orig", "component") and parts[1] is not None:
         return None
     return kind, pkg, version, arch, suffix
 
@@ -1350,7 +1370,7 @@ def stamped_artifacts(binaries):
             # stamp it does not assign.
             bookkeeping = parse_deb_bookkeeping_name(name)
             if bookkeeping is not None \
-                    and bookkeeping[0] != "orig":
+                    and bookkeeping[0] not in ("orig", "component"):
                 parts = _deb_version_parts(bookkeeping[2])
                 rows.append((name, parts[0], parts[1], False))
     return rows

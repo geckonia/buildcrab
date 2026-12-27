@@ -38,8 +38,8 @@ use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
-    BuildflagContext, BuildflagPolicy, package_identity, release_template_matches,
-    validate_buildflags, validate_declared_source_url, validate_metadata,
+    BuildflagContext, BuildflagPolicy, claimed_tuple, package_identity, release_template_matches,
+    unproven_claimed_shape, validate_buildflags, validate_declared_source_url, validate_metadata,
 };
 
 pub use artifacts::{
@@ -1944,9 +1944,15 @@ impl RecipeBackend for RpmBackend {
         // corpus against stock obs-build. The evidence
         // tuple is the entry tuple; a corpus difference or
         // a contract_version change unclaims it until
-        // re-proven. Hook order: finalize-system before the
-        // first rpmbuild command, post-mkbaselibs-checks
-        // after baselibs generation.
+        // re-proven. The evidence scope is the plain spec
+        // shape: the modulemd stamp and baselibs generation
+        // shapes are a scope limitation of these claims, not
+        // a comparator normalization, so they stay out of
+        // `waived_differences` and refuse on a claimed tuple
+        // at init until a clean dual-run covers them. Hook
+        // order: finalize-system before the first rpmbuild
+        // command, post-mkbaselibs-checks after baselibs
+        // generation.
         // Comparator normalizations on these runs that are
         // not engine behaviour, named in full: the
         // scheduler release incarnation, counter and bcnt,
@@ -2085,6 +2091,44 @@ impl RecipeBackend for RpmBackend {
         // `plan` re-checks through the same code.
         let mut scratch = self.config.clone();
         apply_request_values(&mut scratch, request)?;
+        // The claimed entries' evidence covers the plain
+        // spec shape only. Engine claim matching judges the
+        // tuple only, so the modulemd stamp and baselibs
+        // generation shapes are enforced here, at the claim
+        // boundary validate_init runs on before that match:
+        // a request matching a claimed tuple in either shape
+        // refuses by name instead of executing unproven.
+        // The shapes are judged by the same declaration
+        // derivations planning uses, so a config generating
+        // nothing is the proven no-op it plans as, and the
+        // shapes stay plannable for unclaimed tuples, which
+        // the engine claim match refuses as targets.
+        if claimed_tuple(self.claimed(), self.id(), request) {
+            build::validate_recipe_path(request.recipe())?;
+            let path = recipe_inside_sources(request)?;
+            let raw_source = std::fs::read_to_string(&path).map_err(|error| {
+                BackendError::InvalidRecipe(format!("cannot read recipe: {error}"))
+            })?;
+            let source = substitute_recipe_tokens(&raw_source, request)?;
+            let summary = parse_spec(&source)?;
+            let (_declaration, derivation, sidecar) =
+                self.declaration_with_derivations(request, &summary)?;
+            let mut shapes = Vec::new();
+            if sidecar.is_some() {
+                shapes.push("modulemd stamp");
+            }
+            if !derivation.packages.is_empty() {
+                shapes.push("baselibs generation");
+            }
+            if !shapes.is_empty() {
+                return Err(unproven_claimed_shape(
+                    "rpm",
+                    request,
+                    "the plain spec shape",
+                    &shapes,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -3836,6 +3880,67 @@ stray prose
                 .unwrap(),
         );
         assert!(plan(&bad).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claimed_tuple_refuses_unproven_modulemd_and_baselibs_shapes() {
+        // The claimed entries' evidence covers the plain spec
+        // shape only: a modulemd sidecar stamp and baselibs
+        // generation matching a claimed tuple refuse at init
+        // naming the shape, instead of executing unproven.
+        // The same shapes on an unclaimed tuple stay plannable
+        // (the engine claim match refuses them as targets), and
+        // a claimed plain spec passes.
+        use buildcrab_core::contract::DistroConfig;
+        let backend = RpmBackend::new();
+        let claimed = DistroConfig::new("openSUSE:Factory").unwrap();
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        let (dir, base) = plan_fixture(spec);
+        let claimed_request = base.clone().with_distro(claimed.clone());
+        assert!(backend.validate_init(&claimed_request).is_ok());
+        std::fs::write(
+            dir.join("_modulemd.yaml"),
+            "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
+        )
+        .unwrap();
+        let error = backend.validate_init(&claimed_request).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("modulemd") && message.contains("not claimed")),
+            "{error}"
+        );
+        assert!(backend.validate_init(&base).is_ok());
+        // Every claimed entry carries the same scope
+        // limitation, Leap included.
+        let leap = base.clone().with_distro(
+            DistroConfig::new("openSUSE:Leap")
+                .unwrap()
+                .with_release("16.0")
+                .unwrap(),
+        );
+        assert!(backend.validate_init(&leap).is_err());
+        std::fs::remove_file(dir.join("_modulemd.yaml")).unwrap();
+        std::fs::write(
+            dir.join("baselibs.conf"),
+            "arch x86_64 targets i586:32bit\ndemo\n",
+        )
+        .unwrap();
+        // Without internal baselibs the config generates
+        // nothing and the claimed shape is the proven one.
+        assert!(backend.validate_init(&claimed_request).is_ok());
+        let generating = claimed_request.clone().with_baselibs_internal(true);
+        let error = backend.validate_init(&generating).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("baselibs") && message.contains("not claimed")),
+            "{error}"
+        );
+        assert!(
+            backend
+                .validate_init(&base.with_baselibs_internal(true))
+                .is_ok()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

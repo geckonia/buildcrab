@@ -105,10 +105,11 @@ use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COM
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
-    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, provider_root_option, provider_spec,
-    read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
-    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
+    check_unique, claimed_tuple, provider_declaration_check, provider_dirs_step,
+    provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
+    provider_root_option, provider_spec, read_recipe, staged_recipe_dir, unproven_claimed_shape,
+    validate_bare_filename, validate_distro_settings, validate_recipe_name, validate_request,
+    validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -1879,6 +1880,12 @@ struct DscDeclared {
     obscpio: Option<Vec<ObscpioEntry>>,
     transform: Option<Debtransform>,
     baselibs: Vec<BaselibsPair>,
+    /// The stock `3.0 (quilt)` source form, judged at
+    /// declaration; the claimed-tuple shape gate reads it.
+    quilt: bool,
+    /// The PGP-clearsigned spelling, judged at declaration
+    /// where the armor is stripped.
+    clearsigned: bool,
 }
 
 /// A parsed `debian/control` (or sibling `debian.control`):
@@ -3006,6 +3013,8 @@ fn declare_transform(
         build_script: stock_siblings.build_script,
         include_binaries: false,
         obscpio: None,
+        quilt,
+        clearsigned: false,
         transform: Some(Debtransform {
             source: source.to_owned(),
             version_without_epoch: final_without_epoch,
@@ -3542,6 +3551,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+    let clearsigned = text.starts_with("-----BEGIN PGP SIGNED MESSAGE-----");
     let text = unsigned_dsc_text(&text)?;
     let dsc = parse(&text, ".dsc")?;
     let mut paragraphs = dsc.paragraphs();
@@ -3676,7 +3686,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         // one: declaration read the unsigned body, and the
         // generated .dsc the transform writes carries no
         // signature, as stock debtransform strips the armor.
-        return declare_transform(
+        let mut declared = declare_transform(
             request,
             &paragraph,
             &format,
@@ -3686,7 +3696,9 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             &siblings,
             recipe_dir,
             &recipe_name,
-        );
+        )?;
+        declared.clearsigned = clearsigned;
+        return Ok(declared);
     }
     let Some(format) = dsc_format else {
         return Err(BackendError::Unsupported(format!(
@@ -3878,6 +3890,8 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         obscpio: siblings.obscpio,
         transform: None,
         baselibs,
+        quilt: format == DscFormat::Quilt,
+        clearsigned,
     })
 }
 
@@ -4741,6 +4755,56 @@ impl RecipeBackend for DebBackend {
             sbuild_dist(request)?;
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
+        // The claimed entry's evidence covers the plain
+        // control/native shapes only. Engine claim matching
+        // judges the tuple only, so the quilt, clearsigned,
+        // build.script, baselibs generation, and
+        // debtransform shapes are enforced here, at the
+        // claim boundary validate_init runs on before that
+        // match: a request matching the claimed tuple in
+        // any of those shapes refuses by name instead of
+        // executing unproven. The shapes are judged by the
+        // same declaration planning uses, so a baselibs
+        // config generating nothing is the proven no-op it
+        // plans as, and the shapes stay plannable for
+        // unclaimed tuples, which the engine claim match
+        // refuses as targets.
+        if claimed_tuple(self.claimed(), self.id(), request) {
+            let mut shapes = Vec::new();
+            match recipe_form(request)? {
+                RecipeForm::Control => {
+                    let (_declaration, _overlays, _origtar, baselibs) = declare_control(request)?;
+                    if !baselibs.is_empty() {
+                        shapes.push("baselibs generation");
+                    }
+                }
+                RecipeForm::Dsc => {
+                    let declared = declare_dsc(request)?;
+                    if declared.transform.is_some() {
+                        shapes.push("debtransform");
+                    } else if declared.quilt {
+                        shapes.push("quilt");
+                    }
+                    if declared.clearsigned {
+                        shapes.push("clearsigned");
+                    }
+                    if declared.build_script {
+                        shapes.push("build.script");
+                    }
+                    if !declared.baselibs.is_empty() {
+                        shapes.push("baselibs generation");
+                    }
+                }
+            }
+            if !shapes.is_empty() {
+                return Err(unproven_claimed_shape(
+                    "deb",
+                    request,
+                    "the plain control/native shapes",
+                    &shapes,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -4778,7 +4842,14 @@ impl RecipeBackend for DebBackend {
         // the full dual-run corpus against stock obs-build.
         // The evidence tuple is the entry tuple; a corpus
         // difference or contract change unclaims it until
-        // re-proven.
+        // re-proven. The evidence scope is the plain
+        // control/native shapes: the quilt, clearsigned,
+        // build.script, baselibs generation, and
+        // debtransform shapes are a scope limitation of this
+        // claim, not a comparator normalization, so they
+        // stay out of `waived_differences` and refuse on the
+        // claimed tuple at init until a clean dual-run
+        // covers them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
             corpus_run: "obs-harness-full-deb-2026-12-24",
             verdict: ClaimVerdict::Clean,
@@ -7629,6 +7700,88 @@ mod tests {
             patterns.contains(&"BUILD/hello_1.0-3+6.1.dsc"),
             "{patterns:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claimed_tuple_refuses_unproven_shapes() {
+        // The claimed entry's evidence covers the plain
+        // control/native shapes only: quilt, clearsigned,
+        // build.script, baselibs generation, and debtransform
+        // matching the claimed tuple refuse at init naming
+        // the shape, instead of executing unproven. The same
+        // shapes on an unclaimed tuple stay plannable (the
+        // engine claim match refuses them as targets), and a
+        // claimed plain native .dsc passes.
+        use buildcrab_core::contract::DistroConfig;
+        let backend = DebBackend::new();
+        let claimed = |request: &BuildRequest| {
+            request.clone().with_arch("x86_64").unwrap().with_distro(
+                DistroConfig::new("debian")
+                    .unwrap()
+                    .with_release("13")
+                    .unwrap(),
+            )
+        };
+        let assert_refuses = |request: &BuildRequest, shape: &str| {
+            let error = backend.validate_init(&claimed(request)).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(shape) && message.contains("not claimed")),
+                "{shape}: {error}"
+            );
+            assert!(backend.validate_init(request).is_ok(), "{shape} unclaimed");
+        };
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) = dsc_fixture(QUILT, QUILT_FILES);
+        assert_refuses(&request, "quilt");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let signed = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
+        );
+        let (dir, request) = dsc_fixture(&signed, &["hello_1.0.tar.gz"]);
+        assert_refuses(&request, "clearsigned");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.script"]);
+        assert_refuses(&request, "build.script");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(
+            dir.join("baselibs-deb.conf"),
+            "arch amd64 targets arm64:64bit\nhello\n",
+        )
+        .unwrap();
+        assert_refuses(&request, "baselibs");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) = transform_fixture(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        assert_refuses(&request, "debtransform");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Baselibs generation beside the control form
+        // refuses the same way.
+        let (dir, request) = fixture(
+            "Source: hello\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: hello\nArchitecture: any\nDescription: hi\n",
+        );
+        std::fs::write(
+            dir.join("baselibs-deb.conf"),
+            "arch amd64 targets arm64:64bit\nhello\n",
+        )
+        .unwrap();
+        assert_refuses(&request, "baselibs");
         let _ = std::fs::remove_dir_all(dir);
     }
 

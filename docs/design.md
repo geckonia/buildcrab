@@ -217,8 +217,13 @@ Target supported set (not yet supported):
   expands them);
   multi-stage, digest/port bases, remote assets, OBS
   repositories, and other `#!` directives refuse by
-  name; containerinfo repos/base-registry fields stay
-  empty because the shapes filling them refuse, and
+  name; containerinfo repos/base-registry fields ride
+  from the typed base-container annotation in request
+  metadata (stock `containers/annotation`, numeric
+  repo priorities, registry fields only with a base
+  container and refused beside `FROM scratch` instead
+  of stock's silent drop) while recipe repositories
+  refuse with the offline build, and
   SBOM generation is not modelled: the
   `sbom:<format>` buildflag refuses by name (as for
   kiwi, whose stock recipe also generates it) instead

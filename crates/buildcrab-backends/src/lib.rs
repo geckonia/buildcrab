@@ -257,6 +257,12 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
 /// claimed-entry check still refuses every image target
 /// until a dual-run corpus leg claims it.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
+    if label != "docker" && request.metadata().container_annotation().is_some() {
+        return Err(BackendError::Unsupported(format!(
+            "metadata container_annotation is a docker base-container input and \
+             {label} does not consume it; refusing instead of dropping it"
+        )));
+    }
     if let Some(host_arch) = request.metadata().host_arch()
         && host_arch != request.arch()
         && !modelled_cross_target(host_arch, request.arch())
@@ -404,6 +410,13 @@ pub(crate) fn validate_distro_settings(
 /// claims, refused by name instead of silently building
 /// native.
 pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
+    if request.metadata().container_annotation().is_some() {
+        return Err(BackendError::Unsupported(
+            "metadata container_annotation is a docker base-container input and \
+             this backend does not consume it; refusing instead of dropping it"
+                .into(),
+        ));
+    }
     if let Some(host_arch) = request.metadata().host_arch()
         && host_arch != request.arch()
     {
@@ -1468,6 +1481,36 @@ mod tests {
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
         test_request("recipe", PathBuf::from("."), arch, distro)
+    }
+
+    #[test]
+    fn container_annotation_refuses_on_non_docker_backends() {
+        use buildcrab_core::contract::{BuildMetadata, ContainerAnnotation};
+        let annotation = ContainerAnnotation::new(
+            vec![],
+            Some("registry.example.invalid/base:1.2".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let request = request("x86_64", "openSUSE:Factory")
+            .with_metadata(BuildMetadata::default().with_container_annotation(annotation));
+        // Docker consumes the annotation; every other
+        // backend refuses it by name instead of dropping
+        // it silently.
+        assert!(validate_image_init(&request, "docker").is_ok());
+        for label in ["kiwi", "preinstallimage", "productcompose"] {
+            let error = validate_image_init(&request, label).unwrap_err();
+            assert!(
+                error.to_string().contains("container_annotation"),
+                "{label}: {error}"
+            );
+        }
+        let error = validate_metadata(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("container_annotation"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -3,18 +3,30 @@
 //!
 //! Narrow core: the spec-like `_preinstallimage` recipe
 //! carrying `Name:`, `BuildRequires:`, and
-//! `#!BuildIgnore:` lines. Any other tag, a conditional
-//! (`%if`), or a macro construct refuses by name instead
-//! of being approximated. The caller-resolved rpm closure
+//! `#!BuildIgnore:` lines, parsed as stock `Build::Rpm`
+//! parses them: the keyword is case-insensitive, the
+//! dependency list splits on commas and whitespace, and
+//! the `BuildPrereq:`/`#!BuildRequires:` aliases add
+//! dependencies while `BuildConflicts:` and
+//! `#!BuildConflicts:` drop them like `#!BuildIgnore:`.
+//! A version constraint, an arch/project qualifier, or a
+//! rich dependency refuses instead of being approximated,
+//! as does any other tag, a conditional (`%if`), or a
+//! macro construct. The caller-resolved rpm closure
 //! installs into the prepared root; the build steps then
 //! record the installed package set from the root rpmdb
 //! and tar the root as `preinstallimage.tar.gz` under the
 //! layout other directory, beside `preinstallimage.info`.
-//! Compression and info-file parity as the publisher sees
-//! them are corpus evidence, not a claim made here: no
-//! entry is claimed and every preinstallimage target
-//! refuses at the claimed-entry check until a clean
-//! dual-run corpus leg claims it.
+//! That archive and info shape is not yet stock parity:
+//! stock tars the root uncompressed, writes
+//! `<hdrmd5>  <package>` info lines from the installed
+//! set, and compresses the tar on the host with
+//! `zstd -19` (gzip without zstd), so the publisher sees
+//! `preinstallimage.tar.zst` or `.tar.gz`. Compression
+//! and info-file parity are corpus evidence, not a claim
+//! made here: no entry is claimed and every
+//! preinstallimage target refuses at the claimed-entry
+//! check until a clean dual-run corpus leg claims it.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -50,6 +62,41 @@ fn unsupported(message: String) -> BackendError {
     BackendError::Unsupported(message)
 }
 
+/// One dependency list value as stock `Build::Rpm`
+/// tokenises it: commas and whitespace both separate
+/// names, empty tokens from doubled or trailing commas
+/// carry nothing. A constraint operator, a qualifier
+/// bracket, or a rich-dependency parenthesis refuses:
+/// the narrow core declares bare names (a capability
+/// such as `pkgconfig(foo)` is one bare token) and
+/// refuses the rest instead of declaring a token stock
+/// would read differently.
+fn dep_tokens(what: &str, value: &str, sink: &mut Vec<String>) -> Result<(), BackendError> {
+    for package in value.split(|c: char| c.is_whitespace() || c == ',') {
+        if package.is_empty() {
+            continue;
+        }
+        let capability = package.split_once('(').is_some_and(|(head, rest)| {
+            !head.is_empty()
+                && rest
+                    .strip_suffix(')')
+                    .is_some_and(|inner| !inner.contains(['(', ')']))
+        });
+        if package.contains(['<', '>', '=', '%', '[', ']'])
+            || (package.contains(['(', ')']) && !capability)
+        {
+            return Err(unsupported(format!(
+                "preinstallimage {what} constraint is not modelled; refusing"
+            )));
+        }
+        validate_bare_name(&format!("preinstallimage {what}"), package)?;
+        if !sink.iter().any(|seen| seen == package) {
+            sink.push(package.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
     let mut name = None;
     let mut requires: Vec<String> = Vec::new();
@@ -59,16 +106,13 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#!BuildIgnore:") {
-            for package in rest.split_whitespace() {
-                validate_bare_name("preinstallimage BuildIgnore", package)?;
-                if !ignores.iter().any(|seen| seen == package) {
-                    ignores.push(package.to_owned());
-                }
-            }
-            continue;
-        }
-        if line.starts_with('#') {
+        // The `#!` directives are comments to every other
+        // reader; the dependency ones are judged below
+        // with the tags, case-insensitively as stock
+        // lowercases the keyword. Any other comment
+        // carries nothing.
+        let directive = line.starts_with("#!");
+        if line.starts_with('#') && !directive {
             continue;
         }
         if line.starts_with('%') {
@@ -77,13 +121,21 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
             ));
         }
         let Some((tag, value)) = line.split_once(':') else {
+            if directive {
+                continue;
+            }
             return Err(BackendError::InvalidRecipe(
                 "preinstallimage line carries no tag".into(),
             ));
         };
         let value = value.trim();
-        match tag.trim() {
-            "Name" => {
+        // Stock keywords are case-insensitive and allow
+        // whitespace before the colon.
+        let tag = tag.trim();
+        match tag.to_ascii_lowercase().as_str() {
+            "name" if !directive => {
+                // Stock takes the first token of the value.
+                let value = value.split_whitespace().next().unwrap_or("");
                 validate_bare_name("preinstallimage Name", value)?;
                 if name.replace(value.to_owned()).is_some() {
                     return Err(BackendError::InvalidRecipe(
@@ -91,24 +143,16 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
                     ));
                 }
             }
-            "BuildRequires" => {
-                for package in value.split_whitespace() {
-                    if package.contains(['<', '>', '=', '%']) {
-                        return Err(unsupported(
-                            "preinstallimage BuildRequires constraint is not modelled; \
-                             refusing"
-                                .into(),
-                        ));
-                    }
-                    validate_bare_name("preinstallimage BuildRequires", package)?;
-                    if !requires.iter().any(|seen| seen == package) {
-                        requires.push(package.to_owned());
-                    }
-                }
+            "buildrequires" | "buildprereq" | "#!buildrequires" => {
+                dep_tokens("BuildRequires", value, &mut requires)?;
             }
-            other => {
+            "#!buildignore" | "buildconflicts" | "#!buildconflicts" => {
+                dep_tokens("BuildIgnore", value, &mut ignores)?;
+            }
+            _ if directive => continue,
+            _ => {
                 return Err(unsupported(format!(
-                    "preinstallimage tag {other:?} is not modelled; refusing"
+                    "preinstallimage tag {tag:?} is not modelled; refusing"
                 )));
             }
         }
@@ -344,12 +388,77 @@ mod tests {
         assert_eq!(plan.artifact_specs().len(), 2);
     }
 
+    fn declared_deps(text: &str) -> Vec<String> {
+        let (_dir, request) = request_with(text);
+        PreinstallImageBackend::new()
+            .declare(&request)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn stock_dep_shapes_declare_as_stock_parses_them() {
+        // Stock Build::Rpm lowercases the keyword and
+        // splits the dependency list on commas and
+        // whitespace: a comma list declares the bare
+        // names, and a lowercase ignore drops its package
+        // instead of being read as a comment.
+        assert_eq!(
+            declared_deps("Name: base\nBuildRequires: bash, coreutils\n#!buildignore: coreutils\n"),
+            ["bash"]
+        );
+        assert_eq!(
+            declared_deps("name: base\nbuildrequires: bash,coreutils, grep,\n"),
+            ["bash", "coreutils", "grep"]
+        );
+        // The stock aliases carry the same packdeps
+        // semantics: BuildPrereq and #!BuildRequires add
+        // dependencies, BuildConflicts and
+        // #!BuildConflicts drop them like #!BuildIgnore.
+        assert_eq!(
+            declared_deps(
+                "Name: base\nBuildPrereq: bash\n#!BuildRequires: coreutils, grep\n\
+                 #!BuildConflicts: grep\nBuildConflicts: coreutils\n"
+            ),
+            ["bash"]
+        );
+        // Whitespace before the colon and a capability
+        // name are stock shapes; the name is the first
+        // token of its value.
+        assert_eq!(
+            declared_deps(
+                "Name: base extra\nBuildRequires : pkgconfig(foo), bash\n\
+                 #!BuildIgnore : bash\n"
+            ),
+            ["pkgconfig(foo)"]
+        );
+    }
+
     #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (format!("{RECIPE}Version: 1\n"), "Version"),
             (format!("%if 1\n{RECIPE}%endif\n"), "conditional"),
             (RECIPE.replace("bash coreutils", "bash >= 5"), "constraint"),
+            (
+                RECIPE.replace("bash coreutils", "bash >= 5, coreutils"),
+                "constraint",
+            ),
+            (
+                "Name: base\nBuildRequires: bash\n#!BuildIgnore: bash >= 5\n".into(),
+                "constraint",
+            ),
+            (
+                RECIPE.replace("bash coreutils", "(bash or coreutils)"),
+                "constraint",
+            ),
+            (
+                RECIPE.replace("bash coreutils", "bash [x86_64]"),
+                "constraint",
+            ),
             (RECIPE.replace("Name: base\n", ""), "Name"),
         ] {
             let (_dir, request) = request_with(&text);

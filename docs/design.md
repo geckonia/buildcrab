@@ -242,7 +242,8 @@ Target supported set (not yet supported):
   with flavor/architecture-filtered set resolution,
   flavors selected by variant, milestone stamping,
   iso/baseiso with the baseiso dependency and root step,
-  product-composer delegation; source, debug,
+  product-composer delegation; dotted flavors,
+  non-scheduler architecture names, source, debug,
   build_options, scc, and other keys refuse by name),
   unclaimed
 

@@ -1652,4 +1652,37 @@ mod tests {
         let set = MacroSet::parse_rpmmacros("%global flavor %{other}\n").unwrap();
         assert!(set.define_args().is_err());
     }
+
+    #[test]
+    fn sle_and_slfo_identity_macros_are_data() {
+        // The SLE/SLFO corpus identity fixtures carry the
+        // macro identity as data: no code path is keyed by
+        // distro name, the set parses, validates for
+        // rpmmacros staging, and transports as --define
+        // argv exactly. SLE 15 carries sle_version; the
+        // 1600 identity does not.
+        let corpus =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/obs-harness/corpus");
+        for (dir, suse_version, sle_version) in
+            [("sle", "1500", Some("150700")), ("slfo", "1600", None)]
+        {
+            let identity =
+                std::fs::read_to_string(corpus.join(dir).join("identity.macros")).unwrap();
+            let set = MacroSet::parse_rpmmacros(&identity).unwrap();
+            assert_eq!(set.get("suse_version"), Some(suse_version), "{dir}");
+            assert_eq!(set.get("sle_version"), sle_version, "{dir}");
+            assert_eq!(set.get("is_opensuse"), Some("0"), "{dir}");
+            set.validate_rpmmacros().unwrap();
+            let args = set.define_args().unwrap();
+            assert!(
+                args.windows(2).any(|pair| {
+                    pair[0] == "--define" && pair[1] == format!("suse_version {suse_version}")
+                }),
+                "{dir}: {args:?}"
+            );
+            let reparsed = MacroSet::parse_rpmmacros(&set.render_rpmmacros()).unwrap();
+            assert_eq!(reparsed.get("suse_version"), Some(suse_version), "{dir}");
+            assert_eq!(reparsed.get("sle_version"), sle_version, "{dir}");
+        }
+    }
 }

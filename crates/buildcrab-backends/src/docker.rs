@@ -37,8 +37,8 @@
 //!
 //! Refused by name instead of approximated: multi-stage
 //! recipes and `COPY --from=`, a digest or
-//! registry-with-port base, build-arg or `%...%`
-//! placeholder expansion in `FROM`/tags, remote assets
+//! registry-with-port base, `%...%` placeholder
+//! expansion in `FROM`/tags, remote assets
 //! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them, `obs_pkg_mgr`
@@ -78,8 +78,35 @@
 //! or `scm` through the sources `_scmsync.obsinfo`
 //! mtime) stamps podman `--timestamp=<epoch>`; garbage
 //! and a missing named input refuse instead of stock
-//! warn-and-continue. Dockerarg recipe-expansion in
-//! `FROM`/tags still refuses above.
+//! warn-and-continue. Build
+//! arguments are modelled: each
+//! `dockerarg:NAME=value` buildflag passes as a typed
+//! `--build-arg` in config order, then a flavour
+//! recipe stamps `--build-arg BUILD_FLAVOR=<flavor>`
+//! as stock appends it after the dockerargs (podman
+//! duplicate build-args resolve last-wins, probed, so
+//! the stamp overrides a dockerarg naming
+//! BUILD_FLAVOR), judged whole at the stock-passed
+//! shape: digit-start and dash/dot/colon names stamp
+//! as stock stamps them, and a shape stock silently
+//! ignores refuses by name instead — a deliberate
+//! fail-closed divergence from the stock silent drop.
+//! Recipe expansion in `FROM` judges
+//! as stock `Build::Docker::parse` does: a pre-`FROM`
+//! `ARG` takes the dockerarg value over its default
+//! (a flavour stamp overrides a dockerarg naming
+//! `BUILD_FLAVOR`, as the plan stamps it last), and
+//! `$NAME`/`${NAME}`/`${NAME:-word}`/`${NAME:+word}`
+//! expand from it. An undeclared, valueless, or
+//! empty-valued variable in a plain reference stock
+//! expands to empty, declaring a `:latest` base;
+//! that fail-open shape refuses naming the variable
+//! instead. A same-line `ARG` cross-reference
+//! (`ARG A=x B=$A`) stock pre-expands against prior
+//! variables only, declaring a different base than
+//! the sequential build; that shape refuses. Stock never expands
+//! `$` in `#!BuildTag:` (the tag stays literal), so
+//! a `$` tag refuses instead of shipping literal.
 //! Containerinfo `repos` carries the base-container
 //! annotation repositories (typed caller metadata, the
 //! stock `containers/annotation` input) with numeric
@@ -152,8 +179,9 @@ use super::docker_containerinfo::{
 use super::{
     BuildflagContext, BuildflagPolicy, DOCKER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
     docker_build_args, other_artifact_spec, package_identity, package_summaries_enabled,
-    read_recipe, resolve_container_timestamp, staged_recipe_dir, validate_buildflags,
-    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
+    parse_dockerarg, read_recipe, resolve_container_timestamp, staged_recipe_dir,
+    validate_buildflags, validate_distro_settings, validate_image_init, validate_image_plan,
+    workdir,
 };
 
 /// The docker backend.
@@ -295,7 +323,7 @@ fn parse_base_image(reference: &str) -> Result<BaseImage, BackendError> {
     }
     if reference.contains(['$', '%']) {
         return Err(unsupported(
-            "docker FROM build-arg or placeholder expansion is not modelled; refusing".into(),
+            "docker FROM placeholder expansion is not modelled; refusing".into(),
         ));
     }
     let (name, tag) = match reference.rsplit_once(':') {
@@ -347,7 +375,122 @@ fn validate_directive_value(directive: &str, value: &str) -> Result<String, Back
     }
 }
 
-fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRecipe, BackendError> {
+/// One pre-`FROM` `ARG` variable as stock
+/// `Build::Docker::parse` carries it in its meta
+/// variables: the dockerarg value when config carries
+/// one, else the `ARG` default, else a prior
+/// declaration's value, else no value. `None` is a
+/// declared-but-valueless variable, which stock
+/// expands to empty in `FROM`.
+type ArgVars = Vec<(String, Option<String>)>;
+
+fn arg_value<'a>(vars: &'a ArgVars, name: &str) -> Option<&'a Option<String>> {
+    vars.iter()
+        .rev()
+        .find(|(seen, _)| seen == name)
+        .map(|(_, value)| value)
+}
+
+fn valid_arg_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Expand `$NAME`, `${NAME}`, `${NAME:-word}`, and
+/// `${NAME:+word}` in a `FROM` reference (or an `ARG`
+/// default) from the pre-`FROM` variables, as stock
+/// `expandvars` does for those shapes. Every other
+/// shape refuses: indirect `${!NAME}` and the
+/// colon-less `${NAME-word}` stock and podman judge
+/// differently, nested braces, quotes, and escapes.
+/// A plain reference to an undeclared or valueless
+/// variable refuses naming it instead of stock
+/// expanding it to empty and declaring a `:latest`
+/// base.
+fn expand_from(reference: &str, vars: &ArgVars) -> Result<String, BackendError> {
+    let exotic = || unsupported("docker FROM expansion shape is not modelled; refusing".into());
+    if reference.contains(['%', '"', '\'', '\\']) {
+        return Err(exotic());
+    }
+    let mut expanded = String::new();
+    let mut rest = reference;
+    while let Some(at) = rest.find('$') {
+        expanded.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let (name, fallback, alternate) = if let Some(braced) = rest.strip_prefix('{') {
+            let Some(close) = braced.find('}') else {
+                return Err(exotic());
+            };
+            let inner = &braced[..close];
+            rest = &braced[close + 1..];
+            if inner.contains('{') {
+                return Err(exotic());
+            }
+            match inner.split_once(':') {
+                Some((name, word)) if word.starts_with('-') => (name, Some(&word[1..]), None),
+                Some((name, word)) if word.starts_with('+') => (name, None, Some(&word[1..])),
+                Some(_) => return Err(exotic()),
+                None => (inner, None, None),
+            }
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let (name, tail) = rest.split_at(end);
+            rest = tail;
+            (name, None, None)
+        };
+        if !valid_arg_name(name) {
+            return Err(exotic());
+        }
+        let value = arg_value(vars, name).and_then(Option::as_deref);
+        match (value, fallback, alternate) {
+            (Some(value), _, Some(word)) if !value.is_empty() => {
+                expanded.push_str(&expand_from(word, vars)?);
+            }
+            (Some(value), _, None) if !value.is_empty() => {
+                expanded.push_str(value);
+            }
+            (_, Some(word), _) => {
+                expanded.push_str(&expand_from(word, vars)?);
+            }
+            (_, None, Some(_)) => {}
+            _ => {
+                return Err(unsupported(format!(
+                    "docker FROM variable {name} has no dockerarg or ARG \
+                     default value; refusing instead of expanding it to empty"
+                )));
+            }
+        }
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
+}
+
+fn parse_docker(
+    text: &str,
+    scheduler_release: Option<&str>,
+    dockerargs: &[String],
+    flavor: Option<&str>,
+) -> Result<DockerRecipe, BackendError> {
+    // Stock loads dockerarg values into its
+    // recipe-expansion variables, last value winning;
+    // a flavour stamp overrides a dockerarg naming
+    // BUILD_FLAVOR, as the plan stamps it last and
+    // podman builds with it.
+    let mut build_vars: ArgVars = Vec::new();
+    for dockerarg in dockerargs {
+        if let Some((name, value)) = parse_dockerarg(dockerarg) {
+            build_vars.push((name.to_owned(), Some(value.to_owned())));
+        }
+    }
+    if let Some(flavor) = flavor {
+        build_vars.push(("BUILD_FLAVOR".to_owned(), Some(flavor.to_owned())));
+    }
+    let mut arg_vars: ArgVars = Vec::new();
     let mut tags = Vec::new();
     let mut base: Option<Option<BaseImage>> = None;
     let mut name = None;
@@ -466,6 +609,62 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
             None => (line, ""),
         };
         match instruction.to_ascii_uppercase().as_str() {
+            "ARG" if base.is_none() => {
+                // Pre-FROM ARG declarations are the
+                // only variables FROM expands, as
+                // stock carries them in its meta
+                // variables; an ARG after FROM is
+                // podman's business and stays ignored
+                // here. The dockerarg value wins over
+                // the default, as stock judges it.
+                if rest.is_empty() {
+                    return Err(unsupported(
+                        "docker ARG carries no variable; refusing".into(),
+                    ));
+                }
+                let mut line_names: Vec<&str> = Vec::new();
+                for token in rest.split_whitespace() {
+                    let (name, default) = match token.split_once('=') {
+                        Some((name, default)) => (name, Some(default)),
+                        None => (token, None),
+                    };
+                    // Stock pre-expands every token of
+                    // the line against prior variables,
+                    // so a same-line cross-reference
+                    // declares a different base than
+                    // the sequential build; refuse it
+                    // instead of judging either way.
+                    if let Some(default) = default
+                        && default.split('$').skip(1).any(|tail| {
+                            let tail = tail.strip_prefix('{').unwrap_or(tail);
+                            let end = tail
+                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .unwrap_or(tail.len());
+                            line_names.contains(&&tail[..end])
+                        })
+                    {
+                        return Err(unsupported(
+                            "docker ARG same-line cross-reference is not modelled; \
+                             refusing"
+                                .into(),
+                        ));
+                    }
+                    line_names.push(name);
+                    if !valid_arg_name(name) {
+                        return Err(unsupported(
+                            "docker ARG variable name is not modelled; refusing".into(),
+                        ));
+                    }
+                    let value = match arg_value(&build_vars, name) {
+                        Some(value) => value.clone(),
+                        None => match default {
+                            Some(default) => Some(expand_from(default, &arg_vars)?),
+                            None => arg_value(&arg_vars, name).cloned().flatten(),
+                        },
+                    };
+                    arg_vars.push((name.to_owned(), value));
+                }
+            }
             "FROM" => {
                 if base.is_some() {
                     return Err(unsupported(
@@ -491,10 +690,16 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
                         "docker FROM carries no base image".into(),
                     ));
                 }
+                let reference = expand_from(reference, &arg_vars)?;
+                if reference.is_empty() {
+                    return Err(unsupported(
+                        "docker FROM expands to no base image; refusing".into(),
+                    ));
+                }
                 base = Some(if reference == "scratch" {
                     None
                 } else {
-                    Some(parse_base_image(reference)?)
+                    Some(parse_base_image(&reference)?)
                 });
             }
             "ADD" => {
@@ -1314,7 +1519,7 @@ impl RecipeBackend for DockerBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
-        docker_buildflags(request)?;
+        let flags = docker_buildflags(request)?;
         platform(request.arch())?;
         // Judge the container timestamp whole at init:
         // a garbage flag or a missing named input refuses
@@ -1333,7 +1538,13 @@ impl RecipeBackend for DockerBackend {
             // and init is where a staged annotation the
             // recipe cannot carry is named.
             recipe_inside_sources(request)?;
-            let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+            let name = recipe_name(request)?;
+            let recipe = parse_docker(
+                &read_recipe(request)?,
+                request.release(),
+                &flags.dockerargs,
+                name.strip_prefix("Dockerfile."),
+            )?;
             validate_annotation(request, &recipe)?;
         }
         if !request.dependencies().is_empty() {
@@ -1343,7 +1554,13 @@ impl RecipeBackend for DockerBackend {
             // dependency resolved the recipe is not read
             // at init; plan refuses a missing base.
             recipe_inside_sources(request)?;
-            let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+            let name = recipe_name(request)?;
+            let recipe = parse_docker(
+                &read_recipe(request)?,
+                request.release(),
+                &flags.dockerargs,
+                name.strip_prefix("Dockerfile."),
+            )?;
             staged_base_image(request, &recipe)?;
         }
         let name = recipe_name(request)?;
@@ -1366,7 +1583,12 @@ impl RecipeBackend for DockerBackend {
         container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
-        let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+        let recipe = parse_docker(
+            &read_recipe(request)?,
+            request.release(),
+            &flags.dockerargs,
+            name.strip_prefix("Dockerfile."),
+        )?;
         declaration(
             request,
             &recipe,
@@ -1389,8 +1611,13 @@ impl RecipeBackend for DockerBackend {
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
-        let recipe = parse_docker(&read_recipe(request)?, request.release())?;
         let flavor = name.strip_prefix("Dockerfile.");
+        let recipe = parse_docker(
+            &read_recipe(request)?,
+            request.release(),
+            &flags.dockerargs,
+            flavor,
+        )?;
         let stem = artifact_stem(request, &recipe, flavor)?;
         let pkgsummaries = pkgsummaries_requested(request)?;
         let staged_base = staged_base_image(request, &recipe)?;
@@ -2534,6 +2761,127 @@ mod tests {
     }
 
     #[test]
+    fn from_expands_dockerarg_and_arg_default_as_stock() {
+        // Stock Build::Docker::parse loads dockerarg
+        // values into recipe-expansion variables: a
+        // pre-FROM ARG takes the dockerarg value over
+        // its default, and FROM expands $NAME/${NAME}
+        // (probed against installed obs-build:
+        // KUBEVIRTFROM dockerarg, ARG default, and
+        // dockerarg-wins all declare the expanded
+        // base). A repeated dockerarg keeps its last
+        // value, as stock and podman judge it.
+        let declare_base = |text: &str, flags: &[&str]| {
+            let (_dir, request) = request_with("Dockerfile", text);
+            let request = flagged(&request, flags);
+            DockerBackend::new().declare(&request).unwrap().dependencies[0].clone()
+        };
+        let dep = declare_base(
+            "#!BuildTag: example/app:latest\nARG KUBEVIRTFROM\nFROM $KUBEVIRTFROM\n",
+            &["dockerarg:KUBEVIRTFROM=opensuse/tumbleweed:latest"],
+        );
+        assert_eq!(dep.name, "opensuse/tumbleweed");
+        assert_eq!(dep.constraint.as_deref(), Some("latest"));
+        let dep = declare_base(
+            "#!BuildTag: example/app:latest\nARG BASE=opensuse/leap:16.0\nFROM ${BASE}\n",
+            &[],
+        );
+        assert_eq!(dep.name, "opensuse/leap");
+        assert_eq!(dep.constraint.as_deref(), Some("16.0"));
+        let dep = declare_base(
+            "#!BuildTag: example/app:latest\nARG BASE=opensuse/leap:16.0\nFROM $BASE\n",
+            &[
+                "dockerarg:BASE=opensuse/tumbleweed:1",
+                "dockerarg:BASE=opensuse/tumbleweed:2",
+            ],
+        );
+        assert_eq!(dep.constraint.as_deref(), Some("2"));
+        // ${NAME:-word} falls back when the ARG carries
+        // no value, as stock expands it.
+        let dep = declare_base(
+            "#!BuildTag: example/app:latest\nARG TAG\nFROM opensuse/leap:${TAG:-16.0}\n",
+            &[],
+        );
+        assert_eq!(dep.constraint.as_deref(), Some("16.0"));
+        // ${NAME:+word} expands only beside a
+        // non-empty value, as stock expands it.
+        let dep = declare_base(
+            "#!BuildTag: example/app:latest\nARG TAG=16.0\nFROM opensuse/leap${TAG:+:$TAG}\n",
+            &[],
+        );
+        assert_eq!(dep.constraint.as_deref(), Some("16.0"));
+        // A flavour recipe stamps BUILD_FLAVOR after
+        // the dockerargs, so the declared base expands
+        // the flavour value podman builds with, not a
+        // dockerarg naming BUILD_FLAVOR.
+        let (_dir, request) = request_with(
+            "Dockerfile.extra",
+            "#!BuildTag: example/app:latest\nARG BUILD_FLAVOR\nFROM opensuse/leap:$BUILD_FLAVOR\n",
+        );
+        let request = flagged(&request, &["dockerarg:BUILD_FLAVOR=wrong"])
+            .with_variant("extra")
+            .unwrap();
+        let declared = DockerBackend::new().declare(&request).unwrap();
+        assert_eq!(
+            declared.dependencies[0].constraint.as_deref(),
+            Some("extra")
+        );
+    }
+
+    #[test]
+    fn unexpandable_from_and_tag_dollar_refuse() {
+        // Stock expands an undeclared or valueless
+        // FROM variable to empty and declares a
+        // `:latest` base (probed); that fail-open
+        // shape refuses here naming the variable.
+        // Stock never expands $ in #!BuildTag: (the
+        // tag stays literal, probed), so a $ tag
+        // refuses instead of shipping literal.
+        for (text, flags, needle) in [
+            (
+                "#!BuildTag: example/app:latest\nFROM $NOPE\n",
+                &[][..],
+                "NOPE",
+            ),
+            (
+                "#!BuildTag: example/app:latest\nFROM $BASE\n",
+                &["dockerarg:BASE=opensuse/tumbleweed"][..],
+                "BASE",
+            ),
+            (
+                "#!BuildTag: example/app:latest\nFROM $BASE\nARG BASE=opensuse/leap\n",
+                &[][..],
+                "BASE",
+            ),
+            (
+                "#!BuildTag: example/app:$TAG\nARG TAG=1.2\nFROM scratch\n",
+                &[][..],
+                "BuildTag",
+            ),
+            (
+                "#!BuildTag: example/app:latest\nARG BASE=opensuse/leap\nFROM ${!BASE}\n",
+                &[][..],
+                "expansion",
+            ),
+            (
+                "#!BuildTag: example/app:latest\nARG TAG=\nFROM opensuse/leap:$TAG\n",
+                &[][..],
+                "TAG",
+            ),
+            (
+                "#!BuildTag: example/app:latest\nARG A=opensuse/leap B=$A:16.0\nFROM $B\n",
+                &[][..],
+                "cross-reference",
+            ),
+        ] {
+            let (_dir, request) = request_with("Dockerfile", text);
+            let request = flagged(&request, flags);
+            let error = DockerBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{text}: {error}");
+        }
+    }
+
+    #[test]
     fn plan_generates_packages_sidecars_by_introspection() {
         // Stock always writes <stem>.packages beside the
         // archive by introspecting the saved archive
@@ -3319,6 +3667,69 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
             assert_eq!(parsed["base_registry_refname"], refname);
         }
+    }
+
+    #[test]
+    fn annotation_validation_judges_expanded_from_at_init() {
+        // The annotation check at init parses the recipe
+        // with the same dockerargs and flavour stamp as
+        // declare/plan: a FROM expanding from a dockerarg
+        // (or the flavour stamp over a dockerarg naming
+        // BUILD_FLAVOR) is the base the registry_refname
+        // is judged against, not a valueless variable.
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nARG BASE\nFROM $BASE\nCOPY app /app\n",
+        );
+        let request = flagged(
+            &request,
+            &["dockerarg:BASE=registry.example.invalid/base:1.2"],
+        )
+        .with_dependencies([base_dependency()].into_iter().collect())
+        .with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_container_annotation(annotation()),
+        );
+        assert!(DockerBackend::new().validate_init(&request).is_ok());
+        // The same expansion naming another base refuses
+        // as a refname mismatch, not as an expansion
+        // failure.
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nARG BASE\nFROM $BASE\nCOPY app /app\n",
+        );
+        let request = flagged(
+            &request,
+            &["dockerarg:BASE=registry.example.invalid/other:1.2"],
+        )
+        .with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_container_annotation(annotation()),
+        );
+        let error = DockerBackend::new().validate_init(&request).unwrap_err();
+        assert!(error.to_string().contains("does not match"), "{error}");
+        // A flavour recipe expands BUILD_FLAVOR from the
+        // stamp, overriding a dockerarg naming it.
+        use buildcrab_core::contract::{AnnotationRepo, ContainerAnnotation};
+        let flavour_annotation = ContainerAnnotation::new(
+            vec![AnnotationRepo::new("https://example.invalid/anno/", Some(42)).unwrap()],
+            Some("registry.example.invalid/base:extra".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let (_dir, request) = request_with(
+            "Dockerfile.extra",
+            "#!BuildTag: example/app:latest\nARG BUILD_FLAVOR\nFROM registry.example.invalid/base:$BUILD_FLAVOR\nCOPY app /app\n",
+        );
+        let request = flagged(&request, &["dockerarg:BUILD_FLAVOR=wrong"])
+            .with_variant("extra")
+            .unwrap()
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_container_annotation(flavour_annotation),
+            );
+        assert!(DockerBackend::new().validate_init(&request).is_ok());
     }
 
     #[test]

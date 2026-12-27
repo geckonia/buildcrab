@@ -57,10 +57,11 @@ use std::time::Instant;
 
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig_for_arch;
 use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
-use buildcrab_core::backend::{Registry, validate_backend_init};
+use buildcrab_core::backend::{InputSource, Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, ErrorKind,
-    Outcome, RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
+    MaterializedInput, Outcome, RetryHint, RootLayout, RootPreparation, Stage, StagingMode,
+    Verdict,
 };
 use buildcrab_core::engine;
 use buildcrab_core::{named_symlink_metadata, physical_path};
@@ -5681,7 +5682,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             );
         }
     };
-    let (request, _merged_oldpackages) =
+    let (mut request, _merged_oldpackages) =
         match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
             Ok((request, merged, warnings)) => {
                 context.extra_warnings.extend(warnings);
@@ -5710,6 +5711,38 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("backend {backend:?} is not registered; refusing"),
         );
     };
+    // OBS sources already carry the fetched file for every
+    // declared URL input (the scheduler materializes sources
+    // before dispatch): pair each declared URL with the
+    // source-view file it names, so the engine stages it
+    // instead of refusing a URL input with no materialized
+    // file. A URL naming no present file stays unpaired and
+    // the engine refuses it as before.
+    if let Ok(declaration) = selected.backend().declare(&request) {
+        let mut materialized: Vec<MaterializedInput> = Vec::new();
+        for input in &declaration.inputs {
+            let InputSource::Url(url) = &input.source else {
+                continue;
+            };
+            if materialized.iter().any(|entry| entry.url() == url) {
+                continue;
+            }
+            let Some(name) = declared_url_file_name(url) else {
+                continue;
+            };
+            let file = view.path.join(&name);
+            if file.is_file()
+                && let Ok(entry) = MaterializedInput::new(url.clone(), file)
+            {
+                materialized.push(entry);
+            }
+        }
+        if !materialized.is_empty()
+            && let Ok(updated) = request.clone().with_materialized_inputs(materialized)
+        {
+            request = updated;
+        }
+    }
     if let Err(error) = validate_backend_init(&request, &selected) {
         return init_failure(
             args,
@@ -6160,6 +6193,35 @@ const DEBUGINFO_BACKENDS: &[&str] = &["rpm", "arch"];
 /// instead of forwarding it to refuse at init. Other
 /// non-rpm backends keep the trigger check below.
 const BASELIBS_INTERNAL_DROPPED_BACKENDS: &[&str] = &["apk"];
+
+/// The source file a declared URL input names: the fragment
+/// rename (`.../v1.tar.gz#/name-1.tar.gz`) when present, else
+/// the URL path's last segment. `None` for a URL naming no
+/// plain file segment.
+fn declared_url_file_name(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let name = match parsed
+        .fragment()
+        .filter(|fragment| fragment.starts_with('/') && fragment.len() > 1)
+    {
+        Some(fragment) => fragment.rsplit('/').next()?.to_owned(),
+        None => parsed
+            .path_segments()?
+            .next_back()
+            .filter(|segment| !segment.is_empty())?
+            .to_owned(),
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(name)
+}
 
 fn build_request(
     args: &ObsArgs,
@@ -7591,6 +7653,20 @@ mod tests {
     use super::*;
     use crate::registry;
     use buildcrab_core::contract::{ArtifactManifest, ArtifactRef, ErrorKind, StageResult};
+
+    #[test]
+    fn declared_url_names_its_source_file() {
+        assert_eq!(
+            declared_url_file_name("https://example.invalid/v1.2.tar.gz#/demo-1.2.tar.gz")
+                .as_deref(),
+            Some("demo-1.2.tar.gz")
+        );
+        assert_eq!(
+            declared_url_file_name("https://example.invalid/demo-1.2.tar.gz").as_deref(),
+            Some("demo-1.2.tar.gz")
+        );
+        assert_eq!(declared_url_file_name("https://example.invalid/"), None);
+    }
 
     fn env(cwd: &Path) -> Env {
         Env {

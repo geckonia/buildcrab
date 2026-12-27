@@ -1556,6 +1556,217 @@ mod tests {
         );
     }
 
+    fn invalid_reason(result: Result<impl Sized, ArtifactError>) -> String {
+        match result {
+            Err(ArtifactError::InvalidSpec { reason, .. }) => reason,
+            Err(other) => panic!("expected InvalidSpec, got {other}"),
+            Ok(_) => panic!("expected InvalidSpec, got Ok"),
+        }
+    }
+
+    #[test]
+    fn mutants_spec_debug_and_error_display_and_source() {
+        use std::error::Error as _;
+        assert_eq!(
+            format!("{:?}", spec("rpm", "RPMS/*.rpm")),
+            "ArtifactSpec { kind: \"rpm\", pattern: \"RPMS/*.rpm\", required: true }"
+        );
+        assert_eq!(
+            format!("{:?}", spec("rpm", "RPMS/*.rpm").optional()),
+            "ArtifactSpec { kind: \"rpm\", pattern: \"RPMS/*.rpm\", required: false }"
+        );
+        let cases: Vec<(ArtifactError, &str)> = vec![
+            (
+                ArtifactError::InvalidSpec {
+                    pattern: "a//b".into(),
+                    reason: "empty segment".into(),
+                },
+                "invalid artifact spec \"a//b\": empty segment",
+            ),
+            (
+                ArtifactError::EmptyDeclaration,
+                "no artifact specs declared",
+            ),
+            (
+                ArtifactError::InvalidBackend {
+                    backend: "bad".into(),
+                    reason: "bounded".into(),
+                },
+                "invalid backend id: bounded",
+            ),
+            (
+                ArtifactError::RootNotDirectory {
+                    root: PathBuf::from("/root"),
+                },
+                "artifact root is not a directory: /root",
+            ),
+            (
+                ArtifactError::NoMatch {
+                    pattern: "*.rpm".into(),
+                },
+                "declared artifact glob matched nothing: \"*.rpm\"",
+            ),
+            (
+                ArtifactError::PathEscape {
+                    path: PathBuf::from("a.rpm"),
+                },
+                "artifact path escapes the root: a.rpm",
+            ),
+            (
+                ArtifactError::SymlinkEscape {
+                    path: PathBuf::from("a.rpm"),
+                    target: PathBuf::from("/outside"),
+                },
+                "artifact symlink escapes the root: a.rpm -> /outside",
+            ),
+            (
+                ArtifactError::SymlinkDirectory {
+                    path: PathBuf::from("link"),
+                },
+                "artifact symlink points at a directory: link",
+            ),
+            (
+                ArtifactError::UnsupportedFileType {
+                    path: PathBuf::from("pipe"),
+                },
+                "artifact is not a regular file: pipe",
+            ),
+            (
+                ArtifactError::NonUtf8Path {
+                    path: PathBuf::from("bad"),
+                },
+                "artifact path is not valid UTF-8: bad",
+            ),
+            (
+                ArtifactError::Io {
+                    path: PathBuf::from("a.rpm"),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+                },
+                "artifact collection failed at a.rpm: gone",
+            ),
+        ];
+        for (error, expected) in &cases {
+            assert_eq!(error.to_string(), *expected);
+        }
+        let io_error = ArtifactError::Io {
+            path: PathBuf::from("a.rpm"),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+        };
+        assert_eq!(
+            io_error.source().map(|source| source.to_string()),
+            Some("gone".to_owned())
+        );
+        assert!(ArtifactError::EmptyDeclaration.source().is_none());
+    }
+
+    #[test]
+    fn mutants_copy_hashing_reads_in_64k_chunks() {
+        struct RecordingReader {
+            max_buffer: usize,
+        }
+        impl Read for RecordingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.max_buffer = self.max_buffer.max(buffer.len());
+                Ok(0)
+            }
+        }
+        let mut reader = RecordingReader { max_buffer: 0 };
+        let (size, sha256) = copy_hashing_sha256(&mut reader, &mut std::io::sink()).unwrap();
+        assert_eq!(size, 0);
+        assert_eq!(
+            sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(reader.max_buffer, 64 * 1024);
+    }
+
+    #[test]
+    fn mutants_can_contain_exact_depth() {
+        let one = spec("pkg", "a");
+        assert!(one.can_contain(&[]));
+        assert!(!one.can_contain(&[OsStr::new("a")]));
+        let two = spec("pkg", "a/b");
+        assert!(two.can_contain(&[OsStr::new("a")]));
+        assert!(!two.can_contain(&[OsStr::new("a"), OsStr::new("b")]));
+        assert!(!two.can_contain(&[OsStr::new("x")]));
+        let recursive = spec("pkg", "**/b");
+        assert!(recursive.can_contain(&[OsStr::new("x")]));
+        let tail = spec("pkg", "a/**");
+        assert!(tail.can_contain(&[OsStr::new("a")]));
+    }
+
+    #[test]
+    fn mutants_alternate_bounds_are_exact() {
+        let choices = |count: usize| {
+            let names: Vec<String> = (0..count).map(|index| format!("a{index}")).collect();
+            format!("{{{}}}", names.join(","))
+        };
+        // One segment: exactly 128 expansions pass, 129 refuse.
+        assert_eq!(expand_segment("p", &choices(128)).unwrap().len(), 128);
+        assert_eq!(
+            invalid_reason(expand_segment("p", &choices(129))),
+            "pattern has too many alternates"
+        );
+        // Across segments: the product bound is exact too.
+        let exact = format!("{}/{}", choices(8), choices(16));
+        assert_eq!(pattern_alternatives(&exact).unwrap().len(), 128);
+        let over = format!("{}/{}", choices(3), choices(43));
+        assert_eq!(
+            invalid_reason(pattern_alternatives(&over)),
+            "pattern has too many alternates"
+        );
+    }
+
+    #[test]
+    fn mutants_compile_pattern_segment_reasons() {
+        assert_eq!(
+            invalid_reason(compile_pattern("a//b")),
+            "pattern has an empty segment"
+        );
+        for pattern in ["a/./b", "a/../b"] {
+            assert_eq!(
+                invalid_reason(compile_pattern(pattern)),
+                "pattern must not contain `.` or `..` segments",
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutants_expand_segment_brace_reasons() {
+        assert_eq!(
+            invalid_reason(expand_segment("a}b", "a}b")),
+            "unmatched `}` in pattern"
+        );
+        assert_eq!(
+            invalid_reason(expand_segment("{a,{b}}", "{a,{b}}")),
+            "nested alternates are not supported"
+        );
+        assert_eq!(
+            invalid_reason(expand_segment("{a,b", "{a,b")),
+            "unmatched `{` in pattern"
+        );
+    }
+
+    #[test]
+    fn mutants_class_end_boundaries() {
+        assert_eq!(class_end("[a]x", 0), 3);
+        assert_eq!(class_end("[]a]x", 0), 4);
+        assert_eq!(class_end("[!a]x", 0), 4);
+        // `[` as a range end is a member, not a POSIX class
+        // opener: the class closes at the first `]`.
+        assert_eq!(class_end("[a-[:alpha:]]", 0), 12);
+        assert_eq!(class_end("[[:alpha:]]x", 0), 11);
+        // A second "-" ends the range state, so a following
+        // POSIX class is consumed whole.
+        assert_eq!(class_end("[a--[:alpha:]]", 0), 14);
+        // A POSIX sequence is consumed only with its closing
+        // ":]": a colon followed by anything else leaves the
+        // "[" a class member.
+        assert_eq!(posix_class_consumed_end("[:alpha:]]", 0), Some(9));
+        assert_eq!(posix_class_consumed_end("[:alpha:x]", 0), None);
+    }
+
     #[cfg(unix)]
     mod unix {
         use super::*;
@@ -1589,6 +1800,16 @@ mod tests {
             let manifest = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
             assert_eq!(paths(&manifest), ["RPMS/link.rpm", "RPMS/real.rpm"]);
             assert_eq!(manifest.artifacts[0].sha256, manifest.artifacts[1].sha256);
+        }
+
+        #[test]
+        fn mutants_symlink_only_match_satisfies_required_spec() {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "real/target.txt", b"abc");
+            std::fs::create_dir_all(dir.path().join("RPMS")).unwrap();
+            symlink("../real/target.txt", dir.path().join("RPMS/link.rpm")).unwrap();
+            let manifest = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/link.rpm"]);
         }
 
         #[test]

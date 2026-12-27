@@ -66,7 +66,22 @@ enabled), and one SBOM per requested format,
 the saved archive by `generate_sbom` when the project
 config carries `BuildFlags: sbom:spdx` /
 `sbom:cyclonedx` (`#!SbomNoFilesGeneration` passes
-`--no-files-generation`). Base images load from
+`--no-files-generation`). Stock loop evidence
+(`build-recipe-docker`, obs-build 20261204): formats
+come from `buildflags+ sbom` sorted unique; the
+invocation is `generate_sbom --dist <dist> --configdir
+<configdir> --arch <arch> --format <format>
+[--vcs=<url>] [--disturl=<url>] [--buildtime=<epoch>]
+--container-<docker|oci>-archive
+[--no-files-generation] <archive>` with stdout
+redirected to the SBOM file, an empty result removed
+(so the artifact is optional even when requested),
+and generation failure failing the build. The archive
+format is `oci` only when podman pushes an oci-archive
+under a non-gzip `container-compression-format`
+buildflag, else `docker`. `generate_sbom` also
+accepts `--format spdx3`, but no corpus config
+requests `sbom:spdx3`; buildcrab refuses it by name. Base images load from
 `containers/*.tar*`: `docker load` when the archive
 carries `manifest.json`, `docker import` under the
 `FROM` tag otherwise. The build runs with the OBS

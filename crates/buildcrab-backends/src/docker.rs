@@ -31,12 +31,20 @@
 //! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them, `obs_pkg_mgr`
-//! included), and every other `#!` directive, SBOM
-//! directives included. SBOM generation and build
-//! arguments are not modelled: the `sbom:<format>` and
-//! `dockerarg:NAME=value` buildflags the stock recipe
-//! consumes refuse by name in the shared buildflag
-//! policy instead of being consumed and dropped.
+//! included), and every other `#!` directive.
+//! `#!SbomNoFilesGeneration` parses as stock judges it
+//! (exact line, no value) and the SBOM formats, file
+//! naming, and stock `generate_sbom` invocation are
+//! modelled in `docker_containerinfo`; generation
+//! execution is not, because stock runs the host-side
+//! `generate_sbom` against the obs-build dist config
+//! and redirects stdout beside the archive (removing
+//! an empty result), and the engine contract carries
+//! neither that tool/config nor a stdout-to-artifact
+//! step. The `sbom:<format>` buildflag therefore still
+//! refuses by name in the shared buildflag policy, as
+//! does `dockerarg:NAME=value` for build arguments,
+//! instead of either being consumed and dropped.
 //! Containerinfo repos/base-registry fields stay empty
 //! because the shapes filling them refuse above.
 //! The disturl image label stock appends is not
@@ -86,6 +94,14 @@ struct DockerRecipe {
     name: Option<String>,
     version: Option<String>,
     milestone: Option<String>,
+    /// `#!SbomNoFilesGeneration` present: stock passes
+    /// `--no-files-generation` to `generate_sbom`. The
+    /// directive alone generates nothing; with an
+    /// `sbom:<format>` buildflag the flag still refuses
+    /// in the shared policy until generation execution
+    /// is modelled, so parsing it drops nothing.
+    #[allow(dead_code)] // modelled for the generation leaf; see above
+    sbom_no_files_generation: bool,
 }
 
 /// One modelled base image: the `FROM` reference split
@@ -230,6 +246,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
     let mut version = None;
     let mut release = None;
     let mut milestone = None;
+    let mut sbom_no_files_generation = false;
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -265,6 +282,14 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
                             "docker recipe repeats #!{key}:; refusing"
                         )));
                     }
+                }
+                // Stock judges the directive by exact
+                // line (`^#!SbomNoFilesGeneration\s*$`):
+                // no value, repeats idempotent. A value
+                // is not the stock directive and refuses
+                // instead of being read as one.
+                "SbomNoFilesGeneration" if value.is_empty() => {
+                    sbom_no_files_generation = true;
                 }
                 "UseOBSRepositories" => {
                     return Err(unsupported(
@@ -463,6 +488,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
         name,
         version,
         milestone,
+        sbom_no_files_generation,
     })
 }
 
@@ -1263,5 +1289,20 @@ mod tests {
         let (_dir, request) = request_with("Dockerfile", &text);
         let error = DockerBackend::new().declare(&request).unwrap_err();
         assert!(error.to_string().contains("--from"), "{error}");
+    }
+
+    #[test]
+    fn sbom_no_files_generation_directive_parses_as_stock() {
+        let text = format!("#!SbomNoFilesGeneration\n{RECIPE}");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        assert!(DockerBackend::new().declare(&request).is_ok());
+        // A value is not the stock directive.
+        let text = format!("#!SbomNoFilesGeneration: yes\n{RECIPE}");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let error = DockerBackend::new().declare(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("SbomNoFilesGeneration"),
+            "{error}"
+        );
     }
 }

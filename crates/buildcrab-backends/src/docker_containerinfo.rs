@@ -32,10 +32,15 @@
 //! Artifact stem components refuse slash, backslash,
 //! and dot segments, so a stem joined to a result
 //! directory cannot escape it.
-//! SBOM generation itself is not modelled here; only
-//! the stock SBOM file naming is, so a caller that
-//! cannot generate the file refuses by name instead of
-//! silently dropping a requested format.
+//! SBOM formats, file naming, and the stock
+//! `generate_sbom` invocation are modelled here;
+//! generation execution is not: stock runs the
+//! host-side `generate_sbom` against the obs-build
+//! dist config and redirects stdout beside the
+//! archive, and the engine contract carries neither
+//! that tool/config nor a stdout-to-artifact step, so
+//! a requested format still refuses by name in the
+//! shared buildflag policy instead of dropping.
 
 use std::fmt;
 
@@ -408,19 +413,184 @@ pub fn stock_file_stem(
     Ok(stem)
 }
 
+/// One SBOM format the stock docker recipe generates
+/// beside the archive. Stock `generate_sbom` also
+/// accepts `spdx3`, but no modelled project config
+/// requests it (`sbom:spdx` / `sbom:cyclonedx` are the
+/// shapes the corpus configs carry), so `spdx3` refuses
+/// by name like every other unmodelled format instead
+/// of being generated under a guessed file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SbomFormat {
+    Cyclonedx,
+    Spdx,
+}
+
+impl SbomFormat {
+    /// The `sbom:<format>` buildflag value / stock
+    /// `--format` argument.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cyclonedx => "cyclonedx",
+            Self::Spdx => "spdx",
+        }
+    }
+
+    /// Parse one `sbom:<format>` value; anything else
+    /// refuses naming it, so a requested SBOM is never
+    /// silently dropped.
+    pub fn parse(value: &str) -> Result<Self, ContainerInfoError> {
+        match value {
+            "cyclonedx" => Ok(Self::Cyclonedx),
+            "spdx" => Ok(Self::Spdx),
+            other => Err(refuse(format!(
+                "docker sbom format {other} is not modelled; refusing"
+            ))),
+        }
+    }
+
+    /// The stock file suffix beside the archive:
+    /// cyclonedx shortens to `cdx`, as the stock
+    /// `${format/cyclonedx/cdx}.json` expansion does.
+    fn file_suffix(self) -> &'static str {
+        match self {
+            Self::Cyclonedx => "cdx.json",
+            Self::Spdx => "spdx.json",
+        }
+    }
+}
+
+/// The SBOM formats a buildflag set requests, judged
+/// whole: stock reads `buildflags+ sbom` sorted unique,
+/// so duplicates collapse and generation order is
+/// sorted, never config order. A bare `sbom`, an empty
+/// value, or an unmodelled format refuses naming it;
+/// non-SBOM flags are not this judgement's to pass.
+pub fn sbom_formats_from_buildflags(
+    flags: &[String],
+) -> Result<Vec<SbomFormat>, ContainerInfoError> {
+    let mut formats = Vec::new();
+    for flag in flags {
+        let Some(value) = flag.strip_prefix("sbom") else {
+            continue;
+        };
+        let Some(value) = value.strip_prefix(':') else {
+            return Err(refuse("docker sbom buildflag carries no format; refusing"));
+        };
+        let format = SbomFormat::parse(value)?;
+        if !formats.contains(&format) {
+            formats.push(format);
+        }
+    }
+    formats.sort_unstable();
+    Ok(formats)
+}
+
+/// The saved-archive shape stock hands `generate_sbom`:
+/// `docker` for a `podman save` archive, `oci` only
+/// when podman pushes an oci-archive under a non-gzip
+/// `container-compression-format` buildflag. The
+/// modelled plan saves docker format; the compression
+/// buildflag refuses in the shared buildflag policy, so
+/// an oci archive never reaches generation modelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SbomArchiveFormat {
+    Docker,
+    Oci,
+}
+
+impl SbomArchiveFormat {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Docker => "--container-docker-archive",
+            Self::Oci => "--container-oci-archive",
+        }
+    }
+}
+
+/// One stock `generate_sbom` invocation for one format,
+/// modelled whole so the execution leaf wires it
+/// without re-deriving stock: `--dist`/`--configdir`/
+/// `--arch` name the host-side obs-build config, then
+/// `--format`, the optional `--vcs=`/`--disturl=`/
+/// `--buildtime=` stamps only when the worker carries
+/// them, the archive-format flag, `--no-files-generation`
+/// only under `#!SbomNoFilesGeneration`, and the saved
+/// archive path last. Stock redirects stdout to
+/// `<stem>.<suffix>` and removes the file when it is
+/// empty, so the SBOM artifact is optional even when
+/// requested; generation failure fails the build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbomInvocation {
+    pub format: SbomFormat,
+    pub no_files_generation: bool,
+    pub archive_format: SbomArchiveFormat,
+    /// Host-side obs-build dist name and config dir.
+    pub dist: String,
+    pub configdir: String,
+    pub arch: String,
+    pub vcs: Option<String>,
+    pub disturl: Option<String>,
+    pub buildtime: Option<u64>,
+    /// Saved archive path stock generates from.
+    pub archive: String,
+}
+
+impl SbomInvocation {
+    /// The stock argv after the program name. Empty
+    /// dist/configdir/arch/archive refuse instead of
+    /// generating against a guessed config.
+    pub fn argv(&self) -> Result<Vec<String>, ContainerInfoError> {
+        for (what, value) in [
+            ("dist", &self.dist),
+            ("configdir", &self.configdir),
+            ("arch", &self.arch),
+            ("archive", &self.archive),
+        ] {
+            if value.is_empty() || value.chars().any(|c| c.is_control()) {
+                return Err(refuse(format!(
+                    "docker sbom {what} is not a modelled value; refusing"
+                )));
+            }
+        }
+        let mut argv = vec![
+            "--dist".into(),
+            self.dist.clone(),
+            "--configdir".into(),
+            self.configdir.clone(),
+            "--arch".into(),
+            self.arch.clone(),
+            "--format".into(),
+            self.format.as_str().into(),
+        ];
+        if let Some(vcs) = &self.vcs {
+            argv.push(format!("--vcs={vcs}"));
+        }
+        if let Some(disturl) = &self.disturl {
+            argv.push(format!("--disturl={disturl}"));
+        }
+        if let Some(buildtime) = self.buildtime {
+            argv.push(format!("--buildtime={buildtime}"));
+        }
+        argv.push(self.archive_format.flag().into());
+        if self.no_files_generation {
+            argv.push("--no-files-generation".into());
+        }
+        argv.push(self.archive.clone());
+        Ok(argv)
+    }
+}
+
 /// The stock SBOM file name beside the archive for one
 /// requested format. A format stock does not generate
 /// refuses naming it, so a requested SBOM is never
 /// silently dropped.
 pub fn sbom_file_name(stem: &str, format: &str) -> Result<String, ContainerInfoError> {
     file_token("file stem", stem)?;
-    match format {
-        "spdx" => Ok(format!("{stem}.spdx.json")),
-        "cyclonedx" => Ok(format!("{stem}.cdx.json")),
-        other => Err(refuse(format!(
-            "docker sbom format {other} is not modelled; refusing"
-        ))),
-    }
+    Ok(format!(
+        "{stem}.{}",
+        SbomFormat::parse(format)?.file_suffix()
+    ))
 }
 
 #[cfg(test)]
@@ -729,5 +899,82 @@ mod tests {
         let mut info = ContainerInfo::parse(&golden("full.containerinfo")).unwrap();
         info.file = Some("dir/container.tar".into());
         assert!(info.render().is_err());
+    }
+
+    #[test]
+    fn sbom_formats_judge_buildflags_sorted_unique_fail_closed() {
+        let flags = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            sbom_formats_from_buildflags(&flags(&["sbom:spdx", "sbom:cyclonedx", "sbom:spdx"]))
+                .unwrap(),
+            [SbomFormat::Cyclonedx, SbomFormat::Spdx]
+        );
+        assert!(
+            sbom_formats_from_buildflags(&flags(&["excludebuild:other"]))
+                .unwrap()
+                .is_empty()
+        );
+        for bad in ["sbom", "sbom:", "sbom:spdx3", "sbom:banana", "sbom:SPDX"] {
+            assert!(
+                sbom_formats_from_buildflags(&flags(&[bad])).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sbom_invocation_argv_matches_stock_order() {
+        let invocation = SbomInvocation {
+            format: SbomFormat::Cyclonedx,
+            no_files_generation: true,
+            archive_format: SbomArchiveFormat::Docker,
+            dist: "factory".into(),
+            configdir: "/usr/lib/build/configs".into(),
+            arch: "x86_64".into(),
+            vcs: Some("https://example.invalid/repo".into()),
+            disturl: Some("obs://example.invalid/demo/app".into()),
+            buildtime: Some(1_700_000_000),
+            archive: "/other/app-1.0.x86_64.tar".into(),
+        };
+        assert_eq!(
+            invocation.argv().unwrap(),
+            [
+                "--dist",
+                "factory",
+                "--configdir",
+                "/usr/lib/build/configs",
+                "--arch",
+                "x86_64",
+                "--format",
+                "cyclonedx",
+                "--vcs=https://example.invalid/repo",
+                "--disturl=obs://example.invalid/demo/app",
+                "--buildtime=1700000000",
+                "--container-docker-archive",
+                "--no-files-generation",
+                "/other/app-1.0.x86_64.tar",
+            ]
+        );
+        let mut bare = SbomInvocation {
+            format: SbomFormat::Spdx,
+            no_files_generation: false,
+            archive_format: SbomArchiveFormat::Oci,
+            dist: "factory".into(),
+            configdir: "configs".into(),
+            arch: "aarch64".into(),
+            vcs: None,
+            disturl: None,
+            buildtime: None,
+            archive: "a.tar".into(),
+        };
+        let argv = bare.argv().unwrap();
+        assert!(argv.contains(&"--container-oci-archive".to_string()));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.starts_with("--vcs") || arg == "--no-files-generation")
+        );
+        bare.dist.clear();
+        assert!(bare.argv().is_err());
     }
 }

@@ -1292,6 +1292,290 @@ pub struct BuildMetadata {
     vcs: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container_annotation: Option<ContainerAnnotation>,
+}
+
+/// The base-container annotation the worker stages beside
+/// a docker base image (stock `containers/annotation`):
+/// image repositories the base container carries, plus
+/// the registry reference and digests it was pulled
+/// from. Typed caller input, never recipe content: the
+/// docker backend renders it into the containerinfo
+/// sidecar (`repos`, `base_registry_*`) instead of
+/// dropping it silently the way an unmodelled annotation
+/// file would be. Validation is fail-closed at
+/// construction and on deserialisation: repository URLs
+/// are http(s) without credentials, digests are
+/// `sha256:` plus 64 hex digits, the registry reference
+/// matches registry-reference grammar.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawContainerAnnotation")]
+pub struct ContainerAnnotation {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repos: Vec<AnnotationRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_refname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_fatdigest: Option<String>,
+}
+
+/// One image repository from the base-container
+/// annotation. Stock renders its priority as a number,
+/// unlike recipe repositories whose priority is a
+/// string; the shapes are kept distinct.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawAnnotationRepo")]
+pub struct AnnotationRepo {
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContainerAnnotation {
+    #[serde(default)]
+    repos: Vec<AnnotationRepo>,
+    #[serde(default)]
+    registry_refname: Option<String>,
+    #[serde(default)]
+    registry_digest: Option<String>,
+    #[serde(default)]
+    registry_fatdigest: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAnnotationRepo {
+    url: String,
+    #[serde(default)]
+    priority: Option<u64>,
+}
+
+fn validate_annotation_digest(field: &'static str, value: &str) -> Result<(), ContractError> {
+    let hex = value.strip_prefix("sha256:").unwrap_or_default();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ContractError::InvalidField {
+            field,
+            reason: "must be sha256: plus 64 hex digits",
+        });
+    }
+    Ok(())
+}
+
+/// A registry reference as stock records it
+/// (`registry.example.invalid/base:1.2`): lowercase
+/// repository components separated by `/`, an optional
+/// registry port on the first component, an optional
+/// `:tag`, and an optional `@sha256:<digest>`. A
+/// scheme, userinfo, or punctuation outside reference
+/// grammar refuses: credentials are never metadata,
+/// and the value renders verbatim into the published
+/// containerinfo sidecar.
+fn valid_registry_refname(value: &str) -> bool {
+    if value.is_empty() || value.len() > 512 || value.contains("://") {
+        return false;
+    }
+    let (value, digest_ok) = match value.split_once('@') {
+        Some((head, digest)) => (
+            head,
+            validate_annotation_digest("container_annotation.registry_refname", digest).is_ok(),
+        ),
+        None => (value, true),
+    };
+    if !digest_ok || value.contains('@') {
+        return false;
+    }
+    let mut components = value.split('/').peekable();
+    let mut first = true;
+    while let Some(component) = components.next() {
+        let last = components.peek().is_none();
+        let (name, suffix) = match component.split_once(':') {
+            Some((name, suffix)) if first || last => (name, Some(suffix)),
+            Some(_) => return false,
+            None => (component, None),
+        };
+        if let Some(suffix) = suffix {
+            let suffix_ok = if first && !last {
+                !suffix.is_empty()
+                    && suffix.len() <= 5
+                    && suffix.chars().all(|c| c.is_ascii_digit())
+            } else {
+                !suffix.is_empty()
+                    && suffix.len() <= 128
+                    && suffix
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && suffix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            };
+            if !suffix_ok {
+                return false;
+            }
+        }
+        if name.is_empty()
+            || name.len() > 255
+            || !name.split(['.', '_', '-']).all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+        {
+            return false;
+        }
+        first = false;
+    }
+    true
+}
+
+impl AnnotationRepo {
+    /// One annotation repository, judged whole.
+    pub fn new(url: impl Into<String>, priority: Option<u64>) -> Result<Self, ContractError> {
+        let url = url.into();
+        // Judged as the containerinfo renderer judges
+        // it, at construction: lowercase http(s) scheme,
+        // no quote/backslash/whitespace/control, bounded.
+        if url.len() > 2048
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.split("://").nth(1).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with("/") || rest.starts_with("?")
+            })
+            || url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+        {
+            return Err(ContractError::InvalidField {
+                field: "container_annotation.repos.url",
+                reason: "must be a bounded lowercase http(s) URL without credentials",
+            });
+        }
+        validate_url_schemes(&url, &["http", "https"]).map_err(|_| {
+            ContractError::InvalidField {
+                field: "container_annotation.repos.url",
+                reason: "must be an http(s) URL without credentials",
+            }
+        })?;
+        Ok(Self { url, priority })
+    }
+
+    /// Repository URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Numeric priority, when the annotation carries one.
+    pub fn priority(&self) -> Option<u64> {
+        self.priority
+    }
+}
+
+impl TryFrom<RawAnnotationRepo> for AnnotationRepo {
+    type Error = ContractError;
+
+    fn try_from(raw: RawAnnotationRepo) -> Result<Self, ContractError> {
+        Self::new(raw.url, raw.priority)
+    }
+}
+
+impl ContainerAnnotation {
+    /// The annotation, judged whole. An annotation
+    /// carrying nothing at all refuses: stock silently
+    /// ignores an empty or malformed annotation file,
+    /// losing the base-registry fields without a trace;
+    /// a caller that staged one meant it to count.
+    pub fn new(
+        repos: Vec<AnnotationRepo>,
+        registry_refname: Option<String>,
+        registry_digest: Option<String>,
+        registry_fatdigest: Option<String>,
+    ) -> Result<Self, ContractError> {
+        if repos.len() > 256 {
+            return Err(ContractError::InvalidField {
+                field: "container_annotation.repos",
+                reason: "must carry at most 256 repositories",
+            });
+        }
+        if let Some(refname) = &registry_refname
+            && !valid_registry_refname(refname)
+        {
+            return Err(ContractError::InvalidField {
+                field: "container_annotation.registry_refname",
+                reason: "must be a registry reference (lowercase repository, optional port/tag/digest, no scheme or userinfo)",
+            });
+        }
+        if let Some(digest) = &registry_digest {
+            validate_annotation_digest("container_annotation.registry_digest", digest)?;
+        }
+        if let Some(digest) = &registry_fatdigest {
+            validate_annotation_digest("container_annotation.registry_fatdigest", digest)?;
+        }
+        if repos.is_empty()
+            && registry_refname.is_none()
+            && registry_digest.is_none()
+            && registry_fatdigest.is_none()
+        {
+            return Err(ContractError::InvalidField {
+                field: "container_annotation",
+                reason: "must carry repositories or registry fields; an empty annotation refuses instead of being dropped silently",
+            });
+        }
+        Ok(Self {
+            repos,
+            registry_refname,
+            registry_digest,
+            registry_fatdigest,
+        })
+    }
+
+    /// Annotation repositories in annotation order.
+    pub fn repos(&self) -> &[AnnotationRepo] {
+        &self.repos
+    }
+
+    /// Registry reference the base container came from.
+    pub fn registry_refname(&self) -> Option<&str> {
+        self.registry_refname.as_deref()
+    }
+
+    /// Registry digest of the base container.
+    pub fn registry_digest(&self) -> Option<&str> {
+        self.registry_digest.as_deref()
+    }
+
+    /// Registry fat (manifest-list) digest.
+    pub fn registry_fatdigest(&self) -> Option<&str> {
+        self.registry_fatdigest.as_deref()
+    }
+
+    /// Whether any registry field is set: those ride
+    /// only with a base container, so a caller staging
+    /// them beside a `FROM scratch` recipe is refused
+    /// by the docker backend instead of stock's silent
+    /// drop.
+    pub fn has_registry_fields(&self) -> bool {
+        self.registry_refname.is_some()
+            || self.registry_digest.is_some()
+            || self.registry_fatdigest.is_some()
+    }
+}
+
+impl TryFrom<RawContainerAnnotation> for ContainerAnnotation {
+    type Error = ContractError;
+
+    fn try_from(raw: RawContainerAnnotation) -> Result<Self, ContractError> {
+        Self::new(
+            raw.repos,
+            raw.registry_refname,
+            raw.registry_digest,
+            raw.registry_fatdigest,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -1309,6 +1593,8 @@ struct RawBuildMetadata {
     vcs: Option<String>,
     #[serde(default)]
     host_arch: Option<String>,
+    #[serde(default)]
+    container_annotation: Option<ContainerAnnotation>,
 }
 
 impl TryFrom<RawBuildMetadata> for BuildMetadata {
@@ -1330,6 +1616,7 @@ impl TryFrom<RawBuildMetadata> for BuildMetadata {
         if let Some(host_arch) = raw.host_arch {
             metadata = metadata.with_host_arch(host_arch)?;
         }
+        metadata.container_annotation = raw.container_annotation;
         Ok(metadata)
     }
 }
@@ -1446,6 +1733,18 @@ impl BuildMetadata {
     /// Host architecture, when set.
     pub fn host_arch(&self) -> Option<&str> {
         self.host_arch.as_deref()
+    }
+
+    /// Set the base-container annotation the worker
+    /// staged beside the docker base image.
+    pub fn with_container_annotation(mut self, annotation: ContainerAnnotation) -> Self {
+        self.container_annotation = Some(annotation);
+        self
+    }
+
+    /// Base-container annotation, when staged.
+    pub fn container_annotation(&self) -> Option<&ContainerAnnotation> {
+        self.container_annotation.as_ref()
     }
 
     /// Whether any stamp the stock `.buildenv` file carries
@@ -6737,6 +7036,82 @@ mod tests {
             "https::secret@example.org/input.txt",
         ] {
             assert!(validate_declared_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn container_annotation_judged_whole() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let annotation = ContainerAnnotation::new(
+            vec![AnnotationRepo::new("https://example.invalid/anno/", Some(42)).unwrap()],
+            Some("registry.example.invalid/base:1.2".into()),
+            Some(digest.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(annotation.has_registry_fields());
+        assert_eq!(annotation.repos()[0].priority(), Some(42));
+        let metadata = BuildMetadata::default().with_container_annotation(annotation);
+        assert!(metadata.container_annotation().is_some());
+        // Empty annotation, credential repo URL, bad
+        // digest, and whitespace refname all refuse at
+        // construction and on the wire instead of being
+        // dropped silently as stock drops a malformed
+        // annotation file.
+        assert!(ContainerAnnotation::new(vec![], None, None, None).is_err());
+        assert!(AnnotationRepo::new("https://user:secret@example.invalid/", None).is_err());
+        assert!(AnnotationRepo::new("ftp://example.invalid/", None).is_err());
+        assert!(ContainerAnnotation::new(vec![], None, Some("sha256:abc".into()), None).is_err());
+        assert!(ContainerAnnotation::new(vec![], Some("bad ref".into()), None, None).is_err());
+        for bad in [
+            "https://user:secret@registry.example/base:1",
+            "@",
+            ":",
+            "/",
+            "a;b|c&d<e>f#g?h=i",
+            "..",
+            "base@sha256:abc",
+            "Registry.Example/Base:1",
+            "registry.example/base:",
+            "registry.example:port/base",
+        ] {
+            assert!(
+                ContainerAnnotation::new(vec![], Some(bad.into()), None, None).is_err(),
+                "{bad}"
+            );
+        }
+        for good in [
+            "registry.example.invalid/base:1.2",
+            "registry.example.invalid:5000/base",
+            "base",
+            "example/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(
+                ContainerAnnotation::new(vec![], Some(good.into()), None, None).is_ok(),
+                "{good}"
+            );
+        }
+        assert!(AnnotationRepo::new("HTTPS://example.invalid/", None).is_err());
+        let wire = serde_json::json!({
+            "container_annotation": {
+                "repos": [{"url": "https://example.invalid/anno/", "priority": 42}],
+                "registry_refname": "registry.example.invalid/base:1.2",
+                "registry_digest": digest,
+            },
+        });
+        let parsed: BuildMetadata = serde_json::from_value(wire).unwrap();
+        let parsed = parsed.container_annotation().unwrap();
+        assert_eq!(parsed.repos().len(), 1);
+        assert_eq!(
+            parsed.registry_refname(),
+            Some("registry.example.invalid/base:1.2")
+        );
+        for bad in [
+            serde_json::json!({"container_annotation": {}}),
+            serde_json::json!({"container_annotation": {"repos": [{"url": "https://example.invalid/", "x": 1}]}}),
+            serde_json::json!({"container_annotation": {"registry_digest": "sha256:abc"}}),
+        ] {
+            assert!(serde_json::from_value::<BuildMetadata>(bad).is_err());
         }
     }
 

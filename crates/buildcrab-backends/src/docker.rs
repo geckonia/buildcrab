@@ -47,10 +47,19 @@
 //! `_scmsync.obsinfo` mtime) stamps podman
 //! `--timestamp=<epoch>`; garbage and a missing named
 //! input refuse instead of stock warn-and-continue.
-//! Containerinfo repos/base-registry fields stay empty
-//! because the shapes filling them refuse above.
-//! A metadata disturl stamps the image label stock
-//! appends to the recipe
+//! Containerinfo `repos` carries the base-container
+//! annotation repositories (typed caller metadata, the
+//! stock `containers/annotation` input) with numeric
+//! priorities, and `base_registry_*` rides from the
+//! same annotation when the recipe has a base
+//! container; registry fields staged beside
+//! `FROM scratch` refuse instead of stock's silent
+//! drop. Recipe repositories stay refused above: the
+//! offline build cannot reach OBS repositories, so a
+//! recipe adding one refuses by name rather than
+//! rendering a `repos` entry for a repository the
+//! build never used. A metadata disturl stamps the
+//! image label stock appends to the recipe
 //! (`org.openbuildservice.disturl`), as a typed
 //! `--label` overriding any recipe label of the same
 //! key, beside the sidecar field. The stock
@@ -76,7 +85,7 @@ use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
 use super::docker_containerinfo::{
-    ContainerInfo, normalize_tag, stock_file_stem, version_from_tags,
+    ContainerInfo, Repo, RepoPriority, normalize_tag, stock_file_stem, version_from_tags,
 };
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
@@ -590,8 +599,12 @@ fn declaration(
 /// `:latest`, buildtime from request metadata else the
 /// current time as stock stamps it, disturl from
 /// request metadata. Repos and base-registry fields
-/// stay empty: the recipe shapes filling them refuse
-/// at parse.
+/// ride from the typed base-container annotation in
+/// request metadata (stock `containers/annotation`):
+/// annotation repositories in annotation order with
+/// numeric priorities, registry fields only with a
+/// base container. Recipe repositories refuse at
+/// parse, so no recipe shape reaches the sidecar.
 fn containerinfo(
     request: &BuildRequest,
     recipe: &DockerRecipe,
@@ -606,19 +619,51 @@ fn containerinfo(
                 unsupported("docker buildtime clock is before the epoch; refusing".into())
             })?,
     };
+    let annotation = request.metadata().container_annotation();
+    if let Some(annotation) = annotation
+        && annotation.has_registry_fields()
+        && recipe.base.is_none()
+    {
+        // Stock renders base_registry_* only with a base
+        // container and silently drops staged registry
+        // fields beside FROM scratch; refuse by name
+        // instead of losing them.
+        return Err(unsupported(
+            "docker base-container annotation registry fields are staged beside a \
+             FROM scratch recipe; refusing instead of dropping them"
+                .into(),
+        ));
+    }
     ContainerInfo {
         name: recipe.name.clone(),
         version: effective_version(recipe),
         release: request.release().map(str::to_owned),
         milestone: recipe.milestone.clone(),
         tags: recipe.tags.iter().map(|tag| normalize_tag(tag)).collect(),
-        repos: Vec::new(),
+        repos: annotation
+            .map(|annotation| {
+                annotation
+                    .repos()
+                    .iter()
+                    .map(|repo| Repo {
+                        url: repo.url().to_owned(),
+                        priority: repo.priority().map(RepoPriority::Number),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         file: Some(format!("{stem}.tar")),
         disturl: request.metadata().disturl().map(str::to_owned),
         buildtime,
-        base_registry_refname: None,
-        base_registry_digest: None,
-        base_registry_fatdigest: None,
+        base_registry_refname: annotation
+            .and_then(|annotation| annotation.registry_refname())
+            .map(str::to_owned),
+        base_registry_digest: annotation
+            .and_then(|annotation| annotation.registry_digest())
+            .map(str::to_owned),
+        base_registry_fatdigest: annotation
+            .and_then(|annotation| annotation.registry_fatdigest())
+            .map(str::to_owned),
     }
     .render()
     .map_err(|error| unsupported(error.to_string()))
@@ -748,6 +793,25 @@ impl RecipeBackend for DockerBackend {
         // a garbage flag or a missing named input refuses
         // before the root is adopted, not at plan.
         resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
+        if request
+            .metadata()
+            .container_annotation()
+            .is_some_and(|annotation| annotation.has_registry_fields())
+        {
+            // Registry fields beside FROM scratch refuse
+            // at init, not only at plan: stock drops them
+            // silently, and init is where a staged
+            // annotation the recipe cannot carry is named.
+            recipe_inside_sources(request)?;
+            let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+            if recipe.base.is_none() {
+                return Err(unsupported(
+                    "docker base-container annotation registry fields are staged beside a \
+                     FROM scratch recipe; refusing instead of dropping them"
+                        .into(),
+                ));
+            }
+        }
         if !request.dependencies().is_empty() {
             // Judge the resolved base dependency whole
             // here, before an adapter adopts the root,
@@ -1633,6 +1697,111 @@ mod tests {
             let error = DockerBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
+    }
+
+    fn annotation() -> buildcrab_core::contract::ContainerAnnotation {
+        use buildcrab_core::contract::{AnnotationRepo, ContainerAnnotation};
+        ContainerAnnotation::new(
+            vec![
+                AnnotationRepo::new("https://example.invalid/anno/", Some(42)).unwrap(),
+                AnnotationRepo::new("https://example.invalid/plain/", None).unwrap(),
+            ],
+            Some("registry.example.invalid/base:1.2".into()),
+            Some(format!("sha256:{}", "a".repeat(64))),
+            Some(format!("sha256:{}", "b".repeat(64))),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn annotation_repos_and_base_registry_reach_sidecar() {
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let request = request
+            .with_dependencies([base_dependency()].into_iter().collect())
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_buildtime(1_700_000_000)
+                    .with_container_annotation(annotation()),
+            );
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let info = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.to_string_lossy().ends_with(".containerinfo"))
+            .expect("containerinfo config file");
+        let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
+        // Stock annotation shape: repositories in
+        // annotation order, priority a number, and the
+        // base_registry_* trio from the annotation.
+        assert_eq!(
+            parsed["repos"],
+            serde_json::json!([
+                {"priority": 42, "url": "https://example.invalid/anno/"},
+                {"url": "https://example.invalid/plain/"},
+            ])
+        );
+        assert_eq!(
+            parsed["base_registry_refname"],
+            "registry.example.invalid/base:1.2"
+        );
+        assert_eq!(
+            parsed["base_registry_digest"],
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(
+            parsed["base_registry_fatdigest"],
+            format!("sha256:{}", "b".repeat(64))
+        );
+    }
+
+    #[test]
+    fn annotation_registry_fields_beside_scratch_refuse() {
+        // Stock silently drops base_registry_* without a
+        // base container; the staged fields refuse by
+        // name instead. Annotation repositories alone
+        // still render beside scratch, as stock does.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_container_annotation(annotation()),
+        );
+        assert!(
+            DockerBackend::new()
+                .validate_init(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("annotation")
+        );
+        let error = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("annotation"), "{error}");
+        use buildcrab_core::contract::{AnnotationRepo, ContainerAnnotation};
+        let repos_only = ContainerAnnotation::new(
+            vec![AnnotationRepo::new("https://example.invalid/anno/", Some(42)).unwrap()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_container_annotation(repos_only),
+        );
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let info = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.to_string_lossy().ends_with(".containerinfo"))
+            .expect("containerinfo config file");
+        let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
+        assert_eq!(parsed["repos"][0]["priority"], 42);
+        assert!(parsed.get("base_registry_refname").is_none());
     }
 
     #[test]

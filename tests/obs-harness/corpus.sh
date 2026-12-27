@@ -28,7 +28,7 @@
 # Full adds one richer package per backend (rpm:
 # multibuild flavor, genbuildreqs, and modulemd; deb:
 # debtransform
-# diff/quilt/archive shapes).
+# diff/quilt/archive/zst shapes).
 # Real dual-runs pinned real source packages per claimed
 # entry: the synthetic corpus cannot cover real recipe
 # shapes (large dependency closures, scriptlets, %check,
@@ -162,6 +162,7 @@ tier_packages() {
                 buildcrab-transform-diff
                 buildcrab-transform-quilt
                 buildcrab-transform-archive
+                buildcrab-transform-zst
                 buildcrab-failing
                 buildcrab-unresolvable
             )
@@ -352,6 +353,11 @@ package_files() {
                         buildcrab-transform-archive-1.0.tar.gz \
                         debian.control)
                     ;;
+                buildcrab-transform-zst)
+                    FILES=(buildcrab-transform-zst_1.0.dsc \
+                        buildcrab-transform-zst-1.0.tar.gz \
+                        debian.tar.zst)
+                    ;;
                 buildcrab-quilt)
                     FILES=(buildcrab-quilt_1.0.dsc \
                         buildcrab-quilt_1.0.orig.tar.gz \
@@ -448,7 +454,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

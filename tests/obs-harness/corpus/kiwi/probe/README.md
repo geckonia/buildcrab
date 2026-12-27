@@ -43,10 +43,20 @@ files, variant; the real tier refuses, no pinned recipe),
 pathing the reduced config whose top-level
 `kiwi-image:oem`/`iso` substitutes resolve the stock
 virtuals, fixture provisioning, and comparator wiring
-that digest-compares image artifacts and diffs any
-unmodelled name or shape instead of normalizing it.
-Left for the claiming change: a clean full-tier dual-run
-against stock obs-build and the comparator artifact
-shape that report observes. The claimed entry, README
-status, and integration status move only with that
-report.
+that digest-compares image artifacts in the modelled
+stock shape: <image>.<arch>-<version>[-Build<release>]
+with the primary suffixes, tar bundles, .sha256
+sidecars, and bundle meta (modern kiwi-ng result
+bundle channel/packages/verified/milestone, legacy
+-<imgtype> meta fallback)
+stock build-recipe-kiwi collects. The -Build stamp
+drops only as the arm verified _buildenv release, a
+sidecar must pair with its primary digest, success
+requires a primary artifact, and any unmodelled name
+diffs instead of normalizing. Stock kiwi writes no
+Wrote or deliberate-failure marker, so the log judges
+by started/building/finished and result. Left for the
+claiming change: a clean full-tier dual-run against
+stock obs-build observing that shape. The claimed
+entry, README status, and integration status move
+only with that report.

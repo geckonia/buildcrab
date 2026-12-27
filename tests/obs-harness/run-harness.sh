@@ -1454,17 +1454,14 @@ PYEOF
                         || stock_shape_fail "$arm $pkg binaries lack an .apk"
                     ;;
                 kiwi)
-                    # The stock kiwi artifact shape is
-                    # leg evidence, not modelled here:
-                    # a succeeded baseline must publish
-                    # at least one binary beyond the
-                    # bookkeeping pair, and the exact
-                    # names compare cross-arm (digest
-                    # comparison for unmodelled
-                    # suffixes) instead of being
-                    # asserted from a guessed suffix.
-                    budget_run_bounded 30 grep -qvE \
-                        '^(_buildenv|_statistics)$' \
+                    # Modelled primary image suffixes
+                    # (dualrun-compare.py
+                    # KIWI_PRIMARY_SUFFIXES): a succeeded
+                    # baseline publishes a primary, not
+                    # only bundle meta or sidecars; exact
+                    # names and digests compare cross-arm.
+                    budget_run_bounded 30 grep -qE \
+                        '\.(install\.iso|raw(\.install\.raw)?(\.xz|\.bz2)?|iso|qcow2(\.xz)?|ovf|ova|tar|vhdfixed|vhd|vmdk|tbz)$' \
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
                     ;;

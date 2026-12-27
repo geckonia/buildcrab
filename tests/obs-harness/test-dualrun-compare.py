@@ -5196,10 +5196,10 @@ try:
 finally:
     shutil.rmtree(real_deb_tmp, ignore_errors=True)
 
-# Kiwi prep leg: no modelled artifact format, so the
-# image binary compares by content digest; identical
-# arms compare clean, a differing image or a
-# bookkeeping-only success diffs by name.
+# Kiwi prep leg: the modelled stock artifact shape
+# compares by content digest; identical arms compare
+# clean, a differing image or a bookkeeping-only
+# success diffs by name.
 kiwi_tmp = Path(tempfile.mkdtemp())
 try:
     kiwi_image = "buildcrab-hello.x86_64-1.0.0.raw.xz"
@@ -5243,6 +5243,149 @@ try:
     _package, diffs = compare_mod.compare(
         kiwi_bare, kiwi_bare, backend="kiwi")
     assert any("no kiwi image artifact" in d for d in diffs), diffs
+    # Modelled stock shape: -Build<release> stamp drops
+    # only as the arm's verified _buildenv release, the
+    # .sha256 sidecar pairs with its primary, and
+    # bundle/meta tails are modelled; anything else
+    # diffs by name.
+    def kiwi_arm(root, release, names, contents):
+        env = BUILDENV.replace(
+            "buildcrab:stage2", "buildcrab:stage2-kiwi").replace(
+            "<release>1</release>", f"<release>{release}</release>")
+        return write_snapshot(
+            root, **{**kiwi_kwargs, "buildenv": env,
+                     "binaries": ["_buildenv", "_statistics"] + names,
+                     "other": contents})
+    image_bytes = b"kiwi-image-bytes\n"
+    digest = hashlib.sha256(image_bytes).hexdigest()
+    def kiwi_names(release):
+        primary = (
+            f"buildcrab-hello.x86_64-1.0.0-Build{release}.raw.xz")
+        return primary, [
+            primary, primary + ".sha256",
+            f"buildcrab-hello.x86_64-1.0.0-Build{release}"
+            ".packages",
+            f"buildcrab-hello.x86_64-1.0.0-Build{release}"
+            ".verified",
+        ]
+    def kiwi_contents(release):
+        primary, names = kiwi_names(release)
+        return {
+            primary: image_bytes,
+            primary + ".sha256":
+                f"{digest}  {primary}\n".encode(),
+            names[2]: b"pkg-a\npkg-b\n",
+            names[3]: b"verified\n",
+        }
+    stock_names = kiwi_names("1.1")[1]
+    engine_names = kiwi_names("1.2")[1]
+    kiwi_stock2 = kiwi_arm(
+        kiwi_tmp / "stock2", "1.1", stock_names, kiwi_contents("1.1"))
+    kiwi_engine2 = kiwi_arm(
+        kiwi_tmp / "engine2", "1.2", engine_names, kiwi_contents("1.2"))
+    _package, diffs = compare_mod.compare(
+        kiwi_stock2, kiwi_engine2, backend="kiwi")
+    assert not diffs, diffs
+    # Unverified stamp: engine names carry a stamp its
+    # _buildenv does not assign, so they diff exact.
+    kiwi_wrong = kiwi_arm(
+        kiwi_tmp / "wrong", "1.2", kiwi_names("9.9")[1],
+        kiwi_contents("9.9"))
+    _package, diffs = compare_mod.compare(
+        kiwi_stock2, kiwi_wrong, backend="kiwi")
+    assert diffs, "kiwi unverified Build stamp compared clean"
+    # Unmodelled suffix and foreign base diff by name.
+    for label, bad in (
+            ("suffix", "buildcrab-hello.x86_64-1.0.0.raw.zst"),
+            ("foreign", "other-image.x86_64-1.0.0.raw.xz")):
+        bad_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", stock_names + [bad],
+            {**kiwi_contents("1.1"), bad: b"bad\n"})
+        _package, diffs = compare_mod.compare(
+            kiwi_stock2, bad_arm, backend="kiwi")
+        assert any("not modelled" in d for d in diffs), (label, diffs)
+    # Orphan/mismatched sidecar and sidecar-only success.
+    primary = stock_names[0]
+    orphan = kiwi_arm(
+        kiwi_tmp / "orphan", "1.1", [primary + ".sha256"],
+        {primary + ".sha256": f"{digest}  {primary}\n".encode()})
+    _package, diffs = compare_mod.compare(
+        orphan, orphan, backend="kiwi")
+    assert any("no kiwi image artifact" in d for d in diffs), diffs
+    assert any("lists no primary" in d for d in diffs), diffs
+    mismatch_contents = kiwi_contents("1.1")
+    mismatch_contents[primary + ".sha256"] = (
+        f"{'0' * 64}  {primary}\n".encode())
+    # Wrong-cell arch and missing stamp beside an
+    # incarnation release diff in identical arms.
+    wrong_arch = "buildcrab-hello.aarch64-1.0.0-Build1.1.raw.xz"
+    wrong_arm = kiwi_arm(
+        kiwi_tmp / "wrongarch", "1.1", [wrong_arch],
+        {wrong_arch: image_bytes})
+    _package, diffs = compare_mod.compare(
+        wrong_arm, wrong_arm, backend="kiwi")
+    assert any("cell arch" in d for d in diffs), diffs
+    unstamped = "buildcrab-hello.x86_64-1.0.0.raw.xz"
+    unstamped_arm = kiwi_arm(
+        kiwi_tmp / "unstamped", "1.1", [unstamped],
+        {unstamped: image_bytes})
+    _package, diffs = compare_mod.compare(
+        unstamped_arm, unstamped_arm, backend="kiwi")
+    assert any("lacks the -Build stamp" in d for d in diffs), diffs
+    # Legacy bundler meta parses beside modern meta.
+    legacy_names = [
+        stock_names[0],
+        "buildcrab-hello.x86_64-1.0.0-Build1.1-oem.packages",
+    ]
+    legacy_arm = kiwi_arm(
+        kiwi_tmp / "legacy", "1.1", legacy_names,
+        {legacy_names[0]: image_bytes,
+         legacy_names[1]: b"pkg-a\n"})
+    _package, diffs = compare_mod.compare(
+        legacy_arm, legacy_arm, backend="kiwi")
+    assert not diffs, diffs
+    mismatch = kiwi_arm(
+        kiwi_tmp / "mismatch", "1.1", stock_names, mismatch_contents)
+    _package, diffs = compare_mod.compare(
+        mismatch, mismatch, backend="kiwi")
+    assert any("does not carry the digest" in d for d in diffs), diffs
+    # Sidecar pairing judges whatever the result: a
+    # failed arm listing an orphan or mismatched
+    # sidecar diffs the same as a succeeded arm, and a
+    # correctly paired sidecar on a failed arm does
+    # not diff on pairing.
+    def kiwi_failed_arm(root, names, contents):
+        env = BUILDENV.replace(
+            "buildcrab:stage2", "buildcrab:stage2-kiwi").replace(
+            "<release>1</release>", "<release>1.1</release>")
+        return write_snapshot(
+            root, **{**kiwi_kwargs, "buildenv": env,
+                     "result": result(
+                         result_code="failed",
+                         job_code="failed", exit_code=1),
+                     "log": kiwi_kwargs["log"].replace(
+                         "finished", "failed"),
+                     "binaries": ["_buildenv", "_statistics"]
+                     + names,
+                     "other": contents})
+    failed_orphan = kiwi_failed_arm(
+        kiwi_tmp / "failed-orphan", [primary + ".sha256"],
+        {primary + ".sha256": f"{digest}  {primary}\n".encode()})
+    _package, diffs = compare_mod.compare(
+        failed_orphan, failed_orphan, backend="kiwi")
+    assert any("lists no primary" in d for d in diffs), diffs
+    failed_mismatch = kiwi_failed_arm(
+        kiwi_tmp / "failed-mismatch", stock_names,
+        mismatch_contents)
+    _package, diffs = compare_mod.compare(
+        failed_mismatch, failed_mismatch, backend="kiwi")
+    assert any("does not carry the digest" in d for d in diffs), diffs
+    failed_paired = kiwi_failed_arm(
+        kiwi_tmp / "failed-paired", stock_names,
+        kiwi_contents("1.1"))
+    _package, diffs = compare_mod.compare(
+        failed_paired, failed_paired, backend="kiwi")
+    assert not any("sidecar" in d for d in diffs), diffs
 finally:
     shutil.rmtree(kiwi_tmp, ignore_errors=True)
 

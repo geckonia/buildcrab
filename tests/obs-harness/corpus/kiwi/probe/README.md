@@ -36,10 +36,17 @@ fixture for x86_64 and aarch64:
   smallest plausible bootable oem set; whether kiwi-ng
   completes it is likewise leg evidence, not assumed here.
 
-Wiring left for the claiming change: the kiwi backend in
-`corpus.sh` (tiers, project, recipe, package files,
-variant), `corpus/kiwi.conf`, fixture provisioning, the
-comparator artifact shape for kiwi images, and a clean
-full-tier dual-run against stock obs-build. The claimed
-entry, README status, and integration status move only
-with that report.
+The corpus leg is wired: the kiwi backend in
+`corpus.sh` (smoke/full tiers, project, recipe, package
+files, variant; the real tier refuses, no pinned recipe),
+`corpus/kiwi.conf` with the auxiliary Tumbleweed project
+pathing the reduced config whose top-level
+`kiwi-image:oem`/`iso` substitutes resolve the stock
+virtuals, fixture provisioning, and comparator wiring
+that digest-compares image artifacts and diffs any
+unmodelled name or shape instead of normalizing it.
+Left for the claiming change: a clean full-tier dual-run
+against stock obs-build and the comparator artifact
+shape that report observes. The claimed entry, README
+status, and integration status move only with that
+report.

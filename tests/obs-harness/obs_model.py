@@ -78,7 +78,7 @@ _VERSION_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+~^]*[A-Za-z0-9]|[A-Za-z0-9]")
 _BDEP_VERSION_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+~^-]*[A-Za-z0-9]|[A-Za-z0-9]")
-BACKENDS = {"rpm", "deb", "arch", "flatpak", "apk"}
+BACKENDS = {"rpm", "deb", "arch", "flatpak", "apk", "kiwi"}
 _FILE_COMPONENT_RE = re.compile(r"[A-Za-z0-9._+-]+")
 
 

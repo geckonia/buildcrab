@@ -2751,6 +2751,40 @@ aarch64_config="$(provision_body "$tmp/prov-aarch64" /source/buildcrab:stage2-rp
     || fail_test "factory-aarch64 provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$aarch64_config" \
     || fail_test "factory-aarch64 _config is not the Tumbleweed config"
+# Kiwi factory-aarch64 provisioned stubbed: own main
+# and auxiliary projects, the auxiliary download
+# element carrying the aarch64 ports repository, the
+# main repository pathing only to that auxiliary.
+kiwi_aarch64_result="<resultlist><result project='buildcrab:stage2-kiwi-aarch64' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw smoke "$kiwi_aarch64_result" \
+    "$tmp/prov-kiwi-aarch64" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" aarch64 kiwi factory-aarch64
+kiwi_aarch64_code=$?
+set -e
+[ "$kiwi_aarch64_code" -eq 0 ] \
+    || fail_test "stubbed kiwi factory-aarch64 provision failed: $(cat "$tmp/prov-kiwi-aarch64.out")"
+kiwi_aux_meta="$(provision_body "$tmp/prov-kiwi-aarch64" /source/buildcrab:stage2-kiwi-tw-aarch64/_meta)" \
+    || fail_test "kiwi factory-aarch64 provision sent no auxiliary _meta"
+grep -q '<project name="buildcrab:stage2-kiwi-tw-aarch64">' "$kiwi_aux_meta" \
+    || fail_test "kiwi auxiliary _meta names the wrong project: $(cat "$kiwi_aux_meta")"
+grep -q 'ports/aarch64/tumbleweed/repo/oss/' "$kiwi_aux_meta" \
+    || fail_test "kiwi auxiliary _meta carries the wrong DOD URL: $(cat "$kiwi_aux_meta")"
+grep -q '<arch>aarch64</arch>' "$kiwi_aux_meta" \
+    || fail_test "kiwi auxiliary _meta carries the wrong arch: $(cat "$kiwi_aux_meta")"
+kiwi_meta="$(provision_body "$tmp/prov-kiwi-aarch64" /source/buildcrab:stage2-kiwi-aarch64/_meta)" \
+    || fail_test "kiwi factory-aarch64 provision sent no project _meta"
+grep -q '<path project="buildcrab:stage2-kiwi-tw-aarch64" repository="standard"/>' "$kiwi_meta" \
+    || fail_test "kiwi _meta does not path to its auxiliary: $(cat "$kiwi_meta")"
+if grep -q '<download' "$kiwi_meta"; then
+    fail_test "kiwi _meta carries a download element beside the path: $(cat "$kiwi_meta")"
+fi
+grep -q '<arch>aarch64</arch>' "$kiwi_meta" \
+    || fail_test "kiwi _meta carries the wrong arch: $(cat "$kiwi_meta")"
+kiwi_config="$(provision_body "$tmp/prov-kiwi-aarch64" /source/buildcrab:stage2-kiwi-aarch64/_config)" \
+    || fail_test "kiwi factory-aarch64 provision sent no _config"
+cmp "$HARNESS_DIR/corpus/kiwi.conf" "$kiwi_config" \
+    || fail_test "kiwi _config is not the kiwi config"
 # A tier carrying buildcrab-sccache uploads the sccache
 # BuildFlags beside any variant additions: the package
 # refuses a compiler environment not naming sccache, so
@@ -6052,6 +6086,18 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(fixture_project rpm factory-i586)" = "buildcrab:stage2-rpm-i586" ] || exit 1
     [ "$(fixture_project deb tumbleweed)" = "buildcrab:stage2-deb" ] || exit 1
     ! fixture_project deb leap || exit 1
+    # Kiwi factory-aarch64: modelled variant, own
+    # project and auxiliary project, aarch64 fixed;
+    # other non-rpm backends still refuse the variant.
+    [ "$(fixture_variant_status kiwi factory-aarch64)" = ok ] || exit 1
+    [ "$(fixture_variant_status deb factory-aarch64)" = unknown ] || exit 1
+    [ "$(fixture_project kiwi factory-aarch64)" = "buildcrab:stage2-kiwi-aarch64" ] || exit 1
+    [ "$(fixture_aux_project kiwi factory-aarch64)" = "buildcrab:stage2-kiwi-tw-aarch64" ] || exit 1
+    [ "$(fixture_aux_project kiwi tumbleweed)" = "buildcrab:stage2-kiwi-tw" ] || exit 1
+    [ "$(fixture_aux_project rpm factory-aarch64)" = "" ] || exit 1
+    ! fixture_aux_project kiwi leap || exit 1
+    [ "$(validate_fixture_identity kiwi factory-aarch64 '')" = aarch64 ] || exit 1
+    ! validate_fixture_identity kiwi factory-aarch64 x86_64 2>/dev/null || exit 1
     [ "$(variant_arch tumbleweed)" = x86_64 ] || exit 1
     [ "$(variant_arch leap)" = x86_64 ] || exit 1
     [ "$(variant_arch factory-aarch64)" = aarch64 ] || exit 1
@@ -6287,18 +6333,29 @@ for backend in ("rpm", "deb", "arch", "flatpak", "apk",
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         assert out == table[backend], (function, backend, out)
-for variant in ("leap", "factory-aarch64", "factory-i586"):
+for (backend, variant), project in \
+        compare.FIXTURE_PROJECTS.items():
     out = subprocess.run(
         ["bash", "-c",
-         '. "$1/corpus.sh"; fixture_project rpm "$2"',
-         "drift", str(harness), variant],
+         '. "$1/corpus.sh"; fixture_project "$2" "$3"',
+         "drift", str(harness), backend, variant],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    assert out == compare.VARIANT_PROJECTS[variant], (variant, out)
+    assert out == project, (backend, variant, out)
+for (backend, variant), aux in \
+        compare.FIXTURE_AUX_PROJECTS.items():
+    out = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; fixture_aux_project "$2" "$3"',
+         "drift", str(harness), backend, variant],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == aux, (backend, variant, out)
 provision = (harness / "provision-fixture.sh").read_text()
 assert "stage2-arch-extra" not in provision
 assert "stage2-flatpak-runtime" not in provision
-assert 'backend_aux_project "$FIXTURE_BACKEND"' in provision
+assert "stage2-kiwi-tw" not in provision
+assert 'fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT"' in provision
 # The aux config temp file is trap-removed on failure and
 # its awk reduction is byte-bounded, never truncated into
 # the upload.
@@ -10218,8 +10275,8 @@ if grep -q "Creating fixture project" "$tmp/prov.out"; then
 fi
 # Cross-corpus fixture identity: tumbleweed is
 # arch-orthogonal, so a modelled arch resolves
-# for every backend; the rpm leap/factory-aarch64
-# variants resolve only for rpm, at their fixed arch,
+# for every backend; leap resolves only for rpm and
+# factory-aarch64 for rpm and kiwi, at their fixed arch,
 # and a malformed or unmodelled arch refuses in
 # corpus.sh and at every caller before stack work,
 # and the effective provision config/repository must
@@ -10249,6 +10306,13 @@ for identity_backend in rpm deb arch flatpak; do
         fi
     fi
 done
+[ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity kiwi factory-aarch64 ""' \
+    _ "$HARNESS_DIR")" = aarch64 ] \
+    || fail_test "identity refused kiwi factory-aarch64"
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity kiwi factory-aarch64 x86_64' \
+        _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted kiwi factory-aarch64/x86_64"
+fi
 if bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed banana' \
     _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
     fail_test "identity accepted unmodelled arch banana"

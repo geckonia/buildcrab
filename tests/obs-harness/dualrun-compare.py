@@ -583,13 +583,24 @@ BACKEND_AUX_PROJECTS = {
     backend: descriptor["aux_project"]
     for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
-# Rpm variant projects (corpus.sh fixture_project): the
-# variant selects the corpus project identity, nothing else.
-VARIANT_PROJECTS = {
-    "tumbleweed": None,
-    "leap": "buildcrab:stage2-rpm-leap",
-    "factory-aarch64": "buildcrab:stage2-rpm-aarch64",
-    "factory-i586": "buildcrab:stage2-rpm-i586",
+# Variant projects (corpus.sh fixture_project): the
+# backend/variant pair selects the corpus project
+# identity, nothing else. Keyed by pair, not variant
+# alone: factory-aarch64 is the rpm project for rpm
+# and the kiwi project for kiwi. A pair absent here
+# keeps the backend project.
+FIXTURE_PROJECTS = {
+    ("rpm", "leap"): "buildcrab:stage2-rpm-leap",
+    ("rpm", "factory-aarch64"): "buildcrab:stage2-rpm-aarch64",
+    ("rpm", "factory-i586"): "buildcrab:stage2-rpm-i586",
+    ("kiwi", "factory-aarch64"): "buildcrab:stage2-kiwi-aarch64",
+}
+# Variant auxiliary projects (corpus.sh
+# fixture_aux_project): a pair absent here keeps the
+# backend auxiliary project.
+FIXTURE_AUX_PROJECTS = {
+    ("kiwi", "factory-aarch64"):
+        "buildcrab:stage2-kiwi-tw-aarch64",
 }
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"
@@ -607,15 +618,16 @@ FIXTURE_VARIANTS = {
         "default_arch": "x86_64",
         "arches": None,
     },
-    # The rpm Leap 16.0 and Factory aarch64 claims:
-    # rpm-only, each fixed to its claimed arch.
+    # The rpm Leap 16.0 claim and the Factory aarch64
+    # legs (rpm claimed, kiwi unclaimed prep): each
+    # fixed to its arch.
     "leap": {
         "backends": frozenset({"rpm"}),
         "default_arch": "x86_64",
         "arches": frozenset({"x86_64"}),
     },
     "factory-aarch64": {
-        "backends": frozenset({"rpm"}),
+        "backends": frozenset({"rpm", "kiwi"}),
         "default_arch": "aarch64",
         "arches": frozenset({"aarch64"}),
     },
@@ -8260,6 +8272,7 @@ def compare(
     repository=EXPECTED_REPOSITORY,
     arch=EXPECTED_ARCH,
     backend="rpm",
+    aux_project=None,
 ):
     """Return (package, differences); empty differences is clean.
 
@@ -8468,12 +8481,18 @@ def compare(
             # plus the auxiliary path project where the
             # backend closure spans two sources. The aux
             # names are single-sourced in corpus.sh
-            # (backend_aux_project); BACKEND_AUX_PROJECTS is
-            # the comparator copy test-shims.sh drift-checks
-            # against it.
+            # (fixture_aux_project); the comparator copies
+            # are drift-checked against it in test-shims.sh.
+            # The variant aux identity (kiwi
+            # factory-aarch64) arrives as aux_project;
+            # absent, the backend aux project stands.
             "bdep_projects": (project,) + (
-                (BACKEND_AUX_PROJECTS[backend],)
-                if BACKEND_AUX_PROJECTS[backend]
+                ((aux_project
+                  if aux_project is not None
+                  else BACKEND_AUX_PROJECTS[backend]),)
+                if (aux_project
+                    if aux_project is not None
+                    else BACKEND_AUX_PROJECTS[backend])
                 else ()
             ),
         }
@@ -9664,9 +9683,11 @@ def main(argv):
         package, diffs = compare(
             argv[1],
             argv[2],
-            project=VARIANT_PROJECTS[variant],
+            project=FIXTURE_PROJECTS.get((backend, variant)),
             arch=arch,
             backend=backend,
+            aux_project=FIXTURE_AUX_PROJECTS.get(
+                (backend, variant)),
         )
     except Exception as error:  # noqa: BLE001 - verdict, never a crash
         # Total validation should make this unreachable; if an

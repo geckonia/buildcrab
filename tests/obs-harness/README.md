@@ -71,7 +71,11 @@ config, and fixture arch as one identity; the corpus
 packages and assertions are the same. The aarch64 leg
 runs the worker with `--arch aarch64` and executes the
 build root through the host `qemu-aarch64` binfmt (or a
-native aarch64 host).
+native aarch64 host). Kiwi dual-runs on `tumbleweed`
+(x86_64) and `factory-aarch64` (aarch64, detached
+scheduler start) the same way, each leg with its own
+main and auxiliary project and repository identity;
+a foreign arch on either kiwi leg refuses by name.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, and preinstallimage (kiwi and preinstallimage
@@ -86,6 +90,7 @@ selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and
 `buildcrab:stage2-rpm-aarch64` for the other rpm variants,
+`buildcrab:stage2-kiwi-aarch64` for the kiwi aarch64 leg,
 `buildcrab:stage2-<backend>` for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
@@ -115,17 +120,22 @@ repository carries the Tumbleweed download element and
 builds the corpus runtime packages
 (`corpus/flatpak/runtime`, against the reduced Tumbleweed
 config), which then enter the main repository as
-aggregates; kiwi is two projects -- the main
+aggregates; kiwi is two projects per leg -- the main
 `buildcrab:stage2-kiwi` repository paths only to the
 auxiliary `buildcrab:stage2-kiwi-tw` project, whose
 repository carries the Tumbleweed download element under
 the reduced Tumbleweed config (its top-level
 `kiwi-image:oem`/`iso` substitutes resolve the stock
 virtuals; the engine declaration carries none, which the
-dual-run judges); preinstallimage is one rpm-shaped
-project (`buildcrab:stage2-preinstallimage`) whose
-repository carries the Tumbleweed download element under
-the maintained Tumbleweed config, because stock finds a
+dual-run judges); the factory-aarch64 leg is the same
+shape as `buildcrab:stage2-kiwi-aarch64` pathing only to
+`buildcrab:stage2-kiwi-tw-aarch64`, whose download
+element carries the aarch64 ports Tumbleweed repository,
+so neither leg reuses the other's identity or evidence;
+preinstallimage is one rpm-shaped project
+(`buildcrab:stage2-preinstallimage`) whose repository
+carries the Tumbleweed download element under the
+maintained Tumbleweed config, because stock finds a
 single-file `_preinstallimage` package in a Tumbleweed
 project and derives the build type from the recipe
 name. The corpus kiwi recipes carry a
@@ -140,7 +150,7 @@ pkgrel with the scheduler incarnation while stock leaves
 the recipe pkgrel (openSUSE/obs-build#984), a named waived
 difference the comparator pins on the engine arm. The aux
 project names are single-sourced in
-`corpus.sh` (`backend_aux_project`). Project configs are
+`corpus.sh` (`fixture_aux_project`). Project configs are
 `corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`/`apk`/`kiwi`;
 flatpak's is only the type/support lines, the Tumbleweed
 closure inherited through the repository path; apk's

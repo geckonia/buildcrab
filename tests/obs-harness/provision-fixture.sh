@@ -96,9 +96,10 @@ esac
 # because no Tumbleweed repository carries
 # org.freedesktop.Sdk-v24.08.
 # The aux project name is single-sourced in corpus.sh
-# (backend_aux_project); only the per-backend download
-# and package shapes live here.
-AUX_PROJECT="$(backend_aux_project "$FIXTURE_BACKEND")"
+# (fixture_aux_project, per backend/variant identity);
+# only the per-backend download and package shapes live
+# here.
+AUX_PROJECT="$(fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 # AUX_DOD_URL overrides only the arch auxiliary
 # repository; other backends have no aux download and
 # ignore it rather than validating a stray value.
@@ -121,9 +122,18 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
-    flatpak|kiwi|preinstallimage)
+    flatpak|preinstallimage)
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
+        ;;
+    kiwi)
+        # The variant is the repository identity: the
+        # tumbleweed leg serves the x86_64 Tumbleweed
+        # repository, the factory-aarch64 leg the
+        # aarch64 ports repository, in the auxiliary
+        # project the main repository paths to.
+        REPOTYPE="rpmmd"
+        DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
     deb)
         REPOTYPE="deb"
@@ -415,7 +425,7 @@ validate_fixture_config_identity() {
     case "$FIXTURE_BACKEND" in
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
-        flatpak|kiwi|preinstallimage) want_url=/tumbleweed/repo/oss/ ;;
+        flatpak) want_url=/tumbleweed/repo/oss/ ;;
         apk) want_url=/v3.20/main/"$ARCH"/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
@@ -480,6 +490,16 @@ validate_fixture_config_identity() {
                 exit 1
             fi
         done <<< "$suse_values"
+    elif [ "$FIXTURE_BACKEND" = kiwi ]; then
+        # Exact like rpm: the factory-aarch64 ports
+        # repository contains the tumbleweed segment, so
+        # a segment check cannot tell the kiwi variants
+        # apart; a DOD_URL override naming the other
+        # variant's repository refuses.
+        if [ "$DOD_URL" != "$(variant_dod_url "$FIXTURE_VARIANT")" ]; then
+            echo "DOD_URL $DOD_URL diverges from FIXTURE_VARIANT $FIXTURE_VARIANT repository; refusing" >&2
+            exit 1
+        fi
     else
         validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
     fi
@@ -681,15 +701,31 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # spelling would reject valid indented or
     # trailing-space overrides that validator accepts.
 fi
-# The kiwi and preinstallimage legs are unclaimed prep
-# evidence modelled on x86_64 only: a foreign
-# FIXTURE_ARCH would provision a leg shape no fixture or
-# stock probe covers, so it refuses by name instead of
-# dual-running unjudged.
-if { [ "$FIXTURE_BACKEND" = kiwi ] \
-    || [ "$FIXTURE_BACKEND" = preinstallimage ]; } \
+# The kiwi legs are unclaimed prep evidence modelled on
+# one arch each: x86_64 on tumbleweed, aarch64 on
+# factory-aarch64 (the arch-filtered EFI fixture shape
+# the stock probe covers for both). A foreign
+# FIXTURE_ARCH would provision a leg shape no fixture
+# or stock probe covers, so it refuses by name instead
+# of dual-running unjudged; validate_fixture_identity
+# already narrows factory-aarch64 to aarch64, and this
+# guard narrows the arch-orthogonal tumbleweed leg.
+if [ "$FIXTURE_BACKEND" = kiwi ]; then
+    case "$FIXTURE_VARIANT:$ARCH" in
+        tumbleweed:x86_64|factory-aarch64:aarch64) ;;
+        *)
+            echo "FIXTURE_ARCH $ARCH is not the modelled kiwi $FIXTURE_VARIANT leg arch; refusing" >&2
+            exit 1
+            ;;
+    esac
+fi
+# The preinstallimage leg is unclaimed prep evidence
+# modelled on x86_64 only: a foreign FIXTURE_ARCH would
+# provision a leg shape no fixture or stock probe covers,
+# so it refuses by name instead of dual-running unjudged.
+if [ "$FIXTURE_BACKEND" = preinstallimage ] \
     && [ "$ARCH" != x86_64 ]; then
-    echo "FIXTURE_ARCH $ARCH is not the modelled $FIXTURE_BACKEND leg arch x86_64; refusing" >&2
+    echo "FIXTURE_ARCH $ARCH is not the modelled preinstallimage leg arch x86_64; refusing" >&2
     exit 1
 fi
 # Provision waits are tier-bounded and draw from the run's

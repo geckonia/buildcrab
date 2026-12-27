@@ -1630,8 +1630,9 @@ fn alpine_distribution_release(distribution: &str) -> Option<Option<&str>> {
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
 /// so only a modelled identity proof names a distro there:
-/// the Tumbleweed or Leap macro tuple, the Debian prjconf
-/// tuple, or the Alpine apk proof below. The Factory stem
+/// the Tumbleweed, Leap, SLE, or SLFO macro tuple, the
+/// Debian prjconf tuple, or the Alpine apk proof below.
+/// The Factory stem
 /// is the claimed entry, so it requires the full tuple proof — no identity macros at all
 /// does not pass on the stem alone; a Leap stem likewise
 /// requires the Leap tuple, with any stem release
@@ -1639,9 +1640,10 @@ fn alpine_distribution_release(distribution: &str) -> Option<Option<&str>> {
 /// must not carry Tumbleweed macros, and partial identity macros
 /// (a Tumbleweed version alone, a lone vendor, an unexpanded
 /// version) prove nothing either way and refuse. Contradictory
-/// identity macros (`sle_version`/`fedora`/`rhel`, a
-/// `distribution` naming a different distro) refuse beside
-/// any tuple or claimed stem. A plain non-Tumbleweed version
+/// identity macros (`fedora`/`rhel`, a `distribution`
+/// naming a different distro, `sle_version` beside a tuple
+/// it does not belong to) refuse beside any tuple or
+/// claimed stem. A plain non-Tumbleweed version
 /// macro classifies the macros as not Tumbleweed. Alpine
 /// identity is the buildconfig `Type: apk` or
 /// `Binarytype: apk` proof (stock alpine.conf carries the
@@ -1808,6 +1810,42 @@ fn distro_from_buildconfig_identity(
         && (!distribution_leap
             || matches!(distribution, "openSUSE Leap" | "openSUSE:Leap")
             || distribution_leap_release.is_some());
+    // The modelled SLE/SLFO tuples, bounded to the corpus
+    // identity fixtures: `is_opensuse` 0 beside `suse_version`
+    // 1500 and a `sle_version` proving the service pack
+    // (`150700` is SP7, the same encoding the Leap 15 shape
+    // carries) names `SUSE:SLE-15` with that release, and
+    // `suse_version` 1600 with no `sle_version` names
+    // `SUSE:SLFO` with no release. The vendor is absent or
+    // `suse` (the fixtures carry none), no Leap/Fedora/RHEL
+    // identity rides beside either, and `distribution` is
+    // the worker project name: distro-naming distribution
+    // outside the modelled forms refuses instead of passing
+    // on a prefix. Naming the tuple claims nothing: no
+    // SLE/SLFO entry is claimed, so the build still refuses
+    // as unclaimed until a clean dual-run corpus claims it.
+    let sle_release = match macros.get("sle_version") {
+        Some(value)
+            if value.len() == 6
+                && value.starts_with("150")
+                && value.ends_with("00")
+                && value.as_bytes()[3].is_ascii_digit()
+                && value.as_bytes()[3] != b'0' =>
+        {
+            Some(format!("SP{}", &value[3..4]))
+        }
+        _ => None,
+    };
+    let suse_family = !macros.is_defined("arch_linux")
+        && macros.get("is_opensuse") == Some("0")
+        && matches!(macros.get("_vendor"), None | Some("suse"))
+        && unset("leap_version")
+        && !plain_nonzero("fedora")
+        && !plain_nonzero("rhel")
+        && !identity_malformed
+        && distribution_class == DistributionIdentity::WorkerProject;
+    let sle = suse_family && macros.get("suse_version") == Some("1500") && sle_release.is_some();
+    let slfo = suse_family && macros.get("suse_version") == Some("1600") && unset("sle_version");
     let identity_macros_present = IDENTITY_MACROS.iter().any(|name| macros.is_defined(name))
         || distribution_tumbleweed
         || distribution_leap
@@ -1997,6 +2035,15 @@ fn distro_from_buildconfig_identity(
             None => Ok(distro),
         }
     };
+    let sle_distro = |release: Option<String>| {
+        let distro = DistroConfig::new("SUSE:SLE-15").map_err(|error| error.to_string())?;
+        match release {
+            Some(release) => distro
+                .with_release(release)
+                .map_err(|error| error.to_string()),
+            None => Ok(distro),
+        }
+    };
     let Some(named) = DistroConfig::new(id).ok() else {
         if worker_spelling && tumbleweed {
             return DistroConfig::new("openSUSE:Factory").map_err(|error| error.to_string());
@@ -2004,7 +2051,13 @@ fn distro_from_buildconfig_identity(
         if worker_spelling && leap {
             return leap_distro(leap_release);
         }
-        if tumbleweed || leap {
+        if worker_spelling && sle {
+            return sle_distro(sle_release);
+        }
+        if worker_spelling && slfo {
+            return DistroConfig::new("SUSE:SLFO").map_err(|error| error.to_string());
+        }
+        if tumbleweed || leap || sle || slfo {
             // A complete tuple beside an unmodelled stem
             // disagrees with that stem, as in the apk and
             // arch branches; only absent proof is missing
@@ -2053,7 +2106,28 @@ fn distro_from_buildconfig_identity(
         }
         return leap_distro(leap_release.or_else(|| stem_release.map(str::to_owned)));
     }
-    if tumbleweed || distribution_tumbleweed || leap {
+    if named.id() == "SUSE:SLE-15" || named.id().starts_with("SUSE:SLE-15:") {
+        // An SLE stem normalizes to the SLE distro with the
+        // service pack split out, and requires the tuple
+        // proof: the stem alone never names an SLE target,
+        // and a stem service pack must agree with the one
+        // the tuple proves.
+        let stem_release = named.id().strip_prefix("SUSE:SLE-15:");
+        if !sle || stem_release.is_some_and(|stem| Some(stem) != sle_release.as_deref()) {
+            return Err(disagree());
+        }
+        return sle_distro(sle_release);
+    }
+    if named.id() == "SUSE:SLFO" || named.id().starts_with("SUSE:SLFO:") {
+        // The SLFO stem likewise requires its tuple and
+        // carries no release: a colon suffix is an
+        // unmodelled release spelling, never split out.
+        if !slfo || named.id() != "SUSE:SLFO" {
+            return Err(disagree());
+        }
+        return DistroConfig::new("SUSE:SLFO").map_err(|error| error.to_string());
+    }
+    if tumbleweed || distribution_tumbleweed || leap || sle || slfo {
         // A claimed tuple beside a stem naming another
         // distro disagrees, Leap included: the tuple names
         // its own distro, never the stem's.
@@ -12970,10 +13044,123 @@ Source: demo
             ("openSUSE:Leap:16.99.1", leap, false),
             ("openSUSE:Leap:16", leap, false),
             ("openSUSE:Leap:016.00", leap, false),
-            // SLE shape: is_opensuse 0 is not Leap.
+            // SLFO shape: is_opensuse 0 is not Leap; the
+            // 1600 tuple names SUSE:SLFO (asserted below).
             (
                 ".build",
                 "Macros:\n%suse_version 1600\n%is_opensuse 0\n%_vendor suse\n:Macros\n",
+                true,
+            ),
+            // SLE/SLFO corpus identity fixtures: the worker
+            // spelling names the exact unclaimed tuple from
+            // the macro proof alone; a stem naming the tuple
+            // requires the same proof, and the tuple beside
+            // another stem disagrees.
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n%_vendor suse\n%distribution buildcrab:stage2\n:Macros\n",
+                true,
+            ),
+            (
+                "SUSE:SLE-15",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            (
+                "SUSE:SLE-15:SP7",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            (
+                "SUSE:SLE-15:SP6",
+                "Macros:\n%suse_version 1500\n%sle_version 150600\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            (
+                "SUSE:SLFO",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+                true,
+            ),
+            // The stem alone proves nothing, a stem release
+            // disagreeing with the tuple refuses, and each
+            // tuple beside the other stem or a foreign stem
+            // disagrees.
+            ("SUSE:SLE-15", "Release: 1.1\n", false),
+            ("SUSE:SLE-15:SP7", "Release: 1.1\n", false),
+            ("SUSE:SLFO", "Release: 1.1\n", false),
+            (
+                "SUSE:SLE-15:SP6",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            (
+                "SUSE:SLE-15",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            (
+                "SUSE:SLFO",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            (
+                "example",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            (
+                "example",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            // Partial or contradictory SLE/SLFO identity
+            // proves nothing: a Leap is_opensuse, a
+            // leap_version, a foreign vendor, distro-naming
+            // distribution, or an unmodelled service pack
+            // spelling all refuse on the worker spelling.
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 1\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n%leap_version 1507\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n%sle_version 150700\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n%_vendor other\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n%distribution SLE 15\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150710\n%is_opensuse 0\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1610\n%is_opensuse 0\n:Macros\n",
                 false,
             ),
             // Partial Leap identity proves nothing.
@@ -13085,7 +13272,14 @@ Source: demo
         // apk/arch proof beside it disagrees instead of
         // naming a distro. `.build.config` is the positive
         // control.
-        for text in [tumbleweed, leap, "Binarytype: apk\n", "Binarytype: arch\n"] {
+        for text in [
+            tumbleweed,
+            leap,
+            "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+            "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+            "Binarytype: apk\n",
+            "Binarytype: arch\n",
+        ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
             let error =
                 distro_from_buildconfig_identity(".build", Path::new(".build.conf"), &config)
@@ -13139,6 +13333,52 @@ Source: demo
             };
             let distro = distro_from_buildconfig_identity(stem, path, &config).unwrap();
             assert_eq!(distro.id(), "openSUSE:Leap", "{stem} {text:?}");
+            assert_eq!(distro.release(), release, "{stem} {text:?}");
+        }
+        // The SLE/SLFO tuples name their exact unclaimed
+        // distro/release: SLE carries the service pack the
+        // sle_version proves, SLFO carries no release, and a
+        // stem release splits out of the id.
+        for (stem, text, id, release) in [
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                "SUSE:SLE-15",
+                Some("SP7"),
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150600\n%is_opensuse 0\n%_vendor suse\n:Macros\n",
+                "SUSE:SLE-15",
+                Some("SP6"),
+            ),
+            (
+                "SUSE:SLE-15:SP7",
+                "Macros:\n%suse_version 1500\n%sle_version 150700\n%is_opensuse 0\n:Macros\n",
+                "SUSE:SLE-15",
+                Some("SP7"),
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n:Macros\n",
+                "SUSE:SLFO",
+                None,
+            ),
+            (
+                "SUSE:SLFO",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n%_vendor suse\n:Macros\n",
+                "SUSE:SLFO",
+                None,
+            ),
+        ] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            let path = if stem == ".build" {
+                Path::new(".build.config")
+            } else {
+                Path::new("dist.conf")
+            };
+            let distro = distro_from_buildconfig_identity(stem, path, &config).unwrap();
+            assert_eq!(distro.id(), id, "{stem} {text:?}");
             assert_eq!(distro.release(), release, "{stem} {text:?}");
         }
         // The worker spelling is the exact filename with its

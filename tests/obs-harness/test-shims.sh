@@ -2604,7 +2604,7 @@ run_provision_stub() {
         fail_test "stubbed $1 provision failed"
     fi
 }
-full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/></result></resultlist>"
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
@@ -2626,10 +2626,19 @@ for upload in buildcrab-flavor.changes buildcrab-genbuildreqs.spec \
     cmp "$HARNESS_DIR/$upload" "$upload_body" \
         || fail_test "full $upload body differs from the corpus file"
 done
-for meta_pkg in buildcrab-flavor buildcrab-genbuildreqs; do
+for meta_pkg in buildcrab-flavor buildcrab-genbuildreqs \
+        buildcrab-modulemd; do
     provision_body "$tmp/prov-full" \
         "/source/buildcrab:stage2/$meta_pkg/_meta" > /dev/null \
         || fail_test "full provision sent no _meta for $meta_pkg"
+done
+for upload in buildcrab-modulemd.spec \
+        buildcrab-modulemd.changes _modulemd.yaml; do
+    upload_body="$(provision_body "$tmp/prov-full" \
+        "/source/buildcrab:stage2/buildcrab-modulemd/$upload")" \
+        || fail_test "full provision sent no $upload"
+    cmp "$HARNESS_DIR/corpus/modulemd/$upload" "$upload_body" \
+        || fail_test "full $upload body differs from the corpus file"
 done
 if grep -rq 'buildcrab-flavor:extra\|buildcrab-flavor\.multibuild' \
         "$tmp/prov-full" --include='*.url'; then
@@ -2641,7 +2650,7 @@ config_body="$(provision_body "$tmp/prov-smoke" /source/buildcrab:stage2/_config
     || fail_test "smoke provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$config_body" \
     || fail_test "smoke _config is not the unmodified Tumbleweed config"
-if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselibs\|buildcrab-genbuildreqs' \
+if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselibs\|buildcrab-genbuildreqs\|buildcrab-modulemd' \
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
@@ -2710,7 +2719,7 @@ assert text.count(old) == 1
 path.write_text(text.replace(
     old, old + "                buildcrab-sccache\n"))
 SCCACHE_PY
-sccache_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+sccache_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
 set +e
 run_provision_stub_raw full "$sccache_result" \
     "$tmp/prov-sccache" "$tmp/prov-sccache-harness"
@@ -2728,7 +2737,7 @@ printf '%s\n' \
     >> "$tmp/sccache-config-want"
 cmp "$tmp/sccache-config-want" "$sccache_config" \
     || fail_test "sccache _config lacks the BuildFlags: $(cat "$sccache_config")"
-leap_sccache_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+leap_sccache_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
 set +e
 run_provision_stub_raw full "$leap_sccache_result" \
     "$tmp/prov-leap-sccache" "$tmp/prov-sccache-harness" \
@@ -5764,7 +5773,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
-    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd" ] || exit 1
     # The real tier is pinned real source packages per
     # claimed entry; every backend names its slice, its
     # manifest files, and well-formed pins.
@@ -5953,6 +5962,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(corpus_expected_result buildcrab-flavor:)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-genbuildreqs)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result buildcrab-modulemd)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1

@@ -368,6 +368,9 @@ rpm (`<package>.spec`) and under
 6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
+   `buildcrab-modulemd` — rpm full; a `_modulemd.yaml`
+   sidecar beside the spec, stamped into
+   `OTHER/_modulemd.yaml` with the built NEVRAs.
 7. `buildcrab-transform-diff`, `buildcrab-transform-quilt`,
    `buildcrab-transform-archive` — deb full; debtransform
    template shapes (1.0 diff with generated changelog,

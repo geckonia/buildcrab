@@ -14,12 +14,29 @@
 //! baselibs generation and the post-build checks, so the
 //! stamped list is the final artifact list.
 //!
+//! The template renders in stock `writemodulemd` shape
+//! (`Build::Modulemd` template over `Build::SimpleYAML`):
+//! `---`/`...` document markers, template key order with
+//! unknown keys sorted after the ordered ones, inline
+//! dependency/arch/profile lists, folded `description`,
+//! literal buildopts macros, and stock scalar quoting. The
+//! dual-run comparator compares `_modulemd.yaml` bytes exact
+//! apart from the NEVRA stamp slot, so a rendering drift is
+//! a corpus difference, not a cosmetic one. Shapes the
+//! stock renderer would mangle or this module cannot render
+//! faithfully (non-mapping structural sections, non-string
+//! dependency entries or mapping keys, reserved
+//! `_order`/`_type`/`_start`/`_end` keys stock drops,
+//! sentinel collisions) refuse naming the construct
+//! instead of being dropped or approximated.
+//!
 //! Fail closed: a `.pst` sidecar (Perl Storable, no typed
 //! reader), a document that is not exactly one `modulemd`
 //! v2 document plus optional `modulemd-defaults` v1
-//! documents, and a sidecar that cannot be read refuse
-//! naming the file instead of building without the module
-//! artifact stock would write.
+//! documents, a sidecar that is not a regular file, and a
+//! sidecar that cannot be read refuse naming the file
+//! instead of building without the module artifact stock
+//! would write.
 
 use std::path::PathBuf;
 
@@ -35,10 +52,27 @@ const ARTIFACTS_SENTINEL: &str = "__buildcrab_modulemd_artifacts__";
 /// `license:` block, or removes when no built RPM carries
 /// a license and the document names no module license.
 const LICENSE_SENTINEL: &str = "__buildcrab_modulemd_license__";
+/// Sentinel line the stamp script replaces with the
+/// `license:` block, or with `license: {}` when no built
+/// RPM carries a license and the document's license block
+/// held nothing beside the stamped content.
+const LICENSE_EMPTY_SENTINEL: &str = "__buildcrab_modulemd_license_empty__";
 /// Sentinel line inside a kept `license:` block the stamp
 /// script replaces with the `content:` list, or removes
 /// when no built RPM carries a license.
 const LICENSE_CONTENT_SENTINEL: &str = "__buildcrab_modulemd_license_content__";
+
+const SENTINELS: [&str; 4] = [
+    ARTIFACTS_SENTINEL,
+    LICENSE_SENTINEL,
+    LICENSE_EMPTY_SENTINEL,
+    LICENSE_CONTENT_SENTINEL,
+];
+
+/// Keys stock `Build::SimpleYAML` silently drops from every
+/// mapping it renders; a sidecar carrying one refuses
+/// instead of losing it.
+const RESERVED_KEYS: [&str; 4] = ["_order", "_type", "_start", "_end"];
 
 /// One modelled modulemd sidecar: the source file it came
 /// from and the rendered template the stamp script fills.
@@ -79,9 +113,14 @@ pub(crate) fn modulemd_for_request(
     let mut chosen: Option<PathBuf> = None;
     for name in ["_modulemd.yml", "_modulemd.yaml", "_modulemd.pst"] {
         let candidate = dir.join(name);
+        // Stock `test -s`: a non-empty entry wins by name
+        // order, whatever its type. A directory standing
+        // there is present to stock and fails its reader,
+        // so it is chosen here and refused below instead
+        // of being silently ignored.
         if candidate
             .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            .is_ok_and(|meta| meta.len() > 0 || meta.is_dir())
         {
             chosen = Some(candidate);
         }
@@ -93,6 +132,11 @@ pub(crate) fn modulemd_for_request(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if !path.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(BackendError::Unsupported(format!(
+            "{file_name} is not a regular file; refusing instead of building without the module artifact"
+        )));
+    }
     if file_name.ends_with(".pst") {
         return Err(BackendError::Unsupported(format!(
             "{file_name} is a Perl Storable modulemd sidecar with no typed reader; refusing instead of building without the module artifact"
@@ -138,19 +182,22 @@ fn render_template(
         }
     }
     let mut modulemd_count = 0;
+    let mut rendered = String::new();
     for document in &mut documents {
+        validate_keys(document)?;
         let mapping = document
             .as_mapping_mut()
             .ok_or("modulemd document is not a mapping")?;
         let kind = mapping
             .get(Value::from("document"))
             .and_then(Value::as_str)
-            .ok_or("modulemd document carries no document kind")?;
+            .ok_or("modulemd document carries no document kind")?
+            .to_owned();
         let version = mapping
             .get(Value::from("version"))
-            .and_then(Value::as_u64)
+            .and_then(version_number)
             .ok_or("modulemd document carries no numeric version")?;
-        match (kind, version) {
+        match (kind.as_str(), version) {
             ("modulemd", 2) => modulemd_count += 1,
             ("modulemd-defaults", 1) => {}
             ("modulemd", _) => return Err("modulemd document version is not 2".into()),
@@ -168,29 +215,77 @@ fn render_template(
         if kind == "modulemd" {
             stamp_data(mapping, source_package, disturl)?;
         }
+        let template = if kind == "modulemd-defaults" {
+            defaults_template()
+        } else {
+            modulemd_template()
+        };
+        rendered.push_str("---\n");
+        rendered.push_str(&render_value(document, Some(&template), 0, &kind)?);
+        rendered.push_str("\n...\n");
     }
     if modulemd_count != 1 {
         return Err(format!(
             "need exactly one modulemd document, found {modulemd_count}"
         ));
     }
-    let mut out = String::new();
-    for (index, document) in documents.iter().enumerate() {
-        if index > 0 {
-            out.push_str("---\n");
-        }
-        out.push_str(
-            &yaml_serde::to_string(document)
-                .map_err(|error| format!("cannot render modulemd template: {error}"))?,
-        );
+    Ok(rendered)
+}
+
+/// A document version as stock compares it numerically:
+/// `2`, `2.0`, and `"2"` are the same version to
+/// `writemodulemd`.
+fn version_number(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_i64().and_then(|n| u64::try_from(n).ok()))
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|n| n.fract() == 0.0 && *n >= 0.0)
+                    .map(|n| n as u64)
+            }),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
     }
-    Ok(out)
+}
+
+/// Every mapping key in the document is a plain string the
+/// stock renderer would neither drop nor collide with a
+/// stamp sentinel.
+fn validate_keys(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Mapping(mapping) => {
+            for (key, nested) in mapping {
+                let Some(key) = key.as_str() else {
+                    return Err("modulemd mapping key is not a string".into());
+                };
+                if SENTINELS.contains(&key) {
+                    return Err(format!(
+                        "modulemd mapping key {key:?} collides with a reserved sentinel"
+                    ));
+                }
+                if RESERVED_KEYS.contains(&key) {
+                    return Err(format!(
+                        "modulemd mapping carries reserved key {key:?} the stock renderer drops"
+                    ));
+                }
+                validate_keys(nested)?;
+            }
+            Ok(())
+        }
+        Value::Sequence(items) => items.iter().try_for_each(validate_keys),
+        Value::Tagged(_) => Err("modulemd document carries a tagged value".into()),
+        _ => Ok(()),
+    }
 }
 
 /// The host-side half of the stock stamp: dependency lists
 /// become mappings, the built-package parts become
 /// sentinels, and the source component's `ref` takes the
-/// disturl.
+/// disturl. Structural sections in a shape stock would
+/// die on or mangle refuse instead of being dropped.
 fn stamp_data(
     document: &mut Mapping,
     source_package: &str,
@@ -200,33 +295,67 @@ fn stamp_data(
         .get_mut(Value::from("data"))
         .and_then(Value::as_mapping_mut)
         .ok_or("modulemd document carries no data mapping")?;
-    if let Some(dependencies) = data
-        .get_mut(Value::from("dependencies"))
-        .and_then(Value::as_sequence_mut)
-    {
+    if let Some(dependencies) = data.get_mut(Value::from("dependencies")) {
+        let dependencies = dependencies
+            .as_sequence_mut()
+            .ok_or("modulemd dependencies is not a sequence")?;
         for dependency in dependencies {
-            let Some(dependency) = dependency.as_mapping_mut() else {
-                continue;
-            };
+            let dependency = dependency
+                .as_mapping_mut()
+                .ok_or("modulemd dependency entry is not a mapping")?;
             for key in ["requires", "buildrequires"] {
-                if let Some(list) = dependency
-                    .get(Value::from(key))
-                    .and_then(Value::as_sequence)
-                    .cloned()
-                {
-                    let mut converted = Mapping::new();
-                    for entry in &list {
-                        let Some(entry) = entry.as_str() else {
-                            continue;
-                        };
-                        let mut parts = entry.split(':');
-                        let Some(name) = parts.next() else {
-                            continue;
-                        };
-                        let streams: Vec<Value> = parts.map(Value::from).collect();
-                        converted.insert(Value::from(name), Value::Sequence(streams));
+                let Some(value) = dependency.get(Value::from(key)) else {
+                    continue;
+                };
+                if value.is_mapping() {
+                    // Already the converted mapping form.
+                    continue;
+                }
+                let Some(list) = value.as_sequence() else {
+                    return Err(format!(
+                        "modulemd dependencies {key} is not a sequence or mapping"
+                    ));
+                };
+                let mut converted = Mapping::new();
+                for entry in list {
+                    let Some(entry) = entry.as_str() else {
+                        return Err(format!("modulemd dependencies {key} entry is not a string"));
+                    };
+                    // Stock convertdeps is a Perl split, which
+                    // drops trailing empty fields: "platform:"
+                    // converts to an empty stream list.
+                    let mut parts: Vec<&str> = entry.split(':').collect();
+                    while parts.last().is_some_and(|part| part.is_empty()) {
+                        parts.pop();
                     }
-                    dependency.insert(Value::from(key), Value::Mapping(converted));
+                    let (name, streams) = match parts.split_first() {
+                        Some((name, streams)) => {
+                            (*name, streams.iter().map(|s| Value::from(*s)).collect())
+                        }
+                        None => ("", Vec::new()),
+                    };
+                    converted.insert(Value::from(name), Value::Sequence(streams));
+                }
+                dependency.insert(Value::from(key), Value::Mapping(converted));
+            }
+        }
+    }
+    if let Some(components) = data.get_mut(Value::from("components")) {
+        let components = components
+            .as_mapping_mut()
+            .ok_or("modulemd components is not a mapping")?;
+        for section in ["rpms", "modules"] {
+            if let Some(entries) = components.get_mut(Value::from(section)) {
+                let entries = entries
+                    .as_mapping_mut()
+                    .ok_or_else(|| format!("modulemd components.{section} is not a mapping"))?;
+                for (name, entry) in entries.iter_mut() {
+                    if !entry.is_mapping() && !entry.is_null() {
+                        let name = name.as_str().unwrap_or_default();
+                        return Err(format!(
+                            "modulemd components.{section} entry {name:?} is not a mapping"
+                        ));
+                    }
                 }
             }
         }
@@ -234,25 +363,25 @@ fn stamp_data(
     data.remove(Value::from("artifacts"));
     // The license content is rebuilt by the stamp script
     // from the built package licenses. A module license
-    // stays as written beside a content sentinel; without
-    // one the whole license block is a sentinel, removed
-    // when no built package carries a license.
-    let module_license = data
-        .get(Value::from("license"))
-        .and_then(Value::as_mapping)
-        .and_then(|license| license.get(Value::from("module")))
-        .cloned();
-    data.remove(Value::from("license"));
-    match module_license {
-        Some(module) => {
-            let mut license = Mapping::new();
-            license.insert(Value::from("module"), module);
-            license.insert(Value::from(LICENSE_CONTENT_SENTINEL), Value::from(""));
-            data.insert(Value::from("license"), Value::Mapping(license));
-        }
+    // (and any other license key stock preserves) stays
+    // beside a content sentinel; a license block holding
+    // nothing else collapses to the empty sentinel, and
+    // no license block at all to the plain sentinel,
+    // removed when no built package carries a license.
+    match data.remove(Value::from("license")) {
         None => {
             data.insert(Value::from(LICENSE_SENTINEL), Value::from(""));
         }
+        Some(Value::Mapping(mut license)) => {
+            license.remove(Value::from("content"));
+            if license.is_empty() {
+                data.insert(Value::from(LICENSE_EMPTY_SENTINEL), Value::from(""));
+            } else {
+                license.insert(Value::from(LICENSE_CONTENT_SENTINEL), Value::from(""));
+                data.insert(Value::from("license"), Value::Mapping(license));
+            }
+        }
+        Some(_) => return Err("modulemd license is not a mapping".into()),
     }
     data.insert(Value::from(ARTIFACTS_SENTINEL), Value::from(""));
     if let Some(disturl) = disturl
@@ -262,11 +391,727 @@ fn stamp_data(
             .and_then(|components| components.get_mut(Value::from("rpms")))
             .and_then(Value::as_mapping_mut)
             .and_then(|rpms| rpms.get_mut(Value::from(source_package)))
-            .and_then(Value::as_mapping_mut)
     {
-        component.insert(Value::from("ref"), Value::from(disturl));
+        if component.is_null() {
+            *component = Value::Mapping(Mapping::new());
+        }
+        if let Some(component) = component.as_mapping_mut() {
+            component.insert(Value::from("ref"), Value::from(disturl));
+        }
     }
     Ok(())
+}
+
+/// How a scalar renders under the stock template.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    Plain,
+    Number,
+    Bool,
+    Folded,
+    Literal,
+    Inline,
+}
+
+/// One node of the stock `Build::Modulemd` render
+/// template: key order, per-key child templates, a `*`
+/// child template, and the scalar kind for leaf values.
+struct Template {
+    order: &'static [&'static str],
+    children: Vec<(&'static str, Template)>,
+    star: Option<Box<Template>>,
+    kind: ScalarKind,
+}
+
+impl Template {
+    fn plain() -> Self {
+        Template {
+            order: &[],
+            children: Vec::new(),
+            star: None,
+            kind: ScalarKind::Plain,
+        }
+    }
+
+    fn kind(kind: ScalarKind) -> Self {
+        Template {
+            kind,
+            ..Template::plain()
+        }
+    }
+
+    fn ordered(order: &'static [&'static str], children: Vec<(&'static str, Template)>) -> Self {
+        Template {
+            order,
+            children,
+            star: None,
+            kind: ScalarKind::Plain,
+        }
+    }
+
+    fn star(star: Template) -> Self {
+        Template {
+            star: Some(Box::new(star)),
+            ..Template::plain()
+        }
+    }
+
+    fn child(&self, key: &str) -> Option<&Template> {
+        self.children
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, template)| template)
+            .or(self.star.as_deref())
+    }
+}
+
+fn component_template(order: &'static [&'static str], rpm: bool) -> Template {
+    let mut children = vec![("buildorder", Template::kind(ScalarKind::Number))];
+    if rpm {
+        children.push(("buildroot", Template::kind(ScalarKind::Bool)));
+        children.push(("srpm-buildroot", Template::kind(ScalarKind::Bool)));
+        children.push(("arches", Template::kind(ScalarKind::Inline)));
+        children.push(("multilib", Template::kind(ScalarKind::Inline)));
+    }
+    children.push(("buildonly", Template::kind(ScalarKind::Bool)));
+    Template::ordered(order, children)
+}
+
+/// The stock modulemd render template.
+fn modulemd_template() -> Template {
+    let dependencies = Template {
+        children: vec![
+            (
+                "requires",
+                Template::star(Template::kind(ScalarKind::Inline)),
+            ),
+            (
+                "buildrequires",
+                Template::star(Template::kind(ScalarKind::Inline)),
+            ),
+        ],
+        ..Template::plain()
+    };
+    let data = Template::ordered(
+        &[
+            "name",
+            "stream",
+            "version",
+            "context",
+            "arch",
+            "summary",
+            "description",
+            "servicelevels",
+            "license",
+            "xmd",
+            "dependencies",
+            "references",
+            "profiles",
+            "api",
+            "filter",
+            "buildopts",
+            "components",
+            "artifacts",
+        ],
+        vec![
+            ("version", Template::kind(ScalarKind::Number)),
+            ("description", Template::kind(ScalarKind::Folded)),
+            (
+                "license",
+                Template::ordered(&["module", "content"], Vec::new()),
+            ),
+            ("dependencies", dependencies),
+            (
+                "buildopts",
+                Template::ordered(
+                    &["rpms", "arches"],
+                    vec![
+                        (
+                            "rpms",
+                            Template::ordered(
+                                &["macros", "whitelist"],
+                                vec![("macros", Template::kind(ScalarKind::Literal))],
+                            ),
+                        ),
+                        ("arches", Template::kind(ScalarKind::Inline)),
+                    ],
+                ),
+            ),
+            (
+                "components",
+                Template::ordered(
+                    &["rpms", "modules"],
+                    vec![
+                        (
+                            "rpms",
+                            Template::star(component_template(
+                                &[
+                                    "rationale",
+                                    "name",
+                                    "repository",
+                                    "cache",
+                                    "ref",
+                                    "buildroot",
+                                    "srpm-buildroot",
+                                    "buildorder",
+                                    "buildafter",
+                                    "buildonly",
+                                    "arches",
+                                    "multilib",
+                                ],
+                                true,
+                            )),
+                        ),
+                        (
+                            "modules",
+                            Template::star(component_template(
+                                &[
+                                    "rationale",
+                                    "repository",
+                                    "ref",
+                                    "buildorder",
+                                    "buildafter",
+                                    "buildonly",
+                                ],
+                                false,
+                            )),
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    );
+    Template::ordered(
+        &["document", "version", "data"],
+        vec![
+            ("version", Template::kind(ScalarKind::Number)),
+            ("data", data),
+        ],
+    )
+}
+
+/// The stock modulemd-defaults render template.
+fn defaults_template() -> Template {
+    let data = Template::ordered(
+        &["module", "modified", "stream", "profiles", "intents"],
+        vec![
+            ("modified", Template::kind(ScalarKind::Number)),
+            (
+                "profiles",
+                Template::star(Template::kind(ScalarKind::Inline)),
+            ),
+            (
+                "intents",
+                Template::star(Template::ordered(
+                    &["stream", "profiles"],
+                    vec![(
+                        "profiles",
+                        Template::star(Template::kind(ScalarKind::Inline)),
+                    )],
+                )),
+            ),
+        ],
+    );
+    Template::ordered(
+        &["document", "version", "data"],
+        vec![
+            ("version", Template::kind(ScalarKind::Number)),
+            ("data", data),
+        ],
+    )
+}
+
+/// The ordered position a sentinel line occupies: the
+/// block it stands for.
+fn sentinel_position(key: &str) -> &str {
+    match key {
+        ARTIFACTS_SENTINEL => "artifacts",
+        LICENSE_SENTINEL | LICENSE_EMPTY_SENTINEL => "license",
+        LICENSE_CONTENT_SENTINEL => "content",
+        other => other,
+    }
+}
+
+/// Render one value in stock shape. The first line carries
+/// no leading indent (the caller places it); following
+/// lines are indented absolutely from `indent`, the
+/// indent of the containing key or sequence item.
+fn render_value(
+    value: &Value,
+    template: Option<&Template>,
+    indent: usize,
+    path: &str,
+) -> Result<String, String> {
+    match value {
+        Value::Mapping(mapping) => render_mapping(mapping, template, indent, path),
+        Value::Sequence(items) => render_sequence(items, template, indent, path),
+        _ => render_scalar(value, template, indent, path),
+    }
+}
+
+fn render_mapping(
+    mapping: &Mapping,
+    template: Option<&Template>,
+    indent: usize,
+    path: &str,
+) -> Result<String, String> {
+    if mapping.is_empty() {
+        return Ok("{}".into());
+    }
+    let inline = template.is_some_and(|template| template.kind == ScalarKind::Inline);
+    let mut keys: Vec<&str> = mapping
+        .keys()
+        .map(|key| key.as_str().unwrap_or_default())
+        .collect();
+    let order: &[&str] = template.map_or(&[], |template| template.order);
+    keys.sort_by(|a, b| {
+        let rank = |key: &str| {
+            order
+                .iter()
+                .position(|ordered| *ordered == sentinel_position(key))
+        };
+        match (rank(a), rank(b)) {
+            (Some(a_rank), Some(b_rank)) => a_rank.cmp(&b_rank).then_with(|| a.cmp(b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        }
+    });
+    let mut parts = Vec::new();
+    for key in keys {
+        let value = &mapping[Value::from(key)];
+        let child = template.and_then(|template| template.child(sentinel_position(key)));
+        let child_path = format!("{path}.{key}");
+        if inline {
+            let rendered = render_inline(value, child, &child_path)?;
+            parts.push(format!("{}: {rendered}", stock_string(key, false)));
+            continue;
+        }
+        let rendered = match value {
+            Value::Mapping(nested) if !nested.is_empty() && !is_inline(child) => {
+                format!(
+                    "\n{}{}",
+                    " ".repeat(indent + 2),
+                    render_value(value, child, indent + 2, &child_path)?
+                )
+            }
+            Value::Sequence(items) if !items.is_empty() && !is_inline(child) => {
+                format!(
+                    "\n{}{}",
+                    " ".repeat(indent),
+                    render_value(value, child, indent, &child_path)?
+                )
+            }
+            _ => format!(" {}", render_value(value, child, indent + 2, &child_path)?),
+        };
+        parts.push(format!("{}:{rendered}", stock_string(key, false)));
+    }
+    if inline {
+        Ok(format!("{{{}}}", parts.join(", ")))
+    } else {
+        Ok(parts.join(&format!("\n{}", " ".repeat(indent))))
+    }
+}
+
+fn is_inline(template: Option<&Template>) -> bool {
+    template.is_some_and(|template| template.kind == ScalarKind::Inline)
+}
+
+fn render_sequence(
+    items: &[Value],
+    template: Option<&Template>,
+    indent: usize,
+    path: &str,
+) -> Result<String, String> {
+    if items.is_empty() {
+        return Ok("[]".into());
+    }
+    if is_inline(template) {
+        let rendered: Result<Vec<String>, String> = items
+            .iter()
+            .map(|item| render_inline(item, template, path))
+            .collect();
+        return Ok(format!("[{}]", rendered?.join(", ")));
+    }
+    let mut parts = Vec::new();
+    for item in items {
+        parts.push(format!(
+            "- {}",
+            render_value(item, template, indent + 2, path)?
+        ));
+    }
+    Ok(parts.join(&format!("\n{}", " ".repeat(indent))))
+}
+
+/// A value inside an inline list or mapping: stock renders
+/// nested collections inline there too.
+fn render_inline(value: &Value, template: Option<&Template>, path: &str) -> Result<String, String> {
+    match value {
+        Value::Mapping(mapping) => {
+            if mapping.is_empty() {
+                return Ok("{}".into());
+            }
+            let mut keys: Vec<&str> = mapping
+                .keys()
+                .map(|key| key.as_str().unwrap_or_default())
+                .collect();
+            keys.sort_unstable();
+            let mut parts = Vec::new();
+            for key in keys {
+                let child = template.and_then(|template| template.child(key));
+                parts.push(format!(
+                    "{}: {}",
+                    stock_string(key, false),
+                    render_inline(&mapping[Value::from(key)], child, path)?
+                ));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+        Value::Sequence(items) => {
+            let rendered: Result<Vec<String>, String> = items
+                .iter()
+                .map(|item| render_inline(item, template, path))
+                .collect();
+            Ok(format!("[{}]", rendered?.join(", ")))
+        }
+        _ => render_scalar_inline(value, path),
+    }
+}
+
+fn render_scalar(
+    value: &Value,
+    template: Option<&Template>,
+    indent: usize,
+    path: &str,
+) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("~".into());
+    }
+    match template.map_or(ScalarKind::Plain, |template| template.kind) {
+        ScalarKind::Number => stock_number(value, path),
+        ScalarKind::Bool => Ok(if perl_truthy(value) {
+            "true".into()
+        } else {
+            "false".into()
+        }),
+        ScalarKind::Folded => Ok(stock_folded(&scalar_text(value), indent)),
+        ScalarKind::Literal => Ok(stock_literal(&scalar_text(value), indent)),
+        ScalarKind::Plain | ScalarKind::Inline => Ok(match value {
+            Value::String(text) => stock_string(text, false),
+            Value::Bool(true) => "\"1\"".into(),
+            Value::Bool(false) => "''".into(),
+            Value::Number(number) => format!("\"{}\"", number_text(number)),
+            _ => "~".into(),
+        }),
+    }
+}
+
+fn render_scalar_inline(value: &Value, path: &str) -> Result<String, String> {
+    let _ = path;
+    if value.is_null() {
+        return Ok("~".into());
+    }
+    Ok(match value {
+        Value::String(text) => stock_string(text, true),
+        Value::Bool(true) => "\"1\"".into(),
+        Value::Bool(false) => "''".into(),
+        Value::Number(number) => format!("\"{}\"", number_text(number)),
+        _ => "~".into(),
+    })
+}
+
+/// A scalar as stock stringifies it before the folded and
+/// literal renderers.
+fn scalar_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(true) => "1".into(),
+        Value::Bool(false) => String::new(),
+        Value::Number(number) => number_text(number),
+        _ => String::new(),
+    }
+}
+
+fn perl_truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(text) => !text.is_empty() && text != "0",
+        _ => false,
+    }
+}
+
+fn number_text(number: &yaml_serde::Number) -> String {
+    if let Some(n) = number.as_i64() {
+        return n.to_string();
+    }
+    if let Some(n) = number.as_u64() {
+        return n.to_string();
+    }
+    let n = number.as_f64().unwrap_or_default();
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{n:.0}")
+    } else {
+        // Perl stringifies a float with %.15g; the shortest
+        // round-trip form matches it for the decimal values
+        // a modulemd carries (a stream or version decimal).
+        format!("{n}")
+    }
+}
+
+/// Stock `unparse_number`: leading zeros stripped from an
+/// integer, an integral float without a fraction, other
+/// numbers in `%g` shape. A non-numeric value in a number
+/// field refuses instead of numifying to zero.
+fn stock_number(value: &Value, path: &str) -> Result<String, String> {
+    let text = match value {
+        Value::Number(number) => number_text(number),
+        Value::Bool(true) => "1".into(),
+        Value::Bool(false) => "0".into(),
+        Value::String(text) if looks_like_number(text) => text.clone(),
+        _ => {
+            return Err(format!(
+                "modulemd {path} is not numeric where the stock template renders a number"
+            ));
+        }
+    };
+    if let Some(stripped) = text
+        .strip_prefix('0')
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let trimmed = stripped.trim_start_matches('0');
+        return Ok(if trimmed.is_empty() {
+            "0".into()
+        } else {
+            trimmed.into()
+        });
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) && !text.is_empty() {
+        return Ok(text);
+    }
+    let parsed: f64 = text.parse().map_err(|_| {
+        format!("modulemd {path} is not numeric where the stock template renders a number")
+    })?;
+    if parsed.fract() == 0.0 {
+        Ok(format!("{parsed:.0}"))
+    } else {
+        Ok(format!("{parsed}"))
+    }
+}
+
+/// Perl `Scalar::Util::looks_like_number` for the shapes a
+/// modulemd scalar carries.
+fn looks_like_number(text: &str) -> bool {
+    let text = text.trim();
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity" | "nan"
+    ) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        index += 1;
+    }
+    let mut digits = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        index += 1;
+        if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+            index += 1;
+        }
+        let exponent_digits = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == exponent_digits {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
+/// Stock `unparse_string`.
+fn stock_string(text: &str, inline: bool) -> String {
+    if text.is_empty() {
+        return "''".into();
+    }
+    if looks_like_number(text) {
+        return format!("\"{text}\"");
+    }
+    if text
+        .chars()
+        .any(|c| (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) || c == '\'')
+    {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\0' => out.push_str("\\0"),
+                '\x07' => out.push_str("\\a"),
+                '\x08' => out.push_str("\\b"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\x0b' => out.push_str("\\v"),
+                '\x0c' => out.push_str("\\f"),
+                '\r' => out.push_str("\\r"),
+                '\x1b' => out.push_str("\\e"),
+                '\u{85}' => out.push_str("\\N"),
+                c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                    out.push_str(&format!("\\x{:X}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        return out;
+    }
+    let first = text.chars().next().unwrap_or_default();
+    if "!&*{}[]|>@`\"'#%, ".contains(first)
+        || (inline && text.chars().any(|c| ",[]{}".contains(c)))
+        || text.contains(": ")
+        || text.contains(" #")
+        || text.ends_with([':', ' ', '\t'])
+        || matches!(text, "~" | "null" | "true" | "false")
+        || text.starts_with("---")
+        || text.starts_with("...")
+        || ((first == '-' || first == '?' || first == ':')
+            && text[1..].chars().next().is_none_or(char::is_whitespace))
+    {
+        return format!("'{text}'");
+    }
+    text.to_owned()
+}
+
+/// Stock `unparse_literal` at the given content indent.
+fn stock_literal(text: &str, indent: usize) -> String {
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| ((c as u32) < 0x20 && c != '\n') || (0x7f..=0x9f).contains(&(c as u32)))
+    {
+        return stock_string(text, false);
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::from("|");
+    if lines
+        .iter()
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.starts_with(' '))
+    {
+        out.push('2');
+    }
+    if lines.last().is_some_and(|line| !line.is_empty()) {
+        out.push('-');
+    } else {
+        lines.pop();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            out.push('+');
+        }
+    }
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(&" ".repeat(indent));
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Stock `unparse_folded` at the given content indent:
+/// wrap at 78 columns (at least 40 of text), lines
+/// starting with a space keep their shape.
+fn stock_folded(text: &str, indent: usize) -> String {
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| ((c as u32) < 0x20 && c != '\n') || (0x7f..=0x9f).contains(&(c as u32)))
+    {
+        return stock_string(text, false);
+    }
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let mut out = String::from(">");
+    if lines
+        .iter()
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.starts_with(' '))
+    {
+        out.push('2');
+    }
+    if lines.last().is_some_and(|line| !line.is_empty()) {
+        out.push('-');
+    } else {
+        lines.pop();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            out.push('+');
+        }
+    }
+    let limit = (78usize.saturating_sub(indent)).max(40);
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut need_blank = false;
+    for line in lines {
+        if line.starts_with(' ') {
+            wrapped.push(line);
+            need_blank = false;
+            continue;
+        }
+        if need_blank {
+            wrapped.push(String::new());
+        }
+        let mut rest = line.as_str();
+        while rest.chars().count() > limit {
+            // Stock breaks at the longest head of at most
+            // limit + 1 characters ending in a non-space
+            // before a space and a non-space tail, else at
+            // the first such space (a long first word).
+            let spaces: Vec<usize> = rest
+                .char_indices()
+                .filter(|(_, c)| *c == ' ')
+                .map(|(at, _)| at)
+                .filter(|at| {
+                    *at > 0
+                        && !rest[..*at].ends_with(' ')
+                        && !rest[at + 1..].starts_with(' ')
+                        && at + 1 < rest.len()
+                })
+                .collect();
+            let break_at = spaces
+                .iter()
+                .rev()
+                .find(|at| rest[..**at].chars().count() <= limit + 1)
+                .or_else(|| spaces.first())
+                .copied();
+            let Some(at) = break_at else { break };
+            wrapped.push(rest[..at].to_owned());
+            rest = &rest[at + 1..];
+        }
+        wrapped.push(rest.to_owned());
+        need_blank = true;
+    }
+    for line in wrapped {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(&" ".repeat(indent));
+            out.push_str(&line);
+        }
+    }
+    out
 }
 
 /// In-root stamp script: fills the template sentinels from
@@ -275,8 +1120,11 @@ fn stamp_data(
 /// record field is charset-checked before it reaches the
 /// YAML; a field outside the modelled shape fails the step
 /// naming the package instead of writing a document the
-/// publisher would misread.
-pub const MODULEMD_STAMP_SCRIPT: &str = r#"set -e
+/// publisher would misread. Items render in stock shape:
+/// sequence items at the key indent, NEVRAs plain, license
+/// strings under stock quoting.
+pub const MODULEMD_STAMP_SCRIPT: &str = r##"set -e
+export LC_ALL=C
 topdir=$1; template=$2; out=$3
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
@@ -284,17 +1132,16 @@ find "$topdir/RPMS" "$topdir/SRPMS" -type f -name '*.rpm' 2>/dev/null | sort > "
 : > "$work/artifacts"; : > "$work/licenses"
 while IFS= read -r rpm; do
   [ -n "$rpm" ] || continue
-  rec=$(rpm -qp --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{LICENSE}' "$rpm") || exit 1
+  rec=$(rpm -qp --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}' "$rpm") || exit 1
+  license=$(rpm -qp --queryformat '%{LICENSE}' "$rpm") || exit 1
   name=${rec%%|*}; rest=${rec#*|}
   epoch=${rest%%|*}; rest=${rest#*|}
   version=${rest%%|*}; rest=${rest#*|}
-  release=${rest%%|*}; rest=${rest#*|}
-  arch=${rest%%|*}; license=${rest#*|}
-  case "$license" in *'|'*) echo "modulemd: license of $rpm carries a separator; refusing" >&2; exit 1;; esac
+  release=${rest%%|*}; arch=${rest#*|}
   [ "$name" = empty-modulemd-hack ] && continue
   [ "$epoch" = '(none)' ] && epoch=0
   for field in "$name" "$version" "$release" "$arch"; do
-    case "$field" in ''|*[!A-Za-z0-9._+~-]*) echo "modulemd: package field is not modelled: $field" >&2; exit 1;; esac
+    case "$field" in ''|*[!A-Za-z0-9._+~^-]*) echo "modulemd: package field is not modelled: $field" >&2; exit 1;; esac
   done
   case "$epoch" in ''|*[!0-9]*) echo "modulemd: epoch is not modelled: $epoch" >&2; exit 1;; esac
   case "$license" in *[![:print:]]*) echo "modulemd: license of $name is not printable; refusing" >&2; exit 1;; esac
@@ -303,10 +1150,25 @@ while IFS= read -r rpm; do
 done < "$work/rpms"
 sort -u "$work/licenses" > "$work/licenses.sorted"
 awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
-  function emit_items(file, indent,   line) {
+  function quote(s,   t, sq) {
+    sq = sprintf("%c", 39)
+    if (s == "") return sq sq
+    if (s ~ /^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/) return "\"" s "\""
+    if (index(s, sq)) {
+      t = s; gsub(/\\/, "\\\\", t); gsub(/"/, "\\\"", t)
+      return "\"" t "\""
+    }
+    if (index("!&*{}[]|>@`\"#%, ", substr(s, 1, 1))) return sq s sq
+    if (s ~ /: / || s ~ / #/ || s ~ /[: ]$/) return sq s sq
+    if (s == "~" || s == "null" || s == "true" || s == "false") return sq s sq
+    if (s ~ /^---/ || s ~ /^\.\.\./) return sq s sq
+    if (s ~ /^[-?:]([ ]|$)/) return sq s sq
+    return s
+  }
+  function emit_items(file, quoted,   line) {
     while ((getline line < file) > 0) {
-      gsub(/'\''/, "'\'''\''", line)
-      printf "%s- '\''%s'\''\n", indent, line
+      if (quoted) line = quote(line)
+      printf "    - %s\n", line
     }
     close(file)
   }
@@ -321,7 +1183,7 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
     if (count(artifacts) > 0) {
       print "  artifacts:"
       print "    rpms:"
-      emit_items(artifacts, "      ")
+      emit_items(artifacts, 0)
     }
     next
   }
@@ -330,7 +1192,18 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
     if (count(licenses) > 0) {
       print "  license:"
       print "    content:"
-      emit_items(licenses, "      ")
+      emit_items(licenses, 1)
+    }
+    next
+  }
+  /^  __buildcrab_modulemd_license_empty__:/ {
+    seen_license++
+    if (count(licenses) > 0) {
+      print "  license:"
+      print "    content:"
+      emit_items(licenses, 1)
+    } else {
+      print "  license: {}"
     }
     next
   }
@@ -338,7 +1211,7 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
     seen_license++
     if (count(licenses) > 0) {
       print "    content:"
-      emit_items(licenses, "      ")
+      emit_items(licenses, 1)
     }
     next
   }
@@ -353,7 +1226,7 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
 [ -s "$work/out" ] || { echo "modulemd: stamped document is empty; refusing" >&2; exit 1; }
 mkdir -p "$(dirname "$out")" || exit 1
 cat "$work/out" > "$out"
-"#;
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -400,9 +1273,157 @@ data:
         assert!(!template.contains("stale-0"), "{template}");
         assert!(template.contains("obs://example/demo"), "{template}");
         assert!(!template.contains("oldref"), "{template}");
-        // Dependency lists become mappings.
-        assert!(template.contains("platform:"), "{template}");
-        assert!(template.contains("- el9"), "{template}");
+        // Dependency lists become inline mappings, numeric
+        // stream names quoted as stock quotes them.
+        assert!(template.contains("platform: [el9]"), "{template}");
+        assert!(template.contains("other: [\"1\", \"2\"]"), "{template}");
+        let template =
+            render_template(&SIDECAR.replace("- other:1:2", "- 'other:'"), "demo", None).unwrap();
+        assert!(template.contains("other: []"), "{template}");
+    }
+
+    #[test]
+    fn template_renders_stock_document_shape() {
+        // Stock writemodulemd renders through Build::Modulemd /
+        // Build::SimpleYAML: ---/... document markers, template
+        // key order (license before components, artifacts last),
+        // folded description, block sequences at the key indent,
+        // and inline dependency/arch lists. The dual-run
+        // comparator compares _modulemd.yaml bytes exact apart
+        // from the NEVRA stamp slot, so the template the stamp
+        // script fills must already carry that shape.
+        let text = "\
+document: modulemd
+version: 2
+data:
+  components:
+    rpms:
+      demo:
+        ref: oldref
+        rationale: The demo package
+        buildroot: true
+        arches: [x86_64, aarch64]
+  license:
+    module: [MIT]
+    content: [StaleLicense]
+  description: >-
+    Corpus module for the buildcrab OBS harness dual-run.
+  summary: Demo module
+  arch: x86_64
+  context: abc123
+  version: 20260101000000
+  stream: stable
+  name: demo
+  dependencies:
+    - requires: [platform:el9]
+      buildrequires: [platform:el9]
+";
+        let template = render_template(text, "demo", Some("obs://example/demo")).unwrap();
+        let expected = "\
+---
+document: modulemd
+version: 2
+data:
+  name: demo
+  stream: stable
+  version: 20260101000000
+  context: abc123
+  arch: x86_64
+  summary: Demo module
+  description: >-
+    Corpus module for the buildcrab OBS harness dual-run.
+  license:
+    module:
+    - MIT
+    __buildcrab_modulemd_license_content__: ''
+  dependencies:
+  - buildrequires:
+      platform: [el9]
+    requires:
+      platform: [el9]
+  components:
+    rpms:
+      demo:
+        rationale: The demo package
+        ref: obs://example/demo
+        buildroot: true
+        arches: [x86_64, aarch64]
+  __buildcrab_modulemd_artifacts__: ''
+...
+";
+        assert_eq!(template, expected);
+    }
+
+    #[test]
+    fn template_keeps_unknown_license_keys_and_defaults_shape() {
+        let text = format!(
+            "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  stream: stable\n  profiles:\n    stable: [default]\n  module: demo\n"
+        );
+        let template = render_template(&text, "demo", None).unwrap();
+        assert!(
+            template.contains("---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: stable\n  profiles:\n    stable: [default]\n...\n"),
+            "{template}"
+        );
+        // An unknown license key beside module/content is
+        // preserved after the content sentinel, as stock
+        // preserves it, instead of being dropped with the
+        // rebuilt license block.
+        let text = SIDECAR.replace(
+            "    content:\n      - StaleLicense\n",
+            "    content:\n      - StaleLicense\n    x-note: keepme\n",
+        );
+        let template = render_template(&text, "demo", None).unwrap();
+        assert!(template.contains("x-note: keepme"), "{template}");
+        assert!(!template.contains("StaleLicense"), "{template}");
+    }
+
+    #[test]
+    fn template_refuses_silent_drop_shapes() {
+        for (text, needle) in [
+            (
+                "document: modulemd\nversion: 2\ndata:\n  dependencies: platform\n",
+                "dependencies is not a sequence",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  dependencies: [platform]\n",
+                "dependency entry is not a mapping",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  dependencies:\n    - requires: [42]\n",
+                "requires entry is not a string",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  dependencies:\n    - requires: platform\n",
+                "requires is not a sequence or mapping",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  license: MIT\n",
+                "license is not a mapping",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  components: demo\n",
+                "components is not a mapping",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  components:\n    rpms: [demo]\n",
+                "components.rpms is not a mapping",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  __buildcrab_modulemd_artifacts__: x\n",
+                "reserved sentinel",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  _order: [name]\n",
+                "reserved key",
+            ),
+            (
+                "document: modulemd\nversion: 2\ndata:\n  42: x\n",
+                "mapping key is not a string",
+            ),
+        ] {
+            let error = render_template(text, "demo", None).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
     }
 
     #[test]
@@ -444,6 +1465,90 @@ data:
         let template = render_template(&text, "demo", None).unwrap();
         assert!(template.contains("modulemd-defaults"), "{template}");
     }
+    #[test]
+    fn template_renders_stock_scalar_and_block_shapes() {
+        let text = "\
+document: modulemd
+version: 2
+data:
+  name: demo
+  stream: 8
+  version: '20260101000000'
+  context: '0123'
+  arch: x86_64
+  summary: 'true'
+  description: >-
+    A long module description that keeps going with enough
+    words to wrap past the stock folded width in the
+    rendered document shape for sure.
+  license:
+    content: [StaleLicense]
+  buildopts:
+    rpms:
+      macros: |
+        %global demo 1
+        %global other 2
+      whitelist: [demo]
+    arches: [x86_64]
+  components:
+    rpms:
+      demo:
+        rationale: demo
+        buildorder: '3'
+        buildonly: false
+  x-custom: after-artifacts
+";
+        let template = render_template(text, "demo", None).unwrap();
+        // Numeric stream/context and a boolean-looking
+        // summary quote as stock quotes them; the data
+        // version renders as a number.
+        assert!(template.contains("  stream: \"8\"\n"), "{template}");
+        assert!(
+            template.contains("  version: 20260101000000\n"),
+            "{template}"
+        );
+        assert!(template.contains("  context: \"0123\"\n"), "{template}");
+        assert!(template.contains("  summary: 'true'\n"), "{template}");
+        // Folded description wraps at the stock width.
+        assert!(
+            template.contains(
+                "  description: >-\n    A long module description that keeps going with enough words to wrap past\n    the stock folded width in the rendered document shape for sure.\n"
+            ),
+            "{template}"
+        );
+        // A license block holding only stamped content
+        // collapses to the empty sentinel; literal macros
+        // and inline arches keep stock shape; buildorder
+        // and buildonly render number/bool.
+        assert!(template.contains(LICENSE_EMPTY_SENTINEL), "{template}");
+        assert!(
+            template.contains("      macros: |\n        %global demo 1\n        %global other 2\n"),
+            "{template}"
+        );
+        assert!(template.contains("    arches: [x86_64]\n"), "{template}");
+        assert!(template.contains("        buildorder: 3\n"), "{template}");
+        assert!(
+            template.contains("        buildonly: false\n"),
+            "{template}"
+        );
+        // Unknown data keys sort after the ordered ones,
+        // artifacts sentinel included.
+        let artifacts_at = template.find(ARTIFACTS_SENTINEL).unwrap();
+        let custom_at = template.find("x-custom").unwrap();
+        assert!(artifacts_at < custom_at, "{template}");
+    }
+
+    #[test]
+    fn template_refuses_tagged_values() {
+        let error = render_template(
+            "document: modulemd\nversion: 2\ndata:\n  name: !custom demo\n",
+            "demo",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("tagged"), "{error}");
+    }
+
     // The stamp script is a /bin/sh script for the build root;
     // its execution test is unix-only like the root it runs in.
     #[cfg(unix)]
@@ -465,11 +1570,15 @@ data:
         ] {
             std::fs::write(topdir.join(rpm), b"rpm").unwrap();
         }
-        // Stub rpm query: name/epoch/license by file name.
+        // Stub rpm query: fields and license are separate
+        // queries, so a license carrying the field
+        // separator still stamps. The devel version carries
+        // the rpm caret, and the source license a colon
+        // space stock quoting must single-quote.
         let stub = dir.join("bin/rpm");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n  *demo-devel*) echo 'demo-devel|(none)|1|1|x86_64|MIT' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|src|MIT' ;;\n  *) echo 'demo|2|1|1|x86_64|Apache-2.0' ;;\nesac\n",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) case \"$last\" in\n    *demo-devel*) echo 'MIT | Apache-2.0' ;;\n    *.src.rpm) echo 'Foo: Bar' ;;\n    *) echo 'Apache-2.0' ;;\n  esac ;;\n  *) case \"$last\" in\n    *demo-devel*) echo 'demo-devel|(none)|1^git1|1|x86_64' ;;\n    *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n    *) echo 'demo|2|1|1|x86_64' ;;\n  esac ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -500,12 +1609,30 @@ data:
             String::from_utf8_lossy(&output.stderr)
         );
         let stamped = std::fs::read_to_string(&out).unwrap();
-        assert!(stamped.contains("- 'demo-2:1-1.x86_64'"), "{stamped}");
-        assert!(stamped.contains("- 'demo-devel-0:1-1.x86_64'"), "{stamped}");
-        assert!(stamped.contains("- 'demo-0:1-1.src'"), "{stamped}");
-        assert!(stamped.contains("content:"), "{stamped}");
-        assert!(stamped.contains("- 'Apache-2.0'"), "{stamped}");
-        assert!(stamped.contains("- 'MIT'"), "{stamped}");
+        // Stock shape: markers, license before components,
+        // sequence items at the key indent, NEVRAs plain,
+        // licenses under stock quoting, sorted unique.
+        assert!(stamped.starts_with("---\n"), "{stamped}");
+        assert!(stamped.ends_with("...\n"), "{stamped}");
+        assert!(stamped.contains("    - demo-2:1-1.x86_64\n"), "{stamped}");
+        assert!(
+            stamped.contains("    - demo-devel-0:1^git1-1.x86_64\n"),
+            "{stamped}"
+        );
+        assert!(stamped.contains("    - demo-0:1-1.src\n"), "{stamped}");
+        assert!(
+            stamped.contains(
+                "    content:\n    - Apache-2.0\n    - 'Foo: Bar'\n    - MIT | Apache-2.0\n"
+            ),
+            "{stamped}"
+        );
+        let license_at = stamped.find("  license:").unwrap();
+        let components_at = stamped.find("  components:").unwrap();
+        let artifacts_at = stamped.find("  artifacts:").unwrap();
+        assert!(
+            license_at < components_at && components_at < artifacts_at,
+            "{stamped}"
+        );
         assert!(!stamped.contains("__buildcrab"), "{stamped}");
         // The stamped document still parses as YAML.
         let value: Value = yaml_serde::from_str(&stamped).unwrap();

@@ -35,18 +35,31 @@
 //! global, locally declared, or both -- refuses instead of
 //! generating for every match), with no
 //! generation-shaping directive or filter rule in its
-//! section. The generated package carries the source
-//! package's library payload (`/lib`, `/usr/lib`, `/lib64`,
-//! `/usr/lib64`) at the same paths. Payload fidelity is the
-//! point: a `%ghost` symlink (the update-alternatives shape)
-//! stays a ghost symlink with its recorded target, never
-//! the 0-byte regular file stock `mkbaselibs` creates, and
-//! pkgconfig `.pc` files under the library directories are
-//! carried, as the stock global filter
-//! (`+.*/lib(64|ilp32)?/.*\.(so\..*|so|o|a|la|pc)$`)
-//! carries them — a filter rule in the local config is
-//! generation-shaping and refuses instead of being guessed
-//! at. Anything outside
+//! section. Naming behind prefixes in the bare form
+//! (`targettype 32bit demo`) generates here even though
+//! stock `mkbaselibs` silently drops it: its package
+//! collection only picks up bare, `package`, and
+//! prefixed-`package` naming, so a narrowed bare naming
+//! creates nothing in stock. That silent drop is a stock
+//! bug, not parity to replicate; generation is the
+//! deliberate divergence. The generated package carries
+//! the source package's library payload as the stock
+//! global filter (`+.*/lib(64|ilp32)?/.*\.(so\..*|so|o|a|la|pc)$`,
+//! then the target type's exclusion) carries it, at the
+//! same paths, and relocates `*bin*-config` scripts
+//! (kde-config and ghosts excluded) to
+//! `/usr/lib/baselibs-<targettype>/bin` as the stock
+//! global config rule does, refusing a relocated-name
+//! collision instead of stock's silent overwrite. Parent
+//! directories are stock-shaped (`%dir` 0755 root, except
+//! directories the root filesystem package owns). Payload
+//! fidelity is the point: a `%ghost` symlink (the
+//! update-alternatives shape) stays a ghost symlink with
+//! its recorded target, never the 0-byte regular file
+//! stock `mkbaselibs` creates, and pkgconfig `.pc` files
+//! under the library directories are carried — a filter
+//! rule in the local config is generation-shaping and
+//! refuses instead of being guessed at. Anything outside
 //! the modelled core refuses at init naming it, instead of
 //! silently building without the baselibs packages stock
 //! would create. Where stock generation creates nothing —
@@ -632,8 +645,11 @@ fn conf_generation(
 /// quadruple after the
 /// topdir argument, derive the baselibs package from the
 /// built source package. Library payload paths are carried
-/// at the same paths, `.pc` files included as stock's
-/// global filter carries them; a `%ghost`
+/// at the same paths as stock's global filter carries
+/// them, `*bin*-config` scripts relocate to
+/// `/usr/lib/baselibs-<targettype>/bin`, parent directories
+/// are `%dir` 0755 root minus filesystem-owned ones; a
+/// `%ghost`
 /// symlink is recreated as a symlink with its recorded
 /// target (never a 0-byte regular file); config files,
 /// non-root owners, and paths carrying whitespace or `%`
@@ -700,29 +716,60 @@ while [ $# -gt 0 ]; do
   # checked archive first, then extract it checked.
   rpm2cpio "$src" > "$work/payload.cpio" || exit 1
   (cd "$work/stage" && cpio -idm --quiet < "$work/payload.cpio") || exit 1
-  : > "$work/kept"; : > "$work/dirs"
+  : > "$work/kept"; : > "$work/configs"
   while IFS='|' read -r path mode link flags user group; do
-    if [ "$ttype" = 32bit ]; then
-      case "$path" in /lib/*|/usr/lib/*) ;; *) continue ;; esac
-    else
-      case "$path" in /lib64/*|/usr/lib64/*) ;; *) continue ;; esac
+    if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
+      continue
     fi
+    # Stock global config rule: a *bin*-config script
+    # (kde-config excluded, ghosts excluded) relocates to
+    # /usr/lib/baselibs-<targettype>/bin, whatever tree it
+    # sits in; dropping it loses the -devel helper the
+    # generated package exists to carry.
+    case "$path" in
+      */kde-config) ;;
+      *bin*-config)
+        if [ $((flags & 64)) -eq 0 ]; then
+          dest="/usr/lib/baselibs-$ttype/bin/${path##*/}"
+          printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$dest" >> "$work/configs"
+          continue
+        fi ;;
+    esac
+    # Stock global filter carries library payload under any
+    # lib/lib64/libilp32 directory, not only the top library
+    # directories: 32bit then drops every lib64 path, 64bit
+    # drops the lib/libilp32 library files at the top trees
+    # (/usr/lib/demo/libdemo.so carries, /usr/lib/libdemo.so
+    # does not).
+    carry=0
+    case "$path" in */lib/*|*/libilp32/*|*/lib64/*) carry=1 ;; esac
+    if [ "$ttype" = 32bit ]; then
+      case "$path" in */lib64/*) carry=0 ;; esac
+    else
+      case "$path" in /lib/lib*|/usr/lib/lib*|/libilp32/lib*|/usr/libilp32/lib*) carry=0 ;; esac
+    fi
+    if [ "$carry" -eq 0 ]; then continue; fi
     case "$path" in *-config)
       printf '%s\n' "baselibs: *-config relocation is not modelled: $path; refusing" >&2; exit 1 ;;
     esac
-    if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
-      printf '%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" >> "$work/dirs"
-      continue
-    fi
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
-    printf '%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" >> "$work/kept"
+    printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$path" >> "$work/kept"
   done < "$work/files"
-  if [ ! -s "$work/kept" ]; then
+  if [ ! -s "$work/kept" ] && [ ! -s "$work/configs" ]; then
     printf '%s\n' "baselibs: no library payload in $src; refusing" >&2; exit 1
   fi
-  : > "$work/files.list"
-  while IFS='|' read -r path mode link flags user group; do
+  cat "$work/kept" "$work/configs" > "$work/all"
+  # Two payloads landing on one generated path (relocated
+  # scripts sharing a basename, as stock silently
+  # overwrites) refuse naming the path.
+  dup=$(awk -F'|' '{ print $7 }' "$work/all" | sort | uniq -d | head -n 1)
+  if [ -n "$dup" ]; then
+    printf '%s\n' "baselibs: generated path collision: $dup; refusing" >&2; exit 1
+  fi
+  : > "$work/files.list"; : > "$work/dests"
+  while IFS='|' read -r path mode link flags user group dest; do
     case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $path" >&2; exit 1 ;; esac
+    case "$dest" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $dest" >&2; exit 1 ;; esac
     case "$link" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: link target is not modelled: $path" >&2; exit 1 ;; esac
     if [ "$mode" -lt 16384 ] || [ "$mode" -ge 49152 ] || { [ "$mode" -ge 24576 ] && [ "$mode" -lt 32768 ]; } || { [ "$mode" -ge 40960 ] && [ -z "$link" ]; }; then
       printf '%s\n' "baselibs: unsupported file type on $path; refusing" >&2; exit 1
@@ -734,27 +781,33 @@ while [ $# -gt 0 ]; do
       printf '%s\n' "baselibs: config file in library payload: $path; refusing" >&2; exit 1
     fi
     perm=$(printf '%o' $((mode & 4095)))
-    dest="$work/buildroot$path"
-    mkdir -p "$(dirname "$dest")" || exit 1
+    destfile="$work/buildroot$dest"
+    mkdir -p "$(dirname "$destfile")" || exit 1
     if [ $((flags & 64)) -ne 0 ]; then
-      if [ -n "$link" ]; then ln -s -- "$link" "$dest" || exit 1; else : > "$dest"; chmod "$perm" "$dest" || exit 1; fi
-      printf '%s\n' "%ghost %attr($perm,root,root) $path" >> "$work/files.list"
+      if [ -n "$link" ]; then ln -s -- "$link" "$destfile" || exit 1; else : > "$destfile"; chmod "$perm" "$destfile" || exit 1; fi
+      printf '%s\n' "%ghost %attr($perm,root,root) $dest" >> "$work/files.list"
     else
-      cp -a "$work/stage$path" "$dest" || exit 1
-      printf '%s\n' "%attr($perm,root,root) $path" >> "$work/files.list"
+      cp -a "$work/stage$path" "$destfile" || exit 1
+      printf '%s\n' "%attr($perm,root,root) $dest" >> "$work/files.list"
     fi
-  done < "$work/kept"
-  while IFS='|' read -r path mode link flags user group; do
-    case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) continue ;; esac
-    if PATH_PREFIX="$path/" awk 'index($0, ENVIRON["PATH_PREFIX"]) == 1 { found = 1 } END { exit !found }' "$work/kept"; then
-      if [ "$user" != root ] || [ "$group" != root ]; then
-        printf '%s\n' "baselibs: non-root owner on $path ($user:$group); refusing" >&2; exit 1
-      fi
-      perm=$(printf '%o' $((mode & 4095)))
-      mkdir -p "$work/buildroot$path" || exit 1; chmod "$perm" "$work/buildroot$path" || exit 1
-      printf '%s\n' "%dir %attr($perm,root,root) $path" >> "$work/files.list"
+    printf '%s\n' "$dest" >> "$work/dests"
+  done < "$work/all"
+  # Parent directories as stock shapes them: every parent
+  # of a generated path, %dir 0755 root, except directories
+  # the root filesystem package owns. Without a filesystem
+  # package to judge by, parents stay owned rather than
+  # silently unowned.
+  rpm -ql filesystem > "$work/filesystem" 2>/dev/null || : > "$work/filesystem"
+  awk '{ p = $0; while (sub(/\/[^\/]+$/, "", p)) { if (p == "") p = "/"; print p; if (p == "/") break } }' "$work/dests" | sort -u > "$work/parents"
+  while read -r dir; do
+    if [ "$dir" = / ]; then continue; fi
+    if grep -Fxq -- "$dir" "$work/filesystem"; then continue; fi
+    if grep -Fxq -- "$dir" "$work/dests"; then
+      printf '%s\n' "baselibs: generated path collision: $dir; refusing" >&2; exit 1
     fi
-  done < "$work/dirs"
+    mkdir -p "$work/buildroot$dir" || exit 1; chmod 755 "$work/buildroot$dir" || exit 1
+    printf '%s\n' "%dir %attr(755,root,root) $dir" >> "$work/files.list"
+  done < "$work/parents"
   q() { rpm -qp --queryformat "%{$1}" "$src"; }
   name=$(q NAME) || exit 1; version=$(q VERSION) || exit 1; release=$(q RELEASE) || exit 1
   epoch=$(q EPOCH) || exit 1; license=$(q LICENSE) || exit 1; summary=$(q SUMMARY) || exit 1
@@ -2337,9 +2390,14 @@ mod tests {
                     ln -s libdemo.so.1.0 %{buildroot}/usr/lib/demo/libdemo.so.1\n\
                     ln -s /etc/alternatives/libdemo.so.1 %{buildroot}/usr/lib/libdemo.so.1\n\
                     ln -s -- -demo %{buildroot}/usr/lib/libdash.so\n\
-                    echo pc > %{buildroot}/usr/lib/pkgconfig/demo.pc\n echo data > %{buildroot}/usr/lib/demo-data.txt\n\n%files\n\
+                    echo pc > %{buildroot}/usr/lib/pkgconfig/demo.pc\n echo data > %{buildroot}/usr/lib/demo-data.txt\n\
+                    mkdir -p %{buildroot}/opt/demo/lib %{buildroot}/usr/bin\n\
+                    echo opt > %{buildroot}/opt/demo/lib/libopt.so.1\n\
+                    printf '#!/bin/sh\\n' > %{buildroot}/usr/bin/demo-config; chmod +x %{buildroot}/usr/bin/demo-config\n\
+                    printf '#!/bin/sh\\n' > %{buildroot}/usr/bin/kde-config; chmod +x %{buildroot}/usr/bin/kde-config\n\n%files\n\
                     /usr/lib/demo/libdemo.so.1.0\n/usr/lib/demo/libdemo.so.1\n\
-                    %ghost /usr/lib/libdemo.so.1\n%ghost /usr/lib/libdash.so\n/usr/lib/pkgconfig/demo.pc\n/usr/lib/demo-data.txt\n";
+                    %ghost /usr/lib/libdemo.so.1\n%ghost /usr/lib/libdash.so\n/usr/lib/pkgconfig/demo.pc\n/usr/lib/demo-data.txt\n\
+                    /opt/demo/lib/libopt.so.1\n/usr/bin/demo-config\n/usr/bin/kde-config\n";
         std::fs::write(topdir.join("SPECS/demo.spec"), spec).unwrap();
         let run = |args: &[&str]| {
             let output = std::process::Command::new(args[0])
@@ -2404,6 +2462,18 @@ mod tests {
             !listing.contains("demo-data.txt"),
             "non-library payload excluded: {listing}"
         );
+        assert!(
+            listing.contains("/opt/demo/lib/libopt.so.1"),
+            "library payload outside the top trees carried: {listing}"
+        );
+        assert!(
+            listing.contains("/usr/lib/baselibs-32bit/bin/demo-config"),
+            "bin *-config relocated as stock relocates it: {listing}"
+        );
+        assert!(
+            !listing.contains("kde-config"),
+            "kde-config excluded as stock excludes it: {listing}"
+        );
     }
 
     // Stubbed root tools: record validation and metadata
@@ -2464,6 +2534,7 @@ mod tests {
         stub(
             "rpm",
             "#!/bin/sh\ncase \"$*\" in\n\
+             *filesystem*) printf '%s\\n' /usr /lib /lib64 /usr/lib /usr/lib64 /usr/lib/pkgconfig /usr/lib64/pkgconfig /opt ;;\n\
              *FILENAMES*) cat \"$STUB_FILES\" ;;\n\
              *FILEMODES*) cat \"$STUB_MODES\" ;;\n\
              *'%{NAME}'*) printf %s \"$STUB_NAME\" ;;\n\
@@ -2483,7 +2554,16 @@ mod tests {
         );
         stub(
             "cpio",
-            "#!/bin/sh\ncat >/dev/null\nexit ${STUB_CPIO_EXIT:-0}\n",
+            "#!/bin/sh\ncat >/dev/null\n\
+             awk -F'|' '{ print $2, $1 }' \"$STUB_FILES\" | while read -r mode path; do\n\
+               case \"$path\" in /*) ;; *) continue ;; esac\n\
+               if [ \"$mode\" -ge 16384 ] 2>/dev/null && [ \"$mode\" -lt 24576 ]; then\n\
+                 mkdir -p \".$path\" 2>/dev/null\n\
+               else\n\
+                 mkdir -p \".$(dirname \"$path\")\" 2>/dev/null; : > \".$path\" 2>/dev/null\n\
+               fi\n\
+             done\n\
+             exit ${STUB_CPIO_EXIT:-0}\n",
         );
         stub(
             "rpmbuild",
@@ -2544,13 +2624,15 @@ mod tests {
     #[test]
     fn generation_script_target_type_selects_library_dirs() {
         // Both target types execute their selection branch
-        // against one mixed payload: 64bit retains the lib64
-        // files and directories and excludes every lib entry,
-        // 32bit the mirror. Planning assertions alone never
-        // ran the lib64 filter. Kept payload is %ghost, so no
-        // staged file is needed; a *-config script in the
-        // unselected tree is filtered out before the refusal,
-        // in the selected tree it refuses.
+        // against one mixed payload, judged by the stock
+        // global filter: 32bit drops every lib64 path, 64bit
+        // drops only the top-tree lib library files, so the
+        // lib demo/pkgconfig payload carries under 64bit too.
+        // Parent directories are 0755 root minus filesystem
+        // directories. Kept payload is %ghost, so no staged
+        // file is needed; a *-config script outside the
+        // carried trees drops as stock drops it, inside one
+        // it refuses.
         let mixed = "/lib64|16877||0|root|root\n\
                      /usr/lib64|16877||0|root|root\n\
                      /usr/lib64/demo|16877||0|root|root\n\
@@ -2580,31 +2662,33 @@ mod tests {
                 "demo-64bit",
                 "ppc",
                 "64bit",
-                [
+                vec![
                     "%ghost %attr(777,root,root) /lib64/libdemo.so.1",
                     "%ghost %attr(777,root,root) /usr/lib64/demo/libdemo.so.1.0",
                     "%ghost %attr(644,root,root) /usr/lib64/libdemo.a",
                     "%ghost %attr(644,root,root) /usr/lib64/pkgconfig/demo.pc",
                     "%ghost %attr(777,root,root) /usr/lib64/pkgconfig/libdemo.so",
+                    "%ghost %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
+                    "%ghost %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
+                    "%ghost %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib64/demo",
-                    "%dir %attr(755,root,root) /usr/lib64/pkgconfig",
+                    "%dir %attr(755,root,root) /usr/lib/demo",
                 ],
-                "/usr/lib/demo-config",
+                "/usr/share/demo-config",
             ),
             (
                 "demo-32bit",
                 "x86_64",
                 "32bit",
-                [
+                vec![
                     "%ghost %attr(777,root,root) /lib/libdemo.so.1",
                     "%ghost %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
                     "%ghost %attr(644,root,root) /usr/lib/libdemo.a",
                     "%ghost %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
                     "%ghost %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib/demo",
-                    "%dir %attr(755,root,root) /usr/lib/pkgconfig",
                 ],
-                "/usr/lib64/demo-config",
+                "/usr/share/demo-config",
             ),
         ] {
             let files = format!("{mixed}{config}|33188||0|root|root\n");
@@ -2628,16 +2712,16 @@ mod tests {
                 spec.contains(&format!("BuildArch: {target_arch}\n")),
                 "{target_type}: {spec}"
             );
-            // Exact line set: retained files and directories
-            // with their %ghost/%dir/%attr markers, .pc and
-            // pkgconfig payload included as stock carries
-            // them, and nothing else -- no mirror-tree entry,
-            // bare library directory, data file, or
-            // unselected *-config script.
+            // Exact line set: retained files and parent
+            // directories with their %ghost/%dir/%attr
+            // markers, .pc and pkgconfig payload included as
+            // stock carries them, and nothing else -- no
+            // dropped-tree entry, filesystem directory, data
+            // file, or unselected *-config script.
             let files_list = files_list.expect("generated file list captured");
             let mut lines: Vec<&str> = files_list.lines().collect();
             lines.sort_unstable();
-            let mut expected: Vec<&str> = expected.to_vec();
+            let mut expected: Vec<&str> = expected;
             expected.sort_unstable();
             assert_eq!(lines, expected, "{target_type}: {files_list}");
             // The same *-config script inside the selected
@@ -2853,6 +2937,79 @@ mod tests {
             "{spec}"
         );
         assert!(!spec.contains("\nBuildArch: ppc"), "{spec}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_carries_stock_filter_and_relocates_config() {
+        // Stock global filter (+.*/lib(64|ilp32)?/.*\\.(so.*|o|a|la|pc),
+        // 32bit -/lib64/) carries library payload outside the
+        // top library directories, and the global config rule
+        // relocates *bin*-config scripts (kde-config excluded)
+        // to /usr/lib/baselibs-32bit/bin. Dropping either
+        // silently loses payload stock generates. Parent
+        // directories are stock-shaped: 0755 root, filesystem
+        // directories unowned. A relocated-name collision
+        // refuses instead of stock's silent overwrite.
+        let files = "/usr/lib/libdemo.so.1|33188||0|root|root\n\
+                     /opt/demo/lib/libopt.so.1|33188||0|root|root\n\
+                     /usr/libilp32/libilp.so.1|33188||0|root|root\n\
+                     /opt/demo/lib64/libwrong.so.1|33188||0|root|root\n\
+                     /usr/bin/demo-config|33261||0|root|root\n\
+                     /usr/bin/kde-config|33261||0|root|root\n\
+                     /usr/bin/demo-helper|33261||0|root|root\n";
+        let modes = "33188\n33188\n33188\n33188\n33261\n33261\n33261\n";
+        let (ok, stderr, _spec, files_list) =
+            generation_stub_target(files, modes, &[], "topdir", "demo-32bit", "x86_64", "32bit");
+        assert!(ok, "{stderr}");
+        let files_list = files_list.expect("generated file list captured");
+        let mut lines: Vec<&str> = files_list.lines().collect();
+        lines.sort_unstable();
+        let mut expected = vec![
+            "%attr(644,root,root) /opt/demo/lib/libopt.so.1",
+            "%attr(644,root,root) /usr/lib/libdemo.so.1",
+            "%attr(644,root,root) /usr/libilp32/libilp.so.1",
+            "%attr(755,root,root) /usr/lib/baselibs-32bit/bin/demo-config",
+            "%dir %attr(755,root,root) /opt/demo",
+            "%dir %attr(755,root,root) /opt/demo/lib",
+            "%dir %attr(755,root,root) /usr/lib/baselibs-32bit",
+            "%dir %attr(755,root,root) /usr/lib/baselibs-32bit/bin",
+            "%dir %attr(755,root,root) /usr/libilp32",
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected, "{files_list}");
+        // Config-only generation: stock generates the package
+        // carrying just the relocated script.
+        let (ok, stderr, _spec, files_list) = generation_stub_target(
+            "/usr/bin/demo-config|33261||0|root|root\n",
+            "33261\n",
+            &[],
+            "topdir",
+            "demo-devel-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "config-only: {stderr}");
+        assert!(
+            files_list
+                .as_deref()
+                .is_some_and(|list| list.contains("/usr/lib/baselibs-32bit/bin/demo-config")),
+            "{files_list:?}"
+        );
+        // Two scripts relocating to one name refuse.
+        let (ok, stderr, _spec, _files_list) = generation_stub_target(
+            "/usr/lib/libdemo.so.1|33188||0|root|root\n\
+             /usr/bin/demo-config|33261||0|root|root\n\
+             /opt/demo/bin/demo-config|33261||0|root|root\n",
+            "33188\n33261\n33261\n",
+            &[],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(!ok, "relocated collision accepted");
+        assert!(stderr.contains("demo-config"), "{stderr}");
     }
 
     #[test]

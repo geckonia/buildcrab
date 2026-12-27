@@ -3957,7 +3957,7 @@ grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/buildcrab-baselibs.chang
 grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/baselibs.conf http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-baselibs/baselibs.conf" \
     "$tmp/provision-baselibs.record" \
     || fail_test "baselibs.conf not uploaded"
-grep -qx "targettype 32bit buildcrab-baselibs" \
+grep -qx "targettype 32bit package buildcrab-baselibs" \
     "$tmp/provision-baselibs.record" \
     || fail_test "uploaded baselibs.conf content differs"
 : > "$tmp/provision-hello.record"
@@ -3987,9 +3987,10 @@ grep -q "baselibs.conf" "$tmp/provision-missing.err" \
 # Wrong baselibs.conf content refuses before any upload: a
 # typo in the target or the fixture name names no built
 # package, so both arms could do nothing and agree.
-for wrong_conf in "targettype 32bit buildcrab-baselib" \
-        "targettype 64bit buildcrab-baselibs" \
-        "targettype 32bit buildcrab-baselibs extra" ""; do
+for wrong_conf in "targettype 32bit package buildcrab-baselib" \
+        "targettype 64bit package buildcrab-baselibs" \
+        "targettype 32bit buildcrab-baselibs" \
+        "targettype 32bit package buildcrab-baselibs extra" ""; do
     printf '%s\n' "$wrong_conf" \
         > "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
     : > "$tmp/provision-wrong.record"
@@ -4007,7 +4008,7 @@ done
 # and the read draws from the provisioning budget like
 # every other fixture read.
 if [ "$(id -u)" -ne 0 ]; then
-    printf '%s\n' "targettype 32bit buildcrab-baselibs" \
+    printf '%s\n' "targettype 32bit package buildcrab-baselibs" \
         > "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
     chmod 000 "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
     : > "$tmp/provision-unreadable.record"
@@ -4056,7 +4057,7 @@ done
 mkdir -p "$tmp/flat-harness"
 cp "$HARNESS_DIR/buildcrab-hello.spec" \
     "$HARNESS_DIR/buildcrab-hello.changes" "$tmp/flat-harness/"
-printf '%s\n' "targettype 32bit buildcrab-baselibs" \
+printf '%s\n' "targettype 32bit package buildcrab-baselibs" \
     > "$tmp/flat-harness/baselibs.conf"
 : > "$tmp/provision-stray.record"
 if provision_case buildcrab-hello "$tmp/flat-harness" \

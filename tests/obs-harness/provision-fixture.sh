@@ -816,9 +816,10 @@ check_baselibs_conf() {
     # $1 = base package, $2 = its corpus directory. A
     # baselibs.conf is uploaded exactly for the baselibs
     # fixture, whose generation it drives, and its content
-    # names the expected target and fixture whole: a typo
-    # there names no built package, so both arms could do
-    # nothing and agree. Missing or wrong content there,
+    # names the expected target and fixture whole, in the
+    # prefixed package form stock mkbaselibs collects: the
+    # prefixed bare form is silently dropped by stock, so
+    # both arms could do nothing and agree. Missing or wrong content there,
     # or a stray config beside any other package, refuses
     # before any PUT instead of silently skipping the
     # upload or sending it. The read draws from the
@@ -844,7 +845,7 @@ check_baselibs_conf() {
             echo "could not read baselibs.conf for $1 (exit $conf_rc): $2/baselibs.conf" >&2
             return 1
         fi
-        local expected="targettype 32bit $1"
+        local expected="targettype 32bit package $1"
         if [ "$conf" != "$expected" ]; then
             echo "baselibs.conf for $1 does not name the expected target and fixture ($expected): $2/baselibs.conf" >&2
             return 1

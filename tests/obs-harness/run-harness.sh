@@ -1465,6 +1465,14 @@ PYEOF
             stock_shape_fail "$arm $pkg is not a corpus package"
             ;;
     esac
+    if [ "$pkg" = buildcrab-modulemd ]; then
+        # Exact name, budget-bounded like every stock check:
+        # a baseline omitting _modulemd.yaml is broken, not
+        # an engine difference when the engine publishes it.
+        budget_run_bounded 30 grep -qx '_modulemd.yaml' \
+            "$dir/binaries.txt" \
+            || stock_shape_fail "$arm $pkg binaries lack _modulemd.yaml"
+    fi
     if [ "$pkg" = buildcrab-genbuildreqs ]; then
         # Exact name, budget-bounded like every stock check:
         # a baseline omitting _generated_buildreqs is broken,

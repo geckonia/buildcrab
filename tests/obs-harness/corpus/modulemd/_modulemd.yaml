@@ -1,0 +1,18 @@
+document: modulemd
+version: 2
+data:
+  name: buildcrab-modulemd
+  stream: stable
+  version: 20260101000000
+  context: abc123
+  arch: x86_64
+  summary: Buildcrab modulemd corpus module
+  description: >-
+    Corpus module for the buildcrab OBS harness dual-run.
+  license:
+    module:
+      - MIT
+  components:
+    rpms:
+      buildcrab-modulemd:
+        rationale: Corpus package for the buildcrab OBS harness.

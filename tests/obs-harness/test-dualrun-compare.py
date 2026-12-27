@@ -2711,6 +2711,118 @@ run_case(
     "binary name is not modelled evidence",
     stock_overrides=hello_generated,
 )
+# Modulemd shape: the full-tier case proves the sidecar
+# stamp survived only if each succeeded arm lists
+# _modulemd.yaml carrying the fixture module document
+# with both built NEVRAs. Identical omission, garbage, or
+# a wrong NEVRA release in both arms is a per-arm
+# difference, never parity.
+MODULEMD_TEXT = (
+    "document: modulemd\n"
+    "version: 2\n"
+    "data:\n"
+    "  name: buildcrab-modulemd\n"
+    "  stream: stable\n"
+    "  license:\n"
+    "    module:\n"
+    "      - MIT\n"
+    "    content:\n"
+    "      - MIT\n"
+    "  artifacts:\n"
+    "    rpms:\n"
+    "      - 'buildcrab-modulemd-0:1.0-1.noarch'\n"
+    "      - 'buildcrab-modulemd-0:1.0-1.src'\n"
+)
+modulemd = {
+    "result": result(package="buildcrab-modulemd"),
+    "binaries": [
+        "_buildenv",
+        "_modulemd.yaml",
+        "_statistics",
+        "buildcrab-modulemd-1.0-1.noarch.rpm",
+        "buildcrab-modulemd-1.0-1.src.rpm",
+        "rpmlint.log",
+    ],
+    "log": LOG.replace("buildcrab-hello", "buildcrab-modulemd"),
+    "meta": META.replace("buildcrab-hello", "buildcrab-modulemd"),
+    "payload": PAYLOAD.replace(
+        "buildcrab-hello", "buildcrab-modulemd"
+    ),
+    "other": {"_modulemd.yaml": MODULEMD_TEXT},
+}
+_mod_src = "buildcrab-modulemd-1.0-1.src.rpm"
+modulemd["meta_by_name"] = {
+    _mod_src: modulemd["meta"].replace(
+        "SOURCERPM buildcrab-modulemd-1.0-1.src.rpm",
+        "SOURCERPM (none)",
+    )
+    .replace("PAYLOADCOMPRESSOR zstd", "PAYLOADCOMPRESSOR gzip")
+    .replace("PAYLOADFLAGS 19T0", "PAYLOADFLAGS 9")
+    .replace(
+        "REQUIRES rpmlib(PayloadFilesHavePrefix) 16777226 4.0-1\n", ""
+    )
+    .replace("REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1\n", "")
+}
+modulemd["payload_by_name"] = {
+    _mod_src: modulemd["payload"].replace(
+        "/usr/share/doc/buildcrab-modulemd/README",
+        "buildcrab-modulemd.spec",
+    )
+}
+run_case(
+    "modulemd-identical", modulemd, True,
+    stock_overrides=modulemd,
+)
+modulemd_omitted = {
+    **modulemd,
+    "binaries": [
+        name for name in modulemd["binaries"]
+        if name != "_modulemd.yaml"
+    ],
+}
+run_case(
+    "modulemd-omitted-both", modulemd_omitted, False,
+    "lists no _modulemd.yaml",
+    stock_overrides=modulemd_omitted,
+)
+run_case(
+    "modulemd-omitted-engine", modulemd_omitted, False,
+    "engine succeeded but lists no _modulemd.yaml",
+    stock_overrides=modulemd,
+)
+for name, content in (
+    ("modulemd-garbage-both", "garbage\n"),
+    (
+        "modulemd-wrong-release-both",
+        MODULEMD_TEXT.replace("1.0-1.", "1.0-9.9."),
+    ),
+    (
+        "modulemd-missing-src-nevra-both",
+        MODULEMD_TEXT.replace(
+            "      - 'buildcrab-modulemd-0:1.0-1.src'\n", ""
+        ),
+    ),
+):
+    overrides = {
+        **modulemd,
+        "other": {"_modulemd.yaml": content},
+    }
+    run_case(
+        name, overrides, False,
+        "_modulemd.yaml does not carry the fixture",
+        stock_overrides=overrides,
+    )
+# _modulemd.yaml listed by another corpus package is
+# unmodelled evidence, never digest parity.
+hello_modulemd = {
+    "binaries": BINARIES + ["_modulemd.yaml"],
+    "other": {"_modulemd.yaml": MODULEMD_TEXT},
+}
+run_case(
+    "hello-modulemd-both", hello_modulemd, False,
+    "binary name is not modelled evidence",
+    stock_overrides=hello_modulemd,
+)
 # Python shape: the install scriptlets are the package's
 # defining evidence; identical omission in both succeeded
 # arms diffs per arm, never parity.
@@ -5408,6 +5520,14 @@ try:
          "buildcrab-genbuildreqs", "arch", False),
         ("_generated_buildreqs",
          "buildcrab-genbuildreqs", "flatpak", False),
+        # _modulemd.yaml is modelled only for the modulemd
+        # corpus package, the same way.
+        ("_modulemd.yaml",
+         "buildcrab-modulemd", "rpm", True),
+        ("_modulemd.yaml",
+         "buildcrab-hello", "rpm", False),
+        ("_modulemd.yaml",
+         "buildcrab-modulemd", "deb", False),
         # The other bookkeeping gates are backend-scoped
         # the same way: rpmlint.log and _ccache.tar are
         # rpm evidence, makepkg.conf arch evidence, and

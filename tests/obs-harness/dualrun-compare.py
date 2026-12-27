@@ -102,9 +102,10 @@ source prefix; its meta SOURCERPM naming the listed
 source rpm is the anchor, and %doc/%license log sections
 validate by packaging placement; _buildenv and
 _statistics everywhere;
-rpmlint.log, _ccache.tar, and _generated_buildreqs for
-rpm only, the last only for the genbuildreqs corpus
-package; makepkg.conf for arch; deb source/build
+rpmlint.log, _ccache.tar, _generated_buildreqs, and
+_modulemd.yaml for rpm only, the last two only for
+their corpus packages; makepkg.conf for arch; deb
+source/build
 bookkeeping for deb; otherwise the backend's own format
 artifact naming this package). A
 multibuild flavor identity (package:flavor) names the
@@ -137,8 +138,10 @@ _statistics, and the rpmlint.log the postchecks produce
 -- and the genbuildreqs corpus package must list
 _generated_buildreqs carrying exactly its additional
 generated set (bash >= 1 and coreutils, without the
-unqualified static bash) in each arm, so identical
-omission, garbage, or a lost constraint diffs instead of
+unqualified static bash) in each arm, and the modulemd
+corpus package must list _modulemd.yaml carrying the
+fixture module document with both built NEVRAs, so
+identical omission or garbage diffs instead of
 comparing clean -- and its log must carry the building marker, the
 %prep/%build/%install sections, and Wrote lines for
 exactly the listed rpms; for deb/arch/flatpak/apk its own
@@ -398,6 +401,13 @@ def selected_main_name(package, binaries):
 # unqualified static bash is not additional).
 GENBUILDREQS_PACKAGE = "buildcrab-genbuildreqs"
 GENBUILDREQS_SET = {"bash >= 1", "coreutils"}
+# The modulemd corpus fixture's defining evidence: the
+# stamped module document OTHER/_modulemd.yaml, listed
+# flat as _modulemd.yaml like _generated_buildreqs. A
+# succeeded arm without it, or with a document that does
+# not name the fixture module and both built NEVRAs, is
+# absence however identical the other arm is.
+MODULEMD_PACKAGE = "buildcrab-modulemd"
 # The python corpus fixture's defining evidence: its
 # %post/%preun install scriptlets, as rpm --scripts renders
 # them in the binary rpm's meta. A succeeded arm whose own
@@ -922,6 +932,56 @@ def pem_public_key_shape(content):
         return False
 
 
+def modulemd_problem(text, stamp=None):
+    """Problem with a stamped _modulemd.yaml, or None.
+
+    The fixture document domain, not a YAML evaluator:
+    printable LF text naming the modulemd document, the
+    fixture module and stream, the MIT license, and both
+    built NEVRAs (binary and source) at the arm's
+    verified stamp release, or the plain fixture release
+    where no stamp is verified. Quoting style is the
+    renderer's; the tokens are the evidence. Anything
+    else is shaped garbage, never comparable-clean.
+    """
+    if terminator_problem(text, "_modulemd.yaml") is not None \
+            or not all(
+                printable_line(line)
+                for line in text.split("\n")
+            ):
+        return "_modulemd.yaml is not printable LF text"
+    unquoted = text.replace("'", "").replace('"', "")
+    release = stamp if verified_stamp(stamp, stamp) else "1"
+    tokens = (
+        "document: modulemd",
+        "name: buildcrab-modulemd",
+        "stream: stable",
+        "MIT",
+        f"buildcrab-modulemd-0:1.0-{release}.noarch",
+        f"buildcrab-modulemd-0:1.0-{release}.src",
+    )
+    missing = [token for token in tokens if token not in unquoted]
+    if missing:
+        return (
+            "_modulemd.yaml does not carry the fixture "
+            f"module document: missing {missing!r}"
+        )
+    return None
+
+
+def normalized_modulemd(text, stamp=None):
+    """_modulemd.yaml with the verified stamp normalized.
+
+    Only the NEVRA release slot carrying the arm's
+    verified stamp drops to incarnation; every other
+    byte compares as written, so a rendering difference
+    between stock and engine diffs instead of hiding.
+    """
+    if verified_stamp(stamp, stamp):
+        return text.replace(f"-{stamp}.", "-incarnation.")
+    return text
+
+
 def binary_name_ok(name, package, backend="rpm", listed=None):
     """A modelled binary name for this snapshot package.
 
@@ -949,6 +1009,13 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
         # is unmodelled evidence, never digest parity.
         return backend == "rpm" and \
             source_package(package) == GENBUILDREQS_PACKAGE
+    if name == "_modulemd.yaml":
+        # Modelled only where the fixture-document check
+        # judges its content; listed by any other package
+        # or backend it is unmodelled evidence, never
+        # digest parity.
+        return backend == "rpm" and \
+            source_package(package) == MODULEMD_PACKAGE
     if name == "makepkg.conf":
         return backend == "arch"
     if apk_waived_artifact(name):
@@ -8005,6 +8072,14 @@ def compare(
                             f"{label} binary {raw!r} {problem}"
                         )
                         reported.add(label)
+                elif identity == "_modulemd.yaml":
+                    try:
+                        contents[label] = normalized_modulemd(
+                            read_regular_text(path),
+                            buildenv_by_label[label][1],
+                        )
+                    except (OSError, ValueError):
+                        contents[label] = None
                 elif identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
@@ -8343,6 +8418,30 @@ def compare(
                         f"the additional generated set "
                         f"{sorted(GENBUILDREQS_SET)!r}: {shown!r}"
                     )
+        if source_package(arm_package) == MODULEMD_PACKAGE:
+            if "_modulemd.yaml" not in snap["binaries"]:
+                diffs.append(
+                    f"{label} succeeded but lists no "
+                    f"_modulemd.yaml: {snap['binaries']!r}"
+                )
+            else:
+                try:
+                    modulemd = read_regular_text_bounded(
+                        snap["dir"] / "files" / "_modulemd.yaml",
+                        65536,
+                    )
+                except (OSError, ValueError):
+                    modulemd = None
+                problem = (
+                    modulemd_problem(
+                        modulemd,
+                        buildenv_by_label[label][1],
+                    )
+                    if modulemd is not None
+                    else "_modulemd.yaml is unreadable"
+                )
+                if problem is not None:
+                    diffs.append(f"{label} {problem}")
         if source_package(arm_package) == PYTHON_PACKAGE:
             for name in own_binary:
                 try:

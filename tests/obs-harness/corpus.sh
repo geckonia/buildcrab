@@ -17,7 +17,8 @@
 #
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
-# multibuild flavor and genbuildreqs; deb: debtransform
+# multibuild flavor, genbuildreqs, and modulemd; deb:
+# debtransform
 # diff/quilt/archive shapes).
 # Real dual-runs pinned real source packages per claimed
 # entry: the synthetic corpus cannot cover real recipe
@@ -107,6 +108,7 @@ tier_packages() {
                 buildcrab-failing
                 buildcrab-unresolvable
                 buildcrab-genbuildreqs
+                buildcrab-modulemd
             )
             ;;
         rpm:real)
@@ -282,6 +284,10 @@ package_files() {
                     jq)
                         FILES=(jq.spec jq-1.8.2.tar.gz)
                         ;;
+                    buildcrab-modulemd)
+                        FILES=(buildcrab-modulemd.spec \
+                            _modulemd.yaml)
+                        ;;
                     *)
                         FILES=("$base.spec")
                         ;;
@@ -402,7 +408,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

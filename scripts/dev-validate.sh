@@ -12,7 +12,7 @@ run python3 tests/obs-harness/test-dualrun-compare.py &
 a=$!
 run python3 tests/obs-harness/test-snapshot-extract.py &
 b=$!
-run bash -c 'set -e; . tests/obs-harness/corpus.sh; for b in rpm deb arch flatpak apk; do tier_packages "$b" smoke; [ "${#PACKAGES[@]}" -eq 3 ]; validate_fixture_identity "$b" tumbleweed >/dev/null; done; tier_packages rpm full; [ "${#PACKAGES[@]}" -eq 5 ]' &
+run bash -c 'set -e; . tests/obs-harness/corpus.sh; for b in rpm deb arch flatpak apk; do tier_packages "$b" smoke; [ "${#PACKAGES[@]}" -eq 3 ]; validate_fixture_identity "$b" tumbleweed >/dev/null; done; tier_packages rpm full; [ "${#PACKAGES[@]}" -eq 6 ]' &
 c=$!
 rc=0
 for pid in $a $b $c; do wait "$pid" || rc=1; done

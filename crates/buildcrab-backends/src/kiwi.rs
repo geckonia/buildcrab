@@ -6,9 +6,12 @@
 //! matching build-type package sets as dependencies,
 //! `delete`/`uninstall` sets as removals that are not
 //! dependencies, and `arch` filters on `preferences`
-//! blocks and `package` entries judged against the host
-//! arch. Description, certificates, users, drivers, and
-//! strip sections delegate to kiwi-ng over the staged
+//! blocks and `package` entries judged against the
+//! target arch, as stock `Build::Kiwi` judges package
+//! filters against the wanted platform and the plan
+//! pins that arch for `kiwi-ng --target-arch`.
+//! Description, certificates, users, drivers, and strip
+//! sections delegate to kiwi-ng over the staged
 //! description. Product type, repository and instsource
 //! elements, profiles anywhere, containerconfig,
 //! derived containers, include (the included description
@@ -73,21 +76,21 @@ enum PackageEntry {
     Other(String),
 }
 
-fn arch_applies(filter: Option<&str>, host_arch: &str) -> Result<bool, BackendError> {
+fn arch_applies(filter: Option<&str>, target_arch: &str) -> Result<bool, BackendError> {
     match filter {
         None => Ok(true),
         Some(list) => {
             let mut applies = false;
             for arch in list.split(',') {
                 validate_bare_name("kiwi arch filter", arch)?;
-                applies |= arch == host_arch;
+                applies |= arch == target_arch;
             }
             Ok(applies)
         }
     }
 }
 
-fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
+fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError> {
     let document = roxmltree::Document::parse(text)
         .map_err(|error| BackendError::InvalidRecipe(format!("kiwi XML: {error}")))?;
     let root = document.root_element();
@@ -131,7 +134,7 @@ fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
             "preferences" => {
-                if !arch_applies(child.attribute("arch"), host_arch)? {
+                if !arch_applies(child.attribute("arch"), target_arch)? {
                     continue;
                 }
                 for pref in child.children().filter(|node| node.is_element()) {
@@ -186,7 +189,7 @@ fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
                     })?;
                     validate_bare_name("kiwi package name", package_name)?;
                     let arch = package.attribute("arch");
-                    arch_applies(arch, host_arch)?;
+                    arch_applies(arch, target_arch)?;
                     entries.push(PackageEntry::Package {
                         name: package_name.to_owned(),
                         arch: arch.map(str::to_owned),
@@ -263,7 +266,7 @@ fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
                 }
                 PackageEntry::Package { name, arch } => {
                     if installs
-                        && arch_applies(arch.as_deref(), host_arch)?
+                        && arch_applies(arch.as_deref(), target_arch)?
                         && !packages.iter().any(|seen: &String| seen == name)
                     {
                         packages.push(name.clone());
@@ -275,7 +278,7 @@ fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
     if packages.is_empty() {
         return Err(BackendError::InvalidRecipe(
             "kiwi recipe declares no modelled install packages for the \
-             chosen type and host arch"
+             chosen type and target arch"
                 .into(),
         ));
     }
@@ -284,13 +287,6 @@ fn parse_kiwi(text: &str, host_arch: &str) -> Result<KiwiRecipe, BackendError> {
         image_type,
         packages,
     })
-}
-
-fn host_arch(request: &BuildRequest) -> &str {
-    request
-        .metadata()
-        .host_arch()
-        .unwrap_or_else(|| request.arch())
 }
 
 fn declaration(request: &BuildRequest, recipe: &KiwiRecipe) -> Declaration {
@@ -352,7 +348,7 @@ impl RecipeBackend for KiwiBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         recipe_inside_sources(request)?;
-        let recipe = parse_kiwi(&read_recipe(request)?, host_arch(request))?;
+        let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         Ok(declaration(request, &recipe))
     }
 
@@ -367,7 +363,7 @@ impl RecipeBackend for KiwiBackend {
         validate_image_plan(request, "kiwi")?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
-        let recipe = parse_kiwi(&read_recipe(request)?, host_arch(request))?;
+        let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         let other = request.root_layout().other().to_owned();
         let target_dir = other.join("kiwi");
         // kiwi-ng builds the image from the staged
@@ -427,6 +423,15 @@ mod tests {
 "#;
 
     fn request_with(text: &str) -> (PathBuf, BuildRequest) {
+        request_with_arch(text, "x86_64", None)
+    }
+
+    fn request_with_arch(
+        text: &str,
+        arch: &str,
+        host_arch: Option<&str>,
+    ) -> (PathBuf, BuildRequest) {
+        use buildcrab_core::contract::BuildMetadata;
         let dir = std::env::temp_dir().join(format!(
             "buildcrab-kiwi-{}-{:?}",
             std::process::id(),
@@ -435,9 +440,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("image.kiwi"), text).unwrap();
-        let request =
-            super::super::test_request("image.kiwi", dir.clone(), "x86_64", "openSUSE:Factory");
+        let mut request =
+            super::super::test_request("image.kiwi", dir.clone(), arch, "openSUSE:Factory");
+        if let Some(host_arch) = host_arch {
+            request =
+                request.with_metadata(BuildMetadata::default().with_host_arch(host_arch).unwrap());
+        }
         (dir, request)
+    }
+
+    fn deps_of_arch(text: &str, arch: &str, host_arch: Option<&str>) -> Vec<String> {
+        let (_dir, request) = request_with_arch(text, arch, host_arch);
+        KiwiBackend::new()
+            .declare(&request)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect()
     }
 
     #[test]
@@ -577,6 +597,63 @@ mod tests {
                 .any(|arg| arg.contains("oem")),
             "primary type is the planned type"
         );
+    }
+
+    #[test]
+    fn cross_arch_filters_judge_the_target_not_the_host() {
+        // Host x86_64, target aarch64 (a modelled cross
+        // pair): the aarch64 preferences block and package
+        // apply, the x86_64 ones do not, matching the
+        // --target-arch the plan pins for kiwi-ng.
+        let text = r#"<?xml version="1.0"?>
+<image name="buildcrab-kiwi" schemaversion="7.4">
+  <preferences arch="x86_64">
+    <type image="iso" filesystem="ext4"/>
+  </preferences>
+  <preferences arch="aarch64">
+    <type image="oem" filesystem="ext4"/>
+  </preferences>
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+  <packages type="image">
+    <package name="bash"/>
+    <package name="grub2-x86_64-efi" arch="x86_64"/>
+    <package name="grub2-arm64-efi" arch="aarch64"/>
+  </packages>
+</image>
+"#;
+        let (dir, request) = request_with_arch(text, "aarch64", Some("x86_64"));
+        let backend = KiwiBackend::new();
+        backend.validate_init(&request).unwrap();
+        let deps: Vec<String> = backend
+            .declare(&request)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect();
+        assert_eq!(deps, ["filesystem", "bash", "grub2-arm64-efi"]);
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args: Vec<String> = plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(
+            args.windows(2).any(|pair| pair == ["--type", "oem"]),
+            "planned type is the target-arch type: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--target-arch", "aarch64"]),
+            "plan pins the target arch: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -587,13 +587,16 @@ BACKEND_AUX_PROJECTS = {
 # backend/variant pair selects the corpus project
 # identity, nothing else. Keyed by pair, not variant
 # alone: factory-aarch64 is the rpm project for rpm
-# and the kiwi project for kiwi. A pair absent here
-# keeps the backend project.
+# and the kiwi project for kiwi and the preinstallimage
+# project for preinstallimage. A pair absent here keeps
+# the backend project.
 FIXTURE_PROJECTS = {
     ("rpm", "leap"): "buildcrab:stage2-rpm-leap",
     ("rpm", "factory-aarch64"): "buildcrab:stage2-rpm-aarch64",
     ("rpm", "factory-i586"): "buildcrab:stage2-rpm-i586",
     ("kiwi", "factory-aarch64"): "buildcrab:stage2-kiwi-aarch64",
+    ("preinstallimage", "factory-aarch64"):
+        "buildcrab:stage2-preinstallimage-aarch64",
 }
 # Variant auxiliary projects (corpus.sh
 # fixture_aux_project): a pair absent here keeps the
@@ -619,15 +622,15 @@ FIXTURE_VARIANTS = {
         "arches": None,
     },
     # The rpm Leap 16.0 claim and the Factory aarch64
-    # legs (rpm claimed, kiwi unclaimed prep): each
-    # fixed to its arch.
+    # legs (rpm claimed, kiwi and preinstallimage
+    # unclaimed prep): each fixed to its arch.
     "leap": {
         "backends": frozenset({"rpm"}),
         "default_arch": "x86_64",
         "arches": frozenset({"x86_64"}),
     },
     "factory-aarch64": {
-        "backends": frozenset({"rpm", "kiwi"}),
+        "backends": frozenset({"rpm", "kiwi", "preinstallimage"}),
         "default_arch": "aarch64",
         "arches": frozenset({"aarch64"}),
     },

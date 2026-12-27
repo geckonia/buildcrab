@@ -82,6 +82,11 @@ native aarch64 host). Kiwi dual-runs on `tumbleweed`
 scheduler start) the same way, each leg with its own
 main and auxiliary project and repository identity;
 a foreign arch on either kiwi leg refuses by name.
+Preinstallimage dual-runs on `tumbleweed` (x86_64) and
+`factory-aarch64` (aarch64, detached scheduler start)
+the same way, each leg with its own project and
+repository identity; a foreign arch on either
+preinstallimage leg refuses by name.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, and preinstallimage (kiwi and preinstallimage
@@ -101,7 +106,9 @@ into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and
 `buildcrab:stage2-rpm-aarch64` for the other rpm variants,
 `buildcrab:stage2-kiwi-aarch64` for the kiwi aarch64 leg,
-`buildcrab:stage2-<backend>` for the rest)
+`buildcrab:stage2-preinstallimage-aarch64` for the
+preinstallimage aarch64 leg, `buildcrab:stage2-<backend>`
+for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
 upload files are single-sourced in `corpus.sh`. Apk on
@@ -144,19 +151,23 @@ factory-aarch64 leg is the same shape as
 `buildcrab:stage2-kiwi-tw-aarch64`, whose download
 element carries the aarch64 ports Tumbleweed repository,
 so neither leg reuses the other's identity or evidence;
-preinstallimage is one rpm-shaped project
-(`buildcrab:stage2-preinstallimage`) whose repository
-carries the Tumbleweed download element under the
-maintained Tumbleweed config, because stock finds a
-single-file `_preinstallimage` package in a Tumbleweed
-project and derives the build type from the recipe
-name. The corpus kiwi recipes carry a
-repository element whose source is `obsrepositories:/`:
-the scheduler builds the kiwi image pool from the recipe
-repository elements, expanding that pseudo-url to the
-project search path, so without it the pool is empty and
-every image package is unresolvable however the path and
-download-on-demand pool are provisioned. The arch project config carries the
+preinstallimage is one rpm-shaped project per leg
+(`buildcrab:stage2-preinstallimage`, and
+`buildcrab:stage2-preinstallimage-aarch64` for the
+factory-aarch64 leg, whose download element carries the
+aarch64 ports Tumbleweed repository) whose repository
+carries the download element under the maintained
+Tumbleweed config, because stock finds a single-file
+`_preinstallimage` package in a Tumbleweed project and
+derives the build type from the recipe name, so neither
+leg reuses the other's identity or evidence. The corpus
+kiwi recipes carry a repository element whose source is
+`obsrepositories:/`: the scheduler builds the kiwi image
+pool from the recipe repository elements, expanding that
+pseudo-url to the project search path, so without it the
+pool is empty and every image package is unresolvable
+however the path and download-on-demand pool are
+provisioned. The arch project config carries the
 `Release: <CI_CNT>.<B_CNT>` template: the engine stamps
 pkgrel with the scheduler incarnation while stock leaves
 the recipe pkgrel (openSUSE/obs-build#984), a named waived

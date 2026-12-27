@@ -550,7 +550,7 @@ impl SbomInvocation {
             ("arch", &self.arch),
             ("archive", &self.archive),
         ] {
-            if value.is_empty() || value.chars().any(|c| c.is_control()) {
+            if value.is_empty() || value.starts_with('-') || value.chars().any(|c| c.is_control()) {
                 return Err(refuse(format!(
                     "docker sbom {what} is not a modelled value; refusing"
                 )));
@@ -985,6 +985,9 @@ mod tests {
                 .any(|arg| arg.starts_with("--vcs") || arg == "--no-files-generation")
         );
         bare.dist.clear();
+        assert!(bare.argv().is_err());
+        bare.dist = "factory".into();
+        bare.vcs = Some(String::new());
         assert!(bare.argv().is_err());
     }
 }

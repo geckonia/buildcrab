@@ -248,15 +248,18 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
     let mut milestone = None;
     let mut sbom_no_files_generation = false;
     for raw_line in text.lines() {
-        // Stock judges this directive by exact line
-        // (`^#!SbomNoFilesGeneration\s*$`): leading
-        // whitespace, a space after `#!`, or a trailing
-        // colon is a line stock ignores, so it must not
-        // set the flag here either. Judge the raw line
-        // before the trim every other directive gets.
+        // Stock strips leading whitespace, then judges
+        // this directive by exact line
+        // (`^#!SbomNoFilesGeneration\s*$`, byte `\s`):
+        // a space after `#!` or a trailing colon is a
+        // line stock ignores, so it must not set the
+        // flag here either. Judge the raw line before
+        // the trim every other directive gets, with the
+        // stock ASCII whitespace set at both ends.
         if raw_line
+            .trim_start_matches(|c: char| c.is_ascii_whitespace())
             .strip_prefix("#!SbomNoFilesGeneration")
-            .is_some_and(|rest| rest.chars().all(|c| c.is_whitespace()))
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_whitespace()))
         {
             sbom_no_files_generation = true;
             continue;

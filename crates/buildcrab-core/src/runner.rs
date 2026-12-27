@@ -3199,21 +3199,33 @@ fn container_run(
 impl ContainerRun {
     /// Remove the container (`rm -f`), bounded: a hung engine
     /// client is killed after the drain grace.
-    fn remove(&self) {
+    fn remove(&self, wait_for_cidfile: bool) {
         // The runtime may not have written the cidfile yet when
         // a short timeout fires under load; wait bounded for it
         // before falling back to a guessed name, or cleanup
         // targets the wrong container (or none) while the real
         // one is created behind it.
-        let deadline = std::time::Instant::now() + PIPE_DRAIN_GRACE * 4;
+        let deadline = std::time::Instant::now()
+            + if wait_for_cidfile {
+                PIPE_DRAIN_GRACE * 4
+            } else {
+                std::time::Duration::ZERO
+            };
+        let mut previous: Option<String> = None;
         let id = loop {
             let id = std::fs::read_to_string(&self.cidfile)
                 .ok()
                 .map(|contents| contents.trim().to_owned())
                 .filter(|contents| !contents.is_empty());
-            if id.is_some() || std::time::Instant::now() >= deadline {
+            // A stable repeat read guards against accepting a
+            // partially written id.
+            if id.is_some() && (!wait_for_cidfile || id == previous) {
+                break id;
+            }
+            if std::time::Instant::now() >= deadline {
                 break id.or_else(|| self.fallback_name.clone());
             }
+            previous = id;
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         let Some(name) = id else {
@@ -3390,7 +3402,7 @@ impl ProcessExecutor for SystemExecutor {
                         // the container running; remove it, then
                         // kill the client process group.
                         if let Some(container) = &container {
-                            container.remove();
+                            container.remove(true);
                         }
                         kill_process_group(pid);
                         let _ = child.kill();
@@ -3413,7 +3425,7 @@ impl ProcessExecutor for SystemExecutor {
                     // container, kill the group, and reap before
                     // reporting, never leaving either running.
                     if let Some(container) = &container {
-                        container.remove();
+                        container.remove(true);
                     }
                     kill_process_group(pid);
                     let _ = child.kill();
@@ -3429,7 +3441,7 @@ impl ProcessExecutor for SystemExecutor {
         // abandoned rather than hanging on read_to_end.
         if !collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE) {
             if let Some(container) = &container {
-                container.remove();
+                container.remove(false);
             }
             kill_process_group(pid);
             collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE);

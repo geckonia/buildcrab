@@ -297,7 +297,7 @@ jobs:
             timeout 10 docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
           done
           . tests/obs-harness/corpus.sh
-          for proj in "$(fixture_project "${{ matrix.backend }}" "${{ matrix.variant }}")" "$(backend_aux_project "${{ matrix.backend }}")"; do
+          for proj in "$(fixture_project "${{ matrix.backend }}" "${{ matrix.variant }}")" "$(fixture_aux_project "${{ matrix.backend }}" "${{ matrix.variant }}")"; do
             [ -n "$proj" ] || continue
             curl --connect-timeout 5 --max-time 10 -sS -u Admin:opensuse "http://127.0.0.1:3000/build/$proj/_result" || true
             echo

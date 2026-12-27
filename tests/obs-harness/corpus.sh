@@ -601,8 +601,9 @@ fixture_variant_status() {
 
 # fixture_project <backend> <variant>: the OBS project the
 # corpus builds in. The default variant keeps the backend
-# project; rpm variants get their own project so a Leap or
-# aarch64 run never reuses the Tumbleweed x86_64 evidence.
+# project; non-default variants get their own project so a
+# Leap or aarch64 run never reuses the Tumbleweed x86_64
+# evidence.
 fixture_project() {
     [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
     case "$1:$2" in

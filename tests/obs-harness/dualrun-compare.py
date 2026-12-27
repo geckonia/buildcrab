@@ -488,7 +488,7 @@ FLATPAK_APP_IDS = {
 # buildtype, OBS project, and auxiliary path project (""
 # where the closure is single-source). Single-sourced in
 # corpus.sh (backend_recipe/backend_project/
-# backend_aux_project, which provision-fixture.sh reads);
+# fixture_aux_project, which provision-fixture.sh reads);
 # this copy is drift-checked against it in test-shims.sh.
 # Claiming a backend adds its row here.
 BACKEND_DESCRIPTORS = {

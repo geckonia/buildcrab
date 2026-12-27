@@ -523,10 +523,10 @@ BACKEND_DESCRIPTORS = {
         "aux_project": "buildcrab:stage2-flatpak-runtime",
     },
     # Unclaimed prep evidence: kiwi image artifacts
-    # carry no modelled format suffix, so they compare
-    # by content digest and any arm difference reports;
-    # no normalization is invented before a clean
-    # dual-run observes the stock shape.
+    # carry the modelled stock suffix set
+    # (parse_kiwi_artifact_name) and compare by content
+    # digest; the -Build<release> stamp drops only when
+    # it is the arm's verified _buildenv release.
     "kiwi": {
         "recipe": "{package}.kiwi",
         "buildtype": "kiwi",
@@ -1073,6 +1073,120 @@ def normalized_modulemd(text, stamp=None):
     return text
 
 
+# The modelled kiwi artifact shape, from stock
+# build-recipe-kiwi: the image output name is
+# <image>.<arch>-<version>[-Build<release>] and the
+# collected artifacts are the primary image suffixes,
+# the -vmx/-raw/-xen/-pxe/-<imgtype> tar bundles, the
+# .sha256 sidecar beside a primary/bundle, and the
+# bundle meta: modern kiwi-ng result bundle
+# .channel/.packages/.verified/.milestone, or the
+# legacy bundler -<imgtype> meta fallback.
+# Anything else is unmodelled evidence and diffs by
+# name, never digest parity. Stock writes no Wrote
+# marker for kiwi, so none is modelled; the log
+# judges by the started/building/finished markers.
+KIWI_IMAGE_TYPES = ("oem", "iso", "kis", "pxe", "docker", "oci")
+KIWI_PRIMARY_SUFFIXES = (
+    ".install.iso", ".raw.install.raw.xz",
+    ".raw.install.raw.bz2", ".raw.install.raw",
+    ".docker.tar", ".oci.tar", ".raw.xz", ".raw.bz2",
+    ".qcow2.xz",
+    ".iso", ".qcow2", ".raw", ".ovf", ".ova", ".tar",
+    ".vhdfixed", ".vhd", ".vmdk", ".tbz",
+)
+KIWI_BUNDLE_SUFFIXES = (
+    "-vmx-box.tar.bz2", "-vmx.tar.bz2", "-vmx.raw.xz",
+    "-vmx.raw.bz2", "-vmx.raw", "-raw.tar.bz2",
+    "-xen.tar.bz2", "-pxe.tar.bz2",
+) + tuple(f"-{imgtype}.tar.bz2" for imgtype in KIWI_IMAGE_TYPES)
+# Modern kiwi-ng result bundle meta carries no imgtype:
+# <image>.<arch>-<version>-Build<release>.packages and
+# siblings. The legacy bundler fallback writes
+# -<imgtype>.channel/.packages/.verified instead; both
+# shapes are modelled, neither normalizes into the other.
+KIWI_META_SUFFIXES = tuple(
+    f"-{imgtype}.{kind}"
+    for imgtype in KIWI_IMAGE_TYPES
+    for kind in ("channel", "packages", "verified")
+) + (
+    ".docker.containerinfo", ".oci.containerinfo",
+    ".channel", ".packages", ".verified", ".milestone",
+)
+
+
+def parse_kiwi_artifact_name(name, package=None):
+    """(kind, base, arch, version, release, tail) or None.
+
+    Kind is primary, bundle, sidecar (.sha256 beside a
+    primary/bundle), or meta (OTHER channel/packages/
+    verified). The base is the recipe image name, the
+    package name for the corpus; a foreign base, an
+    unmodelled arch/version, a second -Build stamp, or
+    an unmodelled tail does not parse.
+    """
+    if not name or "/" in name:
+        return None
+    kind = None
+    tail = None
+    stem = name
+    if name.endswith(".sha256"):
+        stem = name[: -len(".sha256")]
+        kind = "sidecar"
+    for suffix in KIWI_META_SUFFIXES:
+        if stem.endswith(suffix):
+            if kind is not None:
+                return None
+            kind, tail = "meta", suffix
+            break
+    if tail is None:
+        for suffix in KIWI_BUNDLE_SUFFIXES:
+            if stem.endswith(suffix):
+                tail = suffix
+                kind = kind or "bundle"
+                break
+    if tail is None:
+        for suffix in KIWI_PRIMARY_SUFFIXES:
+            if stem.endswith(suffix):
+                tail = suffix
+                kind = kind or "primary"
+                break
+    if tail is None:
+        return None
+    head = stem[: -len(tail)]
+    release = None
+    if "-Build" in head:
+        head, _sep, release = head.rpartition("-Build")
+        if not version_ok(release) or "-Build" in head:
+            return None
+    base_arch, sep, version = head.rpartition("-")
+    if not sep or not version_ok(version):
+        return None
+    base, dot, arch = base_arch.rpartition(".")
+    if not dot or arch not in ARCHES or arch in ("src", "noarch"):
+        return None
+    if not PACKAGE_RE.fullmatch(base):
+        return None
+    if package is not None and base != source_package(package):
+        return None
+    return kind, base, arch, version, release, tail
+
+
+def normalized_kiwi_name(name, stamp=None):
+    """Kiwi artifact name with the verified stamp dropped.
+
+    Only a -Build<release> equal to the arm's verified
+    _buildenv release drops; an unverified or wrong
+    stamp keeps the exact name and diffs.
+    """
+    parsed = parse_kiwi_artifact_name(name)
+    if parsed is None or not verified_stamp(parsed[4], stamp):
+        return name
+    _kind, base, arch, version, _release, tail = parsed
+    sidecar = ".sha256" if name.endswith(".sha256") else ""
+    return f"{base}.{arch}-{version}-incarnation{tail}{sidecar}"
+
+
 def binary_name_ok(name, package, backend="rpm", listed=None):
     """A modelled binary name for this snapshot package.
 
@@ -1124,18 +1238,10 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
     if not package or "/" in name:
         return False
     if backend == "kiwi":
-        # No modelled kiwi artifact suffix set yet: an
-        # own-image name (the recipe image name is the
-        # package name) with a sane suffix is evidence
-        # judged by content digest; a foreign name is
-        # unmodelled, never digest parity.
-        base = source_package(package)
-        return (
-            (name.startswith(f"{base}.")
-             or name.startswith(f"{base}-"))
-            and re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) is not None
-        )
+        # Only the modelled stock artifact shape for
+        # this package's own image; a foreign or
+        # unmodelled name diffs, never digest parity.
+        return parse_kiwi_artifact_name(name, package) is not None
     if backend == "preinstallimage":
         # The exact stock artifact names only: the info
         # file and the host-compressed tar. Any other
@@ -1499,6 +1605,8 @@ def normalized_binary_name(name, stamp=None, package=None):
         return normalized_rpm_name(name, stamp)
     if fmt == "apk":
         return name
+    if parse_kiwi_artifact_name(name, package) is not None:
+        return normalized_kiwi_name(name, stamp)
     return normalized_deb_name(name, stamp, package)
 
 
@@ -1541,6 +1649,9 @@ def stamped_artifacts(binaries):
                 parts = _deb_version_parts(parsed["version"])
                 if parts is not None:
                     rows.append((name, parts[0], parts[1], False))
+        elif parse_kiwi_artifact_name(name) is not None:
+            parsed = parse_kiwi_artifact_name(name)
+            rows.append((name, parsed[3], parsed[4], False))
         else:
             # Deb bookkeeping carries the same stamp slot
             # (orig excepted: upstream version, no stamp),
@@ -2421,6 +2532,7 @@ def buildenv_problems_and_stamp(snap, expected):
             row for row in rows
             if binary_format(row[0]) != "deb"
             and parse_deb_bookkeeping_name(row[0]) is None
+            and parse_kiwi_artifact_name(row[0]) is None
         ]
         if counter is not None and "versrel" in values \
                 and versrel_rows:
@@ -8861,6 +8973,14 @@ def compare(
                             f"{label} binary {raw!r} {problem}"
                         )
                         reported.add(label)
+                elif not identity.endswith(".sha256") and \
+                        parse_kiwi_artifact_name(
+                            raw, package) is not None:
+                    # Kiwi primary/bundle/meta evidence is
+                    # the artifact bytes themselves; a
+                    # bundle tar is never judged as a
+                    # regenerated source tarball.
+                    contents[label] = file_digest(path)
                 elif SOURCE_TARBALL_RE.search(identity):
                     # Regenerated source tarball: payload rows
                     # within the evidence bounds, or the
@@ -8881,6 +9001,27 @@ def compare(
                         )
                     except (OSError, ValueError):
                         contents[label] = None
+                elif identity.endswith(".sha256") and \
+                        parse_kiwi_artifact_name(
+                            raw, package) is not None:
+                    # Sidecar text is "<digest>  <name>";
+                    # only the verified stamp in the name
+                    # normalizes, the digest compares
+                    # exact (and is pinned to the primary
+                    # per arm in the presence check).
+                    try:
+                        text = read_regular_text(path)
+                    except (OSError, ValueError):
+                        text = None
+                    match = re.fullmatch(
+                        r"([0-9a-f]{64})  ([^\n]+)\n",
+                        text or "")
+                    contents[label] = (
+                        (match.group(1), normalized_kiwi_name(
+                            match.group(2),
+                            buildenv_by_label[label][1]))
+                        if match is not None else text
+                    )
                 elif identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
@@ -9025,8 +9166,9 @@ def compare(
     # both arms: matching stage markers and status alone let an
     # unrelated failure in the same section look equivalent.
     # Kiwi carries no modelled deliberate-failure
-    # marker (kiwi-ng failure text is leg evidence);
-    # its failing shape judges by result and markers.
+    # marker: stock kiwi-ng failure text is not a
+    # stable marker, so its failing shape judges by
+    # result and the started/failed markers.
     if (source_package(package) == "buildcrab-failing"
             and backend != "kiwi"):
         for label, snap in (("stock", stock), ("engine", engine)):
@@ -9046,6 +9188,48 @@ def compare(
             diffs.append(f"{label} succeeded but log lacks finished marker")
         if code == "failed" and "failed" not in markers:
             diffs.append(f"{label} failed but log lacks failed marker")
+    # Kiwi sidecar pairing, per arm whatever the
+    # result (the presence checks below are
+    # success-only; broken sidecar evidence is not).
+    if backend == "kiwi":
+        for label, snap in (("stock", stock),
+                            ("engine", engine)):
+            arm_package = (
+                snap["result"].get("package") or package)
+            # A .sha256 sidecar must sit beside its
+            # listed primary/bundle and carry that
+            # file's digest; an orphan or mismatched
+            # sidecar is broken evidence in either arm,
+            # whatever the result: a failed arm listing
+            # one is judged the same as a succeeded arm.
+            for name in snap["binaries"]:
+                parsed = parse_kiwi_artifact_name(
+                    name, arm_package)
+                if parsed is None or parsed[0] != "sidecar":
+                    continue
+                primary = name[: -len(".sha256")]
+                if primary not in snap["binaries"]:
+                    diffs.append(
+                        f"{label} kiwi sidecar {name!r} lists "
+                        f"no primary {primary!r}"
+                    )
+                    continue
+                try:
+                    text = read_regular_text(
+                        snap["dir"] / "files" / name)
+                except (OSError, ValueError):
+                    continue
+                match = re.fullmatch(
+                    r"([0-9a-f]{64})  ([^\n]+)\n", text)
+                digest = file_digest(
+                    snap["dir"] / "files" / primary)
+                if match is None or match.group(2) != primary \
+                        or digest is None \
+                        or match.group(1) != digest:
+                    diffs.append(
+                        f"{label} kiwi sidecar {name!r} does "
+                        f"not carry the digest of {primary!r}"
+                    )
     # Presence on the success shape, per arm: succeeded means
     # all required evidence for the backend is listed -- on
     # rpm the package's own binary rpm, its own source rpm,
@@ -9065,14 +9249,16 @@ def compare(
             continue
         arm_package = snap["result"].get("package") or package
         if backend == "kiwi":
-            # No modelled kiwi artifact suffix or wrote
-            # marker yet: succeeded means the
-            # bookkeeping pair plus at least one image
-            # artifact binary; exact names and digests
-            # compare cross-arm above.
+            # Succeeded means the bookkeeping pair plus
+            # at least one primary image artifact in the
+            # modelled stock shape; a sidecar/meta-only
+            # list is absence, never parity. Stock kiwi
+            # writes no Wrote marker, so none is judged.
             artifacts = [
                 name for name in snap["binaries"]
-                if name not in ("_buildenv", "_statistics")
+                if (parse_kiwi_artifact_name(
+                        name, arm_package) or (None,))[0]
+                == "primary"
             ]
             if not artifacts:
                 diffs.append(
@@ -9080,6 +9266,28 @@ def compare(
                     f"image artifact of {arm_package!r}: "
                     f"{snap['binaries']!r}"
                 )
+            # The primary anchors to this cell: its arch
+            # is the fixture arch and, beside an
+            # incarnation _buildenv release, it carries
+            # the -Build stamp; identical wrong-cell
+            # arms are not parity.
+            for name in snap["binaries"]:
+                parsed = parse_kiwi_artifact_name(
+                    name, arm_package)
+                if parsed is None:
+                    continue
+                if parsed[2] != arch:
+                    diffs.append(
+                        f"{label} kiwi artifact {name!r} "
+                        f"arch is not the cell arch {arch!r}"
+                    )
+                stamp = buildenv_by_label[label][1]
+                if stamp is not None and parsed[4] is None:
+                    diffs.append(
+                        f"{label} kiwi artifact {name!r} "
+                        f"lacks the -Build stamp beside "
+                        f"release {stamp!r}"
+                    )
             for required in ("_buildenv", "_statistics"):
                 if required not in snap["binaries"]:
                     diffs.append(

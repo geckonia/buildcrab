@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<image name="buildcrab-hello" schemaversion="7.4">
+  <description type="system">
+    <author>buildcrab corpus</author>
+    <contact>buildcrab@example.invalid</contact>
+    <specification>buildcrab kiwi corpus hello image</specification>
+  </description>
+  <preferences>
+    <version>1.0.0</version>
+    <packagemanager>zypper</packagemanager>
+    <type image="oem" filesystem="ext4"/>
+  </preferences>
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+  <packages type="image">
+    <package name="bash"/>
+    <package name="kernel-default"/>
+    <package name="shim"/>
+    <package name="grub2-x86_64-efi" arch="x86_64"/>
+    <package name="grub2-arm64-efi" arch="aarch64"/>
+  </packages>
+</image>

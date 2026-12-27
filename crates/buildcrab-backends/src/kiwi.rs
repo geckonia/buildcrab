@@ -711,6 +711,53 @@ mod tests {
     }
 
     #[test]
+    fn corpus_fixtures_declare_modelled_shapes() {
+        // The dual-run corpus fixtures stay modelled shapes
+        // the backend declares; the harness leg and any
+        // claim wait for a clean dual-run report.
+        let hello = include_str!(
+            "../../../tests/obs-harness/corpus/kiwi/buildcrab-hello/buildcrab-hello.kiwi"
+        );
+        assert_eq!(
+            deps_of(hello),
+            [
+                "filesystem",
+                "bash",
+                "kernel-default",
+                "shim",
+                "grub2-x86_64-efi"
+            ]
+        );
+        assert_eq!(
+            deps_of_arch(hello, "aarch64", Some("x86_64")),
+            [
+                "filesystem",
+                "bash",
+                "kernel-default",
+                "shim",
+                "grub2-arm64-efi"
+            ]
+        );
+        let extra = include_str!(
+            "../../../tests/obs-harness/corpus/kiwi/buildcrab-extra/buildcrab-extra.kiwi"
+        );
+        assert_eq!(deps_of(extra), ["filesystem", "bash", "coreutils", "grub2"]);
+        let failing = include_str!(
+            "../../../tests/obs-harness/corpus/kiwi/buildcrab-failing/buildcrab-failing.kiwi"
+        );
+        assert_eq!(deps_of(failing), ["filesystem", "bash"]);
+        let unresolvable = include_str!(
+            "../../../tests/obs-harness/corpus/kiwi/buildcrab-unresolvable/\
+             buildcrab-unresolvable.kiwi"
+        );
+        assert_eq!(
+            deps_of(unresolvable),
+            ["filesystem", "bash", "buildcrab-nonexistent-dependency"]
+        );
+        assert!(KiwiBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn delegated_sections_are_accepted() {
         let text = RECIPE.replace(
             "</image>",

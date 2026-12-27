@@ -52,12 +52,13 @@ tar shape and type marker domain-checked per arm (cache
 entries are run state), and the log
 compares by canonical stage markers rather than verbatim text
 (the Wrote set is packaging order, not a stage sequence). The
-scheduler release incarnation differs between the sequential
-arms on one instance (on a fresh instance stock settles at
-2.1 and its baseline rebuild lands at 2.2, while the engine
-arm's re-upload of the same srcmd5 dispatches no settle
-build and its baseline lands at 4.1, for spec release 1):
-binary names, log Wrote markers, and the modelled
+scheduler release incarnation is scheduler state, not
+engine output. Each arm provisions a fresh fixture project
+(a retained project is deleted first), so the source
+revision counter resets and both arms build the same
+srcmd5 at the same counter; the build count can still
+differ with settle dispatch. Binary names, log Wrote
+markers, and the modelled
 meta fields carrying the incarnation (rpm RELEASE,
 SOURCERPM, and own-package dependency EVRs; arch pkgver;
 deb Version) compare by normalized identity with the
@@ -1150,9 +1151,9 @@ def release_incarnation(release):
     The scheduler stamps release as <counter>.<bcnt>: the
     counter increments on source upload (versrel carries
     it), bcnt is the build count at that counter. Both are
-    scheduler state, not engine output: sequential arms on
-    one instance carry differing counter and bcnt for the
-    same spec, depending on which uploads dispatched a
+    scheduler state, not engine output: each arm's fresh
+    fixture project resets the counter for the same spec,
+    while bcnt depends on which uploads dispatched a
     settle build. A release whose counter or bcnt is not
     a canonical int in range is unmodelled scheduler
     shape with counter None and compares exact.
@@ -7695,8 +7696,9 @@ def compare(
                     f"{engine_stamp!r}"
                 )
     # Binary identity drops the verified scheduler stamp:
-    # the sequential arms rebuild at differing counter
-    # and bcnt for the same recipe release. One arm
+    # the sequential arms rebuild at the same counter for
+    # the same recipe release, with a settle-dependent
+    # bcnt. One arm
     # carrying two incarnations, or two names normalizing
     # to one identity, is broken evidence, not a pair to
     # compare.

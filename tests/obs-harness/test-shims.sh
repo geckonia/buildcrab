@@ -819,6 +819,7 @@ fi
 if curl_bounded 5 -fsS http://127.0.0.1:1/ 2>/dev/null; then
     fail_test "curl_bounded ran with an exhausted budget"
 fi
+unset HARNESS_DEADLINE_EPOCH
 # Arch provisioning identity: a foreign arch, a DOD_URL
 # naming another arch, and a config override without
 # clean Type/Binarytype: arch proof each refuse before any provisioning.
@@ -852,7 +853,7 @@ arch_identity_case "FIXTURE_ARCH=aarch64" \
     "FIXTURE_ARCH aarch64 is not the claimed arch entry arch x86_64"
 arch_identity_case \
     "DOD_URL=https://geo.mirror.pkgbuild.com/core/os/aarch64/" \
-    "DOD_URL does not name the x86_64 arch repository"
+    "DOD_URL does not name the arch fixture repository (/core/os/x86_64/)"
 arch_identity_case "FIXTURE_CONF=$HARNESS_DIR/corpus/deb.conf" \
     "config type: does not name arch"
 arch_identity_case "FIXTURE_CONF=$tmp/arch-hybrid-type.conf" \
@@ -2486,10 +2487,12 @@ set -e
 mkdir -p "$tmp/provbin"
 cat > "$tmp/provbin/curl" <<'EOF'
 #!/usr/bin/env bash
-url="" out="" data=""
+url="" out="" data="" method="GET" write_out=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift 2 ;;
+        -w) write_out="$2"; shift 2 ;;
+        -X) method="$2"; shift 2 ;;
         --data-binary) data="$2"; shift 2 ;;
         http*) url="$1"; shift ;;
         *) shift ;;
@@ -2499,6 +2502,7 @@ n="$(cat "$PROVISION_LOG/count" 2>/dev/null || echo 0)"
 n=$((n + 1))
 echo "$n" > "$PROVISION_LOG/count"
 printf '%s\n' "$url" > "$PROVISION_LOG/$n.url"
+printf '%s\n' "$method" > "$PROVISION_LOG/$n.method"
 case "$data" in
     @-) cat > "$PROVISION_LOG/$n.body" ;;
     @*) cat "${data#@}" > "$PROVISION_LOG/$n.body" ;;
@@ -2517,6 +2521,25 @@ case "$url" in
                 cat "${PROVISION_AUX_RESULT:-$PROVISION_RESULT}" ;;
             *) cat "$PROVISION_RESULT" ;;
         esac
+        ;;
+    */source/*/*)
+        ;;
+    */source/*)
+        # Main fixture project lookup/delete: absent by
+        # default; PROVISION_PROJECT_PRESENT models a
+        # retained project until the force delete lands.
+        if [ "$method" = DELETE ]; then
+            : > "$PROVISION_LOG/project-deleted"
+            [ -z "$out" ] || : > "$out"
+            [ -z "$write_out" ] || printf '200'
+        elif [ -n "${PROVISION_PROJECT_PRESENT:-}" ] \
+            && [ ! -e "$PROVISION_LOG/project-deleted" ]; then
+            [ -z "$out" ] || printf '<project/>' > "$out"
+            [ -z "$write_out" ] || printf '200'
+        else
+            [ -z "$out" ] || : > "$out"
+            [ -z "$write_out" ] || printf '404'
+        fi
         ;;
 esac
 EOF
@@ -2604,7 +2627,7 @@ run_provision_stub() {
         fail_test "stubbed $1 provision failed"
     fi
 }
-full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/></result></resultlist>"
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-baselibs' code='succeeded'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/></result></resultlist>"
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
@@ -2654,6 +2677,31 @@ if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselib
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
+if grep -rqx DELETE "$tmp/prov-smoke" --include='*.method'; then
+    fail_test "absent fixture project was deleted in stubbed provision"
+fi
+# A retained main fixture project is force-deleted
+# before the project _meta PUT recreates it, so the
+# revision counter resets for this arm.
+export PROVISION_PROJECT_PRESENT=1
+run_provision_stub smoke "$smoke_result" "$tmp/prov-retained"
+unset PROVISION_PROJECT_PRESENT
+delete_n="" meta_n=""
+for url_file in "$tmp/prov-retained"/*.url; do
+    req_n="${url_file##*/}"
+    req_n="${req_n%.url}"
+    req_url="$(cat "$url_file")"
+    req_method="$(cat "$tmp/prov-retained/$req_n.method")"
+    case "$req_method $req_url" in
+        "DELETE "*" /source/buildcrab:stage2?force=1"|"DELETE "*/source/buildcrab:stage2?force=1)
+            delete_n="$req_n" ;;
+        "PUT "*/source/buildcrab:stage2/_meta)
+            [ -n "$meta_n" ] || meta_n="$req_n" ;;
+    esac
+done
+[ -n "$delete_n" ] && [ -n "$meta_n" ] \
+    && [ "$delete_n" -lt "$meta_n" ] \
+    || fail_test "retained fixture project not deleted before recreation (delete=$delete_n meta=$meta_n)"
 # Variant provisioning stubbed end to end: leap and
 # factory-aarch64 emit their own project, DOD URL, arch,
 # and config body -- leap the carried config plus the
@@ -2719,7 +2767,7 @@ assert text.count(old) == 1
 path.write_text(text.replace(
     old, old + "                buildcrab-sccache\n"))
 SCCACHE_PY
-sccache_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+sccache_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-baselibs' code='succeeded'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
 set +e
 run_provision_stub_raw full "$sccache_result" \
     "$tmp/prov-sccache" "$tmp/prov-sccache-harness"
@@ -2737,7 +2785,7 @@ printf '%s\n' \
     >> "$tmp/sccache-config-want"
 cmp "$tmp/sccache-config-want" "$sccache_config" \
     || fail_test "sccache _config lacks the BuildFlags: $(cat "$sccache_config")"
-leap_sccache_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+leap_sccache_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-baselibs' code='succeeded'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-modulemd' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
 set +e
 run_provision_stub_raw full "$leap_sccache_result" \
     "$tmp/prov-leap-sccache" "$tmp/prov-sccache-harness" \
@@ -3192,8 +3240,10 @@ grep -qF 'DOD_URL does not name the apk fixture repository (/v3.20/main/x86_64/)
     || fail_test "apk override-conf refusal unnamed: $(cat "$tmp/prov-apk-conf.out")"
 [ ! -e "$tmp/prov-apk-conf/count" ] \
     || fail_test "apk override-conf provision sent requests before failing"
-# A fixture arch the RepoURL does not end in refuses
-# before any request, for apk and for the arch sibling.
+# A fixture arch the repository identity does not name
+# refuses before any request: apk through the exact
+# repository segment, arch through the claimed-entry
+# guard.
 set +e
 run_provision_stub_raw smoke "$apk_result" \
     "$tmp/prov-apk-arch" "$HARNESS_DIR" \
@@ -3202,7 +3252,7 @@ apk_code=$?
 set -e
 [ "$apk_code" -ne 0 ] \
     || fail_test "apk provision accepted FIXTURE_ARCH=aarch64 against an x86_64 RepoURL"
-grep -qE "does not end in the fixture arch aarch64|disagrees with FIXTURE_VARIANT" \
+grep -qF 'DOD_URL does not name the apk fixture repository (/v3.20/main/aarch64/)' \
     "$tmp/prov-apk-arch.out" \
     || fail_test "apk arch mismatch refusal unnamed: $(cat "$tmp/prov-apk-arch.out")"
 [ ! -e "$tmp/prov-apk-arch/count" ] \
@@ -3215,7 +3265,7 @@ apk_code=$?
 set -e
 [ "$apk_code" -ne 0 ] \
     || fail_test "arch provision accepted FIXTURE_ARCH=aarch64 against x86_64 repositories"
-grep -qE "does not end in the fixture arch aarch64|disagrees with FIXTURE_VARIANT" \
+grep -qF 'FIXTURE_ARCH aarch64 is not the claimed arch entry arch x86_64' \
     "$tmp/prov-arch-arch.out" \
     || fail_test "arch arch mismatch refusal unnamed: $(cat "$tmp/prov-arch-arch.out")"
 # A missing runtime spec fails before any PUT, naming
@@ -3315,6 +3365,7 @@ cp "$HARNESS_DIR/provision-fixture.sh" \
     "$tmp/prov-missing-harness/"
 mkdir -p "$tmp/prov-missing-harness/corpus"
 cp -R "$HARNESS_DIR/corpus/baselibs" \
+    "$HARNESS_DIR/corpus/modulemd" \
     "$tmp/prov-missing-harness/corpus/"
 for bad_case in missing directory wrong-flavor empty unreadable; do
     case "$bad_case" in
@@ -3751,6 +3802,100 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
             ;;
     esac
 done
+
+# A retained main fixture project is deleted before it is
+# recreated, so each dual-run arm starts from the same
+# package revision counter and scheduler incarnation. An
+# absent project is the fresh-instance shape; a lookup or
+# delete failure, or a project still present after delete,
+# refuses instead of provisioning over retained revisions.
+sed -n '/^reset_fixture_project() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/reset-project.sh"
+[ -s "$tmp/reset-project.sh" ] \
+    || fail_test "provision-fixture.sh has no reset_fixture_project"
+reset_case() {
+    # $1 = space-separated lookup results (HTTP codes, or
+    # "fail" for a transport failure), $2 = record file,
+    # $3 = delete exit code (default 0).
+    local codes_file="$tmp/reset-codes"
+    # shellcheck disable=SC2086 # $1 is the code list, split on purpose
+    printf '%s\n' $1 > "$codes_file"
+    (
+        # shellcheck disable=SC2034 # read by the extracted function
+        BASE_URL="http://127.0.0.1:9"
+        # shellcheck disable=SC2034
+        PROJECT="buildcrab:stage2"
+        auth=(-u "Admin:opensuse")
+        record="$2"
+        delete_rc="${3:-0}"
+        # shellcheck disable=SC2329 # invoked by the extracted function
+        curl_bounded() {
+            shift
+            printf '%s\n' "$*" >> "$record"
+            case " $* " in
+                *" -X DELETE "*) return "$delete_rc" ;;
+            esac
+            local code
+            code="$(sed -n 1p "$codes_file")"
+            tail -n +2 "$codes_file" > "$codes_file.next"
+            mv "$codes_file.next" "$codes_file"
+            [ "$code" != fail ] || return 7
+            printf '%s' "$code"
+        }
+        # shellcheck disable=SC1091
+        . "$tmp/reset-project.sh"
+        reset_fixture_project
+    )
+}
+: > "$tmp/reset-absent.record"
+reset_case "404" "$tmp/reset-absent.record" \
+    || fail_test "resetting an absent fixture project failed"
+if grep -q -- "-X DELETE" "$tmp/reset-absent.record"; then
+    fail_test "absent fixture project was deleted"
+fi
+: > "$tmp/reset-present.record"
+reset_case "200 404" "$tmp/reset-present.record" \
+    || fail_test "resetting a retained fixture project failed"
+grep -q -- "-X DELETE http://127.0.0.1:9/source/buildcrab:stage2?force=1" \
+    "$tmp/reset-present.record" \
+    || fail_test "retained fixture project not force-deleted"
+: > "$tmp/reset-delete-fail.record"
+if reset_case "200" "$tmp/reset-delete-fail.record" 1 \
+    2>"$tmp/reset-delete-fail.err"; then
+    fail_test "failed fixture project delete provisioned"
+fi
+grep -q "deleting retained fixture project" \
+    "$tmp/reset-delete-fail.err" \
+    || fail_test "fixture project delete failure unnamed"
+: > "$tmp/reset-still.record"
+if reset_case "200 200" "$tmp/reset-still.record" \
+    2>"$tmp/reset-still.err"; then
+    fail_test "fixture project still present after delete provisioned"
+fi
+grep -q "still present after delete" "$tmp/reset-still.err" \
+    || fail_test "fixture project still-present refusal unnamed"
+: > "$tmp/reset-lookup.record"
+if reset_case "500" "$tmp/reset-lookup.record" \
+    2>"$tmp/reset-lookup.err"; then
+    fail_test "fixture project lookup HTTP 500 provisioned"
+fi
+grep -q "returned HTTP 500" "$tmp/reset-lookup.err" \
+    || fail_test "fixture project lookup failure unnamed"
+: > "$tmp/reset-transport.record"
+if reset_case "fail" "$tmp/reset-transport.record" \
+    2>"$tmp/reset-transport.err"; then
+    fail_test "fixture project lookup transport failure provisioned"
+fi
+grep -q "fixture project lookup failed" \
+    "$tmp/reset-transport.err" \
+    || fail_test "fixture project transport failure unnamed"
+reset_line="$(grep -n '^reset_fixture_project || exit 1$' \
+    "$HARNESS_DIR/provision-fixture.sh" | cut -d: -f1)"
+create_line="$(grep -n '^echo "Creating fixture project' \
+    "$HARNESS_DIR/provision-fixture.sh" | cut -d: -f1)"
+[ -n "$reset_line" ] && [ -n "$create_line" ] \
+    && [ "$reset_line" -lt "$create_line" ] \
+    || fail_test "fixture project reset does not precede creation"
 
 # Fixture provisioning uploads each corpus package from its
 # corpus directory when it has one and from beside the script
@@ -4807,7 +4952,8 @@ run_driver_case() {
     for pkg in buildcrab-hello buildcrab-c buildcrab-python \
         buildcrab-flavor:extra buildcrab-sccache \
         buildcrab-baselibs buildcrab-failing \
-        buildcrab-unresolvable buildcrab-genbuildreqs; do
+        buildcrab-unresolvable buildcrab-genbuildreqs \
+        buildcrab-modulemd; do
         echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
         echo 0 > "$dir/state/rebuilt-$pkg"
         case "$pkg" in
@@ -5099,6 +5245,11 @@ binaries_for() {
                 buildcrab-genbuildreqs-1.0-1.noarch.rpm \\
                 buildcrab-genbuildreqs-1.0-1.src.rpm
             ;;
+        buildcrab-modulemd:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log _modulemd.yaml \\
+                buildcrab-modulemd-1.0-1.noarch.rpm \\
+                buildcrab-modulemd-1.0-1.src.rpm
+            ;;
         buildcrab-failing:*)
             printf '%s\n' _buildenv _statistics
             ;;
@@ -5131,6 +5282,21 @@ PYEOF
             ;;
         _generated_buildreqs)
             printf '%s\n' 'bash >= 1' coreutils
+            ;;
+        _modulemd.yaml)
+            printf '%s\n' \
+                'document: modulemd' \
+                'version: 2' \
+                'data:' \
+                '  name: buildcrab-modulemd' \
+                '  stream: stable' \
+                '  license:' \
+                '    module:' \
+                '      - MIT' \
+                '  artifacts:' \
+                '    rpms:' \
+                '      - buildcrab-modulemd-0:1.0-1.noarch' \
+                '      - buildcrab-modulemd-0:1.0-1.src'
             ;;
         rpmlint.log)
             printf '%s\n' \
@@ -5504,7 +5670,7 @@ case "\$url" in
             echo '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"/>'
         else
             printf '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64">'
-            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs; do
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd; do
                 printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
             done
             printf '</result></resultlist>\n'
@@ -5546,7 +5712,7 @@ case "\$url" in
         pkg="\${pkg##*/}"
         log_for "\$pkg"
         ;;
-    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-baselibs|*/buildcrab-failing|*/buildcrab-unresolvable|*/buildcrab-genbuildreqs)
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-baselibs|*/buildcrab-failing|*/buildcrab-unresolvable|*/buildcrab-genbuildreqs|*/buildcrab-modulemd)
         pkg="\${url##*/}"
         if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
             printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'
@@ -5925,7 +6091,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # for every backend and arch-orthogonal over the
     # modelled binary arches. An unknown variant, an
     # unmodelled arch, and noarch/src refuse.
-    for backend in rpm deb arch flatpak; do
+    for backend in rpm deb arch flatpak apk; do
         [ "$(fixture_variant_status "$backend" tumbleweed)" = ok ] || exit 1
         [ "$(fixture_variant_status "$backend" banana)" = unknown ] || exit 1
         [ "$(validate_fixture_identity "$backend" tumbleweed)" = x86_64 ] || exit 1
@@ -5964,7 +6130,6 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! validate_fixture_identity deb tumbleweed banana 2>/dev/null || exit 1
     ! validate_fixture_identity deb tumbleweed noarch 2>/dev/null || exit 1
     ! validate_fixture_identity deb tumbleweed 'x86_64;evil' 2>/dev/null || exit 1
-    ! validate_fixture_identity apk tumbleweed x86_64 2>/dev/null || exit 1
     [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
     [ "$(backend_recipe rpm buildcrab-flavor:extra)" = "buildcrab-flavor.spec" ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor:extra)" = succeeded ] || exit 1
@@ -10348,7 +10513,7 @@ for identity_url in \
         >"$tmp/identity.out" 2>&1; then
         fail_test "provision accepted arch repository $identity_url"
     fi
-    grep -q "does not name the x86_64 arch repository" \
+    grep -qF "does not name the arch fixture repository (/core/os/x86_64/)" \
         "$tmp/identity.out" \
         || fail_test "provision arch suffix refusal unnamed for $identity_url: $(cat "$tmp/identity.out")"
 done

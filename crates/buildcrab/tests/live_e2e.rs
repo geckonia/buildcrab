@@ -1319,6 +1319,8 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("deb_hello_builds", deb_hello_builds),
         ("deb_dsc_hello_builds", deb_dsc_hello_builds),
         ("deb_dsc_stamped_builds", deb_dsc_stamped_builds),
+        ("deb_baselibs_builds", deb_baselibs_builds),
+        ("deb_origtar_builds", deb_origtar_builds),
         ("deb_broken_fails_closed", deb_broken_fails_closed),
         ("arch_hello_builds", arch_hello_builds),
         ("arch_broken_fails_closed", arch_broken_fails_closed),

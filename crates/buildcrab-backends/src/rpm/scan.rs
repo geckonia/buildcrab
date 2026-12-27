@@ -72,7 +72,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use opensuse_spec_model::document::{MacroKind, first_macro_span, macro_spans};
-use opensuse_spec_model::spec::{ConditionalKind, ParserDirectiveKind, SectionKind};
+use opensuse_spec_model::spec::{
+    ConditionalKind, ParserDirectiveKind, SectionKind, parse_macro_definition,
+    parse_macro_definition_argument, parse_macro_undefinition, skip_define_options,
+};
 
 /// Which unrepresentable declaration a hazard threatens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,12 +318,27 @@ const SECTION_TARGETS: &[&str] = &[
 /// Directive names whose spliced spelling is unmodelled,
 /// enumerated for composition matching like
 /// `SECTION_TARGETS`; pointwise classification is
-/// `is_directive_target`, reconciling `%load` (a target
-/// the model does not classify) and the `%bcond` family
+/// `is_directive_target`, reconciling the `%bcond` family
 /// (a model parser directive, no target here).
 const DIRECTIVE_TARGETS: &[&str] = &[
-    "define", "global", "undefine", "include", "load", "dnl", "if", "ifarch", "ifnarch", "ifos",
-    "ifnos", "elif", "elifarch", "elifos", "else", "endif",
+    "define",
+    "global",
+    "undefine",
+    "include",
+    "load",
+    "dnl",
+    "if",
+    "ifarch",
+    "ifnarch",
+    "ifos",
+    "ifnos",
+    "elif",
+    "elifarch",
+    "elifnarch",
+    "elifos",
+    "elifnos",
+    "else",
+    "endif",
 ];
 
 /// The `%name` token in a stack buffer: classification
@@ -369,9 +387,6 @@ fn is_directive_target_exact(name: &str) -> bool {
 }
 
 fn directive_target(name: &str, case_insensitive: bool) -> bool {
-    if name.eq_ignore_ascii_case("load") && (case_insensitive || name == "load") {
-        return true;
-    }
     let mut buf = [0u8; 24];
     let Some(token) = directive_token(name, &mut buf, case_insensitive) else {
         return false;
@@ -2047,8 +2062,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && !trimmed.starts_with('#')
             && !scanner.branch_dead()
             && !directive.is_some_and(|(name, _)| conditional_kind(name).is_some())
-            && macro_definition(trimmed).is_none()
-            && macro_undefinition(trimmed).is_none()
+            && parse_macro_definition(trimmed).is_none()
+            && parse_macro_undefinition(trimmed).is_none()
         {
             // A list entry registers the next index only
             // when the line expands to entry text.
@@ -2110,8 +2125,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         }
         if !scanner.branch_dead()
             && trimmed.contains('%')
-            && macro_definition(trimmed).is_none()
-            && macro_undefinition(trimmed).is_none()
+            && parse_macro_definition(trimmed).is_none()
+            && parse_macro_undefinition(trimmed).is_none()
         {
             // Generation anywhere on a line can register
             // a tag: tag definedness is open. That broad
@@ -2140,7 +2155,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                             kind,
                             ConditionalKind::Elif
                                 | ConditionalKind::ElifArch
+                                | ConditionalKind::ElifNArch
                                 | ConditionalKind::ElifOs
+                                | ConditionalKind::ElifNos
                         )
                 })
             });
@@ -2218,7 +2235,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             });
             continue;
         }
-        if let Some(definition) = macro_definition(trimmed) {
+        if let Some(definition) = parse_macro_definition(trimmed) {
             // The body can continue on following lines; those
             // lines are definition text, accounted here and
             // never scanned as sections or invocations.
@@ -2231,7 +2248,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 continues = definition_continues(physical[lookahead]);
                 lookahead += 1;
             }
-            let hazards = if definition.expand && !scanner.branch_dead() {
+            let hazards = if definition.expand_at_definition && !scanner.branch_dead() {
                 // An expanding body (%global, %define -e/-g)
                 // runs at definition time: side effects and
                 // newline generation in it
@@ -2249,11 +2266,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 Hazards::default()
             };
             scanner.register(
-                &definition.name,
+                definition.name,
                 &logical,
                 scanner.registration_conditional(),
-                definition.options.clone(),
-                definition.expand,
+                definition.options.map(str::to_owned),
+                definition.expand_at_definition,
                 None,
             );
             in_continuation = definition_continues(text);
@@ -2269,13 +2286,13 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             });
             continue;
         }
-        if let Some(name) = macro_undefinition(trimmed) {
+        if let Some(name) = parse_macro_undefinition(trimmed) {
             if scanner.branch_dead() {
                 // A certainly-dead branch does not undefine.
             } else if scanner.registration_conditional() {
-                scanner.conditional_undefine_name(&name);
+                scanner.conditional_undefine_name(name);
             } else {
-                scanner.undefine_name(&name);
+                scanner.undefine_name(name);
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -2486,8 +2503,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && (spliced_tag_line(trimmed)
                 || (trimmed.starts_with('%')
                     && section.is_none()
-                    && macro_definition(trimmed).is_none()
-                    && macro_undefinition(trimmed).is_none()
+                    && parse_macro_definition(trimmed).is_none()
+                    && parse_macro_undefinition(trimmed).is_none()
                     && !directive.is_some_and(|(name, _)| {
                         conditional_kind(name).is_some()
                             || name == "load"
@@ -2718,18 +2735,29 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             Some((kind, rest))
                 if kind.is_branch() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
-                let arch_listed = scanner.build_arch.as_ref().is_some_and(|arch| {
-                    kind == ConditionalKind::ElifArch
+                let literal_arch_list = scanner.build_arch.as_ref().is_some_and(|arch| {
+                    matches!(kind, ConditionalKind::ElifArch | ConditionalKind::ElifNArch)
                         && is_literal_arch_token(arch)
                         && rest.split_whitespace().next().is_some()
                         && rest.split_whitespace().all(is_literal_arch_token)
-                        && rest.split_whitespace().any(|listed| listed == arch)
                 });
+                let arch_listed = literal_arch_list
+                    && scanner
+                        .build_arch
+                        .as_ref()
+                        .is_some_and(|arch| rest.split_whitespace().any(|listed| listed == arch));
                 if let Some(top) = scanner.branch_stack.last_mut() {
                     *top = match (kind, *top) {
                         (ConditionalKind::Else, Some(taken)) => Some(!taken),
-                        (ConditionalKind::ElifArch, Some(true)) => Some(false),
+                        (ConditionalKind::ElifArch | ConditionalKind::ElifNArch, Some(true)) => {
+                            Some(false)
+                        }
                         (ConditionalKind::ElifArch, Some(false)) if arch_listed => Some(true),
+                        (ConditionalKind::ElifNArch, Some(false))
+                            if literal_arch_list && !arch_listed =>
+                        {
+                            Some(true)
+                        }
                         _ => None,
                     };
                 }
@@ -2801,10 +2829,6 @@ pub(crate) fn is_separator_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 
-fn trim_separator_start(text: &str) -> &str {
-    text.trim_start_matches(is_separator_whitespace)
-}
-
 /// Whether a macro definition line continues on the next
 /// line: an odd count of trailing backslashes with no
 /// trailing whitespace. Backslash+space and a double
@@ -2828,100 +2852,6 @@ fn directive_name(trimmed: &str) -> Option<(&str, &str)> {
     } else {
         None
     }
-}
-
-struct Definition<'a> {
-    name: String,
-    body: &'a str,
-    /// The definition is global: `%global`, or `%define -g`.
-    global: bool,
-    /// The body expands at definition time: `%global`, or
-    /// `%define` with `-e` or `-g`.
-    expand: bool,
-    /// `Some(spec)` for a parametric definition, where the
-    /// spec is the getopt option string; `None` is plain.
-    options: Option<String>,
-}
-
-/// Skip `%define` option tokens (`-e`/`-g`, combined,
-/// separate, or glued to the keyword; a name attached to
-/// the options is counted conservatively) before
-/// the defined name, returning the remainder and whether
-/// the options expand the body at definition time (`-e`)
-/// or define globally (`-g`). Only `%define` takes
-/// options in rpm; callers counting definition constructs
-/// conservatively skip them after `%global`/`%undefine`
-/// too, where rpm errors, so an option-bearing spelling
-/// never hides a name from the count.
-pub(crate) fn skip_define_options(rest: &str) -> (&str, bool, bool) {
-    let mut rest = rest;
-    let mut expand = false;
-    let mut global = false;
-    loop {
-        let trimmed = trim_separator_start(rest);
-        let Some(after_dash) = trimmed.strip_prefix('-') else {
-            return (trimmed, expand, global);
-        };
-        let run = after_dash
-            .find(|c: char| c != 'e' && c != 'g')
-            .unwrap_or(after_dash.len());
-        if run == 0 {
-            return (trimmed, expand, global);
-        }
-        expand |= after_dash[..run].contains('e');
-        global |= after_dash[..run].contains('g');
-        rest = &after_dash[run..];
-        if !rest.starts_with(is_separator_whitespace) {
-            // Attached to the name: the name starts here.
-            return (rest, expand, global);
-        }
-    }
-}
-
-/// A `%define` / `%global` line: the macro name and its
-/// body. Parametric forms carry the body after the
-/// parameter list.
-fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
-    let (global_keyword, rest) =
-        [("%global", true), ("%define", false)]
-            .iter()
-            .find_map(|(keyword, global)| {
-                trimmed
-                    .strip_prefix(keyword)
-                    .filter(|rest| {
-                        rest.starts_with(is_separator_whitespace)
-                            || (!global && rest.starts_with('-'))
-                    })
-                    .map(|rest| (*global, rest))
-            })?;
-    let (rest, expand, option_global) = if global_keyword {
-        (trim_separator_start(rest), false, false)
-    } else {
-        skip_define_options(rest)
-    };
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(end);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-        return None;
-    }
-    let (body, options) = if let Some(params) = tail.strip_prefix('(') {
-        let close = params.find(')')?;
-        (
-            trim_separator_start(&params[close + 1..]),
-            Some(params[..close].to_owned()),
-        )
-    } else {
-        (trim_separator_start(tail), None)
-    };
-    Some(Definition {
-        name: name.to_owned(),
-        body,
-        global: global_keyword || option_global,
-        expand: global_keyword || expand || option_global,
-        options,
-    })
 }
 
 /// The lines of a plain definition body: the first line
@@ -3069,24 +2999,6 @@ fn has_plain_definition(text: &str) -> bool {
         index = construct.end.max(index + 1);
     }
     false
-}
-
-/// A `%undefine name` line.
-fn macro_undefinition(trimmed: &str) -> Option<String> {
-    let rest = trimmed
-        .strip_prefix("%undefine")
-        .filter(|rest| rest.starts_with(is_separator_whitespace))?;
-    let rest = trim_separator_start(rest);
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(end);
-    // Extra words after a space/tab separator still
-    // undefine in rpm; trailing text glued to the name
-    // with anything else does not.
-    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
-    .then(|| name.to_owned())
 }
 
 /// One `%` construct in analysed text.
@@ -3775,10 +3687,10 @@ impl Scanner {
                         // The rest of the line is the
                         // definition body: it executes now
                         // only for an expanding definition.
-                        return generation.max(macro_definition(&text[index..]).map_or(
+                        return generation.max(parse_macro_definition(&text[index..]).map_or(
                             0,
                             |definition| {
-                                if !definition.expand {
+                                if !definition.expand_at_definition {
                                     return 0;
                                 }
                                 let class = definition.body.contains('\n')
@@ -3874,7 +3786,8 @@ impl Scanner {
                             // brace_definition registers: a
                             // space after the colon does not
                             // hide -e/-g.
-                            let (_, expand, global) = skip_define_options(argument);
+                            let options = skip_define_options(argument);
+                            let (expand, global) = (options.expand, options.global);
                             if name == "global" || expand || global {
                                 self.text_may_generate_replacement_inner(argument, visited, true)
                             } else {
@@ -5179,8 +5092,8 @@ impl Scanner {
                         effects.changelog |= hazards.changelog.is_some();
                         effects.package |= hazards.package.is_some();
                         effects.include |= hazards.include;
-                        if macro_definition(&text[index..])
-                            .is_some_and(|definition| definition.expand)
+                        if parse_macro_definition(&text[index..])
+                            .is_some_and(|definition| definition.expand_at_definition)
                         {
                             effects.or(self.body_effects(line));
                         }
@@ -5228,14 +5141,14 @@ impl Scanner {
                             ("define" | "global", Some(argument)) => {
                                 effects.defines = true;
                                 if let Some(definition) =
-                                    brace_definition(argument, name == "global")
+                                    parse_macro_definition_argument(argument, name == "global")
                                 {
                                     let body = definition.body;
                                     let hazards = self.analyse(body, Position::Body);
                                     effects.changelog |= hazards.changelog.is_some();
                                     effects.package |= hazards.package.is_some();
                                     effects.include |= hazards.include;
-                                    if definition.expand {
+                                    if definition.expand_at_definition {
                                         // The body expands at
                                         // definition time.
                                         effects.or(self.body_effects(body));
@@ -5818,7 +5731,7 @@ impl Scanner {
                 }
                 ConstructKind::Plain { name } => match name {
                     "define" | "global" => {
-                        if let Some(definition) = macro_definition(&text[index..]) {
+                        if let Some(definition) = parse_macro_definition(&text[index..]) {
                             // A plain %define inside a parametric
                             // body is local to the invocation;
                             // %global and %define -g persist. An
@@ -5832,24 +5745,24 @@ impl Scanner {
                                 && !definition.global
                                 && self.local_define_depth.get() > 0;
                             let body = definition_body_lines(definition.body);
-                            if definition.expand {
+                            if definition.expand_at_definition {
                                 self.register_side_effects(body, true);
                             }
                             if local {
                                 self.register_local(
-                                    &definition.name,
+                                    definition.name,
                                     body,
                                     conditional,
-                                    definition.options.clone(),
-                                    definition.expand,
+                                    definition.options.map(str::to_owned),
+                                    definition.expand_at_definition,
                                 );
                             } else {
                                 self.register(
-                                    &definition.name,
+                                    definition.name,
                                     body,
                                     conditional,
-                                    definition.options.clone(),
-                                    definition.expand,
+                                    definition.options.map(str::to_owned),
+                                    definition.expand_at_definition,
                                     None,
                                 );
                             }
@@ -5878,11 +5791,11 @@ impl Scanner {
                         continue;
                     }
                     "undefine" => {
-                        if let Some(name) = macro_undefinition(&text[index..]) {
+                        if let Some(name) = parse_macro_undefinition(&text[index..]) {
                             if conditional {
-                                self.conditional_undefine_name(&name);
+                                self.conditional_undefine_name(name);
                             } else {
-                                self.undefine_name(&name);
+                                self.undefine_name(name);
                             }
                         }
                     }
@@ -5962,7 +5875,9 @@ impl Scanner {
                     argument,
                 } => match (name, argument) {
                     ("define" | "global", Some(argument)) if !is_conditional => {
-                        if let Some(definition) = brace_definition(argument, name == "global") {
+                        if let Some(definition) =
+                            parse_macro_definition_argument(argument, name == "global")
+                        {
                             // As the plain arm: an expanding
                             // local body registers its side
                             // effects before the local name is
@@ -5970,24 +5885,24 @@ impl Scanner {
                             let local = name == "define"
                                 && !definition.global
                                 && self.local_define_depth.get() > 0;
-                            if definition.expand {
+                            if definition.expand_at_definition {
                                 self.register_side_effects(definition.body, true);
                             }
                             if local {
                                 self.register_local(
-                                    &definition.name,
+                                    definition.name,
                                     definition.body,
                                     conditional || is_conditional,
-                                    definition.options.clone(),
-                                    definition.expand,
+                                    definition.options.map(str::to_owned),
+                                    definition.expand_at_definition,
                                 );
                             } else {
                                 self.register(
-                                    &definition.name,
+                                    definition.name,
                                     definition.body,
                                     conditional || is_conditional,
-                                    definition.options.clone(),
-                                    definition.expand,
+                                    definition.options.map(str::to_owned),
+                                    definition.expand_at_definition,
                                     None,
                                 );
                             }
@@ -6118,9 +6033,9 @@ impl Scanner {
     fn scan_comment(&mut self, trimmed: &str) -> Hazards {
         let mut hazards = Hazards::default();
         let body = trim_ascii_start(&trimmed[1..]);
-        if let Some(definition) = macro_definition(body) {
+        if let Some(definition) = parse_macro_definition(body) {
             let conditional = self.registration_conditional();
-            if definition.expand {
+            if definition.expand_at_definition {
                 // A comment expanding body (%global,
                 // %define -e/-g) expands at definition time
                 // like a %global line.
@@ -6130,21 +6045,21 @@ impl Scanner {
             let saved_pending = self.pending_replacement;
             self.pending_replacement = 0;
             self.register(
-                &definition.name,
+                definition.name,
                 definition.body,
                 conditional,
-                definition.options.clone(),
-                definition.expand,
+                definition.options.map(str::to_owned),
+                definition.expand_at_definition,
                 None,
             );
             self.pending_replacement = saved_pending;
             return hazards;
         }
-        if let Some(name) = macro_undefinition(body) {
+        if let Some(name) = parse_macro_undefinition(body) {
             if self.depth == 0 {
-                self.undefine_name(&name);
+                self.undefine_name(name);
             } else {
-                self.conditional_undefine_name(&name);
+                self.conditional_undefine_name(name);
             }
             return hazards;
         }
@@ -6240,8 +6155,8 @@ impl Scanner {
                         hazards.add_include("%load".to_owned());
                     }
                     if matches!(name, "define" | "global")
-                        && let Some(definition) = macro_definition(&text[index..])
-                        && definition.expand
+                        && let Some(definition) = parse_macro_definition(&text[index..])
+                        && definition.expand_at_definition
                     {
                         hazards.merge(self.executed_global_hazards(definition.body));
                     }
@@ -6276,8 +6191,8 @@ impl Scanner {
                         match (name, argument) {
                             ("define" | "global", Some(argument)) => {
                                 if let Some(definition) =
-                                    brace_definition(argument, name == "global")
-                                    && definition.expand
+                                    parse_macro_definition_argument(argument, name == "global")
+                                    && definition.expand_at_definition
                                 {
                                     hazards.merge(self.executed_global_hazards(definition.body));
                                 }
@@ -7944,8 +7859,8 @@ impl Scanner {
         }
         if matches!(name, "define" | "global") && position != Position::Body {
             let text = format!("%{name}{rest}");
-            if let Some(definition) = macro_definition(&text)
-                && definition.expand
+            if let Some(definition) = parse_macro_definition(&text)
+                && definition.expand_at_definition
             {
                 hazards.merge(self.executed_global_hazards(definition.body));
             }
@@ -8101,10 +8016,12 @@ impl Scanner {
                 // A %global body expands at definition time,
                 // so its executed hazards count wherever the
                 // definition sits.
-                if let Some(definition) = brace_definition(argument, name == "global") {
+                if let Some(definition) =
+                    parse_macro_definition_argument(argument, name == "global")
+                {
                     if position == Position::Body {
                         hazards.merge(self.analyse(definition.body, Position::Body));
-                    } else if definition.expand {
+                    } else if definition.expand_at_definition {
                         hazards.merge(self.executed_global_hazards(definition.body));
                     }
                 }
@@ -8541,39 +8458,6 @@ impl Scanner {
             }
         }
     }
-}
-
-/// A brace definition argument (`name body`, parametric
-/// forms included): the defined name and its body.
-fn brace_definition(argument: &str, global_keyword: bool) -> Option<Definition<'_>> {
-    let (argument, expand, option_global) = if global_keyword {
-        (trim_separator_start(argument), false, false)
-    } else {
-        skip_define_options(argument)
-    };
-    let end = argument
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(argument.len());
-    let (name, tail) = argument.split_at(end);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-        return None;
-    }
-    let (body, options) = if let Some(params) = tail.strip_prefix('(') {
-        let close = params.find(')')?;
-        (
-            trim_separator_start(&params[close + 1..]),
-            Some(params[..close].to_owned()),
-        )
-    } else {
-        (trim_separator_start(tail), None)
-    };
-    Some(Definition {
-        name: name.to_owned(),
-        body,
-        global: global_keyword || option_global,
-        expand: global_keyword || expand || option_global,
-        options,
-    })
 }
 
 /// Whether every character of `needle` appears in
@@ -13515,8 +13399,8 @@ mod tests {
         // section formation excludes it.
         assert_eq!(section_header("end"), None);
         assert_eq!(section_header("END"), None);
-        // The directive reconciliation: `%load` is a
-        // target the model does not classify, the
+        // The directive reconciliation: `%load`
+        // classifies in the model, the
         // `%bcond` family is a model parser directive
         // that is no target here, and a case-variant
         // directive refuses case-insensitively while the
@@ -13536,7 +13420,7 @@ mod tests {
         // no directive target under either reading, so a
         // model repin adding a kind cannot slip a name
         // past the composition enumeration unnoticed.
-        for name in ["elifnarch", "elifnos", "trace", "dump", "end"] {
+        for name in ["trace", "dump", "end"] {
             assert!(!is_directive_target(name), "{name}");
             assert!(!is_directive_target_exact(name), "{name} exact");
         }
@@ -13551,7 +13435,7 @@ mod tests {
                 "{name} opener"
             );
         }
-        for name in ["elif", "elifarch", "elifos", "else"] {
+        for name in ["elif", "elifarch", "elifnarch", "elifos", "elifnos", "else"] {
             assert!(
                 conditional_kind(name).is_some_and(|kind| kind.is_branch()),
                 "{name} branch"
@@ -13562,8 +13446,6 @@ mod tests {
             "endif closer"
         );
         for name in [
-            "elifnarch",
-            "elifnos",
             "IF",
             "If",
             "iffoo",
@@ -13579,7 +13461,7 @@ mod tests {
         }
         // The parser-directive reading likewise: the
         // definition family, the `%bcond` family,
-        // `%include`, and `%dnl` classify; `%load` and a
+        // `%include`, `%load`, and `%dnl` classify; a
         // case variant do not.
         for name in [
             "define",
@@ -13589,11 +13471,12 @@ mod tests {
             "bcond_with",
             "bcond_without",
             "include",
+            "load",
             "dnl",
         ] {
             assert!(parser_directive_kind(name).is_some(), "{name} parser");
         }
-        for name in ["load", "DEFINE", "if", "changelog"] {
+        for name in ["DEFINE", "if", "changelog"] {
             assert_eq!(parser_directive_kind(name), None, "{name} not parser");
         }
     }

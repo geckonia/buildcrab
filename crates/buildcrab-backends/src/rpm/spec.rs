@@ -30,6 +30,7 @@
 
 use buildcrab_core::backend::{BackendError, Dependency};
 use opensuse_spec_model::document::macro_spans;
+use opensuse_spec_model::spec::skip_define_options;
 use rpm_spec::ast::{
     BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroDefKind, MacroKind,
     MacroRef, PackageName, PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text,
@@ -37,9 +38,7 @@ use rpm_spec::ast::{
 };
 use rpm_spec::parse_result::{Severity, codes};
 
-use crate::rpm::scan::{
-    LineKind, conditional_kind, modelled_pkg_config_value, section_header, skip_define_options,
-};
+use crate::rpm::scan::{LineKind, conditional_kind, modelled_pkg_config_value, section_header};
 
 /// One declared source input (`Source0:`, `Patch0:`, `%sourcelist`
 /// entry, `%include`, …), macros unexpanded.
@@ -285,7 +284,8 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
         let after = tail.strip_prefix(construct)?;
         let after = after
             .trim_start_matches(|c: char| crate::rpm::scan::is_separator_whitespace(c) || c == ':');
-        let (after, expand, global) = crate::rpm::scan::skip_define_options(after);
+        let options = skip_define_options(after);
+        let (after, expand, global) = (options.rest, options.expand, options.global);
         let name_len = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
@@ -316,7 +316,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             // The malformed separator may sit past a
             // space/tab run or the define options.
             let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
-            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let after = skip_define_options(after).rest;
             let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
             if !after.starts_with(|c: char| {
                 (c.is_ascii_whitespace() || c == '\u{b}')
@@ -325,7 +325,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
                 return false;
             }
             let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let after = skip_define_options(after).rest;
             let name_len = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(after.len());
@@ -387,7 +387,7 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
                 let after = after.trim_start_matches(|c: char| {
                     crate::rpm::scan::is_separator_whitespace(c) || c == ':'
                 });
-                let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+                let after = skip_define_options(after).rest;
                 let name_len = after
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .unwrap_or(after.len());
@@ -1631,7 +1631,7 @@ fn metadata_tag_line(line: &str) -> bool {
 /// define options, the name, an optional parameter list, and
 /// the body. Returns the name and body.
 fn parse_definition_text(text: &str) -> Option<(String, String)> {
-    let (rest, _, _) = skip_define_options(text.trim_start_matches([' ', '\t', ':']));
+    let rest = skip_define_options(text.trim_start_matches([' ', '\t', ':'])).rest;
     let end = rest
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(rest.len());
@@ -1686,7 +1686,7 @@ fn source_definition_constructs(source: &str, name: &str) -> Vec<String> {
                 continue;
             }
             let tail = tail.trim_start_matches([' ', '\t', ':']);
-            let (tail, _, _) = skip_define_options(tail);
+            let tail = skip_define_options(tail).rest;
             let end = tail
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .unwrap_or(tail.len());

@@ -208,7 +208,10 @@ Target supported set (not yet supported):
   `<stem>.containerinfo` sidecar in stock shape
   (BuildName/BuildVersion/Milestone/BuildTag plus
   scheduler release and metadata buildtime/disturl,
-  tag placeholders expanded as stock expands them);
+  the disturl also stamped as the
+  `org.openbuildservice.disturl` image label stock
+  appends, tag placeholders expanded as stock
+  expands them);
   multi-stage, digest/port bases, remote assets, OBS
   repositories, and other `#!` directives refuse by
   name; containerinfo repos/base-registry fields stay

@@ -39,8 +39,11 @@
 //! policy instead of being consumed and dropped.
 //! Containerinfo repos/base-registry fields stay empty
 //! because the shapes filling them refuse above.
-//! The disturl image label stock appends is not
-//! modelled; the sidecar field is. The stock
+//! A metadata disturl stamps the image label stock
+//! appends to the recipe
+//! (`org.openbuildservice.disturl`), as a typed
+//! `--label` overriding any recipe label of the same
+//! key, beside the sidecar field. The stock
 //! `.packages`/`.basepackages` sidecars are not
 //! generated. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
@@ -758,6 +761,18 @@ impl RecipeBackend for DockerBackend {
             build_args.push(StepText::literal("-t"));
             build_args.push(StepText::literal(tag.clone()));
         }
+        // Stock appends the disturl as an
+        // `org.openbuildservice.disturl` LABEL when the
+        // worker passes one, overriding a recipe label
+        // of the same key; a typed --label carries the
+        // same final label without mutating the staged
+        // recipe.
+        if let Some(disturl) = request.metadata().disturl() {
+            build_args.push(StepText::literal("--label"));
+            build_args.push(StepText::literal(format!(
+                "org.openbuildservice.disturl={disturl}"
+            )));
+        }
         build_args.push(StepText::literal("-f"));
         build_args.push(StepText::root_path(workdir(&recipe_dir.join(&name))?));
         build_args.push(StepText::root_path(workdir(&recipe_dir)?));
@@ -1139,6 +1154,56 @@ mod tests {
         let request = request.with_release("7").unwrap();
         let declared = DockerBackend::new().declare(&request).unwrap();
         assert_eq!(declared.outputs[0].name, "example/app:1.2.3-7");
+    }
+
+    #[test]
+    fn plan_stamps_disturl_image_label_as_stock() {
+        // Stock build-recipe-docker appends
+        // `LABEL org.openbuildservice.disturl=$DISTURL`
+        // to the recipe when the worker passes a disturl,
+        // overriding any recipe label of the same key;
+        // the plan carries the same final label as a
+        // typed --label, and no label without a disturl.
+        let text =
+            format!("{RECIPE}LABEL org.openbuildservice.disturl=obs://recipe.example/demo/app\n");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let backend = DockerBackend::new();
+        let build_args = |request: &BuildRequest| -> Vec<String> {
+            backend
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap()
+                .build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect()
+        };
+        let args = build_args(&request);
+        assert!(
+            !args.iter().any(|arg| arg == "--label"),
+            "no disturl, no label stamp: {args:?}"
+        );
+        let request = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_disturl("obs://example.invalid/demo/example-app")
+                .unwrap(),
+        );
+        let args = build_args(&request);
+        let labels: Vec<&String> = args
+            .iter()
+            .filter(|arg| arg.starts_with("org.openbuildservice.disturl="))
+            .collect();
+        assert_eq!(
+            labels,
+            ["org.openbuildservice.disturl=obs://example.invalid/demo/example-app"],
+            "stock disturl label stamped once: {args:?}"
+        );
+        let position = args
+            .iter()
+            .position(|arg| arg.starts_with("org.openbuildservice.disturl="))
+            .unwrap();
+        assert_eq!(args[position - 1], "--label", "{args:?}");
     }
 
     #[test]

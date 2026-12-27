@@ -444,6 +444,9 @@ data:
         let template = render_template(&text, "demo", None).unwrap();
         assert!(template.contains("modulemd-defaults"), "{template}");
     }
+    // The stamp script is a /bin/sh script for the build root;
+    // its execution test is unix-only like the root it runs in.
+    #[cfg(unix)]
     #[test]
     fn stamp_script_fills_sentinels_from_built_rpms() {
         use std::os::unix::fs::PermissionsExt;

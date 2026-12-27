@@ -435,6 +435,32 @@ refuse naming the construct. A control-form
 source tree, refuses naming the file instead of being
 silently ignored.
 
+Refused deb shapes are explicit bounds, not gaps to
+approximate: a PGP-signed debtransform template (the
+transform rewrites the `.dsc`, so the signed template
+shape is unproven and refuses naming it; a clearsigned
+stock `.dsc` builds as signed), `3.0 (custom)` and every
+unlisted source format, unknown `DEBTRANSFORM*` fields
+and a `DEBTRANSFORM*` field other than
+`DEBTRANSFORM-FILES` on a stock quilt listing, a
+baselibs-deb `x86` target or local generation-shaping
+directive, and a control-form `build.script` all refuse
+naming the construct. Provider-owns-root refuses the
+release stamp, `build.script`, the
+`debian.control`/`debian.changelog` and `debian.obscpio`
+overlays, a debtransform template, a control-form
+`build.origtar` export, generating baselibs, and
+`source_date_epoch`, as sbuild honours none of them.
+The Debian 13 claim evidence names its proven corpus
+packages; the quilt, component, diff, clearsigned,
+`build.script`, baselibs, and debtransform shapes in
+the full dual-run tier are corpus-modelled and enter
+the claim evidence only on a clean full dual-run with
+the evidence tuple updated. The control-form overlay
+and `build.origtar` export stay fixture-proven: the
+corpus upload shape is flat files, so no control-form
+package dual-runs and neither is claim evidence.
+
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler
 parses `APKBUILD` server-side), the engine prepares the root

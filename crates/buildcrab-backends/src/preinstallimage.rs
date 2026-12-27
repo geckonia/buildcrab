@@ -224,36 +224,66 @@ impl RecipeBackend for PreinstallImageBackend {
         // root rpmdb, one package per line; the tar step
         // then archives the installed root. Both run as
         // root: the root tree is root-owned after install.
+        // No pipeline: `rpm | sort` exits with sort's status
+        // and would mask an rpmdb failure behind an empty
+        // info file. The info path rides as $1 so no shell
+        // quoting of a layout path is approximated.
         let info_step = Step::build(
             "preinstallimage-info",
             BuildCommand::new_typed(
                 "sh",
                 vec![
                     StepText::literal("-c"),
-                    StepText::literal_then_root_path(
-                        "rpm --root / -qa --qf '%{NAME} %{EVR} %{ARCH}\\n' | sort > ",
-                        workdir(&info)?,
+                    StepText::literal(
+                        "rpm --root / -qa --qf '%{NAME} %{EVR} %{ARCH}\\n' > \"$1\" \
+                         && sort -o \"$1\" \"$1\"",
                     ),
+                    StepText::literal("sh"),
+                    StepText::root_path(workdir(&info)?),
                 ],
             )?,
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true);
+        // Exclude the engine layout directories wherever the
+        // request places them (the default layout puts
+        // OTHER/SOURCES at the root top, the OBS layout under
+        // usr/src/packages), plus the OBS topdir and build
+        // home themselves: the archive and info file under
+        // other must never tar themselves or the sources.
+        let layout = request.root_layout();
+        let mut excludes: Vec<String> = Vec::new();
+        for dir in [
+            layout.sources(),
+            layout.build(),
+            layout.other(),
+            layout.rpms(),
+            layout.srpms(),
+            layout.home(),
+        ] {
+            let exclude = format!("--exclude=./{}", buildcrab_core::backend::posix_path(dir)?);
+            if !excludes.contains(&exclude) {
+                excludes.push(exclude);
+            }
+        }
+        for fixed in ["./usr/src/packages", "./home/abuild"] {
+            let exclude = format!("--exclude={fixed}");
+            if !excludes.contains(&exclude) {
+                excludes.push(exclude);
+            }
+        }
+        let mut tar_args = vec![
+            StepText::literal("-czf"),
+            StepText::root_path(workdir(&archive)?),
+            StepText::literal("--one-file-system"),
+        ];
+        tar_args.extend(excludes.into_iter().map(StepText::literal));
+        tar_args.push(StepText::literal("-C"));
+        tar_args.push(StepText::literal("/"));
+        tar_args.push(StepText::literal("."));
         let tar_step = Step::build(
             "preinstallimage-tar",
-            BuildCommand::new_typed(
-                "tar",
-                vec![
-                    StepText::literal("-czf"),
-                    StepText::root_path(workdir(&archive)?),
-                    StepText::literal("--one-file-system"),
-                    StepText::literal("--exclude=./usr/src/packages"),
-                    StepText::literal("--exclude=./home/abuild"),
-                    StepText::literal("-C"),
-                    StepText::literal("/"),
-                    StepText::literal("."),
-                ],
-            )?,
+            BuildCommand::new_typed("tar", tar_args)?,
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true);
@@ -325,6 +355,30 @@ mod tests {
             let (_dir, request) = request_with(&text);
             let error = PreinstallImageBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn info_step_propagates_rpm_failure_and_tar_excludes_layout() {
+        let (_dir, request) = request_with(RECIPE);
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let info_args = plan.build_steps()[0].command.args();
+        assert!(
+            info_args.iter().any(|arg| arg.contains("&&")),
+            "rpm failure must not be masked by a sort pipeline"
+        );
+        assert!(
+            !info_args.iter().any(|arg| arg.contains("| sort")),
+            "pipeline exit status is sort, masking rpm failure"
+        );
+        let tar_args = plan.build_steps()[1].command.args();
+        for needle in ["--exclude=./OTHER", "--exclude=./SOURCES"] {
+            assert!(
+                tar_args.iter().any(|arg| arg.contains(needle)),
+                "tar must exclude layout dir {needle} under the default layout"
+            );
         }
     }
 }

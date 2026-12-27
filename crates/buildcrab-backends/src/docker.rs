@@ -132,7 +132,10 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
                 }
             }
             "COPY" => {
-                if rest.starts_with("--from") || rest.contains(" --from") {
+                if rest
+                    .split_whitespace()
+                    .any(|token| token == "--from" || token.starts_with("--from="))
+                {
                     return Err(unsupported(
                         "docker COPY --from stage reference is not modelled; refusing".into(),
                     ));
@@ -186,6 +189,25 @@ fn recipe_name(request: &BuildRequest) -> Result<String, BackendError> {
     }
 }
 
+/// OCI platform for a modelled target arch. The plan pins
+/// it always: without `--platform` podman builds the host
+/// architecture, so a modelled cross target would silently
+/// produce a host-arch image. An arch with no modelled
+/// platform refuses instead of building native.
+fn platform(arch: &str) -> Result<&'static str, BackendError> {
+    match arch {
+        "x86_64" => Ok("linux/amd64"),
+        "aarch64" => Ok("linux/arm64"),
+        "ppc64le" => Ok("linux/ppc64le"),
+        "s390x" => Ok("linux/s390x"),
+        "riscv64" => Ok("linux/riscv64"),
+        "i586" | "i686" => Ok("linux/386"),
+        other => Err(unsupported(format!(
+            "docker target arch {other} has no modelled platform; refusing"
+        ))),
+    }
+}
+
 fn declaration(request: &BuildRequest, recipe: &DockerRecipe) -> Declaration {
     Declaration {
         inputs: vec![Input {
@@ -228,6 +250,14 @@ impl RecipeBackend for DockerBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
+        platform(request.arch())?;
+        if !request.dependencies().is_empty() {
+            return Err(unsupported(
+                "docker resolved dependencies are not modelled; refusing \
+                 instead of dropping them"
+                    .into(),
+            ));
+        }
         let name = recipe_name(request)?;
         // A flavor variant names Dockerfile.<flavor>; a
         // variant beside a plain Dockerfile, or a flavor
@@ -268,6 +298,8 @@ impl RecipeBackend for DockerBackend {
             StepText::literal("build"),
             StepText::literal("--network=none"),
             StepText::literal("--pull=never"),
+            StepText::literal("--platform"),
+            StepText::literal(platform(request.arch())?),
         ];
         for tag in &recipe.tags {
             build_args.push(StepText::literal("-t"));
@@ -379,5 +411,44 @@ mod tests {
             let error = DockerBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
+    }
+
+    #[test]
+    fn plan_pins_target_platform_and_refuses_dropped_dependencies() {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-docker-cross-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Dockerfile"), RECIPE).unwrap();
+        let request =
+            super::super::test_request("Dockerfile", dir.clone(), "aarch64", "openSUSE:Factory");
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("linux/arm64")),
+            "cross plan must pin the target platform, not build host-arch"
+        );
+        let dependency = buildcrab_core::contract::DependencyRef::new("bash").unwrap();
+        let with_deps = request.with_dependencies([dependency].into_iter().collect());
+        let error = DockerBackend::new()
+            .plan(&PlanContext::new(&with_deps, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("dependencies"), "{error}");
+    }
+
+    #[test]
+    fn copy_from_tab_separated_refuses() {
+        let text = format!("{RECIPE}COPY --chown=root:root\t--from=build /app /app\n");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let error = DockerBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("--from"), "{error}");
     }
 }

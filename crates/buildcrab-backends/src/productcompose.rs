@@ -162,6 +162,12 @@ fn parse_productcompose(text: &str, arch: &str) -> Result<ProductRecipe, Backend
         }
         match &set.name {
             Some(name) => {
+                if !set.add.is_empty() || !set.sub.is_empty() {
+                    return Err(unsupported(format!(
+                        "productcompose named packageset {name:?} carries add/sub, \
+                         which is not modelled; refusing instead of dropping it"
+                    )));
+                }
                 validate_bare_name("productcompose packageset name", name)?;
                 if named.insert(name.clone(), set.packages.clone()).is_some() {
                     return Err(BackendError::InvalidRecipe(format!(
@@ -409,5 +415,16 @@ packagesets:
             let error = ProductComposeBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
+    }
+
+    #[test]
+    fn named_set_add_sub_refuses_instead_of_dropping() {
+        let text = RECIPE.replace(
+            "- name: blacklist\n  packages: [bad-package]",
+            "- name: blacklist\n  packages: [bad-package]\n  add: [unpackset]",
+        );
+        let (_dir, request) = request_with(&text);
+        let error = ProductComposeBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("add"), "{error}");
     }
 }

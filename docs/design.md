@@ -205,7 +205,15 @@ Target supported set (not yet supported):
   build tags; the base image loads offline from the one
   staged noinstall archive dependency, podman build/save
   `--pull=never`, stock-stem `<stem>.tar` beside a
-  `<stem>.containerinfo` sidecar in stock shape
+  `<stem>.containerinfo` sidecar in stock shape and
+  the stock package sidecars (`<stem>.packages`
+  always, `<stem>.basepackages` with a base container,
+  `<stem>.pkgsummaries` with the staged
+  `repos/.pkgsummaries` marker), introspected from the
+  image rootfs in stock `create_container_package_list`
+  query shape; the `repos/UPLOAD` copy branch is
+  unreachable because the OBS-repositories shape that
+  uploads there refuses
   (BuildName/BuildVersion/Milestone/BuildTag plus
   scheduler release and metadata buildtime/disturl,
   tag placeholders expanded as stock expands them);

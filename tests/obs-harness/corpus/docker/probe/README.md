@@ -73,6 +73,17 @@ carries `manifest.json`, `docker import` under the
 repositories prepared under `SOURCES/repos` and
 `--network=host`; the modelled buildcrab core refuses
 that shape by name instead.
+The modelled core generates the package sidecars by
+introspection (podman export of the built/base image,
+the image rpm chrooted when present, else the root rpm
+over the unpacked rootfs; empty list for an image with
+no rpmdb) in the stock query formats
+`NAME|EPOCH|VERSION|RELEASE|ARCH|DISTURL|LICENSE` and,
+for summaries, `NAME|EPOCH|VERSION|RELEASE|ARCH|SUMMARY`.
+The `UPLOAD` copy branch is unreachable in the modelled
+core: only the refused OBS-repositories shape uploads
+there. Summaries enablement is judged from the staged
+`repos/.pkgsummaries` marker, as stock judges it.
 
 ## Corpus packages
 

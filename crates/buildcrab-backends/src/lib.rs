@@ -231,8 +231,10 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
 /// variant where the format names one. The SBOM
 /// generation inputs ride the same list so the docker
 /// backend can honour them; [`validate_image_init`]
-/// refuses them for every other image backend, whose
-/// plan models no SBOM generation. A field outside
+/// refuses that dist/configdir field for every other
+/// image backend (kiwi models SBOM generation from
+/// the buildflags alone, as stock passes it no
+/// dist/configdir). A field outside
 /// this list refuses at init through the shared field
 /// validation, never dropped.
 pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "variant", "sbom"];
@@ -524,8 +526,8 @@ pub fn package_identity<'a>(package: Option<&'a str>, disturl: Option<&'a str>) 
 /// [`BuildflagPolicy::docker`] / [`BuildflagPolicy::kiwi`]:
 /// stock generates their SBOM beside the build artifacts,
 /// and stock docker additionally consumes `dockerarg`
-/// build arguments; the docker plan models both, the
-/// kiwi plan models neither.
+/// build arguments; both plans model the SBOM
+/// generation, the docker plan also the build arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildflagPolicy {
     /// `changelogfulltimestamps` is honoured (rpm stamps
@@ -552,7 +554,7 @@ pub struct BuildflagPolicy {
     /// productcompose) the flag passes.
     pub sbom_recipe_generated: bool,
     /// The plan models stock-recipe SBOM generation
-    /// (docker), so a modelled `sbom:<format>` passes
+    /// (docker, kiwi), so a modelled `sbom:<format>` passes
     /// and an unmodelled format refuses naming the flag.
     pub sbom_modelled: bool,
     /// `dockerarg:NAME=value` is consumed by the stock
@@ -623,10 +625,10 @@ impl BuildflagPolicy {
     }
 
     /// The kiwi backend's policy: scheduler/publisher
-    /// flags only, with `sbom:<format>` refusing. The
-    /// stock kiwi recipe generates the SBOM beside the
-    /// build artifacts and no plan models that
-    /// generation; it does not consume `dockerarg`.
+    /// flags, with `sbom:<format>` modelled as SBOM
+    /// generation beside the image artifacts. The stock
+    /// kiwi recipe generates the SBOM beside the build
+    /// artifacts; it does not consume `dockerarg`.
     pub const fn kiwi() -> Self {
         Self {
             changelog_full_timestamps: false,
@@ -634,7 +636,7 @@ impl BuildflagPolicy {
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: true,
-            sbom_modelled: false,
+            sbom_modelled: true,
             dockerarg_recipe_consumed: false,
             dockerarg_modelled: false,
         }
@@ -1066,10 +1068,10 @@ pub fn validate_buildflags(
             // product composition; neither changes what
             // the backend produces for this recipe. Where
             // the stock recipe itself generates the SBOM
-            // beside the artifacts, the docker plan models
-            // that generation (spdx, cyclonedx, and the
-            // spdx3 format generate_sbom also emits) and
-            // the kiwi plan refuses the flag instead.
+            // beside the artifacts, the docker and kiwi
+            // plans model that generation (spdx,
+            // cyclonedx, and the spdx3 format
+            // generate_sbom also emits).
             "sbom" if policy.sbom_modelled => {
                 matches!(value, Some("spdx" | "cyclonedx" | "spdx3"))
             }
@@ -1933,8 +1935,9 @@ mod tests {
         // beside the artifacts. The docker plan models
         // that generation, so modelled formats pass there
         // and a malformed format refuses; the kiwi plan
-        // models none, so every sbom shape refuses naming
-        // the flag. Scheduler flags beside it still pass.
+        // models the same generation, so the same shapes
+        // pass and refuse there. Scheduler flags beside
+        // it still pass.
         let docker_sbom = BuildflagPolicy::docker();
         assert!(
             validate_buildflags(
@@ -1960,13 +1963,15 @@ mod tests {
             );
         }
         let kiwi_sbom = BuildflagPolicy::kiwi();
-        for flag in [
-            "sbom:spdx",
-            "sbom:cyclonedx",
-            "sbom:spdx3",
-            "sbom:banana",
-            "sbom",
-        ] {
+        assert!(
+            validate_buildflags(
+                &flags(&["sbom:spdx", "sbom:cyclonedx", "sbom:spdx3"]),
+                kiwi_sbom,
+                known
+            )
+            .is_ok()
+        );
+        for flag in ["sbom:banana", "sbom:", "sbom"] {
             let error = validate_buildflags(&flags(&[flag]), kiwi_sbom, known).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{flag}: {error}");
         }

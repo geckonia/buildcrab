@@ -222,8 +222,25 @@ Target supported set (not yet supported):
   introspection failure (deliberate divergence,
   recorded for the dual-run comparator as intentional);
   enablement on a non-container type writes no
-  sidecar, as stock judges the marker by type),
-  unclaimed
+  sidecar, as stock judges the marker by type.
+  SBOM generation is
+  modelled: each `sbom:<format>` (spdx/cyclonedx/spdx3,
+  sorted unique as stock) generates its sidecar from
+  the built image root through the stock
+  `generate_sbom` in the root with metadata
+  vcs/disturl/buildtime stamps; stock copies the
+  result beside each bundle `.packages` file under
+  that file's stem and silently drops it when the
+  bundle carries none, so the modelled step writes one
+  sidecar under the recipe-name stem beside the image
+  artifacts (no bundle step is modelled) and fails on
+  an empty or failed generation instead, and no
+  `--dist`/`--configdir` is passed, as stock passes
+  none for the non-container types modelled here.
+  A container type (docker/oci) refuses an SBOM request
+  by name: stock generates theirs from the saved
+  container archive, which the modelled plan does not
+  name. Unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
@@ -314,11 +331,10 @@ Target supported set (not yet supported):
   prepared root where every plan step runs; stock
   runs host-side, so the tool and the named dist
   config must be present in the root and host-side
-  execution is not modelled. Kiwi SBOM still
-  refuses by name. A judged `container-timestamp`
-  buildflag (numeric epoch, `source_date_epoch`
-  through the typed request field / build-environment
-  epoch, or `scm` through the sources
+  execution is not modelled. A judged
+  `container-timestamp` buildflag (numeric epoch,
+  `source_date_epoch` through the typed request field /
+  build-environment epoch, or `scm` through the sources
   `_scmsync.obsinfo` mtime) stamps podman
   `--timestamp=<epoch>`, garbage and a missing named
   input refusing instead of stock warn-and-continue.

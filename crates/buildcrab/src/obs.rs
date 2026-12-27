@@ -2352,18 +2352,19 @@ fn resolve_distro(
         // package and unknown flags refuse naming the
         // flag, never silently dropped and never travelling
         // to a backend that would refuse the setting by
-        // key. Kiwi refuses `sbom:<format>`: the stock
-        // kiwi recipe generates the SBOM beside the build
-        // artifacts and no kiwi plan models that
-        // generation; the other backends' SBOM is
-        // publisher-generated. Docker models
-        // `dockerarg:NAME=value` as `--build-arg` (a
-        // malformed shape refuses instead of dropping as
-        // stock drops it), `sbom:<format>` as SBOM
-        // generation beside the archive against the
-        // resolved dist/configdir (`sbom_config`), and
-        // the container format buildflags, all judged
-        // whole, and docker and kiwi model the judged
+        // key. Docker and kiwi model `sbom:<format>` as
+        // SBOM generation beside the build artifacts (the
+        // stock recipes generate it there); the other
+        // backends' SBOM is publisher-generated. Docker
+        // additionally models `dockerarg:NAME=value` as
+        // `--build-arg` (a malformed shape refuses instead
+        // of dropping as stock drops it) and generates
+        // against the resolved dist/configdir
+        // (`sbom_config`); stock kiwi generation passes
+        // no dist/configdir for the modelled
+        // non-container types, so none travels. Docker
+        // also models the container format buildflags,
+        // judged whole. Docker and kiwi model the judged
         // `container-timestamp` buildflag. The whole
         // buildflags list travels as the applied
         // `buildflags` setting and the backend judges it
@@ -2433,11 +2434,11 @@ fn resolve_distro(
         // Settings a non-spec backend applies: arch honours
         // the buildconfig Release template as its pkgrel
         // stamp opt-in, docker and kiwi apply their
-        // retained buildflags (dockerarg stamps, sbom
-        // generation, container-timestamp, and docker
-        // container format choices). Every other
-        // setting refuses rather than travelling to a
-        // backend that drops it.
+        // retained whole buildflags lists (dockerarg
+        // stamps, sbom generation, container-timestamp,
+        // and docker container format choices). Every
+        // other setting refuses rather than
+        // travelling to a backend that drops it.
         let applied: &[&str] = match build_type {
             BuildType::Arch => &["release"],
             BuildType::Docker | BuildType::Kiwi => &["buildflags"],
@@ -12870,17 +12871,16 @@ Source: demo
     }
 
     #[test]
-    fn buildconfig_sbom_buildflag_travels_to_docker_refuses_for_kiwi() {
+    fn buildconfig_sbom_buildflag_travels_to_docker_and_kiwi() {
         // Stock build-recipe-docker and build-recipe-kiwi
         // generate the SBOM beside the build artifacts when
-        // the project config carries sbom:<format>. The
-        // docker plan models that generation, so the flag
-        // travels as the buildflags setting the plan
-        // applies; the kiwi plan models none, so it
-        // refuses naming the flag instead of being
-        // consumed and dropped. The publisher-generated
-        // shapes (rpm, deb, arch, apk, flatpak) pass in
-        // the sibling test above.
+        // the project config carries sbom:<format>. Both
+        // plans model that generation, so the flag travels
+        // as the buildflags setting the plan applies; an
+        // unmodelled format refuses naming the flag
+        // instead of being consumed and dropped. The
+        // publisher-generated shapes (rpm, deb, arch, apk,
+        // flatpak) pass in the sibling test above.
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join(".build.config");
         let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
@@ -12895,47 +12895,50 @@ Source: demo
             )
             .unwrap();
         };
-        for format in ["spdx", "cyclonedx", "spdx3"] {
-            write(BuildType::Docker, &format!("sbom:{format}"));
-            let (distro, _) = resolve_distro(
-                &args,
-                &env(dir.path()),
-                BuildType::Docker,
-                None,
-                "x86_64",
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                distro.settings().get("buildflags").map(Vec::as_slice),
-                Some([format!("sbom:{format}")].as_slice()),
-                "sbom travels to the docker plan: {distro:?}"
-            );
+        for build_type in [BuildType::Docker, BuildType::Kiwi] {
+            for format in ["spdx", "cyclonedx", "spdx3"] {
+                write(build_type, &format!("sbom:{format}"));
+                let (distro, _) =
+                    resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
+                        .unwrap();
+                assert_eq!(
+                    distro.settings().get("buildflags").map(Vec::as_slice),
+                    Some([format!("sbom:{format}")].as_slice()),
+                    "sbom travels to the {build_type:?} plan: {distro:?}"
+                );
+            }
+            write(build_type, "sbom:banana");
+            let error = resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
+                .unwrap_err();
+            assert!(error.contains("sbom"), "{build_type:?}: {error}");
         }
-        write(BuildType::Docker, "sbom:banana");
-        let error = resolve_distro(
+        // Dockerarg is validated and travels whole for
+        // kiwi beside the SBOM flag: stock kiwi does not
+        // consume it, and the backend judges the whole
+        // retained list (sbom generation and the judged
+        // container-timestamp among it) at init, declare,
+        // and plan.
+        write(BuildType::Kiwi, "dockerarg:TARGETARCH=amd64 sbom:spdx");
+        let (distro, _) = resolve_distro(
             &args,
             &env(dir.path()),
-            BuildType::Docker,
+            BuildType::Kiwi,
             None,
             "x86_64",
             None,
         )
-        .unwrap_err();
-        assert!(error.contains("sbom"), "{error}");
-        for format in ["spdx", "cyclonedx"] {
-            write(BuildType::Kiwi, &format!("sbom:{format}"));
-            let error = resolve_distro(
-                &args,
-                &env(dir.path()),
-                BuildType::Kiwi,
-                None,
-                "x86_64",
-                None,
-            )
-            .unwrap_err();
-            assert!(error.contains("sbom"), "kiwi {format}: {error}");
-        }
+        .unwrap();
+        assert_eq!(
+            distro.settings().get("buildflags").map(Vec::as_slice),
+            Some(
+                [
+                    "dockerarg:TARGETARCH=amd64".to_owned(),
+                    "sbom:spdx".to_owned()
+                ]
+                .as_slice()
+            ),
+            "whole list travels for kiwi: {distro:?}"
+        );
         // Scheduler flags beside no SBOM request still
         // pass; docker and kiwi whole buildflags lists
         // travel to the backend that judges them whole.
@@ -13089,7 +13092,7 @@ Source: demo
     }
 
     #[test]
-    fn buildconfig_dockerarg_buildflag_travels_to_docker_only() {
+    fn buildconfig_dockerarg_buildflag_travels_whole_list() {
         // Stock build-recipe-docker passes each
         // dockerarg:NAME=value as --build-arg (a stock
         // config default, e.g. TARGETARCH) and the docker

@@ -3796,17 +3796,16 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     })
 }
 
-fn declare_control(
-    request: &BuildRequest,
-) -> Result<
-    (
-        Declaration,
-        Vec<String>,
-        Vec<OrigtarEntry>,
-        Vec<BaselibsPair>,
-    ),
-    BackendError,
-> {
+/// The control-form declaration with its judged siblings:
+/// overlay names, origtar exports, baselibs generations.
+type ControlDeclaration = (
+    Declaration,
+    Vec<String>,
+    Vec<OrigtarEntry>,
+    Vec<BaselibsPair>,
+);
+
+fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, BackendError> {
     validate_request(request)?;
     // The control form carries no stamp opt-in: a scheduler
     // release counter is accepted and the recipe version
@@ -6250,7 +6249,7 @@ mod tests {
             "hello_1.0-1.diff.gz",
             "hello_1.0.orig.tar.gz.asc",
         ];
-        let (dir, request) = dsc_fixture(&v1, v1_files);
+        let (dir, request) = dsc_fixture(v1, v1_files);
         let declaration = DebBackend::new().declare(&request).unwrap();
         assert_eq!(declaration.inputs.len(), 4);
         let plan = DebBackend::new()

@@ -33,7 +33,9 @@ the README status line, unchanged by this document.
 One `SOURCE_DATE_EPOCH`, always set, derived from declared
 inputs only: latest changelog entry epoch, else source-control
 commit time, else a directly declared epoch, else the fixed
-fallback `315532800`. Present inputs that disagree refuse; a
+fallback `315532800`. Present inputs that disagree refuse
+(precedence names the recorded source when present inputs
+agree; it never picks a winner between differing epochs); a
 derived epoch in the future refuses; wall clock and checkout
 mtimes are never inputs. A backend profile that counts
 rebuilds into the epoch adds the build counter, itself a
@@ -83,7 +85,7 @@ through the escape hatch. The escape hatch requires a reason
 `upstream-tool-nondet`) and a linked tracking issue, stamped
 into the manifest so consumers can refuse or warn. An exact
 class with exclusions refuses; a `none` class without a
-linked issue refuses. Unknown backend or format shapes refuse
+linked issue (`#<number>` or an https URL) refuses. Unknown backend or format shapes refuse
 by name; a newly found nondeterminism source suspends the
 claim until faked or hatched.
 

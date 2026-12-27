@@ -2904,6 +2904,42 @@ stray prose
     }
 
     #[test]
+    fn plan_modulemd_directory_sidecar_refuses() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // Stock test -s sees a directory sidecar as present
+        // and writemodulemd then fails on it; silently
+        // ignoring it would drop the module artifact stock
+        // attempts to write.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-modulemd-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("_modulemd.yaml")).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap();
+        let error = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("_modulemd.yaml"),
+            "directory sidecar refusal names the file: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn declaration_from_summary() {
         let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/demo-1.tar.gz\nPatch0: fix.patch\nBuildRequires: gcc\nBuildRequires: gcc\n\n%package devel\n",

@@ -178,8 +178,12 @@ Target supported set (not yet supported):
 
 - rpm/spec — incl. baselibs, flavors, modulemd sidecar
   (`_modulemd.yaml` beside the recipe, stamped into
-  `OTHER/_modulemd.yaml` from the built RPMs; a `.pst`
-  sidecar and unmodelled document kinds refuse, and the
+  `OTHER/_modulemd.yaml` from the built RPMs in stock
+  `writemodulemd` rendering shape — document markers,
+  template key order, inline lists, folded description;
+  a `.pst` sidecar, a non-regular-file sidecar,
+  unmodelled document kinds, and structural shapes stock
+  would mangle refuse naming the construct, and the
   shape is corpus-modelled in the rpm full tier, not
   claim evidence until a clean dual-run updates the
   evidence tuple), cross/qemu arch

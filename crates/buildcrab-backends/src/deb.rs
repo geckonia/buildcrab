@@ -57,11 +57,17 @@
 //! a lintian failure fails the build, and post-build checks
 //! off skips it. A `build.script` beside a `.dsc` replaces
 //! the build command, as stock sources it in the extracted
-//! tree; stock source siblings that change the build without
-//! a modelled form (`baselibs-deb.conf` beside either form,
+//! tree. The control form builds source-inclusive, as stock
+//! does, and a control-form `build.origtar` directory is
+//! exported beside the source root before the build: each
+//! tarball gzips to the artifact directory, or recreates
+//! through its pristine-tar delta when one is present, and
+//! the directory leaves the tree. Stock source siblings
+//! that change the build without a modelled form (a
+//! `baselibs-deb.conf` generation shape beside either form,
 //! a control-form `build.script` stock misses after moving
-//! the source tree, a control-form `build.origtar`) refuse
-//! naming the file instead of being silently ignored.
+//! the source tree) refuse naming the file instead of being
+//! silently ignored.
 //! Provider-owns-root delegates to `sbuild
 //! --chroot-mode=unshare` instead: sbuild creates the chroot
 //! from its tarball, resolves build dependencies from the
@@ -69,9 +75,9 @@
 //! the layout other directory; the release stamp (which
 //! rewrites an extracted changelog engine-side), a
 //! `build.script`, a `debian.control` /
-//! `debian.changelog` overlay, and a `debian.obscpio`
-//! overlay refuse in that mode, as sbuild honours none of
-//! them.
+//! `debian.changelog` overlay, a `debian.obscpio` overlay,
+//! and a `build.origtar` export refuse in that mode, as
+//! sbuild honours none of them.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -1036,6 +1042,18 @@ struct SourceSiblings {
     build_script: bool,
     overlays: Vec<String>,
     obscpio: Option<Vec<ObscpioEntry>>,
+    origtar: Vec<OrigtarEntry>,
+}
+
+/// One judged control-form `build.origtar` export: the
+/// tarball in the directory, its pristine-tar delta when
+/// present, and the artifact name the export writes beside
+/// the source root.
+#[derive(Debug, Clone)]
+struct OrigtarEntry {
+    tar: String,
+    delta: Option<String>,
+    output: String,
 }
 
 /// One judged `debian.obscpio` entry: the normalised
@@ -1298,6 +1316,114 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
     Ok(entries)
 }
 
+/// Judge a control-form `build.origtar` directory: stock
+/// exports every `*.tar` in it beside the source root,
+/// recreating through a `<tar>*.delta` pristine-tar delta
+/// when one is present and gzipping the tarball otherwise,
+/// then removes the directory. The modelled shape is a real
+/// directory of regular files with UTF-8 bare names, at
+/// least one tarball, at most one delta per tarball, and
+/// export names that collide with nothing; anything else
+/// (a symlink, a subdirectory, an orphan or ambiguous
+/// delta) fails closed naming it. Other regular files are
+/// stock-ignored and leave with the directory.
+fn judge_origtar(dir: &Path, what: &str) -> Result<Vec<OrigtarEntry>, BackendError> {
+    let metadata = dir.symlink_metadata().map_err(|error| {
+        BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
+    })?;
+    if !metadata.is_dir() {
+        return Err(BackendError::Unsupported(format!(
+            "{what}: sibling build.origtar is not modelled; stock exports a build.origtar directory, this is not one"
+        )));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        BackendError::InvalidRecipe(format!("cannot read build.origtar directory: {error}"))
+    })?;
+    let mut tars = Vec::new();
+    let mut deltas = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            BackendError::InvalidRecipe(format!("cannot read build.origtar directory: {error}"))
+        })?;
+        let name = entry.file_name().into_string().map_err(|name| {
+            BackendError::Unsupported(format!(
+                "{what}: build.origtar entry {} is not modelled; export names are UTF-8",
+                named_value(&name.to_string_lossy())
+            ))
+        })?;
+        validate_bare_filename("build.origtar entry", &name)?;
+        let metadata = entry.path().symlink_metadata().map_err(|error| {
+            BackendError::InvalidRecipe(format!("cannot read build.origtar directory: {error}"))
+        })?;
+        if !metadata.is_file() {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: build.origtar entry {} is not modelled; stock exports regular tarball and delta files",
+                named_value(&name)
+            )));
+        }
+        if name.ends_with(".tar") {
+            tars.push(name);
+        } else if name.ends_with(".delta") {
+            deltas.push(name);
+        }
+    }
+    tars.sort();
+    deltas.sort();
+    if tars.is_empty() {
+        return Err(BackendError::Unsupported(format!(
+            "{what}: build.origtar carries no tarball; stock exports each *.tar in it and this shape exports nothing"
+        )));
+    }
+    let mut exports = Vec::new();
+    let mut outputs = HashSet::new();
+    for tar in &tars {
+        let matching: Vec<&String> = deltas
+            .iter()
+            .filter(|delta| delta.starts_with(tar.as_str()))
+            .collect();
+        let (delta, output) = match matching.as_slice() {
+            [] => (None, format!("{tar}.gz")),
+            [delta] => (
+                Some((*delta).clone()),
+                delta.strip_suffix(".delta").unwrap_or(delta).to_owned(),
+            ),
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: build.origtar tarball {} has {} deltas ({}); exactly one pristine-tar delta per tarball is modelled",
+                    named_value(tar),
+                    matching.len(),
+                    matching
+                        .iter()
+                        .map(|delta| delta.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
+        validate_bare_filename("build.origtar export", &output)?;
+        if !outputs.insert(output.clone()) {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: build.origtar exports {} twice; export names must be unique",
+                named_value(&output)
+            )));
+        }
+        exports.push(OrigtarEntry {
+            tar: tar.clone(),
+            delta,
+            output,
+        });
+    }
+    for delta in &deltas {
+        if !tars.iter().any(|tar| delta.starts_with(tar.as_str())) {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: build.origtar delta {} matches no tarball in the directory; stock recreates a tarball through its delta",
+                named_value(delta)
+            )));
+        }
+    }
+    Ok(exports)
+}
+
 /// A sibling `debian.*` file beside a `.dsc` is the
 /// debtransform form, modelled in `declare_transform`; the
 /// stock `.dsc` path and the `debian/control` form refuse
@@ -1317,8 +1443,8 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
 /// change the build without appearing in the recipe: a
 /// `baselibs-deb.conf` forces baselibs generation beside
 /// either form and a control-form `build.origtar` directory
-/// is exported as the upstream tarball; neither is modelled,
-/// so each refuses naming it rather than building past it.
+/// is exported as the upstream tarball, judged here and
+/// exported by the plan.
 /// A `build.script` beside a `.dsc` replaces the build
 /// command and is modelled; stock misses it in the control
 /// form (the source tree moves before the test), and
@@ -1414,10 +1540,7 @@ fn check_source_siblings(
                 )));
             }
             b"build.origtar" if control_form => {
-                return Err(BackendError::Unsupported(format!(
-                    "{what}: sibling {} is not modelled; it is exported as the upstream tarball in stock builds",
-                    named_value(&String::from_utf8_lossy(&bytes))
-                )));
+                siblings.origtar = judge_origtar(&entry.path(), what)?;
             }
             _ => {}
         }
@@ -3296,7 +3419,9 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     })
 }
 
-fn declare_control(request: &BuildRequest) -> Result<(Declaration, Vec<String>), BackendError> {
+fn declare_control(
+    request: &BuildRequest,
+) -> Result<(Declaration, Vec<String>, Vec<OrigtarEntry>), BackendError> {
     validate_request(request)?;
     // The control form carries no stamp opt-in: a scheduler
     // release counter is accepted and the recipe version
@@ -3338,6 +3463,18 @@ fn declare_control(request: &BuildRequest) -> Result<(Declaration, Vec<String>),
             source: InputSource::File(root.join(overlay)),
         });
     }
+    for entry in &siblings.origtar {
+        inputs.push(Input {
+            name: format!("origtar:{}", entry.tar),
+            source: InputSource::File(root.join("build.origtar").join(&entry.tar)),
+        });
+        if let Some(delta) = &entry.delta {
+            inputs.push(Input {
+                name: format!("origtar:{delta}"),
+                source: InputSource::File(root.join("build.origtar").join(delta)),
+            });
+        }
+    }
     Ok((
         Declaration {
             inputs,
@@ -3345,6 +3482,7 @@ fn declare_control(request: &BuildRequest) -> Result<(Declaration, Vec<String>),
             outputs: control.outputs,
         },
         siblings.overlays,
+        siblings.origtar,
     ))
 }
 
@@ -3374,6 +3512,71 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
     args.extend(overlays.iter().cloned());
     Ok(
         Step::build("deb-overlay", BuildCommand::new("/bin/sh", args)?)
+            .with_workdir(workdir(source_dir)?),
+    )
+}
+
+/// The `build.origtar` export step for the control form:
+/// each judged tarball exports beside the source root (the
+/// artifact directory, its parent) before the build, as
+/// stock exports it before moving the source tree: through
+/// its pristine-tar delta when one is present, gzipped
+/// otherwise, and the directory then leaves the tree so the
+/// source build does not carry it. The delta form extracts
+/// the tarball to a fresh temporary directory and recreates
+/// from its single top directory, as stock does; a root
+/// without `pristine-tar`, a tarball without exactly one top
+/// directory, and an export name already present beside the
+/// source root refuse naming the construct. Values travel
+/// as positional parameters, tar/delta/output triples with
+/// an empty delta for the gzip form, never interpolated.
+fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"build.origtar export: $1\" >&2; exit 1; }; \
+        test -d build.origtar || fail 'no build.origtar directory'; \
+        test ! -L build.origtar || fail 'build.origtar is a symlink'; \
+        root=$PWD; \
+        while [ $# -ge 3 ]; do \
+        tar=$1; delta=$2; output=$3; shift 3; \
+        test -f \"build.origtar/$tar\" || fail \"$tar is not a regular file\"; \
+        test ! -L \"build.origtar/$tar\" || fail \"$tar is a symlink\"; \
+        test ! -e \"../$output\" || fail \"$output already exists beside the source root\"; \
+        test ! -L \"../$output\" || fail \"$output is a symlink beside the source root\"; \
+        if [ -n \"$delta\" ]; then \
+        test -f \"build.origtar/$delta\" || fail \"$delta is not a regular file\"; \
+        test ! -L \"build.origtar/$delta\" || fail \"$delta is a symlink\"; \
+        command -v pristine-tar >/dev/null 2>&1 \
+        || fail 'pristine-tar is not installed in the build root'; \
+        tmp=$(mktemp -d \"$root/.buildcrab-origtar.XXXXXX\") \
+        || fail 'cannot create a temporary directory'; \
+        tar -xf \"build.origtar/$tar\" -C \"$tmp\" \
+        || { rm -rf \"$tmp\"; fail \"cannot extract $tar\"; }; \
+        count=0; top=; \
+        for entry in \"$tmp\"/* \"$tmp\"/.[!.]*; do \
+        [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue; \
+        count=$((count + 1)); top=$entry; done; \
+        if [ \"$count\" -ne 1 ] || [ ! -d \"$top\" ] || [ -L \"$top\" ]; then \
+        rm -rf \"$tmp\"; \
+        fail \"$tar does not carry exactly one top directory\"; fi; \
+        (cd \"$top\" && pristine-tar gentar \"$root/build.origtar/$delta\" \
+        \"$root/../$output\") \
+        || { rm -rf \"$tmp\"; fail \"pristine-tar recreation of $output failed\"; }; \
+        rm -rf \"$tmp\"; \
+        else \
+        gzip -n -c \"build.origtar/$tar\" > \"../$output\" \
+        || fail \"cannot gzip $tar\"; \
+        fi; \
+        test -f \"../$output\" || fail \"$output was not exported\"; \
+        done; \
+        rm -rf build.origtar";
+    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-origtar".into()];
+    for entry in entries {
+        args.push(entry.tar.clone());
+        args.push(entry.delta.clone().unwrap_or_default());
+        args.push(entry.output.clone());
+    }
+    Ok(
+        Step::build("deb-origtar", BuildCommand::new("/bin/sh", args)?)
             .with_workdir(workdir(source_dir)?),
     )
 }
@@ -3746,7 +3949,8 @@ fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
 /// changelog engine-side, which no sbuild option honours.
 /// A `build.script`, a `debian.control` /
 /// `debian.changelog` overlay, a `debian.obscpio` overlay,
-/// and a debtransform template refuse the same way. A
+/// a `build.origtar` export, and a debtransform template
+/// refuse the same way. A
 /// `source_date_epoch` refuses too: sbuild derives its
 /// own epoch from the changelog inside the chroot, so the
 /// requested epoch has no honoured spelling there and
@@ -3762,10 +3966,10 @@ fn provider_sbuild_plan(
     let dist = sbuild_dist(request)?;
     let packages = provider_local_packages(request, "deb", Some("--extra-package"))?;
     let form = recipe_form(request)?;
-    let (declaration, stamp, build_script, overlays, obscpio, transform) = match form {
+    let (declaration, stamp, build_script, overlays, obscpio, transform, origtar) = match form {
         RecipeForm::Control => {
-            let (declaration, overlays) = declare_control(request)?;
-            (declaration, None, false, overlays, false, false)
+            let (declaration, overlays, origtar) = declare_control(request)?;
+            (declaration, None, false, overlays, false, false, origtar)
         }
         RecipeForm::Dsc => {
             let declared = declare_dsc(request)?;
@@ -3779,6 +3983,7 @@ fn provider_sbuild_plan(
                 Vec::new(),
                 declared.obscpio.is_some(),
                 declared.transform.is_some(),
+                Vec::new(),
             )
         }
     };
@@ -3828,6 +4033,15 @@ fn provider_sbuild_plan(
             "deb debian.obscpio overlay cannot be honoured in \
              provider-owns-root mode: stock unpacks it over debian/ \
              before the build and sbuild has no equivalent option"
+                .into(),
+        ));
+    }
+    if !origtar.is_empty() {
+        return Err(BackendError::Unsupported(
+            "deb build.origtar cannot be honoured in \
+             provider-owns-root mode: stock exports it beside the \
+             source root before the build and sbuild has no \
+             equivalent option"
                 .into(),
         ));
     }
@@ -3950,7 +4164,7 @@ impl RecipeBackend for DebBackend {
         validate_request(request)?;
         super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
-            RecipeForm::Control => declare_control(request).map(|(declaration, _)| declaration),
+            RecipeForm::Control => declare_control(request).map(|(declaration, _, _)| declaration),
             RecipeForm::Dsc => declare_dsc(request).map(|declared| declared.declaration),
         }?;
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
@@ -4026,25 +4240,43 @@ impl RecipeBackend for DebBackend {
         validate_dependency_flags(request, self.supported_dependency_flags())?;
         validate_distro_settings(request, &[])?;
         let form = recipe_form(request)?;
-        let (mut declaration, stamp, build_script, include_binaries, overlays, obscpio, transform) =
-            match form {
-                RecipeForm::Control => {
-                    let (declaration, overlays) = declare_control(request)?;
-                    (declaration, None, false, false, overlays, None, None)
-                }
-                RecipeForm::Dsc => {
-                    let declared = declare_dsc(request)?;
-                    (
-                        declared.declaration,
-                        declared.stamp,
-                        declared.build_script,
-                        declared.include_binaries,
-                        Vec::new(),
-                        declared.obscpio,
-                        declared.transform,
-                    )
-                }
-            };
+        let (
+            mut declaration,
+            stamp,
+            build_script,
+            include_binaries,
+            overlays,
+            obscpio,
+            transform,
+            origtar,
+        ) = match form {
+            RecipeForm::Control => {
+                let (declaration, overlays, origtar) = declare_control(request)?;
+                (
+                    declaration,
+                    None,
+                    false,
+                    false,
+                    overlays,
+                    None,
+                    None,
+                    origtar,
+                )
+            }
+            RecipeForm::Dsc => {
+                let declared = declare_dsc(request)?;
+                (
+                    declared.declaration,
+                    declared.stamp,
+                    declared.build_script,
+                    declared.include_binaries,
+                    Vec::new(),
+                    declared.obscpio,
+                    declared.transform,
+                    Vec::new(),
+                )
+            }
+        };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
 
         // Install mirrors stock obs-build's deb shape and
@@ -4158,25 +4390,19 @@ impl RecipeBackend for DebBackend {
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
 
-        // The .dsc form builds source-inclusive, as stock
+        // Both forms build source-inclusive, as stock
         // build-recipe-dsc does: no binary-only --build
         // restriction, and -sa forces the source tarball
         // into .changes even when the previous changelog
-        // entry shares the upstream version. The
-        // debian/control form stays binary-only.
-        let mut args = if stamp.is_some() || form == RecipeForm::Dsc {
-            vec![
-                "--unsigned-source".into(),
-                "--unsigned-changes".into(),
-                "-sa".into(),
-            ]
-        } else {
-            vec![
-                "--build=any,all".into(),
-                "--unsigned-source".into(),
-                "--unsigned-changes".into(),
-            ]
-        };
+        // entry shares the upstream version. The control
+        // form's source build reads the exported
+        // build.origtar tarball beside the source root when
+        // the format needs an orig.
+        let mut args = vec![
+            "--unsigned-source".into(),
+            "--unsigned-changes".into(),
+            "-sa".into(),
+        ];
         if include_binaries || transform.as_ref().is_some_and(|transform| transform.quilt) {
             // A stock quilt DEBTRANSFORM-FILES, and binary
             // files in a generated quilt debian tarball (a
@@ -4228,6 +4454,9 @@ impl RecipeBackend for DebBackend {
                 })?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
                 let mut steps = Vec::new();
+                if !origtar.is_empty() {
+                    steps.push(origtar_step(&origtar, &source_dir)?);
+                }
                 if !overlays.is_empty() {
                     steps.push(overlay_step(&overlays, &source_dir)?);
                 }
@@ -4506,14 +4735,20 @@ impl RecipeBackend for DebBackend {
                         spec(&artifact_dir, "buildinfo", "*.buildinfo")?.optional(),
                         spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
                     ];
-                    if form == RecipeForm::Dsc {
-                        // The rebuilt source set by format:
-                        // tarballs (native/quilt/1.0), the
-                        // 1.0 diff, the git bundle and its
-                        // shallow file, and orig signatures.
-                        for glob in ["*.tar.*", "*.diff.*", "*.git", "*.gitshallow"] {
-                            specs.push(spec(&artifact_dir, "source-tarball", glob)?.optional());
-                        }
+                    // The rebuilt source set by format:
+                    // tarballs (native/quilt/1.0), the 1.0
+                    // diff, the git bundle and its shallow
+                    // file, and orig signatures, in both
+                    // forms.
+                    for glob in ["*.tar.*", "*.diff.*", "*.git", "*.gitshallow"] {
+                        specs.push(spec(&artifact_dir, "source-tarball", glob)?.optional());
+                    }
+                    // The exported build.origtar tarballs are
+                    // required artifacts by exact name; the
+                    // optional globs above may also match
+                    // them, collection deduplicates.
+                    for entry in &origtar {
+                        specs.push(spec(&artifact_dir, "source-tarball", &entry.output)?);
                     }
                     specs
                 }
@@ -8187,10 +8422,10 @@ mod tests {
     #[test]
     fn stock_build_siblings_modelled_and_refused() {
         // A baselibs-deb.conf forces baselibs in stock
-        // builds beside either recipe form and a
-        // build.origtar is exported as the upstream tarball
-        // in the control form only; neither is modelled, so
-        // each refuses naming it. A build.script beside a
+        // builds beside either recipe form and refuses
+        // naming it; a build.origtar that is not a directory
+        // refuses naming it (the directory form exports, in
+        // the origtar test below). A build.script beside a
         // .dsc replaces the build command and is modelled;
         // in the control form, where stock misses it after
         // moving the source tree, it refuses rather than
@@ -8254,6 +8489,103 @@ mod tests {
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
         std::fs::create_dir(dir.join("build.script")).unwrap();
         assert!(DebBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn control_origtar_exports_and_builds_source_inclusive() {
+        // A build.origtar directory: the plain tarball
+        // gzips beside the source root, the delta tarball
+        // recreates through pristine-tar, both are declared
+        // inputs and required artifacts, and the control
+        // build is source-inclusive with -sa, as stock.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let origtar = dir.join("build.origtar");
+        std::fs::create_dir(&origtar).unwrap();
+        std::fs::write(origtar.join("hello_1.0.orig.tar"), "tar").unwrap();
+        std::fs::write(origtar.join("hello_1.0.orig.tar.xz.delta"), "delta").unwrap();
+        std::fs::write(origtar.join("data_1.0.tar"), "tar").unwrap();
+        std::fs::write(origtar.join("README"), "ignored").unwrap();
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(
+            input_names,
+            [
+                "recipe",
+                "origtar:data_1.0.tar",
+                "origtar:hello_1.0.orig.tar",
+                "origtar:hello_1.0.orig.tar.xz.delta",
+            ]
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps[0].id, "deb-origtar");
+        assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
+        let build_args = format!("{:?}", steps[1].command.args());
+        assert!(build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("--build=any,all"), "{build_args}");
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        for pattern in ["usr/src/packages/data_1.0.tar.gz", "usr/src/packages/hello_1.0.orig.tar.xz"] {
+            assert!(patterns.contains(&pattern), "{pattern}: {patterns:?}");
+        }
+        // Provider-owns-root refuses the export: sbuild
+        // honours none of it.
+        assert!(matches!(
+            DebBackend::new().plan(&PlanContext::new(
+                &request,
+                ExecutionMode::ProviderOwnsRoot
+            )),
+            Err(BackendError::Unsupported(message)) if message.contains("build.origtar")
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Shapes outside the modelled set refuse naming the
+        // construct: no tarball, an orphan delta, two deltas
+        // for one tarball, a subdirectory entry.
+        for files in [
+            vec!["README"],
+            vec!["hello_1.0.tar", "other_1.0.tar.gz.delta"],
+            vec![
+                "hello_1.0.tar",
+                "hello_1.0.tar.gz.delta",
+                "hello_1.0.tar.xz.delta",
+            ],
+        ] {
+            let (dir, request) =
+                fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+            let origtar = dir.join("build.origtar");
+            std::fs::create_dir(&origtar).unwrap();
+            for file in &files {
+                std::fs::write(origtar.join(file), "x").unwrap();
+            }
+            assert!(
+                matches!(
+                    DebBackend::new().declare(&request),
+                    Err(BackendError::Unsupported(_))
+                ),
+                "{files:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::create_dir_all(dir.join("build.origtar/sub")).unwrap();
+        std::fs::write(dir.join("build.origtar/hello_1.0.tar"), "x").unwrap();
+        assert!(matches!(
+            DebBackend::new().declare(&request),
+            Err(BackendError::Unsupported(_))
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

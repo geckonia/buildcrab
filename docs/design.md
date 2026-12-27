@@ -176,7 +176,9 @@ wildcard.
 
 Target supported set (not yet supported):
 
-- rpm/spec — incl. baselibs, flavors, modules, cross/qemu arch
+- rpm/spec — incl. baselibs, flavors, modulemd sidecar
+  (`_modulemd.yaml` beside the recipe, stamped into
+  `OTHER/_modulemd.yaml` from the built RPMs), cross/qemu arch
 - flatpak — manifest parse
   (app-id/runtime/sdk), archive-source URL rewrite to local files
   for offline build, runtime/SDK tarball unpack, flatpak-builder +
@@ -216,7 +218,8 @@ stage, naming the capability.
 - Worker-grade: untrusted-source isolation, multi-arch native
   (x86_64/aarch64/ppc64le/s390x/riscv64) + qemu-user emulation,
   dispatcher constraints (jobs/disk/memory), `_buildenv`/`_buildinfo`
-  artifacts, baselibs/flavor/module builds.
+  artifacts, baselibs/flavor builds and the modulemd
+  sidecar stamp.
 - Fallback to obs-build is an explicit per-project/worker flag,
   visible in logs. No silent fallback inside the engine.
 
@@ -231,7 +234,7 @@ stage, naming the capability.
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks, with its own corpus. |
 | Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim requires a clean dual-run corpus, expressed as config data and declared backend capabilities, not release-specific code paths. Unclaimed targets refuse loudly rather than build wrong. |
-| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. |
+| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses. |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |
 | Ostree repo publishing, signed flatpak bundles | Current obs-build behaviour is unsigned bundle, ostree repo discarded. Parity scope; differentiator only if a real instance asks. |

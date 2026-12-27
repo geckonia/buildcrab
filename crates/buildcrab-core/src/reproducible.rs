@@ -1,0 +1,974 @@
+//! Reproducible-build core surface: canonical environment,
+//! `SOURCE_DATE_EPOCH` derivation, and the hash manifest.
+//!
+//! Hash-exact means identical declared inputs produce
+//! byte-identical unsigned artifacts, proven by a rerun under a
+//! perturbed outer environment compared with zero normalization.
+//! This module is the shared core every backend profile consumes;
+//! it carries no distro assumptions and changes no claimed entry.
+//! See `docs/reproducible-builds.md` for the full bound.
+//!
+//! The bound is canonical identity plus detection: ambient values
+//! are faked or scrubbed here, and anything that still escapes
+//! (a recipe embedding wall time, randomness, or a fresh UUID
+//! into payload content) is caught by the perturbed-rerun
+//! manifest comparison, never normalized away. Cryptographic
+//! randomness is never faked; it goes through the escape hatch
+//! stamped into the manifest.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// Repro manifest format version emitted by
+/// [`ReproManifest::to_json`].
+pub const REPRO_MANIFEST_VERSION: u32 = 1;
+
+/// Canonical UTS hostname inside the build root.
+pub const CANONICAL_HOSTNAME: &str = "reproducible";
+/// Canonical build user name.
+pub const CANONICAL_USER: &str = "abuild";
+/// Canonical build uid.
+pub const CANONICAL_UID: u32 = 1000;
+/// Canonical build gid.
+pub const CANONICAL_GID: u32 = 1000;
+/// Canonical `HOME` inside the build root.
+pub const CANONICAL_HOME: &str = "/home/abuild";
+/// Canonical build directory inside the build root.
+pub const CANONICAL_BUILD_PATH: &str = "/home/abuild/build";
+/// Canonical umask for build steps.
+pub const CANONICAL_UMASK: u32 = 0o022;
+/// Fixed `SOURCE_DATE_EPOCH` fallback when no declared input
+/// carries a source time: 1980-01-01T00:00:00Z.
+pub const FALLBACK_SOURCE_DATE_EPOCH: u64 = 315_532_800;
+/// Plausibility ceiling for a source date epoch:
+/// 2100-01-01T00:00:00Z, matching the request contract.
+pub const MAX_SOURCE_DATE_EPOCH: u64 = 4_102_444_800;
+
+/// Where a derived `SOURCE_DATE_EPOCH` came from. Recorded in
+/// the manifest so a hash comparison stays auditable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SdeSource {
+    /// Latest changelog entry epoch, parsed by the caller from
+    /// the declared source tree.
+    Changelog,
+    /// Source-control commit time of the declared revision.
+    ScmCommit,
+    /// Epoch declared directly by the caller.
+    Declared,
+    /// No declared source time; the fixed fallback.
+    FixedFallback,
+}
+
+/// Declared inputs a `SOURCE_DATE_EPOCH` derives from. Every
+/// field is a declared input; wall clock and checkout mtimes
+/// are not inputs and never enter here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SdeInputs {
+    /// Latest changelog entry epoch, when the source carries a
+    /// changelog.
+    pub changelog_epoch: Option<u64>,
+    /// Commit time of the declared source revision, when known.
+    pub scm_commit_epoch: Option<u64>,
+    /// Epoch declared directly by the caller, when given.
+    pub declared_epoch: Option<u64>,
+    /// Build counter added to the source epoch, when the
+    /// backend profile counts rebuilds into the epoch. The
+    /// counter is a declared input: identical inputs including
+    /// the counter are hash-exact, a counter increment produces
+    /// a new epoch by design.
+    pub build_counter: Option<u64>,
+}
+
+/// A derived `SOURCE_DATE_EPOCH` with its derivation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DerivedSde {
+    /// The epoch exported into the build environment.
+    pub epoch: u64,
+    /// Which declared input the epoch came from.
+    pub source: SdeSource,
+    /// Build counter added to the source epoch, when the
+    /// profile counts rebuilds into the epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_counter: Option<u64>,
+}
+
+/// Why a reproducible-build value refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReproError {
+    /// A declared epoch is zero or past the plausibility
+    /// ceiling.
+    ImplausibleEpoch { field: &'static str, epoch: u64 },
+    /// Declared inputs disagree on the source epoch.
+    /// Disagreement is an error, not a coin flip.
+    EpochDisagreement {
+        changelog_epoch: Option<u64>,
+        scm_commit_epoch: Option<u64>,
+        declared_epoch: Option<u64>,
+    },
+    /// The derived epoch is in the future at derivation time.
+    FutureEpoch { epoch: u64, now_epoch: u64 },
+    /// Adding the build counter overflowed the epoch.
+    CounterOverflow { epoch: u64, build_counter: u64 },
+    /// A manifest field is invalid.
+    InvalidManifest { field: &'static str, reason: String },
+    /// Two manifests differ; the first differing artifact path
+    /// in bytewise order, or `None` when only profile fields
+    /// differ.
+    ManifestMismatch { first_differing: Option<String> },
+}
+
+impl std::fmt::Display for ReproError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReproError::ImplausibleEpoch { field, epoch } => {
+                write!(
+                    f,
+                    "{field} epoch {epoch} is not a plausible source date epoch"
+                )
+            }
+            ReproError::EpochDisagreement {
+                changelog_epoch,
+                scm_commit_epoch,
+                declared_epoch,
+            } => write!(
+                f,
+                "declared source epochs disagree (changelog {changelog_epoch:?}, \
+                 scm commit {scm_commit_epoch:?}, declared {declared_epoch:?}); refusing"
+            ),
+            ReproError::FutureEpoch { epoch, now_epoch } => write!(
+                f,
+                "derived SOURCE_DATE_EPOCH {epoch} is in the future at {now_epoch}; refusing"
+            ),
+            ReproError::CounterOverflow {
+                epoch,
+                build_counter,
+            } => write!(
+                f,
+                "build counter {build_counter} overflows SOURCE_DATE_EPOCH {epoch}; refusing"
+            ),
+            ReproError::InvalidManifest { field, reason } => {
+                write!(f, "invalid repro manifest {field}: {reason}")
+            }
+            ReproError::ManifestMismatch { first_differing } => match first_differing {
+                Some(path) => write!(f, "repro manifests differ at artifact {path:?}"),
+                None => write!(f, "repro manifests differ in profile fields"),
+            },
+        }
+    }
+}
+
+impl std::error::Error for ReproError {}
+
+fn plausible(field: &'static str, epoch: u64) -> Result<u64, ReproError> {
+    if epoch == 0 || epoch > MAX_SOURCE_DATE_EPOCH {
+        return Err(ReproError::ImplausibleEpoch { field, epoch });
+    }
+    Ok(epoch)
+}
+
+/// Derive the one `SOURCE_DATE_EPOCH` for a build from declared
+/// inputs only. Precedence is changelog, then source-control
+/// commit, then a directly declared epoch, then the fixed
+/// fallback; present inputs that disagree refuse. The build
+/// counter, when the profile carries one, is added to the
+/// source epoch. A derived epoch in the future at `now_epoch`
+/// refuses. `now_epoch` is a bound for the future check only;
+/// it never becomes the epoch.
+pub fn derive_source_date_epoch(
+    inputs: &SdeInputs,
+    now_epoch: u64,
+) -> Result<DerivedSde, ReproError> {
+    let changelog = inputs
+        .changelog_epoch
+        .map(|epoch| plausible("changelog", epoch))
+        .transpose()?;
+    let scm = inputs
+        .scm_commit_epoch
+        .map(|epoch| plausible("scm_commit", epoch))
+        .transpose()?;
+    let declared = inputs
+        .declared_epoch
+        .map(|epoch| plausible("declared", epoch))
+        .transpose()?;
+    let present: Vec<u64> = [changelog, scm, declared].into_iter().flatten().collect();
+    if present.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(ReproError::EpochDisagreement {
+            changelog_epoch: changelog,
+            scm_commit_epoch: scm,
+            declared_epoch: declared,
+        });
+    }
+    let (base, source) = if let Some(epoch) = changelog {
+        (epoch, SdeSource::Changelog)
+    } else if let Some(epoch) = scm {
+        (epoch, SdeSource::ScmCommit)
+    } else if let Some(epoch) = declared {
+        (epoch, SdeSource::Declared)
+    } else {
+        (FALLBACK_SOURCE_DATE_EPOCH, SdeSource::FixedFallback)
+    };
+    let epoch = match inputs.build_counter {
+        Some(counter) => base
+            .checked_add(counter)
+            .ok_or(ReproError::CounterOverflow {
+                epoch: base,
+                build_counter: counter,
+            })?,
+        None => base,
+    };
+    plausible("derived", epoch)?;
+    if epoch > now_epoch {
+        return Err(ReproError::FutureEpoch { epoch, now_epoch });
+    }
+    Ok(DerivedSde {
+        epoch,
+        source,
+        build_counter: inputs.build_counter,
+    })
+}
+
+/// The canonical build environment for one derived epoch: fixed
+/// identity, locale, timezone, and hash seeds, so ambient host
+/// values have nothing to leak through. Bytewise sorting under
+/// `C.UTF-8` is part of the profile.
+pub fn canonical_environment(sde: &DerivedSde) -> BTreeMap<String, String> {
+    [
+        ("SOURCE_DATE_EPOCH", sde.epoch.to_string()),
+        ("TZ", "UTC".to_owned()),
+        ("LC_ALL", "C.UTF-8".to_owned()),
+        ("LANG", "C.UTF-8".to_owned()),
+        ("HOME", CANONICAL_HOME.to_owned()),
+        ("USER", CANONICAL_USER.to_owned()),
+        ("LOGNAME", CANONICAL_USER.to_owned()),
+        ("HOSTNAME", CANONICAL_HOSTNAME.to_owned()),
+        ("TMPDIR", "/tmp".to_owned()),
+        (
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        ),
+        ("PYTHONHASHSEED", "0".to_owned()),
+        ("PERL_HASH_SEED", "0".to_owned()),
+        ("PERL_PERTURB_KEYS", "0".to_owned()),
+        ("ZERO_AR_DATE", "1".to_owned()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+/// Scrub an outer environment down to the canonical one. The
+/// outer map is ambient by definition: nothing in it survives,
+/// including values that happen to name canonical keys with
+/// non-canonical values. Declared backend profile values are
+/// recorded in the manifest profile, never merged into the
+/// canonical environment.
+pub fn scrub_environment(
+    _outer: &BTreeMap<String, String>,
+    sde: &DerivedSde,
+) -> BTreeMap<String, String> {
+    canonical_environment(sde)
+}
+
+/// Check a proposed build environment against the canonical
+/// profile for `sde`. Returns the bytewise-sorted names of
+/// variables that are missing, carry a non-canonical value, or
+/// are present without being canonical. An empty result is the
+/// canonical environment exactly; anything else is a profile
+/// override and stamps the result not-reproducible rather than
+/// passing silently.
+pub fn canonical_environment_violations(
+    env: &BTreeMap<String, String>,
+    sde: &DerivedSde,
+) -> Vec<String> {
+    let canonical = canonical_environment(sde);
+    let mut violations: Vec<String> = Vec::new();
+    for (key, value) in &canonical {
+        if env.get(key) != Some(value) {
+            violations.push(key.clone());
+        }
+    }
+    for key in env.keys() {
+        if !canonical.contains_key(key) {
+            violations.push(key.clone());
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    violations
+}
+
+/// Clamp a payload mtime to the source date epoch: newer
+/// ambient mtimes become the epoch, older intentional mtimes
+/// are preserved.
+pub fn clamp_mtime(mtime: u64, sde: &DerivedSde) -> u64 {
+    mtime.min(sde.epoch)
+}
+
+/// Sort names bytewise, the canonical order for directory
+/// entries, archive members, and artifact lists regardless of
+/// readdir order or locale.
+pub fn sort_bytewise(names: &mut [String]) {
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+}
+
+/// Derive a stable UUID for an artifact role from declared
+/// inputs: namespace, source date epoch, label, and input
+/// hash. Derived, never zeroed and never random, so identical
+/// inputs carry identical identifiers and different inputs do
+/// not collide on a zeroed value.
+pub fn derived_uuid(
+    namespace: &str,
+    label: &str,
+    sde: &DerivedSde,
+    input_hash: &str,
+) -> Result<String, ReproError> {
+    if namespace.is_empty()
+        || label.is_empty()
+        || namespace.chars().any(char::is_control)
+        || label.chars().any(char::is_control)
+    {
+        return Err(invalid(
+            "derived_uuid",
+            "namespace and label must be plain text",
+        ));
+    }
+    if !valid_sha256(input_hash) {
+        return Err(invalid(
+            "derived_uuid",
+            "input hash is not a lowercase hex SHA-256",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    for part in [
+        namespace.as_bytes(),
+        label.as_bytes(),
+        input_hash.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.update(sde.epoch.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Version 5 (name-based) and RFC 4122 variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    ))
+}
+
+/// Reproducibility class of one artifact or one build result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case", tag = "class")]
+pub enum ReproClass {
+    /// Byte-identical across perturbed reruns, signed form
+    /// included.
+    Exact,
+    /// Byte-identical unsigned artifact; signing is a post-step
+    /// outside the hash boundary.
+    ExactUnsigned,
+    /// Not reproducible, through the declared escape hatch:
+    /// a reason and a linked tracking issue, stamped into the
+    /// manifest so consumers can refuse or warn.
+    None {
+        /// Why the artifact cannot be hash-exact.
+        reason: EscapeReason,
+        /// Linked tracking issue for the escape.
+        issue: String,
+    },
+}
+
+/// Why an artifact goes through the escape hatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EscapeReason {
+    /// Cryptographic randomness that must not be faked.
+    CryptoRandom,
+    /// A signing key or signature inside the artifact.
+    SigningKey,
+    /// A filesystem image populated through a mount, whose
+    /// on-disk layout carries kernel allocation state.
+    MountPopulatedFs,
+    /// An upstream tool with nondeterministic output the
+    /// profile cannot fake or pin.
+    UpstreamToolNondet,
+}
+
+/// One artifact in the repro manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReproArtifact {
+    /// Path relative to the build root, `/`-separated.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the unsigned artifact.
+    pub sha256: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Artifact role, opaque to the core (backend-owned).
+    pub role: String,
+    /// Reproducibility class of this artifact.
+    pub repro_class: ReproClass,
+    /// Named parts excluded from the hash claim. Non-empty
+    /// exclusions require the escape hatch; an exact class
+    /// with exclusions refuses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<String>,
+    /// Sub-hashes (archive members, layers, config) by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_hashes: BTreeMap<String, String>,
+}
+
+/// The hash manifest for one build: deterministic and
+/// canonical, with no ambient timestamps or host values. The
+/// run record (ambient detail for debugging) is a separate
+/// document and is never hashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReproManifest {
+    /// Manifest schema version.
+    pub version: u32,
+    /// Backend id the artifacts were built by.
+    pub backend: String,
+    /// Lowercase hex SHA-256 over the declared inputs.
+    pub input_hash: String,
+    /// Derived source date epoch and its derivation record.
+    pub source_date_epoch: DerivedSde,
+    /// Canonical environment the build ran under.
+    pub canonical_env: BTreeMap<String, String>,
+    /// Tool and compressor versions, by name.
+    pub tool_versions: BTreeMap<String, String>,
+    /// Backend reproducibility profile values (macros,
+    /// compression, thread settings), by name.
+    pub profile: BTreeMap<String, String>,
+    /// Artifacts, sorted bytewise by path.
+    pub artifacts: Vec<ReproArtifact>,
+}
+
+fn invalid(field: &'static str, reason: impl Into<String>) -> ReproError {
+    ReproError::InvalidManifest {
+        field,
+        reason: reason.into(),
+    }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn valid_artifact_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && !path.chars().any(char::is_control)
+}
+
+fn validate_repro_class(class: &ReproClass, exclusions: &[String]) -> Result<(), ReproError> {
+    match class {
+        ReproClass::Exact | ReproClass::ExactUnsigned => {
+            if exclusions.is_empty() {
+                Ok(())
+            } else {
+                Err(invalid(
+                    "exclusions",
+                    "an exact repro class carries no exclusions; \
+                     declare the escape hatch instead",
+                ))
+            }
+        }
+        ReproClass::None { issue, .. } => {
+            if issue.is_empty() || issue.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                Err(invalid(
+                    "issue",
+                    "the escape hatch requires a linked tracking issue",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ReproManifest {
+    /// Build a validated manifest. Artifacts are sorted
+    /// bytewise by path; duplicate paths, malformed hashes,
+    /// escaping paths, and escape-hatch entries without a
+    /// linked issue refuse. The canonical environment must be
+    /// the canonical profile for the manifest epoch exactly.
+    pub fn new(
+        backend: impl Into<String>,
+        input_hash: impl Into<String>,
+        source_date_epoch: DerivedSde,
+        canonical_env: BTreeMap<String, String>,
+        tool_versions: BTreeMap<String, String>,
+        profile: BTreeMap<String, String>,
+        mut artifacts: Vec<ReproArtifact>,
+    ) -> Result<Self, ReproError> {
+        let backend = backend.into();
+        if !valid_token(&backend) {
+            return Err(invalid("backend", "not a plain backend id"));
+        }
+        let input_hash = input_hash.into();
+        if !valid_sha256(&input_hash) {
+            return Err(invalid("input_hash", "not a lowercase hex SHA-256"));
+        }
+        plausible("source_date_epoch", source_date_epoch.epoch)?;
+        let violations = canonical_environment_violations(&canonical_env, &source_date_epoch);
+        if !violations.is_empty() {
+            return Err(invalid(
+                "canonical_env",
+                format!("not the canonical profile: {}", violations.join(", ")),
+            ));
+        }
+        for (name, version) in &tool_versions {
+            if !valid_token(name) || version.is_empty() || version.chars().any(char::is_control) {
+                return Err(invalid("tool_versions", format!("bad entry {name:?}")));
+            }
+        }
+        for (name, value) in &profile {
+            if !valid_token(name) || value.is_empty() || value.chars().any(char::is_control) {
+                return Err(invalid("profile", format!("bad entry {name:?}")));
+            }
+        }
+        artifacts.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        for pair in artifacts.windows(2) {
+            if pair[0].path == pair[1].path {
+                return Err(invalid(
+                    "artifacts",
+                    format!("duplicate artifact path {:?}", pair[0].path),
+                ));
+            }
+        }
+        for artifact in &artifacts {
+            if !valid_artifact_path(&artifact.path) {
+                return Err(invalid(
+                    "path",
+                    format!("not a relative artifact path: {:?}", artifact.path),
+                ));
+            }
+            if !valid_sha256(&artifact.sha256) {
+                return Err(invalid(
+                    "sha256",
+                    format!("not a lowercase hex SHA-256 for {:?}", artifact.path),
+                ));
+            }
+            if !valid_token(&artifact.role) {
+                return Err(invalid(
+                    "role",
+                    format!("not a plain role token for {:?}", artifact.path),
+                ));
+            }
+            validate_repro_class(&artifact.repro_class, &artifact.exclusions)?;
+            for exclusion in &artifact.exclusions {
+                if exclusion.is_empty() || exclusion.chars().any(char::is_control) {
+                    return Err(invalid(
+                        "exclusions",
+                        format!("bad exclusion for {:?}", artifact.path),
+                    ));
+                }
+            }
+            for (name, hash) in &artifact.sub_hashes {
+                if !valid_token(name) || !valid_sha256(hash) {
+                    return Err(invalid(
+                        "sub_hashes",
+                        format!("bad sub-hash {name:?} for {:?}", artifact.path),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            version: REPRO_MANIFEST_VERSION,
+            backend,
+            input_hash,
+            source_date_epoch,
+            canonical_env,
+            tool_versions,
+            profile,
+            artifacts,
+        })
+    }
+
+    /// Deterministic JSON: fixed field order, sorted maps and
+    /// artifacts, trailing newline. Identical manifests render
+    /// byte-identically under any outer environment.
+    pub fn to_json(&self) -> String {
+        let mut json =
+            serde_json::to_string_pretty(self).expect("manifest fields always serialize");
+        json.push('\n');
+        json
+    }
+
+    /// Compare two manifests with zero normalization: the
+    /// perturbed-rerun gate. Any difference refuses, naming
+    /// the first differing artifact path in bytewise order.
+    /// Parity waivers never apply here.
+    pub fn compare(&self, other: &ReproManifest) -> Result<(), ReproError> {
+        if self == other {
+            return Ok(());
+        }
+        let mut paths: Vec<&str> = self
+            .artifacts
+            .iter()
+            .chain(other.artifacts.iter())
+            .map(|artifact| artifact.path.as_str())
+            .collect();
+        paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        paths.dedup();
+        let first_differing = paths.into_iter().find(|path| {
+            let mine = self.artifacts.iter().find(|a| a.path == *path);
+            let theirs = other.artifacts.iter().find(|a| a.path == *path);
+            mine != theirs
+        });
+        Err(ReproError::ManifestMismatch {
+            first_differing: first_differing.map(str::to_owned),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+    const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn derived(epoch: u64) -> DerivedSde {
+        derive_source_date_epoch(
+            &SdeInputs {
+                changelog_epoch: Some(epoch),
+                ..SdeInputs::default()
+            },
+            NOW,
+        )
+        .unwrap()
+    }
+
+    fn artifact(path: &str, sha256: &str) -> ReproArtifact {
+        ReproArtifact {
+            path: path.to_owned(),
+            sha256: sha256.to_owned(),
+            size: 3,
+            role: "package".to_owned(),
+            repro_class: ReproClass::ExactUnsigned,
+            exclusions: Vec::new(),
+            sub_hashes: BTreeMap::new(),
+        }
+    }
+
+    fn manifest(artifacts: Vec<ReproArtifact>) -> ReproManifest {
+        let sde = derived(1_700_000_000);
+        ReproManifest::new(
+            "demo",
+            HASH_A,
+            sde,
+            canonical_environment(&sde),
+            BTreeMap::from([("compressor".to_owned(), "1.0".to_owned())]),
+            BTreeMap::from([("compression".to_owned(), "zstd-19".to_owned())]),
+            artifacts,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sde_precedence_and_fallback() {
+        let changelog = derive_source_date_epoch(
+            &SdeInputs {
+                changelog_epoch: Some(1_700_000_000),
+                scm_commit_epoch: Some(1_700_000_000),
+                declared_epoch: Some(1_700_000_000),
+                build_counter: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(changelog.source, SdeSource::Changelog);
+        let scm = derive_source_date_epoch(
+            &SdeInputs {
+                scm_commit_epoch: Some(1_700_000_000),
+                ..SdeInputs::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(scm.source, SdeSource::ScmCommit);
+        let fallback = derive_source_date_epoch(&SdeInputs::default(), NOW).unwrap();
+        assert_eq!(fallback.epoch, FALLBACK_SOURCE_DATE_EPOCH);
+        assert_eq!(fallback.source, SdeSource::FixedFallback);
+    }
+
+    #[test]
+    fn sde_disagreement_future_and_implausible_refuse() {
+        let disagree = derive_source_date_epoch(
+            &SdeInputs {
+                changelog_epoch: Some(1_700_000_000),
+                declared_epoch: Some(1_700_000_001),
+                ..SdeInputs::default()
+            },
+            NOW,
+        )
+        .unwrap_err();
+        assert!(matches!(disagree, ReproError::EpochDisagreement { .. }));
+        let future = derive_source_date_epoch(
+            &SdeInputs {
+                changelog_epoch: Some(NOW + 1),
+                ..SdeInputs::default()
+            },
+            NOW,
+        )
+        .unwrap_err();
+        assert!(matches!(future, ReproError::FutureEpoch { .. }));
+        for epoch in [0, MAX_SOURCE_DATE_EPOCH + 1] {
+            let err = derive_source_date_epoch(
+                &SdeInputs {
+                    declared_epoch: Some(epoch),
+                    ..SdeInputs::default()
+                },
+                u64::MAX,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ReproError::ImplausibleEpoch { .. }),
+                "{epoch}"
+            );
+        }
+    }
+
+    #[test]
+    fn sde_build_counter_is_a_declared_input() {
+        let base = SdeInputs {
+            changelog_epoch: Some(1_700_000_000),
+            ..SdeInputs::default()
+        };
+        let counted = derive_source_date_epoch(
+            &SdeInputs {
+                build_counter: Some(7),
+                ..base
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(counted.epoch, 1_700_000_007);
+        assert_eq!(counted.build_counter, Some(7));
+        // A counter pushing the epoch into the future refuses
+        // like any future epoch.
+        let future = derive_source_date_epoch(
+            &SdeInputs {
+                build_counter: Some(NOW),
+                ..base
+            },
+            NOW,
+        )
+        .unwrap_err();
+        assert!(matches!(future, ReproError::FutureEpoch { .. }));
+    }
+
+    #[test]
+    fn perturbed_outer_environments_scrub_to_identical_canonical() {
+        // Adversarial outer shapes: wall-time, hostname, user,
+        // home, locale, timezone, and junk variables all differ
+        // between the two runs.
+        let sde = derived(1_700_000_000);
+        let outer_a: BTreeMap<String, String> = [
+            ("HOSTNAME", "worker-a"),
+            ("USER", "alice"),
+            ("HOME", "/home/alice"),
+            ("TZ", "Europe/London"),
+            ("LC_ALL", "en_GB.UTF-8"),
+            ("SOURCE_DATE_EPOCH", "123"),
+            ("RANDOM_SEED", "42"),
+            ("JUNK", "a"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let outer_b: BTreeMap<String, String> = [
+            ("HOSTNAME", "worker-b"),
+            ("USER", "bob"),
+            ("HOME", "/srv/bob"),
+            ("TZ", "America/New_York"),
+            ("LC_ALL", "de_DE.UTF-8"),
+            ("SOURCE_DATE_EPOCH", "999999999"),
+            ("RANDOM_SEED", "7"),
+            ("OTHER_JUNK", "b"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let scrubbed_a = scrub_environment(&outer_a, &sde);
+        let scrubbed_b = scrub_environment(&outer_b, &sde);
+        assert_eq!(scrubbed_a, scrubbed_b);
+        assert_eq!(scrubbed_a["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert_eq!(scrubbed_a["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(scrubbed_a["TZ"], "UTC");
+        assert_eq!(scrubbed_a["LC_ALL"], "C.UTF-8");
+        assert!(!scrubbed_a.contains_key("JUNK"));
+        assert!(!scrubbed_a.contains_key("RANDOM_SEED"));
+        assert!(canonical_environment_violations(&scrubbed_a, &sde).is_empty());
+        // The unscrubbed outer environment is a profile
+        // override, named variable by variable.
+        let violations = canonical_environment_violations(&outer_a, &sde);
+        assert!(
+            violations.contains(&"HOSTNAME".to_owned()),
+            "{violations:?}"
+        );
+        assert!(violations.contains(&"JUNK".to_owned()), "{violations:?}");
+        assert!(
+            violations.contains(&"SOURCE_DATE_EPOCH".to_owned()),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn mtime_clamp_and_bytewise_sort_ignore_ambient_order() {
+        let sde = derived(1_700_000_000);
+        assert_eq!(clamp_mtime(1_800_000_000, &sde), 1_700_000_000);
+        assert_eq!(clamp_mtime(1_600_000_000, &sde), 1_600_000_000);
+        let mut a = vec!["b".to_owned(), "A".to_owned(), "a".to_owned()];
+        let mut b = vec!["a".to_owned(), "b".to_owned(), "A".to_owned()];
+        sort_bytewise(&mut a);
+        sort_bytewise(&mut b);
+        assert_eq!(a, b);
+        assert_eq!(a, ["A", "a", "b"]);
+    }
+
+    #[test]
+    fn derived_uuid_is_stable_and_input_bound() {
+        let sde = derived(1_700_000_000);
+        let one = derived_uuid("demo", "rootfs", &sde, HASH_A).unwrap();
+        assert_eq!(one, derived_uuid("demo", "rootfs", &sde, HASH_A).unwrap());
+        assert_ne!(one, derived_uuid("demo", "rootfs", &sde, HASH_B).unwrap());
+        assert_ne!(one, derived_uuid("demo", "other", &sde, HASH_A).unwrap());
+        assert_ne!(one, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(&one[14..15], "5", "version bits: {one}");
+        assert!(derived_uuid("demo", "rootfs", &sde, "xyz").is_err());
+        assert!(derived_uuid("", "rootfs", &sde, HASH_A).is_err());
+    }
+
+    #[test]
+    fn manifest_json_is_canonical_and_ambient_free() {
+        let one = manifest(vec![
+            artifact("RPMS/b.rpm", HASH_B),
+            artifact("RPMS/a.rpm", HASH_A),
+        ]);
+        let two = manifest(vec![
+            artifact("RPMS/a.rpm", HASH_A),
+            artifact("RPMS/b.rpm", HASH_B),
+        ]);
+        assert_eq!(one.to_json(), two.to_json());
+        assert_eq!(one.artifacts[0].path, "RPMS/a.rpm");
+        let json = one.to_json();
+        assert!(json.ends_with('\n'));
+        assert!(json.contains("\"source_date_epoch\""), "{json}");
+        assert!(json.contains("\"exact-unsigned\""), "{json}");
+        assert!(!json.contains("worker"), "{json}");
+        one.compare(&two).unwrap();
+    }
+
+    #[test]
+    fn manifest_compare_detects_escape_without_normalization() {
+        // An artifact embedding wall time or randomness hashes
+        // differently on the perturbed rerun; the gate names
+        // it instead of normalizing the difference away.
+        let first = manifest(vec![artifact("RPMS/a.rpm", HASH_A)]);
+        let rerun = manifest(vec![artifact("RPMS/a.rpm", HASH_B)]);
+        let err = first.compare(&rerun).unwrap_err();
+        assert_eq!(
+            err,
+            ReproError::ManifestMismatch {
+                first_differing: Some("RPMS/a.rpm".to_owned())
+            }
+        );
+        let missing = manifest(Vec::new());
+        assert!(matches!(
+            first.compare(&missing),
+            Err(ReproError::ManifestMismatch {
+                first_differing: Some(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn manifest_validation_fails_closed() {
+        let sde = derived(1_700_000_000);
+        let build = |artifacts: Vec<ReproArtifact>| {
+            ReproManifest::new(
+                "demo",
+                HASH_A,
+                sde,
+                canonical_environment(&sde),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                artifacts,
+            )
+        };
+        // Duplicate and escaping paths refuse.
+        assert!(build(vec![artifact("a", HASH_A), artifact("a", HASH_B)]).is_err());
+        assert!(build(vec![artifact("../a", HASH_A)]).is_err());
+        assert!(build(vec![artifact("/a", HASH_A)]).is_err());
+        // Malformed hashes refuse.
+        assert!(build(vec![artifact("a", "xyz")]).is_err());
+        // An exact class with exclusions refuses; the escape
+        // hatch needs a linked issue and then stamps cleanly.
+        let mut excluded = artifact("a", HASH_A);
+        excluded.exclusions = vec!["signature".to_owned()];
+        assert!(build(vec![excluded.clone()]).is_err());
+        excluded.repro_class = ReproClass::None {
+            reason: EscapeReason::CryptoRandom,
+            issue: String::new(),
+        };
+        assert!(build(vec![excluded.clone()]).is_err());
+        excluded.repro_class = ReproClass::None {
+            reason: EscapeReason::CryptoRandom,
+            issue: "https://example.invalid/issues/1".to_owned(),
+        };
+        let hatched = build(vec![excluded]).unwrap();
+        assert!(hatched.to_json().contains("\"crypto-random\""));
+        // A non-canonical environment refuses.
+        let mut env = canonical_environment(&sde);
+        env.insert("TZ".to_owned(), "Europe/London".to_owned());
+        assert!(
+            ReproManifest::new(
+                "demo",
+                HASH_A,
+                sde,
+                env,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new()
+            )
+            .is_err()
+        );
+    }
+}

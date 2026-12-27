@@ -3,7 +3,8 @@
 Design scope only. A format/distro is supported only when its
 dual-run corpus is clean; unsupported fails loudly, never silently.
 Integration with geectl and OBS is specified in
-[`integration.md`](integration.md).
+[`integration.md`](integration.md). Reproducible builds are
+specified in [`reproducible-builds.md`](reproducible-builds.md).
 
 ## Problem
 

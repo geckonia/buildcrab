@@ -83,16 +83,36 @@ pub struct SdeInputs {
 }
 
 /// A derived `SOURCE_DATE_EPOCH` with its derivation record.
+/// Constructed only by [`derive_source_date_epoch`], so the
+/// record a manifest stamps cannot be forged by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DerivedSde {
     /// The epoch exported into the build environment.
-    pub epoch: u64,
+    epoch: u64,
     /// Which declared input the epoch came from.
-    pub source: SdeSource,
+    source: SdeSource,
     /// Build counter added to the source epoch, when the
     /// profile counts rebuilds into the epoch.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_counter: Option<u64>,
+    build_counter: Option<u64>,
+}
+
+impl DerivedSde {
+    /// The epoch exported into the build environment.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Which declared input the epoch came from.
+    pub fn source(&self) -> SdeSource {
+        self.source
+    }
+
+    /// Build counter added to the source epoch, when the
+    /// profile counts rebuilds into the epoch.
+    pub fn build_counter(&self) -> Option<u64> {
+        self.build_counter
+    }
 }
 
 /// Why a reproducible-build value refused.
@@ -236,7 +256,7 @@ pub fn derive_source_date_epoch(
 /// `C.UTF-8` is part of the profile.
 pub fn canonical_environment(sde: &DerivedSde) -> BTreeMap<String, String> {
     [
-        ("SOURCE_DATE_EPOCH", sde.epoch.to_string()),
+        ("SOURCE_DATE_EPOCH", sde.epoch().to_string()),
         ("TZ", "UTC".to_owned()),
         ("LC_ALL", "C.UTF-8".to_owned()),
         ("LANG", "C.UTF-8".to_owned()),
@@ -304,7 +324,7 @@ pub fn canonical_environment_violations(
 /// ambient mtimes become the epoch, older intentional mtimes
 /// are preserved.
 pub fn clamp_mtime(mtime: u64, sde: &DerivedSde) -> u64 {
-    mtime.min(sde.epoch)
+    mtime.min(sde.epoch())
 }
 
 /// Sort names bytewise, the canonical order for directory
@@ -350,7 +370,7 @@ pub fn derived_uuid(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    hasher.update(sde.epoch.to_be_bytes());
+    hasher.update(sde.epoch().to_be_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -420,7 +440,9 @@ pub enum EscapeReason {
 pub struct ReproArtifact {
     /// Path relative to the build root, `/`-separated.
     pub path: String,
-    /// Lowercase hex SHA-256 of the unsigned artifact.
+    /// Lowercase hex SHA-256 of the artifact in its claimed
+    /// form: the unsigned artifact for `exact-unsigned`, the
+    /// signed form for `exact`.
     pub sha256: String,
     /// Size in bytes.
     pub size: u64,
@@ -477,8 +499,23 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn valid_issue_ref(value: &str) -> bool {
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(number) = value.strip_prefix('#') {
+        return !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    value
+        .strip_prefix("https://")
+        .is_some_and(|rest| rest.contains('.') && !rest.starts_with('.'))
+}
+
 fn valid_token(value: &str) -> bool {
-    !value.is_empty()
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
@@ -508,7 +545,7 @@ fn validate_repro_class(class: &ReproClass, exclusions: &[String]) -> Result<(),
             }
         }
         ReproClass::None { issue, .. } => {
-            if issue.is_empty() || issue.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            if !valid_issue_ref(issue) {
                 Err(invalid(
                     "issue",
                     "the escape hatch requires a linked tracking issue",
@@ -543,7 +580,7 @@ impl ReproManifest {
         if !valid_sha256(&input_hash) {
             return Err(invalid("input_hash", "not a lowercase hex SHA-256"));
         }
-        plausible("source_date_epoch", source_date_epoch.epoch)?;
+        plausible("source_date_epoch", source_date_epoch.epoch())?;
         let violations = canonical_environment_violations(&canonical_env, &source_date_epoch);
         if !violations.is_empty() {
             return Err(invalid(
@@ -713,7 +750,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(changelog.source, SdeSource::Changelog);
+        assert_eq!(changelog.source(), SdeSource::Changelog);
         let scm = derive_source_date_epoch(
             &SdeInputs {
                 scm_commit_epoch: Some(1_700_000_000),
@@ -722,10 +759,10 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(scm.source, SdeSource::ScmCommit);
+        assert_eq!(scm.source(), SdeSource::ScmCommit);
         let fallback = derive_source_date_epoch(&SdeInputs::default(), NOW).unwrap();
-        assert_eq!(fallback.epoch, FALLBACK_SOURCE_DATE_EPOCH);
-        assert_eq!(fallback.source, SdeSource::FixedFallback);
+        assert_eq!(fallback.epoch(), FALLBACK_SOURCE_DATE_EPOCH);
+        assert_eq!(fallback.source(), SdeSource::FixedFallback);
     }
 
     #[test]
@@ -779,8 +816,8 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(counted.epoch, 1_700_000_007);
-        assert_eq!(counted.build_counter, Some(7));
+        assert_eq!(counted.epoch(), 1_700_000_007);
+        assert_eq!(counted.build_counter(), Some(7));
         // A counter pushing the epoch into the future refuses
         // like any future epoch.
         let future = derive_source_date_epoch(
@@ -949,12 +986,36 @@ mod tests {
             issue: String::new(),
         };
         assert!(build(vec![excluded.clone()]).is_err());
+        // An unlinked token is not a tracking issue.
+        excluded.repro_class = ReproClass::None {
+            reason: EscapeReason::CryptoRandom,
+            issue: "x".to_owned(),
+        };
+        assert!(build(vec![excluded.clone()]).is_err());
+        excluded.repro_class = ReproClass::None {
+            reason: EscapeReason::CryptoRandom,
+            issue: "#206".to_owned(),
+        };
+        assert!(build(vec![excluded.clone()]).is_ok());
         excluded.repro_class = ReproClass::None {
             reason: EscapeReason::CryptoRandom,
             issue: "https://example.invalid/issues/1".to_owned(),
         };
         let hatched = build(vec![excluded]).unwrap();
         assert!(hatched.to_json().contains("\"crypto-random\""));
+        // A punctuation-only backend id refuses.
+        assert!(
+            ReproManifest::new(
+                "..",
+                HASH_A,
+                sde,
+                canonical_environment(&sde),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new()
+            )
+            .is_err()
+        );
         // A non-canonical environment refuses.
         let mut env = canonical_environment(&sde);
         env.insert("TZ".to_owned(), "Europe/London".to_owned());

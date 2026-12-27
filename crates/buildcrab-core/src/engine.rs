@@ -6238,6 +6238,118 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn mutants_engine_plain_file_and_stat_guards() {
+        let fixture = make_fixture();
+        let dir = fixture.dir.path();
+        // write_log: symlink and FIFO destinations refuse with
+        // the plain-file diagnostic itself, not a publish error
+        // from the masked write behind it.
+        let mut state = RunState::new();
+        state.log("line");
+        let target = dir.join("target.log");
+        fs::write(&target, "old").unwrap();
+        let link_log = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link_log).unwrap();
+        let fifo_log = dir.join("fifo.log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for log_path in [&link_log, &fifo_log] {
+            let request = fixture.request.clone().with_log_path(log_path).unwrap();
+            assert_eq!(
+                state.write_log(&request).unwrap_err(),
+                format!("cannot write log {}: not a plain file", log_path.display())
+            );
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        // write_log: a stat failure other than absence
+        // propagates as a stat error, never the new-log
+        // default mode.
+        let long_log = dir.join("a".repeat(300));
+        let request = fixture.request.clone().with_log_path(&long_log).unwrap();
+        let error = state.write_log(&request).unwrap_err();
+        assert!(
+            error.starts_with(&format!("cannot stat log {}:", long_log.display())),
+            "{error}"
+        );
+        // ensure_root under Init: a plain-file root refuses as
+        // invalid, a symlinked root naming a directory is the
+        // root container, and a root under a plain file is a
+        // stat error.
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::write(&root, "file").unwrap();
+        let error = ensure_root(&fixture.request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert_eq!(
+            error.diagnostic,
+            format!("build root {} is not a directory", root.display())
+        );
+        fs::remove_file(&root).unwrap();
+        let real_root = dir.join("real-root");
+        fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &root).unwrap();
+        assert_eq!(
+            ensure_root(&fixture.request).unwrap(),
+            real_root.canonicalize().unwrap()
+        );
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "file").unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(blocker.join("root")).unwrap(),
+        )
+        .unwrap();
+        let error = ensure_root(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Engine);
+        assert!(
+            error.diagnostic.starts_with("cannot stat build root "),
+            "{error:?}"
+        );
+        // copy_file: directory, symlink and FIFO destinations
+        // refuse with the staging plain-file diagnostic
+        // itself, not a publish error behind it.
+        let source = dir.join("source.txt");
+        fs::write(&source, "payload").unwrap();
+        let stage_root = dir.join("stage-root");
+        fs::create_dir_all(&stage_root).unwrap();
+        fs::create_dir(stage_root.join("adir")).unwrap();
+        std::os::unix::fs::symlink(&source, stage_root.join("link.txt")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(stage_root.join("fifo.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        for destination in ["adir", "link.txt", "fifo.txt"] {
+            let error = copy_file(
+                &source,
+                &stage_root,
+                Path::new(destination),
+                StagingMode::Copy,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.diagnostic,
+                format!(
+                    "staging destination {} is not a plain file",
+                    stage_root.join(destination).display()
+                ),
+                "{destination}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn mutants_detect_unchanged_refuses_socket_entry() {
         let fixture = make_fixture();
         let oldpackages = fixture.dir.path().join("oldpackages");

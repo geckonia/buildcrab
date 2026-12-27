@@ -2837,4 +2837,54 @@ mod tests {
         );
         assert!(!spec.contains("\nBuildArch: ppc"), "{spec}");
     }
+
+    #[test]
+    fn baselibs_i586_corpus_fixture_generates_32bit() {
+        // The i586 corpus fixture is the exact baselibs leg
+        // shape: narrowed naming generates the 32bit package
+        // for x86_64 on i586, is the stock no-op on x86_64,
+        // and refuses beside debuginfo generation.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/obs-harness/corpus/baselibs-i586");
+        let spec = std::fs::read_to_string(dir.join("buildcrab-baselibs.spec")).unwrap();
+        let summary = parse_spec(&spec).unwrap();
+        let packages = baselibs_generation(
+            &dir,
+            Path::new("buildcrab-baselibs.spec"),
+            &summary,
+            "i586",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            packages,
+            [BaselibsPackage {
+                source: "buildcrab-baselibs".into(),
+                generated: "buildcrab-baselibs-32bit".into(),
+                target_arch: "x86_64".into(),
+                target_type: "32bit".into(),
+            }]
+        );
+        assert!(
+            baselibs_generation(
+                &dir,
+                Path::new("buildcrab-baselibs.spec"),
+                &summary,
+                "x86_64",
+                false,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            baselibs_generation(
+                &dir,
+                Path::new("buildcrab-baselibs.spec"),
+                &summary,
+                "i586",
+                true,
+            )
+            .is_err()
+        );
+    }
 }

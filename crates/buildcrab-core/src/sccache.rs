@@ -838,7 +838,7 @@ pub fn apply(plan: BuildPlan, request: &BuildRequest) -> Result<BuildPlan, Backe
 mod tests {
     use super::*;
     use crate::artifacts::ArtifactSpec;
-    use crate::backend::{Declaration, Output};
+    use crate::backend::{Declaration, Output, StagingEntry, StagingSource};
     use crate::contract::ExecutionMode;
     use crate::contract::RootLayout;
     use crate::install::Step;
@@ -1800,5 +1800,329 @@ mod tests {
         let plan = apply(plan(), &request()).unwrap();
         assert_eq!(plan.build_steps().len(), 1);
         assert!(plan.config_files().is_empty());
+    }
+
+    fn capable_request() -> BuildRequest {
+        request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+    }
+
+    fn root_layout() -> RootLayout {
+        RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+    }
+
+    fn request_with_layout(layout: RootLayout) -> BuildRequest {
+        BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+    }
+
+    #[test]
+    fn overlaps_is_componentwise_in_both_directions() {
+        assert!(overlaps(Path::new(".sccache"), Path::new(".sccache")));
+        assert!(overlaps(Path::new(".sccache/sub"), Path::new(".sccache")));
+        assert!(overlaps(Path::new(".sccache"), Path::new(".sccache/sub")));
+        assert!(!overlaps(Path::new(".sccache2"), Path::new(".sccache")));
+        assert!(!overlaps(Path::new("etc/other"), Path::new(".sccache")));
+    }
+
+    #[test]
+    fn staging_and_config_destinations_colliding_with_reserved_refuse() {
+        // Ancestor of the profile script, descendant of the
+        // cache directory, and the profile script itself all
+        // alias reserved paths in one direction or the other.
+        for destination in ["etc/profile.d", ".sccache/sub/file", PROFILE_PATH] {
+            let plan = plan().with_staging(vec![StagingEntry {
+                label: "input".into(),
+                source: StagingSource::File("input".into()),
+                destination: PathBuf::from(destination),
+            }]);
+            let error = apply(plan, &capable_request()).unwrap_err();
+            assert!(
+                error.to_string().contains("collides with reserved"),
+                "{destination}: {error}"
+            );
+        }
+        let config_plan = plan().with_config_files(vec![ConfigFile {
+            path: PathBuf::from(".sccache/sub/config"),
+            contents: "x".into(),
+            mode: 0o644,
+        }]);
+        let error = apply(config_plan, &capable_request()).unwrap_err();
+        assert!(
+            error.to_string().contains("collides with reserved"),
+            "{error}"
+        );
+        // A neighbouring destination stands.
+        let neighbouring = plan().with_staging(vec![StagingEntry {
+            label: "input".into(),
+            source: StagingSource::File("input".into()),
+            destination: PathBuf::from("etc/other/file"),
+        }]);
+        apply(neighbouring, &capable_request()).unwrap();
+    }
+
+    #[test]
+    fn sources_overlapping_other_refuses() {
+        // Sources inside the other directory, and sources as
+        // its ancestor, both overlap it. (Exact equality is
+        // already refused by layout validation.)
+        for layout in [
+            root_layout().with_sources("OTHER/sub").unwrap(),
+            root_layout()
+                .with_other("out/cache")
+                .unwrap()
+                .with_sources("out")
+                .unwrap(),
+        ] {
+            let error = apply(plan(), &request_with_layout(layout)).unwrap_err();
+            assert!(
+                error.to_string().contains("overlaps other directory"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_spec_matching_cache_content_refuses() {
+        // The pattern matches inside the cache directory
+        // without matching the directory name itself.
+        let plan =
+            plan().with_artifact_specs(vec![ArtifactSpec::new("rpm", ".sccache/*.tar").unwrap()]);
+        let error = apply(plan, &capable_request()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("can match sccache cache content"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn archive_artifact_spec_is_reserved_only_when_creating() {
+        // Without create-archive the archive and its pack tmp
+        // are not reserved against artifact specs; with it
+        // both refuse. Other reserved paths refuse either way.
+        for pattern in ["OTHER/_ccache.tar", "OTHER/_ccache.tar.tmp"] {
+            let spec_plan =
+                || plan().with_artifact_specs(vec![ArtifactSpec::new("rpm", pattern).unwrap()]);
+            apply(spec_plan(), &capable_request()).unwrap();
+            let creating = capable_request().with_sccache_create_archive(true);
+            let error = apply(spec_plan(), &creating).unwrap_err();
+            assert!(
+                error.to_string().contains("also matches reserved"),
+                "{pattern}: {error}"
+            );
+        }
+        let plan =
+            plan().with_artifact_specs(vec![ArtifactSpec::new("rpm", PROFILE_PATH).unwrap()]);
+        let error = apply(plan, &capable_request()).unwrap_err();
+        assert!(
+            error.to_string().contains("also matches reserved"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn other_directory_at_cache_directory_refuses() {
+        // Only the created archive inside the other directory
+        // is exempt from the directory collision check; the
+        // other directory naming the cache directory refuses.
+        let layout = root_layout().with_other(CACHE_DIR).unwrap();
+        let error = apply(plan(), &request_with_layout(layout)).unwrap_err();
+        assert!(
+            error.to_string().contains("collides with reserved"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn same_value_step_env_is_kept() {
+        let plan = BuildPlan::new(plan().declaration().clone(), ExecutionMode::EngineRoot)
+            .with_build_steps(vec![
+                Step::build("rpmbuild", BuildCommand::new("rpmbuild", vec![]).unwrap())
+                    .with_env(env().unwrap()),
+            ])
+            .with_artifact_specs(plan().artifact_specs().to_vec());
+        let plan = apply(plan, &capable_request()).unwrap();
+        let build = &plan.build_steps()[1];
+        assert_eq!(build.env["CC"].resolve(""), "sccache cc");
+        assert_eq!(build.env["SCCACHE_DIR"].resolve(""), "/.sccache");
+    }
+
+    #[test]
+    fn existing_cache_directory_is_not_duplicated() {
+        let plan = plan().with_directories(vec![PathBuf::from(CACHE_DIR)]);
+        let plan = apply(plan, &capable_request()).unwrap();
+        assert_eq!(
+            plan.directories()
+                .iter()
+                .filter(|dir| *dir == Path::new(CACHE_DIR))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn archive_validation_sparse_spellings_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let gnu = dir.path().join("gnu-sparse.tar");
+        write_archive(&gnu, &[("a", tar::EntryType::GNUSparse, b"x")]);
+        let error = validate_archive(&gnu).unwrap_err();
+        assert!(error.to_string().contains("sparse"), "{error}");
+
+        // The pax spelling on a plain regular entry.
+        let record = {
+            let body = "GNU.sparse.major=1\n";
+            let mut len = body.len() + 2;
+            loop {
+                let text = format!("{len} {body}");
+                if text.len() == len {
+                    break text;
+                }
+                len = text.len();
+            }
+        };
+        let mut bytes = Vec::new();
+        let mut pax = tar::Header::new_ustar();
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_size(record.len() as u64);
+        pax.set_mode(0o644);
+        pax.set_path("pax").unwrap();
+        pax.set_cksum();
+        bytes.extend_from_slice(pax.as_bytes());
+        bytes.extend_from_slice(record.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_path("a").unwrap();
+        header.set_cksum();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(b"x");
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        bytes.resize(bytes.len() + 1024, 0);
+        let pax_path = dir.path().join("pax-sparse.tar");
+        std::fs::write(&pax_path, bytes).unwrap();
+        let error = validate_archive(&pax_path).unwrap_err();
+        assert!(error.to_string().contains("sparse"), "{error}");
+    }
+
+    #[test]
+    fn archive_validation_file_naming_a_directory_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        for (index, name) in ["a/", "a/.", "."].iter().enumerate() {
+            let path = dir.path().join(format!("file-dir-{index}.tar"));
+            write_archive(&path, &[(name, tar::EntryType::Regular, b"x")]);
+            let error = validate_archive(&path).unwrap_err();
+            assert!(
+                error.to_string().contains("file naming a directory"),
+                "{name}: {error}"
+            );
+        }
+        // The same name as a directory is ordinary tar shape.
+        let path = dir.path().join("dir.tar");
+        write_archive(
+            &path,
+            &[
+                ("a/", tar::EntryType::Directory, b""),
+                ("a/b", tar::EntryType::Regular, b"x"),
+            ],
+        );
+        validate_archive(&path).unwrap();
+    }
+
+    #[test]
+    fn archive_validation_component_of_exactly_255_bytes_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component-255.tar");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "a".repeat(255), &b"x"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        validate_archive(&path).unwrap();
+    }
+
+    #[test]
+    fn archive_validation_entry_bytes_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        // A multi-megabyte entry is ordinary cache content,
+        // far under the entry-byte bound.
+        let path = dir.path().join("large-entry.tar");
+        let data = vec![0u8; 8 * 1024 * 1024];
+        write_archive(&path, &[("a", tar::EntryType::Regular, &data)]);
+        validate_archive(&path).unwrap();
+
+        // A header declaring exactly the bound is not over
+        // it: the truncated body then refuses on read, not
+        // on the bound. One byte over refuses on the bound
+        // before any body is read.
+        for (size, bound) in [
+            (1536 * 1024 * 1024u64, false),
+            (1536 * 1024 * 1024 + 1, true),
+        ] {
+            let path = dir.path().join(format!("declared-{size}.tar"));
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_path("a").unwrap();
+            header.set_cksum();
+            std::fs::write(&path, header.as_bytes()).unwrap();
+            let error = validate_archive(&path).unwrap_err();
+            assert_eq!(
+                error.to_string().contains("entries total over"),
+                bound,
+                "{size}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_validation_archive_bytes_bound() {
+        // Sparse files: the size check reads metadata only,
+        // and an all-zero body is an empty tar, so exactly
+        // the bound refuses as empty while one byte over
+        // refuses on the bound.
+        let dir = tempfile::tempdir().unwrap();
+        for (size, bound) in [
+            (8 * 1024 * 1024 * 1024u64, false),
+            (8 * 1024 * 1024 * 1024 + 1, true),
+        ] {
+            let path = dir.path().join(format!("archive-{size}.tar"));
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(size).unwrap();
+            drop(file);
+            let error = validate_archive(&path).unwrap_err();
+            assert_eq!(
+                error.to_string().contains("over the"),
+                bound,
+                "{size}: {error}"
+            );
+            if !bound {
+                assert!(error.to_string().contains("empty"), "{error}");
+            }
+        }
     }
 }

@@ -201,9 +201,12 @@ Target supported set (not yet supported):
   info file from the root rpmdb), unclaimed
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
-  with set resolution, product-composer delegation;
-  flavors, milestone, iso/baseiso, source, debug, and
-  build_options refuse by name), unclaimed
+  with flavor/architecture-filtered set resolution,
+  flavors selected by variant, milestone stamping,
+  iso/baseiso with the baseiso dependency and root step,
+  product-composer delegation; source, debug,
+  build_options, scc, and other keys refuse by name),
+  unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,
 artifact list, `rpm -qp` metadata minus buildhost/time, payload

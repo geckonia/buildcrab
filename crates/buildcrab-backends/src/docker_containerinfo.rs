@@ -29,6 +29,9 @@
 //! wrong types, credential-bearing or non-http(s) repo
 //! URLs, a `file` that is not a bare `.tar` name, a
 //! digest that is not `sha256:` plus 64 hex digits.
+//! Artifact stem components refuse slash, backslash,
+//! and dot segments, so a stem joined to a result
+//! directory cannot escape it.
 //! SBOM generation itself is not modelled here; only
 //! the stock SBOM file naming is, so a caller that
 //! cannot generate the file refuses by name instead of
@@ -115,6 +118,23 @@ fn bare_token(field: &str, value: &str) -> Result<(), ContainerInfoError> {
     {
         Err(refuse(format!(
             "containerinfo {field} is not a modelled bare token; refusing"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// One artifact file-name component: a bare token that
+/// also refuses slash, backslash, and dot segments, so
+/// a stem built from it stays inside the directory it
+/// is joined to. Tags and registry references keep
+/// using `bare_token`; their slashes are stock shape
+/// and are replaced, never joined as a path.
+fn file_token(field: &str, value: &str) -> Result<(), ContainerInfoError> {
+    bare_token(field, value)?;
+    if value.contains('/') || value.contains('\\') || matches!(value, "." | "..") {
+        Err(refuse(format!(
+            "containerinfo {field} is not a modelled file name component; refusing"
         )))
     } else {
         Ok(())
@@ -296,10 +316,15 @@ pub fn normalize_tag(tag: &str) -> String {
 
 /// The sidecar version stock derives when the recipe
 /// carries no `#!BuildVersion:`: the first tag whose
-/// tag part starts with a digit.
+/// tag part starts with a digit. Only the part after
+/// the last slash is judged, as stock normalises an
+/// untagged reference to `:latest` first, so a
+/// registry port (`registry.example.invalid:5000/app`)
+/// is never a version.
 pub fn version_from_tags(tags: &[String]) -> Option<String> {
     tags.iter().find_map(|tag| {
-        let (_, version) = tag.rsplit_once(':')?;
+        let tail = tag.rsplit('/').next().unwrap_or(tag);
+        let (_, version) = tail.rsplit_once(':')?;
         version
             .chars()
             .next()
@@ -320,14 +345,22 @@ pub fn zypper_repo_priority(priority: u32) -> Result<RepoPriority, ContainerInfo
 }
 
 /// The stock archive file stem `build-recipe-docker`
-/// derives: `name-version` when both are known (the
-/// name here is the `show` name, which falls back to
-/// the first tag's repository), else the first tag
-/// retagged with the version and flavour, else the
-/// first tag; `/` and `:` become `-`, a non-linux OS
+/// derives. `build_name` is the `#!BuildName:` value
+/// only: stock `show filename` sets `__dockernoname`,
+/// so there is no first-tag repository fallback here
+/// and a caller must not pass one. With a build name
+/// and a version the stem is `name-version` and the
+/// flavour is not appended; without a build name, a
+/// known version retags the first tag and carries the
+/// flavour (`example-app-2.0-extra` for
+/// `Dockerfile.extra` with `#!BuildVersion: 2.0`);
+/// otherwise the first tag names the file. `/` and
+/// `:` in that initial stem become `-`, a non-linux OS
 /// appends `_<os>`, then `.<arch>` and `-<release>`.
+/// Every other component refuses slash, backslash,
+/// and dot segments.
 pub fn stock_file_stem(
-    name: Option<&str>,
+    build_name: Option<&str>,
     version: Option<&str>,
     first_tag: &str,
     flavor: Option<&str>,
@@ -336,20 +369,20 @@ pub fn stock_file_stem(
     goos: Option<&str>,
 ) -> Result<String, ContainerInfoError> {
     bare_token("file name", first_tag)?;
-    bare_token("file arch", arch)?;
     let arch = arch.split(':').next().unwrap_or(arch);
-    let mut stem = match (name, version) {
-        (Some(name), Some(version)) => {
-            bare_token("file name", name)?;
-            bare_token("file version", version)?;
-            format!("{name}-{version}")
+    file_token("file arch", arch)?;
+    let mut stem = match (build_name, version) {
+        (Some(build_name), Some(version)) => {
+            file_token("file name", build_name)?;
+            file_token("file version", version)?;
+            format!("{build_name}-{version}")
         }
         (_, Some(version)) => {
-            bare_token("file version", version)?;
+            file_token("file version", version)?;
             let repository = first_tag.split(':').next().unwrap_or(first_tag);
             match flavor {
                 Some(flavor) => {
-                    bare_token("file flavor", flavor)?;
+                    file_token("file flavor", flavor)?;
                     format!("{repository}:{version}-{flavor}")
                 }
                 None => format!("{repository}:{version}"),
@@ -361,14 +394,14 @@ pub fn stock_file_stem(
     if let Some(goos) = goos
         && goos != "linux"
     {
-        bare_token("file os", goos)?;
+        file_token("file os", goos)?;
         stem.push('_');
         stem.push_str(goos);
     }
     stem.push('.');
     stem.push_str(arch);
     if let Some(release) = release {
-        bare_token("file release", release)?;
+        file_token("file release", release)?;
         stem.push('-');
         stem.push_str(release);
     }
@@ -380,7 +413,7 @@ pub fn stock_file_stem(
 /// refuses naming it, so a requested SBOM is never
 /// silently dropped.
 pub fn sbom_file_name(stem: &str, format: &str) -> Result<String, ContainerInfoError> {
-    bare_token("file stem", stem)?;
+    file_token("file stem", stem)?;
     match format {
         "spdx" => Ok(format!("{stem}.spdx.json")),
         "cyclonedx" => Ok(format!("{stem}.cdx.json")),
@@ -478,6 +511,16 @@ mod tests {
         ];
         assert_eq!(version_from_tags(&tags).as_deref(), Some("2.0"));
         assert_eq!(version_from_tags(&tags[..1]), None);
+        // A registry port is not a version: the tag part
+        // after the last slash carries no tag here.
+        assert_eq!(
+            version_from_tags(&["registry.example.invalid:5000/app".to_owned()]),
+            None
+        );
+        assert_eq!(
+            version_from_tags(&["registry.example.invalid:5000/app:2.0".to_owned()]).as_deref(),
+            Some("2.0")
+        );
     }
 
     #[test]
@@ -530,6 +573,129 @@ mod tests {
             "example-app-1.2.3.x86_64-7.cdx.json"
         );
         assert!(sbom_file_name("stem", "banana").is_err());
+        // Stock filename name is BuildName-only: with a
+        // BuildName and version the flavour is not
+        // appended, and without a version the first tag
+        // names the file even when a flavour is present.
+        // The no-BuildName retagged branch above is the
+        // only one carrying the flavour.
+        assert_eq!(
+            stock_file_stem(
+                Some("example-app"),
+                Some("2.0"),
+                "example/app:latest",
+                Some("extra"),
+                "x86_64",
+                None,
+                None,
+            )
+            .unwrap(),
+            "example-app-2.0.x86_64"
+        );
+        assert_eq!(
+            stock_file_stem(
+                None,
+                None,
+                "example/app:latest",
+                Some("extra"),
+                "x86_64",
+                None,
+                None,
+            )
+            .unwrap(),
+            "example-app-latest.x86_64"
+        );
+    }
+
+    #[test]
+    fn artifact_stem_components_refuse_path_escape() {
+        // Every component appended to or carried in the
+        // stem refuses slash, backslash, and dot
+        // segments, so joining the stem to a result
+        // directory cannot escape it.
+        for evil in ["../../evil", "..\\evil", "..", "."] {
+            assert!(
+                stock_file_stem(
+                    Some("example-app"),
+                    Some("2.0"),
+                    "example/app:latest",
+                    None,
+                    evil,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "arch {evil}"
+            );
+            assert!(
+                stock_file_stem(
+                    Some("example-app"),
+                    Some("2.0"),
+                    "example/app:latest",
+                    None,
+                    "x86_64",
+                    Some(evil),
+                    None,
+                )
+                .is_err(),
+                "release {evil}"
+            );
+            assert!(
+                stock_file_stem(
+                    Some("example-app"),
+                    Some("2.0"),
+                    "example/app:latest",
+                    None,
+                    "x86_64",
+                    None,
+                    Some(evil),
+                )
+                .is_err(),
+                "goos {evil}"
+            );
+            assert!(sbom_file_name(evil, "spdx").is_err(), "stem {evil}");
+        }
+        for evil in ["../../evil", "..\\evil"] {
+            assert!(
+                stock_file_stem(
+                    Some(evil),
+                    Some("2.0"),
+                    "example/app:latest",
+                    None,
+                    "x86_64",
+                    None,
+                    None,
+                )
+                .is_err(),
+                "name {evil}"
+            );
+            assert!(
+                stock_file_stem(
+                    None,
+                    Some(evil),
+                    "example/app:latest",
+                    None,
+                    "x86_64",
+                    None,
+                    None,
+                )
+                .is_err(),
+                "version {evil}"
+            );
+            assert!(
+                stock_file_stem(
+                    None,
+                    Some("2.0"),
+                    "example/app:latest",
+                    Some(evil),
+                    "x86_64",
+                    None,
+                    None,
+                )
+                .is_err(),
+                "flavor {evil}"
+            );
+        }
     }
 
     #[test]

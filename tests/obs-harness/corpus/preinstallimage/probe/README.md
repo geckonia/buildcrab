@@ -99,12 +99,21 @@ maintained Tumbleweed config and download element, with
 no auxiliary project), and comparator wiring that
 models the exact stock artifact names
 (`preinstallimage.info` beside one
-`preinstallimage.tar.zst`/`tar.gz`) and digest-compares
-them, diffing any other name or shape instead of
-normalizing it. Left for the claiming change: the
-archive/info parity above, a clean full-tier dual-run
-against stock obs-build, and the comparator shape that
-report observes. The claimed entry, README status, and
+`preinstallimage.tar.zst`/`tar.gz`), the root archive
+payload rows, and the info line shape. Archive rows
+normalize only framing -- one leading `./` and the `.`
+root entry, member order, mtimes, and uname/gname --
+and compare path, kind, mode, uid, gid, xattrs (the
+bsdtar SCHILY/LIBARCHIVE encodings must agree), size,
+file digest, and link/device targets, with compression
+pinned by the archive name and the zst/gz name
+difference itself reported. Info rows carry the shape
+tag, so stock `<hdrmd5>  <package>` against modelled
+`<name> <EVR> <arch>` still reports per package, and a
+malformed line identical in both arms refuses by name.
+Left for the claiming change: the archive/info parity
+above and a clean full-tier dual-run against stock
+obs-build. The claimed entry, README status, and
 integration status move only with that report.
 
 ## Corpus packages

@@ -1475,8 +1475,8 @@ PYEOF
                     # present, else gzip). A succeeded
                     # baseline listing neither is broken,
                     # not an engine difference; exactly
-                    # one archive, the exact names, and
-                    # the digests compare cross-arm.
+                    # one archive, and the payload rows
+                    # and info shape compare cross-arm.
                     budget_run_bounded 30 grep -qx \
                         'preinstallimage.info' \
                         "$dir/binaries.txt" \

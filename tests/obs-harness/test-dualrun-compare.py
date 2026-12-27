@@ -5024,74 +5024,343 @@ finally:
     shutil.rmtree(kiwi_tmp, ignore_errors=True)
 
 # Preinstallimage prep leg: the stock archive/info names
-# compare by content digest; identical arms compare
-# clean, a differing info file, a differently compressed
-# archive name, or a bookkeeping-only success diffs by
-# name instead of normalizing.
+# are the modelled shape. The root archive compares by
+# payload rows (path, kind, mode, uid, gid, xattrs, size,
+# digest, link/device targets; ./ framing, member order,
+# mtimes, and uname/gname normalize), the info file by
+# modelled line shape (stock hdrmd5 vs modelled NEVRA rows
+# still differ), and the host compression name difference
+# reports beside the payload judgement. Malformed shapes
+# identical in both arms diff by name, never digest parity.
+def root_tar_bytes(specs, fmt=tarfile.PAX_FORMAT):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w",
+                      format=fmt) as archive:
+        for spec in specs:
+            info = tarfile.TarInfo(spec["name"])
+            info.type = spec.get("type", tarfile.REGTYPE)
+            info.mode = spec.get("mode", 0o644)
+            info.uid = spec.get("uid", 0)
+            info.gid = spec.get("gid", 0)
+            info.uname = spec.get("uname", "root")
+            info.gname = spec.get("gname", "root")
+            info.mtime = spec.get("mtime", 1766000000)
+            info.linkname = spec.get("linkname", "")
+            info.devmajor = spec.get("devmajor", 0)
+            info.devminor = spec.get("devminor", 0)
+            info.pax_headers = spec.get("pax", {})
+            data = spec.get("data", b"")
+            info.size = len(data) \
+                if info.type in (tarfile.REGTYPE,
+                                 tarfile.AREGTYPE) else 0
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def root_specs(prefix="", mtime=1766000000, uname="root",
+               xattr=True):
+    label = "unconfined_u:object_r:etc_t:s0"
+    pax = {}
+    if xattr:
+        import base64 as _base64
+        pax = {
+            "SCHILY.xattr.security.selinux": label,
+            "LIBARCHIVE.xattr.security.selinux":
+                _base64.b64encode(
+                    label.encode()).decode(),
+        }
+    return [
+        {"name": f"{prefix}etc", "type": tarfile.DIRTYPE,
+         "mode": 0o755, "mtime": mtime, "uname": uname},
+        {"name": f"{prefix}etc/os-release",
+         "data": b"NAME=openSUSE\n", "mode": 0o644,
+         "mtime": mtime, "uname": uname, "pax": pax},
+        {"name": f"{prefix}usr/bin/hello",
+         "data": b"#!/bin/sh\n", "mode": 0o755,
+         "mtime": mtime, "uname": uname},
+        {"name": f"{prefix}usr/bin/hard",
+         "type": tarfile.LNKTYPE,
+         "linkname": f"{prefix}usr/bin/hello",
+         "mode": 0o755, "mtime": mtime, "uname": uname},
+        {"name": f"{prefix}usr/bin/link",
+         "type": tarfile.SYMTYPE,
+         "linkname": "../../etc/os-release",
+         "mode": 0o777, "mtime": mtime, "uname": uname},
+        {"name": f"{prefix}dev/console",
+         "type": tarfile.CHRTYPE, "mode": 0o600,
+         "devmajor": 5, "devminor": 1,
+         "mtime": mtime, "uname": uname},
+        {"name": f"{prefix}run/fifo",
+         "type": tarfile.FIFOTYPE, "mode": 0o644,
+         "mtime": mtime, "uname": uname},
+    ]
+
+
+def zstd_bytes(data):
+    try:
+        from compression import zstd
+        return zstd.compress(data)
+    except ImportError:
+        pass
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    return zstandard.ZstdCompressor(level=19).compress(data)
+
+
 pre_tmp = Path(tempfile.mkdtemp())
 try:
-    pre_kwargs = dict(
-        binaries=[
-            "_buildenv", "_statistics",
-            "preinstallimage.info",
-            "preinstallimage.tar.zst",
-        ],
-        buildenv=BUILDENV.replace(
-            "buildcrab:stage2",
-            "buildcrab:stage2-preinstallimage"),
-        statistics=(
-            "<buildstatistics><times><total>"
-            '<time unit="s">6</time></total></times>'
-            "<info><workerid>w1</workerid>"
-            "<hostarch>x86_64</hostarch>"
-            "<file>_preinstallimage</file>"
-            "<buildtype>preinstallimage</buildtype>"
-            "</info></buildstatistics>\n"
-        ),
-        log=(
-            '[    0s] started "build _preinstallimage" at now\n'
-            "[    1s] ----- building _preinstallimage "
-            "(user abuild)\n"
-            '[    6s] finished "build _preinstallimage" at now\n'
-        ),
-        other={
-            "preinstallimage.info": b"abc  bash\n",
-            "preinstallimage.tar.zst": b"tar-bytes\n",
-        },
-    )
-    pre_stock = write_snapshot(pre_tmp / "stock", **pre_kwargs)
-    pre_engine = write_snapshot(pre_tmp / "engine", **pre_kwargs)
+    stock_tar = root_tar_bytes(root_specs())
+    engine_tar = root_tar_bytes(
+        [{"name": ".", "type": tarfile.DIRTYPE,
+          "mode": 0o755}]
+        + root_specs("./", mtime=1766009999,
+                     uname="abuild"),
+        fmt=tarfile.PAX_FORMAT)
+    stock_zst = zstd_bytes(stock_tar)
+    engine_gz = gzip.compress(engine_tar)
+    stock_info = (
+        b"0123456789abcdef0123456789abcdef  bash\n"
+        b"fedcba9876543210fedcba9876543210  coreutils\n")
+    engine_info = (
+        b"bash 5.2-1.1 x86_64\n"
+        b"coreutils 9.5-1.1 x86_64\n")
+
+    def pre_kwargs(archive_name, archive, info):
+        return dict(
+            binaries=[
+                "_buildenv", "_statistics",
+                "preinstallimage.info", archive_name,
+            ],
+            buildenv=BUILDENV.replace(
+                "buildcrab:stage2",
+                "buildcrab:stage2-preinstallimage"),
+            statistics=(
+                "<buildstatistics><times><total>"
+                '<time unit="s">6</time></total></times>'
+                "<info><workerid>w1</workerid>"
+                "<hostarch>x86_64</hostarch>"
+                "<file>_preinstallimage</file>"
+                "<buildtype>preinstallimage</buildtype>"
+                "</info></buildstatistics>\n"
+            ),
+            log=(
+                '[    0s] started "build _preinstallimage"'
+                " at now\n"
+                "[    1s] ----- building _preinstallimage "
+                "(user abuild)\n"
+                '[    6s] finished "build _preinstallimage"'
+                " at now\n"
+            ),
+            other={
+                "preinstallimage.info": info,
+                archive_name: archive,
+            },
+        )
+
+    engine_kwargs = pre_kwargs(
+        "preinstallimage.tar.gz", engine_gz, engine_info)
+    pre_engine = write_snapshot(
+        pre_tmp / "engine", **engine_kwargs)
+    pre_engine2 = write_snapshot(
+        pre_tmp / "engine2", **engine_kwargs)
     _package, diffs = compare_mod.compare(
-        pre_stock, pre_engine, backend="preinstallimage")
+        pre_engine, pre_engine2, backend="preinstallimage")
     assert not diffs, diffs
-    pre_other = write_snapshot(
-        pre_tmp / "other",
-        **{**pre_kwargs,
-           "other": {
-               "preinstallimage.info": b"def  bash\n",
-               "preinstallimage.tar.zst": b"tar-bytes\n",
-           }})
+    if stock_zst is not None:
+        stock_kwargs = pre_kwargs(
+            "preinstallimage.tar.zst", stock_zst,
+            stock_info)
+        pre_stock = write_snapshot(
+            pre_tmp / "stock", **stock_kwargs)
+        pre_stock2 = write_snapshot(
+            pre_tmp / "stock2", **stock_kwargs)
+        _package, diffs = compare_mod.compare(
+            pre_stock, pre_stock2,
+            backend="preinstallimage")
+        assert not diffs, diffs
+        # Same payload, stock framing/compression/info
+        # shape against modelled: only the archive name
+        # and the info shape differ, payload judges clean.
+        _package, diffs = compare_mod.compare(
+            pre_stock, pre_engine,
+            backend="preinstallimage")
+        assert any(
+            "archive name differs" in d for d in diffs), diffs
+        assert any(
+            "preinstallimage.info" in d for d in diffs), diffs
+        assert not any(
+            "'preinstallimage.tar'" in d
+            for d in diffs), diffs
+        assert not any(
+            "binary list differs" in d
+            for d in diffs), diffs
+    else:
+        # No zstd decoder here: the stock payload is
+        # unjudged by name, never digest parity.
+        pre_stock = write_snapshot(
+            pre_tmp / "stock",
+            **pre_kwargs("preinstallimage.tar.zst",
+                         b"zstd-bytes\n", stock_info))
+        _package, diffs = compare_mod.compare(
+            pre_stock, pre_stock, backend="preinstallimage")
+        assert any(
+            "no zstd decoder" in d for d in diffs), diffs
+
+    # Payload mutations report; framing does not.
+    def archive_rows(data, name="preinstallimage.tar.gz"):
+        path = pre_tmp / "rows-archive"
+        path.write_bytes(data)
+        return compare_mod.preinstallimage_archive_rows(
+            path, name)
+
+    base_rows, problem = archive_rows(engine_gz)
+    assert problem is None and base_rows, problem
+    reordered = root_tar_bytes(
+        list(reversed(root_specs("./"))),
+        fmt=tarfile.PAX_FORMAT)
+    rows, problem = archive_rows(gzip.compress(reordered))
+    assert problem is None and rows == base_rows, problem
+    for label, mutate in (
+            ("mode", {"name": "./etc/os-release",
+                      "data": b"NAME=openSUSE\n",
+                      "mode": 0o600}),
+            ("uid", {"name": "./etc/os-release",
+                     "data": b"NAME=openSUSE\n", "uid": 1000}),
+            ("content", {"name": "./etc/os-release",
+                         "data": b"NAME=other\n"}),
+            ("symlink", {"name": "./usr/bin/link",
+                         "type": tarfile.SYMTYPE,
+                         "linkname": "/etc/passwd",
+                         "mode": 0o777})):
+        specs = [
+            mutate if spec["name"] == mutate["name"]
+            else spec
+            for spec in root_specs("./")]
+        rows, problem = archive_rows(gzip.compress(
+            root_tar_bytes(specs, fmt=tarfile.PAX_FORMAT)))
+        assert problem is None and rows != base_rows, label
+    # Xattr value and extra member report.
+    specs = root_specs("./")
+    specs[1] = {**specs[1], "pax": {
+        "SCHILY.xattr.security.selinux": "other_t"}}
+    rows, problem = archive_rows(gzip.compress(
+        root_tar_bytes(specs)))
+    assert problem is None and rows != base_rows, problem
+    specs = root_specs("./") + [
+        {"name": "./etc/extra", "data": b"x\n"}]
+    rows, problem = archive_rows(gzip.compress(
+        root_tar_bytes(specs, fmt=tarfile.PAX_FORMAT)))
+    assert problem is None and rows != base_rows, problem
+    # Malformed archives refuse by name.
+    for label, data, name in (
+            ("plain tar as gz", engine_tar,
+             "preinstallimage.tar.gz"),
+            ("gzip as zst", engine_gz,
+             "preinstallimage.tar.zst"),
+            ("truncated gz", engine_gz[:len(engine_gz) // 2],
+             "preinstallimage.tar.gz"),
+            ("trailing garbage", engine_gz + b"garbage",
+             "preinstallimage.tar.gz"),
+            ("empty archive",
+             gzip.compress(root_tar_bytes([])),
+             "preinstallimage.tar.gz"),
+            ("traversal", gzip.compress(root_tar_bytes(
+                [{"name": "../etc/passwd", "data": b"x"}])),
+             "preinstallimage.tar.gz"),
+            ("absolute", gzip.compress(root_tar_bytes(
+                [{"name": "/etc/passwd", "data": b"x"}])),
+             "preinstallimage.tar.gz"),
+            ("duplicate", gzip.compress(root_tar_bytes(
+                [{"name": "etc/a", "data": b"x"},
+                 {"name": "./etc/a", "data": b"x"}])),
+             "preinstallimage.tar.gz"),
+            ("hardlink missing", gzip.compress(
+                root_tar_bytes(
+                    [{"name": "usr/bin/hard",
+                      "type": tarfile.LNKTYPE,
+                      "linkname": "usr/bin/gone"}])),
+             "preinstallimage.tar.gz"),
+            ("unknown pax", gzip.compress(root_tar_bytes(
+                [{"name": "etc/a", "data": b"x",
+                  "pax": {"SCHILY.acl.access": "user::rw-"}}])),
+             "preinstallimage.tar.gz"),
+            ("xattr encodings disagree",
+             gzip.compress(root_tar_bytes(
+                 [{"name": "etc/a", "data": b"x",
+                   "pax": {
+                       "SCHILY.xattr.user.a": "one",
+                       "LIBARCHIVE.xattr.user.a": "dHdv",
+                   }}])),
+             "preinstallimage.tar.gz"),
+            ("root entry not dir", gzip.compress(
+                root_tar_bytes(
+                    [{"name": ".", "data": b"x"}])),
+             "preinstallimage.tar.gz"),
+            ("root entry repeated", gzip.compress(
+                root_tar_bytes(
+                    [{"name": ".",
+                      "type": tarfile.DIRTYPE},
+                     {"name": "./",
+                      "type": tarfile.DIRTYPE},
+                     {"name": "./etc/a", "data": b"x"}])),
+             "preinstallimage.tar.gz")):
+        rows, problem = archive_rows(data, name)
+        assert rows is None and problem, (label, rows)
+    if stock_zst is not None:
+        rows, problem = archive_rows(
+            stock_zst[:len(stock_zst) // 2],
+            "preinstallimage.tar.zst")
+        assert rows is None and problem, problem
+        rows, problem = archive_rows(
+            stock_zst + b"garbage",
+            "preinstallimage.tar.zst")
+        assert rows is None and problem, problem
+        rows, problem = archive_rows(
+            stock_zst, "preinstallimage.tar.zst")
+        assert problem is None and rows == base_rows, problem
+
+    # Info shape: order normalizes, shape/value report,
+    # malformed refuses even identical in both arms.
+    def info_rows(data):
+        path = pre_tmp / "rows-info"
+        path.write_bytes(data)
+        return compare_mod.preinstallimage_info_rows(path)
+
+    rows, problem = info_rows(stock_info)
+    assert problem is None and rows, problem
+    permuted, problem = info_rows(
+        b"fedcba9876543210fedcba9876543210  coreutils\n"
+        b"0123456789abcdef0123456789abcdef  bash\n")
+    assert problem is None and permuted == rows, problem
+    modelled, problem = info_rows(engine_info)
+    assert problem is None and modelled != rows, problem
+    for label, data in (
+            ("short md5", b"abc  bash\n"),
+            ("one space",
+             b"0123456789abcdef0123456789abcdef bash\n"),
+            ("mixed shapes", stock_info + engine_info),
+            ("duplicate package",
+             stock_info
+             + b"0123456789abcdef0123456789abcdef  bash\n"),
+            ("no trailing newline", stock_info.rstrip(b"\n")),
+            ("empty", b""),
+            ("blank line", stock_info + b"\n")):
+        rows, problem = info_rows(data)
+        assert rows is None and problem, (label, rows)
+    pre_bad_info = write_snapshot(
+        pre_tmp / "bad-info",
+        **pre_kwargs("preinstallimage.tar.gz", engine_gz,
+                     b"abc  bash\n"))
     _package, diffs = compare_mod.compare(
-        pre_stock, pre_other, backend="preinstallimage")
-    assert diffs, "preinstallimage info digest difference compared clean"
-    pre_gzip = write_snapshot(
-        pre_tmp / "gzip",
-        **{**pre_kwargs,
-           "binaries": [
-               "_buildenv", "_statistics",
-               "preinstallimage.info",
-               "preinstallimage.tar.gz",
-           ],
-           "other": {
-               "preinstallimage.info": b"abc  bash\n",
-               "preinstallimage.tar.gz": b"tar-bytes\n",
-           }})
-    _package, diffs = compare_mod.compare(
-        pre_stock, pre_gzip, backend="preinstallimage")
-    assert diffs, "preinstallimage archive name difference compared clean"
+        pre_bad_info, pre_bad_info,
+        backend="preinstallimage")
+    assert any(
+        "preinstallimage.info" in d for d in diffs), diffs
     pre_both = write_snapshot(
         pre_tmp / "both",
-        **{**pre_kwargs,
+        **{**engine_kwargs,
            "binaries": [
                "_buildenv", "_statistics",
                "preinstallimage.info",
@@ -5099,9 +5368,9 @@ try:
                "preinstallimage.tar.gz",
            ],
            "other": {
-               "preinstallimage.info": b"abc  bash\n",
-               "preinstallimage.tar.zst": b"tar-bytes\n",
-               "preinstallimage.tar.gz": b"tar-bytes\n",
+               "preinstallimage.info": engine_info,
+               "preinstallimage.tar.zst": b"zstd-bytes\n",
+               "preinstallimage.tar.gz": engine_gz,
            }})
     _package, diffs = compare_mod.compare(
         pre_both, pre_both, backend="preinstallimage")
@@ -5109,16 +5378,8 @@ try:
         "lists 2 preinstallimage tar" in d for d in diffs), diffs
     pre_xz = write_snapshot(
         pre_tmp / "xz",
-        **{**pre_kwargs,
-           "binaries": [
-               "_buildenv", "_statistics",
-               "preinstallimage.info",
-               "preinstallimage.tar.xz",
-           ],
-           "other": {
-               "preinstallimage.info": b"abc  bash\n",
-               "preinstallimage.tar.xz": b"tar-bytes\n",
-           }})
+        **pre_kwargs("preinstallimage.tar.xz",
+                     b"tar-bytes\n", engine_info))
     _package, diffs = compare_mod.compare(
         pre_xz, pre_xz, backend="preinstallimage")
     assert any(
@@ -5126,7 +5387,7 @@ try:
         and "preinstallimage.tar.xz" in d for d in diffs), diffs
     pre_bare = write_snapshot(
         pre_tmp / "bare",
-        **{**pre_kwargs,
+        **{**engine_kwargs,
            "binaries": ["_buildenv", "_statistics"],
            "other": {}})
     _package, diffs = compare_mod.compare(

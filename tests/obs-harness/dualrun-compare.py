@@ -302,6 +302,19 @@ MAX_EVIDENCE_BYTES = tar_model.MAX_EVIDENCE_BYTES
 MAX_SOURCE_TARBALL_BYTES = MAX_EVIDENCE_BYTES
 MAX_SOURCE_TARBALL_MEMBERS = 100_000
 MAX_SOURCE_TARBALL_EXPANDED_BYTES = 512 * 1024 * 1024
+# The preinstallimage archive is a whole installed root,
+# not a source tree: its compressed and expanded bounds
+# are root-sized, while retained member names and pax
+# metadata stay at the evidence cap so the row index
+# cannot grow with the archive. Streaming hashing keeps
+# one expanded file out of memory at any bound.
+MAX_ROOT_ARCHIVE_BYTES = 1024 * 1024 * 1024
+MAX_ROOT_ARCHIVE_MEMBERS = 500_000
+MAX_ROOT_ARCHIVE_EXPANDED_BYTES = 4 * 1024 * 1024 * 1024
+PREINSTALLIMAGE_ARCHIVES = (
+    "preinstallimage.tar.zst",
+    "preinstallimage.tar.gz",
+)
 PAYLOAD_TYPES = {"f", "d", "l", "h", "p", "c", "b", "s"}
 
 
@@ -517,8 +530,10 @@ BACKEND_DESCRIPTORS = {
     },
     # Unclaimed prep evidence: the archive/info names are
     # the stock shape (host-compressed tar beside the
-    # info file), compared by content digest; a name or
-    # digest difference reports, never normalizes.
+    # info file). The archive compares by root payload
+    # rows and the info file by modelled line shape; a
+    # name, payload, or shape difference reports, never
+    # normalizes away.
     "preinstallimage": {
         "recipe": "_preinstallimage",
         "buildtype": "preinstallimage",
@@ -1100,9 +1115,8 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
         # file and the host-compressed tar. Any other
         # name is unmodelled, never digest parity.
         return name in (
-            "preinstallimage.info",
-            "preinstallimage.tar.zst",
-            "preinstallimage.tar.gz",
+            ("preinstallimage.info",)
+            + PREINSTALLIMAGE_ARCHIVES
         )
     fmt = binary_format(name)
     if fmt is None or fmt != backend:
@@ -6628,9 +6642,10 @@ class _BoundedDecompressedReader:
     # ccache reader.
     MAX_HEADER_BYTES = 1024 * 1024
 
-    def __init__(self, stream, limit):
+    def __init__(self, stream, limit, label="source tarball"):
         self._stream = stream
         self._limit = limit
+        self._label = label
         self._total = 0
         self.last_block = b""
         # Next true header offset, walked by declared
@@ -6688,7 +6703,7 @@ class _BoundedDecompressedReader:
                 name = _sparse_record_name(records)
                 if name is not None:
                     raise ValueError(
-                        "source tarball entry is "
+                        f"{self._label} entry is "
                         f"sparse-encoded: {name!r}")
                 try:
                     pending = pax_pending_size(
@@ -6696,7 +6711,7 @@ class _BoundedDecompressedReader:
                         self._payload_typeflag == b"g")
                 except ValueError as error:
                     raise ValueError(
-                        f"source tarball {error}") from error
+                        f"{self._label} {error}") from error
                 if self._payload_typeflag in b"xX" \
                         and self._pending_size is None:
                     self._pending_size = pending
@@ -6725,7 +6740,7 @@ class _BoundedDecompressedReader:
                 name = data[:100].split(b"\x00")[0].decode(
                     "utf-8", "surrogateescape")
                 raise ValueError(
-                    "source tarball entry is "
+                    f"{self._label} entry is "
                     f"sparse-encoded: {name!r}")
             if typeflag in b"xgLKX":
                 if typeflag in b"xLKX" \
@@ -6737,7 +6752,7 @@ class _BoundedDecompressedReader:
                     # member data. Refuse fail-closed
                     # rather than mirror that landing.
                     raise ValueError(
-                        "source tarball chained extended "
+                        f"{self._label} chained extended "
                         "header under a pax size")
                 # Extended/longname headers carry their
                 # payload whatever the pending size; the
@@ -6908,6 +6923,13 @@ class _DecompressorStream:
                 self._padding = 0
         elif hasattr(self._decompressor, "unconsumed_tail"):
             self._pending = self._decompressor.unconsumed_tail
+            # The zstd adapter carries both interfaces:
+            # unconsumed input hands back, and buffered
+            # output still drains on empty input before
+            # that pending input feeds. zlib has no
+            # needs_input and always wants the next input.
+            self._more_output = not getattr(
+                self._decompressor, "needs_input", True)
         else:
             self._pending = b""
             self._more_output = \
@@ -6990,7 +7012,246 @@ def _decompressed_source_stream(archive_file):
     archive_file.seek(0)
     return archive_file
 
-def source_tarball_rows(path, name=None, stamp=None):
+class _ZstdDecompressorAdapter:
+    """A zstd decompressor in _DecompressorStream's shape.
+
+    Neither compression.zstd (3.14+) nor the zstandard
+    module bounds one decompress call's output the way
+    zlib/lzma do, so input feeds in 512-byte slices: a
+    slice of RLE blocks expands to at most about 21MiB
+    transient, and output past max_length stays buffered
+    for the next call instead of materializing whole.
+    Frame end, unused tail, and truncation verdicts are
+    _DecompressorStream's, exactly as for gzip.
+    """
+
+    def __init__(self, make_obj):
+        self._obj = make_obj()
+        self._buffer = b""
+        self._frame_eof = False
+        self.unused_data = b""
+        self.unconsumed_tail = b""
+        self.needs_input = True
+
+    @property
+    def eof(self):
+        # The frame ending is only the stream ending once
+        # buffered output has drained: signalling earlier
+        # would let the caller discard the buffer.
+        return self._frame_eof and not self._buffer
+
+    def decompress(self, data, max_length):
+        pending = data
+        while len(self._buffer) < max_length and pending \
+                and not self._frame_eof:
+            chunk, pending = pending[:512], pending[512:]
+            try:
+                out = self._obj.decompress(chunk)
+            except Exception as error:
+                raise ValueError(
+                    "zstd stream is not readable evidence: "
+                    f"{error!r}") from error
+            self._buffer += out
+            if self._obj.eof:
+                self._frame_eof = True
+                self.unused_data = \
+                    self._obj.unused_data + pending
+                pending = b""
+        result = self._buffer[:max_length]
+        self._buffer = self._buffer[max_length:]
+        self.unconsumed_tail = pending
+        self.needs_input = not self._buffer
+        return result
+
+
+def _zstd_decompressor_factory():
+    """Adapter factory, or None with no zstd decoder.
+
+    Stdlib compression.zstd first, then the zstandard
+    module the harness host carries. No decoder is a
+    named problem at the call site, never a digest
+    fallback that could compare clean unjudged.
+    """
+    try:
+        from compression import zstd
+    except ImportError:
+        try:
+            import zstandard
+        except ImportError:
+            return None
+        return lambda: _ZstdDecompressorAdapter(
+            lambda: zstandard.ZstdDecompressor()
+            .decompressobj())
+    return lambda: _ZstdDecompressorAdapter(
+        zstd.ZstdDecompressor)
+
+
+def _root_archive_stream(archive_file, name):
+    """(decompressed stream, problem) for a root archive.
+
+    The compression is pinned by the modelled name:
+    stock compresses on the host with zstd when present,
+    else gzip, and the modelled core writes gzip. A
+    plain tar or the other compression under either name
+    is malformed evidence, not a shape to sniff past.
+    """
+    if name is not None and name.endswith(".tar.gz"):
+        return _DecompressorStream(
+            archive_file,
+            lambda: zlib.decompressobj(31)), None
+    if name is not None and name.endswith(".tar.zst"):
+        factory = _zstd_decompressor_factory()
+        if factory is None:
+            return None, (
+                "preinstallimage archive is zstd-compressed "
+                "but no zstd decoder is available "
+                "(compression.zstd or zstandard), so its "
+                "payload is unjudged")
+        return _DecompressorStream(
+            archive_file, factory), None
+    return None, (
+        f"preinstallimage archive name {name!r} is not a "
+        "modelled compression shape")
+
+
+def _root_xattrs(member):
+    """(xattr rows, problem) from a root member's pax.
+
+    bsdtar --format pax writes each xattr twice, as
+    SCHILY.xattr.<name> raw and LIBARCHIVE.xattr.<name>
+    base64; GNU tar --xattrs writes the SCHILY form.
+    Both encodings must agree where both appear, and the
+    row carries (name, length, digest) so a capability
+    or label difference reports without retaining the
+    value. Any other pax keyword refuses in the caller.
+    """
+    values = {}
+    for keyword, value in member.pax_headers.items():
+        for prefix, encoded in (
+                ("SCHILY.xattr.", False),
+                ("LIBARCHIVE.xattr.", True)):
+            if not keyword.startswith(prefix):
+                continue
+            xname = keyword[len(prefix):]
+            if not xname or any(
+                    ord(char) < 0x20 or ord(char) == 0x7F
+                    or 0xD800 <= ord(char) <= 0xDFFF
+                    for char in xname):
+                return None, (
+                    "preinstallimage archive member "
+                    f"{member.name!r} carries a malformed "
+                    f"xattr name {xname!r}")
+            if encoded:
+                try:
+                    raw = base64.b64decode(
+                        value, validate=True)
+                except ValueError:
+                    return None, (
+                        "preinstallimage archive member "
+                        f"{member.name!r} xattr {xname!r} "
+                        "is not valid base64")
+            else:
+                raw = value.encode(
+                    "utf-8", "surrogateescape")
+            if xname in values and values[xname] != raw:
+                return None, (
+                    "preinstallimage archive member "
+                    f"{member.name!r} xattr {xname!r} "
+                    "encodings disagree")
+            values[xname] = raw
+    return tuple(
+        (xname, len(raw), hashlib.sha256(raw).hexdigest())
+        for xname, raw in sorted(values.items())), None
+
+
+_PREINSTALL_INFO_STOCK_RE = re.compile(
+    r"([0-9a-f]{32})  ([A-Za-z0-9][A-Za-z0-9._+-]*)")
+_PREINSTALL_INFO_MODELLED_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._+-]*) "
+    r"([A-Za-z0-9][A-Za-z0-9._+~:-]*) ([A-Za-z0-9_]+)")
+
+
+def preinstallimage_info_rows(path):
+    """(info rows, problem) for preinstallimage.info.
+
+    Two modelled line shapes, never mixed in one file:
+    stock `<hdrmd5>  <package>` (two spaces, filename
+    order) and the modelled core's `<name> <EVR> <arch>`
+    from the root rpmdb (sorted). Rows carry the shape
+    tag, so the stock/modelled difference still reports
+    per package instead of normalizing away, while a
+    malformed line identical in both arms is a named
+    problem, never digest parity. Line order does not
+    compare; a repeated package refuses.
+    """
+    try:
+        data = read_regular_bytes(path)
+    except (OSError, ValueError) as error:
+        return None, (
+            "preinstallimage.info is not readable "
+            f"evidence: {error!r}")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        return None, (
+            "preinstallimage.info is not UTF-8 evidence: "
+            f"{error!r}")
+    if not text or not text.endswith("\n"):
+        return None, (
+            "preinstallimage.info carries no complete "
+            "info lines")
+    rows = []
+    shape = None
+    seen = set()
+    for line in text[:-1].split("\n"):
+        stock = _PREINSTALL_INFO_STOCK_RE.fullmatch(line)
+        modelled = _PREINSTALL_INFO_MODELLED_RE.fullmatch(
+            line)
+        if stock is not None:
+            row = ("hdrmd5", stock.group(2), stock.group(1))
+        elif modelled is not None:
+            row = ("nevra", modelled.group(1),
+                   modelled.group(2), modelled.group(3))
+        else:
+            return None, (
+                "preinstallimage.info line is neither "
+                "stock <hdrmd5>  <package> nor modelled "
+                f"<name> <EVR> <arch>: {line!r}")
+        if shape is None:
+            shape = row[0]
+        elif row[0] != shape:
+            return None, (
+                "preinstallimage.info mixes stock and "
+                "modelled info line shapes")
+        if row[1] in seen:
+            return None, (
+                "preinstallimage.info repeats package "
+                f"{row[1]!r}")
+        seen.add(row[1])
+        rows.append(row)
+    return sorted(rows), None
+
+
+def preinstallimage_archive_rows(path, name=None):
+    """(payload rows, problem) for the root archive.
+
+    Stock tars the root top-level entries (bsdtar
+    --format pax --chroot, else tar) and compresses on
+    the host; the modelled core tars `-C / .` as gzip.
+    Rows normalize only that framing: one leading `./`
+    and the `.` root entry drop, member order sorts,
+    and mtime/atime/ctime and uname/gname do not
+    compare (install clock and name resolution, not
+    payload). Path, kind, mode, uid, gid, xattrs, size,
+    file digest, and link/device targets compare; a
+    symlink's mode is tool framing and drops. Anything
+    outside the modelled shapes refuses by name.
+    """
+    return source_tarball_rows(path, name, root=True)
+
+
+
+def source_tarball_rows(path, name=None, stamp=None, root=False):
     """(payload rows, problem) for a regenerated tarball.
 
     Rows are (path below the top directory, kind, ...)
@@ -7009,18 +7270,36 @@ def source_tarball_rows(path, name=None, stamp=None):
     truncated stream, or a
     decoder error is unreadable evidence with the problem
     named, never an abort and never retained whole.
+
+    root=True is the preinstallimage archive instead:
+    multi-top root paths at their full names, root-sized
+    bounds, compression pinned by the modelled name,
+    and rows carrying mode, uid, gid, and xattrs (see
+    preinstallimage_archive_rows). The streaming,
+    conflict, and hardlink judgement is shared.
     """
+    what = "preinstallimage archive" if root \
+        else "source tarball"
+    max_bytes = MAX_ROOT_ARCHIVE_BYTES if root \
+        else MAX_SOURCE_TARBALL_BYTES
+    max_members = MAX_ROOT_ARCHIVE_MEMBERS if root \
+        else MAX_SOURCE_TARBALL_MEMBERS
+    max_expanded = MAX_ROOT_ARCHIVE_EXPANDED_BYTES if root \
+        else MAX_SOURCE_TARBALL_EXPANDED_BYTES
+    retained_limit = MAX_EVIDENCE_BYTES if root \
+        else MAX_SOURCE_TARBALL_EXPANDED_BYTES
     try:
         with os.fdopen(_open_regular(path), "rb") as archive_file:
             if os.fstat(archive_file.fileno()).st_size \
-                    > MAX_SOURCE_TARBALL_BYTES:
+                    > max_bytes:
                 return None, (
-                    "source tarball exceeds "
-                    f"{MAX_SOURCE_TARBALL_BYTES} compressed bytes"
+                    f"{what} exceeds "
+                    f"{max_bytes} compressed bytes"
                 )
             rows = []
             top = None
-            bookkeeping = parse_deb_bookkeeping_name(name)
+            bookkeeping = None if root else \
+                parse_deb_bookkeeping_name(name)
             debian_mode = bookkeeping is not None \
                 and bookkeeping[0] == "debian"
             # Stock appends to the generated gzip debian
@@ -7086,19 +7365,25 @@ def source_tarball_rows(path, name=None, stamp=None):
             # the rows retain a copy per member.
             retained = 0
             metadata = 0
+            if root:
+                stream, problem = _root_archive_stream(
+                    archive_file, name)
+                if problem is not None:
+                    return None, problem
+            else:
+                stream = _decompressed_source_stream(
+                    archive_file)
             bounded = _BoundedDecompressedReader(
-                _decompressed_source_stream(archive_file),
-                MAX_SOURCE_TARBALL_EXPANDED_BYTES,
-            )
+                stream, max_expanded, what)
             try:
                 with tarfile.open(fileobj=bounded,
                                   mode="r|") as archive:
                     for member in archive:
                         count += 1
-                        if count > MAX_SOURCE_TARBALL_MEMBERS:
+                        if count > max_members:
                             return None, (
-                                "source tarball carries over "
-                                f"{MAX_SOURCE_TARBALL_MEMBERS} "
+                                f"{what} carries over "
+                                f"{max_members} "
                                 "members"
                             )
                         retained += len(member.name.encode(
@@ -7122,14 +7407,13 @@ def source_tarball_rows(path, name=None, stamp=None):
                             in member.pax_headers.items())
                         if metadata > MAX_EVIDENCE_BYTES:
                             return None, (
-                                "source tarball metadata is over "
+                                f"{what} metadata is over "
                                 "the evidence byte bound")
-                        if retained > \
-                                MAX_SOURCE_TARBALL_EXPANDED_BYTES:
+                        if retained > retained_limit:
                             return None, (
-                                "source tarball expands over "
-                                f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
-                                "bytes"
+                                f"{what} expands over "
+                                f"{retained_limit} retained "
+                                "name bytes"
                             )
                         # The waived prefix is one shared
                         # plain relative top directory:
@@ -7138,15 +7422,58 @@ def source_tarball_rows(path, name=None, stamp=None):
                         # evidence, never a clean compare
                         # against the single-top shape.
                         parts = member.name.rstrip("/").split("/")
-                        if member.name.startswith("/") or any(
+                        if root:
+                            # Stock names top-level entries
+                            # (etc/...); the modelled core
+                            # tars `-C / .` (./etc/... plus
+                            # the `.` root entry, which has
+                            # no stock counterpart and drops
+                            # when it is a directory). One
+                            # leading ./ is framing; absolute,
+                            # traversal, or empty components
+                            # refuse.
+                            if member.name in (".", "./"):
+                                if "" in member_paths:
+                                    return None, (
+                                        f"{what} repeats the "
+                                        "root directory entry")
+                                if not member.isdir():
+                                    return None, (
+                                        f"{what} member "
+                                        f"{member.name!r} is "
+                                        "not the root directory")
+                                name = ""
+                                row_parts = []
+                                parts = []
+                            else:
+                                stripped = member.name[2:] \
+                                    if member.name.startswith(
+                                        "./") \
+                                    else member.name
+                                parts = stripped.rstrip(
+                                    "/").split("/")
+                                if member.name.startswith(
+                                        "/") or any(
+                                        part in ("", ".", "..")
+                                        for part in parts):
+                                    return None, (
+                                        f"{what} member "
+                                        f"{member.name!r} is "
+                                        "not a plain relative "
+                                        "root path")
+                                name = "/".join(parts)
+                                row_parts = parts
+                        elif member.name.startswith("/") or any(
                                 part in ("", ".", "..")
                                 for part in parts):
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} has no plain "
                                 "relative top directory"
                             )
-                        if debian_mode:
+                        if root:
+                            pass
+                        elif debian_mode:
                             # The debian tarball shape: the
                             # debian/ tree plus root regular
                             # files (the --include-binaries
@@ -7177,7 +7504,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 top = parts[0]
                             elif parts[0] != top:
                                 return None, (
-                                    "source tarball member "
+                                    f"{what} member "
                                     f"{member.name!r} does not "
                                     "share the top directory "
                                     f"{top!r}"
@@ -7188,7 +7515,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 member.name.endswith("/")
                                 and not member.isdir()):
                             conflict_problem = (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} is not a "
                                 "directory but carries a "
                                 "trailing slash"
@@ -7197,7 +7524,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 and not name \
                                 and not member.isdir():
                             conflict_problem = (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} is not the "
                                 "top directory"
                             )
@@ -7226,7 +7553,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 and not (member_paths[name]
                                          and member.isdir()):
                             conflict_problem = (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} duplicates "
                                 "an earlier member path"
                             )
@@ -7251,7 +7578,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                             ancestor_bytes += prefix_bytes
                         if ancestor_bytes > MAX_EVIDENCE_BYTES:
                             return None, (
-                                "source tarball member path "
+                                f"{what} member path "
                                 "ancestors expand over "
                                 f"{MAX_EVIDENCE_BYTES} bytes")
                         ancestors = [
@@ -7265,7 +7592,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                     and name
                                     in member_ancestors)):
                             conflict_problem = (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} conflicts "
                                 "with a non-directory member "
                                 "on its path"
@@ -7273,7 +7600,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                         member_paths.setdefault(
                             name, member.isdir())
                         member_ancestors.update(ancestors)
-                        if name and name != "debian":
+                        if name and (root or name != "debian"):
                             payload_rows += 1
                         # The row model is the central
                         # tar_model validation, streaming:
@@ -7285,20 +7612,47 @@ def source_tarball_rows(path, name=None, stamp=None):
                         # clean on a partial row.
                         if member.type not in tar_model.TAR_TYPES:
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} has unsupported "
                                 f"tar type {member.type!r}")
+                        allowed_keywords = \
+                            tar_model.PAX_MEMBER_KEYWORDS
+                        if root:
+                            allowed_keywords = (
+                                allowed_keywords | {
+                                    keyword for keyword
+                                    in member.pax_headers
+                                    if keyword.startswith((
+                                        "SCHILY.xattr.",
+                                        "LIBARCHIVE.xattr."))
+                                })
                         try:
                             tar_model.validate_pax_keywords(
-                                "source tarball",
+                                what,
                                 member.pax_headers,
-                                tar_model.PAX_MEMBER_KEYWORDS,
+                                allowed_keywords,
                                 f"member {member.name!r}")
                         except tar_model.TarError as error:
                             return None, str(error)
+                        xattrs = ()
+                        if root:
+                            xattrs, problem = _root_xattrs(
+                                member)
+                            if problem is not None:
+                                return None, problem
+                            if not (0 <= member.uid
+                                    <= 2**32 - 1) or not (
+                                    0 <= member.gid
+                                    <= 2**32 - 1):
+                                return None, (
+                                    f"{what} member "
+                                    f"{member.name!r} owner "
+                                    "ids out of range: "
+                                    f"{member.uid!r}, "
+                                    f"{member.gid!r}")
                         if member.mode & ~0o7777:
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} mode out of "
                                 f"range: {member.mode!r}")
                         if not (0 <= member.devmajor
@@ -7306,7 +7660,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 0 <= member.devminor
                                 <= 2**32 - 1):
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} device numbers "
                                 "out of range: "
                                 f"{member.devmajor!r},"
@@ -7317,7 +7671,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 member.devmajor
                                 or member.devminor):
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} carries device "
                                 "numbers but is not a device")
                         if member.type not in (
@@ -7325,35 +7679,34 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 tarfile.LNKTYPE) \
                                 and member.linkname:
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} carries a link "
                                 "target but is not a link")
                         if member.size < 0 or (
                                 member.size
                                 and not member.isfile()):
                             return None, (
-                                "source tarball member "
+                                f"{what} member "
                                 f"{member.name!r} is not a "
                                 "regular file but carries data")
                         if member.isfile():
                             if member.size < 0:
                                 return None, (
-                                    "source tarball member "
+                                    f"{what} member "
                                     f"{member.name!r} size is "
                                     "negative"
                                 )
                             payload += member.size
-                            if payload > \
-                                    MAX_SOURCE_TARBALL_EXPANDED_BYTES:
+                            if payload > max_expanded:
                                 return None, (
-                                    "source tarball expands over "
-                                    f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
+                                    f"{what} expands over "
+                                    f"{max_expanded} "
                                     "bytes"
                                 )
                             handle = archive.extractfile(member)
                             if handle is None:
                                 return None, (
-                                    "source tarball member "
+                                    f"{what} member "
                                     f"{member.name!r} is unreadable"
                                 )
                             digest = hashlib.sha256()
@@ -7376,7 +7729,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 read += len(chunk)
                                 if read > member.size:
                                     return None, (
-                                        "source tarball member "
+                                        f"{what} member "
                                         f"{member.name!r} expands past "
                                         "its declared size"
                                     )
@@ -7385,7 +7738,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                                     retained_content += chunk
                             if read != member.size:
                                 return None, (
-                                    "source tarball member "
+                                    f"{what} member "
                                     f"{member.name!r} is truncated"
                                 )
                             row_size = read
@@ -7401,16 +7754,48 @@ def source_tarball_rows(path, name=None, stamp=None):
                                     row_size = len(normalized)
                                     row_digest = hashlib.sha256(
                                         normalized).hexdigest()
-                            rows.append(
-                                (name, "file", row_size, row_digest)
-                            )
+                            if root:
+                                rows.append((
+                                    name, "file", member.mode,
+                                    member.uid, member.gid,
+                                    xattrs, row_size,
+                                    row_digest))
+                            else:
+                                rows.append(
+                                    (name, "file", row_size,
+                                     row_digest)
+                                )
                             regular_paths.add(name)
                         elif member.issym():
-                            rows.append((name, "symlink", member.linkname))
+                            if root:
+                                # Symlink mode is tool
+                                # framing (extraction ignores
+                                # it); ownership compares.
+                                rows.append((
+                                    name, "symlink",
+                                    member.uid, member.gid,
+                                    xattrs, member.linkname))
+                            else:
+                                rows.append((name, "symlink", member.linkname))
                         elif member.islnk():
                             link_parts = member.linkname \
                                 .rstrip("/").split("/")
-                            if debian_mode:
+                            if root:
+                                # Targets normalize like
+                                # member names: one leading
+                                # ./ drops, the rest is a
+                                # plain relative root path.
+                                target_name = \
+                                    member.linkname[2:] \
+                                    if member.linkname \
+                                    .startswith("./") \
+                                    else member.linkname
+                                link_parts = target_name \
+                                    .rstrip("/").split("/")
+                                target_ok = bool(
+                                    target_name.rstrip("/"))
+                                target = "/".join(link_parts)
+                            elif debian_mode:
                                 # Targets are full row paths:
                                 # inside debian/ or a root
                                 # regular file.
@@ -7429,21 +7814,40 @@ def source_tarball_rows(path, name=None, stamp=None):
                                            for part in link_parts) \
                                     or not target_ok:
                                 return None, (
-                                    "source tarball hardlink "
+                                    f"{what} hardlink "
                                     f"{member.name!r} target "
                                     f"{member.linkname!r} is not "
-                                    "below the top directory"
+                                    + ("a plain relative root "
+                                       "path" if root else
+                                       "below the top directory")
                                 )
-                            rows.append(
-                                (name, "hardlink", target)
-                            )
+                            if root:
+                                rows.append((
+                                    name, "hardlink",
+                                    member.mode, member.uid,
+                                    member.gid, xattrs, target))
+                            else:
+                                rows.append(
+                                    (name, "hardlink", target)
+                                )
                             hardlink_rows.append(
                                 (member.name, member.linkname,
                                  name, target))
                         elif member.isdir():
+                            if root:
+                                # Every root directory
+                                # compares, top-level
+                                # included; only the `.`
+                                # entry (name "") drops.
+                                if name:
+                                    rows.append((
+                                        name, "dir",
+                                        member.mode,
+                                        member.uid,
+                                        member.gid, xattrs))
                             # The top directory is the waived entry
                             # prefix; nested dirs compare.
-                            if "/" in member.name.rstrip("/"):
+                            elif "/" in member.name.rstrip("/"):
                                 rows.append((name, "dir"))
                         else:
                             # Fifo/device members encode
@@ -7451,10 +7855,18 @@ def source_tarball_rows(path, name=None, stamp=None):
                             # size is zero by the validation
                             # above), never a partial row two
                             # different members share.
-                            rows.append(
-                                (name, "other", member.type,
-                                 member.devmajor,
-                                 member.devminor))
+                            if root:
+                                rows.append((
+                                    name, "other", member.mode,
+                                    member.uid, member.gid,
+                                    xattrs, member.type,
+                                    member.devmajor,
+                                    member.devminor))
+                            else:
+                                rows.append(
+                                    (name, "other", member.type,
+                                     member.devmajor,
+                                     member.devminor))
                 if bounded.last_block != b"\x00" * 512:
                     raise ValueError(
                         "archive ends at an invalid header block")
@@ -7476,7 +7888,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                         in hardlink_rows:
                     if linkname.endswith("/"):
                         return None, (
-                            "source tarball hardlink "
+                            f"{what} hardlink "
                             f"{member_name!r} target "
                             f"{linkname!r} does not resolve "
                             "to a regular-file member")
@@ -7501,14 +7913,15 @@ def source_tarball_rows(path, name=None, stamp=None):
                         resolves[node] = outcome
                     if not outcome:
                         return None, (
-                            "source tarball hardlink "
+                            f"{what} hardlink "
                             f"{member_name!r} target "
                             f"{linkname!r} does not resolve "
                             "to a regular-file member")
                 if not payload_rows:
                     return None, (
-                        "source tarball carries no payload "
-                        "entries below its top directory")
+                        f"{what} carries no payload entries"
+                        + ("" if root else
+                           " below its top directory"))
                 if appended_waiver:
                     # Appended stamped changelog/format
                     # rows win over the FILES-TAR rows
@@ -7526,14 +7939,14 @@ def source_tarball_rows(path, name=None, stamp=None):
                 return sorted(rows), None
             except _SourceTarballExpandedTooLarge:
                 return None, (
-                    "source tarball expands over "
-                    f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
+                    f"{what} expands over "
+                    f"{max_expanded} "
                     "bytes"
                 )
     except (OSError, ValueError, OverflowError, RecursionError,
             EOFError, tarfile.TarError, lzma.LZMAError,
             zlib.error) as error:
-        return None, f"source tarball is not readable evidence: {error!r}"
+        return None, f"{what} is not readable evidence: {error!r}"
 
 
 def compare(
@@ -7896,6 +8309,13 @@ def compare(
             key = normalized_binary_name(
                 name, stamp,
                 snap["result"].get("package") or package)
+            if backend == "preinstallimage" and name in \
+                    PREINSTALLIMAGE_ARCHIVES:
+                # One archive identity across the host
+                # compression choice, so payload rows pair
+                # zst against gz; the name difference
+                # itself reports below, never normalizes.
+                key = "preinstallimage.tar"
             if key in mapping:
                 diffs.append(
                     f"{label} binaries {mapping[key]!r} and "
@@ -7903,6 +8323,19 @@ def compare(
                 )
             mapping[key] = name
         normalized[label] = mapping
+    if backend == "preinstallimage":
+        stock_archive = normalized["stock"].get(
+            "preinstallimage.tar")
+        engine_archive = normalized["engine"].get(
+            "preinstallimage.tar")
+        if stock_archive is not None \
+                and engine_archive is not None \
+                and stock_archive != engine_archive:
+            diffs.append(
+                "preinstallimage archive name differs: "
+                f"stock {stock_archive!r} engine "
+                f"{engine_archive!r} (host compression "
+                "choice)")
     if sorted(normalized["stock"]) != sorted(normalized["engine"]):
         only_stock = sorted(
             set(normalized["stock"]) - set(normalized["engine"])
@@ -8193,16 +8626,36 @@ def compare(
                             f"{label} binary {raw!r} {problem}"
                         )
                         reported.add(label)
-                elif (SOURCE_TARBALL_RE.search(identity)
-                        and backend != "preinstallimage"):
+                elif backend == "preinstallimage" and \
+                        identity == "preinstallimage.tar":
+                    # Root archive: payload rows within
+                    # the root bounds, or the named
+                    # problem as the difference.
+                    rows, problem = \
+                        preinstallimage_archive_rows(
+                            path, raw)
+                    contents[label] = rows
+                    if problem is not None:
+                        diffs.append(
+                            f"{label} binary {raw!r} {problem}"
+                        )
+                        reported.add(label)
+                elif backend == "preinstallimage" and \
+                        identity == "preinstallimage.info":
+                    # Info file: modelled line-shape rows,
+                    # or the named problem.
+                    rows, problem = \
+                        preinstallimage_info_rows(path)
+                    contents[label] = rows
+                    if problem is not None:
+                        diffs.append(
+                            f"{label} binary {raw!r} {problem}"
+                        )
+                        reported.add(label)
+                elif SOURCE_TARBALL_RE.search(identity):
                     # Regenerated source tarball: payload rows
                     # within the evidence bounds, or the
-                    # named problem as the difference. The
-                    # preinstallimage archive is a root tar
-                    # with no single top directory and a zstd
-                    # form this reader cannot decompress, so
-                    # it compares by content digest below
-                    # until its payload shape is modelled.
+                    # named problem as the difference.
                     rows, problem = source_tarball_rows(
                         path, raw, buildenv_by_label[label][1])
                     contents[label] = rows
@@ -8432,14 +8885,13 @@ def compare(
         if backend == "preinstallimage":
             # Succeeded means the bookkeeping pair, the
             # info file, and exactly one host-compressed
-            # tar archive; exact names and digests
+            # tar archive; payload rows and info shape
             # compare cross-arm above. A bookkeeping-only
             # or info-only success is absence in both
             # arms, never parity.
             archives = [
                 name for name in snap["binaries"]
-                if name in ("preinstallimage.tar.zst",
-                            "preinstallimage.tar.gz")
+                if name in PREINSTALLIMAGE_ARCHIVES
             ]
             if len(archives) != 1:
                 diffs.append(

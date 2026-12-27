@@ -48,15 +48,17 @@ and passes `--ignore-repos-used-for-build` so kiwi-ng
 never fetches the pseudo-url; every other repository
 shape refuses by name.
 
-The corpus leg is wired: the kiwi backend in
-`corpus.sh` (smoke/full tiers, project, recipe, package
-files, variant; the real tier refuses, no pinned recipe),
+The corpus legs are wired: the kiwi backend in
+`corpus.sh` (smoke/full tiers, projects, recipe, package
+files, tumbleweed x86_64 and factory-aarch64 aarch64
+variants; the real tier refuses, no pinned recipe),
 `corpus/kiwi.conf` with the auxiliary Tumbleweed project
-pathing the reduced config whose top-level
-`kiwi-image:oem`/`iso` substitutes resolve the stock
-virtuals, fixture provisioning, and comparator wiring
-that digest-compares image artifacts in the modelled
-stock shape: <image>.<arch>-<version>[-Build<release>]
+per leg (the aarch64 auxiliary carrying the ports
+repository identity) pathing the reduced config whose
+top-level `kiwi-image:oem`/`iso` substitutes resolve the
+stock virtuals, fixture provisioning, and comparator
+wiring that digest-compares image artifacts in the
+modelled stock shape: <image>.<arch>-<version>[-Build<release>]
 with the primary suffixes, tar bundles, .sha256
 sidecars, and bundle meta (modern kiwi-ng result
 bundle channel/packages/verified/milestone, legacy
@@ -67,8 +69,10 @@ sidecar must pair with its primary digest, success
 requires a primary artifact, and any unmodelled name
 diffs instead of normalizing. Stock kiwi writes no
 Wrote or deliberate-failure marker, so the log judges
-by started/building/finished and result. Left for the
-claiming change: a clean full-tier dual-run against
-stock obs-build observing that shape. The claimed
-entry, README status, and integration status move
-only with that report.
+by started/building/finished and result. The aarch64
+leg's dual-run evidence is the same prep-evidence
+shape as x86_64: differences report, no entry is
+claimed. Left for the claiming change: a clean
+full-tier dual-run against stock obs-build observing
+that shape. The claimed entry, README status, and
+integration status move only with that report.

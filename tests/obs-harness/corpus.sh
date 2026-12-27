@@ -208,9 +208,11 @@ backend_project() {
 # main repository paths to where the backend closure spans
 # two sources, or empty where it is single-source. This is
 # the single source for the aux names: provision-fixture.sh
-# creates the project it names, and the comparator's
-# BACKEND_AUX_PROJECTS copy is drift-checked against it in
-# test-shims.sh (like BACKEND_PROJECTS/backend_project).
+# creates the project it names through
+# fixture_aux_project below, and the comparator's
+# BACKEND_AUX_PROJECTS/FIXTURE_AUX_PROJECTS copies are
+# drift-checked against them in test-shims.sh (like
+# BACKEND_PROJECTS/backend_project).
 backend_aux_project() {
     case "$1" in
         rpm|deb|apk|preinstallimage) echo "" ;;
@@ -218,6 +220,23 @@ backend_aux_project() {
         flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
         kiwi) echo "buildcrab:stage2-kiwi-tw" ;;
         *) return 1 ;;
+    esac
+}
+
+# fixture_aux_project <backend> <variant>: the auxiliary
+# project for one fixture identity. The kiwi
+# factory-aarch64 leg paths to its own auxiliary
+# Tumbleweed project, whose download element carries the
+# aarch64 ports repository: sharing the x86_64 auxiliary
+# project would reuse its repository identity and
+# evidence for the other arch. Every other identity
+# keeps the backend auxiliary project.
+fixture_aux_project() {
+    [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
+    case "$1:$2" in
+        kiwi:factory-aarch64)
+            echo "buildcrab:stage2-kiwi-tw-aarch64" ;;
+        *) backend_aux_project "$1" ;;
     esac
 }
 
@@ -555,9 +574,14 @@ unresolvable_dep() {
 # arches it allows (tumbleweed allows every modelled binary
 # arch, so FIXTURE_ARCH=aarch64 is accepted), and a variant
 # claiming a fixed arch narrows its allowed set here
-# (rpm leap x86_64, rpm factory-aarch64 aarch64, rpm
-# factory-i586 i586: the baselibs leg, unclaimed until
-# its dual-run compares clean).
+# (rpm leap x86_64, rpm and kiwi factory-aarch64
+# aarch64, rpm factory-i586 i586: the baselibs leg,
+# unclaimed until its dual-run compares clean). The
+# kiwi factory-aarch64 leg is unclaimed prep evidence
+# like the kiwi tumbleweed leg, with its own project,
+# auxiliary project, and ports repository identity; a
+# foreign arch on the kiwi tumbleweed leg still refuses
+# in provision-fixture.sh.
 # Every caller (run-harness.sh, stand-up.sh,
 # provision-fixture.sh, dualrun-compare.py's mirrored
 # table, drift-checked in test-shims.sh) validates
@@ -570,7 +594,7 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|preinstallimage:tumbleweed) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -585,6 +609,7 @@ fixture_project() {
         rpm:leap) echo "buildcrab:stage2-rpm-leap" ;;
         rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
         rpm:factory-i586) echo "buildcrab:stage2-rpm-i586" ;;
+        kiwi:factory-aarch64) echo "buildcrab:stage2-kiwi-aarch64" ;;
         *:tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac
@@ -616,8 +641,8 @@ modelled_binary_arch() {
 # variant_arch_allowed <variant> <arch>: whether the
 # variant builds that arch. Tumbleweed is
 # arch-orthogonal; the rpm Leap 16.0 variant is
-# x86_64-only and the rpm Factory aarch64 variant is
-# aarch64-only.
+# x86_64-only and the Factory aarch64 variant (rpm and
+# kiwi) is aarch64-only.
 variant_arch_allowed() {
     case "$1:$2" in
         leap:x86_64|factory-aarch64:aarch64|factory-i586:i586) return 0 ;;

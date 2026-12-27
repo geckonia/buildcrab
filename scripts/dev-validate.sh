@@ -42,6 +42,7 @@ done
 # full tiers validate; the real tier refuses (no pinned
 # real recipe) instead of being invented for the loop.
 validate_fixture_identity kiwi tumbleweed >/dev/null
+validate_fixture_identity kiwi factory-aarch64 >/dev/null
 tier_packages kiwi smoke; [ "${#PACKAGES[@]}" -gt 0 ]
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
 if tier_packages kiwi real; then exit 1; fi

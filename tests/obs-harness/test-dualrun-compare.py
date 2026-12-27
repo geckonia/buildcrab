@@ -5386,6 +5386,42 @@ try:
     _package, diffs = compare_mod.compare(
         failed_paired, failed_paired, backend="kiwi")
     assert not any("sidecar" in d for d in diffs), diffs
+    # The factory-aarch64 leg identity: its own project
+    # and auxiliary project, aarch64 throughout, the
+    # arch-filtered image name. Clean only under that
+    # identity; the x86_64 auxiliary identity diffs.
+    kiwi_aarch64_image = "buildcrab-hello.aarch64-1.0.0.raw.xz"
+    kiwi_aarch64_kwargs = dict(
+        binaries=["_buildenv", "_statistics",
+                  kiwi_aarch64_image],
+        buildenv=BUILDENV.replace(
+            "buildcrab:stage2",
+            "buildcrab:stage2-kiwi-aarch64").replace(
+            "x86_64", "aarch64").replace(
+            'project="buildcrab:stage2-kiwi-aarch64" '
+            'repository="standard"/>',
+            'project="buildcrab:stage2-kiwi-tw-aarch64" '
+            'repository="standard"/>'),
+        statistics=kiwi_kwargs["statistics"].replace(
+            "x86_64", "aarch64"),
+        log=kiwi_kwargs["log"],
+        other={kiwi_aarch64_image: b"kiwi-image-bytes\n"},
+    )
+    kiwi_aarch64_stock = write_snapshot(
+        kiwi_tmp / "aarch64-stock", **kiwi_aarch64_kwargs)
+    kiwi_aarch64_engine = write_snapshot(
+        kiwi_tmp / "aarch64-engine", **kiwi_aarch64_kwargs)
+    _package, diffs = compare_mod.compare(
+        kiwi_aarch64_stock, kiwi_aarch64_engine,
+        project="buildcrab:stage2-kiwi-aarch64",
+        arch="aarch64", backend="kiwi",
+        aux_project="buildcrab:stage2-kiwi-tw-aarch64")
+    assert not diffs, diffs
+    _package, diffs = compare_mod.compare(
+        kiwi_aarch64_stock, kiwi_aarch64_engine,
+        project="buildcrab:stage2-kiwi-aarch64",
+        arch="aarch64", backend="kiwi")
+    assert diffs, "kiwi aarch64 aux identity compared clean"
 finally:
     shutil.rmtree(kiwi_tmp, ignore_errors=True)
 

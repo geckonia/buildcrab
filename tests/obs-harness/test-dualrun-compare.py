@@ -4563,7 +4563,8 @@ assert "python3dist(external) 8 1.0-2.1" in _wrapped
 # requires, and the program pair + exact-EVR requires,
 # compare equal; any other scriptlet shape still diffs.
 _stock_base = (
-    "REQUIRES /bin/sh 1024\n"
+    "EPOCH 2\n"
+    "REQUIRES /bin/sh 1280\n"
     "REQUIRES demo-devel 8 1\n"
     "SCRIPTS\n"
     "postinstall scriptlet (using /bin/sh):\n"
@@ -4571,7 +4572,9 @@ _stock_base = (
     "TRIGGERS\nFILETRIGGERS\n"
 )
 _engine_base = (
-    "REQUIRES /sbin/ldconfig 1536\n"
+    "EPOCH 2\n"
+    "REQUIRES /sbin/ldconfig 1280\n"
+    "REQUIRES /sbin/ldconfig 4352\n"
     "REQUIRES demo-devel 8 2:1-1\n"
     "SCRIPTS\n"
     "postinstall program: /sbin/ldconfig\n"
@@ -4589,6 +4592,47 @@ assert compare_mod.normalized_meta(
     _other_script, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
 ) != compare_mod.normalized_meta(
     _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# The exact-EVR form is bound to the package's own EPOCH
+# head field: a wrong epoch, or an epochless EVR under a
+# present epoch, is wrong metadata and still diffs; under
+# EPOCH (none) the exact form is version-release only.
+for _bad_evr in ("999:1-1", "1-1"):
+    _bad = _engine_base.replace("2:1-1", _bad_evr)
+    assert compare_mod.normalized_meta(
+        _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+    ) != compare_mod.normalized_meta(
+        _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo"), _bad_evr
+_stock_none = _stock_base.replace("EPOCH 2", "EPOCH (none)")
+_engine_none = _engine_base.replace(
+    "EPOCH 2", "EPOCH (none)").replace("2:1-1", "1-1")
+assert compare_mod.normalized_meta(
+    _stock_none, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) == compare_mod.normalized_meta(
+    _engine_none, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+assert compare_mod.normalized_meta(
+    _engine_none.replace("8 1-1", "8 2:1-1"),
+    "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _stock_none, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# Only the exact interpreter lines the judged forms
+# generate drop: a versioned /bin/sh require, or the other
+# form's interpreter line, still diffs.
+for _extra in ("REQUIRES /bin/sh 8 999\n",
+               "REQUIRES /bin/sh 1280\n",
+               "REQUIRES /sbin/ldconfig 1280\n",
+               "REQUIRES /sbin/ldconfig 8 999\n"):
+    _bad = _engine_base.replace(
+        "SCRIPTS\n", _extra + "SCRIPTS\n")
+    assert compare_mod.normalized_meta(
+        _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+    ) != compare_mod.normalized_meta(
+        _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo"), _extra
+_bad = _stock_base.replace(
+    "SCRIPTS\n", "REQUIRES /sbin/ldconfig 1280\nSCRIPTS\n")
+assert compare_mod.normalized_meta(
+    _bad, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _engine_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
 # A non-generated package never canonicalizes.
 assert compare_mod.normalized_meta(
     _engine_base, "demo-devel-1-1.x86_64.rpm", "demo",

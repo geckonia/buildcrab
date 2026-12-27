@@ -50,7 +50,9 @@
 //! (kde-config and ghosts excluded) to
 //! `/usr/lib/baselibs-<targettype>/bin` as the stock
 //! global config rule does, refusing a relocated-name
-//! collision instead of stock's silent overwrite. Parent
+//! collision instead of stock's silent overwrite; a
+//! `*-config` stock neither carries nor relocates drops
+//! under the filter as stock drops it. Parent
 //! directories are stock-shaped (`%dir` 0755 root, except
 //! directories the root filesystem package owns; without a
 //! filesystem package to judge by, parents stay owned where
@@ -751,9 +753,9 @@ while [ $# -gt 0 ]; do
       case "$path" in /lib/lib*|/usr/lib/lib*|/libilp32/lib*|/usr/libilp32/lib*) carry=0 ;; esac
     fi
     if [ "$carry" -eq 0 ]; then continue; fi
-    case "$path" in *-config)
-      printf '%s\n' "baselibs: *-config outside the bin relocation rule is not modelled: $path; refusing" >&2; exit 1 ;;
-    esac
+    # A *-config stock neither carries nor relocates
+    # (kde-config, a ghost, a non-bin config) drops under
+    # the extension filter as stock drops it.
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
     printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$path" >> "$work/kept"
   done < "$work/files"
@@ -835,7 +837,7 @@ while [ $# -gt 0 ]; do
   # package is the original source name/EVR and the
   # generated package is its subpackage, so the generated
   # rpm names the original source rpm. An absent or
-  # unparseable SOURCERPM refuses instead of inventing
+  # malformed SOURCERPM refuses instead of inventing
   # provenance (stock dies on both shapes too).
   case "$sourcerpm" in
     *.nosrc.rpm) srcstem=${sourcerpm%.nosrc.rpm} ;;
@@ -2681,8 +2683,10 @@ mod tests {
         // Parent directories are 0755 root minus filesystem
         // directories. Kept payload is %ghost, so no staged
         // file is needed; a *-config script outside the
-        // carried trees drops as stock drops it, inside one
-        // it refuses.
+        // carried trees drops as stock drops it, and inside
+        // one the extension filter drops it too: stock
+        // neither carries nor relocates it, so generation
+        // completes carrying just the library payload.
         let mixed = "/lib64|16877||0|root|root\n\
                      /usr/lib64|16877||0|root|root\n\
                      /usr/lib64/demo|16877||0|root|root\n\
@@ -2775,14 +2779,16 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(lines, expected, "{target_type}: {files_list}");
             // The same *-config script inside the selected
-            // tree refuses instead of relocating silently.
+            // tree drops under the extension filter, as
+            // stock drops it: generation completes with the
+            // same file list.
             let selected_config = if target_type == "64bit" {
                 "/usr/lib64/demo-config"
             } else {
                 "/usr/lib/demo-config"
             };
             let files = format!("{mixed}{selected_config}|33188||0|root|root\n");
-            let (ok, stderr, _spec, _files_list) = generation_stub_target(
+            let (ok, stderr, _spec, files_list) = generation_stub_target(
                 &files,
                 &modes,
                 &[],
@@ -2791,11 +2797,11 @@ mod tests {
                 target_arch,
                 target_type,
             );
-            assert!(!ok, "{target_type}: selected *-config accepted");
-            assert!(
-                stderr.contains("*-config outside the bin relocation rule is not modelled"),
-                "{target_type}: {stderr}"
-            );
+            assert!(ok, "{target_type}: selected *-config refused: {stderr}");
+            let files_list = files_list.expect("generated file list captured");
+            let mut lines: Vec<&str> = files_list.lines().collect();
+            lines.sort_unstable();
+            assert_eq!(lines, expected, "{target_type}: {files_list}");
         }
     }
 
@@ -3002,7 +3008,7 @@ mod tests {
         // ldconfig %post/%postun program pair and the exact
         // EVR -devel Requires deliberately diverge from
         // stock's post-only shell scriptlet and version-only
-        // requires. An absent or unparseable SOURCERPM
+        // requires. An absent or malformed SOURCERPM
         // refuses instead of inventing provenance.
         let ghost = "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n";
         let (ok, stderr, spec, _files) = generation_stub_target(
@@ -3102,6 +3108,30 @@ mod tests {
                 .as_deref()
                 .is_some_and(|list| list.contains("/usr/lib/baselibs-32bit/bin/demo-config")),
             "{files_list:?}"
+        );
+        // *-config shapes stock neither carries nor
+        // relocates -- kde-config, a ghost bin-config, a
+        // non-bin config in a library tree -- drop under
+        // the extension filter; generation completes
+        // carrying just the library, as stock generates.
+        let (ok, stderr, _spec, files_list) = generation_stub_target(
+            "/usr/lib/libdemo.so.1|33188||0|root|root\n\
+             /usr/lib/kde-config|33261||0|root|root\n\
+             /usr/lib/bin/demo-config|33261||64|root|root\n\
+             /usr/lib/demo/demo-config|33261||0|root|root\n",
+            "33188\n33261\n33261\n33261\n",
+            &[],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "unrelocated *-config in lib tree: {stderr}");
+        let files_list = files_list.expect("generated file list captured");
+        assert_eq!(
+            files_list.lines().collect::<Vec<_>>(),
+            vec!["%attr(644,root,root) /usr/lib/libdemo.so.1"],
+            "{files_list}"
         );
         // Two scripts relocating to one name refuse.
         let (ok, stderr, _spec, _files_list) = generation_stub_target(

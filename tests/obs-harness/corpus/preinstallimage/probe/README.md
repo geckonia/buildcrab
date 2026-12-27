@@ -96,15 +96,18 @@ compresses on the host and falls back to gzip without
 zstd. The clean dual-run remains the claim work;
 none of it is claimed here.
 
-The corpus leg is wired: the preinstallimage backend in
-`corpus.sh` (smoke hello/unresolvable, full adds extra,
-project, recipe, package files, variant; the real tier
-refuses, no pinned recipe), fixture provisioning into
-the rpm-shaped `buildcrab:stage2-preinstallimage`
-project (stock finds a single-file `_preinstallimage`
-package in a Tumbleweed project and derives the build
-type from the recipe name, so the project carries the
-maintained Tumbleweed config and download element, with
+The corpus legs are wired: the preinstallimage backend
+in `corpus.sh` (smoke hello/unresolvable, full adds
+extra, projects, recipe, package files, tumbleweed
+x86_64 and factory-aarch64 aarch64 variants; the real
+tier refuses, no pinned recipe), fixture provisioning
+into the rpm-shaped project per leg
+(`buildcrab:stage2-preinstallimage` and
+`buildcrab:stage2-preinstallimage-aarch64`; stock finds
+a single-file `_preinstallimage` package in a
+Tumbleweed project and derives the build type from the
+recipe name, so each project carries the maintained
+Tumbleweed config and its leg's download element, with
 no auxiliary project), and comparator wiring that
 models the exact stock artifact names
 (`preinstallimage.info` beside one
@@ -119,9 +122,12 @@ pinned by the archive name and the zst/gz name
 difference itself reported. Info rows carry the shape
 tag, so a stock/modelled shape difference still
 reports per package, and a malformed line identical
-in both arms refuses by name. Left for the claiming
-change: a clean full-tier dual-run against stock
-obs-build. The claimed entry, README status, and
+in both arms refuses by name. The aarch64 leg's
+dual-run evidence is the same prep-evidence shape as
+x86_64: differences report, no entry is claimed. Left
+for the claiming change: a clean full-tier dual-run
+against stock obs-build. The claimed entry, README
+status, and
 integration status move only with that report.
 
 ## Corpus packages

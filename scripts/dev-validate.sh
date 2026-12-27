@@ -49,6 +49,7 @@ tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
 # validate (full strictly extends smoke); the real tier
 # refuses (no pinned real recipe).
 validate_fixture_identity preinstallimage tumbleweed >/dev/null
+validate_fixture_identity preinstallimage factory-aarch64 >/dev/null
 tier_packages preinstallimage smoke; smoke=("${PACKAGES[@]}")
 tier_packages preinstallimage full; full=("${PACKAGES[@]}")
 [ "${#smoke[@]}" -gt 0 ]

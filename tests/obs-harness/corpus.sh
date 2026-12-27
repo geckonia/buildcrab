@@ -594,14 +594,19 @@ unresolvable_dep() {
 # arches it allows (tumbleweed allows every modelled binary
 # arch, so FIXTURE_ARCH=aarch64 is accepted), and a variant
 # claiming a fixed arch narrows its allowed set here
-# (rpm leap x86_64, rpm and kiwi factory-aarch64
-# aarch64, rpm factory-i586 i586: the baselibs leg,
-# unclaimed until its dual-run compares clean). The
-# kiwi factory-aarch64 leg is unclaimed prep evidence
-# like the kiwi tumbleweed leg, with its own project,
-# auxiliary project, and ports repository identity; a
-# foreign arch on the kiwi tumbleweed leg still refuses
-# in provision-fixture.sh.
+# (rpm leap x86_64, rpm, kiwi and preinstallimage
+# factory-aarch64 aarch64, rpm factory-i586 i586: the
+# baselibs leg, unclaimed until its dual-run compares
+# clean). The kiwi factory-aarch64 leg is unclaimed
+# prep evidence like the kiwi tumbleweed leg, with its
+# own project, auxiliary project, and ports repository
+# identity; a foreign arch on the kiwi tumbleweed leg
+# still refuses in provision-fixture.sh. The
+# preinstallimage factory-aarch64 leg is unclaimed prep
+# evidence like its tumbleweed leg, with its own
+# project and ports repository identity; a foreign arch
+# on the tumbleweed leg still refuses in
+# provision-fixture.sh.
 # Every caller (run-harness.sh, stand-up.sh,
 # provision-fixture.sh, dualrun-compare.py's mirrored
 # table, drift-checked in test-shims.sh) validates
@@ -614,15 +619,15 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64) echo ok ;;
         *) echo unknown ;;
     esac
 }
 
 # fixture_project <backend> <variant>: the OBS project the
 # corpus builds in. The default variant keeps the backend
-# project; non-default variants get their own project so a
-# Leap or aarch64 run never reuses the Tumbleweed x86_64
+# project; non-default variants get their own project so
+# a Leap or aarch64 run never reuses the Tumbleweed x86_64
 # evidence.
 fixture_project() {
     [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
@@ -631,6 +636,8 @@ fixture_project() {
         rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
         rpm:factory-i586) echo "buildcrab:stage2-rpm-i586" ;;
         kiwi:factory-aarch64) echo "buildcrab:stage2-kiwi-aarch64" ;;
+        preinstallimage:factory-aarch64)
+            echo "buildcrab:stage2-preinstallimage-aarch64" ;;
         *:tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac
@@ -663,7 +670,7 @@ modelled_binary_arch() {
 # variant builds that arch. Tumbleweed is
 # arch-orthogonal; the rpm Leap 16.0 variant is
 # x86_64-only and the Factory aarch64 variant (rpm and
-# kiwi) is aarch64-only.
+# kiwi and preinstallimage) is aarch64-only.
 variant_arch_allowed() {
     case "$1:$2" in
         leap:x86_64|factory-aarch64:aarch64|factory-i586:i586) return 0 ;;
@@ -731,7 +738,7 @@ validate_fixture_identity() {
 }
 
 # variant_dod_url <variant>: the download-on-demand
-# repository the rpm variant builds against, served
+# repository the variant leg builds against, served
 # directly from the content CDN like the Tumbleweed
 # default. DOD_URL overrides in provision-fixture.sh.
 variant_dod_url() {

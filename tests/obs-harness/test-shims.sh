@@ -1364,6 +1364,29 @@ for rpm_case in \
     grep -q "refusing" "$tmp/rpm-identity.out" \
         || fail_test "rpm identity refusal unnamed ($rpm_case): $(cat "$tmp/rpm-identity.out")"
 done
+# Preinstallimage provisioning identity is exact like
+# rpm: a DOD_URL naming the other leg's repository
+# refuses (the ports repository contains the
+# tumbleweed segment, so a segment check cannot tell
+# the legs apart), as does a foreign arch on either
+# leg.
+for pre_case in \
+    "FIXTURE_VARIANT=factory-aarch64 DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
+    "FIXTURE_VARIANT=tumbleweed DOD_URL=https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" \
+    "FIXTURE_VARIANT=tumbleweed FIXTURE_ARCH=aarch64" \
+    "FIXTURE_VARIANT=factory-aarch64 FIXTURE_ARCH=x86_64"; do
+    # shellcheck disable=SC2086 # pre_case is env assignments
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=preinstallimage \
+        TUMBLEWEED_CONF="$tmp/tw.conf" $pre_case \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/pre-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted preinstallimage identity case $pre_case"
+    fi
+    grep -q "refusing" "$tmp/pre-identity.out" \
+        || fail_test "preinstallimage identity refusal unnamed ($pre_case): $(cat "$tmp/pre-identity.out")"
+done
 # Non-rpm provisioning identity is the repository
 # segment: deb pins the trixie release segment
 # (bookworm and trixie-backports are other
@@ -2811,6 +2834,34 @@ kiwi_config="$(provision_body "$tmp/prov-kiwi-aarch64" /source/buildcrab:stage2-
     || fail_test "kiwi factory-aarch64 provision sent no _config"
 cmp "$HARNESS_DIR/corpus/kiwi.conf" "$kiwi_config" \
     || fail_test "kiwi _config is not the kiwi config"
+# Preinstallimage factory-aarch64 provisioned stubbed:
+# own project, the aarch64 ports repository as its
+# download element, no auxiliary project, the
+# maintained Tumbleweed config.
+pre_aarch64_result="<resultlist><result project='buildcrab:stage2-preinstallimage-aarch64' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw smoke "$pre_aarch64_result" \
+    "$tmp/prov-pre-aarch64" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" aarch64 preinstallimage factory-aarch64
+pre_aarch64_code=$?
+set -e
+[ "$pre_aarch64_code" -eq 0 ] \
+    || fail_test "stubbed preinstallimage factory-aarch64 provision failed: $(cat "$tmp/prov-pre-aarch64.out")"
+pre_meta="$(provision_body "$tmp/prov-pre-aarch64" /source/buildcrab:stage2-preinstallimage-aarch64/_meta)" \
+    || fail_test "preinstallimage factory-aarch64 provision sent no project _meta"
+grep -q '<project name="buildcrab:stage2-preinstallimage-aarch64">' "$pre_meta" \
+    || fail_test "preinstallimage _meta names the wrong project: $(cat "$pre_meta")"
+grep -q 'ports/aarch64/tumbleweed/repo/oss/' "$pre_meta" \
+    || fail_test "preinstallimage _meta carries the wrong DOD URL: $(cat "$pre_meta")"
+grep -q '<arch>aarch64</arch>' "$pre_meta" \
+    || fail_test "preinstallimage _meta carries the wrong arch: $(cat "$pre_meta")"
+if grep -q '<path ' "$pre_meta"; then
+    fail_test "preinstallimage _meta paths to an auxiliary project: $(cat "$pre_meta")"
+fi
+pre_config="$(provision_body "$tmp/prov-pre-aarch64" /source/buildcrab:stage2-preinstallimage-aarch64/_config)" \
+    || fail_test "preinstallimage factory-aarch64 provision sent no _config"
+cmp "$tmp/tumbleweed.conf" "$pre_config" \
+    || fail_test "preinstallimage _config is not the Tumbleweed config"
 # A tier carrying buildcrab-sccache uploads the sccache
 # BuildFlags beside any variant additions: the package
 # refuses a compiler environment not naming sccache, so
@@ -6306,7 +6357,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     done
     [ "$(backend_project rpm)" = "buildcrab:stage2" ] || exit 1
     # Rpm variants: one identity per variant, and a
-    # non-rpm backend refuses a non-default variant.
+    # backend without a variant row refuses it.
     [ "$(fixture_variant_status rpm tumbleweed)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm factory-aarch64)" = ok ] || exit 1
@@ -6338,7 +6389,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! variant_arch bogus || exit 1
     # The shared identity decision: an empty arch
     # resolves from the variant; an invalid variant, a
-    # malformed or unmodelled arch, a non-rpm variant,
+    # malformed or unmodelled arch, an unmodelled variant,
     # and a variant/arch mismatch all refuse.
     [ "$(validate_fixture_identity rpm leap '')" = x86_64 ] \
         || exit 1
@@ -6357,9 +6408,10 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! validate_fixture_identity rpm tumbleweed banana \
         2>/dev/null || exit 1
     # Tumbleweed stays arch-orthogonal for every backend
-    # (the central claimed-entry identity); only the rpm
-    # leap (x86_64) and factory-aarch64 (aarch64) variants
-    # claim a fixed arch and refuse the other.
+    # (the central claimed-entry identity); only the
+    # leap (x86_64), factory-aarch64 (aarch64), and
+    # factory-i586 variants claim a fixed arch and
+    # refuse the other.
     [ "$(validate_fixture_identity rpm tumbleweed aarch64)" \
         = aarch64 ] || exit 1
     [ "$(validate_fixture_identity rpm tumbleweed i586)" \
@@ -6484,6 +6536,14 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ -f "$HARNESS_DIR/corpus/preinstallimage/$pkg/_preinstallimage" ] || exit 1
     done
     [ ! -e "$HARNESS_DIR/corpus/preinstallimage.conf" ] || exit 1
+    # The factory-aarch64 leg: modelled variant, own
+    # project, aarch64 fixed; other non-rpm backends
+    # still refuse the variant.
+    [ "$(fixture_variant_status preinstallimage factory-aarch64)" = ok ] || exit 1
+    [ "$(fixture_variant_status deb factory-aarch64)" = unknown ] || exit 1
+    [ "$(fixture_project preinstallimage factory-aarch64)" = "buildcrab:stage2-preinstallimage-aarch64" ] || exit 1
+    [ "$(validate_fixture_identity preinstallimage factory-aarch64 '')" = aarch64 ] || exit 1
+    ! validate_fixture_identity preinstallimage factory-aarch64 x86_64 2>/dev/null || exit 1
     ! tier_packages preinstallimage real || exit 1
     ! real_package preinstallimage buildcrab-hello || exit 1
     ! real_pins kiwi tumbleweed buildcrab-hello || exit 1
@@ -6567,6 +6627,18 @@ for backend in ("rpm", "deb", "arch", "flatpak", "apk",
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         assert out == table[backend], (function, backend, out)
+# Every modelled non-tumbleweed pair carries its own
+# project row: an omitted pair would silently fall
+# back to the backend project identity in the
+# comparator, reusing the tumbleweed leg's evidence.
+_expected_pairs = {
+    (backend, variant)
+    for variant, row in compare.FIXTURE_VARIANTS.items()
+    if variant != "tumbleweed"
+    for backend in row["backends"]
+}
+assert set(compare.FIXTURE_PROJECTS) == _expected_pairs, (
+    set(compare.FIXTURE_PROJECTS), _expected_pairs)
 for (backend, variant), project in \
         compare.FIXTURE_PROJECTS.items():
     out = subprocess.run(
@@ -10510,7 +10582,8 @@ fi
 # Cross-corpus fixture identity: tumbleweed is
 # arch-orthogonal, so a modelled arch resolves
 # for every backend; leap resolves only for rpm and
-# factory-aarch64 for rpm and kiwi, at their fixed arch,
+# factory-aarch64 for rpm, kiwi and preinstallimage, at
+# their fixed arch,
 # and a malformed or unmodelled arch refuses in
 # corpus.sh and at every caller before stack work,
 # and the effective provision config/repository must
@@ -10546,6 +10619,13 @@ done
 if bash -c '. "$1/corpus.sh"; validate_fixture_identity kiwi factory-aarch64 x86_64' \
         _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
     fail_test "identity accepted kiwi factory-aarch64/x86_64"
+fi
+[ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity preinstallimage factory-aarch64 ""' \
+    _ "$HARNESS_DIR")" = aarch64 ] \
+    || fail_test "identity refused preinstallimage factory-aarch64"
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity preinstallimage factory-aarch64 x86_64' \
+        _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted preinstallimage factory-aarch64/x86_64"
 fi
 if bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed banana' \
     _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then

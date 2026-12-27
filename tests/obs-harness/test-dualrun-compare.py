@@ -5904,6 +5904,35 @@ try:
         "preinstallimage tar" in d for d in diffs), diffs
     assert any(
         "preinstallimage.info" in d for d in diffs), diffs
+    # The factory-aarch64 leg identity: its own
+    # project, aarch64 throughout. Clean only under
+    # that identity; the x86_64 project identity diffs.
+    pre_aarch64_kwargs = dict(
+        engine_kwargs,
+        buildenv=engine_kwargs["buildenv"].replace(
+            "buildcrab:stage2-preinstallimage",
+            "buildcrab:stage2-preinstallimage-aarch64").replace(
+            "x86_64", "aarch64"),
+        statistics=engine_kwargs["statistics"].replace(
+            "x86_64", "aarch64"),
+        other={
+            name: content.replace(b"x86_64", b"aarch64")
+            for name, content in engine_kwargs["other"].items()
+        },
+    )
+    pre_aarch64_stock = write_snapshot(
+        pre_tmp / "aarch64-stock", **pre_aarch64_kwargs)
+    pre_aarch64_engine = write_snapshot(
+        pre_tmp / "aarch64-engine", **pre_aarch64_kwargs)
+    _package, diffs = compare_mod.compare(
+        pre_aarch64_stock, pre_aarch64_engine,
+        project="buildcrab:stage2-preinstallimage-aarch64",
+        arch="aarch64", backend="preinstallimage")
+    assert not diffs, diffs
+    _package, diffs = compare_mod.compare(
+        pre_aarch64_stock, pre_aarch64_engine,
+        arch="aarch64", backend="preinstallimage")
+    assert diffs, "preinstallimage aarch64 identity compared clean"
 finally:
     shutil.rmtree(pre_tmp, ignore_errors=True)
 

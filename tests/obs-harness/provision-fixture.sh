@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
-# one project per backend (FIXTURE_BACKEND=rpm, the default, is
-# buildcrab:stage2; deb/arch/flatpak/apk/kiwi/
-# preinstallimage are buildcrab:stage2-<backend>)
+# one project per backend leg (FIXTURE_BACKEND=rpm, the
+# default, is buildcrab:stage2; deb/arch/flatpak/apk/kiwi/
+# preinstallimage are buildcrab:stage2-<backend>, and a
+# non-default variant leg carries its own project)
 # with a download-on-demand repository for that backend, the
 # backend build config as _config, and the corpus packages for
 # the tier (FIXTURE_TIER=smoke, the default, is
@@ -122,7 +123,7 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
-    flatpak|preinstallimage)
+    flatpak)
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
         ;;
@@ -132,6 +133,15 @@ case "$FIXTURE_BACKEND" in
         # repository, the factory-aarch64 leg the
         # aarch64 ports repository, in the auxiliary
         # project the main repository paths to.
+        REPOTYPE="rpmmd"
+        DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
+        ;;
+    preinstallimage)
+        # The variant is the repository identity: the
+        # tumbleweed leg serves the x86_64 Tumbleweed
+        # repository, the factory-aarch64 leg the
+        # aarch64 ports repository, in the single
+        # rpm-shaped project (no auxiliary project).
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
         ;;
@@ -701,15 +711,17 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # spelling would reject valid indented or
     # trailing-space overrides that validator accepts.
 fi
-# The kiwi legs are unclaimed prep evidence modelled on
-# one arch each: x86_64 on tumbleweed, aarch64 on
-# factory-aarch64 (the arch-filtered EFI fixture shape
-# the stock probe covers for both). A foreign
-# FIXTURE_ARCH would provision a leg shape no fixture
-# or stock probe covers, so it refuses by name instead
-# of dual-running unjudged; validate_fixture_identity
-# already narrows factory-aarch64 to aarch64, and this
-# guard narrows the arch-orthogonal tumbleweed leg.
+# The kiwi and preinstallimage legs are unclaimed prep
+# evidence modelled on one arch each: x86_64 on
+# tumbleweed, aarch64 on factory-aarch64 (the
+# arch-filtered EFI fixture shape the stock probe covers
+# for both kiwi legs; the preinstallimage recipe shape
+# is arch-neutral). A foreign FIXTURE_ARCH would
+# provision a leg shape no fixture or stock probe
+# covers, so it refuses by name instead of dual-running
+# unjudged; validate_fixture_identity already narrows
+# factory-aarch64 to aarch64, and these guards narrow
+# the arch-orthogonal tumbleweed legs.
 if [ "$FIXTURE_BACKEND" = kiwi ]; then
     case "$FIXTURE_VARIANT:$ARCH" in
         tumbleweed:x86_64|factory-aarch64:aarch64) ;;
@@ -719,14 +731,14 @@ if [ "$FIXTURE_BACKEND" = kiwi ]; then
             ;;
     esac
 fi
-# The preinstallimage leg is unclaimed prep evidence
-# modelled on x86_64 only: a foreign FIXTURE_ARCH would
-# provision a leg shape no fixture or stock probe covers,
-# so it refuses by name instead of dual-running unjudged.
-if [ "$FIXTURE_BACKEND" = preinstallimage ] \
-    && [ "$ARCH" != x86_64 ]; then
-    echo "FIXTURE_ARCH $ARCH is not the modelled preinstallimage leg arch x86_64; refusing" >&2
-    exit 1
+if [ "$FIXTURE_BACKEND" = preinstallimage ]; then
+    case "$FIXTURE_VARIANT:$ARCH" in
+        tumbleweed:x86_64|factory-aarch64:aarch64) ;;
+        *)
+            echo "FIXTURE_ARCH $ARCH is not the modelled preinstallimage $FIXTURE_VARIANT leg arch; refusing" >&2
+            exit 1
+            ;;
+    esac
 fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the

@@ -9,11 +9,11 @@ Build-Depends: debhelper-compat (= 13)
 Package-List:
  buildcrab-quilt deb misc optional arch=all
 Checksums-Sha1:
- b74637e476e302b7e5a69bb72289dc3ee2cf3f02 151 buildcrab-quilt_1.0.orig.tar.gz
- 3b4c890b77ab878b1a69ccc8b3ab134eb8a6f4a6 632 buildcrab-quilt_1.0-1.debian.tar.gz
+ 1d592a7e1aacdee73131e52e6ab23116414dce1b 151 buildcrab-quilt_1.0.orig.tar.gz
+ b6788d340f4dce7e9bc0f9efc1fff2b327d90d80 632 buildcrab-quilt_1.0-1.debian.tar.gz
 Checksums-Sha256:
- a3ec69363536cbf43039058871a97629c3725389295be2b2844fe6962d95f3a0 151 buildcrab-quilt_1.0.orig.tar.gz
- 8acd58e88f17c8f9a9652f2c8f76f54bd75d6eb87dd98391c49f75b1c77c16c1 632 buildcrab-quilt_1.0-1.debian.tar.gz
+ e6c2dbc07b6bce2414fb904dbb9d078656ce7080aa28fdfcca75e9dc9216932a 151 buildcrab-quilt_1.0.orig.tar.gz
+ f0907132376c49f12d4f3b3497f6706171abc7021e09482ea1e6ce8932eddb52 632 buildcrab-quilt_1.0-1.debian.tar.gz
 Files:
- 6b5c5cb90f4b1b2eb15148b226f7955e 151 buildcrab-quilt_1.0.orig.tar.gz
- 61315c784c9a381244ba7211cfcc61ff 632 buildcrab-quilt_1.0-1.debian.tar.gz
+ a5e32d969d9ac30064fcdbbb7ba658c2 151 buildcrab-quilt_1.0.orig.tar.gz
+ 318e9ebfa5111944d1c7771651a82306 632 buildcrab-quilt_1.0-1.debian.tar.gz

@@ -29,6 +29,7 @@ VERSION = "1.0"
 # Stock-shape packages owned by make-stock.py.
 STOCK_SHAPES = {
     "buildcrab-quilt",
+    "buildcrab-component",
     "buildcrab-diff",
     "buildcrab-clearsigned",
     "buildcrab-buildscript",

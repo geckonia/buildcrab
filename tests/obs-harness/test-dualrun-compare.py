@@ -5515,6 +5515,8 @@ try:
         "buildcrab-hello_1.0-1.diff.gz",
         "buildcrab-hello_1.0.orig.tar.gz",
         "buildcrab-hello_1.0.orig.tar.xz",
+        "buildcrab-hello_1.0.orig-data.tar.gz",
+        "buildcrab-hello_1.0.orig-extra-data.tar.xz",
     ):
         assert compare_mod.binary_name_ok(
             bookkeeping, "buildcrab-hello", "deb"), bookkeeping
@@ -5526,15 +5528,23 @@ try:
     assert compare_mod.normalized_binary_name(
         "buildcrab-hello_1.0.orig.tar.gz", "9.9") == \
         "buildcrab-hello_1.0.orig.tar.gz"
+    assert compare_mod.normalized_binary_name(
+        "buildcrab-hello_1.0.orig-data.tar.gz", "9.9") == \
+        "buildcrab-hello_1.0.orig-data.tar.gz"
     # Foreign and stamp-hiding names stay unmodelled and
-    # never normalize: another package, a stamped orig,
-    # component tarballs, a second stamp, a stamp before
-    # an infix token, unmodelled compressions, and a
-    # wrong stamp.
+    # never normalize: another package, a stamped orig or
+    # component, a malformed component name, a second
+    # stamp, a stamp before an infix token, unmodelled
+    # compressions, and a wrong stamp.
     for bookkeeping in (
         "other_1.0-1+9.9.dsc",
         "buildcrab-hello_1.0+9.9.orig.tar.xz",
-        "buildcrab-hello_1.0.orig-foo.tar.xz",
+        "buildcrab-hello_1.0+9.9.orig-data.tar.xz",
+        "buildcrab-hello_1.0.orig--data.tar.xz",
+        "buildcrab-hello_1.0.orig-data-.tar.xz",
+        "buildcrab-hello_1.0.orig-Data.tar.xz",
+        "buildcrab-hello_1.0.orig-data_x.tar.xz",
+        "buildcrab-hello_1.0.orig-data.tar.zst",
         "buildcrab-hello_1.0-1.debian-foo.tar.xz",
         "buildcrab-hello_1.0-1+8.8+9.9.dsc",
         "buildcrab-hello_1.0.orig+9.9.debian.tar.xz",

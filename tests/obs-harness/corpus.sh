@@ -142,6 +142,7 @@ tier_packages() {
                 buildcrab-hello
                 buildcrab-extra
                 buildcrab-quilt
+                buildcrab-component
                 buildcrab-diff
                 buildcrab-clearsigned
                 buildcrab-buildscript
@@ -228,7 +229,8 @@ backend_recipe() {
 # its single native tarball, the stock quilt orig/debian
 # and 1.0 orig/diff sets, a clearsigned .dsc, the
 # build.script and baselibs-deb.conf siblings beside a
-# native pair, and the debtransform template .dsc plus its
+# native pair, the quilt component orig tarball set, and
+# the debtransform template .dsc plus its
 # upstream tarball and sibling overlays. The control-form
 # debian.control overlay and build.origtar export are
 # modelled in the backend and fixture-tested; the corpus
@@ -317,6 +319,12 @@ package_files() {
                         buildcrab-quilt_1.0.orig.tar.gz \
                         buildcrab-quilt_1.0-1.debian.tar.gz)
                     ;;
+                buildcrab-component)
+                    FILES=(buildcrab-component_1.0.dsc \
+                        buildcrab-component_1.0.orig.tar.gz \
+                        buildcrab-component_1.0.orig-data.tar.gz \
+                        buildcrab-component_1.0-1.debian.tar.gz)
+                    ;;
                 buildcrab-diff)
                     FILES=(buildcrab-diff_1.0.dsc \
                         buildcrab-diff_1.0.orig.tar.gz \
@@ -394,7 +402,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

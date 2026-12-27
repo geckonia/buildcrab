@@ -70,7 +70,10 @@
 //! `--label` overriding any recipe label of the same
 //! key, beside the sidecar field. The stock
 //! `.packages`/`.basepackages` sidecars are not
-//! generated. `Dockerfile.<flavor>` recipes
+//! generated, and package-summaries enablement (the
+//! request field or the staged `repos/.pkgsummaries`
+//! marker) refuses by name instead of shipping without
+//! the `.pkgsummaries` sidecar stock writes. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
 //! request variant at init. No entry is claimed: a claim
 //! requires a clean dual-run corpus leg against stock
@@ -95,7 +98,7 @@ use super::docker_containerinfo::{
 };
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
-    docker_build_args, other_artifact_spec, package_identity, read_recipe,
+    docker_build_args, judge_package_summaries, other_artifact_spec, package_identity, read_recipe,
     resolve_container_timestamp, staged_recipe_dir, validate_buildflags, validate_image_init,
     validate_image_plan, workdir,
 };
@@ -924,6 +927,7 @@ impl RecipeBackend for DockerBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
+        judge_package_summaries(request, "docker")?;
         platform(request.arch())?;
         build_arguments(request)?;
         // Judge the container timestamp whole at init:
@@ -971,6 +975,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        judge_package_summaries(request, "docker")?;
         build_arguments(request)?;
         resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
         container_formats(request)?;
@@ -1153,6 +1158,43 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "podman");
         assert_eq!(plan.build_steps()[1].id, "podman-save");
+    }
+
+    #[test]
+    fn package_summaries_enablement_is_judged_not_dropped() {
+        // Stock writes <stem>.pkgsummaries when summaries
+        // are enabled; generation is not modelled on this
+        // tree, so enablement (field or staged marker)
+        // refuses by name instead of shipping without it.
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        let backend = DockerBackend::new();
+        let enabled = request.clone().with_package_summaries(true);
+        for error in [
+            backend.validate_init(&enabled).unwrap_err(),
+            backend.declare(&enabled).unwrap_err(),
+            backend
+                .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        }
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        #[cfg(unix)]
+        {
+            // A dangling marker is stock test -e false:
+            // summaries stay off and the build declares.
+            std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
+            std::os::unix::fs::symlink("missing", dir.join("repos/.pkgsummaries")).unwrap();
+            assert!(backend.declare(&request).is_ok());
+            // A marker escaping the staged sources refuses.
+            std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            let error = backend.declare(&request).unwrap_err();
+            assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        }
     }
 
     #[test]

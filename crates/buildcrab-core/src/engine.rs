@@ -3596,6 +3596,10 @@ mod tests {
                 base.clone().with_baselibs_internal(true),
             ),
             (
+                "package_summaries",
+                base.clone().with_package_summaries(true),
+            ),
+            (
                 "sccache_store",
                 base.clone()
                     .with_sccache_store(fixture.dir.path().join("cache.tar"))

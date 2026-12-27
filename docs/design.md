@@ -208,7 +208,9 @@ Target supported set (not yet supported):
   the build directives; multi-stage, digest/port bases,
   remote assets, OBS repositories, and other `#!`
   directives refuse by name; containerinfo repos/SBOM
-  fields and flavor detection unmodelled), unclaimed
+  fields unmodelled; `Dockerfile.<flavor>` detection
+  with the flavour judged against the variant),
+  unclaimed
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:`, root tar and
   info file from the root rpmdb), unclaimed

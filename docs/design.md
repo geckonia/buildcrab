@@ -193,9 +193,14 @@ Target supported set (not yet supported):
   over the offline closure; product type, repository,
   profiles, and containerconfig refuse by name), unclaimed
 - docker/podman container recipes — narrow core modelled
-  (`FROM scratch` with build tags, podman build/save
-  offline; registry bases, remote assets, and OBS
-  repositories refuse by name), unclaimed
+  (single-stage `FROM scratch` or `FROM <image>` with
+  build tags; the base image loads offline from the one
+  staged noinstall archive dependency, podman build/save
+  `--pull=never`, `container.containerinfo` sidecar from
+  the build directives; multi-stage, digest/port bases,
+  remote assets, OBS repositories, and other `#!`
+  directives refuse by name; containerinfo repos/SBOM
+  fields and flavor detection unmodelled), unclaimed
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:`, root tar and
   info file from the root rpmdb), unclaimed

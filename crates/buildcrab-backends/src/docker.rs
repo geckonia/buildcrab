@@ -2,27 +2,45 @@
 //! `podman build`/`podman save` in the prepared root,
 //! offline.
 //!
-//! Narrow core: `FROM scratch` recipes with `#!BuildTag:`
-//! build tags. A registry base (`FROM <image>`), a remote
-//! asset (`ADD https://...`), a stage reference
-//! (`COPY --from=`), and a package-manager `RUN` reaching
-//! OBS repositories refuse by name: the engine never
-//! fetches and no base image is loaded in this shape.
-//! Base-image loading, containerinfo/repos/SBOM
-//! generation, and the deferred shapes stay unmodelled
-//! until a dual-run corpus leg claims an entry; no entry
-//! is claimed and every docker target refuses at the
-//! claimed-entry check until then.
+//! Narrow core: single-stage recipes with `#!BuildTag:`
+//! build tags, from `scratch` or from one base image
+//! (`FROM <image>`). The base image is declared as the
+//! one resolved dependency (name without tag, tag as the
+//! constraint) and loaded with `podman load` from the
+//! staged noinstall archive before the build; the build
+//! itself runs `--pull=never --network=none`, so a base
+//! archive whose manifest tag is not the `FROM` reference
+//! fails the build instead of pulling or silently
+//! building on another base; the archive architecture
+//! is judged the same way by the pinned `--platform`. The plan also writes the
+//! `container.containerinfo` sidecar (name, version,
+//! release, tags, file) from the `#!BuildName:` /
+//! `#!BuildVersion:` / `#!BuildRelease:` / `#!BuildTag:`
+//! directives beside `container.tar`.
+//!
+//! Refused by name instead of approximated: multi-stage
+//! recipes and `COPY --from=`, a digest or
+//! registry-with-port base, build-arg or `%...%`
+//! placeholder expansion in `FROM`/tags, remote assets
+//! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
+//! repositories (`#!UseOBSRepositories:` and
+//! package-manager `RUN` reaching them), and every other
+//! `#!` directive. Containerinfo repos/SBOM/disturl
+//! fields and `Dockerfile.<flavor>` detection in the
+//! JSON detect path (explicit backend selection works)
+//! stay unmodelled. No entry is claimed: a claim
+//! requires a clean dual-run corpus leg against stock
+//! obs-build, and until then every docker target
+//! refuses at the claimed-entry check.
 //!
 //! The recipe scan is bounded to instruction keywords at
 //! line start: parser directives, line continuations,
-//! heredocs, and build-arg expansion in `FROM` refuse
-//! instead of being approximated. Recipe semantics stay
-//! podman's.
+//! and heredocs refuse instead of being approximated.
+//! Recipe semantics stay podman's.
 
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Input, InputSource, Output, PlanContext,
-    RecipeBackend, recipe_inside_sources,
+    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,
+    Output, PlanContext, RecipeBackend, recipe_inside_sources, staged_dependencies,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
@@ -45,6 +63,19 @@ impl DockerBackend {
 
 struct DockerRecipe {
     tags: Vec<String>,
+    base: Option<BaseImage>,
+    name: Option<String>,
+    version: Option<String>,
+    release: Option<String>,
+}
+
+/// One modelled base image: the `FROM` reference split
+/// into the declared dependency name (reference without
+/// tag) and tag (the constraint; `latest` when the
+/// recipe leaves it untagged, as podman resolves it).
+struct BaseImage {
+    name: String,
+    tag: String,
 }
 
 fn unsupported(message: String) -> BackendError {
@@ -59,20 +90,126 @@ fn validate_tag(tag: &str) -> Result<(), BackendError> {
         || tag.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\')
+                || matches!(
+                    c,
+                    '*' | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | '%'
+                        | '$'
+                        | '@'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '('
+                        | ')'
+                )
         })
     {
         Err(BackendError::InvalidRecipe(
-            "docker build tag is not a bare image reference".into(),
+            "docker #!BuildTag: value is not a bare image reference".into(),
         ))
     } else {
         Ok(())
     }
 }
 
+/// A modelled image reference: lowercase repository
+/// components separated by `/`, an optional `:tag`
+/// (defaulting to `latest`). A digest, a
+/// registry-with-port host, an uppercase repository, or
+/// a placeholder refuses naming the base image: the
+/// declared dependency name cannot carry a port colon,
+/// and a loaded archive is judged by its manifest tag,
+/// which a digest reference would not match.
+fn parse_base_image(reference: &str) -> Result<BaseImage, BackendError> {
+    let refuse = || {
+        unsupported(format!(
+            "docker base image {reference:?} is not a modelled image reference \
+             (lowercase repository, optional tag, no digest or registry port); refusing"
+        ))
+    };
+    if reference.contains('@') {
+        return Err(unsupported(
+            "docker base image digest reference is not modelled; refusing".into(),
+        ));
+    }
+    if reference.contains(['$', '%']) {
+        return Err(unsupported(
+            "docker FROM build-arg or placeholder expansion is not modelled; refusing".into(),
+        ));
+    }
+    let (name, tag) = match reference.rsplit_once(':') {
+        Some((name, tag)) if !name.contains(':') && !tag.contains('/') => (name, tag),
+        _ if !reference.contains(':') => (reference, "latest"),
+        _ => return Err(refuse()),
+    };
+    let component = |part: &str| {
+        !part.is_empty()
+            && part.split(['.', '_', '-']).all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+    };
+    if name.is_empty() || name.len() > 255 || !name.split('/').all(component) {
+        return Err(refuse());
+    }
+    if tag.is_empty()
+        || tag.len() > 128
+        || !tag
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(refuse());
+    }
+    Ok(BaseImage {
+        name: name.to_owned(),
+        tag: tag.to_owned(),
+    })
+}
+
+/// A `#!BuildName:`/`#!BuildVersion:`/`#!BuildRelease:`
+/// value: one bare token the containerinfo carries
+/// verbatim, no placeholder the scheduler would expand.
+fn validate_directive_value(directive: &str, value: &str) -> Result<String, BackendError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '%' | '$' | '<' | '>' | '/' | '\\' | '*' | '?' | '"' | '\''
+                )
+        })
+    {
+        Err(unsupported(format!(
+            "docker #!{directive}: value is not a modelled bare token; refusing"
+        )))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
     let mut tags = Vec::new();
-    let mut from_scratch = false;
+    let mut base: Option<Option<BaseImage>> = None;
+    let mut name = None;
+    let mut version = None;
+    let mut release = None;
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -80,11 +217,60 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
                 "docker line continuation is not modelled; refusing".into(),
             ));
         }
-        if let Some(tag) = line.strip_prefix("#!BuildTag:") {
-            let tag = tag.trim();
-            validate_tag(tag)?;
-            if !tags.iter().any(|seen: &String| seen == tag) {
-                tags.push(tag.to_owned());
+        if let Some(directive) = line.strip_prefix("#!") {
+            let (key, value) = match directive.split_once(':') {
+                Some((key, value)) => (key.trim(), value.trim()),
+                None => (directive.trim(), ""),
+            };
+            match key {
+                "BuildTag" => {
+                    validate_tag(value)?;
+                    if !tags.iter().any(|seen: &String| seen == value) {
+                        tags.push(value.to_owned());
+                    }
+                }
+                "BuildName" | "BuildVersion" | "BuildRelease" => {
+                    let slot = match key {
+                        "BuildName" => &mut name,
+                        "BuildVersion" => &mut version,
+                        _ => &mut release,
+                    };
+                    if slot
+                        .replace(validate_directive_value(key, value)?)
+                        .is_some()
+                    {
+                        return Err(unsupported(format!(
+                            "docker recipe repeats #!{key}:; refusing"
+                        )));
+                    }
+                }
+                "UseOBSRepositories" => {
+                    return Err(unsupported(
+                        "docker #!UseOBSRepositories OBS repositories are not modelled; \
+                         refusing"
+                            .into(),
+                    ));
+                }
+                "RemoteAssetUrl" => {
+                    return Err(unsupported(
+                        "docker #!RemoteAssetUrl remote asset is not modelled: the engine \
+                         never fetches; refusing"
+                            .into(),
+                    ));
+                }
+                other
+                    if !other.is_empty()
+                        && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    return Err(unsupported(format!(
+                        "docker #!{other} directive is not modelled; refusing"
+                    )));
+                }
+                _ => {
+                    return Err(unsupported(
+                        "docker #! directive is not modelled; refusing".into(),
+                    ));
+                }
             }
             continue;
         }
@@ -102,25 +288,35 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
         };
         match instruction.to_ascii_uppercase().as_str() {
             "FROM" => {
-                let base = rest.split_whitespace().next().unwrap_or_default();
-                if base.contains('$') {
-                    return Err(unsupported(
-                        "docker FROM build-arg expansion is not modelled; refusing".into(),
-                    ));
-                }
-                if base != "scratch" {
-                    return Err(unsupported(
-                        "docker base-image loading (FROM <image>) is not modelled; \
-                         only FROM scratch builds, refusing"
-                            .into(),
-                    ));
-                }
-                if from_scratch {
+                if base.is_some() {
                     return Err(unsupported(
                         "docker multi-stage recipe is not modelled; refusing".into(),
                     ));
                 }
-                from_scratch = true;
+                let mut tokens = rest.split_whitespace();
+                let reference = tokens.next().unwrap_or_default();
+                if reference.starts_with("--") {
+                    return Err(unsupported(
+                        "docker FROM flag is not modelled; refusing".into(),
+                    ));
+                }
+                if tokens.next().is_some() {
+                    return Err(unsupported(
+                        "docker FROM stage alias or extra tokens are not modelled; \
+                         single-stage recipes only, refusing"
+                            .into(),
+                    ));
+                }
+                if reference.is_empty() {
+                    return Err(BackendError::InvalidRecipe(
+                        "docker FROM carries no base image".into(),
+                    ));
+                }
+                base = Some(if reference == "scratch" {
+                    None
+                } else {
+                    Some(parse_base_image(reference)?)
+                });
             }
             "ADD" => {
                 if rest.contains("://") {
@@ -128,6 +324,18 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
                         "docker remote ADD asset is not modelled: the engine never \
                          fetches; refusing"
                             .into(),
+                    ));
+                }
+                if rest.split_whitespace().any(|token| {
+                    token.starts_with("--checksum") || token.starts_with("--keep-git-dir")
+                }) {
+                    return Err(unsupported(
+                        "docker remote ADD asset flag is not modelled; refusing".into(),
+                    ));
+                }
+                if rest.contains("<<") {
+                    return Err(unsupported(
+                        "docker heredoc is not modelled; refusing".into(),
                     ));
                 }
             }
@@ -140,10 +348,25 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
                         "docker COPY --from stage reference is not modelled; refusing".into(),
                     ));
                 }
+                if rest.contains("<<") {
+                    return Err(unsupported(
+                        "docker heredoc is not modelled; refusing".into(),
+                    ));
+                }
             }
             "RUN" => {
+                if rest
+                    .split_whitespace()
+                    .any(|token| token.starts_with("--mount") || token.starts_with("--network"))
+                {
+                    return Err(unsupported(
+                        "docker RUN --mount/--network flag is not modelled; refusing".into(),
+                    ));
+                }
                 let lower = rest.to_ascii_lowercase();
-                for manager in ["zypper", "apt-get", "apt ", "dnf", "yum", "apk add"] {
+                for manager in [
+                    "zypper", "apt-get", "apt ", "dnf", "microdnf", "tdnf", "yum", "apk add",
+                ] {
                     if lower.contains(manager) {
                         return Err(unsupported(
                             "docker package-manager RUN reaching OBS repositories is \
@@ -161,17 +384,23 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
             _ => {}
         }
     }
-    if !from_scratch {
+    let Some(base) = base else {
         return Err(BackendError::InvalidRecipe(
-            "docker recipe carries no FROM scratch".into(),
+            "docker recipe carries no FROM".into(),
         ));
-    }
+    };
     if tags.is_empty() {
         return Err(unsupported(
             "docker recipe carries no #!BuildTag: build tag; refusing".into(),
         ));
     }
-    Ok(DockerRecipe { tags })
+    Ok(DockerRecipe {
+        tags,
+        base,
+        name,
+        version,
+        release,
+    })
 }
 
 fn recipe_name(request: &BuildRequest) -> Result<String, BackendError> {
@@ -214,13 +443,136 @@ fn declaration(request: &BuildRequest, recipe: &DockerRecipe) -> Declaration {
             name: "recipe".into(),
             source: InputSource::File(request.recipe().to_owned()),
         }],
-        dependencies: Vec::new(),
-        outputs: vec![Output {
-            name: recipe.tags[0].clone(),
-            kind: "container-image".into(),
-            name_is_placeholder: false,
-        }],
+        dependencies: recipe
+            .base
+            .iter()
+            .map(|base| Dependency {
+                name: base.name.clone(),
+                constraint: Some(base.tag.clone()),
+            })
+            .collect(),
+        outputs: vec![
+            Output {
+                name: recipe.tags[0].clone(),
+                kind: "container-image".into(),
+                name_is_placeholder: false,
+            },
+            Output {
+                name: "container.containerinfo".into(),
+                kind: "containerinfo".into(),
+                name_is_placeholder: false,
+            },
+        ],
     }
+}
+
+/// The `container.containerinfo` sidecar contents: the
+/// modelled fields only (name, version, release, tags,
+/// file). Name falls back to the first build tag's
+/// repository and version to its tag, as stock derives
+/// them when the recipe carries no `#!BuildName:` /
+/// `#!BuildVersion:`; release rides only from
+/// `#!BuildRelease:`. Repos, SBOM, and disturl fields
+/// are not generated.
+fn containerinfo(recipe: &DockerRecipe) -> String {
+    let first = &recipe.tags[0];
+    let (tag_name, tag_version) = match first.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
+        _ => (first.as_str(), None),
+    };
+    let mut info = serde_json::Map::new();
+    info.insert(
+        "name".into(),
+        serde_json::Value::String(recipe.name.clone().unwrap_or_else(|| tag_name.to_owned())),
+    );
+    if let Some(version) = recipe.version.as_deref().or(tag_version) {
+        info.insert(
+            "version".into(),
+            serde_json::Value::String(version.to_owned()),
+        );
+    }
+    if let Some(release) = &recipe.release {
+        info.insert("release".into(), serde_json::Value::String(release.clone()));
+    }
+    info.insert(
+        "tags".into(),
+        serde_json::Value::Array(
+            recipe
+                .tags
+                .iter()
+                .map(|tag| serde_json::Value::String(tag.clone()))
+                .collect(),
+        ),
+    );
+    info.insert(
+        "file".into(),
+        serde_json::Value::String("container.tar".into()),
+    );
+    let mut rendered =
+        serde_json::to_string_pretty(&serde_json::Value::Object(info)).unwrap_or_default();
+    rendered.push('\n');
+    rendered
+}
+
+/// The staged base-image archive, judged whole: a
+/// `FROM <image>` recipe resolves exactly the declared
+/// base dependency, staged-only (`noinstall`, no install
+/// phase flag), as a caller-side image archive the load
+/// step consumes. A missing, duplicated, mismatched, or
+/// non-archive dependency refuses naming the base image
+/// instead of pulling it or building on whatever image
+/// the root already holds. A `FROM scratch` recipe
+/// resolves no dependency at all.
+fn staged_base_image(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+) -> Result<Option<std::path::PathBuf>, BackendError> {
+    let Some(base) = &recipe.base else {
+        if !request.dependencies().is_empty() {
+            return Err(unsupported(
+                "docker resolved dependencies are not modelled for a FROM scratch \
+                 recipe; refusing instead of dropping them"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let refuse = |why: &str| {
+        unsupported(format!(
+            "docker base image {}:{} {why}; refusing instead of pulling it",
+            base.name, base.tag
+        ))
+    };
+    let resolved: Vec<_> = request.dependencies().iter().collect();
+    let [dependency] = resolved.as_slice() else {
+        return Err(refuse("dependency is not resolved exactly once"));
+    };
+    if dependency.name() != base.name || dependency.constraint() != Some(base.tag.as_str()) {
+        return Err(refuse("dependency does not match the declared base"));
+    }
+    if !dependency.is_noinstall()
+        || dependency.is_preinstall()
+        || dependency.is_vminstall()
+        || dependency.is_runscripts()
+    {
+        return Err(refuse(
+            "dependency is not staged-only (noinstall with no install phase flag)",
+        ));
+    }
+    let archive = dependency
+        .location()
+        .and_then(|location| location.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tgz")
+        });
+    if !archive {
+        return Err(refuse(
+            "dependency is not staged as a .tar/.tar.gz/.tgz image archive",
+        ));
+    }
+    let staged = staged_dependencies(request)?;
+    Ok(staged.into_iter().next().map(|(_, _, path)| path))
 }
 
 impl RecipeBackend for DockerBackend {
@@ -252,11 +604,14 @@ impl RecipeBackend for DockerBackend {
         validate_image_init(request, "docker")?;
         platform(request.arch())?;
         if !request.dependencies().is_empty() {
-            return Err(unsupported(
-                "docker resolved dependencies are not modelled; refusing \
-                 instead of dropping them"
-                    .into(),
-            ));
+            // Judge the resolved base dependency whole
+            // here, before an adapter adopts the root,
+            // through the same helper plan uses. With no
+            // dependency resolved the recipe is not read
+            // at init; plan refuses a missing base.
+            recipe_inside_sources(request)?;
+            let recipe = parse_docker(&read_recipe(request)?)?;
+            staged_base_image(request, &recipe)?;
         }
         let name = recipe_name(request)?;
         // A flavor variant names Dockerfile.<flavor>; a
@@ -292,6 +647,7 @@ impl RecipeBackend for DockerBackend {
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?)?;
+        let staged_base = staged_base_image(request, &recipe)?;
         let other = request.root_layout().other().to_owned();
         let recipe_dir = staged_recipe_dir(request);
         let mut build_args = vec![
@@ -328,14 +684,42 @@ impl RecipeBackend for DockerBackend {
             )?,
         )
         .with_nested_userns(true);
+        let mut steps = Vec::new();
+        if let Some(staged) = staged_base {
+            // Load the caller-staged base archive offline.
+            // No retagging: if the archive manifest tag is
+            // not the FROM reference, the --pull=never
+            // build fails instead of building on a
+            // silently renamed base.
+            steps.push(
+                Step::build(
+                    "podman-load",
+                    BuildCommand::new_typed(
+                        "podman",
+                        vec![
+                            StepText::literal("load"),
+                            StepText::literal("-i"),
+                            StepText::root_path(workdir(&staged)?),
+                        ],
+                    )?,
+                )
+                .with_nested_userns(true),
+            );
+        }
+        steps.push(build_step);
+        steps.push(save_step);
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
-            .with_directories(vec![other])
-            .with_build_steps(vec![build_step, save_step])
-            .with_artifact_specs(vec![other_artifact_spec(
-                request,
-                "container-image",
-                "container.tar",
-            )?]);
+            .with_directories(vec![other.clone()])
+            .with_config_files(vec![ConfigFile {
+                path: other.join("container.containerinfo"),
+                contents: containerinfo(&recipe),
+                mode: 0o644,
+            }])
+            .with_build_steps(steps)
+            .with_artifact_specs(vec![
+                other_artifact_spec(request, "container-image", "container.tar")?,
+                other_artifact_spec(request, "containerinfo", "container.containerinfo")?,
+            ]);
         plan.validate()?;
         Ok(plan)
     }
@@ -390,8 +774,45 @@ mod tests {
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (
-                RECIPE.replace("scratch", "registry.example.invalid/base"),
-                "base-image",
+                RECIPE.replace("scratch", "registry.example.invalid/base@sha256:abc"),
+                "digest",
+            ),
+            (
+                RECIPE.replace("scratch", "registry.example.invalid:5000/base:latest"),
+                "base image",
+            ),
+            (
+                RECIPE.replace("example/app:latest", "example/app:%VERSION%"),
+                "BuildTag",
+            ),
+            (
+                format!("#!UseOBSRepositories\n{RECIPE}"),
+                "UseOBSRepositories",
+            ),
+            (
+                format!("#!RemoteAssetUrl: https://example.invalid/app.tar\n{RECIPE}"),
+                "RemoteAssetUrl",
+            ),
+            (
+                format!("#!ExclusiveArch: x86_64\n{RECIPE}"),
+                "ExclusiveArch",
+            ),
+            (
+                RECIPE.replace("FROM scratch", "FROM --platform=linux/amd64 scratch"),
+                "FROM flag",
+            ),
+            (
+                RECIPE.replace("FROM scratch", "FROM scratch AS base"),
+                "stage",
+            ),
+            (format!("{RECIPE}FROM scratch\n"), "multi-stage"),
+            (
+                format!("#!BuildName: app\n#!BuildName: other\n{RECIPE}"),
+                "BuildName",
+            ),
+            (
+                format!("{RECIPE}RUN --mount=type=secret,id=x true\n"),
+                "--mount",
             ),
             (
                 format!("{RECIPE}ADD https://example.invalid/app.tar /app.tar\n"),
@@ -442,6 +863,157 @@ mod tests {
             .plan(&PlanContext::new(&with_deps, ExecutionMode::EngineRoot))
             .unwrap_err();
         assert!(error.to_string().contains("dependencies"), "{error}");
+    }
+
+    const BASE_RECIPE: &str =
+        "#!BuildTag: example/app:latest\nFROM registry.example.invalid/base:1.2\nCOPY app /app\n";
+
+    fn base_dependency() -> buildcrab_core::contract::DependencyRef {
+        buildcrab_core::contract::DependencyRef::new("registry.example.invalid/base")
+            .unwrap()
+            .with_constraint("1.2")
+            .unwrap()
+            .with_noinstall(true)
+            .with_location("base.tar")
+            .unwrap()
+    }
+
+    #[test]
+    fn base_image_declares_dependency_and_plan_loads_staged_tar() {
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let backend = DockerBackend::new();
+        assert!(backend.claimed().is_empty());
+        let declared = backend.declare(&request).unwrap();
+        assert_eq!(declared.dependencies.len(), 1);
+        assert_eq!(
+            declared.dependencies[0].name,
+            "registry.example.invalid/base"
+        );
+        assert_eq!(declared.dependencies[0].constraint.as_deref(), Some("1.2"));
+        // No resolved base dependency: plan refuses instead
+        // of pulling the registry base.
+        let error = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("base image"), "{error}");
+        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        assert!(backend.validate_init(&resolved).is_ok());
+        let plan = backend
+            .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].id, "podman-load");
+        assert_eq!(plan.build_steps()[1].id, "podman-build");
+        assert_eq!(plan.build_steps()[2].id, "podman-save");
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("deps/0-base.tar")),
+            "load step must consume the staged base tar"
+        );
+        assert!(
+            plan.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("--pull=never")),
+            "build must never pull the base"
+        );
+    }
+
+    #[test]
+    fn base_image_dependency_mismatch_refuses() {
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let backend = DockerBackend::new();
+        for dependency in [
+            // Wrong tag resolved.
+            base_dependency().with_constraint("9.9").unwrap(),
+            // Not staged-only: an installed base tar is not
+            // a loaded image.
+            buildcrab_core::contract::DependencyRef::new("registry.example.invalid/base")
+                .unwrap()
+                .with_constraint("1.2")
+                .unwrap()
+                .with_location("base.tar")
+                .unwrap(),
+            // Not an image archive shape.
+            base_dependency().with_location("base.rpm").unwrap(),
+            // No caller-side location: the engine never fetches.
+            buildcrab_core::contract::DependencyRef::new("registry.example.invalid/base")
+                .unwrap()
+                .with_constraint("1.2")
+                .unwrap()
+                .with_noinstall(true),
+        ] {
+            let resolved = request
+                .clone()
+                .with_dependencies([dependency].into_iter().collect());
+            assert!(backend.validate_init(&resolved).is_err());
+            let error = backend
+                .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains("base image"), "{error}");
+        }
+    }
+
+    #[test]
+    fn untagged_base_declares_latest_and_duplicate_base_refuses() {
+        let text = BASE_RECIPE.replace("base:1.2", "base");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let declared = DockerBackend::new().declare(&request).unwrap();
+        assert_eq!(
+            declared.dependencies[0].constraint.as_deref(),
+            Some("latest")
+        );
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let duplicated = request.with_dependencies(
+            [
+                base_dependency(),
+                base_dependency().with_location("other.tar.gz").unwrap(),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = DockerBackend::new()
+            .plan(&PlanContext::new(&duplicated, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("exactly once"), "{error}");
+    }
+
+    #[test]
+    fn containerinfo_sidecar_carries_name_version_release_and_tags() {
+        let text = "#!BuildName: example-app\n#!BuildVersion: 1.2.3\n\
+                    #!BuildRelease: 4\n#!BuildTag: example/app:1.2.3-4\n\
+                    #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n";
+        let (_dir, request) = request_with("Dockerfile", text);
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.kind == "containerinfo"),
+            "containerinfo output declared"
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.artifact_specs().len(), 2);
+        let info = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("container.containerinfo"))
+            .expect("containerinfo config file");
+        let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
+        assert_eq!(parsed["name"], "example-app");
+        assert_eq!(parsed["version"], "1.2.3");
+        assert_eq!(parsed["release"], "4");
+        assert_eq!(parsed["file"], "container.tar");
+        assert_eq!(
+            parsed["tags"],
+            serde_json::json!(["example/app:1.2.3-4", "example/app:latest"])
+        );
     }
 
     #[test]

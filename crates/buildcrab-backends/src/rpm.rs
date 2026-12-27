@@ -16,6 +16,7 @@ pub mod changelog;
 pub mod config;
 pub mod failure;
 pub mod genbuildreqs;
+pub mod modulemd;
 pub mod plan;
 pub(crate) mod scan;
 pub mod spec;
@@ -208,24 +209,41 @@ impl RpmBackend {
         request: &BuildRequest,
         summary: &SpecSummary,
     ) -> Result<Declaration, BackendError> {
-        self.declaration_with_baselibs(request, summary)
-            .map(|(declaration, _generated)| declaration)
+        self.declaration_with_derivations(request, summary)
+            .map(|(declaration, _generated, _modulemd)| declaration)
     }
 
-    /// Declaration plus the baselibs packages it declares.
-    /// The derivation runs inside the metered declaration:
-    /// reading and parsing the config is part of the work
-    /// the declaration timer measures, and a refused config
-    /// counts as a declaration failure like any other.
-    fn declaration_with_baselibs(
+    /// Declaration plus the baselibs packages and modulemd
+    /// sidecar it declares. The derivations run inside the
+    /// metered declaration: reading and parsing the config
+    /// and sidecar is part of the work the declaration
+    /// timer measures, and a refused one counts as a
+    /// declaration failure like any other.
+    fn declaration_with_derivations(
         &self,
         request: &BuildRequest,
         summary: &SpecSummary,
-    ) -> Result<(Declaration, baselibs::BaselibsDerivation), BackendError> {
+    ) -> Result<
+        (
+            Declaration,
+            baselibs::BaselibsDerivation,
+            Option<modulemd::ModulemdSidecar>,
+        ),
+        BackendError,
+    > {
         self.metered_declaration(|| {
             let derivation = baselibs::baselibs_generation_for_request(request, summary)?;
-            let declaration = self.declaration_inner(request, summary, &derivation)?;
-            Ok((declaration, derivation))
+            let source_package = summary
+                .expanded_package_name(&summary.name)
+                .unwrap_or_else(|_| summary.name.clone());
+            let sidecar = modulemd::modulemd_for_request(
+                request,
+                &source_package,
+                self.config.effective_stage().produces_source(),
+            )?;
+            let declaration =
+                self.declaration_inner(request, summary, &derivation, sidecar.as_ref())?;
+            Ok((declaration, derivation, sidecar))
         })
     }
 
@@ -233,13 +251,14 @@ impl RpmBackend {
     /// declaration already derived (the changelog-stamped
     /// recheck in planning reuses the plan's derivation, so
     /// no derivation work sits outside this timer either).
-    fn declaration_from_baselibs(
+    fn declaration_from_derivations(
         &self,
         request: &BuildRequest,
         summary: &SpecSummary,
         derivation: &baselibs::BaselibsDerivation,
+        sidecar: Option<&modulemd::ModulemdSidecar>,
     ) -> Result<Declaration, BackendError> {
-        self.metered_declaration(|| self.declaration_inner(request, summary, derivation))
+        self.metered_declaration(|| self.declaration_inner(request, summary, derivation, sidecar))
     }
 
     /// The one declaration meter. The work arrives as a
@@ -264,6 +283,7 @@ impl RpmBackend {
         request: &BuildRequest,
         summary: &SpecSummary,
         derivation: &baselibs::BaselibsDerivation,
+        sidecar: Option<&modulemd::ModulemdSidecar>,
     ) -> Result<Declaration, BackendError> {
         let generated = &derivation.packages;
         validate_declaration(request, summary)?;
@@ -351,6 +371,27 @@ impl RpmBackend {
                 source,
             });
         }
+        // The modulemd sidecar is a declared input like the
+        // baselibs configs: its content decides the module
+        // artifact, and a sidecar already named as a
+        // Source/Patch entry dedupes physically.
+        if let Some(sidecar) = sidecar {
+            let joined = if sidecar.input_path.is_absolute() {
+                sidecar.input_path.clone()
+            } else {
+                request.sources().join(&sidecar.input_path)
+            };
+            let identity = buildcrab_core::physical_path(&joined).ok();
+            if !identity
+                .as_ref()
+                .is_some_and(|identity| declared.contains(identity))
+            {
+                inputs.push(Input {
+                    name: format!("modulemd:{}", sidecar.file_name),
+                    source: InputSource::File(sidecar.input_path.clone()),
+                });
+            }
+        }
 
         // Input names are unique within a declaration: the
         // recipe, the summary union, and the consumed configs
@@ -410,6 +451,13 @@ impl RpmBackend {
             outputs.push(Output {
                 name: "rpmlint.log".into(),
                 kind: "rpmlint".into(),
+                name_is_placeholder: false,
+            });
+        }
+        if sidecar.is_some() {
+            outputs.push(Output {
+                name: "_modulemd.yaml".into(),
+                kind: "modulemd".into(),
                 name_is_placeholder: false,
             });
         }
@@ -548,8 +596,8 @@ impl RpmBackend {
         // declaration, and declaration_inner refuses
         // generation without a binary stage; planning adds
         // no unmetered refusal of its own before it.
-        let (declaration, baselibs_derivation) =
-            self.declaration_with_baselibs(request, &summary)?;
+        let (declaration, baselibs_derivation, modulemd_sidecar) =
+            self.declaration_with_derivations(request, &summary)?;
         let baselibs_packages = &baselibs_derivation.packages;
 
         // Staging from the topdir plan; a macro-bearing
@@ -730,8 +778,12 @@ impl RpmBackend {
         let recipe_contents = if let Some(changelog) = request.changelog() {
             let stamped = changelog::stamp_changelog(&source, changelog)?;
             let stamped_summary = parse_spec(&stamped)?;
-            let stamped_declaration =
-                self.declaration_from_baselibs(request, &stamped_summary, &baselibs_derivation)?;
+            let stamped_declaration = self.declaration_from_derivations(
+                request,
+                &stamped_summary,
+                &baselibs_derivation,
+                modulemd_sidecar.as_ref(),
+            )?;
             if stamped_declaration != declaration {
                 return Err(BackendError::Unsupported(
                     "stamping the changelog changed the spec declaration; refusing".into(),
@@ -1136,6 +1188,42 @@ impl RpmBackend {
             true,
         )?);
         build_steps.push(rpmlint_step);
+        // Module sidecar: stock stamps OTHER/_modulemd.yaml
+        // from the built RPMs after baselibs generation and
+        // the post-build checks, so the stamped NEVRA and
+        // license lists are the final artifact list. The
+        // host-rendered template travels as a config file;
+        // the stamp script fills its sentinels in the root.
+        if let Some(sidecar) = &modulemd_sidecar {
+            let template_path = other.join(".modulemd-template.yaml");
+            config_files.push(ConfigFile {
+                path: template_path.clone(),
+                contents: sidecar.template.clone(),
+                mode: 0o644,
+            });
+            let (topdir_text, topdir_absolute) = build::executor_path_text(&layout.topdir)?;
+            let (template_text, template_absolute) = build::executor_path_text(&template_path)?;
+            let output_path = other.join("_modulemd.yaml");
+            let (output_text, output_absolute) = build::executor_path_text(&output_path)?;
+            specs.push(
+                ArtifactSpec::new("modulemd", output_text.trim_start_matches('/').to_owned())
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            );
+            build_steps.push(Step::build(
+                "modulemd",
+                BuildCommand::new_typed(
+                    "/bin/sh",
+                    vec![
+                        StepText::literal("-c"),
+                        StepText::literal(modulemd::MODULEMD_STAMP_SCRIPT),
+                        StepText::literal("buildcrab-modulemd"),
+                        step_path(&topdir_text, topdir_absolute)?,
+                        step_path(&template_text, template_absolute)?,
+                        step_path(&output_text, output_absolute)?,
+                    ],
+                )?,
+            ));
+        }
 
         let directories = TopdirLayout::from_config(&config).directories();
         let plan = BuildPlan::new(declaration, context.mode())
@@ -2696,6 +2784,110 @@ stray prose
         assert!(
             !args.iter().any(|arg| arg == "/a//b"),
             "no empty component reaches argv: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_modulemd_sidecar_declares_and_stamps() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-modulemd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("_modulemd.yaml"),
+            "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
+        )
+        .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap();
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.declaration()
+                .inputs
+                .iter()
+                .any(|input| input.name == "modulemd:_modulemd.yaml"),
+            "sidecar declared: {:?}",
+            plan.declaration().inputs
+        );
+        assert!(
+            plan.declaration()
+                .outputs
+                .iter()
+                .any(|output| output.name == "_modulemd.yaml" && output.kind == "modulemd"),
+            "module artifact declared: {:?}",
+            plan.declaration().outputs
+        );
+        let step_ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        let modulemd_at = step_ids.iter().position(|id| *id == "modulemd").unwrap();
+        let rpmlint_at = step_ids.iter().position(|id| *id == "rpmlint").unwrap();
+        assert!(modulemd_at > rpmlint_at, "stamp after checks: {step_ids:?}");
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "modulemd"
+                    && spec.pattern().ends_with("OTHER/_modulemd.yaml")),
+            "module artifact spec: {:?}",
+            plan.artifact_specs()
+        );
+        assert!(
+            plan.config_files()
+                .iter()
+                .any(|file| file.contents.contains("__buildcrab_modulemd_artifacts__")),
+            "template config file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_modulemd_pst_sidecar_refuses() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-modulemd-pst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("_modulemd.pst"), b"storable").unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap();
+        let error = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("_modulemd.pst"),
+            "pst refusal names the file: {error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

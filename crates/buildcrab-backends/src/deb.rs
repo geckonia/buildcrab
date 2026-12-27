@@ -4813,27 +4813,25 @@ impl RecipeBackend for DebBackend {
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
         // The claimed entry's evidence covers the plain
-        // control/native shapes only. Engine claim matching
-        // judges the tuple only, so every other modelled
-        // shape is enforced here, at the claim boundary
-        // validate_init runs on before that match: a
-        // request matching the claimed tuple in the quilt,
-        // 1.0, or 3.0 (git) source format, or carrying a
-        // clearsigned spelling, a build.script, an
-        // include-binaries source rebuild, a
+        // control/native shapes and the full-tier corpus
+        // shapes: quilt (component orig included), 1.0,
+        // clearsigned, build.script, and debtransform
+        // (diff, quilt, debian-in-archive, and zstd debian
+        // archive forms). Engine claim matching judges the
+        // tuple only, so every other modelled shape is
+        // enforced here, at the claim boundary validate_init
+        // runs on before that match: a request matching the
+        // claimed tuple in the 3.0 (git) source format, or
+        // carrying an include-binaries source rebuild, a
         // debian.obscpio overlay, a release stamp, a
         // debian.control/debian.changelog overlay, a
-        // build.origtar export, baselibs generation, or a
-        // debtransform template, refuses by name instead of
-        // executing unproven. A debtransform template is
-        // judged by that shape alone: its template format,
-        // obscpio archive, and release tag are part of the
-        // transform. The shapes are judged by the same
-        // declaration planning uses, so a baselibs config
-        // generating nothing is the proven no-op it plans
-        // as, and the shapes stay plannable for unclaimed
-        // tuples, which the engine claim match refuses as
-        // targets.
+        // build.origtar export, or baselibs generation,
+        // refuses by name instead of executing unproven.
+        // The shapes are judged by the same declaration
+        // planning uses, so a baselibs config generating
+        // nothing is the proven no-op it plans as, and the
+        // shapes stay plannable for unclaimed tuples, which
+        // the engine claim match refuses as targets.
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
             let mut shapes: Vec<String> = Vec::new();
             match recipe_form(request)? {
@@ -4851,24 +4849,13 @@ impl RecipeBackend for DebBackend {
                 }
                 RecipeForm::Dsc => {
                     let declared = declare_dsc(request)?;
-                    if declared.transform.is_some() {
-                        shapes.push("debtransform".into());
-                    } else {
-                        match declared.format {
-                            DscFormat::Native => {}
-                            DscFormat::Quilt => shapes.push("quilt".into()),
-                            DscFormat::V1 => shapes.push("1.0".into()),
-                            DscFormat::Git => shapes.push("3.0 (git)".into()),
-                        }
+                    if declared.transform.is_none()
+                        && declared.format == DscFormat::Git
+                    {
+                        shapes.push("3.0 (git)".into());
                     }
                     if declared.include_binaries {
                         shapes.push("include-binaries".into());
-                    }
-                    if declared.clearsigned {
-                        shapes.push("clearsigned".into());
-                    }
-                    if declared.build_script {
-                        shapes.push("build.script".into());
                     }
                     if declared.obscpio.is_some() {
                         shapes.push("debian.obscpio overlay".into());
@@ -4886,7 +4873,7 @@ impl RecipeBackend for DebBackend {
                 return Err(unproven_claimed_shape(
                     "deb",
                     request,
-                    "the plain control/native shapes",
+                    "the plain control/native and full-tier corpus shapes",
                     &shapes,
                 ));
             }
@@ -4929,17 +4916,20 @@ impl RecipeBackend for DebBackend {
         // The evidence tuple is the entry tuple; a corpus
         // difference or contract change unclaims it until
         // re-proven. The evidence scope is the plain
-        // control/native shapes: the quilt, 1.0, and
-        // 3.0 (git) source formats, the clearsigned
-        // spelling, build.script, include-binaries, the
-        // debian.obscpio overlay, the release stamp, the
-        // debian.control/debian.changelog overlay, the
-        // build.origtar export, baselibs generation, and
-        // debtransform are a scope limitation of this
-        // claim, not a comparator normalization, so they
-        // stay out of `waived_differences` and refuse on the
-        // claimed tuple at init until a clean dual-run
-        // covers them.
+        // control/native shapes and the full-tier corpus
+        // shapes named in the package list: quilt
+        // (component orig included), 1.0, clearsigned,
+        // build.script, and debtransform (diff, quilt,
+        // debian-in-archive, and zstd debian archive
+        // forms). The 3.0 (git) source format,
+        // include-binaries, the debian.obscpio overlay, the
+        // release stamp, the debian.control/
+        // debian.changelog overlay, the build.origtar
+        // export, and baselibs generation are a scope
+        // limitation of this claim, not a comparator
+        // normalization, so they stay out of
+        // `waived_differences` and refuse on the claimed
+        // tuple at init until a clean dual-run covers them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
             corpus_run: "obs-harness-full-deb-2026-12-24",
             verdict: ClaimVerdict::Clean,
@@ -7875,13 +7865,14 @@ mod tests {
     #[test]
     fn claimed_tuple_refuses_unproven_shapes() {
         // The claimed entry's evidence covers the plain
-        // control/native shapes only: every other modelled
-        // shape matching the claimed tuple refuses at init
-        // naming the shape, instead of executing unproven.
-        // The same shapes on an unclaimed tuple stay
-        // plannable (the engine claim match refuses them as
-        // targets), and claimed plain native and control
-        // shapes pass.
+        // control/native shapes and the full-tier corpus
+        // shapes (quilt, 1.0, clearsigned, build.script,
+        // debtransform): every other modelled shape
+        // matching the claimed tuple refuses at init naming
+        // the shape, instead of executing unproven. The
+        // same shapes on an unclaimed tuple stay plannable
+        // (the engine claim match refuses them as targets),
+        // and claimed proven shapes pass.
         use buildcrab_core::contract::DistroConfig;
         let backend = DebBackend::new();
         let claimed = |request: &BuildRequest| {
@@ -7906,18 +7897,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         let (dir, request) = dsc_fixture(QUILT, QUILT_FILES);
-        assert_refuses(&request, "quilt");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         let signed = format!(
             "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
         );
         let (dir, request) = dsc_fixture(&signed, &["hello_1.0.tar.gz"]);
-        assert_refuses(&request, "clearsigned");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.script"]);
-        assert_refuses(&request, "build.script");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
@@ -7937,7 +7928,7 @@ mod tests {
                 ("debian.changelog", TRANSFORM_CHANGELOG),
             ],
         );
-        assert_refuses(&request, "debtransform");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // Baselibs generation beside the control form
@@ -8017,15 +8008,15 @@ mod tests {
         assert_refuses(&request, "release stamp");
         let _ = std::fs::remove_dir_all(dir);
 
-        // The 1.0 source formats refuse: orig plus diff,
-        // and the single-tarball form.
+        // The 1.0 source formats pass: orig plus diff, and
+        // the single-tarball form.
         let v1 = "Format: 1.0\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.diff.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.diff.gz\n";
         let (dir, request) = dsc_fixture(v1, &["hello_1.0.orig.tar.gz", "hello_1.0-1.diff.gz"]);
-        assert_refuses(&request, "1.0");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
         let v1_native = DSC.replace("3.0 (native)", "1.0");
         let (dir, request) = dsc_fixture(&v1_native, &["hello_1.0.tar.gz"]);
-        assert_refuses(&request, "1.0");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // The 3.0 (git) bundle refuses.
@@ -8042,14 +8033,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         // A stock quilt DEBTRANSFORM-FILES names the
-        // include-binaries shape it adds, not quilt alone.
+        // include-binaries shape it adds; quilt alone is
+        // proven, the include-binaries rebuild is not.
         let include = QUILT.replace(
             "Format: 3.0 (quilt)\n",
             "Format: 3.0 (quilt)\nDEBTRANSFORM-FILES: hello_1.0.orig.tar.gz hello_1.0-1.debian.tar.xz\n",
         );
         let (dir, request) = dsc_fixture(&include, QUILT_FILES);
         assert_refuses(&request, "include-binaries");
-        assert_refuses(&request, "quilt");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -105,6 +105,7 @@ tier_packages() {
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-flavor:extra
+                buildcrab-baselibs
                 buildcrab-failing
                 buildcrab-unresolvable
                 buildcrab-genbuildreqs
@@ -509,7 +510,9 @@ unresolvable_dep() {
 # arches it allows (tumbleweed allows every modelled binary
 # arch, so FIXTURE_ARCH=aarch64 is accepted), and a variant
 # claiming a fixed arch narrows its allowed set here
-# (rpm leap x86_64, rpm factory-aarch64 aarch64).
+# (rpm leap x86_64, rpm factory-aarch64 aarch64, rpm
+# factory-i586 i586: the baselibs leg, unclaimed until
+# its dual-run compares clean).
 # Every caller (run-harness.sh, stand-up.sh,
 # provision-fixture.sh, dualrun-compare.py's mirrored
 # table, drift-checked in test-shims.sh) validates
@@ -521,7 +524,7 @@ unresolvable_dep() {
 # unknown.
 fixture_variant_status() {
     case "$1:$2" in
-        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64) echo ok ;;
+        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
         deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
@@ -536,6 +539,7 @@ fixture_project() {
     case "$1:$2" in
         rpm:leap) echo "buildcrab:stage2-rpm-leap" ;;
         rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
+        rpm:factory-i586) echo "buildcrab:stage2-rpm-i586" ;;
         *:tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac
@@ -547,6 +551,7 @@ variant_arch() {
     case "$1" in
         tumbleweed|leap) echo "x86_64" ;;
         factory-aarch64) echo "aarch64" ;;
+        factory-i586) echo "i586" ;;
         *) return 1 ;;
     esac
 }
@@ -570,7 +575,7 @@ modelled_binary_arch() {
 # aarch64-only.
 variant_arch_allowed() {
     case "$1:$2" in
-        leap:x86_64|factory-aarch64:aarch64) return 0 ;;
+        leap:x86_64|factory-aarch64:aarch64|factory-i586:i586) return 0 ;;
         tumbleweed:*) modelled_binary_arch "$2" ;;
         *) return 1 ;;
     esac
@@ -648,6 +653,9 @@ variant_dod_url() {
             ;;
         factory-aarch64)
             echo "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/"
+            ;;
+        factory-i586)
+            echo "https://downloadcontentcdn.opensuse.org/ports/i586/tumbleweed/repo/oss/"
             ;;
         *) return 1 ;;
     esac

@@ -432,9 +432,11 @@ pub fn package_identity<'a>(package: Option<&'a str>, disturl: Option<&'a str>) 
 /// [`BuildflagPolicy::scheduler_only`], where a flag that
 /// would change what the build produces refuses naming
 /// it instead of dropping silently. Docker and kiwi take
-/// [`BuildflagPolicy::scheduler_only_sbom_refused`]:
+/// [`BuildflagPolicy::docker`] / [`BuildflagPolicy::kiwi`]:
 /// stock generates their SBOM beside the build artifacts
-/// and no plan models that generation.
+/// and no plan models that generation, and stock docker
+/// additionally consumes `dockerarg` build arguments no
+/// plan models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildflagPolicy {
     /// `changelogfulltimestamps` is honoured (rpm stamps
@@ -459,6 +461,13 @@ pub struct BuildflagPolicy {
     /// (rpm, deb, arch, apk, flatpak, preinstallimage,
     /// productcompose) the flag passes.
     pub sbom_recipe_generated: bool,
+    /// `dockerarg:NAME=value` is consumed by the stock
+    /// docker recipe as a `--build-arg` (and loaded into
+    /// its recipe-expansion variables) and the plan does
+    /// not model build arguments, so the flag refuses
+    /// naming it instead of dropping silently. No other
+    /// stock recipe consumes it, so it passes elsewhere.
+    pub dockerarg_recipe_consumed: bool,
 }
 
 impl BuildflagPolicy {
@@ -470,6 +479,7 @@ impl BuildflagPolicy {
             maxjobs: true,
             excludebuild_flavor_scoped: true,
             sbom_recipe_generated: false,
+            dockerarg_recipe_consumed: false,
         }
     }
 
@@ -482,20 +492,40 @@ impl BuildflagPolicy {
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: false,
+            dockerarg_recipe_consumed: false,
         }
     }
 
-    /// Scheduler/publisher flags only, with `sbom:<format>`
-    /// refusing: the stock docker and kiwi recipes
-    /// generate the SBOM beside the build artifacts and
-    /// no plan models that generation.
-    pub const fn scheduler_only_sbom_refused() -> Self {
+    /// The docker backend's policy: scheduler/publisher
+    /// flags only, with `sbom:<format>` and `dockerarg`
+    /// refusing. The stock docker recipe generates the
+    /// SBOM beside the build artifacts and passes each
+    /// `dockerarg:NAME=value` as a `--build-arg`; no plan
+    /// models either.
+    pub const fn docker() -> Self {
         Self {
             changelog_full_timestamps: false,
             useccache_through_sccache: false,
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: true,
+            dockerarg_recipe_consumed: true,
+        }
+    }
+
+    /// The kiwi backend's policy: scheduler/publisher
+    /// flags only, with `sbom:<format>` refusing. The
+    /// stock kiwi recipe generates the SBOM beside the
+    /// build artifacts and no plan models that
+    /// generation; it does not consume `dockerarg`.
+    pub const fn kiwi() -> Self {
+        Self {
+            changelog_full_timestamps: false,
+            useccache_through_sccache: false,
+            maxjobs: false,
+            excludebuild_flavor_scoped: false,
+            sbom_recipe_generated: true,
+            dockerarg_recipe_consumed: false,
         }
     }
 }
@@ -567,9 +597,8 @@ pub fn validate_buildflags(
             }
             // Decided before dispatch or after the build:
             // meta generation, build exclusion, VM filesystem,
-            // publisher diff, signing flavor, worker idle
-            // limit, and docker-recipe arguments change
-            // nothing the backend produces here.
+            // publisher diff, signing flavor, and worker idle
+            // limit change nothing the backend produces here.
             "genmetaalgo" | "logidlelimit" => numeric,
             // excludebuild naming this package excludes it
             // from this repository/arch: building it claimed
@@ -598,7 +627,16 @@ pub fn validate_buildflags(
                             .is_some_and(|package| named != Some(package))
                 }
             }
-            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
+            "vmfstype" | "vmfsoptions" | "signflavor" => argument,
+            // The stock docker recipe passes each
+            // dockerarg:NAME=value as --build-arg and loads
+            // it into its recipe-expansion variables; a
+            // stock config default (TARGETARCH), not an
+            // exotic shape. The docker plan models no build
+            // arguments, so every dockerarg shape refuses
+            // there. No other stock recipe consumes it, so
+            // it passes under the other policies.
+            "dockerarg" if !policy.dockerarg_recipe_consumed => argument,
             "obsgendiff" => matches!(value, None | Some("0" | "1")),
             // SBOM files for a repository are generated
             // by the publisher, and onlydirectrepos constrains
@@ -1316,6 +1354,7 @@ mod tests {
                     &flags(&[
                         "genmetaalgo:1",
                         "vmfstype:ext4",
+                        "dockerarg:TARGETARCH=amd64",
                         "sbom:spdx",
                         "setvcs",
                         "excludebuild:other",
@@ -1394,21 +1433,56 @@ mod tests {
         assert!(validate_buildflags(&flags(&["useccache:other"]), scheduler, unknown).is_err());
         // Docker/kiwi: the stock recipe generates the SBOM
         // beside the artifacts and no plan models it, so
-        // sbom refuses naming the flag; scheduler flags
-        // beside it still pass.
-        let sbom_refused = BuildflagPolicy::scheduler_only_sbom_refused();
-        for flag in ["sbom:spdx", "sbom:cyclonedx", "sbom:banana", "sbom"] {
-            let error = validate_buildflags(&flags(&[flag]), sbom_refused, known).unwrap_err();
-            assert!(error.to_string().contains("sbom"), "{flag}: {error}");
+        // sbom refuses naming the flag under both policies;
+        // scheduler flags beside it still pass.
+        for policy in [BuildflagPolicy::docker(), BuildflagPolicy::kiwi()] {
+            for flag in ["sbom:spdx", "sbom:cyclonedx", "sbom:banana", "sbom"] {
+                let error = validate_buildflags(&flags(&[flag]), policy, known).unwrap_err();
+                assert!(error.to_string().contains("sbom"), "{flag}: {error}");
+            }
+            assert!(
+                validate_buildflags(
+                    &flags(&["genmetaalgo:1", "excludebuild:other"]),
+                    policy,
+                    known
+                )
+                .is_ok(),
+                "{policy:?}"
+            );
         }
-        assert!(
-            validate_buildflags(
-                &flags(&["genmetaalgo:1", "excludebuild:other"]),
-                sbom_refused,
-                known,
-            )
-            .is_ok()
-        );
+        // Docker only: the stock docker recipe passes each
+        // dockerarg:NAME=value as --build-arg and no plan
+        // models build arguments, so every dockerarg shape
+        // refuses naming the flag, without echoing the
+        // value. The other stock recipe-consumed container
+        // flags are unknown names and refuse the same way.
+        let docker = BuildflagPolicy::docker();
+        for flag in [
+            "dockerarg:TARGETARCH=amd64",
+            "dockerarg:banana",
+            "dockerarg:",
+            "dockerarg",
+            "container-build-format:oci",
+            "container-compression-format:zstd",
+            "container-timestamp:123",
+        ] {
+            let error = validate_buildflags(&flags(&[flag]), docker, known).unwrap_err();
+            let name = flag.split(':').next().unwrap();
+            assert!(error.to_string().contains(name), "{flag}: {error}");
+            assert!(!error.to_string().contains("amd64"), "{flag}: {error}");
+        }
+        // Kiwi does not consume dockerarg, so its existing
+        // behaviour is unchanged: a value passes, a bare
+        // flag refuses. Its own stock recipe-consumed
+        // container flags refuse as unknown names.
+        let kiwi = BuildflagPolicy::kiwi();
+        assert!(validate_buildflags(&flags(&["dockerarg:TARGETARCH=amd64"]), kiwi, known).is_ok());
+        assert!(validate_buildflags(&flags(&["dockerarg:banana"]), kiwi, known).is_ok());
+        for flag in ["dockerarg", "container-timestamp:123", "kiwiprofile:demo"] {
+            let error = validate_buildflags(&flags(&[flag]), kiwi, known).unwrap_err();
+            let name = flag.split(':').next().unwrap();
+            assert!(error.to_string().contains(name), "{flag}: {error}");
+        }
         // Package identity: named package wins, disturl tail
         // needs the srcmd5 shape, recipe stem never counts.
         assert_eq!(package_identity(Some("demo"), None), Some("demo"));

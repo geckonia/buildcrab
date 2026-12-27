@@ -723,7 +723,7 @@ impl RecipeBackend for ProductComposeBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "productcompose")?;
+        validate_image_plan(request, "productcompose", &[])?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe =

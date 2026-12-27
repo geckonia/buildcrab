@@ -216,13 +216,16 @@ Target supported set (not yet supported):
   repositories, and other `#!` directives refuse by
   name; containerinfo repos/base-registry fields stay
   empty because the shapes filling them refuse, and
-  SBOM generation and build arguments are not
-  modelled: the `sbom:<format>` buildflag refuses by
-  name (as for kiwi, whose stock recipe also generates
-  it) and the `dockerarg:NAME=value` buildflag stock
-  passes as `--build-arg` refuses by name for docker
-  only (no other stock recipe consumes it), instead of
-  either dropping;
+  SBOM generation is not modelled: the
+  `sbom:<format>` buildflag refuses by name (as for
+  kiwi, whose stock recipe also generates it) instead
+  of dropping; build arguments stamp as stock stamps
+  them (each `dockerarg:NAME=value` buildflag as a
+  `--build-arg` in config order, then
+  `BUILD_FLAVOR=<flavor>` for a flavour recipe),
+  judged whole — a malformed dockerarg refuses by
+  name where stock silently ignores it, a deliberate
+  divergence from stock's fail-open shape;
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant),
   unclaimed

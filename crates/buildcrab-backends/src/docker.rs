@@ -18,7 +18,12 @@
 //! `<stem>.containerinfo` sidecar rendered in stock
 //! shape from `#!BuildName:` / `#!BuildVersion:` /
 //! `#!Milestone:` / `#!BuildTag:` plus the scheduler
-//! release and metadata buildtime/disturl. Tag
+//! release and metadata buildtime/disturl. Build
+//! arguments stamp as stock stamps them: each
+//! `dockerarg:NAME=value` buildflag as a `--build-arg`
+//! in config order, judged whole, then
+//! `BUILD_FLAVOR=<flavor>` for a `Dockerfile.<flavor>`
+//! recipe. Tag
 //! `<VERSION>`/`<RELEASE>` placeholders expand as stock
 //! expands them (BuildVersion; scheduler release, else
 //! `#!BuildRelease:`), and an unexpandable placeholder
@@ -32,11 +37,11 @@
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them, `obs_pkg_mgr`
 //! included), and every other `#!` directive, SBOM
-//! directives included. SBOM generation and build
-//! arguments are not modelled: the `sbom:<format>` and
-//! `dockerarg:NAME=value` buildflags the stock recipe
-//! consumes refuse by name in the shared buildflag
-//! policy instead of being consumed and dropped.
+//! directives included. SBOM generation is not
+//! modelled: the `sbom:<format>` buildflag the stock
+//! recipe consumes refuses by name in the shared
+//! buildflag policy instead of being consumed and
+//! dropped.
 //! Containerinfo repos/base-registry fields stay empty
 //! because the shapes filling them refuse above.
 //! A metadata disturl stamps the image label stock
@@ -69,8 +74,9 @@ use super::docker_containerinfo::{
     ContainerInfo, normalize_tag, stock_file_stem, version_from_tags,
 };
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
-    staged_recipe_dir, validate_image_init, validate_image_plan, workdir,
+    BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS,
+    docker_build_args, other_artifact_spec, package_identity, read_recipe, staged_recipe_dir,
+    validate_buildflags, validate_image_init, validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -673,6 +679,30 @@ fn staged_base_image(
     Ok(staged.into_iter().next().map(|(_, _, path)| path))
 }
 
+/// The `--build-arg` stamps the request's `buildflags`
+/// distro setting carries, judged whole at every
+/// boundary (init, declare, plan) so a malformed
+/// dockerarg or an unmodelled flag (`sbom:<format>`)
+/// refuses before the build instead of dropping. The
+/// whole flag list judges through the shared validator
+/// under the docker policy with the request's package
+/// identity; only the dockerarg stamps travel into the
+/// plan argv. No setting, no stamps.
+fn build_arguments(request: &BuildRequest) -> Result<Vec<String>, BackendError> {
+    let Some(values) = request.distro().settings().get("buildflags") else {
+        return Ok(Vec::new());
+    };
+    validate_buildflags(
+        values,
+        BuildflagPolicy::docker(),
+        BuildflagContext {
+            package: package_identity(request.metadata().package(), request.metadata().disturl()),
+            ..Default::default()
+        },
+    )?;
+    docker_build_args(values)
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -701,6 +731,7 @@ impl RecipeBackend for DockerBackend {
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
         platform(request.arch())?;
+        build_arguments(request)?;
         if !request.dependencies().is_empty() {
             // Judge the resolved base dependency whole
             // here, before an adapter adopts the root,
@@ -726,6 +757,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        build_arguments(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
@@ -740,7 +772,7 @@ impl RecipeBackend for DockerBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "docker")?;
+        validate_image_plan(request, "docker", &["buildflags"])?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
@@ -757,6 +789,18 @@ impl RecipeBackend for DockerBackend {
             StepText::literal("--platform"),
             StepText::literal(platform(request.arch())?),
         ];
+        // Build arguments as stock stamps them: each
+        // dockerarg in config order, then the flavour
+        // stamp, so BUILD_FLAVOR carries the recipe
+        // flavour even beside a dockerarg naming it.
+        for stamp in build_arguments(request)? {
+            build_args.push(StepText::literal("--build-arg"));
+            build_args.push(StepText::literal(stamp));
+        }
+        if let Some(flavor) = flavor {
+            build_args.push(StepText::literal("--build-arg"));
+            build_args.push(StepText::literal(format!("BUILD_FLAVOR={flavor}")));
+        }
         for tag in &recipe.tags {
             build_args.push(StepText::literal("-t"));
             build_args.push(StepText::literal(tag.clone()));
@@ -888,6 +932,127 @@ mod tests {
         assert!(backend.validate_init(&matched).is_ok());
         let mismatched = request.with_variant("other").unwrap();
         assert!(backend.validate_init(&mismatched).is_err());
+    }
+
+    #[test]
+    fn plan_stamps_dockerarg_and_build_flavor_as_stock() {
+        // Stock build-recipe-docker passes each
+        // dockerarg:NAME=value buildflag as --build-arg in
+        // config order, then stamps BUILD_FLAVOR=<flavor>
+        // for a flavor build, so the stamp wins over a
+        // dockerarg naming BUILD_FLAVOR itself.
+        let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
+        let request = request.with_variant("extra").unwrap().with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    vec![
+                        "dockerarg:TARGETARCH=amd64".into(),
+                        "dockerarg:BUILD_FLAVOR=wrong".into(),
+                        "dockerarg:EMPTY=".into(),
+                    ],
+                )
+                .unwrap(),
+        );
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args: Vec<String> = plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let stamped: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--build-arg")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                "TARGETARCH=amd64",
+                "BUILD_FLAVOR=wrong",
+                "EMPTY=",
+                "BUILD_FLAVOR=extra"
+            ]
+        );
+        // A plain recipe with no dockerarg stamps nothing.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            !plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--build-arg"),
+            "plain plan must not stamp build arguments"
+        );
+        // A plain recipe with a dockerarg stamps it
+        // without a flavour stamp, and a flavour recipe
+        // with no variant stamps BUILD_FLAVOR from the
+        // filename, as stock does.
+        let stamps = |request: &BuildRequest| -> Vec<String> {
+            let plan = DockerBackend::new()
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let args: Vec<String> = plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            args.windows(2)
+                .filter(|pair| pair[0] == "--build-arg")
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting("buildflags", vec!["dockerarg:TARGETARCH=amd64".into()])
+                .unwrap(),
+        );
+        assert_eq!(stamps(&request), ["TARGETARCH=amd64"]);
+        let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
+        assert_eq!(stamps(&request), ["BUILD_FLAVOR=extra"]);
+    }
+
+    #[test]
+    fn malformed_dockerarg_and_sbom_setting_refuse_at_every_boundary() {
+        // Judged whole: a malformed dockerarg refuses at
+        // init, declare, and plan instead of stock
+        // silently ignoring it, and an sbom buildflag in
+        // the setting still refuses (SBOM generation is
+        // not modelled). The refused value is not echoed.
+        for flag in [
+            "dockerarg:banana",
+            "dockerarg",
+            "dockerarg:=secret",
+            "sbom:spdx",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", RECIPE);
+            let request = request.with_distro(
+                buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                    .unwrap()
+                    .with_setting("buildflags", vec![flag.into()])
+                    .unwrap(),
+            );
+            let backend = DockerBackend::new();
+            for error in [
+                backend.validate_init(&request).unwrap_err(),
+                backend.declare(&request).unwrap_err(),
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .unwrap_err(),
+            ] {
+                assert!(!error.to_string().contains("secret"), "{flag}: {error}");
+            }
+        }
     }
 
     #[test]

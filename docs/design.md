@@ -281,9 +281,11 @@ Target supported set (not yet supported):
   lines, version constraints and rich dependencies
   declared, arch/project qualifiers and scheduler
   directives refusing by name;
-  root tar and info file from the root rpmdb, not yet
-  the stock uncompressed tar, header-md5 info lines,
-  and host-side zstd/gzip compression), unclaimed
+  uncompressed root tar over the stock top-level set,
+  `<hdrmd5>  <package>` info lines from the
+  solver-recorded header digests, and pinned
+  `zstd -19` compression to the stock
+  `preinstallimage.tar.zst` name), unclaimed
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
   with flavor/architecture-filtered set resolution,

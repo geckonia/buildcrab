@@ -1,5 +1,6 @@
 //! Preinstallimage backend: tar the installed root and
-//! write `preinstallimage.info` from the root rpmdb.
+//! write `preinstallimage.info` from the solver-recorded
+//! header digests.
 //!
 //! Narrow core: the spec-like `_preinstallimage` recipe
 //! carrying `Name:`, `BuildRequires:`, and
@@ -37,18 +38,22 @@
 //! or `#!` directive, a conditional (`%if`), or a macro
 //! construct refuses instead of being approximated. The caller-resolved rpm
 //! closure installs into the prepared root; the build
-//! steps then record the installed package set from the
-//! root rpmdb and tar the root as
-//! `preinstallimage.tar.gz` under the layout other
-//! directory, beside `preinstallimage.info`.
-//! That archive and info shape is not yet stock parity:
-//! stock tars the root uncompressed, writes
-//! `<hdrmd5>  <package>` info lines from the installed
-//! set, and compresses the tar on the host with
-//! `zstd -19` (gzip without zstd), so the publisher sees
-//! `preinstallimage.tar.zst` or `.tar.gz`. Compression
-//! and info-file parity are corpus evidence, not a claim
-//! made here: no entry is claimed and every
+//! steps then tar the root uncompressed over the stock
+//! top-level set, write `preinstallimage.info` as
+//! `<hdrmd5>  <package>` lines from the solver-recorded
+//! header digests (the rpmlist `rpmid:` values for the
+//! files stock computes the digest from while
+//! installing), and compress the tar with
+//! `zstd -19`, so the publisher sees
+//! `preinstallimage.tar.zst` beside
+//! `preinstallimage.info` under the layout other
+//! directory. Stock compresses on the host and falls
+//! back to gzip when the host has no zstd; the modelled
+//! core pins the stock-preferred zstd shape so the
+//! declared output name is static, and a root closure
+//! without zstd fails the compression step instead of
+//! silently publishing the other name. Modelling the
+//! shape is not a claim: no entry is claimed and every
 //! preinstallimage target refuses at the claimed-entry
 //! check until a clean dual-run corpus leg claims it.
 
@@ -606,6 +611,61 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
     Ok(PreinstallRecipe { name, requires })
 }
 
+/// The `preinstallimage.info` content: one
+/// `<hdrmd5>  <package>` line per installed package, in
+/// package-name order, as stock writes it from the
+/// `.preinstall_image/` records `init_buildsystem`
+/// creates while installing, computing the header md5
+/// from each staged rpm file. The modelled source is the
+/// solver-recorded header digest on each resolved
+/// dependency (the rpmlist `rpmid:` value, which the
+/// scheduler records for the same file); a staged-only
+/// dependency installs nothing and carries no line, and
+/// an installed dependency without a recorded digest
+/// refuses instead of writing an info file stock would
+/// never produce. The header md5 is not queryable from
+/// the installed root, so there is no rpmdb fallback.
+fn info_content(request: &BuildRequest) -> Result<String, BackendError> {
+    let mut installed: Vec<(&str, &str)> = Vec::new();
+    for dependency in request
+        .dependencies()
+        .iter()
+        .filter(|dependency| !dependency.is_noinstall())
+    {
+        let hdrmd5 = dependency.hdrmd5().ok_or_else(|| {
+            unsupported(format!(
+                "preinstallimage dependency {:?} carries no solver header md5 \
+                 (rpmlist rpmid:); refusing to write preinstallimage.info \
+                 without it",
+                dependency.name()
+            ))
+        })?;
+        if installed.iter().any(|(name, _)| *name == dependency.name()) {
+            return Err(unsupported(format!(
+                "preinstallimage dependency {:?} resolves twice; refusing \
+                 to write preinstallimage.info for a duplicated package",
+                dependency.name()
+            )));
+        }
+        installed.push((dependency.name(), hdrmd5));
+    }
+    if installed.is_empty() {
+        return Err(unsupported(
+            "preinstallimage resolved closure installs no package; refusing \
+             to tar an empty root"
+                .into(),
+        ));
+    }
+    // Stock iterates the `.preinstall_image/` glob, which
+    // is filename order; judged here as byte order (the
+    // C-locale glob order), not host locale collation.
+    installed.sort_by(|left, right| left.0.cmp(right.0));
+    Ok(installed
+        .iter()
+        .map(|(name, hdrmd5)| format!("{hdrmd5}  {name}\n"))
+        .collect())
+}
+
 fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration {
     Declaration {
         inputs: vec![Input {
@@ -615,7 +675,7 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
         dependencies: recipe.requires.clone(),
         outputs: vec![
             Output {
-                name: "preinstallimage.tar.gz".into(),
+                name: "preinstallimage.tar.zst".into(),
                 kind: "preinstallimage".into(),
                 name_is_placeholder: false,
             },
@@ -690,38 +750,41 @@ impl RecipeBackend for PreinstallImageBackend {
         let _ = &recipe.name;
         let other = request.root_layout().other().to_owned();
         let info = other.join("preinstallimage.info");
-        let archive = other.join("preinstallimage.tar.gz");
-        // The info file records the installed set from the
-        // root rpmdb, one package per line; the tar step
-        // then archives the installed root. Both run as
-        // root: the root tree is root-owned after install.
-        // No pipeline: `rpm | sort` exits with sort's status
-        // and would mask an rpmdb failure behind an empty
-        // info file. The info path rides as $1 so no shell
-        // quoting of a layout path is approximated.
-        let info_step = Step::build(
-            "preinstallimage-info",
-            BuildCommand::new_typed(
-                "sh",
-                vec![
-                    StepText::literal("-c"),
-                    StepText::literal(
-                        "rpm --root / -qa --qf '%{NAME} %{EVR} %{ARCH}\\n' > \"$1\" \
-                         && sort -o \"$1\" \"$1\"",
-                    ),
-                    StepText::literal("sh"),
-                    StepText::root_path(workdir(&info)?),
-                ],
-            )?,
-        )
-        .with_run_as(RunAs::Root)
-        .with_sys_chroot(true);
-        // Exclude the engine layout directories wherever the
-        // request places them (the default layout puts
-        // OTHER/SOURCES at the root top, the OBS layout under
-        // usr/src/packages), plus the OBS topdir and build
-        // home themselves: the archive and info file under
-        // other must never tar themselves or the sources.
+        let archive = other.join("preinstallimage.tar");
+        // Stock order: tar the installed root uncompressed
+        // over its top-level set, write the info file, then
+        // compress. All steps run as root: the root tree is
+        // root-owned after install. Paths ride as $1 so no
+        // shell quoting of a layout path is approximated.
+        //
+        // The tar set is the stock `recipe_build_preinstallimage`
+        // enumeration judged against the engine layout: every
+        // top-level entry except `.build*` (the kernel,
+        // hostarch, initrd, and console entries are packaged),
+        // `.init_b_cache`, `.preinstallimage*`, `.srcfiles*`,
+        // `.pkgs`, `.rpm-cache`, `installed-pkg`, `proc`, and
+        // `sys`, with the engine layout directories excluded
+        // wherever the request places them (the default layout
+        // puts OTHER/SOURCES at the root top, the OBS layout
+        // under usr/src/packages), plus the OBS topdir and
+        // build home themselves: the archive and info file
+        // under other must never tar themselves or the
+        // sources. The engine staging tree (`deps/`, the
+        // stock `.pkgs` equivalent) and the sccache names
+        // are engine state, not root content, and stay out
+        // the same way. Layout excludes are anchored per
+        // tool (GNU `--anchored`, bsdtar `--exclude=^...`,
+        // the shape `init_buildsystem` itself uses): an
+        // unanchored `OTHER` would silently drop every
+        // nested `OTHER` in the root, which stock tars.
+        // Stock word-splits the set, so a top-level entry
+        // carrying whitespace or a glob character would tar
+        // the wrong paths silently; the modelled step
+        // refuses it instead, a deliberate fail-closed
+        // divergence. The tar tool is
+        // `bsdtar --format pax --chroot` when the root
+        // carries it, else `tar`; stock chooses by host
+        // presence, the modelled step by root presence.
         let layout = request.root_layout();
         let mut excludes: Vec<String> = Vec::new();
         for dir in [
@@ -732,38 +795,113 @@ impl RecipeBackend for PreinstallImageBackend {
             layout.srpms(),
             layout.home(),
         ] {
-            let exclude = format!("--exclude=./{}", buildcrab_core::backend::posix_path(dir)?);
+            let exclude = buildcrab_core::backend::posix_path(dir)?;
+            // The exclude paths ride word-split into the tar
+            // step, so a layout path carrying whitespace or a
+            // glob character refuses instead of matching the
+            // wrong tree.
+            if exclude
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '*' | '?' | '[' | '\\'))
+            {
+                return Err(unsupported(
+                    "preinstallimage layout path carries whitespace or a glob \
+                     character; refusing to exclude it from the root tar"
+                        .into(),
+                ));
+            }
             if !excludes.contains(&exclude) {
                 excludes.push(exclude);
             }
         }
-        for fixed in ["./usr/src/packages", "./home/abuild"] {
-            let exclude = format!("--exclude={fixed}");
-            if !excludes.contains(&exclude) {
-                excludes.push(exclude);
+        for fixed in ["usr/src/packages", "home/abuild"] {
+            if !excludes.iter().any(|exclude| exclude == fixed) {
+                excludes.push(fixed.to_owned());
             }
         }
         let mut tar_args = vec![
-            StepText::literal("-czf"),
+            StepText::literal("-c"),
+            StepText::literal(
+                "archive=$1; root=$2; shift 2; cd \"$root\" || exit 1; topdirs=; \
+                 for dir in .* *; do \
+                 test -e \"$dir\" || test -L \"$dir\" || continue; \
+                 case \"$dir\" in \
+                 .|..) continue ;; \
+                 .build.kernel.*|.build.hostarch.*|.build.initrd.*|.build.console.*) ;; \
+                 .build*|.init_b_cache|.preinstallimage*|.srcfiles*|.pkgs|.rpm-cache|installed-pkg|proc|sys|deps|.sccache|.sccache-archive.tar) continue ;; \
+                 esac; \
+                 case \"$dir\" in *[[:space:]]*|*'*'*|*'?'*|*'['*|*'\\'*) \
+                 echo \"preinstallimage root entry carries whitespace or a glob character; refusing\" >&2; exit 1 ;; esac; \
+                 topdirs=\"$topdirs $dir\"; \
+                 done; \
+                 test -n \"$topdirs\" || exit 1; \
+                 excludes=; \
+                 if test -x /usr/bin/bsdtar; then \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=^$path\"; done; \
+                 exec /usr/bin/bsdtar --format pax --chroot -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 else \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=$path\"; done; \
+                 exec tar --anchored -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 fi",
+            ),
+            StepText::literal("sh"),
             StepText::root_path(workdir(&archive)?),
-            StepText::literal("--one-file-system"),
+            StepText::literal("/"),
         ];
         tar_args.extend(excludes.into_iter().map(StepText::literal));
-        tar_args.push(StepText::literal("-C"));
-        tar_args.push(StepText::literal("/"));
-        tar_args.push(StepText::literal("."));
         let tar_step = Step::build(
             "preinstallimage-tar",
-            BuildCommand::new_typed("tar", tar_args)?,
+            BuildCommand::new_typed("sh", tar_args)?,
+        )
+        .with_run_as(RunAs::Root)
+        .with_sys_chroot(true);
+        // The info content is judged at plan time from the
+        // solver-recorded header digests and rides as $2, so
+        // no package name is ever shell-quoted.
+        let info_step = Step::build(
+            "preinstallimage-info",
+            BuildCommand::new_typed(
+                "sh",
+                vec![
+                    StepText::literal("-c"),
+                    StepText::literal("printf %s \"$2\" > \"$1\""),
+                    StepText::literal("sh"),
+                    StepText::root_path(workdir(&info)?),
+                    StepText::literal(info_content(request)?),
+                ],
+            )?,
+        )
+        .with_run_as(RunAs::Root)
+        .with_sys_chroot(true);
+        // Stock compresses on the host with
+        // `zstd --no-progress --rm -19 -T0` when zstd is
+        // present, else gzip. The modelled core pins the
+        // zstd shape (see the module doc): the step fails
+        // closed when the root closure carries no zstd
+        // instead of publishing the gzip name the static
+        // declaration does not carry.
+        let compress_step = Step::build(
+            "preinstallimage-compress",
+            BuildCommand::new_typed(
+                "sh",
+                vec![
+                    StepText::literal("-c"),
+                    StepText::literal(
+                        "rm -f \"$1.zst\" \"$1.gz\" && exec zstd --no-progress --rm -19 -T0 \"$1\"",
+                    ),
+                    StepText::literal("sh"),
+                    StepText::root_path(workdir(&archive)?),
+                ],
+            )?,
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true);
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other])
-            .with_build_steps(vec![info_step, tar_step])
+            .with_build_steps(vec![tar_step, info_step, compress_step])
             .with_artifact_specs(vec![
-                other_artifact_spec(request, "preinstallimage", "preinstallimage.tar.gz")?,
+                other_artifact_spec(request, "preinstallimage", "preinstallimage.tar.zst")?,
                 other_artifact_spec(request, "preinstallimage-info", "preinstallimage.info")?,
             ]);
         plan.validate()?;
@@ -796,9 +934,31 @@ mod tests {
         (dir, request)
     }
 
+    fn dep(name: &str, hdrmd5: Option<&str>) -> buildcrab_core::contract::DependencyRef {
+        let dep = buildcrab_core::contract::DependencyRef::new(name)
+            .unwrap()
+            .with_location(format!("deps/{name}.rpm"))
+            .unwrap();
+        match hdrmd5 {
+            Some(hdrmd5) => dep.with_hdrmd5(hdrmd5).unwrap(),
+            None => dep,
+        }
+    }
+
+    fn request_with_deps(
+        text: &str,
+        deps: Vec<buildcrab_core::contract::DependencyRef>,
+    ) -> (PathBuf, BuildRequest) {
+        let (dir, request) = request_with(text);
+        (dir, request.with_dependencies(deps.into_iter().collect()))
+    }
+
+    const BASH_MD5: &str = "0123456789abcdef0123456789abcdef";
+    const COREUTILS_MD5: &str = "fedcba9876543210fedcba9876543210";
+
     #[test]
     fn declare_and_plan_model_name_requires_and_ignore() {
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
         let backend = PreinstallImageBackend::new();
         assert!(backend.claimed().is_empty());
         let declared = backend.declare(&request).unwrap();
@@ -811,8 +971,27 @@ mod tests {
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[1].id, "preinstallimage-tar");
+        let step_ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            step_ids,
+            [
+                "preinstallimage-tar",
+                "preinstallimage-info",
+                "preinstallimage-compress"
+            ]
+        );
         assert_eq!(plan.artifact_specs().len(), 2);
+        assert!(
+            plan.artifact_specs()[0]
+                .pattern()
+                .ends_with("preinstallimage.tar.zst"),
+            "publisher artifact is the stock zstd name: {}",
+            plan.artifact_specs()[0].pattern()
+        );
     }
 
     fn declared_deps(text: &str) -> Vec<String> {
@@ -1054,26 +1233,270 @@ mod tests {
     }
 
     #[test]
-    fn info_step_propagates_rpm_failure_and_tar_excludes_layout() {
-        let (_dir, request) = request_with(RECIPE);
+    fn archive_and_info_steps_carry_the_stock_shape() {
+        // Resolved out of name order, with a staged-only
+        // dependency that installs nothing: the info lines
+        // are `<hdrmd5>  <package>` in package-name order
+        // for the installed set only, as stock writes them
+        // from its `.preinstall_image/` records.
+        let (_dir, request) = request_with_deps(
+            RECIPE,
+            vec![
+                dep("coreutils", Some(COREUTILS_MD5)),
+                dep("bash", Some(BASH_MD5)),
+                dep("staged", None).with_noinstall(true),
+            ],
+        );
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let info_args = plan.build_steps()[0].command.args();
+        let info_args = plan.build_steps()[1].command.args();
         assert!(
-            info_args.iter().any(|arg| arg.contains("&&")),
-            "rpm failure must not be masked by a sort pipeline"
+            info_args
+                .iter()
+                .any(|arg| *arg
+                    == format!("{BASH_MD5}  bash\n{COREUTILS_MD5}  coreutils\n").as_str()),
+            "info content is hdrmd5 lines in name order: {info_args:?}"
         );
+        // The tar step enumerates the stock top-level set:
+        // `.build*` excluded with the kernel/hostarch/
+        // initrd/console entries packaged, the stock cache
+        // and pseudo-filesystem entries excluded, and the
+        // engine layout directories excluded under the
+        // default layout. The archive is uncompressed; the
+        // compression step pins stock `zstd -19`.
+        let tar_args = plan.build_steps()[0].command.args();
+        let script = tar_args
+            .iter()
+            .find(|arg| arg.contains("topdirs"))
+            .expect("tar step carries the enumeration script");
+        for needle in [
+            ".build.kernel.*|.build.hostarch.*|.build.initrd.*|.build.console.*",
+            ".build*|.init_b_cache|.preinstallimage*|.srcfiles*|.pkgs|.rpm-cache|installed-pkg|proc|sys|deps|.sccache|.sccache-archive.tar",
+            "--anchored",
+            "--exclude=^$path",
+            "bsdtar --format pax --chroot",
+            "--one-file-system",
+        ] {
+            assert!(script.contains(needle), "tar script carries {needle}");
+        }
         assert!(
-            !info_args.iter().any(|arg| arg.contains("| sort")),
-            "pipeline exit status is sort, masking rpm failure"
+            !script.contains("-czf"),
+            "the tar itself is uncompressed, as stock"
         );
-        let tar_args = plan.build_steps()[1].command.args();
-        for needle in ["--exclude=./OTHER", "--exclude=./SOURCES"] {
+        for needle in ["OTHER", "SOURCES"] {
             assert!(
-                tar_args.iter().any(|arg| arg.contains(needle)),
+                tar_args.iter().any(|arg| *arg == needle),
                 "tar must exclude layout dir {needle} under the default layout"
             );
         }
+        let compress_args = plan.build_steps()[2].command.args();
+        assert!(
+            compress_args
+                .iter()
+                .any(|arg| arg.contains("zstd --no-progress --rm -19 -T0")),
+            "compression pins the stock zstd shape: {compress_args:?}"
+        );
+    }
+
+    #[test]
+    fn info_refuses_unrecorded_duplicated_or_empty_closure() {
+        // No solver header md5: stock records it while
+        // installing and fails without it; the modelled
+        // core refuses instead of inventing an info line.
+        // A duplicated package and an empty installed set
+        // refuse the same way.
+        for (deps, needle) in [
+            (vec![dep("bash", None)], "no solver header md5"),
+            (
+                vec![
+                    dep("bash", Some(BASH_MD5)),
+                    dep("bash", Some(COREUTILS_MD5))
+                        .with_location("deps/bash.rpm")
+                        .unwrap(),
+                ],
+                "resolves twice",
+            ),
+            (vec![], "installs no package"),
+            (
+                vec![dep("bash", Some(BASH_MD5)).with_noinstall(true)],
+                "installs no package",
+            ),
+        ] {
+            let (_dir, request) = request_with_deps(RECIPE, deps);
+            let error = PreinstallImageBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn tar_script_executes_the_stock_set() {
+        // Execute the planned tar script against a fixture
+        // root: nested layout-named directories are root
+        // content and stay, the engine staging tree and
+        // layout directories stay out, the packaged
+        // `.build.kernel.*` entry stays in, and a root with
+        // no dot entry still tars. A glob-character entry
+        // refuses instead of tarring wrongly.
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .find(|arg| arg.contains("topdirs"))
+            .expect("tar step carries the enumeration script")
+            .resolve("");
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-preinstallimage-tar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "etc",
+            "usr/share/doc/OTHER",
+            "opt/home/abuild",
+            "x/usr/src/packages",
+            "home/abuild",
+            "usr/src/packages",
+            ".sccache-archive.tar",
+            "OTHER",
+            "SOURCES",
+            "deps",
+            ".sccache",
+            ".build.kernel.1",
+            ".build.foo",
+            "proc",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("file"), "x").unwrap();
+        }
+        let run = |script: &str, root: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    script,
+                    "sh",
+                    "OTHER/preinstallimage.tar",
+                    root.to_str().unwrap(),
+                    "OTHER",
+                    "SOURCES",
+                    "usr/src/packages",
+                    "home/abuild",
+                ])
+                .output()
+                .unwrap()
+        };
+        // The script chooses its tool by root presence of
+        // /usr/bin/bsdtar, an absolute path the fixture root
+        // cannot fake, so the native run covers whichever
+        // branch this host carries. Where GNU tar is also
+        // installed, a second run with the bsdtar probe
+        // pointed at a nonexistent path pins the GNU branch
+        // against the same fixture, so both branches execute
+        // in one run on such hosts. Hosts without GNU tar
+        // (macOS, whose tar is bsdtar) cover the bsdtar
+        // branch natively and skip the forced leg.
+        let assert_stock_set = |script: &str| {
+            let output = run(script, &root);
+            assert!(
+                output.status.success(),
+                "tar script: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = std::process::Command::new("tar")
+                .args([
+                    "-tf",
+                    root.join("OTHER/preinstallimage.tar").to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let listing = String::from_utf8(listing.stdout).unwrap();
+            for kept in [
+                "etc/file",
+                "usr/share/doc/OTHER/file",
+                // Slash-pattern namesakes: only the anchored
+                // layout paths drop, nested copies stay.
+                "opt/home/abuild/file",
+                "x/usr/src/packages/file",
+                ".build.kernel.1/file",
+            ] {
+                assert!(listing.contains(kept), "kept {kept}: {listing}");
+            }
+            for dropped in [
+                "OTHER/file",
+                "SOURCES/file",
+                "deps/file",
+                ".sccache/file",
+                ".sccache-archive.tar/file",
+                "home/abuild/file",
+                "usr/src/packages/file",
+                ".build.foo/file",
+                "proc/file",
+            ] {
+                assert!(
+                    !listing.lines().any(|line| line == dropped),
+                    "dropped {dropped}: {listing}"
+                );
+            }
+        };
+        assert_stock_set(&script);
+        let gnu_tar = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+            .unwrap_or(false);
+        if gnu_tar {
+            let gnu_script =
+                script.replace("test -x /usr/bin/bsdtar", "test -x /nonexistent-bsdtar");
+            assert_ne!(
+                gnu_script, script,
+                "bsdtar probe shape changed; update the forced-GNU leg"
+            );
+            assert_stock_set(&gnu_script);
+        }
+        // No dot entry at all: the unmatched `.*` glob is
+        // skipped, not tarred literally.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(bare.join("etc")).unwrap();
+        std::fs::create_dir_all(bare.join("OTHER")).unwrap();
+        std::fs::write(bare.join("etc/file"), "x").unwrap();
+        let output = run(&script, &bare);
+        assert!(
+            output.status.success(),
+            "bare root tar script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A glob-character, backslash, or whitespace
+        // top-level entry refuses instead of tarring
+        // wrongly. The refusal message is asserted, not
+        // just the failure, and the `a`/`b` siblings exist:
+        // without the whitespace alternative the `a b`
+        // entry would word-split onto those siblings and
+        // tar would succeed, so a bare failure assert would
+        // pass on tar erroring over missing split parts
+        // instead of on the refusal.
+        for sibling in ["a", "b"] {
+            std::fs::write(root.join(sibling), "x").unwrap();
+        }
+        for entry in ["[abc]", "a\\b", "a*b", "a?b", "a b"] {
+            std::fs::write(root.join(entry), "x").unwrap();
+            let output = run(&script, &root);
+            assert!(!output.status.success(), "{entry} entry must refuse");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(
+                    "preinstallimage root entry carries whitespace or a glob character; refusing"
+                ),
+                "{entry} refusal message: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::remove_file(root.join(entry)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

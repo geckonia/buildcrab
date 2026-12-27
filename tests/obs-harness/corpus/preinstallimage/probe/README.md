@@ -76,16 +76,25 @@ script:
   `preinstallimage.tar.zst` or `preinstallimage.tar.gz`
   beside `preinstallimage.info`, under `OTHER/`.
 
-The modelled core diverges from that shape today: it
-tars the root directly as `preinstallimage.tar.gz` and
-writes name/EVR/arch info lines from the root rpmdb.
-Closing the gap needs the header-md5 source decided
-(rpmlist `rpmid:` values, or computing them from the
-staged rpm files), the host-side compression point and
-the resulting artifact naming modelled, and the tar
-top-level set judged against the engine root layout.
-That modelling and the clean dual-run are the claim
-work; none of it is claimed here.
+The modelled core carries that shape: the tar step
+enumerates the stock top-level set judged against the
+engine root layout (layout directories excluded
+wherever the request places them; a top-level entry
+carrying whitespace refuses instead of word-splitting
+silently, a deliberate fail-closed divergence), the
+info lines come from the solver-recorded header
+digests (the rpmlist `rpmid:` values for the files
+stock computes the digest from while installing,
+refusing an installed package without one; the
+archive carries no `.preinstall_image/` records,
+which stock packages), the tar tool is chosen by
+root presence where stock chooses by host presence,
+and compression pins
+the stock-preferred `zstd -19` shape so the declared
+`preinstallimage.tar.zst` name is static, where stock
+compresses on the host and falls back to gzip without
+zstd. The clean dual-run remains the claim work;
+none of it is claimed here.
 
 The corpus leg is wired: the preinstallimage backend in
 `corpus.sh` (smoke hello/unresolvable, full adds extra,
@@ -108,11 +117,10 @@ bsdtar SCHILY/LIBARCHIVE encodings must agree), size,
 file digest, and link/device targets, with compression
 pinned by the archive name and the zst/gz name
 difference itself reported. Info rows carry the shape
-tag, so stock `<hdrmd5>  <package>` against modelled
-`<name> <EVR> <arch>` still reports per package, and a
-malformed line identical in both arms refuses by name.
-Left for the claiming change: the archive/info parity
-above and a clean full-tier dual-run against stock
+tag, so a stock/modelled shape difference still
+reports per package, and a malformed line identical
+in both arms refuses by name. Left for the claiming
+change: a clean full-tier dual-run against stock
 obs-build. The claimed entry, README status, and
 integration status move only with that report.
 

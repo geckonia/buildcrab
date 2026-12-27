@@ -17,18 +17,20 @@ fixture for x86_64 and aarch64:
 - Package `arch` filters judge the wanted platform:
   hello deps carry `grub2-x86_64-efi` for x86_64 and
   `grub2-arm64-efi` for aarch64, never both.
-- Stock deps add virtuals the engine declaration does not
-  carry: `kiwi-image:<type>`, `kiwi-filesystem:ext4`, and
-  `kiwi-packagemanager:zypper` beside the bootstrap/image
-  packages. The dual-run leg must judge whether the
-  scheduler-resolved closure covers the engine plan or the
-  declaration grows the virtuals.
+- Stock deps add virtuals beside the bootstrap/image
+  packages: `kiwi-image:<type>` (schema 5.6 and later),
+  `kiwi-filesystem:ext4`, and
+  `kiwi-packagemanager:zypper`. The engine declaration
+  carries the same virtuals for its chosen type.
 - Stock collects every type and ignores build-type,
   delete, and uninstall package sets: extra deps carry
   `kiwi-image:iso` and `kiwi-image:oem` with imagetype
   `iso oem`, and neither `grub2` nor `isolinux`. The
-  engine declares the primary type and the matching
-  build-type set only.
+  engine builds one `--type`, so it declares the primary
+  type's virtuals and the matching build-type set only;
+  unbuilt types contribute no virtuals: intentional
+  divergence from stock, stated here and in the design;
+  the comparator artifact shape is #185.
 - Failing and unresolvable parse clean in stock; their
   expected results (kiwi-ng failure, scheduler
   unresolvable) are leg assertions to prove, not probe

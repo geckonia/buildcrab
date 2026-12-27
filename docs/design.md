@@ -194,16 +194,22 @@ Target supported set (not yet supported):
   build-bundle delegation, single unsigned `.flatpak` bundle
   artifact in `OTHER/`
 - kiwi images — narrow core modelled (one appliance
-  type or one primary among several, bootstrap/image and
-  matching build-type package sets, delete/uninstall
+  type or one primary among several, the chosen type's
+  stock virtuals `kiwi-image:`/`kiwi-filesystem:`/
+  `kiwi-packagemanager:` as dependencies, bootstrap/image
+  and matching build-type package sets, delete/uninstall
   removals, arch filters on preferences and packages,
-  kiwi-ng delegation over the offline closure, the one
-  modelled repository shape being `obsrepositories:/`
-  (the scheduler expands it to the project search path;
-  without it the image pool is empty); product
-  type, other repository shapes, profiles, containerconfig, include,
-  containers, extension, and unknown top-level elements
-  refuse by name; a judged `container-timestamp`
+  kiwi-ng delegation over the offline closure; stock
+  collects every type's virtuals and ignores build-type
+  sets, the engine diverges for its single `--type`
+  build; the one modelled repository shape is
+  `obsrepositories:/` (the scheduler expands it to the
+  project search path; without it the image pool is
+  empty); product type, other repository shapes,
+  profiles, containerconfig, include, containers,
+  extension, type boot, an optional chosen type, and
+  unknown top-level elements refuse by name; a judged
+  `container-timestamp`
   buildflag stamps the kiwi-ng `SOURCE_DATE_EPOCH` for
   the docker/oci container types), unclaimed
 - docker/podman container recipes — narrow core modelled

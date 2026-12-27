@@ -126,9 +126,11 @@ auxiliary `buildcrab:stage2-kiwi-tw` project, whose
 repository carries the Tumbleweed download element under
 the reduced Tumbleweed config (its top-level
 `kiwi-image:oem`/`iso` substitutes resolve the stock
-virtuals; the engine declaration carries none, which the
-dual-run judges); the factory-aarch64 leg is the same
-shape as `buildcrab:stage2-kiwi-aarch64` pathing only to
+virtuals; the engine declaration carries the chosen
+type's virtuals; the stock all-types collection is
+intentional divergence, comparator shape in #185); the
+factory-aarch64 leg is the same shape as
+`buildcrab:stage2-kiwi-aarch64` pathing only to
 `buildcrab:stage2-kiwi-tw-aarch64`, whose download
 element carries the aarch64 ports Tumbleweed repository,
 so neither leg reuses the other's identity or evidence;

@@ -194,7 +194,9 @@ const ARCH_QUALIFIERS: &[&str] = &[
 /// Whether every colon in an opaque name is a legitimate name
 /// colon: inside balanced parentheses (`perl(Net::FTP)`), an apk
 /// provider prefix (`so:libssl.so.3`, `cmd:git`, `pc:openssl`),
-/// or a single architecture qualifier (`python3:any`). A bare
+/// a kiwi scheduler virtual (`kiwi-image:oem`,
+/// `kiwi-filesystem:ext4`, `kiwi-packagemanager:zypper`), or a
+/// single architecture qualifier (`python3:any`). A bare
 /// label:secret colon refuses.
 fn opaque_colons_valid(value: &str) -> bool {
     let mut depth = 0usize;
@@ -220,6 +222,16 @@ fn opaque_colons_valid(value: &str) -> bool {
         [at] => {
             let (prefix, suffix) = (&value[..*at], &value[at + 1..]);
             (matches!(prefix, "so" | "cmd" | "pc") && !suffix.is_empty())
+                || (matches!(
+                    prefix,
+                    "kiwi-image" | "kiwi-filesystem" | "kiwi-packagemanager"
+                ) && suffix
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && suffix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')))
                 || (ARCH_QUALIFIERS.contains(&suffix)
                     && prefix
                         .chars()
@@ -5898,6 +5910,9 @@ mod tests {
             "so:libssl.so.3",
             "cmd:git",
             "pc:openssl",
+            "kiwi-image:oem",
+            "kiwi-filesystem:ext4",
+            "kiwi-packagemanager:zypper",
             "libfoo.so.1()(64bit)",
         ] {
             assert!(DependencyRef::new(name).is_ok(), "refused name {name:?}");
@@ -5908,6 +5923,10 @@ mod tests {
             "user@host",
             "user:pass@host",
             "foo:bar:baz",
+            "kiwi-image:",
+            "kiwi-image:..",
+            "kiwi-image:-oem",
+            "kiwi-image:oem:evil",
             ":any",
             "python3:",
             "x(token:SECRET",

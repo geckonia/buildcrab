@@ -2,7 +2,11 @@
 //! the prepared root over the caller-resolved rpm closure.
 //!
 //! Modelled core: one appliance type (or several types
-//! with exactly one `primary`), `bootstrap`/`image` and
+//! with exactly one `primary`), the stock virtuals for
+//! that chosen type (`kiwi-image:<type>` from schema
+//! 5.6, `kiwi-filesystem:<filesystem>`,
+//! `kiwi-packagemanager:<packagemanager>`) as
+//! dependencies, `bootstrap`/`image` and
 //! matching build-type package sets as dependencies,
 //! `delete`/`uninstall` sets as removals that are not
 //! dependencies, and `arch` filters on `preferences`
@@ -10,7 +14,11 @@
 //! target arch, as stock `Build::Kiwi` judges package
 //! filters against the wanted platform and the plan
 //! pins that arch for `kiwi-ng --target-arch`.
-//! Description, certificates, users, drivers, and strip
+//! Stock collects every type's virtuals and ignores
+//! build-type sets; the engine builds one `--type`, so
+//! unbuilt types contribute no virtuals and the matching
+//! build-type set is a dependency. Description,
+//! certificates, users, drivers, and strip
 //! sections delegate to kiwi-ng over the staged
 //! description. The one modelled repository shape is
 //! `obsrepositories:/`: the scheduler expands it to the
@@ -73,7 +81,8 @@ impl KiwiBackend {
 }
 
 /// The modelled kiwi declaration: image name, the single
-/// appliance type, and the image/bootstrap package names.
+/// appliance type, and the dependency names (stock
+/// virtuals for the chosen type, then package names).
 struct KiwiRecipe {
     name: String,
     image_type: String,
@@ -139,6 +148,43 @@ fn judge_repository(element: roxmltree::Node<'_, '_>) -> Result<(), BackendError
             Ok(())
         }
         _ => Err(refuse()),
+    }
+}
+
+/// One `<type>` entry: image type, primary flag, the
+/// filesystem virtual it carries, and whether stock
+/// would skip it as optional beside other types.
+struct KiwiType {
+    image: String,
+    primary: bool,
+    filesystem: Option<String>,
+    optional: bool,
+}
+
+fn bool_attribute(node: roxmltree::Node<'_, '_>, attribute: &str) -> Result<bool, BackendError> {
+    match node.attribute(attribute) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(BackendError::InvalidRecipe(format!(
+            "kiwi <type> {attribute} is not true or false"
+        ))),
+    }
+}
+
+/// Stock emits `kiwi-image:<type>` only from schema 5.6;
+/// an absent schema version is pre-5.6, an unparsable one
+/// refuses instead of guessing the virtual set.
+fn schema_at_least_56(root: roxmltree::Node<'_, '_>) -> Result<bool, BackendError> {
+    let Some(version) = root.attribute("schemaversion") else {
+        return Ok(false);
+    };
+    let mut parts = version.split('.');
+    let parse = |part: Option<&str>| part.and_then(|part| part.parse::<u32>().ok());
+    match (parse(parts.next()), parse(parts.next()), parts.next()) {
+        (Some(major), Some(minor), None) => Ok((major, minor) >= (5, 6)),
+        _ => Err(BackendError::InvalidRecipe(
+            "kiwi schemaversion is not major.minor".into(),
+        )),
     }
 }
 
@@ -212,7 +258,9 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
         .attribute("name")
         .ok_or_else(|| BackendError::InvalidRecipe("kiwi <image> carries no name".into()))?;
     validate_bare_name("kiwi image name", name)?;
-    let mut types: Vec<(String, bool)> = Vec::new();
+    let schema_56 = schema_at_least_56(root)?;
+    let mut types: Vec<KiwiType> = Vec::new();
+    let mut packagemanager: Option<String> = None;
     let mut sets: Vec<(String, Vec<PackageEntry>)> = Vec::new();
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
@@ -221,6 +269,26 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
                     continue;
                 }
                 for pref in child.children().filter(|node| node.is_element()) {
+                    if pref.tag_name().name() == "packagemanager" {
+                        let manager = pref.text().unwrap_or_default().trim();
+                        validate_bare_name("kiwi packagemanager", manager)?;
+                        if manager.contains(':') {
+                            return Err(BackendError::InvalidRecipe(
+                                "kiwi packagemanager is not a bare name".into(),
+                            ));
+                        }
+                        match &packagemanager {
+                            Some(seen) if seen != manager => {
+                                return Err(unsupported(
+                                    "kiwi preferences carry conflicting \
+                                     packagemanager values; refusing"
+                                        .into(),
+                                ));
+                            }
+                            _ => packagemanager = Some(manager.to_owned()),
+                        }
+                        continue;
+                    }
                     if pref.tag_name().name() != "type" {
                         continue;
                     }
@@ -233,16 +301,37 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
                         ));
                     }
                     validate_bare_name("kiwi image type", image_type)?;
-                    let primary = match pref.attribute("primary") {
-                        None | Some("false") => false,
-                        Some("true") => true,
-                        Some(_) => {
-                            return Err(BackendError::InvalidRecipe(
-                                "kiwi <type> primary is not true or false".into(),
-                            ));
+                    if image_type.contains(':') {
+                        return Err(BackendError::InvalidRecipe(
+                            "kiwi image type is not a bare name".into(),
+                        ));
+                    }
+                    // Stock turns a boot reference into a
+                    // kiwi-boot virtual or a nested boot
+                    // description; neither is modelled.
+                    if pref.attribute("boot").is_some() {
+                        return Err(unsupported(
+                            "kiwi type boot is not modelled; refusing".into(),
+                        ));
+                    }
+                    let filesystem = match pref.attribute("filesystem") {
+                        Some(filesystem) => {
+                            validate_bare_name("kiwi filesystem", filesystem)?;
+                            if filesystem.contains(':') {
+                                return Err(BackendError::InvalidRecipe(
+                                    "kiwi filesystem is not a bare name".into(),
+                                ));
+                            }
+                            Some(filesystem.to_owned())
                         }
+                        None => None,
                     };
-                    types.push((image_type.to_owned(), primary));
+                    types.push(KiwiType {
+                        image: image_type.to_owned(),
+                        primary: bool_attribute(pref, "primary")?,
+                        filesystem,
+                        optional: bool_attribute(pref, "optional")?,
+                    });
                 }
             }
             "packages" => {
@@ -330,12 +419,17 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             }
         }
     }
-    let image_type = match types.len() {
-        1 => types.remove(0).0,
+    let chosen = match types.len() {
+        1 => types.remove(0),
         _ => {
-            let mut primaries = types.iter().filter(|(_, primary)| *primary);
+            let mut primaries = types.iter().filter(|entry| entry.primary);
             match (primaries.next(), primaries.next()) {
-                (Some((image_type, _)), None) => image_type.clone(),
+                (Some(entry), None) => KiwiType {
+                    image: entry.image.clone(),
+                    primary: true,
+                    filesystem: entry.filesystem.clone(),
+                    optional: entry.optional,
+                },
                 _ => {
                     return Err(unsupported(format!(
                         "kiwi recipe carries {} appliance types; exactly one \
@@ -346,7 +440,30 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             }
         }
     };
+    // An optional type is built only on request; naming it
+    // the planned type contradicts the single --type build.
+    if chosen.optional {
+        return Err(unsupported(
+            "kiwi optional type is not the planned type; refusing".into(),
+        ));
+    }
+    let image_type = chosen.image.clone();
+    // Stock virtuals for the chosen type only: unbuilt
+    // types contribute none, unlike stock's all-types
+    // collection for its multi-type scheduler view.
     let mut packages = Vec::new();
+    let virtual_count = usize::from(schema_56)
+        + usize::from(chosen.filesystem.is_some())
+        + usize::from(packagemanager.is_some());
+    if schema_56 {
+        packages.push(format!("kiwi-image:{image_type}"));
+    }
+    if let Some(filesystem) = &chosen.filesystem {
+        packages.push(format!("kiwi-filesystem:{filesystem}"));
+    }
+    if let Some(manager) = &packagemanager {
+        packages.push(format!("kiwi-packagemanager:{manager}"));
+    }
     for (set, entries) in &sets {
         let installs = matches!(set.as_str(), "bootstrap" | "image") || set == &image_type;
         let removes = matches!(set.as_str(), "delete" | "uninstall");
@@ -371,7 +488,7 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             }
         }
     }
-    if packages.is_empty() {
+    if packages.len() == virtual_count {
         return Err(BackendError::InvalidRecipe(
             "kiwi recipe declares no modelled install packages for the \
              chosen type and target arch"
@@ -629,7 +746,15 @@ mod tests {
             .iter()
             .map(|dep| dep.name.as_str())
             .collect();
-        assert_eq!(deps, ["filesystem", "bash"]);
+        assert_eq!(
+            deps,
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "filesystem",
+                "bash"
+            ]
+        );
         assert_eq!(declared.outputs[0].name, "buildcrab-kiwi");
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -871,7 +996,16 @@ mod tests {
             "</image>",
             "<packages type=\"delete\"><package name=\"vim\"/></packages>             <packages type=\"uninstall\"><package name=\"emacs\"/></packages>             <packages type=\"oem\"><package name=\"grub2\"/></packages>             <packages type=\"iso\"><package name=\"isolinux\"/>             <namedCollection name=\"base\"/></packages></image>",
         );
-        assert_eq!(deps_of(&text), ["filesystem", "bash", "grub2"]);
+        assert_eq!(
+            deps_of(&text),
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "filesystem",
+                "bash",
+                "grub2"
+            ]
+        );
     }
 
     #[test]
@@ -889,7 +1023,10 @@ mod tests {
                 "</image>",
                 "<preferences arch=\"aarch64\"><type image=\"product\"/></preferences></image>",
             );
-        assert_eq!(deps_of(&text), ["filesystem", "bash", "shim"]);
+        assert_eq!(
+            deps_of(&text),
+            ["kiwi-image:oem", "filesystem", "bash", "shim"]
+        );
         let (_dir, request) = request_with(&text);
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -938,7 +1075,16 @@ mod tests {
             .iter()
             .map(|dep| dep.name.clone())
             .collect();
-        assert_eq!(deps, ["filesystem", "bash", "grub2-arm64-efi"]);
+        assert_eq!(
+            deps,
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "filesystem",
+                "bash",
+                "grub2-arm64-efi"
+            ]
+        );
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -1026,7 +1172,15 @@ mod tests {
             "</preferences><repository type=\"rpm-md\" priority=\"1\">\
              <source path=\"obsrepositories:/\"/></repository>",
         );
-        assert_eq!(deps_of(&text), ["filesystem", "bash"]);
+        assert_eq!(
+            deps_of(&text),
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "filesystem",
+                "bash"
+            ]
+        );
         let (_dir, request) = request_with(&text);
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -1064,6 +1218,9 @@ mod tests {
         assert_eq!(
             deps_of(hello),
             [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "kiwi-packagemanager:zypper",
                 "filesystem",
                 "bash",
                 "kernel-default",
@@ -1074,6 +1231,9 @@ mod tests {
         assert_eq!(
             deps_of_arch(hello, "aarch64", Some("x86_64")),
             [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "kiwi-packagemanager:zypper",
                 "filesystem",
                 "bash",
                 "kernel-default",
@@ -1084,20 +1244,102 @@ mod tests {
         let extra = include_str!(
             "../../../tests/obs-harness/corpus/kiwi/buildcrab-extra/buildcrab-extra.kiwi"
         );
-        assert_eq!(deps_of(extra), ["filesystem", "bash", "coreutils", "grub2"]);
+        assert_eq!(
+            deps_of(extra),
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "kiwi-packagemanager:zypper",
+                "filesystem",
+                "bash",
+                "coreutils",
+                "grub2"
+            ]
+        );
         let failing = include_str!(
             "../../../tests/obs-harness/corpus/kiwi/buildcrab-failing/buildcrab-failing.kiwi"
         );
-        assert_eq!(deps_of(failing), ["filesystem", "bash"]);
+        assert_eq!(
+            deps_of(failing),
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "kiwi-packagemanager:zypper",
+                "filesystem",
+                "bash"
+            ]
+        );
         let unresolvable = include_str!(
             "../../../tests/obs-harness/corpus/kiwi/buildcrab-unresolvable/\
              buildcrab-unresolvable.kiwi"
         );
         assert_eq!(
             deps_of(unresolvable),
-            ["filesystem", "bash", "buildcrab-nonexistent-dependency"]
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "kiwi-packagemanager:zypper",
+                "filesystem",
+                "bash",
+                "buildcrab-nonexistent-dependency"
+            ]
         );
         assert!(KiwiBackend::new().claimed().is_empty());
+    }
+
+    #[test]
+    fn stock_virtuals_judge_chosen_type_only() {
+        // Pre-5.6 schema: stock emits no kiwi-image virtual.
+        let old = RECIPE.replace("schemaversion=\"7.4\"", "schemaversion=\"5.5\"");
+        assert_eq!(
+            deps_of(&old),
+            ["kiwi-filesystem:ext4", "filesystem", "bash"]
+        );
+        // No schema version is pre-5.6 in stock.
+        let absent = RECIPE.replace(" schemaversion=\"7.4\"", "");
+        assert_eq!(
+            deps_of(&absent),
+            ["kiwi-filesystem:ext4", "filesystem", "bash"]
+        );
+        for (text, needle) in [
+            (
+                RECIPE.replace("schemaversion=\"7.4\"", "schemaversion=\"x\""),
+                "schemaversion",
+            ),
+            (
+                RECIPE.replace(
+                    "<type image=\"oem\" filesystem=\"ext4\"/>",
+                    "<type image=\"oem\" filesystem=\"ext4\" boot=\"obs://x/y\"/>",
+                ),
+                "boot",
+            ),
+            (
+                RECIPE.replace(
+                    "<type image=\"oem\" filesystem=\"ext4\"/>",
+                    "<type image=\"oem\" filesystem=\"ext4\" optional=\"true\"/>",
+                ),
+                "optional",
+            ),
+            (
+                RECIPE.replace(
+                    "<type image=\"oem\" filesystem=\"ext4\"/>",
+                    "<type image=\"oem\" filesystem=\"ext4:evil\"/>",
+                ),
+                "filesystem",
+            ),
+            (
+                RECIPE.replace(
+                    "</preferences>",
+                    "<packagemanager>zypper</packagemanager></preferences>\
+                     <preferences><packagemanager>dnf</packagemanager></preferences>",
+                ),
+                "packagemanager",
+            ),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let error = KiwiBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
     }
 
     #[test]
@@ -1106,6 +1348,14 @@ mod tests {
             "</image>",
             "<description type=\"system\"><author>a</author></description>             <users><user name=\"root\"/></users>             <drivers><file name=\"driver.ko\"/></drivers>             <strip type=\"tools\"><file name=\"/usr/bin/gcc\"/></strip>             <certificates target_distribution=\"suse\">             <certificate name=\"ca.pem\"/></certificates></image>",
         );
-        assert_eq!(deps_of(&text), ["filesystem", "bash"]);
+        assert_eq!(
+            deps_of(&text),
+            [
+                "kiwi-image:oem",
+                "kiwi-filesystem:ext4",
+                "filesystem",
+                "bash"
+            ]
+        );
     }
 }

@@ -571,7 +571,7 @@ const PKGSUMMARIES_SCRIPT: &str = "dir=$1; qf=$2; found=0; \
     for cand in \"$stem.docker.tar.xz\" \"$stem.docker.tar\" \
     \"$stem.oci.tar.xz\" \"$stem.oci.tar\"; do \
     test -s \"$cand\" || continue; archive=$cand; \
-    case \"$cand\" in *.oci.tar*) fmt=oci-archive;; esac; \
+    case \"$cand\" in *.oci.tar|*.oci.tar.xz) fmt=oci-archive;; esac; \
     break; done; \
     if test -z \"$archive\"; then \
     echo \"kiwi pkgsummaries: no container archive beside $pkgs\" >&2; \
@@ -1655,12 +1655,72 @@ mod tests {
         assert!(!out.status.success(), "unpaired stem must fail");
         assert!(!target.join("other.pkgsummaries").exists());
         std::fs::remove_file(target.join("other.packages")).unwrap();
+        // Oci archive pairs and selects oci-archive.
+        stub("skopeo", "echo \"$2\" > \"$SKOPEO_LOG\"");
+        std::fs::remove_file(target.join("img.docker.tar.xz")).unwrap();
+        std::fs::write(target.join("img.oci.tar.xz"), "archive").unwrap();
+        let log = dir.join("skopeo.log");
+        let out = std::process::Command::new("sh")
+            .args(["-c", PKGSUMMARIES_SCRIPT, "sh"])
+            .arg(&target)
+            .arg(SUMMARIES_QUERY)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("SKOPEO_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .starts_with("oci-archive:"),
+            "oci fmt selected"
+        );
+        stub("skopeo", "exit 0");
+        // Chroot rpm failure falls back to root rpm.
+        stub("chroot", "exit 127");
+        let out = run(&target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("img.pkgsummaries")).unwrap(),
+            "root-rpm-fallback\n"
+        );
+        stub(
+            "chroot",
+            "root=$1; shift 2; exec \"$root/usr/bin/rpm\" \"$@\"",
+        );
         // Introspection failure leaves no sidecar.
         stub("skopeo", "exit 1");
         std::fs::remove_file(target.join("img.pkgsummaries")).unwrap();
         let out = run(&target);
         assert!(!out.status.success(), "introspection failure must fail");
         assert!(!target.join("img.pkgsummaries").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pkgsummaries_marker_repos_file_disables() {
+        // repos as a regular file: stock test -e on
+        // repos/.pkgsummaries is false, summaries off.
+        let docker = RECIPE.replace("oem", "docker");
+        let (dir, request) = request_with(&docker);
+        std::fs::write(dir.join("repos"), "not a directory").unwrap();
+        let declared = KiwiBackend::new().declare(&request).unwrap();
+        assert!(
+            !declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "repos file disables summaries: {:?}",
+            declared.outputs
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -367,7 +367,9 @@ mismatch gains the stock fake entry, dated from
 `SOURCE_DATE_EPOCH` when the request carries one. A
 Debian-format `.changes` beside the recipe generates
 `debian/changelog` when no overlay or extra file carries
-one; a
+one, the file chosen among several beside the recipe by
+stock `changelog2spec` selection (recipe stem, then its
+stripped forms, then the shortest name); a
 SUSE-format `.changes` generates nothing, as stock's
 converter refuses the debian target and the build proceeds
 with the overlay or archive changelog. The generated

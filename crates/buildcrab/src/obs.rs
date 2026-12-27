@@ -55,6 +55,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use buildcrab_backends::deb::select_changes_file;
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig_for_arch;
 use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
 use buildcrab_core::backend::{InputSource, Registry, validate_backend_init};
@@ -5969,10 +5970,10 @@ fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
 
 /// The converted `.changes` text for an rpm recipe under
 /// `--changelog`, or `None` when no `.changes` sits beside the
-/// recipe. Selection is exact-stem first (`demo.spec` ->
-/// `demo.changes`), then a single `.changes` in the recipe
-/// directory; several non-exact candidates refuse as ambiguous
-/// instead of guessing. The distro macros decide the stock
+/// recipe. Selection is stock `changelog2spec` selection
+/// among the `.changes` files in the recipe directory: the
+/// recipe stem, then its stripped forms, then the shortest
+/// name. The distro macros decide the stock
 /// email-only heading form (SLE: nonzero `suse_version`,
 /// no nonzero `is_opensuse`, no `fullname_in_changelog`); a
 /// `changelogfulltimestamps` buildflag refuses naming it, as
@@ -6002,67 +6003,45 @@ fn changelog_from_changes(
         .strip_suffix(".src.rpm")
         .or_else(|| file_name.strip_suffix(".spec"))
         .unwrap_or(&file_name);
-    let exact = recipe_dir.join(format!("{stem}.changes"));
-    if exact.exists() && !exact.is_file() {
-        return Err(format!(
-            "{} is not a regular file; refusing",
-            exact
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ));
-    }
-    let changes_path = if exact.is_file() {
-        exact
-    } else {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        let entries = fs::read_dir(&recipe_dir)
-            .map_err(|error| format!("cannot read {}: {error}", recipe_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(".changes"))
-            {
-                // A non-file candidate refuses like the exact
-                // stem does, instead of being silently excluded
-                // into the no-.changes warning.
-                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                    return Err(format!(
-                        "{} is not a regular file; refusing",
-                        entry.file_name().to_string_lossy()
-                    ));
-                }
-                candidates.push(entry.path());
-            }
+    let mut candidates: Vec<String> = Vec::new();
+    let entries = fs::read_dir(&recipe_dir)
+        .map_err(|error| format!("cannot read {}: {error}", recipe_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
+        // A non-UTF-8 `.changes` candidate refuses like the
+        // deb form's: filtering it out would select a
+        // different file than the sources carry.
+        if entry.file_name().to_str().is_none()
+            && entry.file_name().to_string_lossy().ends_with(".changes")
+        {
+            return Err(format!(
+                "{} is not modelled; .changes names are UTF-8; refusing",
+                entry.file_name().to_string_lossy()
+            ));
         }
-        candidates.sort();
-        match candidates.as_slice() {
-            [] => {
-                warnings.push(format!(
-                    "WARNING: --changelog given but no .changes file beside {}; building without a stamped changelog",
-                    recipe.file_name
-                ));
-                return Ok(None);
-            }
-            [one] => one.clone(),
-            many => {
+        if let Some(name) = entry.file_name().to_str()
+            && name.ends_with(".changes")
+        {
+            // A non-file candidate refuses instead of being
+            // silently excluded from selection into the
+            // no-.changes warning or a different file.
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 return Err(format!(
-                    "ambiguous .changes for {}: {}; refusing instead of guessing",
-                    recipe.file_name,
-                    many.iter()
-                        .map(|path| {
-                            path.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "{} is not a regular file; refusing",
+                    entry.file_name().to_string_lossy()
                 ));
             }
+            candidates.push(name.to_owned());
         }
+    }
+    let Some(chosen) = select_changes_file(stem, &candidates) else {
+        warnings.push(format!(
+            "WARNING: --changelog given but no .changes file beside {}; building without a stamped changelog",
+            recipe.file_name
+        ));
+        return Ok(None);
     };
+    let changes_path = recipe_dir.join(chosen);
     let text = fs::read_to_string(&changes_path).map_err(|error| {
         format!(
             "cannot read .changes {} as UTF-8 text: {error}; refusing",
@@ -6274,8 +6253,8 @@ fn build_request(
     // the request changelog field plus the required capability,
     // so a backend that does not declare it refuses at init
     // naming it. No `.changes` beside the recipe is the stock
-    // no-changelog build, logged as a warning; a malformed or
-    // ambiguous `.changes` refuses here, before the root is
+    // no-changelog build, logged as a warning; a malformed
+    // `.changes` refuses here, before the root is
     // adopted, laid out, or marked.
     let mut warnings: Vec<String> = Vec::new();
     let mut changelog_text: Option<(String, u64, String)> = None;
@@ -9218,6 +9197,48 @@ mod tests {
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("capability"), "{log}");
+        assert!(log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_selects_among_changes_files() {
+        // Several `.changes` files beside the spec (the
+        // flavour shape stock selection exists for): the
+        // recipe stem selects `demo.changes`, the other
+        // flavour's malformed file is not read, and init
+        // proceeds to the unclaimed refusal instead of an
+        // ambiguous-`.changes` refusal before adoption.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            recipe.with_file_name("demo.changes"),
+            "-------------------------------------------------------------------\n\
+             Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- fix thing\n",
+        )
+        .unwrap();
+        fs::write(
+            recipe.with_file_name("demo-bar.changes"),
+            "not a changelog\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("ambiguous"), "{log}");
         assert!(log.contains("does not claim"), "{log}");
     }
 

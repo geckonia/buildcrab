@@ -1,0 +1,130 @@
+{{- if .Values.job.enabled }}
+{{- if not .Values.job.args }}
+{{- fail "job.args is required when job.enabled is true: name the engine argv for this build" }}
+{{- end }}
+{{- if and (not .Values.image.tag) (not (contains "@" .Values.image.repository)) }}
+{{- fail "image.tag is required when job.enabled is true: no published worker image is claimed, set the tag of the image built from deploy/Containerfile.worker" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ default (printf "%s-build" (include "buildcrab-worker.fullname" .)) .Values.job.name }}
+  labels:
+    {{- include "buildcrab-worker.labels" . | nindent 4 }}
+spec:
+  completions: 1
+  parallelism: 1
+  # A failed build is a verdict, not a retry: the caller
+  # reads the exit status and decides.
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.job.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.job.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "buildcrab-worker.selectorLabels" . | nindent 8 }}
+        {{- with .Values.job.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.job.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "buildcrab-worker.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.job.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.job.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.job.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        # The binary runs as root inside the Pod: RootExecutor
+        # mounts proc/sys/dev into the build root, chroots
+        # build steps, chowns the handed-over trees, and drops
+        # to the build user per step.
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile:
+          type: {{ .Values.security.seccompProfileType }}
+      containers:
+        - name: buildcrab
+          image: {{ include "buildcrab-worker.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- toYaml .Values.job.args | nindent 12 }}
+          workingDir: /work
+          env:
+            - name: BUILD_ROOT
+              value: /work/build-root
+            - name: HOME
+              value: /work
+            - name: TMPDIR
+              value: /tmp
+            {{- with .Values.job.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.job.resources | nindent 12 }}
+          securityContext:
+            privileged: false
+            # Identity drops, setuid helpers inside the build
+            # root, and scriptlets need privilege transitions;
+            # the capability set below is the bound, not
+            # privileged mode.
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                # Mount proc/sys/dev and bind device nodes in
+                # the step mount namespace.
+                - SYS_ADMIN
+                # Chroot build steps into the prepared root.
+                - SYS_CHROOT
+                # Drop to the build user and group per step.
+                - SETUID
+                - SETGID
+                # Hand build trees to the build user.
+                - CHOWN
+                - DAC_OVERRIDE
+                - FOWNER
+                # Device nodes and signalling build processes
+                # owned by the build user.
+                - MKNOD
+                - KILL
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.job.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .Values.job.workSizeLimit }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.job.tmpSizeLimit }}
+        {{- with .Values.job.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

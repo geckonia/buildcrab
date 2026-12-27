@@ -42,6 +42,7 @@ implemented set is claimed.
 | Per build | One Pod: arch node pool, resource limits, no network, ephemeral storage, Pod security context isolating untrusted source builds |
 | Engine | The binary runs as root inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return. `RootExecutor` is the deployment executor; the per-step container executor is a library and test shape only and carries no deployment claim |
 | Local builds | podman/docker under geectl; same engine, no cluster |
+| Worker fleet manifests | `deploy/helm/buildcrab-worker` chart (fleet plumbing plus per-build Job template) and `deploy/Containerfile.worker` rpm worker image; OBS services and dispatch stay OBS-owned |
 | Docker/podman recipes | podman/docker build delegated, nested where the recipe requires it |
 
 Kubernetes non-goals — mapped, not magicked:

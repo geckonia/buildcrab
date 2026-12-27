@@ -1,0 +1,23 @@
+buildcrab worker fleet plumbing is installed in namespace {{ .Release.Namespace }}.
+
+A Helm release installs the fleet plumbing only: service
+account (no token, no RBAC), deny-all network policy for
+worker Pods, and the optional resource quota. Builds are
+one Job per build, created by the dispatcher from the Job
+template shape in this chart; the engine never fetches, so
+sources, dependencies, and the request reach the Pod on a
+volume the caller mounts.
+
+Manual one-off build Job:
+
+  helm upgrade --install {{ .Release.Name }} <chart> \
+    --namespace {{ .Release.Namespace }} \
+    --set job.enabled=true \
+    --set image.tag=<worker image tag> \
+    --set-json 'job.args=["run","/work/request.json","/work/verdict.json"]'
+
+Worker Pods run as root with mount/chroot/setuid
+capabilities in a dedicated namespace. Label that namespace
+for the privileged Pod Security Standard; the namespace,
+deny-all network policy, and absent service-account token
+are the isolation boundary.

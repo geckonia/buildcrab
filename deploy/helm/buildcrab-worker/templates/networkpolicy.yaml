@@ -1,0 +1,19 @@
+{{- if .Values.networkPolicy.create }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "buildcrab-worker.fullname" . }}-deny-all
+  labels:
+    {{- include "buildcrab-worker.labels" . | nindent 4 }}
+spec:
+  # Every worker Pod in the namespace, including Jobs a
+  # dispatcher creates from the template shape: the selector
+  # is the component label alone, not the release instance.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: buildcrab-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  # No ingress or egress rules: all traffic is denied.
+{{- end }}

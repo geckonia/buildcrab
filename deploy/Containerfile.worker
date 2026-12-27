@@ -1,0 +1,40 @@
+# Worker image for the per-build Pod: the buildcrab binary
+# running as root with RootExecutor, plus the host-side tools
+# the rpm backend invokes outside the prepared root (rpm
+# --root install steps, archive extraction). Recipe tools
+# such as rpmbuild live inside the prepared root, installed
+# from the resolved dependency set; they are not image
+# content. Other backends invoke their own host install
+# tools and need an image carrying them: the chart takes the
+# image per deployment, this file is the rpm worker shape.
+#
+# Bases are the smallest openSUSE images that fit each stage:
+# Tumbleweed builds and assembles the runtime rootfs, the
+# shipped image is BCI Micro with that rootfs copied in.
+
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
+RUN zypper --non-interactive install --no-recommends rust cargo gcc \
+    && zypper clean --all
+WORKDIR /src
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+RUN cargo build --release --locked --bin buildcrab
+
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS rootfs
+RUN mkdir -p /rootfs \
+    && zypper --non-interactive --gpg-auto-import-keys \
+        --installroot /rootfs --reposd-dir /etc/zypp/repos.d \
+        install --no-recommends rpm tar gzip xz bzip2 zstd cpio \
+    && zypper --non-interactive --installroot /rootfs \
+        --reposd-dir /etc/zypp/repos.d clean --all \
+    && rm -rf /rootfs/var/cache/zypp /rootfs/var/log/*
+
+FROM registry.opensuse.org/opensuse/bci/bci-micro:latest
+COPY --from=rootfs /rootfs/ /
+COPY --from=builder /src/target/release/buildcrab /usr/local/bin/buildcrab
+RUN mkdir -p /work
+USER 0:0
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/buildcrab"]

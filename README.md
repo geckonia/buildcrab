@@ -18,7 +18,8 @@ Target deployment: Helm-deployed OBS services, Kubernetes worker fleet
 ephemeral storage), the binary running as root inside the Pod with
 `RootExecutor` as the deployment executor; the per-step container
 executor is a library and test shape only. Local builds run the same
-engine under podman/docker via geectl.
+engine under podman/docker via geectl. The worker-fleet chart and
+worker image live in [`deploy/`](deploy/README.md).
 
 Recipe formats are pluggable backends behind a core trait/registry
 (no rpm assumptions in core): rpm/spec, flatpak, kiwi, docker/podman,

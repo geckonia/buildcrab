@@ -26,6 +26,7 @@ jobs:
           persist-credentials: false
       - run: bash scripts/bump-version-stale-check-test.sh
       - run: bash scripts/e2e-live-test.sh
+      - run: bash scripts/deploy-chart-test.sh
       # The bench leg runs here, on the runner and cache the
       # clippy --all-targets leg already warmed: benchmarks
       # compile in CI, and absolute timings on shared runners

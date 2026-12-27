@@ -1,0 +1,7 @@
+apiVersion: v2
+name: buildcrab-worker
+description: Kubernetes worker fleet for buildcrab per-build Pods
+type: application
+version: 0.1.0
+# Chart version is the chart's own, independent of the
+# binary release version.

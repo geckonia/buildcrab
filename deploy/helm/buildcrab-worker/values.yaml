@@ -1,0 +1,87 @@
+# Worker image. No published worker image is claimed by this
+# chart: build deploy/Containerfile.worker, push it to a
+# registry the cluster can pull, and set the tag (or digest
+# form repository@sha256:... with an empty tag) here.
+image:
+  repository: ghcr.io/geckonia/buildcrab-worker
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+
+# Deny all ingress and egress for Pods labelled
+# app.kubernetes.io/component=buildcrab-worker in the release
+# namespace. Builds run with no network; dependency solving,
+# fetching, and source transport are caller-side, before the
+# Pod starts.
+networkPolicy:
+  create: true
+
+# Optional fleet-wide cap for the release namespace. Off by
+# default: capacity is a deployment decision, and per-build
+# limits live on the Job template below.
+quota:
+  enabled: false
+  hard: {}
+
+# One Job per build. A Helm release installs the fleet
+# plumbing (service account, network policy, optional quota);
+# the dispatcher creates one Job per build from this template
+# shape. Enabling the Job in a release renders a single build
+# Job, which is the template proof and a manual one-off path.
+job:
+  enabled: false
+  # Job name. Empty derives one from the release name; a
+  # dispatcher sets a unique name per build.
+  name: ""
+  # Engine argv, required when the Job is enabled. Either the
+  # JSON surface, for example:
+  #   args: ["run", "/work/request.json", "/work/verdict.json"]
+  # or the OBS-compat surface (obs-build argv, no subcommand).
+  # Sources, dependencies, and the request must already be on
+  # a volume the Pod mounts; the engine never fetches.
+  args: []
+  env: []
+  # Arch node pool selection, for example:
+  #   nodeSelector:
+  #     kubernetes.io/arch: amd64
+  #     buildcrab.geckonia.dev/pool: x86_64
+  # Pair with tolerations for tainted build pools.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+      ephemeral-storage: 20Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+      ephemeral-storage: 40Gi
+  # Ephemeral work volume holding the build root and, on the
+  # JSON surface, the request and verdict. Sized inside the
+  # ephemeral-storage limit above.
+  workSizeLimit: 40Gi
+  tmpSizeLimit: 2Gi
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 3600
+  podLabels: {}
+  podAnnotations: {}
+  extraVolumes: []
+  extraVolumeMounts: []
+
+security:
+  # The engine mounts proc/sys/dev into the build root,
+  # chroots build steps, and drops to the build user; the
+  # flatpak backend additionally creates user namespaces for
+  # bubblewrap. The default seccomp profile denies parts of
+  # that surface, so the worker Pod runs Unconfined and the
+  # namespace is the isolation boundary: dedicated namespace,
+  # deny-all network policy, no service-account token, no
+  # host namespaces. Set RuntimeDefault only for a fleet that
+  # proves its backends under it.
+  seccompProfileType: Unconfined

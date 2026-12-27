@@ -1,0 +1,14 @@
+{{- if .Values.quota.enabled }}
+{{- if not .Values.quota.hard }}
+{{- fail "quota.hard is required when quota.enabled is true" }}
+{{- end }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "buildcrab-worker.fullname" . }}
+  labels:
+    {{- include "buildcrab-worker.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.quota.hard | nindent 4 }}
+{{- end }}

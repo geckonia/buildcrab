@@ -477,7 +477,8 @@ install_line=$(grep -n 'install -D -m 0755 "$2" "$3"' \
     || fail_test "worker-entry shim install is not in the unbound branch"
 
 # The call-flatpak-builder helper is a flatpak-only
-# startup prerequisite: rpm/deb/arch/apk install nothing
+# startup prerequisite: rpm/deb/arch/apk/kiwi/preinstallimage
+# install nothing
 # (a missing helper cannot abort those workers), the
 # flatpak leg installs and binds, a failing install
 # fails that leg, and an unknown backend refuses.
@@ -493,7 +494,7 @@ flatpak_calls="$tmp/call-flatpak-calls"
 install() { echo "install $*" >> "$flatpak_calls"; }
 # shellcheck disable=SC2329 # invoked by the extracted shim installer
 mount() { echo "mount $*" >> "$flatpak_calls"; }
-for backend in rpm deb arch apk; do
+for backend in rpm deb arch apk kiwi preinstallimage; do
     install_call_flatpak_builder_shim "$backend" \
         "$tmp/missing-call-flatpak-builder" "$tmp/stock-copy" \
         "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1 \

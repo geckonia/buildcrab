@@ -61,16 +61,26 @@ One engine, two caller surfaces:
   narrowed to exactly one
   `32bit` or `64bit` target — generates the baselibs package
   in the root after `rpmbuild`: the source package's library
-  payload (`.so`, `.so.*`, `.o`, `.a`, `.la`, `.pc` under
-  the target's library directories) at the same paths, a
-  `%ghost` symlink kept as a ghost symlink with its recorded
-  target, pkgconfig `.pc` files carried as stock's global
-  filter carries them, and
-  auto-requires/provides with an ldconfig scriptlet pair.
-  Changelog, file-flag/capability metadata, explicit
+  payload as stock's global filter carries it (`.so`,
+  `.so.*`, `.o`, `.a`, `.la`, `.pc` under any
+  lib/lib64/libilp32 directory, minus the target type's
+  exclusion) at the same paths, `*bin*-config` scripts
+  relocated to `/usr/lib/baselibs-<targettype>/bin`
+  (kde-config excluded, a relocated-name collision
+  refusing instead of stock's silent overwrite), parent
+  directories `%dir` 0755 root except filesystem-owned
+  ones, a `%ghost` symlink kept as a ghost symlink with
+  its recorded target, and auto-requires/provides with an
+  ldconfig scriptlet pair. Prefixed bare naming
+  (`targettype 32bit demo`) generates here although stock
+  `mkbaselibs` silently drops it — its package collection
+  never picks that form up — a deliberate divergence from
+  a stock silent drop, not parity. Changelog,
+  file-flag/capability metadata, explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package
-  with no library payload fails the generation step.
+  with no library or relocated-config payload fails the
+  generation step.
   Naming outside the modelled core (unnarrowed naming
   matching several targets, debuginfo/debugsource
   variants or debuginfo generation, noarch or conditional

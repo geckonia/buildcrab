@@ -76,7 +76,12 @@ for regenerated artifacts zero, and a stamped changelog
 fake entry (header stamp and trailer date) normalizes
 in the .deb payload/md5sums, source tarball, .diff.gz,
 and .changes Changes evidence. Everything else in that
-evidence compares exact.
+evidence compares exact. The deb recipe identity is
+exact too: the synthetic <package>_1.0.dsc, or the
+pinned real-tier versioned .dsc name (netbase_6.5.dsc,
+hostname_3.25.dsc) in the log stage/building markers
+and the _statistics info file; any other versioned
+.dsc name is another recipe and diffs per arm.
 The incarnation itself is pinned per arm: every stamped
 artifact in an arm shares one incarnation and it must
 agree with the _buildenv release/bcnt/versrel the
@@ -520,6 +525,27 @@ BACKEND_RECIPES = {
     backend: descriptor["recipe"]
     for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
+# The pinned real-tier deb recipes (corpus.sh
+# backend_recipe): a real .dsc name carries the pinned
+# upstream version, not the synthetic 1.0. The exact
+# names are the modelled identity, drift-checked
+# against corpus.sh in test-shims.sh; any other
+# versioned .dsc name for these packages, or the
+# synthetic spelling, is another recipe and diffs.
+DEB_REAL_RECIPES = {
+    "netbase": "netbase_6.5.dsc",
+    "hostname": "hostname_3.25.dsc",
+}
+
+
+def recipe_name(backend, package):
+    """The modelled recipe file name for a package."""
+    base = source_package(package)
+    if backend == "deb" and base in DEB_REAL_RECIPES:
+        return DEB_REAL_RECIPES[base]
+    return BACKEND_RECIPES[backend].format(package=base)
+
+
 BACKEND_BUILDTYPES = {
     backend: descriptor["buildtype"]
     for backend, descriptor in BACKEND_DESCRIPTORS.items()
@@ -2025,9 +2051,7 @@ def statistics_shape(snap, package, arch=EXPECTED_ARCH, backend="rpm"):
                 r"[A-Za-z0-9][A-Za-z0-9:._/@+-]*", text
             ))
         if element.tag == "file":
-            return text == BACKEND_RECIPES[backend].format(
-                package=source_package(package)
-            )
+            return text == recipe_name(backend, package)
         if element.tag == "buildtype":
             return text == BACKEND_BUILDTYPES[backend]
         if element.tag in ("readytime", "starttime", "endtime"):
@@ -5043,8 +5067,7 @@ def format_log_markers(text, package, backend):
     Finished making, flatpak Exporting); a completion line
     naming another package is shaped garbage, not a stage.
     """
-    recipe = BACKEND_RECIPES[backend].format(
-        package=source_package(package))
+    recipe = recipe_name(backend, package)
     markers = []
     problems = []
     for raw in text.splitlines():

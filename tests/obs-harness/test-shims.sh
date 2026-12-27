@@ -6218,8 +6218,10 @@ rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies
 # drift-check against backend_project/backend_aux_project,
-# and provision-fixture.sh carries no aux literal of its own.
-python3 - "$HARNESS_DIR" <<'DRIFTEOF' || fail_test "comparator project tables drifted from corpus.sh"
+# its recipe_name (including the pinned real-tier deb
+# .dsc names) drift-checks against backend_recipe, and
+# provision-fixture.sh carries no aux literal of its own.
+python3 - "$HARNESS_DIR" <<'DRIFTEOF' || fail_test "comparator project/recipe tables drifted from corpus.sh"
 import importlib.util
 import pathlib
 import subprocess
@@ -6263,6 +6265,34 @@ assert "bytes > 16777216" in provision
 assert 'validate_config_file "$aux_conf"' in provision
 assert "aux_packages_state" in provision
 assert "grep -c 'code=" not in provision
+# The real-tier deb set is corpus.sh's own tier table:
+# a real deb package added there without a modelled
+# pinned recipe here fails this drift check instead
+# of silently expecting the synthetic name.
+real_deb = subprocess.run(
+    ["bash", "-c",
+     '. "$1/corpus.sh"; tier_packages deb real && '
+     'printf "%s\n" "${PACKAGES[@]}"',
+     "drift", str(harness)],
+    capture_output=True, text=True, check=True,
+).stdout.split()
+assert set(real_deb) == set(compare.DEB_REAL_RECIPES), real_deb
+for backend, package in (
+        ("rpm", "buildcrab-hello"),
+        ("deb", "buildcrab-hello"),
+        ("arch", "buildcrab-hello"),
+        ("flatpak", "buildcrab-hello"),
+        ("apk", "buildcrab-hello"),
+        ("kiwi", "buildcrab-hello")) + tuple(
+        ("deb", package) for package in real_deb):
+    out = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; backend_recipe "$2" "$3"',
+         "drift", str(harness), backend, package],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == compare.recipe_name(backend, package), \
+        (backend, package, out)
 workflow = (
     harness / "../../.github/workflows/obs-harness.yml"
 ).read_text()

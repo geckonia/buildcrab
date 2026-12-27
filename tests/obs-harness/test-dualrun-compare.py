@@ -4973,6 +4973,117 @@ def add_apk_waived(engine):
         "".join(f"{name}\t{rows[name]}\n" for name in names))
 
 
+# Real-tier deb: the pinned versioned .dsc recipe name
+# (netbase_6.5.dsc, hostname_3.25.dsc) is the modelled
+# identity in the log stage/building markers and the
+# _statistics info file, so a clean real-deb dual-run
+# compares clean. Any other version, the synthetic
+# 1.0 spelling, or another package's .dsc diffs per
+# arm even when both arms agree on it.
+assert compare_mod.recipe_name("deb", "netbase") == \
+    "netbase_6.5.dsc"
+assert compare_mod.recipe_name("deb", "hostname") == \
+    "hostname_3.25.dsc"
+assert compare_mod.recipe_name("deb", "buildcrab-hello") == \
+    "buildcrab-hello_1.0.dsc"
+assert compare_mod.recipe_name("rpm", "cowsay") == "cowsay.spec"
+
+
+def write_real_deb_snapshot(root, package, version, arch,
+                            recipe=None, statistics_recipe=None):
+    recipe = recipe or f"{package}_{version}.dsc"
+    binary = f"{package}_{version}_{arch}.deb"
+    buildenv = BUILDENV.replace(
+        "buildcrab:stage2", "buildcrab:stage2-deb").replace(
+        'arch="x86_64"', 'arch="amd64"')
+    statistics = (
+        "<buildstatistics><times><total>"
+        '<time unit="s">6</time></total></times>'
+        "<info><workerid>w1</workerid><hostarch>x86_64</hostarch>"
+        f"<file>{statistics_recipe or recipe}</file>"
+        "<buildtype>dsc</buildtype>"
+        "</info></buildstatistics>\n"
+    )
+    snap = write_snapshot(
+        root,
+        result=result(package=package),
+        binaries=["_buildenv", "_statistics", binary],
+        buildenv=buildenv,
+        statistics=statistics,
+        log=(
+            f'[    0s] started "build {recipe}" at now\n'
+            f"[    1s] ----- building {recipe} (user abuild)\n"
+            f"[    5s] dpkg-deb: building package '{package}' "
+            f"in '../{binary}'.\n"
+            f'[    6s] finished "build {recipe}" at now\n'
+        ),
+    )
+    evidence = snap / "deb"
+    evidence.mkdir()
+    (evidence / f"{binary}.meta").write_text(frame_deb(
+        f"Package: {package}\nVersion: {version}\n"
+        f"Architecture: {arch}\nInstalled-Size: 9\n"
+        "Description: corpus\n"))
+    (evidence / f"{binary}.payload").write_text(
+        f"/usr/share/doc/{package} d 0 0755 -\n"
+        f"/usr/share/doc/{package}/README f 24 0644 "
+        + "a" * 64 + "\n")
+    return snap
+
+
+real_deb_tmp = Path(tempfile.mkdtemp())
+try:
+    for package, version, arch in (
+            ("netbase", "6.5", "all"),
+            ("hostname", "3.25", "amd64")):
+        stock = write_real_deb_snapshot(
+            real_deb_tmp / f"{package}-stock",
+            package, version, arch)
+        engine = write_real_deb_snapshot(
+            real_deb_tmp / f"{package}-engine",
+            package, version, arch)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="deb")
+        assert not diffs, (package, diffs)
+    # A wrong version agreed by both arms, and the
+    # synthetic spelling, are another recipe: shaped
+    # garbage, never parity.
+    for label, recipe in (
+            ("wrong-version", "netbase_6.6.dsc"),
+            ("synthetic", "netbase_1.0.dsc")):
+        stock = write_real_deb_snapshot(
+            real_deb_tmp / f"{label}-stock",
+            "netbase", "6.5", "all", recipe=recipe)
+        engine = write_real_deb_snapshot(
+            real_deb_tmp / f"{label}-engine",
+            "netbase", "6.5", "all", recipe=recipe)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="deb")
+        assert any("another recipe" in d for d in diffs), \
+            (label, diffs)
+        assert any("_statistics" in d for d in diffs), \
+            (label, diffs)
+    # Cross-arm divergence in one surface only: the
+    # _statistics file naming another package's .dsc,
+    # and the log naming it, each diff by name.
+    stock = write_real_deb_snapshot(
+        real_deb_tmp / "diverge-stock", "netbase", "6.5", "all")
+    engine = write_real_deb_snapshot(
+        real_deb_tmp / "diverge-statistics", "netbase", "6.5",
+        "all", statistics_recipe="hostname_3.25.dsc")
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="deb")
+    assert any("_statistics" in d for d in diffs), diffs
+    engine = write_real_deb_snapshot(
+        real_deb_tmp / "diverge-log", "netbase", "6.5", "all",
+        recipe="hostname_3.25.dsc",
+        statistics_recipe="netbase_6.5.dsc")
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="deb")
+    assert any("another recipe" in d for d in diffs), diffs
+finally:
+    shutil.rmtree(real_deb_tmp, ignore_errors=True)
+
 # Kiwi prep leg: no modelled artifact format, so the
 # image binary compares by content digest; identical
 # arms compare clean, a differing image or a

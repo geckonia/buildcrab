@@ -575,4 +575,38 @@ mod tests {
         assert!(plan.unresolved().is_empty());
         assert!(plan.entries.iter().all(|entry| !entry.unresolved()));
     }
+
+    #[test]
+    fn sle_and_slfo_identities_stage_as_data() {
+        // Distro identity is request data: the staging plan
+        // and arch paths are the same shape for every
+        // identity, with no distro-name branch.
+        let summary = parse_spec("Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        for (distro, release) in [("SUSE:SLE-15", Some("SP7")), ("SUSE:SLFO", None)] {
+            let mut config = buildcrab_core::contract::DistroConfig::new(distro).unwrap();
+            if let Some(release) = release {
+                config = config.with_release(release).unwrap();
+            }
+            let request = BuildRequest::new(
+                None,
+                "demo.spec",
+                "sources",
+                "x86_64",
+                config,
+                buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+            )
+            .unwrap();
+            let plan = staging_plan(&RpmConfig::default(), &request, &summary).unwrap();
+            assert_eq!(
+                plan.entries[0].destination.as_deref(),
+                Some(Path::new("topdir/SPECS/demo.spec")),
+                "{distro}"
+            );
+            assert_eq!(
+                plan.layout.rpms_for_arch(request.arch()).unwrap(),
+                PathBuf::from("topdir/RPMS/x86_64"),
+                "{distro}"
+            );
+        }
+    }
 }

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<image name="buildcrab-extra" schemaversion="7.4">
+  <description type="system">
+    <author>buildcrab corpus</author>
+    <contact>buildcrab@example.invalid</contact>
+    <specification>buildcrab kiwi corpus extra image</specification>
+  </description>
+  <preferences>
+    <version>1.0.0</version>
+    <packagemanager>zypper</packagemanager>
+    <type image="iso" filesystem="ext4"/>
+    <type image="oem" filesystem="ext4" primary="true"/>
+  </preferences>
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+  <packages type="image">
+    <package name="bash"/>
+    <package name="coreutils"/>
+  </packages>
+  <packages type="oem">
+    <package name="grub2"/>
+  </packages>
+  <packages type="iso">
+    <package name="isolinux"/>
+  </packages>
+  <packages type="delete">
+    <package name="vim"/>
+  </packages>
+  <packages type="uninstall">
+    <package name="emacs"/>
+  </packages>
+</image>

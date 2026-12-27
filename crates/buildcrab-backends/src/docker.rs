@@ -12,11 +12,17 @@
 //! archive whose manifest tag is not the `FROM` reference
 //! fails the build instead of pulling or silently
 //! building on another base; the archive architecture
-//! is judged the same way by the pinned `--platform`. The plan also writes the
-//! `container.containerinfo` sidecar (name, version,
-//! release, tags, file) from the `#!BuildName:` /
-//! `#!BuildVersion:` / `#!BuildRelease:` / `#!BuildTag:`
-//! directives beside `container.tar`.
+//! is judged the same way by the pinned `--platform`.
+//! Artifacts carry the stock stem (`docker_containerinfo::
+//! stock_file_stem`): `<stem>.tar` beside a
+//! `<stem>.containerinfo` sidecar rendered in stock
+//! shape from `#!BuildName:` / `#!BuildVersion:` /
+//! `#!Milestone:` / `#!BuildTag:` plus the scheduler
+//! release and metadata buildtime/disturl. Tag
+//! `<VERSION>`/`<RELEASE>` placeholders expand as stock
+//! expands them (BuildVersion; scheduler release, else
+//! `#!BuildRelease:`), and an unexpandable placeholder
+//! refuses instead of shipping literal.
 //!
 //! Refused by name instead of approximated: multi-stage
 //! recipes and `COPY --from=`, a digest or
@@ -24,9 +30,16 @@
 //! placeholder expansion in `FROM`/tags, remote assets
 //! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
 //! repositories (`#!UseOBSRepositories:` and
-//! package-manager `RUN` reaching them), and every other
-//! `#!` directive. Containerinfo repos/SBOM/disturl
-//! fields stay unmodelled. `Dockerfile.<flavor>` recipes
+//! package-manager `RUN` reaching them, `obs_pkg_mgr`
+//! included), and every other `#!` directive, SBOM
+//! directives included: no SBOM format request field
+//! exists, so none is generated or silently dropped,
+//! and containerinfo repos/base-registry fields stay
+//! empty because the shapes filling them refuse above.
+//! The disturl image label stock appends is not
+//! modelled; the sidecar field is. The stock
+//! `.packages`/`.basepackages` sidecars are not
+//! generated. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
 //! request variant at init. No entry is claimed: a claim
 //! requires a clean dual-run corpus leg against stock
@@ -46,6 +59,9 @@ use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
+use super::docker_containerinfo::{
+    ContainerInfo, normalize_tag, stock_file_stem, version_from_tags,
+};
 use super::{
     IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
     staged_recipe_dir, validate_image_init, validate_image_plan, workdir,
@@ -66,7 +82,7 @@ struct DockerRecipe {
     base: Option<BaseImage>,
     name: Option<String>,
     version: Option<String>,
-    release: Option<String>,
+    milestone: Option<String>,
 }
 
 /// One modelled base image: the `FROM` reference split
@@ -204,12 +220,13 @@ fn validate_directive_value(directive: &str, value: &str) -> Result<String, Back
     }
 }
 
-fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
+fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRecipe, BackendError> {
     let mut tags = Vec::new();
     let mut base: Option<Option<BaseImage>> = None;
     let mut name = None;
     let mut version = None;
     let mut release = None;
+    let mut milestone = None;
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -224,16 +241,18 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
             };
             match key {
                 "BuildTag" => {
-                    validate_tag(value)?;
+                    // Placeholders expand after the scan:
+                    // directives may follow the tag line.
                     if !tags.iter().any(|seen: &String| seen == value) {
                         tags.push(value.to_owned());
                     }
                 }
-                "BuildName" | "BuildVersion" | "BuildRelease" => {
+                "BuildName" | "BuildVersion" | "BuildRelease" | "Milestone" => {
                     let slot = match key {
                         "BuildName" => &mut name,
                         "BuildVersion" => &mut version,
-                        _ => &mut release,
+                        "BuildRelease" => &mut release,
+                        _ => &mut milestone,
                     };
                     if slot
                         .replace(validate_directive_value(key, value)?)
@@ -365,7 +384,15 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
                 }
                 let lower = rest.to_ascii_lowercase();
                 for manager in [
-                    "zypper", "apt-get", "apt ", "dnf", "microdnf", "tdnf", "yum", "apk add",
+                    "zypper",
+                    "apt-get",
+                    "apt ",
+                    "dnf",
+                    "microdnf",
+                    "tdnf",
+                    "yum",
+                    "apk add",
+                    "obs_pkg_mgr",
                 ] {
                     if lower.contains(manager) {
                         return Err(unsupported(
@@ -394,12 +421,45 @@ fn parse_docker(text: &str) -> Result<DockerRecipe, BackendError> {
             "docker recipe carries no #!BuildTag: build tag; refusing".into(),
         ));
     }
+    // Stock placeholder expansion in build tags:
+    // <VERSION> from #!BuildVersion:, <RELEASE> from the
+    // scheduler release, else #!BuildRelease:. A
+    // placeholder with nothing to expand from refuses
+    // instead of reaching podman literal.
+    let mut expanded: Vec<String> = Vec::new();
+    for tag in tags {
+        let mut tag = tag;
+        if tag.contains("<VERSION>") {
+            let Some(version) = &version else {
+                return Err(unsupported(
+                    "docker #!BuildTag: <VERSION> placeholder has no \
+                     #!BuildVersion: to expand from; refusing"
+                        .into(),
+                ));
+            };
+            tag = tag.replace("<VERSION>", version);
+        }
+        if tag.contains("<RELEASE>") {
+            let Some(release) = scheduler_release.or(release.as_deref()) else {
+                return Err(unsupported(
+                    "docker #!BuildTag: <RELEASE> placeholder has no scheduler \
+                     release or #!BuildRelease: to expand from; refusing"
+                        .into(),
+                ));
+            };
+            tag = tag.replace("<RELEASE>", release);
+        }
+        validate_tag(&tag)?;
+        if !expanded.contains(&tag) {
+            expanded.push(tag);
+        }
+    }
     Ok(DockerRecipe {
-        tags,
+        tags: expanded,
         base,
         name,
         version,
-        release,
+        milestone,
     })
 }
 
@@ -437,8 +497,45 @@ fn platform(arch: &str) -> Result<&'static str, BackendError> {
     }
 }
 
-fn declaration(request: &BuildRequest, recipe: &DockerRecipe) -> Declaration {
-    Declaration {
+/// The sidecar/stem version: `#!BuildVersion:`, else
+/// the first numeric-leading build tag, as stock
+/// derives it.
+fn effective_version(recipe: &DockerRecipe) -> Option<String> {
+    recipe
+        .version
+        .clone()
+        .or_else(|| version_from_tags(&recipe.tags))
+}
+
+/// The stock artifact stem for this request: BuildName
+/// and effective version, else the first tag (retagged
+/// with version/flavour where stock does), then arch
+/// and the scheduler release. The modelled platforms
+/// are all linux, so no OS suffix rides.
+fn artifact_stem(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+    flavor: Option<&str>,
+) -> Result<String, BackendError> {
+    stock_file_stem(
+        recipe.name.as_deref(),
+        effective_version(recipe).as_deref(),
+        &recipe.tags[0],
+        flavor,
+        request.arch(),
+        request.release(),
+        Some("linux"),
+    )
+    .map_err(|error| unsupported(error.to_string()))
+}
+
+fn declaration(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+    flavor: Option<&str>,
+) -> Result<Declaration, BackendError> {
+    let stem = artifact_stem(request, recipe, flavor)?;
+    Ok(Declaration {
         inputs: vec![Input {
             name: "recipe".into(),
             source: InputSource::File(request.recipe().to_owned()),
@@ -458,60 +555,55 @@ fn declaration(request: &BuildRequest, recipe: &DockerRecipe) -> Declaration {
                 name_is_placeholder: false,
             },
             Output {
-                name: "container.containerinfo".into(),
+                name: format!("{stem}.containerinfo"),
                 kind: "containerinfo".into(),
                 name_is_placeholder: false,
             },
         ],
-    }
+    })
 }
 
-/// The `container.containerinfo` sidecar contents: the
-/// modelled fields only (name, version, release, tags,
-/// file). Name falls back to the first build tag's
-/// repository and version to its tag, as stock derives
-/// them when the recipe carries no `#!BuildName:` /
-/// `#!BuildVersion:`; release rides only from
-/// `#!BuildRelease:`. Repos, SBOM, and disturl fields
-/// are not generated.
-fn containerinfo(recipe: &DockerRecipe) -> String {
-    let first = &recipe.tags[0];
-    let (tag_name, tag_version) = match first.rsplit_once(':') {
-        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
-        _ => (first.as_str(), None),
+/// The `<stem>.containerinfo` sidecar in stock shape,
+/// rendered by the shared containerinfo model: name
+/// only from `#!BuildName:` (no tag fallback), version
+/// BuildVersion or first numeric tag, release the
+/// scheduler counter (never `#!BuildRelease:`),
+/// milestone from `#!Milestone:`, tags normalised with
+/// `:latest`, buildtime from request metadata else the
+/// current time as stock stamps it, disturl from
+/// request metadata. Repos and base-registry fields
+/// stay empty: the recipe shapes filling them refuse
+/// at parse.
+fn containerinfo(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+    stem: &str,
+) -> Result<String, BackendError> {
+    let buildtime = match request.metadata().buildtime() {
+        Some(buildtime) => buildtime,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| {
+                unsupported("docker buildtime clock is before the epoch; refusing".into())
+            })?,
     };
-    let mut info = serde_json::Map::new();
-    info.insert(
-        "name".into(),
-        serde_json::Value::String(recipe.name.clone().unwrap_or_else(|| tag_name.to_owned())),
-    );
-    if let Some(version) = recipe.version.as_deref().or(tag_version) {
-        info.insert(
-            "version".into(),
-            serde_json::Value::String(version.to_owned()),
-        );
+    ContainerInfo {
+        name: recipe.name.clone(),
+        version: effective_version(recipe),
+        release: request.release().map(str::to_owned),
+        milestone: recipe.milestone.clone(),
+        tags: recipe.tags.iter().map(|tag| normalize_tag(tag)).collect(),
+        repos: Vec::new(),
+        file: Some(format!("{stem}.tar")),
+        disturl: request.metadata().disturl().map(str::to_owned),
+        buildtime,
+        base_registry_refname: None,
+        base_registry_digest: None,
+        base_registry_fatdigest: None,
     }
-    if let Some(release) = &recipe.release {
-        info.insert("release".into(), serde_json::Value::String(release.clone()));
-    }
-    info.insert(
-        "tags".into(),
-        serde_json::Value::Array(
-            recipe
-                .tags
-                .iter()
-                .map(|tag| serde_json::Value::String(tag.clone()))
-                .collect(),
-        ),
-    );
-    info.insert(
-        "file".into(),
-        serde_json::Value::String("container.tar".into()),
-    );
-    let mut rendered =
-        serde_json::to_string_pretty(&serde_json::Value::Object(info)).unwrap_or_default();
-    rendered.push('\n');
-    rendered
+    .render()
+    .map_err(|error| unsupported(error.to_string()))
 }
 
 /// The staged base-image archive, judged whole: a
@@ -610,7 +702,7 @@ impl RecipeBackend for DockerBackend {
             // dependency resolved the recipe is not read
             // at init; plan refuses a missing base.
             recipe_inside_sources(request)?;
-            let recipe = parse_docker(&read_recipe(request)?)?;
+            let recipe = parse_docker(&read_recipe(request)?, request.release())?;
             staged_base_image(request, &recipe)?;
         }
         let name = recipe_name(request)?;
@@ -629,9 +721,9 @@ impl RecipeBackend for DockerBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         recipe_inside_sources(request)?;
-        recipe_name(request)?;
-        let recipe = parse_docker(&read_recipe(request)?)?;
-        Ok(declaration(request, &recipe))
+        let name = recipe_name(request)?;
+        let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+        declaration(request, &recipe, name.strip_prefix("Dockerfile."))
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -646,7 +738,9 @@ impl RecipeBackend for DockerBackend {
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
-        let recipe = parse_docker(&read_recipe(request)?)?;
+        let recipe = parse_docker(&read_recipe(request)?, request.release())?;
+        let flavor = name.strip_prefix("Dockerfile.");
+        let stem = artifact_stem(request, &recipe, flavor)?;
         let staged_base = staged_base_image(request, &recipe)?;
         let other = request.root_layout().other().to_owned();
         let recipe_dir = staged_recipe_dir(request);
@@ -670,7 +764,7 @@ impl RecipeBackend for DockerBackend {
         )
         .with_workdir(workdir(&recipe_dir)?)
         .with_nested_userns(true);
-        let archive = other.join("container.tar");
+        let archive = other.join(format!("{stem}.tar"));
         let save_step = Step::build(
             "podman-save",
             BuildCommand::new_typed(
@@ -708,17 +802,17 @@ impl RecipeBackend for DockerBackend {
         }
         steps.push(build_step);
         steps.push(save_step);
-        let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
+        let plan = BuildPlan::new(declaration(request, &recipe, flavor)?, context.mode())
             .with_directories(vec![other.clone()])
             .with_config_files(vec![ConfigFile {
-                path: other.join("container.containerinfo"),
-                contents: containerinfo(&recipe),
+                path: other.join(format!("{stem}.containerinfo")),
+                contents: containerinfo(request, &recipe, &stem)?,
                 mode: 0o644,
             }])
             .with_build_steps(steps)
             .with_artifact_specs(vec![
-                other_artifact_spec(request, "container-image", "container.tar")?,
-                other_artifact_spec(request, "containerinfo", "container.containerinfo")?,
+                other_artifact_spec(request, "container-image", &format!("{stem}.tar"))?,
+                other_artifact_spec(request, "containerinfo", &format!("{stem}.containerinfo"))?,
             ]);
         plan.validate()?;
         Ok(plan)
@@ -990,19 +1084,30 @@ mod tests {
     }
 
     #[test]
-    fn containerinfo_sidecar_carries_name_version_release_and_tags() {
+    fn containerinfo_sidecar_carries_stock_stem_milestone_and_tags() {
         let text = "#!BuildName: example-app\n#!BuildVersion: 1.2.3\n\
-                    #!BuildRelease: 4\n#!BuildTag: example/app:1.2.3-4\n\
-                    #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n";
+                    #!BuildRelease: 4\n#!Milestone: 1\n\
+                    #!BuildTag: example/app:1.2.3-4\n\
+                    #!BuildTag: example/app\nFROM scratch\nCOPY app /app\n";
         let (_dir, request) = request_with("Dockerfile", text);
         let backend = DockerBackend::new();
+        // Scheduler release 7 wins over #!BuildRelease: 4
+        // in the sidecar, the stem, and <RELEASE>
+        // expansion, as stock judges it.
+        let request = request.with_release("7").unwrap().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_buildtime(1_700_000_000)
+                .with_disturl("obs://example.invalid/demo/example-app")
+                .unwrap(),
+        );
         let declared = backend.declare(&request).unwrap();
         assert!(
             declared
                 .outputs
                 .iter()
-                .any(|output| output.kind == "containerinfo"),
-            "containerinfo output declared"
+                .any(|output| output.name == "example-app-1.2.3.x86_64-7.containerinfo"),
+            "stem containerinfo output declared: {:?}",
+            declared.outputs
         );
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -1011,17 +1116,142 @@ mod tests {
         let info = plan
             .config_files()
             .iter()
-            .find(|file| file.path.ends_with("container.containerinfo"))
+            .find(|file| {
+                file.path
+                    .ends_with("example-app-1.2.3.x86_64-7.containerinfo")
+            })
             .expect("containerinfo config file");
+        // Byte-identical to the stock probe golden for
+        // the same recipe shape.
+        let golden =
+            include_str!("../../../tests/obs-harness/corpus/docker/probe/full.containerinfo");
+        assert_eq!(info.contents, golden);
+        // Placeholder expansion judges the same way:
+        // <VERSION> from BuildVersion, <RELEASE> from
+        // the scheduler release over #!BuildRelease:.
+        let text = "#!BuildVersion: 1.2.3\n#!BuildRelease: 4\n\
+                    #!BuildTag: example/app:<VERSION>-<RELEASE>\n\
+                    FROM scratch\nCOPY app /app\n";
+        let (_dir, request) = request_with("Dockerfile", text);
+        let request = request.with_release("7").unwrap();
+        let declared = DockerBackend::new().declare(&request).unwrap();
+        assert_eq!(declared.outputs[0].name, "example/app:1.2.3-7");
+    }
+
+    #[test]
+    fn corpus_fixtures_declare_modelled_shapes() {
+        // The dual-run corpus fixtures stay modelled
+        // shapes the backend declares, Milestone
+        // included; the harness leg and any claim wait
+        // for a clean dual-run report. Reading the
+        // fixtures here also pins the containerinfo
+        // module wiring: an orphaned module or a refused
+        // fixture directive fails this test.
+        for (fixture, text, base) in [
+            (
+                "buildcrab-hello",
+                include_str!("../../../tests/obs-harness/corpus/docker/buildcrab-hello/Dockerfile"),
+                None,
+            ),
+            (
+                "buildcrab-extra",
+                include_str!("../../../tests/obs-harness/corpus/docker/buildcrab-extra/Dockerfile"),
+                Some(("example/buildcrab-hello", "1.0")),
+            ),
+            (
+                "buildcrab-failing",
+                include_str!(
+                    "../../../tests/obs-harness/corpus/docker/buildcrab-failing/Dockerfile"
+                ),
+                None,
+            ),
+            (
+                "buildcrab-unresolvable",
+                include_str!(
+                    "../../../tests/obs-harness/corpus/docker/\
+                     buildcrab-unresolvable/Dockerfile"
+                ),
+                Some(("example/buildcrab-nonexistent", "1.0")),
+            ),
+        ] {
+            let (_dir, request) = request_with("Dockerfile", text);
+            let declared = DockerBackend::new().declare(&request).unwrap();
+            assert!(
+                declared
+                    .outputs
+                    .iter()
+                    .any(|output| output.name == format!("{fixture}-1.0.x86_64.containerinfo")),
+                "{fixture} stem output: {:?}",
+                declared.outputs
+            );
+            match base {
+                Some((name, tag)) => {
+                    assert_eq!(declared.dependencies.len(), 1, "{fixture}");
+                    assert_eq!(declared.dependencies[0].name, name, "{fixture}");
+                    assert_eq!(
+                        declared.dependencies[0].constraint.as_deref(),
+                        Some(tag),
+                        "{fixture}"
+                    );
+                }
+                None => assert!(declared.dependencies.is_empty(), "{fixture}"),
+            }
+            assert!(DockerBackend::new().claimed().is_empty());
+        }
+        // The extra fixture's Milestone reaches the
+        // sidecar through a full plan.
+        let text =
+            include_str!("../../../tests/obs-harness/corpus/docker/buildcrab-extra/Dockerfile");
+        let (_dir, request) = request_with("Dockerfile", text);
+        let dependency = buildcrab_core::contract::DependencyRef::new("example/buildcrab-hello")
+            .unwrap()
+            .with_constraint("1.0")
+            .unwrap()
+            .with_noinstall(true)
+            .with_location("hello.tar")
+            .unwrap();
+        let resolved = request.with_dependencies([dependency].into_iter().collect());
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+            .unwrap();
+        let info = plan
+            .config_files()
+            .iter()
+            .find(|file| {
+                file.path
+                    .ends_with("buildcrab-extra-1.0.x86_64.containerinfo")
+            })
+            .expect("extra containerinfo config file");
         let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
-        assert_eq!(parsed["name"], "example-app");
-        assert_eq!(parsed["version"], "1.2.3");
-        assert_eq!(parsed["release"], "4");
-        assert_eq!(parsed["file"], "container.tar");
-        assert_eq!(
-            parsed["tags"],
-            serde_json::json!(["example/app:1.2.3-4", "example/app:latest"])
-        );
+        assert_eq!(parsed["milestone"], "1");
+        assert_eq!(parsed["file"], "buildcrab-extra-1.0.x86_64.tar");
+        assert_eq!(parsed["name"], "buildcrab-extra");
+    }
+
+    #[test]
+    fn unexpandable_tag_placeholders_and_obs_pkg_mgr_refuse() {
+        for (text, needle) in [
+            (
+                "#!BuildTag: example/app:<VERSION>\nFROM scratch\n".to_owned(),
+                "<VERSION>",
+            ),
+            (
+                "#!BuildTag: example/app:<RELEASE>\nFROM scratch\n".to_owned(),
+                "<RELEASE>",
+            ),
+            (
+                format!("{RECIPE}RUN obs_pkg_mgr add_repo https://example.invalid/\n"),
+                "package-manager",
+            ),
+            (
+                format!("#!Milestone: 1\n#!Milestone: 2\n{RECIPE}"),
+                "Milestone",
+            ),
+        ] {
+            let (_dir, request) = request_with("Dockerfile", &text);
+            let error = DockerBackend::new().declare(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
     }
 
     #[test]

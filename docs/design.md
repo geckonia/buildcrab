@@ -204,11 +204,16 @@ Target supported set (not yet supported):
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
   staged noinstall archive dependency, podman build/save
-  `--pull=never`, `container.containerinfo` sidecar from
-  the build directives; multi-stage, digest/port bases,
-  remote assets, OBS repositories, and other `#!`
-  directives refuse by name; containerinfo repos/SBOM
-  fields unmodelled; `Dockerfile.<flavor>` detection
+  `--pull=never`, stock-stem `<stem>.tar` beside a
+  `<stem>.containerinfo` sidecar in stock shape
+  (BuildName/BuildVersion/Milestone/BuildTag plus
+  scheduler release and metadata buildtime/disturl,
+  tag placeholders expanded as stock expands them);
+  multi-stage, digest/port bases, remote assets, OBS
+  repositories, and other `#!` directives refuse by
+  name; containerinfo repos/base-registry fields stay
+  empty and no SBOM is generated, because the shapes
+  filling them refuse; `Dockerfile.<flavor>` detection
   with the flavour judged against the variant),
   unclaimed
 - preinstallimage — narrow core modelled

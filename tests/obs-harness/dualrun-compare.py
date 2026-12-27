@@ -3787,7 +3787,10 @@ def _normalized_baselibs_meta(text, parsed):
     requires those forms generate canonicalize with it. A
     generated -devel package's base requires canonicalizes
     only at sense = with the stock version-only value or
-    the exact-EVR value at this package's version/release.
+    the exact-EVR value bound to this package's own EPOCH
+    head field (epoch:version-release, or version-release
+    when EPOCH is (none)); any other epoch is wrong
+    metadata and compares verbatim.
     """
     lines = text.splitlines()
     # Devel base requires.
@@ -3796,10 +3799,17 @@ def _normalized_baselibs_meta(text, parsed):
     if base.endswith("-devel"):
         version = parsed["version"]
         release = parsed["release"]
-        judged = {
-            version,
-            f"{version}-{release}",
-        }
+        epoch = next(
+            (line[len("EPOCH "):] for line in lines
+             if line.startswith("EPOCH ")),
+            None,
+        )
+        judged = {version}
+        if epoch == "(none)":
+            judged.add(f"{version}-{release}")
+        elif epoch is not None and canonical_int(
+                epoch, 0, 2**31 - 1) is not None:
+            judged.add(f"{epoch}:{version}-{release}")
         out = []
         for line in lines:
             parts = line.split(" ")
@@ -3808,14 +3818,7 @@ def _normalized_baselibs_meta(text, parsed):
                 and parts[0] == "REQUIRES"
                 and parts[1] == base
                 and parts[2] == "8"
-                and (
-                    parts[3] in judged
-                    or (
-                        parts[3].partition(":")[2]
-                        == f"{version}-{release}"
-                        and parts[3].partition(":")[0].isdigit()
-                    )
-                )
+                and parts[3] in judged
             ):
                 line = f"REQUIRES {base} 8 {version}"
             out.append(line)
@@ -3844,17 +3847,25 @@ def _normalized_baselibs_meta(text, parsed):
                 + lines[end:]
             )
             # Interpreter requires the judged forms
-            # generate: /bin/sh for stock's shell postinstall
-            # (script bits), /sbin/ldconfig for the program
-            # pair. Drop only those exact lines; any other
-            # interpreter require still diffs.
-            lines = [
-                line for line in lines
-                if not (
-                    line.startswith("REQUIRES /bin/sh ")
-                    or line.startswith("REQUIRES /sbin/ldconfig ")
-                )
-            ]
+            # generate, at the raw REQUIREFLAGS rpm emits
+            # (interp bit plus script bit): /bin/sh 1280 for
+            # stock's shell postinstall, /sbin/ldconfig
+            # 1280 + 4352 for the program pair. Drop one
+            # occurrence of each exact line the matched form
+            # generates; a versioned interpreter require, a
+            # duplicate, or the other form's line still
+            # diffs. Trailing space from an empty
+            # REQUIREVERSION is not part of the line.
+            interpreters = (
+                ["REQUIRES /bin/sh 1280"] if section == stock
+                else ["REQUIRES /sbin/ldconfig 1280",
+                      "REQUIRES /sbin/ldconfig 4352"]
+            )
+            for interpreter in interpreters:
+                for index, line in enumerate(lines):
+                    if line.rstrip() == interpreter:
+                        del lines[index]
+                        break
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
 
@@ -3883,6 +3894,10 @@ def normalized_meta(text, filename, package, stamp=None,
     # requires the version only (epoch/release dropped, so
     # a mismatched release satisfies it). Any other
     # scriptlet or dependency shape compares verbatim.
+    # Generated-package detection is the -32bit/-64bit name
+    # suffix: the comparator carries no generated-package
+    # registry, so a real package so named canonicalizes
+    # too -- bounded to the exact judged shapes above.
     baselibs_generated = parsed["name"].endswith(
         ("-32bit", "-64bit"))
     if baselibs_generated:

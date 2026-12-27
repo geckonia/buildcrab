@@ -66,7 +66,7 @@ One engine, two caller surfaces:
   lib/lib64/libilp32 directory, minus the target type's
   exclusion) at the same paths, `*bin*-config` scripts
   relocated to `/usr/lib/baselibs-<targettype>/bin`
-  (kde-config excluded, a relocated-name collision
+  (kde-config and ghosts excluded, a relocated-name collision
   refusing instead of stock's silent overwrite), parent
   directories `%dir` 0755 root except filesystem-owned
   ones (without a filesystem package, parents stay owned

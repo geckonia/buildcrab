@@ -335,10 +335,12 @@ archive beside the recipe (`.tar`, `.tar.gz`, `.tgz`,
 `.tar.bz2`, `.tar.xz`, `.tar.zst`; a `.zip` is named
 only, never discovered), debian archives are the
 `DEBTRANSFORM-FILES-TAR` list, the single `debian.tar*` /
-`debian.tgz` sibling, or a judged `debian.obscpio` overlay
+`debian.tgz` sibling (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`,
+`.tar.xz`, or `.tar.zst`), or a judged `debian.obscpio` overlay
 archive unpacked into the staging `debian/` tree under the
 same conflict rules, `debian.*` siblings overlay `debian/`, series
-patches carry only a `-p<level>` option, and outputs come
+patches carry only a `-p<level>` option (joined or as the
+next token), and outputs come
 from a sibling `debian.control`, else `Package-List`, else
 `Binary` + `Architecture` with the `.deb` artifact spec a
 glob where per-package architectures are unknown. The final
@@ -447,7 +449,12 @@ Refused deb shapes are explicit bounds, not gaps to
 approximate: `3.0 (custom)` and every
 unlisted source format, unknown `DEBTRANSFORM*` fields
 and a `DEBTRANSFORM*` field other than
-`DEBTRANSFORM-FILES` on a stock quilt listing, a
+`DEBTRANSFORM-FILES` on a stock quilt listing, an
+unlisted `debian.tar.*` compression, a series option
+other than `-p<level>`, a release tag value other than
+`1` or without a scheduler release, `Build-Conflicts*`
+(declaration carries no conflicts field), a binary
+`Build-Profiles` or non-`deb` `Package-Type`, a
 baselibs-deb `x86` target or local generation-shaping
 directive, and a control-form `build.script` all refuse
 naming the construct. Provider-owns-root refuses the

@@ -2387,15 +2387,15 @@ fn declare_transform(
             || (suffix.starts_with("tar")
                 && matches!(
                     archive_extension(&entry.name),
-                    Some(".tar" | ".tar.gz" | ".tgz" | ".tar.bz2" | ".tar.xz")
+                    Some(".tar" | ".tar.gz" | ".tgz" | ".tar.bz2" | ".tar.xz" | ".tar.zst")
                 ))
         {
             debian_archives.push(entry.name.clone());
             continue;
         }
-        if archive_extension(&entry.name).is_some() && suffix.starts_with("tar") {
+        if suffix.starts_with("tar.") {
             return Err(BackendError::Unsupported(format!(
-                ".dsc: sibling {} is not modelled; debian archives are .tar, .tar.gz, .tgz, .tar.bz2, or .tar.xz",
+                ".dsc: sibling {} is not modelled; debian archives are .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, or .tar.zst",
                 named_value(&entry.name)
             )));
         }
@@ -2414,10 +2414,10 @@ fn declare_transform(
             check_unique(&mut seen, "DEBTRANSFORM-FILES-TAR file", name)?;
             if !matches!(
                 archive_extension(name),
-                Some(".tar" | ".tar.gz" | ".tgz" | ".tar.bz2" | ".tar.xz")
+                Some(".tar" | ".tar.gz" | ".tgz" | ".tar.bz2" | ".tar.xz" | ".tar.zst")
             ) {
                 return Err(BackendError::Unsupported(format!(
-                    ".dsc: DEBTRANSFORM-FILES-TAR file {name:?} is not modelled; debian archives are .tar, .tar.gz, .tgz, .tar.bz2, or .tar.xz"
+                    ".dsc: DEBTRANSFORM-FILES-TAR file {name:?} is not modelled; debian archives are .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, or .tar.zst"
                 )));
             }
             beside_input(request, parent, name, "DEBTRANSFORM-FILES-TAR file")?;
@@ -2597,11 +2597,18 @@ fn declare_transform(
             validate_transform_path("series patch", patch)?;
             check_unique(&mut seen, "series patch", patch)?;
             let mut level = 1;
-            for option in tokens {
-                match option
-                    .strip_prefix("-p")
-                    .and_then(|digits| digits.parse::<u32>().ok())
-                {
+            let mut options = tokens.peekable();
+            while let Some(option) = options.next() {
+                // The strip level carries its level joined
+                // (`-p0`) or as the next token (`-p 0`), the
+                // spellings stock debtransform reads; every
+                // other patch option refuses naming it.
+                let digits = match option.strip_prefix("-p") {
+                    Some("") => options.next(),
+                    Some(digits) => Some(digits),
+                    None => None,
+                };
+                match digits.and_then(|digits| digits.parse::<u32>().ok()) {
                     Some(parsed) if parsed <= 16 => level = parsed,
                     _ => {
                         return Err(BackendError::Unsupported(format!(
@@ -8675,6 +8682,124 @@ mod tests {
         let error = DebBackend::new().declare(&request).unwrap_err();
         assert!(error.to_string().contains("series patch"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn debtransform_zst_debian_archive_and_series_strip_spelling() {
+        // A zstd debian archive is the same shape as the
+        // modelled upstream .tar.zst and stock-listing
+        // .debian.tar.zst: discovered as the single
+        // debian.tar.zst sibling, or named by
+        // DEBTRANSFORM-FILES-TAR. A series strip level may
+        // carry its level as the next token (`-p 0`), the
+        // spelling stock debtransform reads. An unlisted
+        // debian.tar.* compression refuses naming it instead
+        // of overlaying as debian/tar.*.
+        let dsc = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: any\nVersion: 1.0-2\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nDEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-SERIES: patches.series\n";
+        let (dir, request) = transform_fixture(
+            dsc,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.tar.zst", "opaque"),
+                ("patches.series", "fix.patch -p 0 # comment\n"),
+                ("fix.patch", "--- a/x\n+++ b/x\n"),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert!(
+            input_names.contains(&"debian-archive:debian.tar.zst"),
+            "{input_names:?}"
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let series = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("generated-series"))
+            .expect("generated series");
+        assert_eq!(series.contents, "fix.patch -p0\n");
+        let manifest = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("manifest"))
+            .expect("transform manifest");
+        assert!(
+            manifest.contents.contains("debtar\tdebian.tar.zst\n"),
+            "{}",
+            manifest.contents
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Named by DEBTRANSFORM-FILES-TAR under a path.
+        let dsc = dsc.replace(
+            "DEBTRANSFORM-SERIES: patches.series\n",
+            "DEBTRANSFORM-FILES-TAR: archives/debian.tar.zst\n",
+        );
+        let (dir, request) = transform_fixture(
+            &dsc,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("archives/debian.tar.zst", "opaque"),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert!(
+            declaration
+                .inputs
+                .iter()
+                .any(|input| input.name == "debian-archive:archives/debian.tar.zst"),
+            "{:?}",
+            declaration.inputs
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An unlisted debian.tar.* compression refuses.
+        let (dir, request) = transform_fixture(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.tar.lzma", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("debian.tar.lzma")),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A strip level with no level, or past the bound,
+        // still refuses naming the option.
+        for series in ["fix.patch -p\n", "fix.patch -p 99\n", "fix.patch -R\n"] {
+            let dsc = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: any\nVersion: 1.0-2\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nDEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-SERIES: patches.series\n";
+            let (dir, request) = transform_fixture(
+                dsc,
+                &[
+                    ("hello-1.0.tar.gz", "opaque"),
+                    ("patches.series", series),
+                    ("fix.patch", "--- a/x\n+++ b/x\n"),
+                    ("debian.changelog", TRANSFORM_CHANGELOG),
+                ],
+            );
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains("series option")),
+                "{series:?}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

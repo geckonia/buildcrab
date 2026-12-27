@@ -551,6 +551,33 @@ mod tests {
     }
 
     #[test]
+    fn corpus_fixtures_declare_modelled_shapes() {
+        // The dual-run corpus fixtures stay modelled shapes
+        // the backend declares; the harness leg is prep
+        // evidence and any claim waits for a clean
+        // dual-run report.
+        let hello = include_str!(
+            "../../../tests/obs-harness/corpus/preinstallimage/\
+             buildcrab-hello/_preinstallimage"
+        );
+        assert_eq!(declared_deps(hello), ["bash", "coreutils"]);
+        let extra = include_str!(
+            "../../../tests/obs-harness/corpus/preinstallimage/\
+             buildcrab-extra/_preinstallimage"
+        );
+        assert_eq!(declared_deps(extra), ["bash", "coreutils"]);
+        let unresolvable = include_str!(
+            "../../../tests/obs-harness/corpus/preinstallimage/\
+             buildcrab-unresolvable/_preinstallimage"
+        );
+        assert_eq!(
+            declared_deps(unresolvable),
+            ["buildcrab-nonexistent-dependency"]
+        );
+        assert!(PreinstallImageBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn info_step_propagates_rpm_failure_and_tar_excludes_layout() {
         let (_dir, request) = request_with(RECIPE);
         let plan = PreinstallImageBackend::new()

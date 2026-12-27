@@ -5023,6 +5023,121 @@ try:
 finally:
     shutil.rmtree(kiwi_tmp, ignore_errors=True)
 
+# Preinstallimage prep leg: the stock archive/info names
+# compare by content digest; identical arms compare
+# clean, a differing info file, a differently compressed
+# archive name, or a bookkeeping-only success diffs by
+# name instead of normalizing.
+pre_tmp = Path(tempfile.mkdtemp())
+try:
+    pre_kwargs = dict(
+        binaries=[
+            "_buildenv", "_statistics",
+            "preinstallimage.info",
+            "preinstallimage.tar.zst",
+        ],
+        buildenv=BUILDENV.replace(
+            "buildcrab:stage2",
+            "buildcrab:stage2-preinstallimage"),
+        statistics=(
+            "<buildstatistics><times><total>"
+            '<time unit="s">6</time></total></times>'
+            "<info><workerid>w1</workerid>"
+            "<hostarch>x86_64</hostarch>"
+            "<file>_preinstallimage</file>"
+            "<buildtype>preinstallimage</buildtype>"
+            "</info></buildstatistics>\n"
+        ),
+        log=(
+            '[    0s] started "build _preinstallimage" at now\n'
+            "[    1s] ----- building _preinstallimage "
+            "(user abuild)\n"
+            '[    6s] finished "build _preinstallimage" at now\n'
+        ),
+        other={
+            "preinstallimage.info": b"abc  bash\n",
+            "preinstallimage.tar.zst": b"tar-bytes\n",
+        },
+    )
+    pre_stock = write_snapshot(pre_tmp / "stock", **pre_kwargs)
+    pre_engine = write_snapshot(pre_tmp / "engine", **pre_kwargs)
+    _package, diffs = compare_mod.compare(
+        pre_stock, pre_engine, backend="preinstallimage")
+    assert not diffs, diffs
+    pre_other = write_snapshot(
+        pre_tmp / "other",
+        **{**pre_kwargs,
+           "other": {
+               "preinstallimage.info": b"def  bash\n",
+               "preinstallimage.tar.zst": b"tar-bytes\n",
+           }})
+    _package, diffs = compare_mod.compare(
+        pre_stock, pre_other, backend="preinstallimage")
+    assert diffs, "preinstallimage info digest difference compared clean"
+    pre_gzip = write_snapshot(
+        pre_tmp / "gzip",
+        **{**pre_kwargs,
+           "binaries": [
+               "_buildenv", "_statistics",
+               "preinstallimage.info",
+               "preinstallimage.tar.gz",
+           ],
+           "other": {
+               "preinstallimage.info": b"abc  bash\n",
+               "preinstallimage.tar.gz": b"tar-bytes\n",
+           }})
+    _package, diffs = compare_mod.compare(
+        pre_stock, pre_gzip, backend="preinstallimage")
+    assert diffs, "preinstallimage archive name difference compared clean"
+    pre_both = write_snapshot(
+        pre_tmp / "both",
+        **{**pre_kwargs,
+           "binaries": [
+               "_buildenv", "_statistics",
+               "preinstallimage.info",
+               "preinstallimage.tar.zst",
+               "preinstallimage.tar.gz",
+           ],
+           "other": {
+               "preinstallimage.info": b"abc  bash\n",
+               "preinstallimage.tar.zst": b"tar-bytes\n",
+               "preinstallimage.tar.gz": b"tar-bytes\n",
+           }})
+    _package, diffs = compare_mod.compare(
+        pre_both, pre_both, backend="preinstallimage")
+    assert any(
+        "lists 2 preinstallimage tar" in d for d in diffs), diffs
+    pre_xz = write_snapshot(
+        pre_tmp / "xz",
+        **{**pre_kwargs,
+           "binaries": [
+               "_buildenv", "_statistics",
+               "preinstallimage.info",
+               "preinstallimage.tar.xz",
+           ],
+           "other": {
+               "preinstallimage.info": b"abc  bash\n",
+               "preinstallimage.tar.xz": b"tar-bytes\n",
+           }})
+    _package, diffs = compare_mod.compare(
+        pre_xz, pre_xz, backend="preinstallimage")
+    assert any(
+        "not modelled evidence" in d
+        and "preinstallimage.tar.xz" in d for d in diffs), diffs
+    pre_bare = write_snapshot(
+        pre_tmp / "bare",
+        **{**pre_kwargs,
+           "binaries": ["_buildenv", "_statistics"],
+           "other": {}})
+    _package, diffs = compare_mod.compare(
+        pre_bare, pre_bare, backend="preinstallimage")
+    assert any(
+        "preinstallimage tar" in d for d in diffs), diffs
+    assert any(
+        "preinstallimage.info" in d for d in diffs), diffs
+finally:
+    shutil.rmtree(pre_tmp, ignore_errors=True)
+
 tmp = Path(tempfile.mkdtemp())
 try:
     for fmt, (binary, meta_template, _recipe, _wrote) in FORMAT_CASES.items():

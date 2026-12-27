@@ -5936,6 +5936,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status flatpak)" = ok ] || exit 1
     [ "$(backend_status apk)" = ok ] || exit 1
     [ "$(backend_status kiwi)" = ok ] || exit 1
+    [ "$(backend_status preinstallimage)" = ok ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -6101,12 +6102,13 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_aux_project flatpak)" = "buildcrab:stage2-flatpak-runtime" ] || exit 1
     [ "$(backend_aux_project apk)" = "" ] || exit 1
     [ "$(backend_aux_project kiwi)" = "buildcrab:stage2-kiwi-tw" ] || exit 1
+    [ "$(backend_aux_project preinstallimage)" = "" ] || exit 1
     ! backend_aux_project bogus || exit 1
     # Fixture identity: tumbleweed is the modelled variant
     # for every backend and arch-orthogonal over the
     # modelled binary arches. An unknown variant, an
     # unmodelled arch, and noarch/src refuse.
-    for backend in rpm deb arch flatpak apk kiwi; do
+    for backend in rpm deb arch flatpak apk kiwi preinstallimage; do
         [ "$(fixture_variant_status "$backend" tumbleweed)" = ok ] || exit 1
         [ "$(fixture_variant_status "$backend" banana)" = unknown ] || exit 1
         [ "$(validate_fixture_identity "$backend" tumbleweed)" = x86_64 ] || exit 1
@@ -6165,6 +6167,28 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # inventing a pinned recipe.
     ! tier_packages kiwi real || exit 1
     ! real_package kiwi buildcrab-hello || exit 1
+    # Preinstallimage is unclaimed prep evidence with no
+    # failing package (the stock build only tars the
+    # installed root): smoke is hello/unresolvable, full
+    # adds extra, the recipe is the single shared
+    # _preinstallimage file, its project is rpm-shaped
+    # with no auxiliary project and no corpus config of
+    # its own, and the real tier refuses.
+    tier_packages preinstallimage smoke || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-unresolvable" ] || exit 1
+    tier_packages preinstallimage full || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-unresolvable" ] || exit 1
+    [ "$(backend_project preinstallimage)" = "buildcrab:stage2-preinstallimage" ] || exit 1
+    [ "$(backend_recipe preinstallimage buildcrab-hello)" = "_preinstallimage" ] || exit 1
+    for pkg in "${PACKAGES[@]}"; do
+        FILES=()
+        package_files preinstallimage "$pkg" || exit 1
+        [ "${FILES[*]}" = "_preinstallimage" ] || exit 1
+        [ -f "$HARNESS_DIR/corpus/preinstallimage/$pkg/_preinstallimage" ] || exit 1
+    done
+    [ ! -e "$HARNESS_DIR/corpus/preinstallimage.conf" ] || exit 1
+    ! tier_packages preinstallimage real || exit 1
+    ! real_package preinstallimage buildcrab-hello || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
@@ -6229,7 +6253,8 @@ spec = importlib.util.spec_from_file_location(
     "dualrun_compare", harness / "dualrun-compare.py")
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
-for backend in ("rpm", "deb", "arch", "flatpak", "apk"):
+for backend in ("rpm", "deb", "arch", "flatpak", "apk",
+                "kiwi", "preinstallimage"):
     for function, table in (
         ("backend_project", compare.BACKEND_PROJECTS),
         ("backend_aux_project", compare.BACKEND_AUX_PROJECTS),

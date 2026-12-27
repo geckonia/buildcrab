@@ -5,11 +5,16 @@
 # an arm provisions one corpus and compares another.
 # Sourced, not executed.
 #
-# Backends: rpm, deb, arch, flatpak, apk, and kiwi.
-# Kiwi is unclaimed prep evidence: its leg dual-runs
-# against stock and reports differences (the engine
-# refuses the unclaimed entry at init) until a clean
-# full-tier report claims it; no real tier is pinned.
+# Backends: rpm, deb, arch, flatpak, apk, kiwi, and
+# preinstallimage. Kiwi and preinstallimage are
+# unclaimed prep evidence: their legs dual-run against
+# stock and report differences (the engine refuses the
+# unclaimed entry at init) until a clean full-tier
+# report claims them; no real tier is pinned for either.
+# Preinstallimage has no failing package: the stock
+# build only tars the installed root, so its smoke tier
+# is the success and no-dispatch shapes and full adds
+# the richer extra package.
 #
 # Cost shape: the dev loop is fixture validation only
 # (scripts/dev-validate.sh, 5-minute bound); smoke is CI;
@@ -50,7 +55,7 @@
 # backend_status <backend>: echoes ok or unknown.
 backend_status() {
     case "$1" in
-        rpm|deb|arch|flatpak|apk|kiwi) echo ok ;;
+        rpm|deb|arch|flatpak|apk|kiwi|preinstallimage) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -169,6 +174,19 @@ tier_packages() {
                 buildcrab-unresolvable
             )
             ;;
+        preinstallimage:smoke)
+            PACKAGES=(
+                buildcrab-hello
+                buildcrab-unresolvable
+            )
+            ;;
+        preinstallimage:full)
+            PACKAGES=(
+                buildcrab-hello
+                buildcrab-extra
+                buildcrab-unresolvable
+            )
+            ;;
         *)
             return 1
             ;;
@@ -180,7 +198,7 @@ tier_packages() {
 backend_project() {
     case "$1" in
         rpm) echo "buildcrab:stage2" ;;
-        deb|arch|flatpak|apk|kiwi) echo "buildcrab:stage2-$1" ;;
+        deb|arch|flatpak|apk|kiwi|preinstallimage) echo "buildcrab:stage2-$1" ;;
         *) return 1 ;;
     esac
 }
@@ -194,7 +212,7 @@ backend_project() {
 # test-shims.sh (like BACKEND_PROJECTS/backend_project).
 backend_aux_project() {
     case "$1" in
-        rpm|deb|apk) echo "" ;;
+        rpm|deb|apk|preinstallimage) echo "" ;;
         arch) echo "buildcrab:stage2-arch-extra" ;;
         flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
         kiwi) echo "buildcrab:stage2-kiwi-tw" ;;
@@ -203,14 +221,16 @@ backend_aux_project() {
 }
 
 # backend_recipe <backend> <package>: the recipe file name
-# bs_worker passes as the final engine argument. Arch and
-# flatpak recipes share one name across packages, so capture
-# correlation also checks the recorded recipe content names
-# the package (see run-harness.sh find_capture).
+# bs_worker passes as the final engine argument. Arch,
+# flatpak, apk, and preinstallimage recipes share one name
+# across packages, so capture correlation also checks the
+# recorded recipe content names the package (see
+# run-harness.sh find_capture).
 backend_recipe() {
     # A flavor identity builds from the source package's
     # spec (package:flavor -> package.spec). Arch, flatpak,
-    # and apk recipes share one name across packages.
+    # apk, and preinstallimage recipes share one name
+    # across packages.
     local base="${2%%:*}"
     case "$1" in
         rpm) echo "$base.spec" ;;
@@ -225,6 +245,7 @@ backend_recipe() {
         flatpak) echo "flatpak.yaml" ;;
         apk) echo "APKBUILD" ;;
         kiwi) echo "$base.kiwi" ;;
+        preinstallimage) echo "_preinstallimage" ;;
         *) return 1 ;;
     esac
 }
@@ -412,6 +433,11 @@ package_files() {
         kiwi)
             FILES=("$base.kiwi")
             ;;
+        preinstallimage)
+            # Stock finds the recipe only as the package's
+            # single file, so the upload is exactly it.
+            FILES=(_preinstallimage)
+            ;;
         *)
             return 1
             ;;
@@ -538,7 +564,7 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|preinstallimage:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
 }

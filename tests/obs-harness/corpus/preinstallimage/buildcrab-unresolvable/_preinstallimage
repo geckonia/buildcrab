@@ -1,2 +1,2 @@
 Name: buildcrab-unresolvable
-BuildRequires: buildcrab-nonexistent
+BuildRequires: buildcrab-nonexistent-dependency

@@ -45,6 +45,19 @@ validate_fixture_identity kiwi tumbleweed >/dev/null
 tier_packages kiwi smoke; [ "${#PACKAGES[@]}" -gt 0 ]
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
 if tier_packages kiwi real; then exit 1; fi
+# Preinstallimage is unclaimed prep evidence with no
+# failing package: identity, smoke and full tiers
+# validate (full strictly extends smoke); the real tier
+# refuses (no pinned real recipe).
+validate_fixture_identity preinstallimage tumbleweed >/dev/null
+tier_packages preinstallimage smoke; smoke=("${PACKAGES[@]}")
+tier_packages preinstallimage full; full=("${PACKAGES[@]}")
+[ "${#smoke[@]}" -gt 0 ]
+[ "${#full[@]}" -gt "${#smoke[@]}" ]
+for pkg in "${smoke[@]}"; do
+  printf "%s\n" "${full[@]}" | grep -qx "$pkg"
+done
+if tier_packages preinstallimage real; then exit 1; fi
 ' &
 c=$!
 rc=0

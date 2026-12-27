@@ -373,20 +373,30 @@ rpm (`<package>.spec`) and under
    template shapes (1.0 diff with generated changelog,
    3.0 (quilt) with FILES-TAR/series/binary file/release
    stamp, debian-in-archive with overlay control).
-8. Real tier: the pinned real source packages per
+8. `buildcrab-quilt`, `buildcrab-diff`,
+   `buildcrab-clearsigned`, `buildcrab-buildscript`,
+   `buildcrab-baselibs` — deb full; stock shapes (quilt
+   orig/debian tarballs, 1.0 orig plus diff, a clearsigned
+   `.dsc`, a `build.script` replacing the build command, a
+   `baselibs-deb.conf` with no target for the built
+   architecture).
+9. Real tier: the pinned real source packages per
    claimed entry (above).
 
 Upload forms: rpm `.spec` plus every manifest source file
-for a real-tier package; deb `.dsc` plus its single native
-tarball, and the debtransform template `.dsc` plus its
+for a real-tier package; deb `.dsc` plus its source set
+(native tarball, quilt orig/debian, 1.0 orig/diff,
+clearsigned, `build.script` and `baselibs-deb.conf`
+siblings) and the debtransform template `.dsc` plus its
 upstream tarball and sibling overlays (the native pair is
 regenerated deterministically from
 `corpus/deb/<package>/src/` by `corpus/deb/make-dsc.py`,
+the stock-shape upload sets by `corpus/deb/make-stock.py`,
 the transform tarballs by `corpus/deb/make-transform.py`,
-and `--check` in CI catches a stale pair; the quilt
-orig/debian form, a clearsigned `.dsc`, `build.script`,
-and the control-form overlay are modelled in the backend
-and fixture-tested, not in the corpus); arch `PKGBUILD`
+and `--check` in CI catches a stale set; the control-form
+overlay and `build.origtar` export are modelled in the
+backend and fixture-tested, not in the corpus, whose
+upload shape is flat files); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with

@@ -1,0 +1,3 @@
+# Corpus build.script: stock sources this in the extracted
+# tree instead of running dpkg-buildpackage itself.
+dpkg-buildpackage --unsigned-source --unsigned-changes -sa

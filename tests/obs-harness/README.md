@@ -393,7 +393,8 @@ rpm (`<package>.spec`) and under
    claimed entry (above).
 
 Upload forms: rpm `.spec` plus every manifest source file
-for a real-tier package; deb `.dsc` plus its source set
+for a real-tier package and the `_modulemd.yaml` sidecar
+for the modulemd package; deb `.dsc` plus its source set
 (native tarball, quilt orig/debian, 1.0 orig/diff,
 clearsigned, `build.script` and `baselibs-deb.conf`
 siblings) and the debtransform template `.dsc` plus its

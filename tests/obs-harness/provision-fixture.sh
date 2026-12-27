@@ -205,25 +205,6 @@ if [ "$FIXTURE_BACKEND" = apk ]; then
     fi
     DOD_URL="$APK_REPO_URL"
 fi
-# A repository URL ending in an architecture segment
-# (apk RepoURL, arch core/extra) must name the fixture
-# arch: FIXTURE_ARCH=aarch64 against the default x86_64
-# download would advertise an aarch64 repository backed
-# by the wrong index.
-case "$FIXTURE_BACKEND" in
-    apk|arch)
-        for repo_url in "$DOD_URL" "$AUX_DOD_URL"; do
-            [ -n "$repo_url" ] || continue
-            case "$repo_url" in
-                */"$ARCH"/|*/"$ARCH") ;;
-                *)
-                    echo "repository URL $repo_url does not end in the fixture arch $ARCH" >&2
-                    exit 1
-                    ;;
-            esac
-        done
-        ;;
-esac
 # validate_repository_url <label> <url>: every operator
 # repository URL interpolated into project XML (DOD_URL
 # and the arch AUX_DOD_URL alike) passes the same guard:
@@ -301,7 +282,7 @@ config_identity_values() {
 validate_config_identity() {
     local want_type="" want_binary="" types binaries value
     if [ ! -f "$2" ] || [ ! -s "$2" ]; then
-        echo "fixture config for backend $1 not found or empty or not a regular file: $2" >&2
+        echo "fixture config for backend $1 not found or empty or not a regular file: $2; refusing" >&2
         exit 1
     fi
     case "$1" in
@@ -311,7 +292,7 @@ validate_config_identity() {
         apk) want_type=apk; want_binary=apk ;;
         rpm) ;;
         *)
-            echo "fixture config identity for unknown backend $1: $2" >&2
+            echo "fixture config identity for unknown backend $1: $2; refusing" >&2
             exit 1
             ;;
     esac
@@ -335,11 +316,11 @@ validate_config_identity() {
     fi
     if [ -n "$want_type" ]; then
         if [ "$types" != "$want_type" ]; then
-            echo "fixture config for backend $1 does not carry 'Type: $want_type' exactly: $2" >&2
+            echo "fixture config for backend $1 does not carry 'Type: $want_type' exactly: $2; refusing" >&2
             exit 1
         fi
         if [ "$binaries" != "$want_binary" ]; then
-            echo "fixture config for backend $1 does not carry 'BinaryType: $want_binary' exactly: $2" >&2
+            echo "fixture config for backend $1 does not carry 'BinaryType: $want_binary' exactly: $2; refusing" >&2
             exit 1
         fi
         return 0
@@ -347,7 +328,7 @@ validate_config_identity() {
     while IFS= read -r value; do
         case "$value" in
             dsc|arch|flatpak|apk|deb)
-                echo "fixture config for backend $1 carries another backend's 'Type: $value': $2" >&2
+                echo "fixture config for backend $1 carries another backend's 'Type: $value': $2; refusing" >&2
                 exit 1
                 ;;
         esac
@@ -355,7 +336,7 @@ validate_config_identity() {
     while IFS= read -r value; do
         case "$value" in
             deb|arch|apk|flatpak)
-                echo "fixture config for backend $1 carries another backend's 'BinaryType: $value': $2" >&2
+                echo "fixture config for backend $1 carries another backend's 'BinaryType: $value': $2; refusing" >&2
                 exit 1
                 ;;
         esac
@@ -379,13 +360,13 @@ validate_dod_identity() {
     case "$path" in
         */*) path="/${path#*/}" ;;
         *)
-            echo "$label must be an https URL with a path: $2" >&2
+            echo "$label must be an https URL with a path: $2; refusing" >&2
             exit 1
             ;;
     esac
     case "/$path/" in
         */../*|*/./*)
-            echo "$label path must not contain dot segments: $2" >&2
+            echo "$label path must not contain dot segments: $2; refusing" >&2
             exit 1
             ;;
     esac
@@ -395,7 +376,7 @@ validate_dod_identity() {
     # another release wearing the wanted segment.
     case "$path" in
         *%2[eEfF]*|*%5[cC]*)
-            echo "$label path must not contain encoded dots or separators: $2" >&2
+            echo "$label path must not contain encoded dots or separators: $2; refusing" >&2
             exit 1
             ;;
     esac
@@ -411,7 +392,7 @@ validate_dod_identity() {
     case "$path" in
         *"$3"*) ;;
         *)
-            echo "$label does not name the $1 fixture repository ($3): $2" >&2
+            echo "$label does not name the $1 fixture repository ($3): $2; refusing" >&2
             exit 1
             ;;
     esac
@@ -421,7 +402,7 @@ validate_fixture_config_identity() {
     case "$FIXTURE_BACKEND" in
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
-        flatpak) want_url=/tumbleweed/ ;;
+        flatpak) want_url=/tumbleweed/repo/oss/ ;;
         apk) want_url=/v3.20/main/"$ARCH"/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
@@ -523,24 +504,19 @@ require_fixture_file() {
 # ARCH already resolved and validated through
 # validate_fixture_identity above; the arch guard below
 # narrows the claimed arch entry to x86_64 on top of it.
-# The claimed arch entry is x86_64 only, and its download
-# URL and effective config must name that same identity: a
-# foreign FIXTURE_ARCH, a DOD_URL for another arch, or a
-# FIXTURE_CONF override carrying another backend's
-# Type/Binarytype would provision a project advertising one arch backed by
-# another arch's index and config.
+# The claimed arch entry is x86_64 only, and its effective
+# config must name that same identity: a foreign
+# FIXTURE_ARCH or a FIXTURE_CONF override carrying another
+# backend's Type/Binarytype would provision a project
+# advertising one arch backed by another arch's index and
+# config. The download URL identity is
+# validate_fixture_config_identity's exact repository
+# segment, not a second suffix check here.
 if [ "$FIXTURE_BACKEND" = arch ]; then
     if [ "$ARCH" != x86_64 ]; then
         echo "FIXTURE_ARCH $ARCH is not the claimed arch entry arch x86_64; refusing" >&2
         exit 1
     fi
-    case "$DOD_URL" in
-        */x86_64/|*/x86_64) ;;
-        *)
-            echo "DOD_URL does not name the x86_64 arch repository: $DOD_URL; refusing" >&2
-            exit 1
-            ;;
-    esac
     # The identity rules live in the config validator
     # (fixture_model.arch_identity_problems), read once:
     # an unreadable config is its own refusal, distinct
@@ -655,7 +631,7 @@ PYEOF
             exit 1
             ;;
         3)
-            echo "FIXTURE_CONF $FIXTURE_CONF carries no clean Type/Binarytype: arch proof; refusing" >&2
+            echo "FIXTURE_CONF $FIXTURE_CONF is not a clean Type/Binarytype: arch proof; refusing" >&2
             exit 1
             ;;
         4)
@@ -673,24 +649,17 @@ PYEOF
     esac
 fi
 # The claimed flatpak entry is x86_64 only over the
-# Tumbleweed base, and its download URL must name that
-# same identity: a foreign FIXTURE_ARCH or a DOD_URL for
-# another repository would provision a project
-# advertising one base backed by another base's index.
-# The config identity itself is validate_config_identity's
-# judgement above, not a second raw grep here.
+# Tumbleweed base: a foreign FIXTURE_ARCH would provision
+# a project advertising one base backed by another base's
+# index. The download URL and config identities are
+# validate_fixture_config_identity's exact repository
+# segment and validate_config_identity's judgement, not
+# second checks here.
 if [ "$FIXTURE_BACKEND" = flatpak ]; then
     if [ "$ARCH" != x86_64 ]; then
         echo "FIXTURE_ARCH $ARCH is not the claimed flatpak entry arch x86_64; refusing" >&2
         exit 1
     fi
-    case "$DOD_URL" in
-        */tumbleweed/repo/oss/|*/tumbleweed/repo/oss) ;;
-        *)
-            echo "DOD_URL does not name the Tumbleweed oss repository: $DOD_URL; refusing" >&2
-            exit 1
-            ;;
-    esac
     # No raw Type grep here: validate_config_identity
     # already required exactly one trimmed Type: flatpak
     # and BinaryType: rpm, and a grep for the untrimmed
@@ -1592,7 +1561,7 @@ PYEOF
             exit 1
             ;;
         3)
-            echo "FIXTURE_CONF $FIXTURE_CONF carries no clean Debian 13 dsc tuple proof; refusing" >&2
+            echo "FIXTURE_CONF $FIXTURE_CONF is not a clean Debian 13 dsc tuple proof; refusing" >&2
             exit 1
             ;;
         4)
@@ -1775,8 +1744,17 @@ if [ "$FIXTURE_BACKEND" = rpm ]; then
         if real_package "$FIXTURE_BACKEND" "$base"; then
             real_flag=1
             pins="$(real_pins "$FIXTURE_BACKEND" "$FIXTURE_VARIANT" "$base")"
+            pins_count="$(printf '%s\n' "$pins" | wc -l)"
+            pinned_head=""
+            if [ -f "$pkg_dir/.pinned" ]; then
+                pinned_head="$(budget_run_bounded 30 head \
+                    -n "$pins_count" "$pkg_dir/.pinned")" || {
+                    echo "real package $base cache marker could not be read: $pkg_dir/.pinned; refusing" >&2
+                    exit 1
+                }
+            fi
             if [ ! -f "$pkg_dir/.pinned" ] \
-                || [ "$(head -n "$(printf '%s\n' "$pins" | wc -l)" "$pkg_dir/.pinned")" != "$pins" ]; then
+                || [ "$pinned_head" != "$pins" ]; then
                 echo "real package $base cache does not name the pins: $pkg_dir/.pinned; refusing" >&2
                 exit 1
             fi
@@ -1977,6 +1955,52 @@ fi
 # loopback instance only; never a real credential).
 auth=(-u "Admin:opensuse")
 dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
+
+reset_fixture_project() {
+    # Delete a retained main fixture project before it is
+    # recreated. Re-uploading the same sources into a
+    # retained project advances every package revision, so
+    # the sequential dual-run arms build at different
+    # scheduler release incarnations; that incarnation is
+    # embedded beyond names and metadata (the DWZ altlink
+    # file name in debuginfo, whose CRC then changes the
+    # main ELF debuglink), where no comparator
+    # normalization can drop it without waiving payload
+    # digests. A fresh project resets the revision counter
+    # in each arm. The auxiliary project is retained: it
+    # carries only the shared download/runtime closure the
+    # main repository paths to, not corpus packages.
+    local code
+    code="$(curl_bounded 60 -sS "${auth[@]}" -o /dev/null \
+        -w "%{http_code}" "$BASE_URL/source/$PROJECT")" || {
+        echo "fixture project lookup failed for $PROJECT" >&2
+        return 1
+    }
+    case "$code" in
+        404) return 0 ;;
+        200) ;;
+        *)
+            echo "fixture project lookup for $PROJECT returned HTTP $code" >&2
+            return 1
+            ;;
+    esac
+    echo "Deleting retained fixture project $PROJECT ..."
+    curl_bounded 60 --fail-with-body -sS "${auth[@]}" \
+        -X DELETE "$BASE_URL/source/$PROJECT?force=1" \
+        >/dev/null || {
+        echo "deleting retained fixture project $PROJECT failed" >&2
+        return 1
+    }
+    code="$(curl_bounded 60 -sS "${auth[@]}" -o /dev/null \
+        -w "%{http_code}" "$BASE_URL/source/$PROJECT")" || {
+        echo "fixture project lookup after delete failed for $PROJECT" >&2
+        return 1
+    }
+    if [ "$code" != 404 ]; then
+        echo "fixture project $PROJECT still present after delete (HTTP $code)" >&2
+        return 1
+    fi
+}
 
 dod_cookie_proves_recheck() {
     # $1 = cookie epoch before provision (may be absent or
@@ -2453,6 +2477,7 @@ XML
     fi
 fi
 
+reset_fixture_project || exit 1
 echo "Creating fixture project $PROJECT on $BASE_URL ..."
 aux_path=""
 main_download="<download arch=\"$ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/>"

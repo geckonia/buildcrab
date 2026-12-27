@@ -10,7 +10,10 @@ deliberately omits.
 
 The harness dual-runs the corpus: the stock arm and the
 buildcrab engine arm build the same packages sequentially on
-the same instance, and the recorded evidence is compared
+the same instance, each arm provisioning a fresh fixture
+project (a retained main project is deleted first, so the
+scheduler revision counter resets), and the recorded
+evidence is compared
 package by package. Both arms sit behind the capture shim,
 which records the exact invocation `bs_worker` makes — argv,
 environment, `.build.*` inputs, exit code — and delegates
@@ -439,11 +442,10 @@ rebuild, and binaries predating the request are stale
 evidence and diff); and the log stage-marker sequence
 (started, building, rpmbuild sections, `Wrote:` artifacts,
 finished/failed). The scheduler release incarnation
-(counter and bcnt) differs between the sequential arms (on
-a fresh instance stock settles at 2.1 and its baseline
-rebuild lands at 2.2, while the engine arm's re-upload of
-the same srcmd5 dispatches no settle build and its baseline
-lands at 4.1): binary identity, Wrote markers, and the
+(counter and bcnt) is scheduler state: each arm's fresh
+fixture project resets the counter for the same srcmd5,
+while bcnt depends on settle dispatch. Binary identity,
+Wrote markers, and the
 modelled meta fields carrying the incarnation compare
 normalized, the SRPM spec digest drops and its size
 compares with the incarnation digits removed (the stamped

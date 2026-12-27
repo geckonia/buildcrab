@@ -36,7 +36,9 @@
 # mode, the engine shape report in engine mode).
 #
 # The same corpus runs sequentially on the same instance at the
-# same source revision: first the stock arm (capture shim
+# same source revision, each arm provisioning a fresh fixture
+# project so the scheduler revision counter resets: first the
+# stock arm (capture shim
 # delegating to /usr/lib/build/build), then the engine arm (the
 # same shim delegating to the buildcrab binary built from this
 # tree and copied into the harness mount). The shim records each

@@ -51,12 +51,54 @@ use std::path::{Component, Path, PathBuf};
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, InputSource, recipe_inside_sources,
-    staged_dependencies,
+    BackendError, BuildCommand, BuildPlan, Claimed, Declaration, InputSource,
+    recipe_inside_sources, staged_dependencies,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, RootPreparation};
 use buildcrab_core::install::{InstallPhase, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
+
+/// Whether a request matches one of a backend's claimed
+/// entries by tuple: format, distro, release, arch, and
+/// mode (engine-root when the request names none). Engine
+/// claim matching judges the tuple only, so a shape the
+/// claimed entry's evidence does not cover is enforced by
+/// the backend at the claim boundary `validate_init` runs
+/// on before that match, through this one judgement.
+pub(crate) fn claimed_tuple(claimed: &[Claimed], format: &str, request: &BuildRequest) -> bool {
+    let mode = request
+        .execution_mode()
+        .unwrap_or(ExecutionMode::EngineRoot);
+    claimed.iter().any(|claimed| {
+        claimed.format == format
+            && claimed.distro == request.distro().id()
+            && claimed.release == request.distro().release()
+            && (claimed.arches.is_empty() || claimed.arches.contains(&request.arch()))
+            && claimed.mode == mode
+    })
+}
+
+/// The refusal for a modelled shape matching a claimed
+/// tuple that the claimed entry's evidence does not cover:
+/// it refuses by name instead of executing unproven. The
+/// shape stays plannable for unclaimed tuples, which the
+/// engine claim match refuses as targets. `proven_scope`
+/// names what the evidence does cover, as the entry's
+/// scope limitation.
+pub(crate) fn unproven_claimed_shape(
+    format: &str,
+    request: &BuildRequest,
+    proven_scope: &str,
+    shapes: &[&str],
+) -> BackendError {
+    BackendError::Unsupported(format!(
+        "{format} claimed entry {} {} covers only {proven_scope}; \
+         the {} shape is not claimed",
+        request.distro().id(),
+        request.distro().release().unwrap_or_default(),
+        shapes.join(", ")
+    ))
+}
 
 /// Whether installing a `target` root on a `host` engine
 /// needs rpm's `--ignorearch`: the modelled qemu-user

@@ -82,9 +82,9 @@ use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
 
 use super::{
-    provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, validate_declared_source_url,
-    validate_distro_settings,
+    claimed_tuple, provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, unproven_claimed_shape,
+    validate_declared_source_url, validate_distro_settings,
 };
 
 /// Build directory name under the root layout build directory:
@@ -1401,28 +1401,17 @@ impl RecipeBackend for FlatpakBackend {
         // instead of executing unproven. Those shapes stay
         // plannable for unclaimed tuples, which the engine
         // claim match refuses as targets.
-        let mode = request
-            .execution_mode()
-            .unwrap_or(ExecutionMode::EngineRoot);
-        let claimed_tuple = self.claimed().iter().any(|claimed| {
-            claimed.format == self.id()
-                && claimed.distro == request.distro().id()
-                && claimed.release == request.distro().release()
-                && (claimed.arches.is_empty() || claimed.arches.contains(&request.arch()))
-                && claimed.mode == mode
-        });
-        if claimed_tuple {
-            return Err(BackendError::Unsupported(format!(
-                "flatpak claimed entry {} {} covers only the rpm-closure \
-                 dependency shape; the {} shape is not claimed",
-                request.distro().id(),
-                request.distro().release().unwrap_or_default(),
-                match shape {
+        if claimed_tuple(self.claimed(), self.id(), request) {
+            return Err(unproven_claimed_shape(
+                "flatpak",
+                request,
+                "the rpm-closure dependency shape",
+                &[match shape {
                     DependencyShape::None => "no-dependency",
                     DependencyShape::StagedBundle => "staged-bundle",
                     DependencyShape::RpmClosure => "rpm-closure",
-                }
-            )));
+                }],
+            ));
         }
         Ok(())
     }

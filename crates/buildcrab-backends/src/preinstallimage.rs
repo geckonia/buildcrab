@@ -295,7 +295,7 @@ impl RecipeBackend for PreinstallImageBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "preinstallimage")?;
+        validate_image_plan(request, "preinstallimage", &[])?;
         self.validate_init(request)?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;

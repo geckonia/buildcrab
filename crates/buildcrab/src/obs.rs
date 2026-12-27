@@ -2267,10 +2267,11 @@ fn resolve_distro(
         // stock recipes generate the SBOM beside the build
         // artifacts and no plan models that generation;
         // the other backends' SBOM is publisher-generated.
-        // Docker additionally refuses `dockerarg`: the
-        // stock docker recipe passes it as `--build-arg`
-        // and no plan models build arguments; no other
-        // stock recipe consumes it.
+        // Docker models `dockerarg:NAME=value` as
+        // `--build-arg` stamps judged whole, so its
+        // buildflags travel to the backend as the applied
+        // `buildflags` setting (the rpm shape); no other
+        // stock recipe consumes dockerarg.
         // Spec buildflags travel to the rpm backend, which
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
@@ -2296,6 +2297,9 @@ fn resolve_distro(
                         },
                     )
                     .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
+                    if build_type == BuildType::Docker {
+                        retained.push((key, values));
+                    }
                 } else {
                     retained.push((key, values));
                 }
@@ -2331,10 +2335,13 @@ fn resolve_distro(
         let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
         // Settings a non-spec backend applies: arch honours
         // the buildconfig Release template as its pkgrel
-        // stamp opt-in. Every other setting refuses rather
-        // than travelling to a backend that drops it.
+        // stamp opt-in, docker applies its buildflags as
+        // `--build-arg` stamps. Every other setting
+        // refuses rather than travelling to a backend
+        // that drops it.
         let applied: &[&str] = match build_type {
             BuildType::Arch => &["release"],
+            BuildType::Docker => &["buildflags"],
             _ => &[],
         };
         let unapplied: Vec<&str> = settings
@@ -12466,7 +12473,9 @@ Source: demo
                 assert!(error.contains("sbom"), "{build_type:?} {format}: {error}");
             }
             // Scheduler flags beside no SBOM request still
-            // pass and are consumed.
+            // pass; docker's buildflags travel to the
+            // backend that judges them whole, kiwi's are
+            // consumed here.
             fs::write(
                 &dist,
                 format!(
@@ -12478,19 +12487,29 @@ Source: demo
             .unwrap();
             let (distro, _) =
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None).unwrap();
-            assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
+            if build_type == BuildType::Docker {
+                assert_eq!(
+                    distro.settings().get("buildflags").map(Vec::as_slice),
+                    Some(["genmetaalgo:1".to_owned()].as_slice()),
+                    "{distro:?}"
+                );
+            } else {
+                assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
+            }
         }
     }
 
     #[test]
-    fn buildconfig_dockerarg_buildflag_refuses_for_docker_only() {
+    fn buildconfig_dockerarg_buildflag_travels_to_docker_only() {
         // Stock build-recipe-docker passes each
         // dockerarg:NAME=value as --build-arg (a stock
         // config default, e.g. TARGETARCH) and the docker
-        // plan models no build arguments, so the flag
-        // refuses naming it instead of being consumed and
-        // dropped. Stock kiwi does not consume it, so it
-        // still passes there.
+        // plan models the stamp judged whole: a valid
+        // shape travels as the applied buildflags setting,
+        // a malformed shape refuses naming the flag
+        // without echoing the value, instead of stock
+        // silently ignoring it. Stock kiwi does not
+        // consume it, so it still passes there consumed.
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join(".build.config");
         let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
@@ -12505,11 +12524,22 @@ Source: demo
             )
             .unwrap();
         };
-        for flag in [
-            "dockerarg:TARGETARCH=amd64",
-            "dockerarg:banana",
-            "dockerarg",
-        ] {
+        write(BuildType::Docker, "dockerarg:TARGETARCH=amd64");
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Docker,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            distro.settings().get("buildflags").map(Vec::as_slice),
+            Some(["dockerarg:TARGETARCH=amd64".to_owned()].as_slice()),
+            "{distro:?}"
+        );
+        for flag in ["dockerarg:banana", "dockerarg:", "dockerarg"] {
             write(BuildType::Docker, flag);
             let error = resolve_distro(
                 &args,
@@ -12521,9 +12551,9 @@ Source: demo
             )
             .unwrap_err();
             assert!(error.contains("dockerarg"), "{flag}: {error}");
-            assert!(!error.contains("amd64"), "{flag}: {error}");
         }
-        // Plain docker without dockerarg still resolves.
+        // Scheduler flags beside no dockerarg travel with
+        // the setting the docker backend judges whole.
         write(BuildType::Docker, "genmetaalgo:1");
         let (distro, _) = resolve_distro(
             &args,
@@ -12534,7 +12564,11 @@ Source: demo
             None,
         )
         .unwrap();
-        assert!(distro.settings().is_empty(), "{distro:?}");
+        assert_eq!(
+            distro.settings().get("buildflags").map(Vec::as_slice),
+            Some(["genmetaalgo:1".to_owned()].as_slice()),
+            "{distro:?}"
+        );
         // Kiwi does not consume dockerarg: unchanged.
         write(BuildType::Kiwi, "dockerarg:TARGETARCH=amd64");
         let (distro, _) = resolve_distro(

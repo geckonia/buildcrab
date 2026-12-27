@@ -360,7 +360,7 @@ impl RecipeBackend for KiwiBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "kiwi")?;
+        validate_image_plan(request, "kiwi", &[])?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;

@@ -262,13 +262,18 @@ pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result
 
 /// Plan-time judgement shared by the image backends:
 /// request shape, honoured fields and dependency flags,
-/// distro settings (none applied), and the init judgement
+/// distro settings (only `applied_settings` honoured, the
+/// rest refuse naming the key), and the init judgement
 /// re-checked so plan and init cannot drift.
-pub(crate) fn validate_image_plan(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
+pub(crate) fn validate_image_plan(
+    request: &BuildRequest,
+    label: &str,
+    applied_settings: &[&str],
+) -> Result<(), BackendError> {
     validate_request(request)?;
     buildcrab_core::backend::validate_request_fields(request, IMAGE_REQUEST_FIELDS)?;
     buildcrab_core::backend::validate_dependency_flags(request, IMAGE_DEPENDENCY_FLAGS)?;
-    validate_distro_settings(request, &[])?;
+    validate_distro_settings(request, applied_settings)?;
     validate_image_init(request, label)
 }
 
@@ -434,9 +439,9 @@ pub fn package_identity<'a>(package: Option<&'a str>, disturl: Option<&'a str>) 
 /// it instead of dropping silently. Docker and kiwi take
 /// [`BuildflagPolicy::docker`] / [`BuildflagPolicy::kiwi`]:
 /// stock generates their SBOM beside the build artifacts
-/// and no plan models that generation, and stock docker
-/// additionally consumes `dockerarg` build arguments no
-/// plan models.
+/// and no plan models that generation; stock docker
+/// additionally consumes `dockerarg` build arguments,
+/// which the docker plan models as `--build-arg` stamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildflagPolicy {
     /// `changelogfulltimestamps` is honoured (rpm stamps
@@ -461,13 +466,16 @@ pub struct BuildflagPolicy {
     /// (rpm, deb, arch, apk, flatpak, preinstallimage,
     /// productcompose) the flag passes.
     pub sbom_recipe_generated: bool,
-    /// `dockerarg:NAME=value` is consumed by the stock
-    /// docker recipe as a `--build-arg` (and loaded into
-    /// its recipe-expansion variables) and the plan does
-    /// not model build arguments, so the flag refuses
-    /// naming it instead of dropping silently. No other
-    /// stock recipe consumes it, so it passes elsewhere.
-    pub dockerarg_recipe_consumed: bool,
+    /// `dockerarg:NAME=value` is modelled as a
+    /// `--build-arg` stamp (the docker plan, as the stock
+    /// docker recipe passes it and loads it into its
+    /// recipe-expansion variables), judged whole at the
+    /// stock-passed shape: a bare, empty, or
+    /// silently-ignored shape refuses naming the flag
+    /// instead of stock dropping it. No other
+    /// stock recipe consumes it, so a nonempty value
+    /// passes elsewhere.
+    pub dockerarg_modelled: bool,
 }
 
 impl BuildflagPolicy {
@@ -479,7 +487,7 @@ impl BuildflagPolicy {
             maxjobs: true,
             excludebuild_flavor_scoped: true,
             sbom_recipe_generated: false,
-            dockerarg_recipe_consumed: false,
+            dockerarg_modelled: false,
         }
     }
 
@@ -492,16 +500,16 @@ impl BuildflagPolicy {
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: false,
-            dockerarg_recipe_consumed: false,
+            dockerarg_modelled: false,
         }
     }
 
     /// The docker backend's policy: scheduler/publisher
-    /// flags only, with `sbom:<format>` and `dockerarg`
-    /// refusing. The stock docker recipe generates the
-    /// SBOM beside the build artifacts and passes each
-    /// `dockerarg:NAME=value` as a `--build-arg`; no plan
-    /// models either.
+    /// flags, `sbom:<format>` refusing (the stock docker
+    /// recipe generates the SBOM beside the build
+    /// artifacts and no plan models that generation), and
+    /// `dockerarg:NAME=value` modelled as `--build-arg`
+    /// stamps judged whole.
     pub const fn docker() -> Self {
         Self {
             changelog_full_timestamps: false,
@@ -509,7 +517,7 @@ impl BuildflagPolicy {
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: true,
-            dockerarg_recipe_consumed: true,
+            dockerarg_modelled: true,
         }
     }
 
@@ -525,7 +533,7 @@ impl BuildflagPolicy {
             maxjobs: false,
             excludebuild_flavor_scoped: false,
             sbom_recipe_generated: true,
-            dockerarg_recipe_consumed: false,
+            dockerarg_modelled: false,
         }
     }
 }
@@ -552,6 +560,62 @@ fn package_flavor_package(value: &str) -> Option<&str> {
     let mut segments = value.split(':');
     let package = segments.next()?;
     (!package.is_empty() && segments.all(|segment| !segment.is_empty())).then_some(package)
+}
+
+/// One `dockerarg:NAME=value` value judged whole, at
+/// the shape stock passes: `build-recipe-docker`
+/// forwards any kv matching `[a-zA-Z0-9_]*=*` (first
+/// character alphanumeric or underscore, the rest
+/// free, so digit-start and dash/dot/colon names stamp
+/// as stock stamps them and podman consumes them), and
+/// silently ignores the rest. The silently-ignored
+/// shapes (no `=`, empty or bad first character,
+/// whitespace/control in the name token) refuse here
+/// instead of dropping; an empty value is stock's
+/// `NAME=` stamp, and a value carries no control.
+fn parse_dockerarg(value: &str) -> Option<(&str, &str)> {
+    let (name, value) = value.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphanumeric() || first == '_')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// The `--build-arg` stamps a `buildflags` setting
+/// carries for the docker plan: each
+/// `dockerarg:NAME=value` in config order (duplicates
+/// kept, as stock passes them; podman judges the last),
+/// judged whole through [`parse_dockerarg`]. Other
+/// buildflags are the shared validator's judgement, not
+/// stamps. A malformed dockerarg refuses naming the
+/// flag, never echoing its value.
+pub(crate) fn docker_build_args(values: &[String]) -> Result<Vec<String>, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(
+            "buildflag dockerarg is not supported by this backend; refusing \
+             instead of dropping it"
+                .into(),
+        )
+    };
+    let mut stamps = Vec::new();
+    for flag in values {
+        let Some(value) = flag.strip_prefix("dockerarg:") else {
+            if flag == "dockerarg" {
+                return Err(refuse());
+            }
+            continue;
+        };
+        if parse_dockerarg(value).is_none() {
+            return Err(refuse());
+        }
+        stamps.push(value.to_owned());
+    }
+    Ok(stamps)
 }
 
 /// Buildflags the plan honours, shared by every backend
@@ -632,11 +696,16 @@ pub fn validate_buildflags(
             // dockerarg:NAME=value as --build-arg and loads
             // it into its recipe-expansion variables; a
             // stock config default (TARGETARCH), not an
-            // exotic shape. The docker plan models no build
-            // arguments, so every dockerarg shape refuses
-            // there. No other stock recipe consumes it, so
-            // it passes under the other policies.
-            "dockerarg" if !policy.dockerarg_recipe_consumed => argument,
+            // exotic shape. The docker plan models the
+            // stamp, judged whole: a bare, empty, or
+            // malformed shape refuses instead of stock
+            // silently ignoring it. No other stock recipe
+            // consumes it, so a nonempty value passes
+            // under the other policies.
+            "dockerarg" if policy.dockerarg_modelled => {
+                value.is_some_and(|value| parse_dockerarg(value).is_some())
+            }
+            "dockerarg" => argument,
             "obsgendiff" => matches!(value, None | Some("0" | "1")),
             // SBOM files for a repository are generated
             // by the publisher, and onlydirectrepos constrains
@@ -1451,17 +1520,42 @@ mod tests {
             );
         }
         // Docker only: the stock docker recipe passes each
-        // dockerarg:NAME=value as --build-arg and no plan
-        // models build arguments, so every dockerarg shape
-        // refuses naming the flag, without echoing the
-        // value. The other stock recipe-consumed container
-        // flags are unknown names and refuse the same way.
+        // dockerarg:NAME=value as --build-arg and the plan
+        // models the stamp judged whole at the
+        // stock-passed shape: those stamps pass (empty
+        // value included), every silently-ignored shape
+        // refuses naming the flag
+        // without echoing the value, instead of stock
+        // silently ignoring it. The other stock
+        // recipe-consumed container flags are unknown
+        // names and refuse the same way.
         let docker = BuildflagPolicy::docker();
         for flag in [
             "dockerarg:TARGETARCH=amd64",
+            "dockerarg:KUBEVIRTFROM=opensuse/tumbleweed",
+            "dockerarg:EMPTY=",
+            "dockerarg:_PRIVATE=x",
+            // Stock-passed shapes: digit-start and
+            // dash/dot/colon names stamp as stock stamps
+            // them; a whitespace value podman consumes.
+            "dockerarg:9LIVES=amd64",
+            "dockerarg:HAS-DASH=amd64",
+            "dockerarg:HAS.DOT=amd64",
+            "dockerarg:HAS:COLON=amd64",
+            "dockerarg:NAME=has space",
+        ] {
+            assert!(
+                validate_buildflags(&flags(&[flag]), docker, known).is_ok(),
+                "{flag}"
+            );
+        }
+        for flag in [
             "dockerarg:banana",
             "dockerarg:",
             "dockerarg",
+            "dockerarg:=amd64",
+            "dockerarg:-DASH=amd64",
+            "dockerarg:HAS SPACE=amd64",
             "container-build-format:oci",
             "container-compression-format:zstd",
             "container-timestamp:123",
@@ -1471,6 +1565,20 @@ mod tests {
             assert!(error.to_string().contains(name), "{flag}: {error}");
             assert!(!error.to_string().contains("amd64"), "{flag}: {error}");
         }
+        // The stamps travel in config order, duplicates
+        // kept; other flags are not stamps, and a
+        // malformed dockerarg refuses the extraction too.
+        assert_eq!(
+            docker_build_args(&flags(&[
+                "genmetaalgo:1",
+                "dockerarg:TARGETARCH=amd64",
+                "dockerarg:TARGETARCH=arm64",
+            ]))
+            .unwrap(),
+            ["TARGETARCH=amd64", "TARGETARCH=arm64"]
+        );
+        assert!(docker_build_args(&flags(&["dockerarg:banana"])).is_err());
+        assert!(docker_build_args(&flags(&["dockerarg"])).is_err());
         // Kiwi does not consume dockerarg, so its existing
         // behaviour is unchanged: a value passes, a bare
         // flag refuses. Its own stock recipe-consumed

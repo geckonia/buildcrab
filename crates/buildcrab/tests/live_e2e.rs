@@ -167,6 +167,8 @@ const DEB_HELLO: Case = Case {
         "buildcrab-e2e-hello_1.2.3_all.deb",
         "buildcrab-e2e-hello_1.2.3_amd64.changes",
         "buildcrab-e2e-hello_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-hello_1.2.3.dsc",
+        "buildcrab-e2e-hello_1.2.3.tar.xz",
     ],
     metadata: Some(&[
         "dpkg-deb",
@@ -223,6 +225,43 @@ const DEB_DSC_STAMPED: Case = Case {
         "Package: buildcrab-e2e-hello",
         "Version: 1.2.3+6.1",
         "Architecture: all",
+    ],
+    ..DEB_HELLO
+};
+
+// The baselibs form: a local 64bit target for the built
+// architecture generates the renamed package beside it.
+const DEB_BASELIBS: Case = Case {
+    key: "deb_baselibs_builds",
+    fixture: "deb/baselibs",
+    artifact_names: &[
+        "buildcrab-e2e-hello_1.2.3_all.deb",
+        "buildcrab-e2e-hello-64bit_1.2.3_arm64.deb",
+        "buildcrab-e2e-hello_1.2.3_amd64.changes",
+        "buildcrab-e2e-hello_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-hello_1.2.3.dsc",
+        "buildcrab-e2e-hello_1.2.3.tar.xz",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-hello-64bit",
+        "Version: 1.2.3",
+        "Architecture: arm64",
+    ],
+    ..DEB_HELLO
+};
+
+// The origtar form: the control-form build.origtar tarball
+// exports gzipped beside the source root before the build.
+const DEB_ORIGTAR: Case = Case {
+    key: "deb_origtar_builds",
+    fixture: "deb/origtar",
+    artifact_names: &[
+        "buildcrab-e2e-hello_1.2.3_all.deb",
+        "buildcrab-e2e-hello_1.2.3_amd64.changes",
+        "buildcrab-e2e-hello_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-hello_1.2.3.dsc",
+        "buildcrab-e2e-hello_1.2.3.tar.xz",
+        "upstream.tar.gz",
     ],
     ..DEB_HELLO
 };
@@ -379,6 +418,8 @@ const ALL_CASES: &[&Case] = &[
     &DEB_HELLO,
     &DEB_DSC_HELLO,
     &DEB_DSC_STAMPED,
+    &DEB_BASELIBS,
+    &DEB_ORIGTAR,
     &DEB_BROKEN,
     &ARCH_HELLO,
     &ARCH_BROKEN,
@@ -1328,6 +1369,18 @@ fn deb_dsc_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_dsc_stamped_builds() {
     run_case(&DEB_DSC_STAMPED);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_baselibs_builds() {
+    run_case(&DEB_BASELIBS);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_origtar_builds() {
+    run_case(&DEB_ORIGTAR);
 }
 
 #[test]

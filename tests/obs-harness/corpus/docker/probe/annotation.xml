@@ -1,0 +1,1 @@
+<annotation><repo url="https://example.invalid/anno/" priority="42"/><registry_refname>registry.example.invalid/base:1.2</registry_refname><registry_digest>sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</registry_digest><registry_fatdigest>sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</registry_fatdigest></annotation>

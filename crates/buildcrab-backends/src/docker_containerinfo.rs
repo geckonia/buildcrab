@@ -1,0 +1,567 @@
+//! Pure `container.containerinfo` model in stock
+//! obs-build shape, plus the stock artifact file naming
+//! beside it. Not wired into the docker backend yet: the
+//! backend still renders its modelled subset inline, and
+//! wiring this module in (with the request fields it
+//! needs) is the follow-up that replaces that rendering.
+//!
+//! Stock shape, probed from `Build::Docker::
+//! showcontainerinfo` and `build-recipe-docker` (goldens
+//! under `tests/obs-harness/corpus/docker/probe/`):
+//! sorted keys, three-space indent, `"key" : value`,
+//! trailing newline. `buildtime` is always present as a
+//! number. `name` rides only from `#!BuildName:` (no tag
+//! fallback in the sidecar), `version` from
+//! `#!BuildVersion:` or the first numeric-leading tag,
+//! `release` from the scheduler release argument (not
+//! `#!BuildRelease:`), `milestone` from `#!Milestone:`,
+//! `tags` normalised with `:latest`, `file` the saved
+//! archive name, `disturl` when the worker passes one.
+//! `repos` carries the image repositories the recipe
+//! adds (`zypper ar` / `obs_pkg_mgr add_repo`, last added
+//! first, priority as a string holding `99 - priority`)
+//! followed by annotation repositories (priority as a
+//! number); the two priority shapes are preserved
+//! exactly instead of being unified. `base_registry_*`
+//! rides only from the base container annotation.
+//!
+//! Anything outside that shape refuses: unknown keys,
+//! wrong types, credential-bearing or non-http(s) repo
+//! URLs, a `file` that is not a bare `.tar` name, a
+//! digest that is not `sha256:` plus 64 hex digits.
+//! SBOM generation itself is not modelled here; only
+//! the stock SBOM file naming is, so a caller that
+//! cannot generate the file refuses by name instead of
+//! silently dropping a requested format.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// One `container.containerinfo` document.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<Repo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disturl: Option<String>,
+    pub buildtime: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_registry_refname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_registry_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_registry_fatdigest: Option<String>,
+}
+
+/// One image repository entry. Stock order is the
+/// caller's: recipe repositories last-added first, then
+/// annotation repositories in annotation order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repo {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<RepoPriority>,
+}
+
+/// A repo priority in the shape stock wrote it: a string
+/// for recipe repositories, a number for annotation
+/// repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RepoPriority {
+    Text(String),
+    Number(u64),
+}
+
+/// A containerinfo shape outside the modelled stock
+/// surface. The message names the field, never echoes a
+/// credential-bearing value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInfoError(String);
+
+impl fmt::Display for ContainerInfoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContainerInfoError {}
+
+fn refuse(message: impl Into<String>) -> ContainerInfoError {
+    ContainerInfoError(message.into())
+}
+
+fn bare_token(field: &str, value: &str) -> Result<(), ContainerInfoError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '%' | '$'))
+    {
+        Err(refuse(format!(
+            "containerinfo {field} is not a modelled bare token; refusing"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_url(field: &str, value: &str, schemes: &[&str]) -> Result<(), ContainerInfoError> {
+    let authority = schemes
+        .iter()
+        .find_map(|scheme| value.strip_prefix(&format!("{scheme}://")));
+    let Some(authority) = authority else {
+        return Err(refuse(format!(
+            "containerinfo {field} scheme is not modelled; refusing"
+        )));
+    };
+    let host = authority.split('/').next().unwrap_or_default();
+    if host.is_empty()
+        || host.contains('@')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return Err(refuse(format!(
+            "containerinfo {field} is not a modelled URL; refusing"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_digest(field: &str, value: &str) -> Result<(), ContainerInfoError> {
+    let hex = value.strip_prefix("sha256:").unwrap_or_default();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(refuse(format!(
+            "containerinfo {field} is not a sha256 digest; refusing"
+        )));
+    }
+    Ok(())
+}
+
+impl ContainerInfo {
+    fn validate(&self) -> Result<(), ContainerInfoError> {
+        for (field, value) in [
+            ("name", &self.name),
+            ("version", &self.version),
+            ("release", &self.release),
+            ("milestone", &self.milestone),
+            ("base_registry_refname", &self.base_registry_refname),
+        ] {
+            if let Some(value) = value {
+                bare_token(field, value)?;
+            }
+        }
+        for tag in &self.tags {
+            bare_token("tags", tag)?;
+            if tag.contains('@') {
+                return Err(refuse(
+                    "containerinfo tags carry a digest reference; refusing",
+                ));
+            }
+        }
+        for repo in &self.repos {
+            validate_url("repos url", &repo.url, &["http", "https"])?;
+            if let Some(RepoPriority::Text(priority)) = &repo.priority
+                && (priority.is_empty() || !priority.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(refuse(
+                    "containerinfo repos priority is not a modelled string; refusing",
+                ));
+            }
+        }
+        if let Some(file) = &self.file
+            && (!file.ends_with(".tar")
+                || file.contains('/')
+                || file.contains('\\')
+                || file.len() <= ".tar".len())
+        {
+            return Err(refuse(
+                "containerinfo file is not a bare .tar name; refusing",
+            ));
+        }
+        if let Some(disturl) = &self.disturl {
+            validate_url("disturl", disturl, &["obs", "http", "https"])?;
+        }
+        for (field, value) in [
+            ("base_registry_digest", &self.base_registry_digest),
+            ("base_registry_fatdigest", &self.base_registry_fatdigest),
+        ] {
+            if let Some(value) = value {
+                validate_digest(field, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Render in stock `Build::SimpleJSON` shape: sorted
+    /// keys, three-space indent, `"key" : value`,
+    /// trailing newline.
+    pub fn render(&self) -> Result<String, ContainerInfoError> {
+        self.validate()?;
+        let value = serde_json::to_value(self)
+            .map_err(|error| refuse(format!("containerinfo render failed: {error}")))?;
+        let mut rendered = String::new();
+        render_value(&value, 0, &mut rendered);
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    /// Parse a stock containerinfo document. Unknown
+    /// keys, wrong types, and unmodelled shapes refuse
+    /// instead of being dropped.
+    pub fn parse(text: &str) -> Result<Self, ContainerInfoError> {
+        let info: Self = serde_json::from_str(text)
+            .map_err(|error| refuse(format!("containerinfo does not parse: {error}")))?;
+        info.validate()?;
+        Ok(info)
+    }
+}
+
+fn render_value(value: &serde_json::Value, depth: usize, out: &mut String) {
+    let indent = "   ".repeat(depth);
+    let inner = "   ".repeat(depth + 1);
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let mut first = true;
+            // serde_json without preserve_order keeps the
+            // map sorted by key, as stock renders it.
+            for (key, entry) in map {
+                if !first {
+                    out.push_str(",\n");
+                }
+                first = false;
+                out.push_str(&inner);
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push_str(" : ");
+                render_value(entry, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&indent);
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let mut first = true;
+            for item in items {
+                if !first {
+                    out.push_str(",\n");
+                }
+                first = false;
+                out.push_str(&inner);
+                render_value(item, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&indent);
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// A build tag as stock normalises it for the sidecar:
+/// an untagged reference gains `:latest`.
+pub fn normalize_tag(tag: &str) -> String {
+    let tail = tag.rsplit('/').next().unwrap_or(tag);
+    if tail.contains(':') {
+        tag.to_owned()
+    } else {
+        format!("{tag}:latest")
+    }
+}
+
+/// The sidecar version stock derives when the recipe
+/// carries no `#!BuildVersion:`: the first tag whose
+/// tag part starts with a digit.
+pub fn version_from_tags(tags: &[String]) -> Option<String> {
+    tags.iter().find_map(|tag| {
+        let (_, version) = tag.rsplit_once(':')?;
+        version
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+            .then(|| version.to_owned())
+    })
+}
+
+/// The priority string stock records for a
+/// `zypper ar -p <priority>` repository: `99 - priority`
+/// as text. A priority stock would render negative
+/// refuses instead of being carried.
+pub fn zypper_repo_priority(priority: u32) -> Result<RepoPriority, ContainerInfoError> {
+    99u32
+        .checked_sub(priority)
+        .map(|value| RepoPriority::Text(value.to_string()))
+        .ok_or_else(|| refuse("docker zypper repo priority above 99 is not modelled; refusing"))
+}
+
+/// The stock archive file stem `build-recipe-docker`
+/// derives: `name-version` when both are known (the
+/// name here is the `show` name, which falls back to
+/// the first tag's repository), else the first tag
+/// retagged with the version and flavour, else the
+/// first tag; `/` and `:` become `-`, a non-linux OS
+/// appends `_<os>`, then `.<arch>` and `-<release>`.
+pub fn stock_file_stem(
+    name: Option<&str>,
+    version: Option<&str>,
+    first_tag: &str,
+    flavor: Option<&str>,
+    arch: &str,
+    release: Option<&str>,
+    goos: Option<&str>,
+) -> Result<String, ContainerInfoError> {
+    bare_token("file name", first_tag)?;
+    bare_token("file arch", arch)?;
+    let arch = arch.split(':').next().unwrap_or(arch);
+    let mut stem = match (name, version) {
+        (Some(name), Some(version)) => {
+            bare_token("file name", name)?;
+            bare_token("file version", version)?;
+            format!("{name}-{version}")
+        }
+        (_, Some(version)) => {
+            bare_token("file version", version)?;
+            let repository = first_tag.split(':').next().unwrap_or(first_tag);
+            match flavor {
+                Some(flavor) => {
+                    bare_token("file flavor", flavor)?;
+                    format!("{repository}:{version}-{flavor}")
+                }
+                None => format!("{repository}:{version}"),
+            }
+        }
+        _ => first_tag.to_owned(),
+    };
+    stem = stem.replace(['/', ':'], "-");
+    if let Some(goos) = goos
+        && goos != "linux"
+    {
+        bare_token("file os", goos)?;
+        stem.push('_');
+        stem.push_str(goos);
+    }
+    stem.push('.');
+    stem.push_str(arch);
+    if let Some(release) = release {
+        bare_token("file release", release)?;
+        stem.push('-');
+        stem.push_str(release);
+    }
+    Ok(stem)
+}
+
+/// The stock SBOM file name beside the archive for one
+/// requested format. A format stock does not generate
+/// refuses naming it, so a requested SBOM is never
+/// silently dropped.
+pub fn sbom_file_name(stem: &str, format: &str) -> Result<String, ContainerInfoError> {
+    bare_token("file stem", stem)?;
+    match format {
+        "spdx" => Ok(format!("{stem}.spdx.json")),
+        "cyclonedx" => Ok(format!("{stem}.cdx.json")),
+        other => Err(refuse(format!(
+            "docker sbom format {other} is not modelled; refusing"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn golden(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/obs-harness/corpus/docker/probe")
+            .join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("golden {}: {error}", path.display()))
+    }
+
+    #[test]
+    fn stock_goldens_parse_and_render_byte_identical() {
+        for name in [
+            "full.containerinfo",
+            "repos.containerinfo",
+            "annotation.containerinfo",
+        ] {
+            let text = golden(name);
+            let parsed = ContainerInfo::parse(&text).unwrap();
+            assert_eq!(parsed.render().unwrap(), text, "{name}");
+        }
+    }
+
+    #[test]
+    fn full_shape_fields_match_stock_probe() {
+        let parsed = ContainerInfo::parse(&golden("full.containerinfo")).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("example-app"));
+        assert_eq!(parsed.version.as_deref(), Some("1.2.3"));
+        // The scheduler release, not #!BuildRelease: 4.
+        assert_eq!(parsed.release.as_deref(), Some("7"));
+        assert_eq!(parsed.milestone.as_deref(), Some("1"));
+        assert_eq!(parsed.buildtime, 1_700_000_000);
+        assert_eq!(
+            parsed.disturl.as_deref(),
+            Some("obs://example.invalid/demo/example-app")
+        );
+        assert_eq!(parsed.tags, ["example/app:1.2.3-4", "example/app:latest"]);
+    }
+
+    #[test]
+    fn repos_keep_stock_order_and_priority_shapes() {
+        let parsed = ContainerInfo::parse(&golden("annotation.containerinfo")).unwrap();
+        assert_eq!(parsed.name, None, "no tag fallback for the sidecar name");
+        assert_eq!(parsed.version.as_deref(), Some("2.0"));
+        assert_eq!(
+            parsed.repos,
+            [
+                Repo {
+                    url: "https://example.invalid/other/".into(),
+                    priority: None,
+                },
+                Repo {
+                    url: "https://example.invalid/repo/".into(),
+                    priority: Some(RepoPriority::Text("9".into())),
+                },
+                Repo {
+                    url: "https://example.invalid/anno/".into(),
+                    priority: Some(RepoPriority::Number(42)),
+                },
+            ]
+        );
+        assert_eq!(
+            parsed.base_registry_refname.as_deref(),
+            Some("registry.example.invalid/base:1.2")
+        );
+        assert_eq!(
+            zypper_repo_priority(90).unwrap(),
+            RepoPriority::Text("9".into())
+        );
+        assert!(zypper_repo_priority(100).is_err());
+    }
+
+    #[test]
+    fn tag_normalisation_and_version_derivation_match_stock() {
+        assert_eq!(normalize_tag("example/app"), "example/app:latest");
+        assert_eq!(normalize_tag("example/app:1.0"), "example/app:1.0");
+        assert_eq!(
+            normalize_tag("registry.example.invalid:5000/app"),
+            "registry.example.invalid:5000/app:latest"
+        );
+        let tags = vec![
+            "example/app:latest".to_owned(),
+            "example/app:2.0".to_owned(),
+        ];
+        assert_eq!(version_from_tags(&tags).as_deref(), Some("2.0"));
+        assert_eq!(version_from_tags(&tags[..1]), None);
+    }
+
+    #[test]
+    fn stock_file_stem_and_sbom_names_match_recipe() {
+        assert_eq!(
+            stock_file_stem(
+                Some("example-app"),
+                Some("1.2.3"),
+                "example/app:1.2.3-4",
+                None,
+                "x86_64",
+                Some("7"),
+                Some("linux"),
+            )
+            .unwrap(),
+            "example-app-1.2.3.x86_64-7"
+        );
+        assert_eq!(
+            stock_file_stem(
+                None,
+                Some("2.0"),
+                "example/app:latest",
+                Some("extra"),
+                "aarch64:ilp32",
+                None,
+                None,
+            )
+            .unwrap(),
+            "example-app-2.0-extra.aarch64"
+        );
+        assert_eq!(
+            stock_file_stem(
+                None,
+                None,
+                "example/app:latest",
+                None,
+                "x86_64",
+                None,
+                Some("windows")
+            )
+            .unwrap(),
+            "example-app-latest_windows.x86_64"
+        );
+        assert_eq!(
+            sbom_file_name("example-app-1.2.3.x86_64-7", "spdx").unwrap(),
+            "example-app-1.2.3.x86_64-7.spdx.json"
+        );
+        assert_eq!(
+            sbom_file_name("example-app-1.2.3.x86_64-7", "cyclonedx").unwrap(),
+            "example-app-1.2.3.x86_64-7.cdx.json"
+        );
+        assert!(sbom_file_name("stem", "banana").is_err());
+    }
+
+    #[test]
+    fn exotic_shapes_refuse_instead_of_dropping() {
+        for text in [
+            // Unknown key.
+            "{\"buildtime\":1,\"surprise\":true}",
+            // buildtime as string, missing, or negative.
+            "{\"buildtime\":\"1\"}",
+            "{}",
+            "{\"buildtime\":-1}",
+            // Credential-bearing repo and disturl.
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://user:secret@example.invalid/\"}]}",
+            "{\"buildtime\":1,\"disturl\":\"obs://user@example.invalid/pkg\"}",
+            // Non-http(s) repo scheme.
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"ftp://example.invalid/\"}]}",
+            // Repo entry with an unknown key.
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"x\":1}]}",
+            // file escaping the archive directory.
+            "{\"buildtime\":1,\"file\":\"../container.tar\"}",
+            "{\"buildtime\":1,\"file\":\"container.tgz\"}",
+            // Digest tag and short digest.
+            "{\"buildtime\":1,\"tags\":[\"example/app@sha256:abc\"]}",
+            "{\"buildtime\":1,\"base_registry_digest\":\"sha256:abc\"}",
+            // Priority shapes stock never writes.
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":\"-9\"}]}",
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":1.5}]}",
+        ] {
+            assert!(ContainerInfo::parse(text).is_err(), "{text}");
+        }
+        let mut info = ContainerInfo::parse(&golden("full.containerinfo")).unwrap();
+        info.file = Some("dir/container.tar".into());
+        assert!(info.render().is_err());
+    }
+}

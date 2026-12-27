@@ -1034,7 +1034,10 @@ impl BuildType {
     }
 
     /// Backend id for types with a backend slot; the rest refuse at
-    /// init naming the type, never silently approximated.
+    /// init naming the type, never silently approximated. A
+    /// backend with no claimed entry (kiwi, docker,
+    /// preinstallimage, productcompose) still refuses every
+    /// build at the claimed-entry check.
     fn backend(self) -> Option<&'static str> {
         match self {
             BuildType::Spec => Some("rpm"),
@@ -1042,7 +1045,11 @@ impl BuildType {
             BuildType::Arch => Some("arch"),
             BuildType::Apk => Some("apk"),
             BuildType::Flatpak => Some("flatpak"),
-            _ => None,
+            BuildType::Docker => Some("docker"),
+            BuildType::Kiwi => Some("kiwi"),
+            BuildType::ProductCompose => Some("productcompose"),
+            BuildType::PreinstallImage => Some("preinstallimage"),
+            BuildType::Other(_) => None,
         }
     }
 

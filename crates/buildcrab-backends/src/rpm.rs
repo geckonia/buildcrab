@@ -3361,8 +3361,21 @@ stray prose
     }
 
     #[test]
-    fn ignorearch_only_for_the_emulation_pair() {
-        assert!(crate::ignorearch_needed("x86_64", "aarch64"));
+    fn ignorearch_only_for_the_emulation_pairs() {
+        // Modelled qemu-user pairs from x86_64; modelling
+        // is not claiming (only aarch64 is claimed).
+        for target in ["aarch64", "ppc64le", "s390x", "riscv64"] {
+            assert!(crate::ignorearch_needed("x86_64", target), "{target}");
+            assert!(crate::modelled_cross_target("x86_64", target), "{target}");
+        }
+        // i586/i686 are native compat: modelled, no
+        // --ignorearch.
+        for target in ["i586", "i686"] {
+            assert!(!crate::ignorearch_needed("x86_64", target), "{target}");
+            assert!(crate::modelled_cross_target("x86_64", target), "{target}");
+        }
+        assert!(!crate::modelled_cross_target("aarch64", "x86_64"));
+        assert!(!crate::modelled_cross_target("x86_64", "armv7l"));
         // Native aliases keep RPM's architecture check.
         for (host, target) in [
             ("x86_64", "x86_64"),

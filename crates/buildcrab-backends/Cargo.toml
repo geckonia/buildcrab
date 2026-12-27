@@ -23,6 +23,7 @@ deb822-lossless = { version = "0.5", default-features = false }
 debversion = { version = "0.5", default-features = false }
 opensuse-spec-model = "0.5.3"
 rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }
+roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tree-sitter = "0.27"

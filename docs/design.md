@@ -188,10 +188,22 @@ Target supported set (not yet supported):
   for offline build, runtime/SDK tarball unpack, flatpak-builder +
   build-bundle delegation, single unsigned `.flatpak` bundle
   artifact in `OTHER/`
-- kiwi images
-- docker/podman container recipes
-- preinstallimage
-- productcompose
+- kiwi images — narrow core modelled (one appliance
+  type, image/bootstrap package sets, kiwi-ng delegation
+  over the offline closure; product type, repository,
+  profiles, and containerconfig refuse by name), unclaimed
+- docker/podman container recipes — narrow core modelled
+  (`FROM scratch` with build tags, podman build/save
+  offline; registry bases, remote assets, and OBS
+  repositories refuse by name), unclaimed
+- preinstallimage — narrow core modelled
+  (`Name:`/`BuildRequires:`/`#!BuildIgnore:`, root tar and
+  info file from the root rpmdb), unclaimed
+- productcompose — narrow core modelled
+  (name/version/architectures/packagesets/content/unpack
+  with set resolution, product-composer delegation;
+  flavors, milestone, iso/baseiso, source, debug, and
+  build_options refuse by name), unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,
 artifact list, `rpm -qp` metadata minus buildhost/time, payload

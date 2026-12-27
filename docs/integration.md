@@ -91,8 +91,15 @@ One engine, two caller surfaces:
   preamble does, and disables install-post processing
   as stock's generated spec does, so root brp scripts do
   not reprocess the already-built payload; Icon and
-  Prefixes tags are not carried. Changelog,
-  file-flag/capability metadata, explicit
+  Prefixes tags are not carried. The source changelog
+  is carried as stock `mkbaselibs` copies it, each entry
+  dated by the UTC date of its recorded time: a noon-UTC
+  entry time (the rpmbuild shape) round-trips exactly,
+  any other time re-stores as noon UTC on the same UTC
+  date, where stock's localtime rendering shifts the
+  date a day east of UTC. An unmodelled changelog record
+  refuses instead of dropping the entry.
+  File-flag/capability metadata, explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package
   with no library or relocated-config payload fails the

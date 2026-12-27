@@ -693,7 +693,7 @@ fn package_flavor_package(value: &str) -> Option<&str> {
 /// whitespace/control in the name token) refuse here
 /// instead of dropping; an empty value is stock's
 /// `NAME=` stamp, and a value carries no control.
-fn parse_dockerarg(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_dockerarg(value: &str) -> Option<(&str, &str)> {
     let (name, value) = value.split_once('=')?;
     let mut chars = name.chars();
     let first = chars.next()?;

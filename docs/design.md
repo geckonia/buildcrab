@@ -262,7 +262,17 @@ Target supported set (not yet supported):
   a flavour build as stock appends it (duplicate
   build-args last-wins); a malformed dockerarg stock
   silently drops refuses by name instead, a
-  deliberate fail-closed divergence. The
+  deliberate fail-closed divergence. `FROM`
+  expansion judges as stock parse does: a pre-`FROM`
+  `ARG` takes the dockerarg value over its default
+  and `$NAME`/`${NAME}`/`${NAME:-word}`/
+  `${NAME:+word}` expand from it, while an
+  undeclared, valueless, or empty-valued variable
+  stock expands to empty (declaring a `:latest`
+  base) refuses naming it, a same-line `ARG`
+  cross-reference stock pre-expands against prior
+  variables refuses, and a `$` in `#!BuildTag:`
+  refuses because stock never expands tags. The
   `.packages` sidecar always generates by
   introspecting the saved archive (skopeo through
   its transport -- `docker-archive`, or

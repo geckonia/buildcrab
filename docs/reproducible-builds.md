@@ -186,7 +186,17 @@ stay executor-owned.
   clamp instead of ambient umask and wall time. Distro,
   caller, or recipe
   values that undefine a profile macro or set it to a
-  non-profile value refuse naming the macro, as do
+  non-profile value refuse naming the macro; a value
+  already carrying the profile semantics passes (an rpm-true
+  boolean spelling — `Y`/`yes` in any case or a nonzero
+  number, so the openSUSE `Y` and Fedora-style `1` spellings
+  both judge true while `true`/`on` read false in rpm — or
+  `build_mtime_policy clamp_to_buildtime`, the stock
+  openSUSE value, which clamps to the package build time
+  the profile forces to the declared epoch, the same
+  threshold as `clamp_to_source_date_epoch`). A manual
+  `_buildtime` override inconsistent with the declared
+  epoch refuses the same way, as do
   a native-CPU flag (`-march=native`, `-mtune=native`,
   `-mcpu=native`) in the distro optflags setting or in any
   distro, caller, or recipe macro definition under any
@@ -202,9 +212,9 @@ stay executor-owned.
   threaded recipe payload definition (a spec definition
   wins at parse, so it cannot be stripped in
   rpmmacros), a threaded payload shape that cannot be
-  pinned, and a `source_date_epoch` macro definition
-  inconsistent with the declared epoch from any source; a
-  consistent definition passes. Debuginfo macros come from
+  pinned, and a `source_date_epoch` or `_buildtime` macro
+  definition inconsistent with the declared epoch from any
+  source; a consistent definition passes. Debuginfo macros come from
   distro configuration, never invented.
 - deb: build steps assert the dpkg-buildflags reproducible
   area (`timeless`, `fixfilepath`, `fixdebugpath`) through

@@ -1017,12 +1017,18 @@ while [ $# -gt 0 ]; do
   # (plain, move, config) plus the pre-config destination
   # a config removal restores.
   matches() {
-    if printf '%s\n' "$1" | grep -Eq -- "$2"; then return 0; fi
+    # Capture the grep status directly: after an
+    # unsuccessful if with no else, $? is zero, so an
+    # invalid range like [z-a] would silently act as a
+    # non-match instead of refusing.
+    printf '%s\n' "$1" | grep -Eq -- "$2"
     rc=$?
-    if [ "$rc" -gt 1 ]; then
-      printf '%s\n' "baselibs: filter rule is not modelled: $2; refusing" >&2; exit 1
-    fi
-    return 1
+    case "$rc" in
+      0) return 0 ;;
+      1) return 1 ;;
+      *)
+        printf '%s\n' "baselibs: filter rule is not modelled: $2; refusing" >&2; exit 1 ;;
+    esac
   }
   canonical_dest() {
     case "$1" in
@@ -2167,8 +2173,11 @@ fn translate_regex(pattern: &str, line: &str) -> Result<TranslatedRegex, Backend
                     'D' => ere.push_str("[^0-9]"),
                     'w' => ere.push_str("[A-Za-z0-9_]"),
                     'W' => ere.push_str("[^A-Za-z0-9_]"),
-                    's' => ere.push_str("[ \t]"),
-                    'S' => ere.push_str("[^ \t]"),
+                    // Delimiter-safe: the serialized rule is
+                    // tab-delimited, so a literal tab in the
+                    // ERE would split it into value/dest.
+                    's' => ere.push_str("[[:blank:]]"),
+                    'S' => ere.push_str("[^[:blank:]]"),
                     '+' | '?' | '(' | ')' | '|' | '{' | '}' | '*' | '$' | '.' => {
                         ere.push_str(&format!("[{next}]"));
                     }
@@ -2209,8 +2218,12 @@ fn translate_regex(pattern: &str, line: &str) -> Result<TranslatedRegex, Backend
                             break;
                         }
                         '[' if chars.get(i + 1) == Some(&':') => {
+                            // Search after the opening `[:`:
+                            // in `[[:]]` the first `: ]` is
+                            // the opener itself, and slicing
+                            // the name from it would panic.
                             let rest: String = chars[i..].iter().collect();
-                            let Some(end) = rest.find(":]") else {
+                            let Some(end) = rest[2..].find(":]").map(|at| at + 2) else {
                                 return Err(refuse());
                             };
                             let name = &rest[2..end];
@@ -3645,6 +3658,82 @@ mod tests {
                 "rule-config-add\t^/usr/share/demo/.*-helper$",
                 "rule-config-remove\tkde-helper$",
             ]
+        );
+    }
+
+    #[test]
+    fn filter_regex_whitespace_and_malformed_class_shapes() {
+        // The serialized rule is tab-delimited: a \s/\S
+        // translation carrying a literal tab would split
+        // the ERE into value and destination at the IFS
+        // read. The blank classes are delimiter-safe.
+        let rule = encode_baselib_rule(r"+^/usr/lib/\s+lib\S+$", "line").unwrap();
+        assert_eq!(
+            rule,
+            "rule-baselib-add\t^/usr/lib/[[:blank:]]+lib[^[:blank:]]+$"
+        );
+        assert_eq!(rule.matches('\t').count(), 1, "{rule:?}");
+        let rule = encode_config_rule(r"+\S+$", "line").unwrap();
+        assert_eq!(rule, "rule-config-add\t[^[:blank:]]+$");
+        // A malformed POSIX class refuses, never panics:
+        // in `[[:]]` the first `:]` is the opener itself.
+        for bad in ["+[[:]]", "+[[:alpha]", "+[[:bogus:]]", "+[a-"] {
+            assert!(encode_baselib_rule(bad, "line").is_err(), "{bad}");
+        }
+        // A well-formed POSIX class still translates.
+        assert!(encode_baselib_rule("+[[:alpha:]]+", "line").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_refuses_invalid_filter_range() {
+        // [z-a] reaches grep as an invalid range (exit 2):
+        // the script refuses naming the rule instead of
+        // silently treating it as a non-match. The
+        // serialized \S rule beside it exercises the
+        // tab-delimited read whole.
+        let files = "/usr/lib/libdemo.so|33188||0|root|root|4294967295\n\
+                     /usr/lib/libkeep.so|33188||0|root|root|4294967295\n";
+        let modes = "33188\n33188\n";
+        let (ok, stderr, _spec, _files) = generation_stub_shaping(
+            files,
+            modes,
+            &[],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+            "on",
+            &[],
+            &[],
+            "/opt/ia32",
+            "/opt/baselibs/bin",
+            "",
+            &["rule-baselib-remove\t[z-a]"],
+        );
+        assert!(!ok, "invalid range must refuse");
+        assert!(stderr.contains("filter rule is not modelled"), "{stderr}");
+        let (ok, stderr, _spec, files_list) = generation_stub_shaping(
+            files,
+            modes,
+            &[],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+            "on",
+            &[],
+            &[],
+            "/opt/ia32",
+            "/opt/baselibs/bin",
+            "",
+            &["rule-baselib-remove\t^/usr/lib/libdemo[^[:blank:]]+$"],
+        );
+        assert!(ok, "{stderr}");
+        let files_list = files_list.expect("generated file list captured");
+        assert!(
+            !files_list.contains("libdemo.so"),
+            "serialized \\S rule removes the payload: {files_list}"
         );
     }
 

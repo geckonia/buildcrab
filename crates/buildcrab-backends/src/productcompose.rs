@@ -39,10 +39,24 @@
 //! another arch does not satisfy that lookup. The
 //! scheduler parser does not declare it, so a package
 //! outside that set refuses instead of silently
-//! widening the closure. Source, debug,
-//! build_options, scc, repodata, installcheck, and
-//! every other top-level or flavor key refuse by
-//! name. The `__all__` set refuses when applicable: it names the whole
+//! widening the closure. The tree keys `repodata`
+//! and `installcheck` model the same way: the
+//! scheduler parser ignores them, product-composer
+//! applies them to the tree it creates, and a
+//! selected-flavor value overrides the global one
+//! only when truthy, so an empty flavor installcheck
+//! list and a null flavor repodata inherit the
+//! global values. A repodata outside `all`/`split`
+//! and an installcheck entry other than
+//! `ignore_errors` refuse by name, as
+//! product-composer's schema dies on them. The
+//! top-level `bcntsynctag` is the scheduler's OBS
+//! build-counter sync tag, carried as declared
+//! metadata neither parser builds from; an empty
+//! tag and a flavor tag refuse, as neither parser
+//! applies them. Source, debug, build_options, scc,
+//! and every other top-level or flavor key refuse
+//! by name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
 //! Qualified set references (`set architecture=x
 //! flavor=y`, in the stock qualifier order) resolve
@@ -129,6 +143,12 @@ struct ProductCompose {
     #[serde(default)]
     version_from_package: Option<String>,
     #[serde(default)]
+    bcntsynctag: Option<String>,
+    #[serde(default)]
+    repodata: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    installcheck: Vec<String>,
+    #[serde(default)]
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
     // unselected flavor builds in its own job, so its
@@ -169,6 +189,10 @@ struct Flavor {
     product_directory_name: Option<String>,
     #[serde(default)]
     version_from_package: Option<String>,
+    #[serde(default)]
+    repodata: Option<String>,
+    #[serde(default)]
+    installcheck: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -249,11 +273,16 @@ fn check_keys(
     Ok(())
 }
 
-const IDENTITY_KEYS: &[&str] = &[
+/// Keys product-composer overrides from the selected
+/// flavor only when truthy: a null flavor value
+/// inherits the global one instead of refusing.
+const TRUTHY_OVERRIDE_KEYS: &[&str] = &[
     "edition",
     "update",
     "product_directory_name",
     "version_from_package",
+    "repodata",
+    "installcheck",
 ];
 
 const ISO_KEYS: &[&str] = &[
@@ -286,6 +315,9 @@ fn check_nested_keys(
             "update",
             "product_directory_name",
             "version_from_package",
+            "bcntsynctag",
+            "repodata",
+            "installcheck",
             "iso",
             "flavors",
             "packagesets",
@@ -340,16 +372,17 @@ fn check_nested_keys(
                 "update",
                 "product_directory_name",
                 "version_from_package",
+                "repodata",
+                "installcheck",
             ],
             "flavor ",
         )?;
         for (key, value) in flavor {
-            // Identity keys override only when truthy in
-            // product-composer, so a null flavor value
-            // inherits the global one like an empty
-            // string does; other flavor keys refuse.
+            // Truthy-override keys inherit the global
+            // value on a null flavor value in
+            // product-composer; other flavor keys refuse.
             let key = key.as_str().unwrap_or_default();
-            if value.is_null() && !IDENTITY_KEYS.contains(&key) {
+            if value.is_null() && !TRUTHY_OVERRIDE_KEYS.contains(&key) {
                 return Err(unsupported(format!(
                     "productcompose flavor {key} is empty; refusing"
                 )));
@@ -857,6 +890,58 @@ fn parse_productcompose(
         }
     }
     let _ = (&edition, &update, &product_directory_name);
+    // Tree keys are composer-delegated the same way:
+    // the scheduler parser ignores repodata and
+    // installcheck, and product-composer applies the
+    // selected flavor's value only when truthy, so an
+    // empty flavor installcheck list and a null flavor
+    // repodata inherit the global values. Each stated
+    // value is judged, not only the effective one:
+    // product-composer's schema dies on a repodata
+    // outside all/split (empty included) and on an
+    // installcheck entry other than ignore_errors,
+    // in the global and the selected flavor alike.
+    for repodata in [
+        parsed.repodata.as_ref(),
+        flavor.as_ref().and_then(|flavor| flavor.repodata.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !matches!(repodata.as_str(), "all" | "split") {
+            return Err(unsupported(format!(
+                "productcompose repodata {repodata:?} is not modelled; refusing"
+            )));
+        }
+    }
+    for installcheck in [
+        Some(&parsed.installcheck),
+        flavor
+            .as_ref()
+            .and_then(|flavor| flavor.installcheck.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for entry in installcheck {
+            if entry != "ignore_errors" {
+                return Err(unsupported(format!(
+                    "productcompose installcheck entry {entry:?} is not \
+                     modelled; refusing"
+                )));
+            }
+        }
+    }
+    // The build-counter sync tag is scheduler
+    // metadata: the scheduler parser carries the
+    // top-level value and product-composer builds
+    // nothing from it, so the declared set does not
+    // change. An empty tag refuses instead of
+    // silently reading as unset, as the scheduler
+    // parser treats it.
+    if let Some(bcntsynctag) = &parsed.bcntsynctag {
+        validate_bare_name("productcompose bcntsynctag", bcntsynctag)?;
+    }
     let iso = merged_iso(
         parsed.iso.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
@@ -1765,6 +1850,115 @@ packagesets:
     }
 
     #[test]
+    fn tree_and_sync_keys_model_as_delegated() {
+        // Stock-probed on both parsers: the scheduler
+        // parser ignores repodata and installcheck and
+        // carries the top-level bcntsynctag as the OBS
+        // build-counter sync tag (a flavor tag is
+        // ignored there and dropped by product-composer),
+        // while product-composer applies repodata and
+        // installcheck to the tree it creates. The
+        // declared set therefore does not change.
+        let text = format!(
+            "{RECIPE}bcntsynctag: sync-tag-1\nrepodata: split\n\
+             installcheck: [ignore_errors]\n"
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+
+        // Bare and empty global installcheck and a null
+        // repodata are the composer's no-op shapes.
+        for extra in ["installcheck:\n", "installcheck: []\n", "repodata:\n"] {
+            let text = format!("{RECIPE}{extra}");
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), ["skelcd-example"], "{extra}");
+        }
+
+        // Selected-flavor repodata overrides the global
+        // value; an empty flavor installcheck list and
+        // a null flavor repodata do not override in
+        // product-composer (truthy override only), so
+        // they inherit the global values. An unselected
+        // flavor's keys do not refuse.
+        let text = FLAVORED
+            .replace(
+                "content: [mainset]\n",
+                "content: [mainset]\nbcntsynctag: sync-tag-1\n\
+                 repodata: split\ninstallcheck: [ignore_errors]\n",
+            )
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    repodata: all\n    installcheck: []\n    iso:",
+            )
+            .replace(
+                "  arm:\n    architectures: [aarch64]",
+                "  arm:\n    repodata: bogus\n    architectures: [aarch64]",
+            );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let text = FLAVORED
+            .replace(
+                "content: [mainset]\n",
+                "content: [mainset]\nrepodata: split\n\
+                 installcheck: [ignore_errors]\n",
+            )
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    repodata:\n    installcheck:\n    iso:",
+            );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+
+        // Shapes product-composer's schema dies on
+        // refuse by name instead of dying there: a
+        // repodata outside all/split (empty included, in
+        // the global or the selected flavor) and an
+        // installcheck entry other than ignore_errors.
+        // An empty bcntsynctag refuses: the scheduler
+        // parser treats it as unset, so accepting it
+        // would silently drop the sync tag. A flavor
+        // bcntsynctag refuses: neither parser applies it.
+        for (text, variant, needle) in [
+            (format!("{RECIPE}repodata: bogus\n"), None, "repodata"),
+            (format!("{RECIPE}repodata: ''\n"), None, "repodata"),
+            (
+                format!("{RECIPE}installcheck: [bogus]\n"),
+                None,
+                "installcheck",
+            ),
+            (format!("{RECIPE}bcntsynctag: ''\n"), None, "bcntsynctag"),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    repodata: ''\n    iso:",
+                ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    installcheck: [bogus]\n    iso:",
+                ),
+                Some("extra"),
+                "installcheck",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    bcntsynctag: flavor-tag\n    iso:",
+                ),
+                Some("extra"),
+                "bcntsynctag",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (
@@ -1774,7 +1968,6 @@ packagesets:
             (format!("{RECIPE}source: split\n"), "source"),
             (format!("{RECIPE}debug: split\n"), "debug"),
             (format!("{RECIPE}scc:\n  description: example\n"), "scc"),
-            (format!("{RECIPE}bcntsynctag: example\n"), "bcntsynctag"),
             (
                 RECIPE.replace(
                     "- name: blacklist\n  packages: [bad-package]",

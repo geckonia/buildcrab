@@ -341,11 +341,15 @@ Target supported set (not yet supported):
   architecture/flavor overrides, edition/update/
   product_directory_name/version_from_package as
   composer-delegated identity keys with flavor
-  overrides, product-composer delegation; dotted
-  flavors, empty or dotted qualified flavors,
-  non-scheduler architecture names, malformed
-  qualifiers, source, debug, build_options, scc, and
-  other keys refuse by name),
+  overrides, repodata/installcheck as
+  composer-delegated tree keys with flavor
+  overrides, top-level bcntsynctag as scheduler
+  sync metadata, product-composer delegation;
+  dotted flavors, empty or dotted qualified
+  flavors, non-scheduler architecture names,
+  malformed qualifiers, source, debug,
+  build_options, scc, and other keys refuse by
+  name),
   unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,

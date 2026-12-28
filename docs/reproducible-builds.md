@@ -242,6 +242,11 @@ stay executor-owned.
   obscpio overlay, stamp, origtar, build, and baselibs
   steps, so the regenerated source tarball member
   modes follow the profile, not the ambient umask.
+  Every tar the debtransform step writes (the quilt
+  debian tarball, the zip-converted orig tarball)
+  clamps member mtimes to the epoch, older member
+  mtimes preserved; a tarball converted from another
+  tar form keeps its input members as they arrived.
   dpkg-genbuildinfo stamps wall-clock `Build-Date`
   regardless of `SOURCE_DATE_EPOCH`, so a pin step after
   the build rewrites it to the epoch and recomputes the

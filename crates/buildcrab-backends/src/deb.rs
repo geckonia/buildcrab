@@ -3567,7 +3567,12 @@ fn check_dsc_cross_fields(
 /// content in the diff form, and a missing or mismatched
 /// changelog/control all fail naming the construct. Values
 /// travel through the generated manifest, never interpolated
-/// into the script text. The step runs bash with `pipefail`:
+/// into the script text. Every tar the step writes (the
+/// quilt debian tarball, the zip-converted orig tarball)
+/// clamps member mtimes to the epoch through one writer,
+/// preserving older member mtimes; a tarball converted
+/// from another tar form keeps its input members as they
+/// arrived. The step runs bash with `pipefail`:
 /// a decompressor feeding gzip must fail the step on a
 /// corrupt stream, not be masked by the gzip it feeds.
 fn transform_step(
@@ -3579,11 +3584,24 @@ fn transform_step(
     const SCRIPT_HEAD: &str = r#"set -euo pipefail
 umask 0022
 fail() { echo "debtransform: $1" >&2; exit 1; }
+# The one tar writer for archives this step generates:
+# member order bytewise, owners zero, member mtimes
+# clamped to the epoch (older member mtimes preserved,
+# never restamped), pax atime/ctime deleted so no
+# ambient timestamp rides a long-name header. Called
+# only after the epoch derivation sets
+# SOURCE_DATE_EPOCH, declared or changelog-derived.
+clamped_tar() {
+  tar --sort=name --owner=0 --group=0 --numeric-owner \
+    --mtime="@$SOURCE_DATE_EPOCH" --clamp-mtime \
+    --pax-option=delete=atime,delete=ctime "$@"
+}
 src=$1; build=$2; manifest=$3
 get() { awk -F '\t' -v k="$1" '$1 == k { print $2; exit }' "$manifest"; }
 format=$(get format); source=$(get source); version=$(get version)
 tarfile=$(get tar); orig=$(get orig); artifact=$(get artifact); dsc=$(get dsc)
 out=$build/deb-transform; staging=$build/deb-debian
+zip_converted=
 origtree=$build/deb-orig; extracted=$build/deb-source
 rm -rf "$staging" "$origtree" "$extracted" "$build/deb-debtar-tmp" "$build/deb-zip-tmp"
 mkdir -p "$out" "$staging/debian" "$origtree"
@@ -3612,7 +3630,12 @@ case $tarfile in
       || fail "cannot extract $tarfile"
     (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n > "$out/$orig") \
       || fail "cannot convert $tarfile"
-    rm -rf "$build/deb-zip-tmp" ;;
+    # The extracted tree stays for the clamped rewrite
+    # after the epoch derivation below: the epoch is not
+    # known yet when it derives from a changelog the
+    # zip itself may carry, and this conversion tar only
+    # feeds extraction and judging, never publication.
+    zip_converted=1 ;;
   *) fail "source archive $tarfile is not modelled" ;;
 esac
 # Judge the orig archive: one top-level directory, no
@@ -3770,7 +3793,14 @@ fi
 # declared epoch disagreeing with it refuses, and the
 # fake entry below dates at the epoch, never wall time.
 "#;
-    const SCRIPT_TAIL: &str = r#"date=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH" -R)
+    const SCRIPT_TAIL: &str = r#"if [ -n "$zip_converted" ]; then
+  (cd "$build/deb-zip-tmp" && clamped_tar -cf - . \
+     | gzip -n > "$out/.orig-clamped") \
+    || fail "cannot convert $tarfile"
+  mv "$out/.orig-clamped" "$out/$orig"
+  rm -rf "$build/deb-zip-tmp"
+fi
+date=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH" -R)
 awk -v source="$source" -v version="$version" -v date="$date" '
   !done && $0 ~ /^[ \t]*$/ { print; next }
   !done {
@@ -3852,9 +3882,7 @@ if [ "$format" = quilt ]; then
     cp "$out/generated-series" "$staging/debian/patches/series"
   fi
   (cd "$staging" && find . -mindepth 1 -maxdepth 1 -printf '%f\0' | sort -z \
-     | tar --sort=name --owner=0 --group=0 --numeric-owner \
-         --mtime="@$SOURCE_DATE_EPOCH" --null -T - \
-         -cf "$out/debian.tar") \
+     | clamped_tar --null -T - -cf "$out/debian.tar") \
     || fail "cannot create the debian tarball"
   gzip -n9 -c "$out/debian.tar" > "$out/$artifact"
   rm -f "$out/debian.tar"
@@ -11608,21 +11636,25 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(target, path).unwrap();
         }
-        let status = std::process::Command::new("tar")
-            .args([if corrupt_bz2 {
-                "-cjf"
-            } else if tarball.ends_with(".tar") {
-                "-cf"
-            } else {
-                "-czf"
-            }])
-            .arg(dir.join(tarball))
-            .arg("-C")
-            .arg(&orig_src)
-            .arg("hello-1.0")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        if tarball.ends_with(".zip") {
+            write_stored_zip(&dir.join(tarball), &orig_src);
+        } else {
+            let status = std::process::Command::new("tar")
+                .args([if corrupt_bz2 {
+                    "-cjf"
+                } else if tarball.ends_with(".tar") {
+                    "-cf"
+                } else {
+                    "-czf"
+                }])
+                .arg(dir.join(tarball))
+                .arg("-C")
+                .arg(&orig_src)
+                .arg("hello-1.0")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         if corrupt_bz2 {
             // Corrupt the stream tail: the tar payload still
             // decompresses whole, so only the decompressor's
@@ -13103,22 +13135,6 @@ mod tests {
                 "{expected}: {listing}"
             );
         }
-        // Member mtimes clamp to the changelog epoch
-        // (1704067200), never wall time.
-        let verbose = std::process::Command::new("tar")
-            .arg("--full-time")
-            .arg("-tvzf")
-            .arg(&artifact)
-            .output()
-            .unwrap();
-        assert!(verbose.status.success());
-        let verbose = String::from_utf8(verbose.stdout).unwrap();
-        for line in verbose.lines() {
-            assert!(
-                line.contains("2024-01-01 00:00:00"),
-                "member mtime is the epoch: {line}"
-            );
-        }
         let _ = std::fs::remove_dir_all(dir);
 
         let (dir, output) = run_transform_inner(
@@ -13144,5 +13160,225 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stored (uncompressed) zip of the tree under
+    /// `root`, written by hand so the fixture needs no
+    /// host zip tool. Entry timestamps sit after the
+    /// stubbed changelog epoch, except a file named
+    /// `old.txt`, whose entry predates it: the clamp
+    /// must cap the former and preserve the latter.
+    #[cfg(target_os = "linux")]
+    fn write_stored_zip(path: &Path, root: &Path) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for byte in data {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn collect(root: &Path, dir: &Path, entries: &mut Vec<(String, bool, Vec<u8>)>) {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            names.sort();
+            for entry in names {
+                let rel = entry
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if entry.is_dir() {
+                    entries.push((format!("{rel}/"), true, Vec::new()));
+                    collect(root, &entry, entries);
+                } else {
+                    entries.push((rel, false, std::fs::read(&entry).unwrap()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        collect(root, root, &mut entries);
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        for (name, is_dir, data) in &entries {
+            let (dos_date, dos_time) = if name.ends_with("old.txt") {
+                (((2020 - 1980) << 9) | (1 << 5) | 2, 12 << 11)
+            } else {
+                (((2026 - 1980) << 9) | (12 << 5) | 28, 12 << 11)
+            };
+            let crc = crc32(data);
+            let offset = zip.len() as u32;
+            let mode: u32 = if *is_dir { 0o40755 } else { 0o100644 };
+            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&(dos_time as u16).to_le_bytes());
+            zip.extend_from_slice(&(dos_date as u16).to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&(3u16 << 8 | 20).to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&(dos_time as u16).to_le_bytes());
+            central.extend_from_slice(&(dos_date as u16).to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&(mode << 16).to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_offset = zip.len() as u32;
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&central_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, zip).unwrap();
+    }
+
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn debtransform_tar_members_clamp_to_the_epoch() {
+        // Every tar the transform writes -- the quilt
+        // debian tarball and the zip-converted orig
+        // tarball -- clamps member mtimes (directories
+        // and files) to the epoch, declared or derived
+        // from the changelog, preserving older member
+        // mtimes instead of restamping them. The stubbed
+        // changelog epoch is 1704067200 (2024-01-01 UTC);
+        // staging and zip entries carry later wall/entry
+        // times, so an unclamped writer shows those.
+        fn listing(path: &Path) -> String {
+            let output = std::process::Command::new("tar")
+                .args(["--full-time", "-tvzf"])
+                .arg(path)
+                .env("TZ", "UTC")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "tar -tvzf {path:?}");
+            String::from_utf8(output.stdout).unwrap()
+        }
+        let dsc = TRANSFORM_DSC
+            .replace("Format: 1.0", "Format: 3.0 (quilt)")
+            .replace(
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-FILES: data.bin\nDEBTRANSFORM-SERIES: patches.series\n",
+            );
+        let (dir, output) = run_transform_inner(
+            &dsc,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+                ("data.bin", "data\n"),
+                ("patches.series", "fix.patch\n"),
+                ("fix.patch", "--- a/x\n+++ b/x\n"),
+            ],
+            "hello-1.0.tar.gz",
+            &[("src/hello.txt", "hello\n"), ("debian/compat", "13\n")],
+            &[],
+            false,
+            None,
+            Some("1704067200"),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing_text = listing(&dir.join("build/deb-transform/hello_1.0-1.debian.tar.gz"));
+        for expected in [
+            "debian/",
+            "debian/changelog",
+            "debian/patches/",
+            "debian/patches/fix.patch",
+            "debian/patches/series",
+            "debian/source/format",
+            "data.bin",
+        ] {
+            assert!(
+                listing_text.lines().any(|line| line.ends_with(expected)),
+                "{expected}: {listing_text}"
+            );
+        }
+        for line in listing_text.lines() {
+            assert!(
+                line.contains("2024-01-01 00:00:00"),
+                "member not clamped to the epoch: {line}\n{listing_text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The zip-converted orig tarball is the sibling
+        // writer: clamped under a declared epoch and
+        // under the changelog-derived epoch alike, with
+        // an entry older than the epoch preserved.
+        for declared in [Some("1704067200"), None] {
+            let dsc = TRANSFORM_DSC.replace(
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz",
+                "DEBTRANSFORM-TAR: hello-1.0.zip",
+            );
+            let (dir, output) = run_transform_inner(
+                &dsc,
+                &[
+                    ("hello-1.0.zip", "opaque"),
+                    ("debian.control", TRANSFORM_CONTROL),
+                    ("debian.changelog", TRANSFORM_CHANGELOG),
+                ],
+                "hello-1.0.zip",
+                &[("src/hello.txt", "hello\n"), ("src/old.txt", "old\n")],
+                &[],
+                false,
+                None,
+                declared,
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing_text = listing(&dir.join("build/hello_1.0.orig.tar.gz"));
+            for line in listing_text.lines() {
+                let expected = if line.ends_with("src/old.txt") {
+                    "2020-01-02 12:00:00"
+                } else {
+                    "2024-01-01 00:00:00"
+                };
+                assert!(
+                    line.contains(expected),
+                    "declared {declared:?}: member not clamped: {line}\n{listing_text}"
+                );
+            }
+            assert!(listing_text.contains("src/hello.txt"), "{listing_text}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

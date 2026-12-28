@@ -8,6 +8,7 @@
 //! `rpmbuild`'s call; this parser checks directive shape only.
 
 use buildcrab_core::backend::BackendError;
+use opensuse_spec_model::spec::{is_macro_name, is_rpm_whitespace};
 
 use crate::rpm::config::{MacroSet, RpmConfig};
 
@@ -102,7 +103,7 @@ pub struct SolverHints {
 
 fn tokens(directive: &str, value: &str, line_number: usize) -> Result<Vec<String>, BackendError> {
     let tokens: Vec<String> = value
-        .split(rpm_ws)
+        .split(is_rpm_whitespace)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .collect();
@@ -128,11 +129,6 @@ struct Conditional {
 /// form is recognised here — tab separators included — so an
 /// unmodelled sibling can never be skipped as a macro line
 /// and silently drop its branch or corrupt the nesting.
-/// rpm whitespace: ASCII whitespace plus vertical tab.
-fn rpm_ws(c: char) -> bool {
-    c.is_ascii_whitespace() || c == '\u{b}'
-}
-
 fn conditional_directive(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix('%')?;
     let name_len = rest
@@ -143,12 +139,14 @@ fn conditional_directive(line: &str) -> Option<(&str, &str)> {
     // whitespace or end of line; a glued non-ASCII
     // separator is not a conditional rpm recognises, and
     // treating it as one lets negation invent a branch.
-    if !rest.is_empty() && !rest.starts_with(|c: char| rpm_ws(c)) {
+    if !rest.is_empty() && !rest.starts_with(|c: char| is_rpm_whitespace(c)) {
         return None;
     }
     match name {
         "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifnarch"
-        | "elifos" | "elifnos" | "else" | "endif" => Some((name, rest.trim_matches(rpm_ws))),
+        | "elifos" | "elifnos" | "else" | "endif" => {
+            Some((name, rest.trim_matches(is_rpm_whitespace)))
+        }
         _ => None,
     }
 }
@@ -167,7 +165,7 @@ fn check_no_argument(name: &str, rest: &str, line_number: usize) -> Result<(), B
 fn eval_ifos(list: &str, line_number: usize) -> Result<bool, BackendError> {
     // The engine builds on Linux only; %ifos selects on that.
     let mut seen = false;
-    for token in list.split(rpm_ws).filter(|t| !t.is_empty()) {
+    for token in list.split(is_rpm_whitespace).filter(|t| !t.is_empty()) {
         seen = true;
         if token.starts_with('%') {
             return Err(BackendError::Unsupported(format!(
@@ -206,7 +204,10 @@ fn expand_condition_operand(
         let Some(rest) = rest.strip_suffix('}') else {
             return Err(unsupported());
         };
-        let fields: Vec<&str> = rest.split(rpm_ws).filter(|t| !t.is_empty()).collect();
+        let fields: Vec<&str> = rest
+            .split(is_rpm_whitespace)
+            .filter(|t| !t.is_empty())
+            .collect();
         let [name, start, len] = fields.as_slice() else {
             return Err(unsupported());
         };
@@ -253,10 +254,7 @@ fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bo
         .strip_prefix("0%{?")
         .and_then(|rest| rest.strip_suffix('}'))
     {
-        if name.is_empty()
-            || name.starts_with(|c: char| c.is_ascii_digit())
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if !is_macro_name(name) {
             return Err(unsupported());
         }
         // A defined macro whose value is not modelled
@@ -279,11 +277,19 @@ fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bo
     for or_part in expression.split("||") {
         let mut all = true;
         for comparison in or_part.split("&&") {
-            let comparison = comparison.trim_matches(rpm_ws);
+            let comparison = comparison.trim_matches(is_rpm_whitespace);
             let (lhs, rhs, equal) = if let Some((lhs, rhs)) = comparison.split_once("==") {
-                (lhs.trim_matches(rpm_ws), rhs.trim_matches(rpm_ws), true)
+                (
+                    lhs.trim_matches(is_rpm_whitespace),
+                    rhs.trim_matches(is_rpm_whitespace),
+                    true,
+                )
             } else if let Some((lhs, rhs)) = comparison.split_once("!=") {
-                (lhs.trim_matches(rpm_ws), rhs.trim_matches(rpm_ws), false)
+                (
+                    lhs.trim_matches(is_rpm_whitespace),
+                    rhs.trim_matches(is_rpm_whitespace),
+                    false,
+                )
             } else {
                 return Err(unsupported());
             };
@@ -301,12 +307,12 @@ fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bo
 }
 
 fn eval_ifarch(list: &str, arch: &str, line_number: usize) -> Result<bool, BackendError> {
-    if !list.split(rpm_ws).any(|t| !t.is_empty()) {
+    if !list.split(is_rpm_whitespace).any(|t| !t.is_empty()) {
         return Err(BackendError::InvalidRecipe(format!(
             "buildconfig line {line_number}: arch conditional needs an arch list"
         )));
     }
-    for token in list.split(rpm_ws).filter(|t| !t.is_empty()) {
+    for token in list.split(is_rpm_whitespace).filter(|t| !t.is_empty()) {
         let matches = match token {
             "%ix86" => matches!(arch, "i386" | "i486" | "i586" | "i686"),
             "%arm" => matches!(arch, "armv6l" | "armv6hl" | "armv7l" | "armv7hl"),
@@ -348,7 +354,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
     let mut lines = text.lines().enumerate().peekable();
     while let Some((index, raw_line)) = lines.next() {
         let line_number = index + 1;
-        let line = raw_line.trim_matches(rpm_ws);
+        let line = raw_line.trim_matches(is_rpm_whitespace);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -456,7 +462,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             let mut block = String::new();
             for (_, block_line) in lines.by_ref() {
                 if block_line
-                    .trim_matches(rpm_ws)
+                    .trim_matches(is_rpm_whitespace)
                     .eq_ignore_ascii_case(":Macros")
                 {
                     break;
@@ -486,7 +492,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                 "buildconfig line {line_number}: not a directive"
             )));
         };
-        let value = value.trim_matches(rpm_ws);
+        let value = value.trim_matches(is_rpm_whitespace);
         match directive.to_ascii_lowercase().as_str() {
             "substitute" => {
                 let tokens = tokens(directive, value, line_number)?;
@@ -634,8 +640,8 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                 }
             }
             "optflags" => {
-                let (arch, flags) = match value.split_once(rpm_ws) {
-                    Some((arch, flags)) => (arch, flags.trim_matches(rpm_ws)),
+                let (arch, flags) = match value.split_once(is_rpm_whitespace) {
+                    Some((arch, flags)) => (arch, flags.trim_matches(is_rpm_whitespace)),
                     None => (value, ""),
                 };
                 if arch.is_empty() {

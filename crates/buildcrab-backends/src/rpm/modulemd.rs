@@ -2017,6 +2017,16 @@ data:
         for needle in ["profiles:", "api:", "filter:", "servicelevels:", "xmd:"] {
             assert!(template.contains(needle), "{template} lacks {needle}");
         }
+        // Numeric streams in defaults: the stream value
+        // parses as a YAML number and is the same stream
+        // stock quotes; profile keys carry it quoted, as
+        // modulemd authoring requires (an unquoted numeric
+        // key is not a string key and refuses above).
+        let text = format!(
+            "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: 5.6\n  profiles:\n    '5.6': [default]\n    '8': [minimal]\n  intents:\n    default:\n      stream: 8\n      profiles:\n        '8': [default]\n"
+        );
+        let template = render_template(&text, "demo", None).unwrap();
+        assert!(template.contains("modulemd-defaults"), "{template}");
     }
 
     #[test]

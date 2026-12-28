@@ -2354,7 +2354,8 @@ fn resolve_distro(
         // artifacts and no plan models that generation;
         // the other backends' SBOM is publisher-generated.
         // Docker models `dockerarg:NAME=value` as
-        // `--build-arg` stamps judged whole, and docker
+        // `--build-arg` stamps and the container format
+        // buildflags, both judged whole, and docker
         // and kiwi model the judged
         // `container-timestamp` buildflag, so their
         // buildflags travel to the backend as the applied
@@ -2426,9 +2427,10 @@ fn resolve_distro(
         // the buildconfig Release template as its pkgrel
         // stamp opt-in, docker and kiwi apply their
         // buildflags as judged dockerarg /
-        // container-timestamp choices. Every other
-        // setting refuses rather than travelling to a
-        // backend that drops it.
+        // container-timestamp choices and docker as
+        // judged container format choices. Every
+        // other setting refuses rather than travelling
+        // to a backend that drops it.
         let applied: &[&str] = match build_type {
             BuildType::Arch => &["release"],
             BuildType::Docker | BuildType::Kiwi => &["buildflags"],
@@ -12763,8 +12765,46 @@ Source: demo
             .unwrap_err();
             assert!(error.contains("dockerarg"), "{flag}: {error}");
         }
-        // Scheduler flags beside no dockerarg travel with
-        // the setting the docker backend judges whole.
+        // Judged container format flags travel to docker;
+        // a garbage value refuses instead of stock
+        // silently ignoring it.
+        write(
+            BuildType::Docker,
+            "container-build-format:oci container-compression-format:zstd",
+        );
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Docker,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            distro.settings().get("buildflags").map(Vec::as_slice),
+            Some(
+                [
+                    "container-build-format:oci".to_owned(),
+                    "container-compression-format:zstd".to_owned()
+                ]
+                .as_slice()
+            ),
+            "{distro:?}"
+        );
+        write(BuildType::Docker, "container-build-format:banana");
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Docker,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("container-build-format"), "{error}");
+        // Plain docker without dockerarg still resolves;
+        // its buildflags travel judged whole.
         write(BuildType::Docker, "genmetaalgo:1");
         let (distro, _) = resolve_distro(
             &args,

@@ -5078,6 +5078,17 @@ case "$findcap_out" in
     *"rc=0 unreadable=0 count=1"*) ;;
     *) fail_test "find_capture nameless preinstallimage-base refused: $findcap_out" ;;
 esac
+rm -rf "$tmp/findcap2"
+setup_findcap cap-nameless 'buildrequires: bash coreutils
+#!buildignore: coreutils'
+findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture lowercase nameless preinstallimage-base refused: $findcap_out" ;;
+esac
+rm -rf "$tmp/findcap2"
+setup_findcap cap-nameless 'BuildRequires: bash coreutils
+#!BuildIgnore: coreutils'
 setup_findcap cap-good 'Name: buildcrab-hello
 BuildRequires: bash'
 findcap_out="$(run_find_capture_pkg buildcrab-hello)"

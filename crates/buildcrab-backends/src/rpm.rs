@@ -1449,11 +1449,12 @@ fn apply_request_values(
 /// definitions alike, so an expansion such as
 /// `optflags %{myflags}` cannot smuggle a native flag past
 /// the literal optflags check. An expansion-valued CPU flag
-/// (`-march=%{cpu}` with `cpu` defined `native`) carries no
-/// literal native flag in any walked definition, so it
-/// fails closed naming the macro instead of judging the
-/// expansion. Other expansions are not refused: a recipe
-/// `optflags` self-reference appending a fixed baseline and
+/// (`-march=%{cpu}` or the unbraced `-march=%cpu`, with
+/// `cpu` defined `native`) carries no literal native flag
+/// in any walked definition, so it fails closed naming the
+/// macro instead of judging the expansion. Other
+/// expansions are not refused: a recipe `optflags`
+/// self-reference appending a fixed baseline and
 /// the stock distro optflags `%{?_lto_cflags}` reference
 /// pass when no walked definition carries a native or
 /// expansion-valued CPU flag. A distro/caller
@@ -1474,18 +1475,40 @@ fn native_optflag(value: &str) -> Option<&'static str> {
 
 /// The CPU flag `value` carries that refuses under the
 /// profile, if any: a literal native flag, or an
-/// expansion-valued one (`-march=%{cpu}`, `-mtune=%{cpu}`,
-/// `-mcpu=%{cpu}`) whose expansion no walked definition
-/// judges, returned whole so the refusal names the macro
-/// it expands.
+/// expansion-valued one (`-march=%{cpu}`, `-march=%cpu`,
+/// and the `-mtune=`/`-mcpu=` spellings) whose expansion
+/// no walked definition judges, returned whole so the
+/// refusal names the macro it expands. The prefix match
+/// needs no brace, so braced, unbraced, shell
+/// (`-march=%(echo native)`), and expression
+/// (`-march=%["native"]`) expansions all refuse.
 fn refused_cpu_flag(value: &str) -> Option<String> {
     if let Some(flag) = native_optflag(value) {
         return Some(flag.to_owned());
     }
-    for prefix in ["-march=%{", "-mtune=%{", "-mcpu=%{"] {
+    for prefix in ["-march=%", "-mtune=%", "-mcpu=%"] {
         if let Some(index) = value.find(prefix) {
             let rest = &value[index..];
-            let end = rest.find('}').map_or(rest.len(), |close| close + 1);
+            let expansion = &rest[prefix.len()..];
+            let end = match expansion.chars().next() {
+                Some('{') => expansion
+                    .find('}')
+                    .map_or(rest.len(), |close| prefix.len() + close + 1),
+                Some('(') => expansion
+                    .find(')')
+                    .map_or(rest.len(), |close| prefix.len() + close + 1),
+                Some('[') => expansion
+                    .find(']')
+                    .map_or(rest.len(), |close| prefix.len() + close + 1),
+                _ => {
+                    let name_len = expansion
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    prefix.len() + name_len
+                }
+            };
             return Some(rest[..end].to_owned());
         }
     }
@@ -1714,13 +1737,19 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
     // non-definition line: joining those would swallow the
     // next definition into a line this scan skips. Inside a
     // continued definition every line joins physically,
-    // comments included.
+    // comments included. Only an odd number of backslashes
+    // at exact end of line continues a recipe definition:
+    // a double backslash or a backslash followed by
+    // trailing whitespace ends it, and the next line
+    // judges on its own.
     let mut logical_lines: Vec<String> = Vec::new();
     let mut pending: Option<String> = None;
     for line in source.lines() {
         let continues =
             pending.is_some() || recipe_definition_directive(line.trim_ascii_start()).is_some();
-        match (continues, line.trim_ascii_end().strip_suffix('\\')) {
+        let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
+        let head = (trailing % 2 == 1).then(|| &line[..line.len() - 1]);
+        match (continues, head) {
             (true, Some(head)) => {
                 let mut logical = pending.take().unwrap_or_default();
                 logical.push_str(head);
@@ -4585,6 +4614,46 @@ stray prose
             }
         }
 
+        // A recipe definition ending in a double backslash
+        // or a backslash plus trailing space does not
+        // continue in rpm: the next line is its own
+        // definition and judges on its own, so a profile
+        // override or native define after either shape
+        // refuses at plan and init instead of being
+        // swallowed into the first definition. An odd
+        // trailing backslash count at exact end of line
+        // still continues and judges joined.
+        for prefix in ["%global foo bar \\\\\n", "%global foo bar \\ \n"] {
+            for (spec, needle) in [
+                (
+                    format!(
+                        "{prefix}%global _buildhost otherhost\nName: demo\nVersion: 1\nRelease: 1\n"
+                    ),
+                    "_buildhost",
+                ),
+                (
+                    format!(
+                        "{prefix}%global myflags -march=native\n%global optflags %{{myflags}}\nName: demo\nVersion: 1\nRelease: 1\n"
+                    ),
+                    "myflags",
+                ),
+            ] {
+                let (dir, request) = plan_fixture(&spec);
+                let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+                let error = plan(&epoch).unwrap_err();
+                assert!(error.to_string().contains(needle), "{spec}: {error}");
+                assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        let (dir, request) = plan_fixture(
+            "%global optflags -O2 \\\\\\\n    -march=native\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_err());
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+
         // A composed native flag (`-march=%{cpu}` with
         // `cpu` defined `native`) carries no literal native
         // flag in any walked definition, so an expansion-
@@ -4675,6 +4744,95 @@ stray prose
         let error = plan(&bad).unwrap_err();
         assert!(
             error.to_string().contains("myflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The unbraced spelling of the same composed flag
+        // (`-march=%cpu`) is the same expansion rpm reads,
+        // so it refuses from every source too: recipe
+        // definitions (indirect and optflags itself),
+        // distro macros, the distro optflags setting, and
+        // caller defines, at plan and init. Shell and
+        // expression expansions refuse the same way.
+        for flag in ["-march", "-mtune", "-mcpu"] {
+            let spec = format!(
+                "%global cpu native\n%global myflags {flag}=%cpu\n%global optflags %{{myflags}}\nName: demo\nVersion: 1\nRelease: 1\n"
+            );
+            let (dir, request) = plan_fixture(&spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("myflags")
+                    && error.to_string().contains(&format!("{flag}=%cpu")),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) = plan_fixture(
+            "%global cpu native\n%global optflags -march=%cpu\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let error = plan(&epoch).unwrap_err();
+        assert!(
+            error.to_string().contains("optflags") && error.to_string().contains("-march=%cpu"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        for spec in [
+            "%global myflags -march=%(echo native)\n%global optflags %{myflags}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global myflags -march=%[\"native\"]\n%global optflags %{myflags}\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            assert!(plan(&epoch).is_err(), "{spec}");
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec!["%cpu native".to_owned(), "%myflags -march=%cpu".to_owned()],
+                )
+                .unwrap()
+                .with_setting("optflags", vec!["x86_64 -O2 %{myflags}".into()])
+                .unwrap(),
+        );
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=%cpu"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec!["%cpu native".into()])
+                .unwrap()
+                .with_setting("optflags", vec!["x86_64 -march=%cpu".into()])
+                .unwrap(),
+        );
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("optflags") && error.to_string().contains("-march=%cpu"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let bad = epoch
+            .clone()
+            .with_defines(vec!["cpu native".into(), "myflags -march=%cpu".into()])
+            .unwrap();
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=%cpu"),
             "{error}"
         );
         assert!(backend.validate_init(&bad).is_err());

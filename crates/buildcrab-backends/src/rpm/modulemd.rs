@@ -1702,6 +1702,33 @@ while IFS= read -r rpm; do
   epoch=${rest%%|*}; rest=${rest#*|}
   version=${rest%%|*}; rest=${rest#*|}
   release=${rest%%|*}; arch=${rest#*|}
+  # The NEVRA arch is the filename arch stock stamps: a
+  # source rpm carries ARCH noarch in its header, so
+  # trusting the tag stamps the binary arch twice and
+  # drops the .src entry. A filename with no arch
+  # component refuses instead of guessing.
+  base=${rpm##*/}
+  stem=${base%.rpm}
+  case "$stem" in
+    *.*) arch=${stem##*.} ;;
+    *) echo "modulemd: built rpm filename carries no arch: $base" >&2; exit 1 ;;
+  esac
+  # The arch dot must sit after the release component: an
+  # arch-less filename with a dotted version or release
+  # would otherwise stamp a version fragment as the arch.
+  # Release is charset-checked below before any use in
+  # output, and quoted here so it cannot inject a glob.
+  case "$stem" in
+    *-"$release"."$arch") ;;
+    *) echo "modulemd: built rpm filename carries no arch: $base" >&2; exit 1 ;;
+  esac
+  # A modelled arch is a letter-led word: a hyphenated or
+  # numeric fragment is a version or release piece the
+  # arch-less filename leaked, never an arch.
+  case "$arch" in
+    [A-Za-z]*[!A-Za-z0-9_]*|[!A-Za-z]*|'')
+      echo "modulemd: built rpm filename carries no arch: $base" >&2; exit 1 ;;
+  esac
   [ "$name" = empty-modulemd-hack ] && continue
   [ "$epoch" = '(none)' ] && epoch=0
   for field in "$name" "$version" "$release" "$arch"; do
@@ -2466,7 +2493,7 @@ data:
         let stub = dir.join("bin/rpm");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) case \"$last\" in\n    *demo-devel*) echo 'MIT | Apache-2.0' ;;\n    *.src.rpm) echo 'Foo: Bar' ;;\n    *) echo 'Apache-2.0' ;;\n  esac ;;\n  *) case \"$last\" in\n    *demo-devel*) echo 'demo-devel|(none)|1^git1|1|x86_64' ;;\n    *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n    *) echo 'demo|2|1|1|x86_64' ;;\n  esac ;;\nesac\n",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) case \"$last\" in\n    *demo-devel*) echo 'MIT | Apache-2.0' ;;\n    *.src.rpm) echo 'Foo: Bar' ;;\n    *) echo 'Apache-2.0' ;;\n  esac ;;\n  *) case \"$last\" in\n    *demo-devel*) echo 'demo-devel|(none)|1^git1|1|x86_64' ;;\n    *.src.rpm) echo 'demo|(none)|1|1|noarch' ;;\n    *) echo 'demo|2|1|1|x86_64' ;;\n  esac ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2762,6 +2789,16 @@ data:
         assert!(
             stamped.contains("demo-0:1-1.x86_64") && stamped.contains("demo-0:1-1.src"),
             "binary and source records stamp: {stamped}"
+        );
+        // An arch-less filename refuses even when the
+        // version carries the dot the arch derivation
+        // would otherwise mistake for the arch dot.
+        let (ok, stderr, _) = run("archless-dotted", |topdir| {
+            std::fs::write(topdir.join("RPMS/x86_64/demo-1.0-1.rpm"), b"rpm").unwrap();
+        });
+        assert!(
+            !ok && stderr.contains("carries no arch"),
+            "archless dotted: {stderr}"
         );
         let (ok, stderr, _) = run("missing-srpms", |topdir| {
             std::fs::remove_dir_all(topdir.join("SRPMS")).unwrap();

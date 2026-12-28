@@ -82,7 +82,17 @@ fi
 pin=0
 chmod 644 "$log" || pin=1
 if [ $pin -eq 0 ] && [ -n "$epoch_mtime" ]; then
-  touch -d "@$epoch_mtime" "$log" || pin=1
+  # GNU touch takes @epoch; BSD touch takes an ISO
+  # timestamp, which BSD date derives from the epoch.
+  touch -d "@$epoch_mtime" "$log" 2>/dev/null || {
+    # BSD touch clamps past 9223372036 instead of
+    # refusing; the roundtrip keeps a GNU date (where
+    # -r names a reference file) from pinning wrong.
+    [ "$epoch_mtime" -le 9223372036 ] &&
+    iso=$(date -u -r "$epoch_mtime" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) &&
+    [ "$(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$iso" +%s 2>/dev/null)" = "$epoch_mtime" ] &&
+    touch -d "$iso" "$log"
+  } || pin=1
 fi
 cat "$log"
 [ -n "$linted" ] && echo
@@ -181,11 +191,21 @@ mod tests {
     fn stale_0600(log: &std::path::Path) {
         std::fs::write(log, "stale\n").unwrap();
         std::fs::set_permissions(log, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let status = std::process::Command::new("touch")
+        // GNU touch takes @epoch; BSD touch takes the ISO
+        // spelling of the same instant.
+        let mut status = std::process::Command::new("touch")
             .args(["-d", "@1234567890"])
+            .stderr(std::process::Stdio::null())
             .arg(log)
             .status()
             .unwrap();
+        if !status.success() {
+            status = std::process::Command::new("touch")
+                .args(["-d", "2009-02-13T23:31:30Z"])
+                .arg(log)
+                .status()
+                .unwrap();
+        }
         assert!(status.success());
     }
 

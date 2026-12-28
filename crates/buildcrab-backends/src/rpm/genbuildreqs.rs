@@ -51,7 +51,11 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     pin() { chmod 644 \"$out\" \
     || { contract 'cannot pin the generated-buildreqs output mode'; exit 1; }; \
     if [ -n \"$epoch_mtime\" ]; then \
-    touch -d \"@$epoch_mtime\" \"$out\" \
+    touch -d \"@$epoch_mtime\" \"$out\" 2>/dev/null \
+    || { [ \"$epoch_mtime\" -le 9223372036 ] \
+    && iso=$(date -u -r \"$epoch_mtime\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
+    && [ \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" = \"$epoch_mtime\" ] \
+    && touch -d \"$iso\" \"$out\"; } \
     || { contract 'cannot pin the generated-buildreqs output mtime'; exit 1; }; \
     fi; }; \
     epoch_mtime=; \

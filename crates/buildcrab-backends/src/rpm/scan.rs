@@ -462,6 +462,33 @@ fn transforming_provided(name: &str) -> bool {
     })
 }
 
+/// Transforming forms whose output is empty when their
+/// argument expands to nothing, so the empty judgements
+/// may read them through the argument. The rest produce
+/// text from an empty argument (`%{len:}` and
+/// `%{exists:}` expand to `0`, `%{shescape:}` to two
+/// quotes, `%{basename:}`/`%{dirname:}` to `.`,
+/// `%{url2path:}` to `/`) or refuse it in rpm
+/// (`%{rpmversion:}`, `%{getconfdir:}`), so an
+/// empty-argument form is never judged empty: a
+/// sourcelist entry or header line carrying one is
+/// entry or generation text, not nothing. The exact
+/// partition is pinned by the differential test.
+fn transforming_empty_with_argument(name: &str) -> bool {
+    transforming_provided(name)
+        && !matches!(
+            name,
+            "exists"
+                | "len"
+                | "shescape"
+                | "rpmversion"
+                | "getconfdir"
+                | "basename"
+                | "dirname"
+                | "url2path"
+        )
+}
+
 /// Transforming forms whose output can carry a newline
 /// the argument does not contain, so they can start a
 /// header midline: the model's newline fact, plus
@@ -6542,7 +6569,7 @@ impl Scanner {
                         !argument.contains(':') && !is_macro_name(argument)
                     });
                 }
-                if transforming_provided(name) {
+                if transforming_empty_with_argument(name) {
                     return argument.is_some_and(|argument| {
                         self.text_is_empty_depth(argument, visited, state, depth + 1)
                     });
@@ -6732,7 +6759,7 @@ impl Scanner {
                             && self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
                 }
-                if transforming_provided(name) {
+                if transforming_empty_with_argument(name) {
                     return argument.is_some_and(|argument| {
                         self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
@@ -7935,15 +7962,7 @@ impl Scanner {
                 // story, not generation.
                 let empty_output = matches!(
                     name,
-                    "expand"
-                        | "lower"
-                        | "upper"
-                        | "quote"
-                        | "shrink"
-                        | "reverse"
-                        | "basename"
-                        | "dirname"
-                        | "suffix"
+                    "expand" | "lower" | "upper" | "quote" | "shrink" | "reverse" | "suffix"
                 ) && argument.is_some_and(|argument| {
                     self.text_must_be_empty(argument, &mut Vec::new(), &ParamState::plain_body(), 0)
                 });
@@ -13208,6 +13227,47 @@ mod tests {
                 false,
             ),
             ("Summary: %{getconfdir}\n", 0, None, None, false),
+            // Never-empty transforms refuse in header
+            // position even with an empty argument: the
+            // output is text (`0`, two quotes, `.`), not
+            // an empty expansion.
+            (
+                "%{len:}\n",
+                0,
+                Some((HazardKind::Generation, "%{len:...}")),
+                Some((HazardKind::Generation, "%{len:...}")),
+                false,
+            ),
+            (
+                "%{exists:}\n",
+                0,
+                Some((HazardKind::Generation, "%{exists:...}")),
+                Some((HazardKind::Generation, "%{exists:...}")),
+                false,
+            ),
+            (
+                "%{shescape:}\n",
+                0,
+                Some((HazardKind::Generation, "%{shescape:...}")),
+                Some((HazardKind::Generation, "%{shescape:...}")),
+                false,
+            ),
+            (
+                "%{basename:}\n",
+                0,
+                Some((HazardKind::Generation, "%{basename:...}")),
+                Some((HazardKind::Generation, "%{basename:...}")),
+                false,
+            ),
+            // A never-empty entry registers its sourcelist
+            // index: SOURCE0 stands defined after it.
+            (
+                "%sourcelist\n%{len:}\n%description\n%{?SOURCE0:%include file}\n",
+                3,
+                Some((HazardKind::Include, "%include")),
+                None,
+                true,
+            ),
         ]);
         // A literal-space suffix on a brace option reference
         // is a parameter form (rpm drops the suffix), not a
@@ -13287,6 +13347,30 @@ mod tests {
         assert_eq!(
             names(newline_provided),
             ["expr", "getenv", "lua", "macrobody"]
+        );
+        // Empty-iff-argument transforms: the never-empty
+        // kinds (exists, len, shescape, rpmversion,
+        // getconfdir, basename, dirname, url2path) are
+        // transforming but never judged empty through an
+        // empty argument.
+        assert_eq!(
+            names(transforming_empty_with_argument),
+            [
+                "expand",
+                "expr",
+                "getenv",
+                "gsub",
+                "lower",
+                "lua",
+                "macrobody",
+                "quote",
+                "rep",
+                "reverse",
+                "shrink",
+                "sub",
+                "suffix",
+                "upper"
+            ]
         );
         // Every provided kind is in exactly one policy
         // class or the unknown-form remainder (definition,

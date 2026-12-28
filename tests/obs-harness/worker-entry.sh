@@ -341,6 +341,10 @@ chown -R obsrun:obsrun /srv/obs/run/
 # keeps its hostname-derived shape.
 worker_id="$HOSTNAME:1"
 if [ -n "${REPRO_HOSTNAME:-}" ]; then
+    if [ "$HOSTNAME" != "$REPRO_HOSTNAME" ]; then
+        echo "worker-entry: repro hostname $REPRO_HOSTNAME is not effective (HOSTNAME=$HOSTNAME)" >&2
+        exit 1
+    fi
     worker_id="repro-worker:1"
 fi
 worker_cmd=(/obs/src/backend/bs_worker --hardstatus

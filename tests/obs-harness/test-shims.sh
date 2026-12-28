@@ -1608,6 +1608,9 @@ grep -q 'REPRO_HOSTNAME' "$HARNESS_DIR/docker-compose.worker.yml" \
     || fail_test "worker compose lacks repro hostname"
 grep -q 'repro-worker:1' "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry lacks stable repro worker id"
+# shellcheck disable=SC2016 # literal worker-entry line
+grep -q 'HOSTNAME" != "$REPRO_HOSTNAME' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not verify effective repro hostname"
 
 # The deb dual-run proof scripts judge producer status
 # before sorting: a pipeline reports only its last

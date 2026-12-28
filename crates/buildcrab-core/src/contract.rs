@@ -1306,9 +1306,11 @@ pub struct BuildMetadata {
 /// dropping it silently the way an unmodelled annotation
 /// file would be. Validation is fail-closed at
 /// construction and on deserialisation: repository URLs
-/// are http(s) without credentials, digests are
-/// `sha256:` plus 64 hex digits, the registry reference
-/// matches registry-reference grammar.
+/// are http(s) without credentials, query, or fragment
+/// (a query token would render verbatim into the
+/// published sidecar), digests are `sha256:` plus 64
+/// hex digits, the registry reference matches
+/// registry-reference grammar.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawContainerAnnotation")]
 pub struct ContainerAnnotation {
@@ -1366,15 +1368,71 @@ fn validate_annotation_digest(field: &'static str, value: &str) -> Result<(), Co
     Ok(())
 }
 
+/// One repository component in docker reference grammar:
+/// lowercase alphanumeric segments joined by `.`, `_`,
+/// `__`, or one or more `-`. Every other separator shape
+/// (`my___image`, `my..image`, `my.-image`) refuses.
+fn valid_repository_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    loop {
+        let start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_lowercase() || bytes[index].is_ascii_digit())
+        {
+            index += 1;
+        }
+        if index == start {
+            return false;
+        }
+        if index == bytes.len() {
+            return true;
+        }
+        match bytes[index] {
+            b'.' => index += 1,
+            b'_' => {
+                index += 1;
+                if index < bytes.len() && bytes[index] == b'_' {
+                    index += 1;
+                }
+            }
+            b'-' => {
+                while index < bytes.len() && bytes[index] == b'-' {
+                    index += 1;
+                }
+            }
+            _ => return false,
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+    }
+}
+
+/// A registry port: decimal, in range. Port 0 and values
+/// past 65535 name no registry and refuse instead of
+/// rendering verbatim into the sidecar.
+fn valid_registry_port(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 5
+        && value.chars().all(|c| c.is_ascii_digit())
+        && value
+            .parse::<u32>()
+            .is_ok_and(|port| (1..=65535).contains(&port))
+}
+
 /// A registry reference as stock records it
 /// (`registry.example.invalid/base:1.2`): lowercase
 /// repository components separated by `/`, an optional
-/// registry port on the first component, an optional
-/// `:tag`, and an optional `@sha256:<digest>`. A
-/// scheme, userinfo, or punctuation outside reference
-/// grammar refuses: credentials are never metadata,
-/// and the value renders verbatim into the published
-/// containerinfo sidecar.
+/// registry port (or a bracketed IPv6 registry host) on
+/// the first component, an optional `:tag`, and an
+/// optional `@sha256:<digest>`. A scheme, userinfo, or
+/// punctuation outside reference grammar refuses:
+/// credentials are never metadata, and the value renders
+/// verbatim into the published containerinfo sidecar.
 fn valid_registry_refname(value: &str) -> bool {
     if value.is_empty() || value.len() > 512 || value.contains("://") {
         return false;
@@ -1389,20 +1447,41 @@ fn valid_registry_refname(value: &str) -> bool {
     if !digest_ok || value.contains('@') {
         return false;
     }
+    // A bracketed IPv6 registry host, with an optional
+    // port, must still name a repository after it; a
+    // bare host refuses. Zone ids are not reference
+    // grammar and refuse with the address parse.
+    let (value, host_consumed) = match value.strip_prefix('[') {
+        Some(bracketed) => {
+            let Some((host, tail)) = bracketed.split_once(']') else {
+                return false;
+            };
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            let tail = match tail.strip_prefix('/') {
+                Some(rest) => rest,
+                None => match tail.strip_prefix(':').and_then(|port| port.split_once('/')) {
+                    Some((port, rest)) if valid_registry_port(port) => rest,
+                    _ => return false,
+                },
+            };
+            (tail, true)
+        }
+        None => (value, false),
+    };
     let mut components = value.split('/').peekable();
     let mut first = true;
     while let Some(component) = components.next() {
         let last = components.peek().is_none();
         let (name, suffix) = match component.split_once(':') {
-            Some((name, suffix)) if first || last => (name, Some(suffix)),
+            Some((name, suffix)) if (first && !host_consumed) || last => (name, Some(suffix)),
             Some(_) => return false,
             None => (component, None),
         };
         if let Some(suffix) = suffix {
-            let suffix_ok = if first && !last {
-                !suffix.is_empty()
-                    && suffix.len() <= 5
-                    && suffix.chars().all(|c| c.is_ascii_digit())
+            let suffix_ok = if first && !host_consumed && !last {
+                valid_registry_port(suffix)
             } else {
                 !suffix.is_empty()
                     && suffix.len() <= 128
@@ -1418,15 +1497,7 @@ fn valid_registry_refname(value: &str) -> bool {
                 return false;
             }
         }
-        if name.is_empty()
-            || name.len() > 255
-            || !name.split(['.', '_', '-']).all(|segment| {
-                !segment.is_empty()
-                    && segment
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
-        {
+        if !valid_repository_component(name) {
             return false;
         }
         first = false;
@@ -1441,7 +1512,11 @@ impl AnnotationRepo {
         // Judged as the containerinfo renderer judges
         // it, at construction: lowercase http(s) scheme,
         // no quote/backslash/whitespace/control, bounded.
+        // A query or fragment refuses too: stock renders
+        // the URL verbatim into the published sidecar,
+        // so a token carried in a query would leak there.
         if url.len() > 2048
+            || url.contains(['?', '#'])
             || !(url.starts_with("http://") || url.starts_with("https://"))
             || url.split("://").nth(1).is_some_and(|rest| {
                 rest.is_empty() || rest.starts_with("/") || rest.starts_with("?")
@@ -1452,7 +1527,7 @@ impl AnnotationRepo {
         {
             return Err(ContractError::InvalidField {
                 field: "container_annotation.repos.url",
-                reason: "must be a bounded lowercase http(s) URL without credentials",
+                reason: "must be a bounded lowercase http(s) URL without credentials, query, or fragment",
             });
         }
         validate_url_schemes(&url, &["http", "https"]).map_err(|_| {
@@ -7061,6 +7136,10 @@ mod tests {
         assert!(ContainerAnnotation::new(vec![], None, None, None).is_err());
         assert!(AnnotationRepo::new("https://user:secret@example.invalid/", None).is_err());
         assert!(AnnotationRepo::new("ftp://example.invalid/", None).is_err());
+        // A query or fragment would render verbatim into
+        // the published sidecar, token and all.
+        assert!(AnnotationRepo::new("https://example.invalid/repo/?token=secret", None).is_err());
+        assert!(AnnotationRepo::new("https://example.invalid/repo/#fragment", None).is_err());
         assert!(ContainerAnnotation::new(vec![], None, Some("sha256:abc".into()), None).is_err());
         assert!(ContainerAnnotation::new(vec![], Some("bad ref".into()), None, None).is_err());
         for bad in [
@@ -7074,6 +7153,15 @@ mod tests {
             "Registry.Example/Base:1",
             "registry.example/base:",
             "registry.example:port/base",
+            "registry.example:0/base",
+            "registry.example:65536/base",
+            "registry.example:99999/base",
+            "my___image",
+            "my..image",
+            "my.-image",
+            "[::1]",
+            "[::1]:0/base",
+            "[not-an-ip]/base",
         ] {
             assert!(
                 ContainerAnnotation::new(vec![], Some(bad.into()), None, None).is_err(),
@@ -7085,6 +7173,11 @@ mod tests {
             "registry.example.invalid:5000/base",
             "base",
             "example/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "my__image",
+            "my---image",
+            "registry.example.invalid/my__image:1",
+            "[::1]:5000/base",
+            "[2001:db8::1]/base:1.2",
         ] {
             assert!(
                 ContainerAnnotation::new(vec![], Some(good.into()), None, None).is_ok(),
@@ -7110,6 +7203,7 @@ mod tests {
             serde_json::json!({"container_annotation": {}}),
             serde_json::json!({"container_annotation": {"repos": [{"url": "https://example.invalid/", "x": 1}]}}),
             serde_json::json!({"container_annotation": {"registry_digest": "sha256:abc"}}),
+            serde_json::json!({"container_annotation": {"repos": [{"url": "https://example.invalid/?token=secret"}]}}),
         ] {
             assert!(serde_json::from_value::<BuildMetadata>(bad).is_err());
         }

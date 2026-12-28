@@ -511,7 +511,11 @@ whose upload shape is flat files — both are claim
 evidence by the local dual-run route
 (`scripts/deb-overlay-dualrun.sh`,
 `scripts/deb-origtar-dualrun.sh`, the origtar fixture
-mixing the gzip and pristine-tar delta forms); arch `PKGBUILD`
+mixing the gzip and pristine-tar delta forms), as are
+the stamped include-binaries quilt rebuild and the
+3.0 (git) bundle (`scripts/deb-dsc-shapes-dualrun.sh`,
+against the stock build-recipe-dsc prepare and build
+steps); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with

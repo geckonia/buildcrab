@@ -5297,7 +5297,16 @@ try:
     # Unmodelled suffix and foreign base diff by name.
     for label, bad in (
             ("suffix", "buildcrab-hello.x86_64-1.0.0.raw.zst"),
-            ("foreign", "other-image.x86_64-1.0.0.raw.xz")):
+            ("foreign", "other-image.x86_64-1.0.0.raw.xz"),
+            ("foreign-sbom", "other-image.spdx.json"),
+            ("recipe-docker-sbom",
+             "buildcrab-hello.docker.spdx.json"),
+            ("sbom-sidecar",
+             "buildcrab-hello.x86_64-1.0.0-Build1.1"
+             ".spdx.json.sha256"),
+            ("summaries-sidecar",
+             "buildcrab-hello.x86_64-1.0.0-Build1.1"
+             ".pkgsummaries.sha256")):
         bad_arm = kiwi_arm(
             kiwi_tmp / label, "1.1", stock_names + [bad],
             {**kiwi_contents("1.1"), bad: b"bad\n"})
@@ -5344,6 +5353,195 @@ try:
     _package, diffs = compare_mod.compare(
         legacy_arm, legacy_arm, backend="kiwi")
     assert not diffs, diffs
+    # Bundle meta and SBOM sidecars stock postprocess
+    # writes beside the .packages stem compare by digest
+    # across the verified stamp, like .packages itself.
+    def kiwi_sidecar_names(release):
+        stem = f"buildcrab-hello.x86_64-1.0.0-Build{release}"
+        return [stem + ".raw.xz", stem + ".pkgsummaries",
+                stem + ".basepackages", stem + ".spdx.json",
+                stem + ".cdx.json", stem + ".spdx3.json"]
+    sidecar_contents = {
+        name: f"sidecar {name.rsplit('.', 2)[-2]}\n".encode()
+        for name in kiwi_sidecar_names("1.1")}
+    sidecar_contents[kiwi_sidecar_names("1.1")[0]] = image_bytes
+    engine_sidecar_contents = {
+        name: sidecar_contents[stock_name]
+        for name, stock_name in zip(
+            kiwi_sidecar_names("1.2"), kiwi_sidecar_names("1.1"))}
+    sidecar_stock = kiwi_arm(
+        kiwi_tmp / "sidecar-stock", "1.1",
+        kiwi_sidecar_names("1.1"), sidecar_contents)
+    sidecar_engine = kiwi_arm(
+        kiwi_tmp / "sidecar-engine", "1.2",
+        kiwi_sidecar_names("1.2"), engine_sidecar_contents)
+    _package, diffs = compare_mod.compare(
+        sidecar_stock, sidecar_engine, backend="kiwi")
+    assert not diffs, diffs
+    # The engine recipe-stem SBOM is modelled evidence
+    # with no arch/stamp slot; against the stock
+    # bundle-stem name it diffs by name, never pairs.
+    recipe_sbom = "buildcrab-hello.spdx.json"
+    recipe_names = [stock_names[0], recipe_sbom]
+    recipe_contents = {stock_names[0]: image_bytes,
+                       recipe_sbom: b"sbom\n"}
+    recipe_arm = kiwi_arm(
+        kiwi_tmp / "recipe-sbom", "1.1",
+        recipe_names, recipe_contents)
+    _package, diffs = compare_mod.compare(
+        recipe_arm, recipe_arm, backend="kiwi")
+    assert not diffs, diffs
+    # Isolated: same primary, same SBOM bytes, same file
+    # count; only the SBOM stem differs, so normalizing
+    # the recipe stem into the bundle stem would compare
+    # clean and redden this assert.
+    bundle_sbom = stock_names[0].replace(
+        ".raw.xz", ".spdx.json")
+    bundle_sbom_arm = kiwi_arm(
+        kiwi_tmp / "bundle-sbom", "1.1",
+        [stock_names[0], bundle_sbom],
+        {stock_names[0]: image_bytes, bundle_sbom: b"sbom\n"})
+    _package, diffs = compare_mod.compare(
+        bundle_sbom_arm, recipe_arm, backend="kiwi")
+    assert any("spdx" in d for d in diffs), diffs
+    # The compressed bundle container archive is a
+    # primary beside its containerinfo and container
+    # SBOM; stock uncompressing it to .docker.tar diffs.
+    container_stem = "buildcrab-hello.x86_64-1.0.0-Build1.1"
+    container_names = [
+        container_stem + ".docker.tar.xz",
+        container_stem + ".docker.containerinfo",
+        container_stem + ".docker.spdx.json",
+    ]
+    container_contents = {
+        container_names[0]: image_bytes,
+        container_names[1]: b"containerinfo\n",
+        container_names[2]: b"sbom\n",
+    }
+    container_arm = kiwi_arm(
+        kiwi_tmp / "container", "1.1",
+        container_names, container_contents)
+    _package, diffs = compare_mod.compare(
+        container_arm, container_arm, backend="kiwi")
+    assert not diffs, diffs
+    # Isolated: same containerinfo/SBOM, same archive
+    # bytes, same file count; only .docker.tar.xz vs
+    # .docker.tar differs, so normalizing the compressed
+    # name into the stock name would compare clean and
+    # redden this assert.
+    uncompressed = container_stem + ".docker.tar"
+    uncompressed_names = [uncompressed] + container_names[1:]
+    uncompressed_arm = kiwi_arm(
+        kiwi_tmp / "container-tar", "1.1",
+        uncompressed_names,
+        {uncompressed: image_bytes,
+         container_names[1]: b"containerinfo\n",
+         container_names[2]: b"sbom\n"})
+    _package, diffs = compare_mod.compare(
+        uncompressed_arm, uncompressed_arm, backend="kiwi")
+    assert not diffs, diffs
+    _package, diffs = compare_mod.compare(
+        container_arm, uncompressed_arm, backend="kiwi")
+    assert any("docker.tar" in d for d in diffs), diffs
+    # Container type pairing: a .docker SBOM/containerinfo
+    # beside an .oci archive, or container meta beside a
+    # raw primary with no container archive, is broken
+    # evidence identical in both arms, never parity.
+    for label, names, contents in (
+            ("docker-meta-oci-archive",
+             [container_stem + ".oci.tar.xz",
+              container_stem + ".docker.containerinfo",
+              container_stem + ".docker.spdx.json"],
+             {container_stem + ".oci.tar.xz": image_bytes,
+              container_stem + ".docker.containerinfo":
+                  b"containerinfo\n",
+              container_stem + ".docker.spdx.json":
+                  b"sbom\n"}),
+            ("docker-meta-raw-primary",
+             [stock_names[0],
+              container_stem + ".docker.containerinfo"],
+             {stock_names[0]: image_bytes,
+              container_stem + ".docker.containerinfo":
+                  b"containerinfo\n"}),
+            ("oci-sbom-docker-archive",
+             [container_stem + ".docker.tar",
+              container_stem + ".oci.cdx.json"],
+             {container_stem + ".docker.tar": image_bytes,
+              container_stem + ".oci.cdx.json": b"sbom\n"}),
+            ("legacy-docker-meta-raw-primary",
+             [stock_names[0],
+              container_stem + "-docker.packages"],
+             {stock_names[0]: image_bytes,
+              container_stem + "-docker.packages":
+                  b"pkg-a\n"})):
+        pairing_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", names, contents)
+        _package, diffs = compare_mod.compare(
+            pairing_arm, pairing_arm, backend="kiwi")
+        assert any("container" in d for d in diffs), \
+            (label, diffs)
+    # The same pairing judged clean: oci archive with its
+    # own containerinfo/SBOM, and legacy -docker meta
+    # beside the docker archive.
+    for label, names, contents in (
+            ("oci-paired",
+             [container_stem + ".oci.tar.xz",
+              container_stem + ".oci.containerinfo",
+              container_stem + ".oci.spdx.json"],
+             {container_stem + ".oci.tar.xz": image_bytes,
+              container_stem + ".oci.containerinfo":
+                  b"containerinfo\n",
+              container_stem + ".oci.spdx.json": b"sbom\n"}),
+            ("legacy-docker-paired",
+             [container_stem + ".docker.tar",
+              container_stem + "-docker.packages"],
+             {container_stem + ".docker.tar": image_bytes,
+              container_stem + "-docker.packages":
+                  b"pkg-a\n"})):
+        pairing_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", names, contents)
+        _package, diffs = compare_mod.compare(
+            pairing_arm, pairing_arm, backend="kiwi")
+        assert not diffs, (label, diffs)
+    # Stock vmx postprocess compresses vhd/vhdfixed; the
+    # compressed primary pairs with its .sha256 sidecar.
+    vhd = "buildcrab-hello.x86_64-1.0.0-Build1.1.vhd.xz"
+    vhd_arm = kiwi_arm(
+        kiwi_tmp / "vhd", "1.1", [vhd, vhd + ".sha256"],
+        {vhd: image_bytes,
+         vhd + ".sha256": f"{digest}  {vhd}\n".encode()})
+    _package, diffs = compare_mod.compare(
+        vhd_arm, vhd_arm, backend="kiwi")
+    assert not diffs, diffs
+    # A sidecar/meta-only success is absence: neither an
+    # SBOM nor pkgsummaries is a primary image artifact.
+    for label, only in (
+            ("sbom-only", recipe_sbom),
+            ("summaries-only",
+             container_stem + ".pkgsummaries")):
+        only_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", [only], {only: b"meta\n"})
+        _package, diffs = compare_mod.compare(
+            only_arm, only_arm, backend="kiwi")
+        assert any("no kiwi image artifact" in d
+                   for d in diffs), (label, diffs)
+    # One image identity per arm: meta from another
+    # version, release, or arch beside the primary is
+    # broken evidence identical in both arms.
+    for label, meta in (
+            ("mixed-version",
+             "buildcrab-hello.x86_64-9.9.9-Build1.1.packages"),
+            ("mixed-release",
+             "buildcrab-hello.x86_64-1.0.0-Build1.2.packages"),
+            ("mixed-arch",
+             "buildcrab-hello.aarch64-1.0.0-Build1.1.packages")):
+        mixed_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", [stock_names[0], meta],
+            {stock_names[0]: image_bytes, meta: b"pkg-a\n"})
+        _package, diffs = compare_mod.compare(
+            mixed_arm, mixed_arm, backend="kiwi")
+        assert any("mixed image identities" in d
+                   for d in diffs), (label, diffs)
     mismatch = kiwi_arm(
         kiwi_tmp / "mismatch", "1.1", stock_names, mismatch_contents)
     _package, diffs = compare_mod.compare(
@@ -5386,6 +5584,52 @@ try:
     _package, diffs = compare_mod.compare(
         failed_paired, failed_paired, backend="kiwi")
     assert not any("sidecar" in d for d in diffs), diffs
+    # Identity coherence judges whatever the result: a
+    # failed arm listing another version's meta beside
+    # its primary diffs the same as a succeeded arm.
+    failed_mixed_meta = (
+        "buildcrab-hello.x86_64-9.9.9-Build1.1.packages")
+    failed_mixed = kiwi_failed_arm(
+        kiwi_tmp / "failed-mixed",
+        [primary, failed_mixed_meta],
+        {primary: image_bytes, failed_mixed_meta: b"pkg-a\n"})
+    _package, diffs = compare_mod.compare(
+        failed_mixed, failed_mixed, backend="kiwi")
+    assert any("mixed image identities" in d
+               for d in diffs), diffs
+    # Container pairing judges whatever the result: a
+    # failed arm listing .docker meta beside an .oci
+    # archive diffs the same as a succeeded arm.
+    failed_container_names = [
+        "buildcrab-hello.x86_64-1.0.0-Build1.1.oci.tar.xz",
+        "buildcrab-hello.x86_64-1.0.0-Build1.1"
+        ".docker.containerinfo",
+    ]
+    failed_container = kiwi_failed_arm(
+        kiwi_tmp / "failed-container",
+        failed_container_names,
+        {failed_container_names[0]: image_bytes,
+         failed_container_names[1]: b"containerinfo\n"})
+    _package, diffs = compare_mod.compare(
+        failed_container, failed_container, backend="kiwi")
+    assert any("container" in d for d in diffs), diffs
+    # A container bundle is its type's archive for
+    # pairing: .docker meta beside the -docker bundle
+    # on a failed arm does not diff on pairing.
+    failed_bundle_names = [
+        "buildcrab-hello.x86_64-1.0.0-Build1.1"
+        "-docker.tar.bz2",
+        "buildcrab-hello.x86_64-1.0.0-Build1.1"
+        ".docker.containerinfo",
+    ]
+    failed_bundle = kiwi_failed_arm(
+        kiwi_tmp / "failed-bundle",
+        failed_bundle_names,
+        {failed_bundle_names[0]: image_bytes,
+         failed_bundle_names[1]: b"containerinfo\n"})
+    _package, diffs = compare_mod.compare(
+        failed_bundle, failed_bundle, backend="kiwi")
+    assert not any("container" in d for d in diffs), diffs
     # The factory-aarch64 leg identity: its own project
     # and auxiliary project, aarch64 throughout, the
     # arch-filtered image name. Clean only under that

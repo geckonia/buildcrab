@@ -1107,8 +1107,14 @@ def normalized_modulemd(text, stamp=None):
 # the -vmx/-raw/-xen/-pxe/-<imgtype> tar bundles, the
 # .sha256 sidecar beside a primary/bundle, and the
 # bundle meta: modern kiwi-ng result bundle
-# .channel/.packages/.verified/.milestone, or the
-# legacy bundler -<imgtype> meta fallback.
+# .channel/.packages/.verified/.milestone, the
+# container postprocess .pkgsummaries/.basepackages
+# beside the .packages stem, or the legacy bundler
+# -<imgtype> meta fallback. SBOM sidecars sit beside
+# the bundle stem (container types beside the archive
+# stem, .docker/.oci infix); the engine writes its
+# sidecar under the recipe-name stem instead, a stated
+# divergence that diffs by name, never normalizes.
 # Anything else is unmodelled evidence and diffs by
 # name, never digest parity. Stock writes no Wrote
 # marker for kiwi, so none is modelled; the log
@@ -1117,8 +1123,17 @@ KIWI_IMAGE_TYPES = ("oem", "iso", "kis", "pxe", "docker", "oci")
 KIWI_PRIMARY_SUFFIXES = (
     ".install.iso", ".raw.install.raw.xz",
     ".raw.install.raw.bz2", ".raw.install.raw",
+    # The kiwi-ng bundle container archive, compressed;
+    # stock postprocess uncompresses it to .docker.tar /
+    # .oci.tar, the engine collects it as built, so the
+    # two names diff instead of normalizing.
+    ".docker.tar.xz", ".oci.tar.xz",
     ".docker.tar", ".oci.tar", ".raw.xz", ".raw.bz2",
     ".qcow2.xz",
+    # Stock vmx postprocess compresses vhd/vhdfixed
+    # with xz or bzip2 and sidecars the compressed name.
+    ".vhdfixed.xz", ".vhdfixed.bz2",
+    ".vhd.xz", ".vhd.bz2",
     ".iso", ".qcow2", ".raw", ".ovf", ".ova", ".tar",
     ".vhdfixed", ".vhd", ".vmdk", ".tbz",
 )
@@ -1139,6 +1154,16 @@ KIWI_META_SUFFIXES = tuple(
 ) + (
     ".docker.containerinfo", ".oci.containerinfo",
     ".channel", ".packages", ".verified", ".milestone",
+    ".pkgsummaries", ".basepackages",
+)
+# SBOM sidecar tails: beside the bundle stem, or beside
+# the container archive stem with its .docker/.oci
+# infix (stock archive stem plus format suffix,
+# cyclonedx substituted to cdx, spdx3 keeping its name).
+KIWI_SBOM_SUFFIXES = tuple(
+    f"{infix}.{kind}.json"
+    for infix in (".docker", ".oci", "")
+    for kind in ("spdx", "cdx", "spdx3")
 )
 
 
@@ -1146,11 +1171,16 @@ def parse_kiwi_artifact_name(name, package=None):
     """(kind, base, arch, version, release, tail) or None.
 
     Kind is primary, bundle, sidecar (.sha256 beside a
-    primary/bundle), or meta (OTHER channel/packages/
-    verified). The base is the recipe image name, the
-    package name for the corpus; a foreign base, an
-    unmodelled arch/version, a second -Build stamp, or
-    an unmodelled tail does not parse.
+    primary/bundle), meta (OTHER channel/packages/
+    verified/pkgsummaries/basepackages), or sbom. The
+    base is the recipe image name, the package name for
+    the corpus; a foreign base, an unmodelled
+    arch/version, a second -Build stamp, or an
+    unmodelled tail does not parse. The engine SBOM
+    sidecar under the recipe-name stem parses only
+    beside its package, with arch/version/release None:
+    it carries no stamp slot and never pairs with the
+    stock bundle-stem name.
     """
     if not name or "/" in name:
         return None
@@ -1167,6 +1197,13 @@ def parse_kiwi_artifact_name(name, package=None):
             kind, tail = "meta", suffix
             break
     if tail is None:
+        for suffix in KIWI_SBOM_SUFFIXES:
+            if stem.endswith(suffix):
+                if kind is not None:
+                    return None
+                kind, tail = "sbom", suffix
+                break
+    if tail is None:
         for suffix in KIWI_BUNDLE_SUFFIXES:
             if stem.endswith(suffix):
                 tail = suffix
@@ -1181,6 +1218,10 @@ def parse_kiwi_artifact_name(name, package=None):
     if tail is None:
         return None
     head = stem[: -len(tail)]
+    if kind == "sbom" and package is not None and tail in (
+            ".spdx.json", ".cdx.json", ".spdx3.json") \
+            and head == source_package(package):
+        return kind, head, None, None, None, tail
     release = None
     if "-Build" in head:
         head, _sep, release = head.rpartition("-Build")
@@ -1197,6 +1238,23 @@ def parse_kiwi_artifact_name(name, package=None):
     if package is not None and base != source_package(package):
         return None
     return kind, base, arch, version, release, tail
+
+
+def kiwi_container_type(tail):
+    """The container type a kiwi tail names, or None.
+
+    Only docker/oci tails carry the archive type in the
+    name exactly: the .docker/.oci infix on the archive,
+    containerinfo and SBOM tails, and the legacy
+    -docker/-oci bundler meta and bundle tails. Other
+    imgtype meta (-oem.packages beside a raw primary)
+    maps to many primary formats and names no container
+    type here.
+    """
+    for imgtype in ("docker", "oci"):
+        if tail.startswith((f".{imgtype}.", f"-{imgtype}.")):
+            return imgtype
+    return None
 
 
 def normalized_kiwi_name(name, stamp=None):
@@ -9333,14 +9391,71 @@ def compare(
             diffs.append(f"{label} succeeded but log lacks finished marker")
         if code == "failed" and "failed" not in markers:
             diffs.append(f"{label} failed but log lacks failed marker")
-    # Kiwi sidecar pairing, per arm whatever the
-    # result (the presence checks below are
-    # success-only; broken sidecar evidence is not).
+    # Kiwi sidecar pairing and artifact identity
+    # coherence, per arm whatever the result (the
+    # presence checks below are success-only; broken
+    # sidecar evidence is not).
     if backend == "kiwi":
         for label, snap in (("stock", stock),
                             ("engine", engine)):
             arm_package = (
                 snap["result"].get("package") or package)
+            # One recipe builds one image identity: every
+            # stamped-shape artifact in an arm carries the
+            # same base/arch/version/-Build release, so a
+            # meta or bundle from another version beside
+            # the primary is broken evidence identical in
+            # both arms, never parity. The recipe-stem
+            # SBOM carries no identity slot and is exempt.
+            identities = {
+                parsed[1:5]
+                for name in snap["binaries"]
+                if (parsed := parse_kiwi_artifact_name(
+                        name, arm_package)) is not None
+                and parsed[2] is not None
+            }
+            if len(identities) > 1:
+                diffs.append(
+                    f"{label} kiwi artifacts carry mixed "
+                    f"image identities: "
+                    f"{sorted(identities, key=repr)!r}"
+                )
+            # One container type per arm, and container
+            # meta/SBOM pairs with its own type's archive:
+            # a .docker SBOM/containerinfo beside an .oci
+            # archive, or container meta beside a raw
+            # primary with no container archive, is broken
+            # evidence identical in both arms, never
+            # parity. The .sha256 sidecar already pairs
+            # with its exact primary/bundle below.
+            container = []
+            for name in snap["binaries"]:
+                parsed = parse_kiwi_artifact_name(
+                    name, arm_package)
+                if parsed is None:
+                    continue
+                imgtype = kiwi_container_type(parsed[5])
+                if imgtype is not None:
+                    container.append((name, parsed[0], imgtype))
+            container_types = {
+                imgtype for _name, _kind, imgtype in container}
+            if len(container_types) > 1:
+                diffs.append(
+                    f"{label} kiwi artifacts carry mixed "
+                    f"container types: "
+                    f"{sorted(container_types)!r}"
+                )
+            archives = {
+                imgtype for _name, kind, imgtype in container
+                if kind in ("primary", "bundle")}
+            for name, kind, imgtype in container:
+                if kind in ("meta", "sbom") \
+                        and imgtype not in archives:
+                    diffs.append(
+                        f"{label} kiwi container artifact "
+                        f"{name!r} lists no {imgtype} "
+                        f"container archive"
+                    )
             # A .sha256 sidecar must sit beside its
             # listed primary/bundle and carry that
             # file's digest; an orphan or mismatched
@@ -9419,7 +9534,9 @@ def compare(
             for name in snap["binaries"]:
                 parsed = parse_kiwi_artifact_name(
                     name, arm_package)
-                if parsed is None:
+                if parsed is None or parsed[2] is None:
+                    # The recipe-stem SBOM carries no arch
+                    # or stamp slot to anchor.
                     continue
                 if parsed[2] != arch:
                     diffs.append(

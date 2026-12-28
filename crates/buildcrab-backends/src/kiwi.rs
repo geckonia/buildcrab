@@ -15,8 +15,19 @@
 //! description. Product type, repository and instsource
 //! elements, profiles anywhere, containerconfig,
 //! derived containers, include (the included description
-//! is not a declared input), containers (registry fetch),
-//! extension content, patternType/bootstrap_package
+//! is not a declared input), and containers (registry
+//! fetch) refuse by name. A judged
+//! `container-timestamp` buildflag (numeric
+//! epoch, `source_date_epoch` through the typed request
+//! field, or `scm` through the sources
+//! `_scmsync.obsinfo` mtime) stamps the kiwi-ng
+//! `SOURCE_DATE_EPOCH` environment for the docker/oci
+//! container types stock stamps (docker only in stock;
+//! oci is the same container build); garbage and a
+//! missing named input refuse instead of stock
+//! warn-and-continue, and a non-container type passes
+//! the judged flag unstamped as stock does. Extension
+//! content, patternType/bootstrap_package
 //! package-set attributes, collection/product/archive/
 //! ignore/file package entries in an active set, other
 //! package-set types, and unknown top-level elements
@@ -37,9 +48,9 @@ use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
-    rpm_install_plan, staged_recipe_dir, validate_bare_name, validate_image_init,
-    validate_image_plan, workdir,
+    BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag,
+    other_artifact_spec, read_recipe, resolve_container_timestamp, rpm_install_plan,
+    staged_recipe_dir, validate_bare_name, validate_image_init, validate_image_plan, workdir,
 };
 
 /// The kiwi backend.
@@ -311,6 +322,14 @@ fn declaration(request: &BuildRequest, recipe: &KiwiRecipe) -> Declaration {
     }
 }
 
+/// Whether the chosen type is a container build the
+/// container timestamp stamps: stock stamps its docker
+/// type, and oci is the same container build under the
+/// other archive name.
+fn container_type(recipe: &KiwiRecipe) -> bool {
+    matches!(recipe.image_type.as_str(), "docker" | "oci")
+}
+
 impl RecipeBackend for KiwiBackend {
     fn id(&self) -> &'static str {
         "kiwi"
@@ -329,15 +348,49 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        IMAGE_REQUEST_FIELDS
+        CONTAINER_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
         IMAGE_DEPENDENCY_FLAGS
     }
 
+    fn distro_setting_keys(&self) -> &'static [&'static str] {
+        // The buildflags the plan judges whole (the
+        // container timestamp among them).
+        &["buildflags"]
+    }
+
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "kiwi")?;
+        // Judge the container timestamp whole at init
+        // when the recipe is readable (the chosen type
+        // decides consumption); an unreadable recipe
+        // judges the flag shape here and refuses whole
+        // at declare/plan, where the recipe is read.
+        match read_recipe(request) {
+            Ok(text) => {
+                let recipe = parse_kiwi(&text, request.arch())?;
+                resolve_container_timestamp(
+                    request,
+                    BuildflagPolicy::kiwi(),
+                    container_type(&recipe),
+                )?;
+            }
+            Err(_) => {
+                let flag = container_timestamp_flag(request, BuildflagPolicy::kiwi())?;
+                if request.source_date_epoch().is_some()
+                    && flag != Some(super::ContainerTimestamp::SourceDateEpoch)
+                {
+                    return Err(unsupported(
+                        "source_date_epoch is not consumed by this build; refusing \
+                         instead of dropping it (container-timestamp:source_date_epoch \
+                         is the consuming buildflag)"
+                            .into(),
+                    ));
+                }
+            }
+        }
         if request.variant().is_some() {
             return Err(unsupported(
                 "kiwi variant (profile) is not modelled; refusing".into(),
@@ -349,6 +402,7 @@ impl RecipeBackend for KiwiBackend {
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
+        resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
         Ok(declaration(request, &recipe))
     }
 
@@ -360,7 +414,7 @@ impl RecipeBackend for KiwiBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "kiwi", &[])?;
+        validate_image_plan(request, "kiwi", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
@@ -392,6 +446,21 @@ impl RecipeBackend for KiwiBackend {
             )?,
         )
         .with_workdir(workdir(&staged_recipe_dir(request))?);
+        // The judged container timestamp, stamped as the
+        // kiwi-ng SOURCE_DATE_EPOCH stock exports for its
+        // container type; no flag or a non-container
+        // type, no stamp.
+        let step = match resolve_container_timestamp(
+            request,
+            BuildflagPolicy::kiwi(),
+            container_type(&recipe),
+        )? {
+            Some(epoch) => step.with_env(std::collections::BTreeMap::from([(
+                "SOURCE_DATE_EPOCH".to_owned(),
+                StepText::literal(epoch.to_string()),
+            )])),
+            None => step,
+        };
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other, target_dir])
@@ -478,6 +547,111 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "kiwi-ng");
         assert_eq!(plan.artifact_specs()[0].kind(), "kiwi-image");
+    }
+
+    fn with_buildflags(request: BuildRequest, flags: &[&str]) -> BuildRequest {
+        request.with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    flags.iter().map(|flag| flag.to_string()).collect(),
+                )
+                .unwrap(),
+        )
+    }
+
+    fn plan_epoch(request: &BuildRequest) -> Option<String> {
+        KiwiBackend::new()
+            .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+            .unwrap()
+            .build_steps()[0]
+            .env
+            .get("SOURCE_DATE_EPOCH")
+            .map(|value| value.resolve(""))
+    }
+
+    #[test]
+    fn plan_stamps_judged_container_timestamp_for_container_types() {
+        for image_type in ["docker", "oci"] {
+            let text = RECIPE.replace("oem", image_type);
+            let (_dir, request) = request_with(&text);
+            let request = with_buildflags(request, &["container-timestamp:1767225600"]);
+            assert_eq!(
+                plan_epoch(&request).as_deref(),
+                Some("1767225600"),
+                "{image_type}"
+            );
+        }
+        // source_date_epoch through the typed field, scm
+        // through the sources obsinfo.
+        let text = RECIPE.replace("oem", "docker");
+        let (_dir, request) = request_with(&text);
+        let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+        let (dir, request) = request_with(&text);
+        std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 1767225600\n").unwrap();
+        let request = with_buildflags(request, &["container-timestamp:scm"]);
+        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+        let _ = std::fs::remove_dir_all(dir);
+        // A non-container type passes the judged flag
+        // unstamped, as stock does; no flag, no stamp.
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:1767225600"]);
+        assert_eq!(plan_epoch(&request), None);
+        let (_dir, request) = request_with(&text);
+        assert_eq!(plan_epoch(&request), None);
+        // Engine init accepts the retained buildflags
+        // setting the adapter carries.
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_buildflags(request, &["genmetaalgo:1"]);
+        let mut registry = buildcrab_core::backend::Registry::new();
+        registry.register(Box::new(KiwiBackend::new())).unwrap();
+        let selected = registry.select("kiwi").unwrap();
+        assert!(buildcrab_core::backend::validate_backend_init(&request, &selected).is_ok());
+    }
+
+    #[test]
+    fn container_timestamp_garbage_and_missing_inputs_refuse() {
+        let text = RECIPE.replace("oem", "docker");
+        for flags in [
+            &["container-timestamp:banana"][..],
+            &["container-timestamp:source_date_epoch"][..],
+            &["container-timestamp:scm"][..],
+        ] {
+            let (_dir, request) = request_with(&text);
+            let request = with_buildflags(request, flags);
+            let backend = KiwiBackend::new();
+            assert!(backend.declare(&request).is_err(), "{flags:?}");
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flags:?}"
+            );
+        }
+        // Garbage refuses at init whatever the type; a
+        // typed epoch no container build consumes refuses
+        // instead of dropping.
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:banana"]);
+        assert!(KiwiBackend::new().validate_init(&request).is_err());
+        // A non-container type with the flag and the
+        // typed epoch the adapter carries passes judged
+        // and unstamped, as stock does; a typed epoch
+        // with no flag still refuses instead of dropping.
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(KiwiBackend::new().validate_init(&request).is_ok());
+        assert!(KiwiBackend::new().declare(&request).is_ok());
+        assert_eq!(plan_epoch(&request), None);
+        let (_dir, request) = request_with(RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(KiwiBackend::new().declare(&request).is_err());
     }
 
     #[test]

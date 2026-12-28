@@ -1247,9 +1247,49 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
         }
         let control = positional.join("debian/control");
         if control.is_file() {
-            candidates.push(control);
+            candidates.push(control.clone());
         }
         candidates.sort();
+        // Stock directory expansion at the dsc slot picks a
+        // *.dsc first, else the exact debian.control overlay,
+        // else debian/control, so a tree carrying its overlay
+        // is one recipe, not an ambiguity. The rule covers
+        // only those deb shapes: several .dsc files, a
+        // service-prefixed overlay, or any non-deb recipe
+        // beside them stays ambiguous.
+        let deb_pick = {
+            let mut dsc: Option<&PathBuf> = None;
+            let mut overlay = false;
+            let mut deb_only = !candidates.is_empty();
+            for candidate in &candidates {
+                let name = candidate.file_name().unwrap_or_default();
+                if candidate == &control {
+                    continue;
+                } else if name == "debian.control" {
+                    overlay = true;
+                } else if build_type_of_os(name) == Some(BuildType::Dsc)
+                    && strip_service_prefix_os(name)
+                        .to_string_lossy()
+                        .ends_with(".dsc")
+                {
+                    if dsc.is_some() {
+                        deb_only = false;
+                    }
+                    dsc = Some(candidate);
+                } else {
+                    deb_only = false;
+                }
+            }
+            if deb_only {
+                dsc.cloned()
+                    .or_else(|| overlay.then(|| positional.join("debian.control")))
+            } else {
+                None
+            }
+        };
+        if let Some(pick) = deb_pick {
+            return recipe_from_file(&pick);
+        }
         return match candidates.as_slice() {
             [one] => recipe_from_file(one),
             [] => Err(format!(
@@ -8445,6 +8485,50 @@ mod tests {
         let args = parse_ok(&[]);
         let error = resolve_recipe(&args, &env(dir.path())).unwrap_err();
         assert!(error.contains("ambiguous"), "{error}");
+    }
+
+    #[test]
+    fn directory_recipe_deb_overlay_precedence() {
+        // Stock directory expansion at the dsc slot: a *.dsc
+        // wins, else the exact debian.control overlay, else
+        // debian/control. Shapes beyond that deb rule stay
+        // ambiguous.
+        fn pick(files: &[&str]) -> Result<String, String> {
+            let dir = tempfile::tempdir().unwrap();
+            for file in files {
+                let path = dir.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "Source: demo\n").unwrap();
+            }
+            let args = parse_ok(&[]);
+            resolve_recipe(&args, &env(dir.path())).map(|recipe| {
+                assert_eq!(recipe.build_type, BuildType::Dsc);
+                assert_eq!(recipe.sources, dir.path());
+                recipe.file_name
+            })
+        }
+        assert_eq!(
+            pick(&["debian.control", "debian/control"]).unwrap(),
+            "debian.control"
+        );
+        assert_eq!(pick(&["debian/control"]).unwrap(), "debian/control");
+        assert_eq!(pick(&["debian.control"]).unwrap(), "debian.control");
+        for files in [
+            vec!["demo.dsc", "debian.control", "debian/control"],
+            vec!["demo.dsc", "debian/control"],
+            vec!["demo.dsc", "debian.control"],
+        ] {
+            assert_eq!(pick(&files).unwrap(), "demo.dsc", "{files:?}");
+        }
+        for files in [
+            vec!["a.dsc", "b.dsc", "debian.control", "debian/control"],
+            vec!["debian.control", "debian/control", "demo.spec"],
+            vec!["debian.control", "debian/control", "Dockerfile"],
+            vec!["_service:demo:debian.control", "debian/control"],
+        ] {
+            let error = pick(&files).unwrap_err();
+            assert!(error.contains("ambiguous"), "{files:?}: {error}");
+        }
     }
     fn run_args(args: &[&str], cwd: &Path) -> i32 {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();

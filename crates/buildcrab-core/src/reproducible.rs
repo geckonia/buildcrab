@@ -401,6 +401,30 @@ pub fn deb_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, R
     Ok(env)
 }
 
+/// The docker reproducible profile environment for a
+/// declared epoch: the canonical build environment plus
+/// the Go scheduler pinned to one processor. Podman,
+/// buildah, and the containers/image compression writers
+/// are Go programs whose layer compression concurrency
+/// follows `GOMAXPROCS`, and podman spells no compression
+/// thread option, so the environment is the only pin;
+/// without it archive bytes can follow the host CPU
+/// count. The bound is the archive wrapper: the
+/// docker-archive save zeroes member mtimes, but the
+/// OCI-archive push stamps tar member mtimes with wall
+/// time and ignores `SOURCE_DATE_EPOCH`, so a non-gzip
+/// archive is not byte-identical across runs until that
+/// wrapper is pinned. The step environment fixes the
+/// podman, save/push, packages, and SBOM processes; the
+/// recipe `RUN` environment stays the recipe and base
+/// image's declared `ENV`/`ARG` shape, which no step
+/// environment reaches.
+pub fn docker_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    let mut env = canonical_build_environment(epoch)?;
+    env.insert("GOMAXPROCS".to_owned(), "1".to_owned());
+    Ok(env)
+}
+
 /// The canonical packager identity stamped by the writer-owned
 /// profiles (arch `PACKAGER`, apk `PACKAGER`): a declared
 /// identity, never the worker hostname or the ambient user.

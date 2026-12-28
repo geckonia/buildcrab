@@ -860,7 +860,7 @@ pub fn resolve_container_timestamp(
 /// `mtime:` line verbatim and warns-and-continues when
 /// the file is absent; a missing file, a missing or
 /// repeated mtime, and a malformed epoch refuse here.
-fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError> {
+pub(crate) fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError> {
     let refuse = |why: &str| {
         BackendError::Unsupported(format!(
             "buildflag container-timestamp:scm {why}; refusing instead of \

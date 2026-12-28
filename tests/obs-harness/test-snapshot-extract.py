@@ -1746,7 +1746,7 @@ try:
     # byte for byte; symmetrically for meta-out. Same path
     # for both outputs refuses. No temporaries are left.
     meta_out.write_text("stale meta\n")
-    payload_dir = tmp / "pair.payload"
+    payload_dir = tmp / "rpm-hardlink.payload"
     payload_dir.mkdir()
     proc = run_extract([str(good), str(meta_out), str(payload_dir)])
     assert proc.returncode == 1, proc.stderr
@@ -2236,6 +2236,11 @@ try:
                     [row[6] if len(row) > 6 else 0
                      for row in files], 2), len(files)),
             ]
+            if any(len(row) > 7 for row in files):
+                tags.append(
+                    (1096, 4, ints(
+                        [row[7] if len(row) > 7 else 0
+                         for row in files], 4), len(files)))
         lead = b"\xed\xab\xee\xdb" + b"\0" * 92
         sig = header([])
         sig += b"\0" * (-len(sig) % 8)
@@ -2376,6 +2381,124 @@ try:
             in str(error), error
     else:
         raise AssertionError("ghost in payload accepted")
+    # Hardlink grouping is encoded, not just verified: a
+    # hardlinked pair and identical copies carry the same
+    # eleven dump fields, so the twelfth field is the
+    # evidence that tells them apart. Data rides one link.
+    pair_dump = (
+        "/usr/bin/a 12 1766000000 "
+        + hashlib.sha256(hello).hexdigest()
+        + " 0100644 root root 0 0 0 X\n"
+        "/usr/bin/b 12 1766000000 "
+        + hashlib.sha256(hello).hexdigest()
+        + " 0100644 root root 0 0 0 X\n"
+    )
+    trailer = cpio_entry("TRAILER!!!", b"", mode=0, ino=0)
+    hard_payload = cpio_entry(
+        "./usr/bin/a", hello, ino=7, nlink=2) \
+        + cpio_entry("./usr/bin/b", b"", ino=7, nlink=2) \
+        + trailer
+    rpm_path.write_bytes(rpm_bytes(hard_payload))
+    augmented = extract_mod.verify_rpm_payload(
+        rpm_path, pair_dump)
+    assert augmented == pair_dump.replace(
+        " X\n", " X h2:/usr/bin/a\n"), augmented
+    copies_payload = cpio_entry("./usr/bin/a", hello, ino=7) \
+        + cpio_entry("./usr/bin/b", hello, ino=8) + trailer
+    rpm_path.write_bytes(rpm_bytes(copies_payload))
+    augmented = extract_mod.verify_rpm_payload(
+        rpm_path, pair_dump)
+    assert augmented == pair_dump.replace(
+        " X\n", " X -\n"), augmented
+    # A singleton link count above one (the other link is
+    # outside the package) still encodes; disagreeing
+    # counts, a count below the group, data on two links,
+    # and a zero inode refuse.
+    rpm_path.write_bytes(rpm_bytes(
+        cpio_entry("./usr/bin/a", hello, ino=7, nlink=3)
+        + cpio_entry("./usr/bin/b", hello, ino=8) + trailer))
+    augmented = extract_mod.verify_rpm_payload(
+        rpm_path, pair_dump)
+    assert " X h3:/usr/bin/a\n" in augmented, augmented
+    assert augmented.endswith(" X -\n"), augmented
+    for bad_payload, want in (
+            (cpio_entry("./usr/bin/a", hello, ino=7, nlink=2)
+             + cpio_entry("./usr/bin/b", b"", ino=7, nlink=3)
+             + trailer, "link count"),
+            (cpio_entry("./usr/bin/a", hello, ino=7, nlink=2)
+             + cpio_entry("./usr/bin/b", hello, ino=7, nlink=2)
+             + trailer, "multiple links"),
+            (cpio_entry("./usr/bin/a", hello, ino=0, nlink=2)
+             + cpio_entry("./usr/bin/b", b"", ino=0, nlink=2)
+             + trailer, "no inode"),
+            (cpio_entry("./usr/bin/a", hello, ino=7, nlink=0)
+             + cpio_entry("./usr/bin/b", hello, ino=8)
+             + trailer, "no link count")):
+        rpm_path.write_bytes(rpm_bytes(bad_payload))
+        try:
+            extract_mod.verify_rpm_payload(rpm_path, pair_dump)
+        except extract_mod.ExtractError as error:
+            assert want in str(error), (want, error)
+        else:
+            raise AssertionError(
+                f"bad hardlink group accepted: {want}")
+    # Header FILEINODES cross-check the cpio grouping: a
+    # header inode shared outside the group, or by a
+    # ghost, refuses instead of encoding a guess.
+    pair_files = [
+        ("/usr/bin/a", 0, 0o100644, 12, "",
+         hashlib.sha256(hello).hexdigest(), 0, 7),
+        ("/usr/bin/b", 0, 0o100644, 12, "",
+         hashlib.sha256(hello).hexdigest(), 0, 7),
+    ]
+    rpm_path.write_bytes(
+        rpm_bytes(hard_payload, files=pair_files))
+    augmented = extract_mod.verify_rpm_payload(
+        rpm_path, pair_dump)
+    assert "h2:/usr/bin/a" in augmented, augmented
+    split_files = [
+        pair_files[0],
+        ("/usr/bin/b", 0, 0o100644, 12, "",
+         hashlib.sha256(hello).hexdigest(), 0, 8),
+    ]
+    rpm_path.write_bytes(
+        rpm_bytes(hard_payload, files=split_files))
+    try:
+        extract_mod.verify_rpm_payload(rpm_path, pair_dump)
+    except extract_mod.ExtractError as error:
+        assert "header file inodes" in str(error), error
+    else:
+        raise AssertionError("split header inodes accepted")
+    ghost_link_files = pair_files + [
+        ("/usr/bin/ghost", 64, 0o100644, 0, "", "", 0, 7)]
+    rpm_path.write_bytes(
+        rpm_bytes(hard_payload, files=ghost_link_files))
+    try:
+        extract_mod.verify_rpm_payload(
+            rpm_path,
+            pair_dump + "/usr/bin/ghost 0 1766000000 "
+            + "0" * 64 + " 0100644 root root 0 0 0 X\n")
+    except extract_mod.ExtractError as error:
+        assert "hardlink" in str(error), error
+    else:
+        raise AssertionError("ghost hardlink accepted")
+    # The CLI rewrites the dump with the encoded field,
+    # and a refused rpm leaves the raw dump untouched.
+    rpm_path.write_bytes(rpm_bytes(hard_payload))
+    (tmp / "hardlink-cli").mkdir(exist_ok=True)
+    dump_path = tmp / "hardlink-cli" / "pair.payload"
+    dump_path.write_text(pair_dump)
+    assert extract_mod.main(
+        ["snapshot-extract.py", "--verify-rpm",
+         str(rpm_path), str(dump_path)]) == 0
+    assert dump_path.read_text() == pair_dump.replace(
+        " X\n", " X h2:/usr/bin/a\n")
+    dump_path.write_text(pair_dump)
+    rpm_path.write_bytes(rpm_bytes(copies_payload[:100]))
+    assert extract_mod.main(
+        ["snapshot-extract.py", "--verify-rpm",
+         str(rpm_path), str(dump_path)]) == 1
+    assert dump_path.read_text() == pair_dump
 
 finally:
     shutil.rmtree(tmp)

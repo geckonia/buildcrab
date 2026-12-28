@@ -3800,7 +3800,9 @@ def payload_problems_and_rows(text, filename, package,
                               repro_epoch=None):
     """(shape errors, normalized rows) for one --dump evidence.
 
-    A row is exactly the eleven --dump fields, each in its
+    A row is the eleven --dump fields plus the hardlink
+    field the verifier appends (`-`, or
+    `h<link-count>:<canonical-path>`), each in its
     value domain and consistent with the others: a binary
     rpm's paths are absolute, a source rpm's are relative
     source names including the package spec as a regular
@@ -3823,19 +3825,30 @@ def payload_problems_and_rows(text, filename, package,
     seen = set()
     previous_path = None
     regular_rows = 0
+    parsed_rows = {}
     for line in text.splitlines():
         if not line.strip():
             problems.append("payload carries a blank line")
             continue
         fields = line.split()
         # path size mtime digest mode owner group isconfig isdoc
-        # rdev symlink-target; paths carry no spaces in this
-        # corpus, so a twelfth field is unmodelled evidence.
-        if len(fields) != 11:
-            problems.append(f"payload row is not 11 fields: {line!r}")
+        # rdev symlink-target hardlink; paths carry no spaces
+        # in this corpus, so a thirteenth field is unmodelled
+        # evidence, and the eleven-field raw dump is evidence
+        # the verifier never judged.
+        if len(fields) != 12:
+            problems.append(f"payload row is not 12 fields: {line!r}")
             continue
         (path, size, mtime, digest, mode, owner, group,
-         isconfig, isdoc, rdev, symlink) = fields
+         isconfig, isdoc, rdev, symlink, hardlink) = fields
+        hardlink_match = re.fullmatch(
+            r"h([0-9]+):(.+)", hardlink)
+        hardlink_count = (
+            canonical_int(hardlink_match.group(1), 2, 2**32 - 1)
+            if hardlink_match else None)
+        hardlink_ok = hardlink == "-" or (
+            hardlink_match is not None
+            and hardlink_count is not None)
         size_value = canonical_int(size, 0, 2**34)
         mtime_value = canonical_int(mtime, EPOCH_MIN, EPOCH_MAX)
         mode_value = None
@@ -3893,6 +3906,13 @@ def payload_problems_and_rows(text, filename, package,
             or (isdoc == "1"
                 and file_type not in (0o100000, 0o040000, 0o120000))
             or not target_ok
+            or not hardlink_ok
+            # Only a shipped regular file hardlinks: a
+            # non-regular row, or the zero-digest ghost
+            # shape, carrying a group is shaped garbage.
+            or (hardlink != "-"
+                and (file_type != 0o100000
+                     or digest == "0" * 64))
             or (
                 file_type == 0o100000
                 and (
@@ -3977,11 +3997,15 @@ def payload_problems_and_rows(text, filename, package,
         previous_path = path
         if file_type == 0o100000:
             regular_rows += 1
+        parsed_rows[path] = (
+            size, digest, mode, owner, group, hardlink)
         row = [path, size, digest, mode, owner, group,
-               isconfig, isdoc, rdev, symlink]
+               isconfig, isdoc, rdev, symlink, hardlink]
         if repro_epoch is None:
             # Drop the mtime column: build-time file mtimes
-            # are not parity evidence unmatched.
+            # are not parity evidence unmatched. The
+            # hardlink grouping compares exact either way:
+            # copies where stock hardlinks diff.
             pass
         else:
             # Matched profile: the mtime compares exact
@@ -4008,6 +4032,30 @@ def payload_problems_and_rows(text, filename, package,
         problems.append(
             f"payload lacks the source spec {source_package(package) + '.spec'!r}"
         )
+    # Hardlink grouping is judged whole: the canonical
+    # path is a row of the same payload naming itself,
+    # every member carries the same count, the count
+    # covers the members present (links outside the
+    # package only raise it), and members are one inode,
+    # so size/digest/mode/owner/group agree.
+    groups = {}
+    for path, (_size, _digest, _mode, _owner, _group,
+               hardlink) in parsed_rows.items():
+        if hardlink != "-":
+            groups.setdefault(hardlink, []).append(path)
+    for hardlink, members in groups.items():
+        count_text, canonical = hardlink[1:].split(":", 1)
+        count = int(count_text)
+        canonical_row = parsed_rows.get(canonical)
+        if canonical_row is None \
+                or canonical not in members \
+                or canonical != min(members) \
+                or count < len(members) \
+                or len({parsed_rows[member][:5]
+                        for member in members}) != 1:
+            problems.append(
+                f"payload hardlink group does not parse: "
+                f"{hardlink!r}")
     return problems, rows
 
 

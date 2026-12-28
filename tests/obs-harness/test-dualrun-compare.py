@@ -57,7 +57,7 @@ LOG = """\
 """
 PAYLOAD = (
     "/usr/share/doc/buildcrab-hello/README 24 1766000000 "
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X\n"
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X -\n"
 )
 META = """\
 NAME buildcrab-hello
@@ -875,23 +875,23 @@ run_case(
 ghost_payload = {
     "buildcrab-hello-1.0-1.noarch.rpm": (
         "/usr/lib/hello.so.1 28 1766000000 " + "0" * 64
-        + " 0120777 root root 0 0 0 /etc/alternatives/hello.so.1\n"
+        + " 0120777 root root 0 0 0 /etc/alternatives/hello.so.1 -\n"
         + PAYLOAD
         + "/var/log/attr000 6 1766000000 " + "d" * 64
-        + " 0100000 root root 0 0 0 X\n"
+        + " 0100000 root root 0 0 0 X -\n"
         + "/var/log/attr000-empty 0 1766000000 "
         + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        + " 0100000 root root 0 0 0 X\n"
+        + " 0100000 root root 0 0 0 X -\n"
         + "/var/log/ghost-attr 0 1766000000 " + "0" * 64
-        + " 0100000 root root 0 0 0 X\n"
+        + " 0100000 root root 0 0 0 X -\n"
         + "/var/log/ghost.log 11 1766000000 " + "0" * 64
-        + " 0100644 root root 0 0 0 X\n"
+        + " 0100644 root root 0 0 0 X -\n"
         + "/var/log/ghostdir 0 1766000000 " + "0" * 64
-        + " 040000 root root 0 0 0 X\n"
+        + " 040000 root root 0 0 0 X -\n"
         + "/var/log/ghostfifo 0 1766000000 " + "0" * 64
-        + " 010000 root root 0 0 0 X\n"
+        + " 010000 root root 0 0 0 X -\n"
         + "/var/log/xnull 0 1766000000 " + "0" * 64
-        + " 020000 root root 0 0 259 X\n"
+        + " 020000 root root 0 0 259 X -\n"
     )
 }
 run_case(
@@ -905,47 +905,47 @@ zero_perms_payload = {
         PAYLOAD
         + "/var/log/empty-000 0 1766000000 "
         + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        + " 0100000 root root 0 0 0 X\n"
+        + " 0100000 root root 0 0 0 X -\n"
         + "/var/log/full-000 6 1766000000 " + "d" * 64
-        + " 0100000 root root 0 0 0 X\n"
+        + " 0100000 root root 0 0 0 X -\n"
     )
 }
 for src_name, src_row in (
         ("payload-src-ghost-row",
          "z.log 11 1766000000 " + "0" * 64
-         + " 0100644 root root 0 0 0 X\n"),
+         + " 0100644 root root 0 0 0 X -\n"),
         ("payload-src-zero-perms-row",
          "z.log 6 1766000000 " + "d" * 64
-         + " 0100000 root root 0 0 0 X\n"),
+         + " 0100000 root root 0 0 0 X -\n"),
         ("payload-src-dir-row",
          "zdir 0 1766000000 " + "0" * 64
-         + " 040755 root root 0 0 0 X\n"),
+         + " 040755 root root 0 0 0 X -\n"),
         ("payload-src-fifo-row",
          "z.fifo 0 1766000000 " + "0" * 64
-         + " 010644 root root 0 0 0 X\n"),
+         + " 010644 root root 0 0 0 X -\n"),
         ("payload-src-device-row",
          "zdev 0 1766000000 " + "0" * 64
-         + " 020644 root root 0 0 259 X\n"),
+         + " 020644 root root 0 0 259 X -\n"),
         ("payload-src-symlink-row",
          "zlink 10 1766000000 " + "0" * 64
-         + " 0120777 root root 0 0 0 /etc/hosts\n"),
+         + " 0120777 root root 0 0 0 /etc/hosts -\n"),
         ("payload-src-config-row",
          "z.conf 6 1766000000 " + "d" * 64
-         + " 0100644 root root 1 0 0 X\n"),
+         + " 0100644 root root 1 0 0 X -\n"),
         ("payload-src-doc-row",
          "z.txt 6 1766000000 " + "d" * 64
-         + " 0100644 root root 0 1 0 X\n"),
+         + " 0100644 root root 0 1 0 X -\n"),
         ("payload-src-owner-row",
          "z.txt 6 1766000000 " + "d" * 64
-         + " 0100644 alice root 0 0 0 X\n"),
+         + " 0100644 alice root 0 0 0 X -\n"),
         ("payload-src-group-row",
          "z.txt 6 1766000000 " + "d" * 64
-         + " 0100644 root alice 0 0 0 X\n"),
+         + " 0100644 root alice 0 0 0 X -\n"),
 ):
     src_payload = {
         "buildcrab-hello-1.0-1.src.rpm": (
             "buildcrab-hello.spec 24 1766000000 " + "a" * 64
-            + " 0100644 root root 0 0 0 X\n" + src_row
+            + " 0100644 root root 0 0 0 X -\n" + src_row
         )
     }
     run_case(
@@ -961,7 +961,7 @@ run_case(
         "buildcrab-hello-1.0-1.src.rpm": (
             "buildcrab-hello.spec 0 1766000000 "
             + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            + " 0100644 root root 0 0 0 X\n"
+            + " 0100644 root root 0 0 0 X -\n"
         )}},
     False,
     "rpm payload shape error",
@@ -969,7 +969,7 @@ run_case(
         "buildcrab-hello-1.0-1.src.rpm": (
             "buildcrab-hello.spec 0 1766000000 "
             + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            + " 0100644 root root 0 0 0 X\n"
+            + " 0100644 root root 0 0 0 X -\n"
         )}},
 )
 run_case(
@@ -2367,27 +2367,27 @@ for name, spec_row in (
     (
         "payload-spec-symlink",
         "buildcrab-hello.spec 11 1766000000 " + "0" * 64
-        + " 0120777 root root 0 0 0 evil-target\n",
+        + " 0120777 root root 0 0 0 evil-target -\n",
     ),
     (
         "payload-spec-directory",
         "buildcrab-hello.spec 0 1766000000 " + "0" * 64
-        + " 040755 root root 0 0 0 X\n",
+        + " 040755 root root 0 0 0 X -\n",
     ),
     (
         "payload-spec-fifo",
         "buildcrab-hello.spec 0 1766000000 " + "0" * 64
-        + " 010644 root root 0 0 0 X\n",
+        + " 010644 root root 0 0 0 X -\n",
     ),
     (
         "payload-spec-device",
         "buildcrab-hello.spec 0 1766000000 " + "0" * 64
-        + " 020666 root root 0 0 259 X\n",
+        + " 020666 root root 0 0 259 X -\n",
     ),
 ):
     payload = spec_row + (
         "buildcrab-hello.tar.gz 24 1766000000 " + "a" * 64
-        + " 0100644 root root 0 0 0 X\n"
+        + " 0100644 root root 0 0 0 X -\n"
     )
     overrides = {
         "payload_by_name": {
@@ -3898,10 +3898,10 @@ for name, overrides, text in (
      "rpm meta shape error"),
     # Payload value domains.
     ("payload-regular-target-garbage",
-     payload_case(" 0 X\n", " 0 GARBAGE\n"),
+     payload_case(" 0 X -\n", " 0 GARBAGE -\n"),
      "rpm payload shape error"),
     ("payload-regular-target-???",
-     payload_case(" 0 X\n", " 0 ???\n"),
+     payload_case(" 0 X -\n", " 0 ??? -\n"),
      "rpm payload shape error"),
     ("payload-regular-rdev-huge",
      payload_case(" 0 0 0 X", " 0 0 9999999999 X"),
@@ -4272,13 +4272,13 @@ run_case(
     {"payload_by_name": {
         "buildcrab-hello-1.0-1.noarch.rpm":
             "/usr/bin/link 1 1766000000 " + "0" * 64
-            + " 0120777 root root 0 0 0 X\n"}},
+            + " 0120777 root root 0 0 0 X -\n"}},
     False,
     "rpm payload shape error",
     stock_overrides={"payload_by_name": {
         "buildcrab-hello-1.0-1.noarch.rpm":
             "/usr/bin/link 1 1766000000 " + "0" * 64
-            + " 0120777 root root 0 0 0 X\n"}},
+            + " 0120777 root root 0 0 0 X -\n"}},
 )
 run_case(
     "meta-source-sourcerpm-present",
@@ -4338,7 +4338,7 @@ devel_meta = META.replace(
 )
 symlink_payload = (
     "/usr/bin/buildcrab-hello 28 1766000000 " + "0" * 64
-    + " 0120777 root root 0 0 0 ../share/doc/buildcrab-hello\n"
+    + " 0120777 root root 0 0 0 ../share/doc/buildcrab-hello -\n"
     + PAYLOAD
 )
 devel_log = LOG.replace(
@@ -4392,14 +4392,14 @@ lib_meta = META.replace(
 )
 lib_payload = (
     "/etc/hello.conf 15 1766000000 " + "0" * 64
-    + " 0120777 root root 1 0 0 hello.conf.real\n"
+    + " 0120777 root root 1 0 0 hello.conf.real -\n"
     "/usr/lib64/libhello.so.1 15 1766000000 " + "0" * 64
-    + " 0120777 root root 0 0 0 libhello.so.1.0\n"
+    + " 0120777 root root 0 0 0 libhello.so.1.0 -\n"
     "/usr/lib64/libhello.so.1.0 24 1766000000 " + "a" * 64
-    + " 0100644 root root 0 0 0 X\n"
+    + " 0100644 root root 0 0 0 X -\n"
     "/usr/share/doc/packages/libhello1/README 15 1766000000 "
     + "0" * 64
-    + " 0120777 root root 0 1 0 ../hello/README\n"
+    + " 0120777 root root 0 1 0 ../hello/README -\n"
 )
 real_log = LOG.replace(
     "[    5s] Wrote: /usr/src/packages/SRPMS/"
@@ -4521,9 +4521,9 @@ assert not _obs_model._dep_name_ok("perl(:)")
 # row still refuses.
 _config_dir = (
     "/etc/hello.d 0 1766000000 " + "0" * 64
-    + " 040755 root root 1 0 0 X\n"
+    + " 040755 root root 1 0 0 X -\n"
     "/usr/bin/hello 3 1766000000 " + "a" * 64
-    + " 0100755 root root 0 0 0 X\n"
+    + " 0100755 root root 0 0 0 X -\n"
 )
 assert not compare_mod.payload_problems_and_rows(
     _config_dir, "buildcrab-hello-1.0-1.noarch.rpm",
@@ -7065,12 +7065,12 @@ for name, overrides, text in (
     (
         "rpm-payload-garbage",
         {"payload": "garbage row here\n"},
-        "payload row is not 11 fields",
+        "payload row is not 12 fields",
     ),
     (
         "rpm-payload-traversal",
         {"payload": "/../../etc/passwd 0 1766000000 " + "a" * 64
-         + " 0100644 root root 0 0 0 X\n"},
+         + " 0100644 root root 0 0 0 X -\n"},
         "payload row does not parse",
     ),
     # Type-consistent rpm rows, same standard as the common
@@ -7084,32 +7084,82 @@ for name, overrides, text in (
          "payload row does not parse")
         for index, row in enumerate((
             "/x 0 1766000000 " + "0" * 64
-            + " 0000000 root root 0 0 0 X\n",
+            + " 0000000 root root 0 0 0 X -\n",
             "/x 0 1766000000 " + "a" * 64
-            + " 7777777 root root 0 0 0 X\n",
-            "/x 3 1766000000 - 0100644 root root 0 0 0 X\n",
+            + " 7777777 root root 0 0 0 X -\n",
+            "/x 3 1766000000 - 0100644 root root 0 0 0 X -\n",
             "/x 3 1766000000 " + "0" * 64
-            + " 0100644 root root 0 0 0 X\n",
+            + " 0100644 root root 0 0 0 X -\n",
             "/x 0 1766000000 " + "a" * 64
-            + " 040755 root root 0 0 0 X\n",
+            + " 040755 root root 0 0 0 X -\n",
             "/x 4096 1766000000 " + "0" * 64
-            + " 040755 root root 0 0 0 X\n",
+            + " 040755 root root 0 0 0 X -\n",
             "/x 0 1766000000 " + "0" * 64
-            + " 0120777 root root 0 0 0 /target\n",
+            + " 0120777 root root 0 0 0 /target -\n",
             "/x 0 1766000000 " + "0" * 64
-            + " 020666 root root 0 0 0 X\n",
+            + " 020666 root root 0 0 0 X -\n",
             "/x 3 1766000000 " + "a" * 64
-            + " 0100644 root root 0 0 5 X\n",
+            + " 0100644 root root 0 0 5 X -\n",
             "/x 3 1766000000 " + "a" * 64
-            + " 0100644 !!! ??? 0 0 0 X\n",
+            + " 0100644 !!! ??? 0 0 0 X -\n",
             "/x 0 1766000000 " + "0" * 64
-            + " 040755 root root 0 0 0 X\n",
+            + " 040755 root root 0 0 0 X -\n",
             "/x 3 1766000000 " + "a" * 64
-            + " 0100644 root root 0 0 0 /target\n",
+            + " 0100644 root root 0 0 0 /target -\n",
         ))
     ),
 ):
     run_case(name, overrides, False, text, stock_overrides=overrides)
+
+
+# Rpm hardlink grouping compares exact: a hardlinked
+# pair against identical copies diffs, the same group in
+# both arms is clean, and a malformed group (canonical
+# absent or not first, count below the members, members
+# disagreeing on the inode fields, a group on a symlink
+# or the ghost shape, the raw eleven-field dump) is a
+# shape error in both arms, never parity.
+_hard_row = (
+    "/usr/bin/a 3 1766000000 " + "a" * 64
+    + " 0100644 root root 0 0 0 X h2:/usr/bin/a\n"
+    "/usr/bin/b 3 1766000000 " + "a" * 64
+    + " 0100644 root root 0 0 0 X h2:/usr/bin/a\n"
+)
+_copy_row = _hard_row.replace(" h2:/usr/bin/a", " -")
+_bin = "buildcrab-hello-1.0-1.noarch.rpm"
+run_case("rpm-hardlink-clean",
+         {"payload_by_name": {_bin: _hard_row}}, True,
+         stock_overrides={"payload_by_name": {_bin: _hard_row}})
+run_case("rpm-hardlink-vs-copies",
+         {"payload_by_name": {_bin: _copy_row}},
+         False, "payload",
+         stock_overrides={"payload_by_name": {_bin: _hard_row}})
+for _name, _payload in (
+        ("canonical-absent",
+         _hard_row.replace("h2:/usr/bin/a", "h2:/usr/bin/c")),
+        ("canonical-not-first",
+         _hard_row.replace("h2:/usr/bin/a", "h2:/usr/bin/b")),
+        ("count-below-members",
+         _hard_row.replace("h2:", "h1:")),
+        ("member-digest-differs",
+         _hard_row.replace(
+             "/usr/bin/b 3 1766000000 " + "a" * 64,
+             "/usr/bin/b 3 1766000000 " + "b" * 64)),
+        ("group-on-symlink",
+         "/usr/bin/a 3 1766000000 " + "0" * 64
+         + " 0120777 root root 0 0 0 /target"
+         + " h2:/usr/bin/a\n"),
+        ("group-on-ghost",
+         "/usr/bin/a 3 1766000000 " + "0" * 64
+         + " 0100644 root root 0 0 0 X h2:/usr/bin/a\n"),
+        ("raw-dump", _copy_row.replace(" -\n", "\n")),
+        ("count-garbage",
+         _hard_row.replace("h2:", "h02:"))):
+    run_case(f"rpm-hardlink-{_name}",
+             {"payload_by_name": {_bin: _payload}}, False,
+             "payload",
+             stock_overrides={
+                 "payload_by_name": {_bin: _payload}})
 
 
 # Backend threading: a deb snapshot under the apk backend

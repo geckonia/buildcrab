@@ -1177,6 +1177,17 @@ impl RpmBackend {
                 args.push(StepText::literal(package.generated.clone()));
                 args.push(StepText::literal(package.target_arch.clone()));
                 args.push(StepText::literal(package.target_type.clone()));
+                args.push(StepText::literal(
+                    if package.autoreqprov { "on" } else { "off" }.to_owned(),
+                ));
+                args.push(StepText::literal(package.dependencies.len().to_string()));
+                for dependency in &package.dependencies {
+                    args.push(StepText::literal(dependency.clone()));
+                }
+                args.push(StepText::literal(package.scriptlets.len().to_string()));
+                for scriptlet in &package.scriptlets {
+                    args.push(StepText::literal(scriptlet.clone()));
+                }
             }
             let mut baselibs_step =
                 Step::build("baselibs", BuildCommand::new_typed("/bin/sh", args)?);

@@ -42,7 +42,8 @@ jobs:
           # rust-cache is CI-only; the colored MPL-2.0 and
           # encoding_rs BSD-3-Clause exceptions mirror
           # deny.toml. Dependency review detects no license
-          # for opensuse-spec-model (Apache-2.0, allowed
-          # above and in deny.toml), so it is allowed by
+          # for opensuse-spec-model or
+          # opensuse-source-validator (Apache-2.0, allowed
+          # above and in deny.toml), so they are allowed by
           # package.
-          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored, pkg:cargo/encoding_rs, pkg:cargo/opensuse-spec-model'
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored, pkg:cargo/encoding_rs, pkg:cargo/opensuse-spec-model, pkg:cargo/opensuse-source-validator, pkg:cargo/curve25519-dalek, pkg:cargo/ed25519-dalek, pkg:cargo/subtle, pkg:cargo/x25519-dalek, pkg:cargo/zlib-rs'

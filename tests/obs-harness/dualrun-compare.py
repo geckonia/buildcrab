@@ -7203,7 +7203,13 @@ class _ZstdDecompressorAdapter:
                 pending = b""
         result = self._buffer[:max_length]
         self._buffer = self._buffer[max_length:]
-        self.unconsumed_tail = pending
+        if data:
+            # An empty-input drain call must preserve the
+            # tail captured from the previous call: the
+            # caller overwrites its pending input with
+            # unconsumed_tail after every call, so clearing
+            # it here would drop input never fed.
+            self.unconsumed_tail = pending
         self.needs_input = not self._buffer
         return result
 

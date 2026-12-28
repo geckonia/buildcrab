@@ -217,16 +217,19 @@ stay executor-owned.
   debtransform fake entry dates at the epoch. The
   canonical umask pins on the extraction, transform,
   obscpio overlay, stamp, origtar, build, and baselibs
-  steps, so the
-  regenerated source tarball member modes follow the
-  profile, not the ambient umask. dpkg-genbuildinfo
-  stamps wall-clock `Build-Date` regardless of
-  `SOURCE_DATE_EPOCH`, so a pin step after the build
-  rewrites it to the epoch and recomputes the `.changes`
-  checksum rows naming the `.buildinfo`; exactly one
-  pair, one RFC 2822 `Build-Date`, and one checksum row
-  per checksum field are the modelled shape, anything
-  else refuses naming it. Provider-owns-root mode
+  steps, so the regenerated source tarball member
+  modes follow the profile, not the ambient umask.
+  dpkg-genbuildinfo stamps wall-clock `Build-Date`
+  regardless of `SOURCE_DATE_EPOCH`, so a pin step after
+  the build rewrites it to the epoch and recomputes the
+  `.changes` checksum rows naming the `.buildinfo`;
+  exactly one regular pair, one canonical RFC 2822
+  `Build-Date`, an `Environment` epoch row equal to the
+  derived epoch, and one buildinfo row in every present
+  modelled checksum field (`Checksums-Sha1` optional
+  but complete, any other `Checksums-*` unmodelled) are
+  the modelled shape; anything else refuses naming it
+  and rewrites neither file. Provider-owns-root mode
   refuses a declared epoch, since sbuild derives its own
   and would drop it. The claimed-entry waivers naming
   the wall-clock `Build-Date` and tarball modes stay

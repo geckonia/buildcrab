@@ -800,13 +800,13 @@ unset BUDGET_WAIT_DEADLINE
 # Every wait loop sets the wait deadline: stand-up
 # (backend restart, daemon absent, daemon wait, plus the
 # two diagnostic clears), the driver (result, settled,
-# terminal, unresolvable, capture grace, plus the
+# terminal, unresolvable, capture grace and its final scan, plus the
 # diagnostic clear), and provision (auxiliary, dod
 # recheck, buildinfo, payload). Pin the assignment count
 # per file so a wait losing its deadline fails here.
 [ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/stand-up.sh")" = "5" ] \
     || fail_test "stand-up wait loops lost a BUDGET_WAIT_DEADLINE assignment"
-[ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/run-harness.sh")" = "6" ] \
+[ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/run-harness.sh")" = "7" ] \
     || fail_test "driver wait loops lost a BUDGET_WAIT_DEADLINE assignment"
 [ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/provision-fixture.sh")" = "4" ] \
     || fail_test "provision wait loops lost a BUDGET_WAIT_DEADLINE assignment"
@@ -4254,15 +4254,18 @@ unset has_inline
 if grep -q 'tail -n 1 "$d/argv"' "$HARNESS_DIR/run-harness.sh"; then
     fail_test "assert_no_capture re-reads argv with tail"
 fi
-# assert_no_capture on arch/flatpak/apk, where the recipe name is
+# assert_no_capture on arch/flatpak/apk/preinstallimage, where
+# the recipe name is
 # shared across packages: a new build capture whose recorded
 # recipe is missing, empty, or symlinked (the shim's copy
 # failed) cannot disprove the unresolvable control
 # dispatched; a recorded recipe naming another package
 # passes; one naming the control is a dispatch.
-sed -n '/^assert_no_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+sed -n -e '/^recorded_recipe_identity() {/,/^}/p' \
+    -e '/^assert_no_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
     > "$tmp/assert-no-capture.sh"
-for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD" \
+    "preinstallimage _preinstallimage"; do
     read -r backend recipe_name <<<"$backend_recipe"
     rm -rf "$tmp/nocap"
     mkdir -p "$tmp/nocap/captures/cap1"
@@ -4323,6 +4326,18 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
         || fail_test "assert_no_capture $backend accepted a symlinked inputs directory"
     rm "$tmp/nocap/captures/cap1/inputs"
     mkdir -p "$tmp/nocap/captures/cap1/inputs"
+    printf '# partial copy, no name field\n' \
+        > "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted a partial recorded recipe with no name field"
+    case "$nocap_out" in
+        *"dispatch cannot be disproven"*) ;;
+        *) fail_test "assert_no_capture $backend partial-recipe refusal unnamed: $nocap_out" ;;
+    esac
     printf 'pkgname=buildcrab-hello\n' \
         > "$tmp/nocap/captures/cap1/inputs/$recipe_name"
     run_assert_no_capture > /dev/null \
@@ -4340,6 +4355,71 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
         *) fail_test "assert_no_capture $backend dispatch refusal unnamed: $nocap_out" ;;
     esac
 done
+# assert_no_capture on preinstallimage with its real recorded
+# shape: _preinstallimage carries `Name: <package>`, so a
+# Name naming another package passes and one naming the
+# control is a dispatch.
+rm -rf "$tmp/nocap"
+mkdir -p "$tmp/nocap/captures/cap1/inputs"
+printf '%s\n' --root /root _preinstallimage \
+    > "$tmp/nocap/captures/cap1/argv"
+run_assert_no_capture_preinstallimage() {
+    # shellcheck disable=SC2016 # $1/$2/$3 are the inner script parameters
+    env HARNESS_DIR="$tmp/nocap" CAPTURES_BEFORE="" \
+        BACKEND=preinstallimage bash -c '
+            . "$1/engine-grammar.sh"
+            . "$1/corpus.sh"
+            budget_run_bounded() { shift; "$@"; }
+            . "$2"
+            . "$3"
+            assert_no_capture buildcrab-unresolvable
+        ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+            "$tmp/assert-no-capture.sh" 2>&1
+}
+printf 'Name: buildcrab-hello\n' \
+    > "$tmp/nocap/captures/cap1/inputs/_preinstallimage"
+run_assert_no_capture_preinstallimage > /dev/null \
+    || fail_test "assert_no_capture preinstallimage refused another package's Name: capture"
+printf 'Name: buildcrab-unresolvable\n' \
+    > "$tmp/nocap/captures/cap1/inputs/_preinstallimage"
+set +e
+nocap_out="$(run_assert_no_capture_preinstallimage)"
+nocap_code=$?
+set -e
+[ "$nocap_code" -ne 0 ] \
+    || fail_test "assert_no_capture preinstallimage accepted a dispatched control"
+case "$nocap_out" in
+    *"dispatched in this arm"*) ;;
+    *) fail_test "assert_no_capture preinstallimage dispatch refusal unnamed: $nocap_out" ;;
+esac
+# assert_no_capture on deb: a recipe for the control at
+# another version is its dispatch evidence, like
+# find_capture judges it, never another package to skip.
+rm -rf "$tmp/nocap"
+mkdir -p "$tmp/nocap/captures/cap1"
+printf '%s\n' --root /root cowsay_2.0.dsc \
+    > "$tmp/nocap/captures/cap1/argv"
+set +e
+nocap_out="$(
+    env HARNESS_DIR="$tmp/nocap" CAPTURES_BEFORE="" \
+        BACKEND=deb bash -c '
+            . "$1/engine-grammar.sh"
+            . "$1/corpus.sh"
+            budget_run_bounded() { shift; "$@"; }
+            . "$2"
+            . "$3"
+            assert_no_capture cowsay
+        ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+            "$tmp/assert-no-capture.sh" 2>&1
+)"
+nocap_code=$?
+set -e
+[ "$nocap_code" -ne 0 ] \
+    || fail_test "assert_no_capture deb accepted a wrong-version control recipe"
+case "$nocap_out" in
+    *"dispatched in this arm"*) ;;
+    *) fail_test "assert_no_capture deb wrong-version refusal unnamed: $nocap_out" ;;
+esac
 # Grammar parity: the same argument vectors through both
 # classifiers -- run-harness classify_argv and the capture
 # shim's lifecycle decision (observed through recording
@@ -4573,6 +4653,7 @@ esac
 # Progress on the capture grace and the backend-restart
 # wait, with the budget remaining in the failure.
 sed -n -e '/^capture_exit_code_ok() {/,/^}/p' \
+    -e '/^recorded_recipe_identity() {/,/^}/p' \
     -e '/^find_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
     > "$tmp/find-capture.sh"
 mkdir -p "$tmp/findcap/captures"
@@ -4594,16 +4675,22 @@ case "$capture_out" in
     *"waiting for a new buildcrab-hello.spec capture"*"budget remaining"*) ;;
     *) fail_test "find_capture lacks progress/budget: $capture_out" ;;
 esac
-# find_capture on arch/flatpak/apk, where the recipe name is
-# shared across packages: an incomplete new capture beside a
-# complete one (recorded recipe missing, empty, or symlinked,
-# inputs symlinked, exit-code or target missing, exit-code
-# empty/garbage/out-of-range, recorded inputs missing, or a
-# budget refusal reading the recipe, exit-code, or target)
-# is unreadable evidence the caller fails on, never another
-# package's dispatch to skip past; a recorded recipe naming
-# another package is the only clean skip.
-for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
+# find_capture on arch/flatpak/apk/preinstallimage, where the
+# recipe name is
+# shared across packages: identity is judged before
+# completeness. A capture whose recorded recipe is missing,
+# empty, or symlinked, or whose inputs are symlinked, cannot
+# be proven another package's and is unreadable evidence the
+# caller fails on. A capture whose recorded recipe names
+# another package is that package's dispatch however
+# incomplete its exit code, target, or recorded inputs are:
+# a concurrent build of another package is still being
+# recorded while this package is judged, and its evidence is
+# judged on its own turn. A budget refusal reading the
+# recipe, or reading the exit code or target of a capture
+# that names this package, is unreadable.
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD" \
+    "preinstallimage _preinstallimage"; do
     read -r backend recipe_name <<<"$backend_recipe"
     setup_findcap() {
         # $1 = capture name, $2 = recorded recipe content
@@ -4628,7 +4715,7 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
         # or target-bad
         # shellcheck disable=SC2016 # $1..$4/$FIND_STUB are inner parameters
         env HARNESS_DIR="$tmp/findcap2" CAPTURES_BEFORE="" \
-            BACKEND="$backend" WAIT_TIMEOUT_SECONDS=2 \
+            BACKEND="$backend" WAIT_TIMEOUT_SECONDS=1 \
             WAIT_POLL_SECONDS=1 FIND_STUB="$1" \
             HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
             bash -c '
@@ -4660,7 +4747,7 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
         *) fail_test "find_capture $backend refused another package's capture: $findcap_out" ;;
     esac
     for variant in missing-recipe empty-recipe symlink-recipe \
-        inputs-symlink missing-exit missing-target empty-exit \
+        inputs-symlink partial-recipe missing-exit missing-target empty-exit \
         garbage-exit range-exit missing-inputs-config \
         empty-inputs-rpmlist symlink-inputs-config; do
         reset_findcap
@@ -4674,6 +4761,9 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
                 printf 'pkgname=buildcrab-other\n' > "$tmp/other-recipe"
                 ln -s "$tmp/other-recipe" \
                     "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name" ;;
+            partial-recipe)
+                printf '%s\n' '# maintainer comment only' \
+                    > "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name" ;;
             inputs-symlink)
                 rm -rf "$tmp/findcap2/captures/cap-bad/inputs" \
                     "$tmp/findcap2/evil-inputs"
@@ -4702,9 +4792,23 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
                     "$tmp/findcap2/captures/cap-bad/inputs/.build.config" ;;
         esac
         findcap_out="$(run_find_capture none)"
-        case "$findcap_out" in
-            *"rc=0 unreadable=1 count=1"*) ;;
-            *) fail_test "find_capture $backend $variant not unreadable beside a complete capture: $findcap_out" ;;
+        case "$variant" in
+            missing-recipe|empty-recipe|symlink-recipe|inputs-symlink|partial-recipe)
+                # Identity unprovable: could be this
+                # package's invocation hiding.
+                case "$findcap_out" in
+                    *"rc=0 unreadable=1 count=1"*) ;;
+                    *) fail_test "find_capture $backend $variant not unreadable beside a complete capture: $findcap_out" ;;
+                esac
+                ;;
+            *)
+                # Recorded recipe names another package:
+                # its incompleteness is its own evidence.
+                case "$findcap_out" in
+                    *"rc=0 unreadable=0 count=1"*) ;;
+                    *) fail_test "find_capture $backend $variant refused another package's incomplete capture: $findcap_out" ;;
+                esac
+                ;;
         esac
     done
     # A budget refusal reading the recorded recipe, the
@@ -4729,6 +4833,95 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
         *) fail_test "find_capture $backend target budget refusal skipped: $findcap_out" ;;
     esac
 done
+# find_capture on rpm, where the recipe name identifies the
+# package: a concurrent build of another package beside a
+# complete capture (still recording, so no exit code yet, or
+# recorded inputs in another shape) is skipped by identity,
+# while a same-package capture still being written gets the
+# grace to settle and a permanently unreadable one still
+# fails closed after it.
+setup_rpm_findcap() {
+    # $1 = capture name, $2 = recipe, $3 = with-exit yes/no
+    mkdir -p "$tmp/findcap3/captures/$1/inputs"
+    printf '%s\n' --root /root "$2" \
+        > "$tmp/findcap3/captures/$1/argv"
+    printf '%s\n' /usr/lib/build/build \
+        > "$tmp/findcap3/captures/$1/target"
+    echo x > "$tmp/findcap3/captures/$1/inputs/.build.config"
+    echo x > "$tmp/findcap3/captures/$1/inputs/.build.rpmlist"
+    if [ "$3" = yes ]; then
+        printf '0\n' > "$tmp/findcap3/captures/$1/exit-code"
+    fi
+}
+run_rpm_find_capture() {
+    # shellcheck disable=SC2016 # $1..$3 are the inner parameters
+    env HARNESS_DIR="$tmp/findcap3" CAPTURES_BEFORE="" \
+        BACKEND="${FC_BACKEND:-rpm}" \
+        WAIT_TIMEOUT_SECONDS="${FC_WAIT:-5}" \
+        WAIT_POLL_SECONDS=1 \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+        bash -c '
+            . "$1/budget.sh"
+            . "$1/corpus.sh"
+            . "$1/engine-grammar.sh"
+            . "$2"
+            . "$3"
+            find_capture cowsay /usr/lib/build/build
+            echo "rc=$? unreadable=$CAPTURE_UNREADABLE count=$CAPTURE_COUNT"
+        ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+            "$tmp/find-capture.sh" 2>&1
+}
+rm -rf "$tmp/findcap3"
+setup_rpm_findcap cap-cowsay cowsay.spec yes
+setup_rpm_findcap cap-concurrent haveged.spec no
+findcap_out="$(run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture rpm refused a concurrent other-package capture: $findcap_out" ;;
+esac
+printf '0\n' > "$tmp/findcap3/captures/cap-concurrent/exit-code"
+rm "$tmp/findcap3/captures/cap-concurrent/inputs/.build.rpmlist"
+findcap_out="$(run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture rpm refused another package's recorded inputs: $findcap_out" ;;
+esac
+rm -rf "$tmp/findcap3"
+setup_rpm_findcap cap-cowsay cowsay.spec yes
+setup_rpm_findcap cap-retry cowsay.spec no
+( sleep 1
+  printf '0\n' > "$tmp/findcap3/captures/cap-retry/exit-code" ) &
+findcap_out="$(run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=2"*) ;;
+    *) fail_test "find_capture rpm did not let a same-package capture settle: $findcap_out" ;;
+esac
+rm "$tmp/findcap3/captures/cap-retry/exit-code"
+findcap_out="$(run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=1 count=1"*) ;;
+    *) fail_test "find_capture rpm settled a permanently incomplete capture clean: $findcap_out" ;;
+esac
+# Settling in the final poll interval is judged by the
+# final scan, not lost to the deadline.
+( sleep 4
+  printf '0\n' > "$tmp/findcap3/captures/cap-retry/exit-code" ) &
+findcap_out="$(run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=2"*) ;;
+    *) fail_test "find_capture rpm lost a capture settling in the final interval: $findcap_out" ;;
+esac
+# A deb capture for this package at another version is
+# this package's evidence to judge, never another
+# package's dispatch to skip.
+rm -rf "$tmp/findcap3"
+setup_rpm_findcap cap-cowsay cowsay_1.0.dsc yes
+setup_rpm_findcap cap-wrong-version cowsay_2.0.dsc no
+findcap_out="$(FC_BACKEND=deb FC_WAIT=1 run_rpm_find_capture)"
+case "$findcap_out" in
+    *"rc=0 unreadable=1 count=1"*) ;;
+    *) fail_test "find_capture deb skipped a wrong-version capture: $findcap_out" ;;
+esac
 # assert_stock_shape split count: grep -c exits 1 on a
 # zero count and a budget refusal/timeout returns
 # 1/124 with no count; the assignment must capture that

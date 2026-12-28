@@ -800,6 +800,53 @@ capture_exit_code_ok() {
     return 0
 }
 
+recorded_recipe_identity() {
+    # $1 = capture dir, $2 = shared recipe name, $3 = package.
+    # Arch/flatpak/apk/preinstallimage recipes share one name
+    # across packages,
+    # so identity is the recorded recipe content: returns 0
+    # when it names this package, 3 when it positively carries
+    # another package's name field, and 1 when identity cannot
+    # be proven (missing/symlinked/non-regular/unreadable/
+    # empty recorded recipe, no name field, grep error, or
+    # budget refusal). Grep no-match maps to 3 in the wrapper
+    # because a budget refusal also returns 1 and must not
+    # read as another package.
+    local d="$1" want_recipe="$2" pkg="$3" grep_rc=0
+    if [ -L "$d/inputs" ] \
+        || [ -L "$d/inputs/$want_recipe" ] \
+        || [ ! -f "$d/inputs/$want_recipe" ] \
+        || [ ! -r "$d/inputs/$want_recipe" ] \
+        || [ ! -s "$d/inputs/$want_recipe" ]; then
+        return 1
+    fi
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    budget_run_bounded 10 sh -c \
+        'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ "$pkg" "$d/inputs/$want_recipe" \
+        2>/dev/null || grep_rc=$?
+    case "$grep_rc" in
+        0) return 0 ;;
+        3) ;;
+        *) return 1 ;;
+    esac
+    # Not naming this package is another package only when
+    # the recorded recipe positively carries a name field
+    # (pkgname= arch/apk, id: flatpak, Name: preinstallimage);
+    # a partial copy with no name field proves nothing.
+    grep_rc=0
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    budget_run_bounded 10 sh -c \
+        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]]|Name:[[:space:]]*[^[:space:]])' \
+        "$d/inputs/$want_recipe" \
+        2>/dev/null || grep_rc=$?
+    case "$grep_rc" in
+        0) return 3 ;;
+        *) return 1 ;;
+    esac
+}
+
 find_capture() {
     # $1 = package, $2 = expected engine target. Sets
     # CAPTURE_DIR to the newest complete capture recorded
@@ -808,12 +855,23 @@ find_capture() {
     # CAPTURE_COUNT to how many such complete captures exist
     # (a retry records more than one invocation; the newest
     # backs the terminal result). An incomplete new build
-    # capture (unreadable, missing or invalid exit code,
-    # missing recorded inputs) sets CAPTURE_UNREADABLE
-    # instead of counting or skipping clean. Fails when no
-    # complete capture exists: without a recorded invocation
-    # there is no observed exit code to compare.
+    # capture that could be this package's (unreadable,
+    # missing or invalid exit code, missing recorded
+    # inputs) sets CAPTURE_UNREADABLE instead of counting
+    # or skipping clean; a capture whose recipe proves it
+    # is another package's dispatch is skipped however
+    # incomplete it is, since a concurrent build of another
+    # package is still being recorded while this package
+    # is judged. Unreadable evidence beside a complete
+    # capture gets the same grace to settle (a same-package
+    # retry or lifecycle call still being written) before
+    # the caller fails on it. Fails when no complete
+    # capture exists: without a recorded invocation there
+    # is no observed exit code to compare.
     local pkg="$1" want_target="$2" d recipe target f bad quoted want_recipe grep_rc recorded_exit
+    local scanned=0 final=0 exact pkg_base best_dir="" best_count=0 best_wrong=0
+    local wrong_version_reported=0
+    pkg_base="${pkg%%:*}"
     want_recipe="$(backend_recipe "$BACKEND" "$pkg")"
     # The capture is written before bs_worker reports the job
     # end, so it exists by the terminal result; a short grace
@@ -840,6 +898,19 @@ find_capture() {
         return 1
     fi
     while true; do
+        if [ "$scanned" -ne 0 ] && [ "$final" -eq 0 ] \
+            && [ "$SECONDS" -ge "$deadline" ]; then
+            # The poll sleep lands on the deadline, where
+            # bounded reads refuse: one final scan with
+            # the wait deadline extended past the reads
+            # judges evidence that settled in the last
+            # poll interval, and the previous scan's
+            # result is preserved if even that scan
+            # cannot read (aggregate budget exhausted).
+            final=1
+            # shellcheck disable=SC2034 # read by budget.sh bounded calls
+            BUDGET_WAIT_DEADLINE=$((SECONDS + 10))
+        fi
         CAPTURE_DIR=""
         CAPTURE_COUNT=0
         CAPTURE_UNREADABLE=0
@@ -863,19 +934,15 @@ $quoted
                 CAPTURE_UNREADABLE=1
                 continue
             fi
-            bad=0
-            for f in argv target exit-code; do
-                # -L first and independently: -e is false for
-                # a dangling symlink, so gating on it would
-                # skip the symlink check and let unreadable
-                # evidence count as no dispatch.
-                if [ -L "$d/$f" ] \
-                    || { [ -e "$d/$f" ] \
-                        && { [ ! -f "$d/$f" ] || [ ! -r "$d/$f" ]; }; }; then
-                    bad=1
-                fi
-            done
-            if [ "$bad" -ne 0 ]; then
+            # argv is the capture's identity, so its shape
+            # is judged for every new capture. -L first and
+            # independently: -e is false for a dangling
+            # symlink, so gating on it would skip the
+            # symlink check and let unreadable evidence
+            # count as no dispatch.
+            if [ -L "$d/argv" ] \
+                || { [ -e "$d/argv" ] \
+                    && { [ ! -f "$d/argv" ] || [ ! -r "$d/argv" ]; }; }; then
                 CAPTURE_UNREADABLE=1
                 continue
             fi
@@ -898,31 +965,87 @@ $quoted
                     continue
                     ;;
             esac
-            if [ ! -f "$d/exit-code" ] || [ ! -f "$d/target" ]; then
-                # A build capture without its exit code or
-                # target is incomplete evidence, like the
-                # unreadable shapes above: beside a complete
-                # capture it must not read as never
-                # dispatched. The grace loop re-scans, so a
-                # capture still being written clears the flag
-                # on the scan where it completes.
+            # Identity before completeness: a build capture
+            # whose recipe is not this package's is another
+            # package's dispatch, and its exit code and
+            # recorded inputs are that package's evidence
+            # to judge, not this one's. Judging them here
+            # fails this package on a concurrent build of
+            # another package that is still being recorded
+            # (no exit code until its engine returns) or
+            # whose recorded inputs differ in shape.
+            exact=1
+            case "$recipe" in
+                */"$want_recipe"|"$want_recipe") ;;
+                */"$pkg_base"_*.dsc|"$pkg_base"_*.dsc)
+                    # A deb recipe for this package at
+                    # another version could be this arm's
+                    # dispatch with the wrong recipe: judge
+                    # its completeness below, but it never
+                    # counts as this package's capture.
+                    if [ "$BACKEND" != deb ]; then
+                        continue
+                    fi
+                    exact=0
+                    ;;
+                *) continue ;;
+            esac
+            # Arch, flatpak, apk, and preinstallimage recipes
+            # share one name across
+            # packages, so the recorded recipe content must
+            # also name this package. Only a recorded recipe
+            # naming another package is another package's
+            # dispatch: a missing, symlinked, non-regular,
+            # unreadable, or empty recorded recipe (the
+            # shim's copy failed), a grep error, or a budget
+            # refusal is incomplete evidence that could be
+            # this arm's invocation hiding from correlation,
+            # the same fail-closed shape assert_no_capture
+            # applies. Grep no-match maps to 3 because a budget
+            # refusal also returns 1 and must not read as
+            # another package.
+            case "$BACKEND" in
+                arch|flatpak|apk|preinstallimage)
+                    grep_rc=0
+                    recorded_recipe_identity "$d" "$want_recipe" "$pkg" \
+                        || grep_rc=$?
+                    case "$grep_rc" in
+                        0) ;;
+                        3) continue ;;
+                        *)
+                            CAPTURE_UNREADABLE=1
+                            continue
+                            ;;
+                    esac
+                    ;;
+            esac
+            # From here the capture could be this package's,
+            # so every completeness shape is judged: a
+            # symlinked, non-regular, or unreadable target
+            # or exit-code file, a missing exit code or
+            # target, an empty, garbage, or out-of-range
+            # exit code, and missing recorded inputs are
+            # incomplete evidence beside a complete capture,
+            # never a dispatch to skip past. The grace loop
+            # re-scans, so a capture still being written
+            # clears the flag on the scan where it
+            # completes. Reads are bounded (a valid exit
+            # code is at most three digits and a newline)
+            # and a budget refusal reading one is
+            # unreadable, like the target read below.
+            bad=0
+            for f in target exit-code; do
+                if [ -L "$d/$f" ] \
+                    || { [ -e "$d/$f" ] \
+                        && { [ ! -f "$d/$f" ] || [ ! -r "$d/$f" ]; }; } \
+                    || [ ! -f "$d/$f" ]; then
+                    bad=1
+                fi
+            done
+            if [ "$bad" -ne 0 ]; then
                 CAPTURE_UNREADABLE=1
                 continue
             fi
-            # The recorded exit code's content is judged for
-            # every build capture, not only the newest one
-            # the caller reads: an empty, garbage, or
-            # out-of-range exit code beside a complete
-            # capture is the same incomplete evidence as a
-            # missing one. The read is bounded (a valid code
-            # is at most three digits and a newline) and a
-            # budget refusal reading it is unreadable, like
-            # the target read below. The recorded inputs
-            # the caller requires of the newest capture
-            # (.build.config/.build.rpmlist, regular,
-            # non-empty, readable, through a non-symlinked
-            # inputs directory) are required of every build
-            # capture for the same reason.
             recorded_exit="$(budget_run_bounded 10 head -c 16 "$d/exit-code" 2>/dev/null)" || {
                 CAPTURE_UNREADABLE=1
                 continue
@@ -947,51 +1070,6 @@ $quoted
                 CAPTURE_UNREADABLE=1
                 continue
             fi
-            case "$recipe" in
-                */"$want_recipe"|"$want_recipe") ;;
-                *) continue ;;
-            esac
-            # Arch, flatpak, apk, and preinstallimage
-            # recipes share one name across packages, so
-            # the recorded recipe content must
-            # also name this package. Only a recorded recipe
-            # naming another package is another package's
-            # dispatch: a missing, symlinked, non-regular,
-            # unreadable, or empty recorded recipe (the
-            # shim's copy failed), a grep error, or a budget
-            # refusal is incomplete evidence that could be
-            # this arm's invocation hiding from correlation,
-            # the same fail-closed shape assert_no_capture
-            # applies. (A symlinked inputs directory is
-            # already unreadable above, for every backend.)
-            # Grep no-match maps to 3 because a budget
-            # refusal also returns 1 and must not read as
-            # another package.
-            case "$BACKEND" in
-                arch|flatpak|apk|preinstallimage)
-                    if [ -L "$d/inputs/$want_recipe" ] \
-                        || [ ! -f "$d/inputs/$want_recipe" ] \
-                        || [ ! -r "$d/inputs/$want_recipe" ] \
-                        || [ ! -s "$d/inputs/$want_recipe" ]; then
-                        CAPTURE_UNREADABLE=1
-                        continue
-                    fi
-                    grep_rc=0
-                    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
-                    budget_run_bounded 10 sh -c \
-                        'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-                        _ "$pkg" "$d/inputs/$want_recipe" \
-                        2>/dev/null || grep_rc=$?
-                    case "$grep_rc" in
-                        0) ;;
-                        3) continue ;;
-                        *)
-                            CAPTURE_UNREADABLE=1
-                            continue
-                            ;;
-                    esac
-                    ;;
-            esac
             # A target that cannot be read (or a budget
             # refusal reading it) is incomplete evidence,
             # not a capture to skip past a complete one.
@@ -1011,22 +1089,52 @@ $quoted
                 CAPTURE_WRONG_TARGET=1
                 continue
             fi
+            if [ "$exact" -eq 0 ]; then
+                if [ "$wrong_version_reported" -eq 0 ]; then
+                    echo "run-harness: $pkg capture $d recorded recipe $recipe, expected $want_recipe" >&2
+                    wrong_version_reported=1
+                fi
+                CAPTURE_UNREADABLE=1
+                continue
+            fi
             CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
             if [ -z "$CAPTURE_DIR" ] || [ "$d" -nt "$CAPTURE_DIR" ]; then
                 CAPTURE_DIR="$d"
             fi
         done
-        if [ -n "$CAPTURE_DIR" ]; then
+        scanned=1
+        if [ -n "$CAPTURE_DIR" ] && [ "$CAPTURE_COUNT" -ge "$best_count" ]; then
+            best_dir="$CAPTURE_DIR"
+            best_count="$CAPTURE_COUNT"
+            best_wrong="$CAPTURE_WRONG_TARGET"
+        fi
+        if [ -n "$CAPTURE_DIR" ] && [ "$CAPTURE_UNREADABLE" -eq 0 ]; then
             return 0
         fi
-        if [ "$SECONDS" -ge "$deadline" ]; then
+        if [ "$final" -ne 0 ]; then
+            if [ -n "$best_dir" ] \
+                && { [ -z "$CAPTURE_DIR" ] \
+                    || [ "$CAPTURE_COUNT" -lt "$best_count" ]; }; then
+                CAPTURE_DIR="$best_dir"
+                CAPTURE_COUNT="$best_count"
+                CAPTURE_WRONG_TARGET="$best_wrong"
+                CAPTURE_UNREADABLE=1
+            fi
+            if [ -n "$CAPTURE_DIR" ]; then
+                # The unreadable evidence never settled
+                # within the grace: return the complete
+                # capture with the flag set so the caller
+                # fails on it, exactly as a permanently
+                # incomplete capture must.
+                return 0
+            fi
             echo "run-harness: no new $want_recipe capture for $pkg recorded within ${grace}s grace (budget remaining $(budget_remaining)s)" >&2
             return 1
         fi
         if [ -z "$last_report" ] \
             || [ $((SECONDS - last_report)) -ge 60 ]; then
             last_report=$SECONDS
-            echo "$pkg: waiting for a new $want_recipe capture for $pkg ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
+            echo "$pkg: waiting for a new $want_recipe capture for $pkg to settle ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
         fi
         budget_poll_sleep "$deadline" "$WAIT_POLL_SECONDS" || true
     done
@@ -1035,7 +1143,8 @@ $quoted
 assert_no_capture() {
     # $1 = package. The unresolvable control must not dispatch
     # in either arm: a new capture for its recipe is a dispatch.
-    local pkg="$1" d recipe quoted want_recipe grep_rc
+    local pkg="$1" d recipe quoted want_recipe grep_rc pkg_base
+    pkg_base="${pkg%%:*}"
     want_recipe="$(backend_recipe "$BACKEND" "$pkg")"
     if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
         || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
@@ -1095,34 +1204,9 @@ $quoted
             */"$want_recipe"|"$want_recipe")
                 case "$BACKEND" in
                     arch|flatpak|apk|preinstallimage)
-                        # The recorded recipe content names
-                        # the package. A symlinked inputs
-                        # directory, or a missing, symlinked,
-                        # non-regular, unreadable, or empty
-                        # recorded recipe (the shim's copy
-                        # failed), is incomplete evidence: it
-                        # cannot disprove this package
-                        # dispatched, like every other
-                        # incomplete capture shape above.
-                        if [ -L "$d/inputs" ] \
-                            || [ -L "$d/inputs/$want_recipe" ] \
-                            || [ ! -f "$d/inputs/$want_recipe" ] \
-                            || [ ! -r "$d/inputs/$want_recipe" ] \
-                            || [ ! -s "$d/inputs/$want_recipe" ]; then
-                            echo "run-harness: $pkg has an incomplete new capture $d; dispatch cannot be disproven" >&2
-                            return 1
-                        fi
-                        # Grep no-match is another package's
-                        # dispatch; grep error is not. The
-                        # wrapper maps no-match to 3 because
-                        # a budget refusal also returns 1 and
-                        # must not read as no-match.
                         grep_rc=0
-                        # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
-                        budget_run_bounded 10 sh -c \
-                            'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-                            _ "$pkg" "$d/inputs/$want_recipe" \
-                            2>/dev/null || grep_rc=$?
+                        recorded_recipe_identity "$d" "$want_recipe" "$pkg" \
+                            || grep_rc=$?
                         case "$grep_rc" in
                             0) ;;
                             3) continue ;;
@@ -1135,6 +1219,16 @@ $quoted
                 esac
                 echo "run-harness: $pkg dispatched in this arm (capture $d), expected no job" >&2
                 return 1
+                ;;
+            */"$pkg_base"_*.dsc|"$pkg_base"_*.dsc)
+                # A deb recipe for this package at another
+                # version is this package's dispatch evidence
+                # (find_capture judges it the same way), never
+                # another package to skip past.
+                if [ "$BACKEND" = deb ]; then
+                    echo "run-harness: $pkg dispatched in this arm (capture $d, recipe $recipe), expected no job" >&2
+                    return 1
+                fi
                 ;;
         esac
     done
@@ -1683,8 +1777,9 @@ run_arm() {
             if [ "$CAPTURE_UNREADABLE" -ne 0 ]; then
                 package_fail "$arm/$pkg: a new capture is unreadable or symlinked; capture evidence cannot be enumerated"
             fi
-            # find_capture already judged every build
-            # capture's exit code and recorded inputs; the
+            # find_capture already judged the exit code
+            # and recorded inputs of every capture that
+            # could be this package's; the
             # newest capture is re-read and re-judged here
             # with the same predicate and shape, so a
             # capture that changed between correlation and

@@ -1291,9 +1291,8 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
         // strips it to the overlay name; beside a single
         // `.dsc` the pick is the `.dsc` and the source view
         // refuses the stripping collision). A symlinked
-        // overlay or
-        // tree still refuses in the source view / backend
-        // as before.
+        // overlay or tree still refuses in the source view /
+        // backend as before.
         if candidates.len() > 1 {
             let is_overlay = |path: &PathBuf| stripped_recipe_name(path) == "debian.control";
             let deb_shape =

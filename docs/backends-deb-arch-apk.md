@@ -416,9 +416,19 @@ a `debian.control` recipe beside the `debian/` tree (or a
 `debian.obscpio` creating it) builds the same control
 form, and without either it refuses naming the missing
 tree instead of building the flat files stock leaves
-unbuilt. The shape is modelled, not claimed: on the
-claimed Debian 13 tuple a `debian.obscpio` overlay in
-either form refuses by name until a dual-run covers it.
+unbuilt. The `debian.obscpio` overlay in either form is
+claimed on the Debian 13 tuple on the local dual-run
+proof (`scripts/deb-obscpio-dualrun.sh`) against the
+stock unpack-over-tree steps; provider-owns-root still
+refuses it, as sbuild honours no overlay. The dual-run
+covers the merge-over-tree control form and the
+replace-install `.dsc` form; the creating-tree spelling
+(a `debian.control` recipe with no staged `debian/`
+tree, the archive creating it) and `debian.obscpio`
+combined with the overlay, `build.origtar`, the release
+stamp, or `build.script` rest on declare/validate/plan
+unit assertions only, as the same unpack step runs in
+the same order.
 A recipe directory expands with stock precedence at the
 dsc slot: a single `.dsc` wins over the overlay and the
 tree, else the `debian.control` overlay (a lone
@@ -536,7 +546,22 @@ also covers both exported tarballs' listings and
 decompressed payload bytes, the delta form's recreated
 bytes exactly (the gzip form's header timestamp is a
 waived difference: stock stamps wall-clock time, the
-engine exports with `gzip -n`). The stamped
+engine exports with `gzip -n`). The `debian.obscpio`
+overlay in either form is claim evidence by the same
+local route (`scripts/deb-obscpio-dualrun.sh`): the
+stock arm unpacks the archive over the staged tree
+(control form, merging over `debian/`) or the extracted
+tree (`.dsc` form, replacing the install file) and
+builds source-inclusive, comparing the same artifact,
+payload, identity, and source-tarball-listing surfaces,
+so a carried `debian.obscpio` in the regenerated source
+tarball fails the comparison. That dual-run covers the
+merge-over-tree and replace-install shapes; the
+creating-tree spelling and `debian.obscpio` combined
+with the overlay, `build.origtar`, the release stamp, or
+`build.script` are asserted directly at the
+declare/validate/plan level in unit tests, not
+dual-run. The stamped
 include-binaries quilt rebuild and the `3.0 (git)`
 bundle are claim evidence by the same local route
 (`scripts/deb-dsc-shapes-dualrun.sh`): the stock arm

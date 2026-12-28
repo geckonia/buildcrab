@@ -4784,10 +4784,19 @@ fn linked_sources_step(
 /// destination that is a symlink, a file where a directory
 /// is needed, or a non-regular destination for a file
 /// refuses instead of letting `cpio` write through it, and
-/// every judged entry is verified present afterwards. A
-/// root without `cpio` refuses naming the tool. Values
-/// travel as positional parameters, never interpolated:
-/// the archive path first, then the guard tokens from
+/// every judged entry is verified present afterwards.
+/// An archive staged in the tree it unpacks over (the
+/// control form) is removed after unpacking, as stock
+/// removes each unpacked `.obscpio` from SOURCES, so the
+/// regenerated source tarball does not carry it; the
+/// plan decides removal (`archive_dir == extracted`) and
+/// passes it as a flag, never by comparing the archive
+/// path against the shell's PWD, which a symlinked tree
+/// component makes physical while the path stays
+/// lexical. A root without `cpio` refuses naming the
+/// tool. Values travel as positional parameters, never
+/// interpolated: the removal flag and archive path
+/// first, then the guard tokens from
 /// `obscpio_guard_tokens` — one short token per distinct
 /// component, walked with `cd` so each distinct ancestor
 /// is guarded once by its short name (`./`-prefixed, so a
@@ -4806,7 +4815,8 @@ fn obscpio_step(
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; umask 0022; \
         fail() { echo \"debian.obscpio overlay: $1\" >&2; exit 1; }; \
-        archive=$1; shift; \
+        remove=$1; archive=$2; shift 2; \
+        case $remove in remove|keep) ;; *) fail 'unknown archive removal flag';; esac; \
         test -f \"$archive\" || fail 'staged archive is not a regular file'; \
         test ! -L \"$archive\" || fail 'staged archive is a symlink'; \
         walk() { \
@@ -4848,12 +4858,19 @@ fn obscpio_step(
         cpio --extract --make-directories --unconditional \
         --preserve-modification-time --no-absolute-filenames --quiet \
         < \"$archive\" || fail 'cpio extraction failed'; \
-        walk verify \"$@\"";
+        walk verify \"$@\"; \
+        if [ \"$remove\" = remove ]; then \
+        rm -f -- \"$archive\" || fail 'cannot remove unpacked debian.obscpio'; fi";
     let archive_path = archive_dir.join("debian.obscpio");
     let mut args = vec![
         StepText::literal("-c"),
         StepText::literal(SCRIPT),
         StepText::literal("deb-obscpio-overlay"),
+        StepText::literal(if archive_dir == extracted {
+            "remove"
+        } else {
+            "keep"
+        }),
         StepText::root_path(workdir(&archive_path)?),
     ];
     args.extend(
@@ -5706,13 +5723,15 @@ impl RecipeBackend for DebBackend {
         // (component orig included), 1.0, clearsigned,
         // build.script, and debtransform (diff, quilt,
         // debian-in-archive, and zstd debian archive
-        // forms). Engine claim matching judges the tuple
-        // only, so every other modelled shape is enforced
-        // here, at the claim boundary validate_init runs
-        // on before that match: a request matching the
-        // claimed tuple carrying a debian.obscpio overlay
-        // or baselibs generation refuses by name instead
-        // of executing unproven.
+        // forms), and the debian.obscpio overlay in either
+        // form (proven by the local dual-run route against
+        // the stock unpack-over-tree steps). Engine claim
+        // matching judges the tuple only, so every other
+        // modelled shape is enforced here, at the claim
+        // boundary validate_init runs on before that match:
+        // a request matching the claimed tuple carrying
+        // baselibs generation refuses by name instead of
+        // executing unproven.
         // The shapes are judged by the same declaration
         // planning uses, so a baselibs config generating
         // nothing is the proven no-op it plans as, and the
@@ -5722,20 +5741,14 @@ impl RecipeBackend for DebBackend {
             let mut shapes: Vec<String> = Vec::new();
             match recipe_form(request)? {
                 RecipeForm::Control => {
-                    let (_declaration, _overlays, _origtar, baselibs, obscpio) =
+                    let (_declaration, _overlays, _origtar, baselibs, _obscpio) =
                         declare_control(request)?;
-                    if obscpio.is_some() {
-                        shapes.push("debian.obscpio overlay".into());
-                    }
                     if !baselibs.is_empty() {
                         shapes.push("baselibs generation".into());
                     }
                 }
                 RecipeForm::Dsc => {
                     let declared = declare_dsc(request)?;
-                    if declared.obscpio.is_some() {
-                        shapes.push("debian.obscpio overlay".into());
-                    }
                     if !declared.baselibs.is_empty() {
                         shapes.push("baselibs generation".into());
                     }
@@ -5792,11 +5805,13 @@ impl RecipeBackend for DebBackend {
         // upload cannot carry (a source tree with a
         // debian.control/debian.changelog overlay or a
         // build.origtar directory; stock builds both from
-        // a scmsync tree), and the local dual-run for the
-        // stamped include-binaries quilt rebuild and the
-        // 3.0 (git) bundle against the stock
-        // build-recipe-dsc prepare and build steps. The
-        // evidence tuple is the entry tuple; a corpus
+        // a scmsync tree), the local dual-run for the
+        // debian.obscpio overlay in either form against
+        // the stock unpack-over-tree steps, and the local
+        // dual-run for the stamped include-binaries quilt
+        // rebuild and the 3.0 (git) bundle against the
+        // stock build-recipe-dsc prepare and build steps.
+        // The evidence tuple is the entry tuple; a corpus
         // difference or contract change unclaims it until
         // re-proven. The evidence scope is the plain
         // control/native shapes, the control-form overlay,
@@ -5809,14 +5824,15 @@ impl RecipeBackend for DebBackend {
         // (component orig included), 1.0, clearsigned,
         // build.script, and debtransform (diff, quilt,
         // debian-in-archive, and zstd debian archive
-        // forms). The debian.obscpio overlay and baselibs
-        // generation are a scope limitation of this claim,
-        // not a comparator normalization, so they stay out
-        // of `waived_differences` and refuse on the
-        // claimed tuple at init until a clean dual-run
-        // covers them.
+        // forms), and the debian.obscpio overlay in either
+        // form (local dual-run against the stock
+        // unpack-over-tree steps). Baselibs generation is
+        // a scope limitation of this claim, not a
+        // comparator normalization, so it stays out of
+        // `waived_differences` and refuses on the claimed
+        // tuple at init until a clean dual-run covers it.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git",
+            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git-obscpio",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -5837,6 +5853,8 @@ impl RecipeBackend for DebBackend {
                 "buildcrab-e2e-origtar",
                 "buildcrab-e2e-stampinc",
                 "buildcrab-e2e-git",
+                "buildcrab-e2e-obscpio",
+                "buildcrab-e2e-dsc-obscpio",
             ],
             date: "2026-12-28",
             contract_version: 1,
@@ -9207,6 +9225,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn obscpio_overlay_removed_under_symlinked_tree() {
+        // The control-form archive staged in the tree it
+        // unpacks over is removed after unpacking even
+        // when the tree is reached through a symlinked
+        // component, so the shell's physical PWD never
+        // string-matches the lexical archive path: removal
+        // is decided at plan time, not by comparing paths
+        // in the step shell. The .dsc-form archive staged
+        // outside the extracted tree stays.
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
+        let bytes = obscpio_bytes(&[
+            ("debian", 0o040755, 2, b""),
+            (
+                "debian/control",
+                0o100644,
+                1,
+                b"Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+            ),
+            ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
+            ("debian/changelog", 0o100644, 1, b"hello (1.0) trixie\n"),
+        ]);
+        let cpio_present = std::process::Command::new("cpio")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.obscpio"), &bytes).unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[0];
+        assert_eq!(step.id, "deb-obscpio-overlay");
+        let mut args = step.command.resolved_args("/").unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("debian")).unwrap();
+        std::fs::write(tree.join("debian.obscpio"), &bytes).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&tree, &link).unwrap();
+        for arg in &mut args {
+            if arg.ends_with("debian.obscpio") {
+                *arg = link.join("debian.obscpio").to_string_lossy().into_owned();
+            }
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .args(&args)
+            .current_dir(&link)
+            .output()
+            .unwrap();
+        if cpio_present {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                std::fs::read_to_string(tree.join("debian/control"))
+                    .unwrap()
+                    .contains("Build-Depends: cmake")
+            );
+            assert!(
+                !tree.join("debian.obscpio").exists(),
+                "unpacked archive left in the tree it unpacked over"
+            );
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The .dsc-form archive sits outside the extracted
+        // tree and is kept.
+        let (dir, request) = obscpio_fixture(&bytes);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[1];
+        assert_eq!(step.id, "deb-obscpio-overlay");
+        let mut args = step.command.resolved_args("/").unwrap();
+        let archive = dir.join("debian.obscpio");
+        for arg in &mut args {
+            if arg.ends_with("debian.obscpio") {
+                *arg = archive.to_string_lossy().into_owned();
+            }
+        }
+        let tree = dir.join("extracted");
+        std::fs::create_dir_all(tree.join("debian")).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(&args)
+            .current_dir(&tree)
+            .output()
+            .unwrap();
+        if cpio_present {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(archive.exists(), "staged .dsc-form archive removed");
+        } else {
+            assert!(!output.status.success());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn dsc_tarball_integrity_refused() {
         // No tarball beside the .dsc.
@@ -9860,12 +9990,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         // The debian.obscpio overlay beside a stock .dsc
-        // refuses by name.
+        // is claim evidence: the local dual-run proof
+        // covers the stock unpack over the extracted tree.
         let (dir, request) = obscpio_fixture(&obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
             ("debian/control", 0o100644, 1, b"Source: hello\n"),
         ]));
-        assert_refuses(&request, "debian.obscpio");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // The release stamp (OBS-DCH-RELEASE: 1) is claim
@@ -10059,10 +10190,8 @@ mod tests {
         // then moves over the merged copy. Declaration reads
         // the control that order leaves, the archive is a
         // declared input, and the plan unpacks it before the
-        // overlay move and the build. The claimed tuple
-        // still refuses the shape until a dual-run covers
-        // it, and provider-owns-root refuses it as sbuild
-        // honours no overlay.
+        // overlay move and the build; provider-owns-root
+        // refuses it as sbuild honours no overlay.
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
         let obscpio_control = "Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n\nPackage: hello-data\nArchitecture: all\n";
         let bytes = obscpio_bytes(&[
@@ -10117,20 +10246,16 @@ mod tests {
             args.contains(&"/buildroot/usr/src/packages/SOURCES/debian.obscpio".to_owned()),
             "{args:?}"
         );
-        // The claimed tuple refuses the shape by name; the
-        // unclaimed tuple stays plannable.
+        // The claimed tuple carries the shape on the local
+        // dual-run proof; the unclaimed tuple stays
+        // plannable.
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
             buildcrab_core::contract::DistroConfig::new("debian")
                 .unwrap()
                 .with_release("13")
                 .unwrap(),
         );
-        let error = backend.validate_init(&claimed).unwrap_err();
-        assert!(
-            error.to_string().contains("debian.obscpio")
-                && error.to_string().contains("not claimed"),
-            "{error}"
-        );
+        assert!(backend.validate_init(&claimed).is_ok());
         assert!(backend.validate_init(&request).is_ok());
         // Provider-owns-root refuses it.
         let error = backend

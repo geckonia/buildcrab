@@ -146,36 +146,36 @@ podman run --rm --network=none \
         # Every producer captures to a temp file first.
         tmp=$(mktemp -d)
         capture() {
-            label=$1; out=$2; shift 2
-            if ! "$@" >"$out"; then
-                echo "producer failed: $label" >&2
+            cap_label=$1; cap_out=$2; shift 2
+            if ! "$@" >"$cap_out"; then
+                echo "producer failed: $cap_label" >&2
                 exit 1
             fi
         }
         sorted_listing() {
-            label=$1; out=$2; shift 2
-            capture "$label" "$out.raw" "$@"
-            sort "$out.raw" >"$out"
+            sl_label=$1; sl_out=$2; shift 2
+            capture "$sl_label" "$sl_out.raw" "$@"
+            sort "$sl_out.raw" >"$sl_out"
         }
         same_listing() {
-            label=$1; stock=$2; engine=$3
-            if ! cmp -s "$stock" "$engine"; then
-                echo "$label differs:" >&2
-                echo "stock:" >&2; cat "$stock" >&2
-                echo "engine:" >&2; cat "$engine" >&2
+            same_label=$1; same_stock=$2; same_engine=$3
+            if ! cmp -s "$same_stock" "$same_engine"; then
+                echo "$same_label differs:" >&2
+                echo "stock:" >&2; cat "$same_stock" >&2
+                echo "engine:" >&2; cat "$same_engine" >&2
                 exit 1
             fi
         }
         payload_listing() {
-            label=$1; out=$2; deb=$3
-            capture "$label" "$out.raw" dpkg-deb --contents "$deb"
-            awk "{print \$6}" "$out.raw" >"$out.mid"
-            sort "$out.mid" >"$out"
+            pl_label=$1; pl_out=$2; pl_deb=$3
+            capture "$pl_label" "$pl_out.raw" dpkg-deb --contents "$pl_deb"
+            awk "{print \$6}" "$pl_out.raw" >"$pl_out.mid"
+            sort "$pl_out.mid" >"$pl_out"
         }
         payload_content() {
-            label=$1; out=$2; deb=$3; payload=$4
-            capture "$label" "$out.tar" dpkg-deb --fsys-tarfile "$deb"
-            capture "$label" "$out" tar -xOf "$out.tar" "$payload"
+            pc_label=$1; pc_out=$2; pc_deb=$3; pc_payload=$4
+            capture "$pc_label" "$pc_out.tar" dpkg-deb --fsys-tarfile "$pc_deb"
+            capture "$pc_label" "$pc_out" tar -xOf "$pc_out.tar" "$pc_payload"
         }
         sorted_listing "stock artifact names" "$tmp/stock-names" ls /stock
         sorted_listing "engine artifact names" "$tmp/engine-names" ls /engine

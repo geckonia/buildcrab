@@ -48,32 +48,33 @@
 //! ignore/file package entries in an active set, other
 //! package-set types, and unknown top-level elements
 //! refuse by name instead of building a different image
-//! than the recipe describes. When the staged sources
-//! carry the stock `repos/.pkgsummaries` marker, a step
-//! after kiwi-ng generates `<stem>.pkgsummaries` beside
-//! each container `.packages` by introspecting the
-//! kiwi-ng container archive beside it in stock
+//! than the recipe describes. Package-summaries
+//! enablement (the `package_summaries` request field or
+//! the staged stock `repos/.pkgsummaries` marker stock
+//! judges with `test -e`) generates
+//! `<stem>.pkgsummaries` for the docker/oci container
+//! types: a step after kiwi-ng introspects the saved
+//! container archive beside each `.packages` in stock
 //! `create_container_package_list --summaries` shape;
 //! a marker escaping the source tree refuses instead of
-//! being followed. Deliberate divergence: stock ignores
-//! the introspection exit status and the shell
-//! redirection leaves an empty sidecar on failure;
-//! the modelled step fails closed and writes no
-//! sidecar it did not introspect. The engine never fetches:
-//! a repository element naming anything but
-//! `obsrepositories:/` would make kiwi-ng resolve
-//! outside the offline closure, so it refuses.
-//! Package-summaries enablement (the request field or
-//! the staged `repos/.pkgsummaries` marker) refuses by
-//! name instead of shipping without the
-//! `.pkgsummaries` sidecar stock writes. No entry
+//! being followed. Enablement on a non-container type
+//! writes no sidecar, as stock judges the marker by
+//! type. Deliberate
+//! divergence: stock ignores the introspection exit
+//! status and the shell redirection leaves an empty
+//! sidecar on failure; the modelled step fails closed
+//! and writes no sidecar it did not introspect. The
+//! engine never fetches: a repository element naming
+//! anything but `obsrepositories:/` would make kiwi-ng
+//! resolve outside the offline closure, so it refuses.
+//! No entry
 //! is claimed: a claim requires a clean dual-run corpus
 //! leg against stock obs-build, and until then every
 //! kiwi target refuses at the claimed-entry check.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, inside_sources, recipe_inside_sources,
+    PlanContext, RecipeBackend, recipe_inside_sources,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
@@ -81,7 +82,7 @@ use buildcrab_core::runner::StepText;
 
 use super::{
     BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag,
-    judge_package_summaries, other_artifact_spec, read_recipe, resolve_container_timestamp,
+    other_artifact_spec, package_summaries_enabled, read_recipe, resolve_container_timestamp,
     rpm_install_plan, staged_recipe_dir, validate_bare_name, validate_image_init,
     validate_image_plan, workdir,
 };
@@ -519,32 +520,6 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
     })
 }
 
-/// Summaries enablement is the stock marker file
-/// `SOURCES/repos/.pkgsummaries` in the staged sources;
-/// a marker escaping the source tree refuses instead of
-/// being followed, and an unjudgeable marker refuses
-/// rather than silently shipping without the sidecar.
-fn summaries_enabled(request: &BuildRequest) -> Result<bool, BackendError> {
-    let marker = request.sources().join("repos/.pkgsummaries");
-    match std::fs::symlink_metadata(&marker) {
-        Ok(_) => {
-            inside_sources(request, &marker, "kiwi pkgsummaries marker")?;
-            Ok(true)
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(unsupported(format!(
-            "kiwi pkgsummaries marker cannot be judged: {error}; refusing"
-        ))),
-    }
-}
-
 /// Stock `create_container_package_list --summaries`
 /// query format, byte for byte.
 const SUMMARIES_QUERY: &str = "[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\\n]";
@@ -595,10 +570,14 @@ const PKGSUMMARIES_SCRIPT: &str = "dir=$1; qf=$2; found=0; \
 
 /// Summaries only generate for container types: stock
 /// pairs `.packages` with a container archive, and a
-/// non-container type writes no sidecar even with the
-/// marker, so output, spec, and step gate on the type.
+/// non-container type writes no sidecar even with
+/// summaries enabled, so output, spec, and step gate
+/// on the type. Enablement is scheduler state (the
+/// field carries the marker for dispatches whose staged
+/// sources do not), judged by type exactly as stock
+/// judges the marker.
 fn summaries_for(request: &BuildRequest, recipe: &KiwiRecipe) -> Result<bool, BackendError> {
-    Ok(summaries_enabled(request)? && matches!(recipe.image_type.as_str(), "docker" | "oci"))
+    Ok(package_summaries_enabled(request, "kiwi")? && container_type(recipe))
 }
 
 fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError> {
@@ -693,7 +672,6 @@ impl RecipeBackend for KiwiBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "kiwi")?;
-        judge_package_summaries(request, "kiwi")?;
         // Judge the container timestamp whole at init
         // when the recipe is readable (the chosen type
         // decides consumption); an unreadable recipe
@@ -707,8 +685,13 @@ impl RecipeBackend for KiwiBackend {
                     BuildflagPolicy::kiwi(),
                     container_type(&recipe),
                 )?;
+                summaries_for(request, &recipe)?;
             }
             Err(_) => {
+                // The type is unknown, so field consumption
+                // judges at declare/plan; an escaping marker
+                // refuses here regardless of the recipe.
+                package_summaries_enabled(request, "kiwi")?;
                 let flag = container_timestamp_flag(request, BuildflagPolicy::kiwi())?;
                 if request.source_date_epoch().is_some()
                     && flag != Some(super::ContainerTimestamp::SourceDateEpoch)
@@ -731,7 +714,6 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
-        judge_package_summaries(request, "kiwi")?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
@@ -1017,23 +999,47 @@ mod tests {
     }
 
     #[test]
-    fn package_summaries_enablement_is_judged_not_dropped() {
-        let (dir, request) = request_with(RECIPE);
+    fn package_summaries_field_generates_for_container_only() {
         let backend = KiwiBackend::new();
+        // Container type: the field alone, no marker,
+        // declares and plans the sidecar step.
+        let docker = RECIPE.replace("oem", "docker");
+        let (dir, request) = request_with(&docker);
         let enabled = request.clone().with_package_summaries(true);
-        for error in [
-            backend.validate_init(&enabled).unwrap_err(),
-            backend.declare(&enabled).unwrap_err(),
-            backend
-                .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
-                .unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("pkgsummaries"), "{error}");
-        }
-        std::fs::create_dir_all(dir.join("repos")).unwrap();
-        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
-        let error = backend.declare(&request).unwrap_err();
-        assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        backend.validate_init(&enabled).unwrap();
+        let declared = backend.declare(&enabled).unwrap();
+        assert!(
+            declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "field declares sidecar: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["kiwi-ng", "kiwi-pkgsummaries"]);
+        let _ = std::fs::remove_dir_all(dir);
+        // Non-container type: enablement is scheduler
+        // state stock judges by type, so the field is the
+        // same stock no-op as the marker there -- no
+        // sidecar declared or planned, no refusal. The
+        // adapter carries a staged marker into the field,
+        // so refusing here would break that stock shape.
+        let (dir, request) = request_with(RECIPE);
+        let enabled = request.clone().with_package_summaries(true);
+        backend.validate_init(&enabled).unwrap();
+        let declared = backend.declare(&enabled).unwrap();
+        assert!(
+            !declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "oem field declares no sidecar: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.artifact_specs().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1720,6 +1726,24 @@ mod tests {
         assert!(
             !declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
             "repos file disables summaries: {:?}",
+            declared.outputs
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pkgsummaries_dangling_marker_disables() {
+        // Stock judges the marker with test -e: a dangling
+        // marker disables summaries, no sidecar declared.
+        let docker = RECIPE.replace("oem", "docker");
+        let (dir, request) = request_with(&docker);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("repos/.pkgsummaries")).unwrap();
+        let declared = KiwiBackend::new().declare(&request).unwrap();
+        assert!(
+            !declared.outputs.iter().any(|o| o.kind == "pkgsummaries"),
+            "dangling marker disables summaries: {:?}",
             declared.outputs
         );
         let _ = std::fs::remove_dir_all(dir);

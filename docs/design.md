@@ -221,9 +221,8 @@ Target supported set (not yet supported):
   closed where stock leaves an empty sidecar on
   introspection failure (deliberate divergence,
   recorded for the dual-run comparator as intentional);
-  the marker alone on a non-container type writes no
-  sidecar, as stock, and the request field there
-  refuses instead of being dropped),
+  enablement on a non-container type writes no
+  sidecar, as stock judges the marker by type),
   unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with

@@ -397,8 +397,18 @@ Target supported set (not yet supported):
   bare or byte-identical entry resolves the same
   in both), a stated product_compose_schema
   outside 0.1/0.2 refusing by name with the
-  schema-0.0 packages/unpack_packages shape,
-  product-composer delegation;
+  schema-0.0 packages/unpack_packages shape, a
+  missing schema or vendor and an empty vendor
+  refusing by name, the support-status override
+  file and the updateinfo from/id-prefix keys as
+  composer-delegated keys with their flavor merge
+  rules (a non-string value in the global value
+  or any flavor, an override path escaping the
+  recipe directory, a null or regex-shaped id
+  prefix, an empty updateinfo from, and a stated
+  top-level block_updates_under_embargo key,
+  which the composer never reads, refuse by
+  name), product-composer delegation;
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
   malformed qualifiers, source, debug, and

@@ -266,6 +266,29 @@ const DEB_ORIGTAR: Case = Case {
     ..DEB_HELLO
 };
 
+// The overlay form: a debian.control/debian.changelog
+// overlay beside the debian/ tree replaces the tree
+// control and changelog, so the built package carries the
+// overlay name and version, not the tree's.
+const DEB_OVERLAY: Case = Case {
+    key: "deb_overlay_builds",
+    fixture: "deb/overlay",
+    artifact_names: &[
+        "buildcrab-e2e-overlay_1.2.4_all.deb",
+        "buildcrab-e2e-overlay_1.2.4_amd64.changes",
+        "buildcrab-e2e-overlay_1.2.4_amd64.buildinfo",
+        "buildcrab-e2e-overlay_1.2.4.dsc",
+        "buildcrab-e2e-overlay_1.2.4.tar.xz",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-overlay",
+        "Version: 1.2.4",
+        "Architecture: all",
+    ],
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-overlay'",
+    ..DEB_HELLO
+};
+
 const DEB_BROKEN: Case = Case {
     key: "deb_broken_fails_closed",
     fixture: "deb/broken",
@@ -420,6 +443,7 @@ const ALL_CASES: &[&Case] = &[
     &DEB_DSC_STAMPED,
     &DEB_BASELIBS,
     &DEB_ORIGTAR,
+    &DEB_OVERLAY,
     &DEB_BROKEN,
     &ARCH_HELLO,
     &ARCH_BROKEN,
@@ -1321,6 +1345,7 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("deb_dsc_stamped_builds", deb_dsc_stamped_builds),
         ("deb_baselibs_builds", deb_baselibs_builds),
         ("deb_origtar_builds", deb_origtar_builds),
+        ("deb_overlay_builds", deb_overlay_builds),
         ("deb_broken_fails_closed", deb_broken_fails_closed),
         ("arch_hello_builds", arch_hello_builds),
         ("arch_broken_fails_closed", arch_broken_fails_closed),
@@ -1383,6 +1408,12 @@ fn deb_baselibs_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_origtar_builds() {
     run_case(&DEB_ORIGTAR);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_overlay_builds() {
+    run_case(&DEB_OVERLAY);
 }
 
 #[test]

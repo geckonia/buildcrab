@@ -412,7 +412,9 @@ tree, else the `debian.control` overlay (a lone
 `_service:`-prefixed spelling counts, as the source view
 strips it) wins over `debian/control`; several `.dsc`
 files, both overlay spellings, or a non-deb recipe beside
-them stays ambiguous and refuses.
+them stays ambiguous and refuses. A leading-dot name
+is never a directory candidate, as in stock expansion
+(dotglob off).
 
 The scheduler `release` field is a counter stamp with stock
 opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`

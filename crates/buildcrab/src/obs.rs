@@ -1264,7 +1264,13 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
             .map_err(|error| format!("cannot read {}: {error}", positional.display()))?;
         for entry in entries {
             let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
-            if entry.path().is_file() && build_type_of_os(&entry.file_name()).is_some() {
+            // Stock directory expansion globs "$f"/*$t with
+            // dotglob off, so a leading-dot name is never a
+            // recipe candidate for any type.
+            if entry.path().is_file()
+                && !entry.file_name().to_string_lossy().starts_with('.')
+                && build_type_of_os(&entry.file_name()).is_some()
+            {
                 candidates.push(entry.path());
             }
         }
@@ -8564,6 +8570,45 @@ mod tests {
         let args = parse_ok(&[]);
         let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
         assert_eq!(recipe.relative, PathBuf::from("demo.dsc"));
+    }
+
+    #[test]
+    fn directory_hidden_recipes_are_not_candidates() {
+        // Stock directory expansion globs "$f"/*$t with
+        // dotglob off, so a leading-dot name is never a
+        // recipe candidate for any type: a hidden .dsc
+        // beside the overlay and tree does not win, and a
+        // hidden recipe alone is no recipe.
+        fn pick(files: &[&str]) -> Result<String, String> {
+            let dir = tempfile::tempdir().unwrap();
+            for file in files {
+                let path = dir.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "Source: demo\n").unwrap();
+            }
+            let args = parse_ok(&[]);
+            resolve_recipe(&args, &env(dir.path())).map(|recipe| recipe.file_name)
+        }
+        for files in [
+            vec![".hidden.dsc", "debian.control", "debian/control"],
+            vec![".dsc", "debian.control", "debian/control"],
+            vec![".hidden.spec", "debian.control", "debian/control"],
+            vec![".hidden.kiwi", "debian.control", "debian/control"],
+        ] {
+            assert_eq!(pick(&files).unwrap(), "debian.control", "{files:?}");
+        }
+        assert_eq!(
+            pick(&[".hidden.dsc", "debian/control"]).unwrap(),
+            "debian/control"
+        );
+        for files in [
+            vec![".hidden.dsc"],
+            vec![".hidden.spec"],
+            vec![".hidden.kiwi"],
+        ] {
+            let error = pick(&files).unwrap_err();
+            assert!(error.contains("no recipe"), "{files:?}: {error}");
+        }
     }
 
     #[test]

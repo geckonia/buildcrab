@@ -377,13 +377,12 @@ to the final version like an overlay changelog: a version
 mismatch gains the stock fake entry, dated at the
 changelog latest-entry epoch the profile derives (a
 declared `SOURCE_DATE_EPOCH` disagreeing with it
-refuses). A
-Debian-format `.changes` beside the recipe generates
-`debian/changelog` when no overlay or extra file carries
-one, the file chosen among several beside the recipe by
-stock `changelog2spec` selection (recipe stem, then its
-stripped forms, then the shortest name); a
-SUSE-format `.changes` generates nothing, as stock's
+refuses). A Debian-format `.changes` beside the recipe
+generates `debian/changelog` when no overlay or extra
+file carries one, the file chosen among several beside
+the recipe by stock `changelog2spec` selection (recipe
+stem, then its stripped forms, then the shortest name);
+a SUSE-format `.changes` generates nothing, as stock's
 converter refuses the debian target and the build proceeds
 with the overlay or archive changelog. The generated
 package is then extracted and built the native way, with

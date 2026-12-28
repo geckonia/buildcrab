@@ -296,8 +296,17 @@ pub fn canonical_environment(sde: &DerivedSde) -> BTreeMap<String, String> {
 /// the epoch is the declared one, never wall clock.
 pub fn canonical_build_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     plausible("declared", epoch)?;
-    Ok([
-        ("SOURCE_DATE_EPOCH", epoch.to_string()),
+    let mut env = canonical_build_environment_without_epoch();
+    env.insert("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string());
+    Ok(env)
+}
+
+/// The canonical build environment minus the epoch: every
+/// remaining value is epoch-independent, so the profile
+/// that derives its epoch inside the build root carries
+/// exactly this map.
+fn canonical_build_environment_without_epoch() -> BTreeMap<String, String> {
+    [
         ("TZ", "UTC".to_owned()),
         ("LC_ALL", "C.UTF-8".to_owned()),
         ("LANG", "C.UTF-8".to_owned()),
@@ -309,7 +318,7 @@ pub fn canonical_build_environment(epoch: u64) -> Result<BTreeMap<String, String
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
-    .collect())
+    .collect()
 }
 
 /// The rpm reproducible profile macros the engine sets
@@ -475,12 +484,7 @@ pub fn deb_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, R
 /// deb source always carries a changelog, so no epoch-less
 /// deb build invents or omits one.
 pub fn deb_changelog_profile_environment() -> BTreeMap<String, String> {
-    // The canonical environment at any plausible epoch,
-    // minus the epoch itself: the remaining values do not
-    // depend on it.
-    let mut env = canonical_build_environment(FALLBACK_SOURCE_DATE_EPOCH)
-        .expect("fallback epoch is plausible");
-    env.remove("SOURCE_DATE_EPOCH");
+    let mut env = canonical_build_environment_without_epoch();
     deb_profile_options(&mut env);
     env
 }

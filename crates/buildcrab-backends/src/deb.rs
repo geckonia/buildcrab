@@ -3509,7 +3509,7 @@ fn transform_step(
     sources_dir: &Path,
     build_dir: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = r#"set -euo pipefail
+    const SCRIPT_HEAD: &str = r#"set -euo pipefail
 umask 0022
 fail() { echo "debtransform: $1" >&2; exit 1; }
 src=$1; build=$2; manifest=$3
@@ -3699,21 +3699,11 @@ fi
 [ -f "$staging/debian/changelog" ] && [ ! -L "$staging/debian/changelog" ] \
   || fail "no debian/changelog from overlay, generated .changes, or $tarfile"
 # The epoch derives from the assembled changelog latest
-# entry, as on the build step: a declared epoch
-# disagreeing with it refuses, and the fake entry below
-# dates at the epoch, never wall time.
-epoch=$(dpkg-parsechangelog -l "$staging/debian/changelog" -S Timestamp) \
-  || fail "cannot parse debian/changelog latest entry timestamp"
-case $epoch in ''|*[!0-9]*|0*)
-  fail "debian/changelog latest entry timestamp is not a plausible epoch" ;;
-esac
-[ ${#epoch} -le 10 ] && [ "$epoch" -le 4102444800 ] \
-  || fail "debian/changelog latest entry timestamp is not a plausible epoch"
-if [ -n "${SOURCE_DATE_EPOCH:-}" ] && [ "$SOURCE_DATE_EPOCH" != "$epoch" ]; then
-  fail "declared SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH disagrees with debian/changelog epoch $epoch; refusing"
-fi
-SOURCE_DATE_EPOCH=$epoch; export SOURCE_DATE_EPOCH
-date=$(date -u -d "@$SOURCE_DATE_EPOCH" -R)
+# entry through the same fragment as the build step: a
+# declared epoch disagreeing with it refuses, and the
+# fake entry below dates at the epoch, never wall time.
+"#;
+    const SCRIPT_TAIL: &str = r#"date=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH" -R)
 awk -v source="$source" -v version="$version" -v date="$date" '
   !done && $0 ~ /^[ \t]*$/ { print; next }
   !done {
@@ -3928,13 +3918,17 @@ cp "$out/$orig" "$build/$orig"
 # under its own compression (.debian.tar.xz).
 if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
 "#;
+    let script = format!(
+        "{SCRIPT_HEAD}{EPOCH_DERIVE_SCRIPT}\n\
+         buildcrab_derive_epoch \"$staging/debian/changelog\"\n{SCRIPT_TAIL}"
+    );
     let mut step = Step::build(
         "debtransform",
         BuildCommand::new_typed(
             "/bin/bash",
             vec![
                 StepText::literal("-c"),
-                StepText::literal(SCRIPT),
+                StepText::literal(script),
                 StepText::literal("debtransform"),
                 StepText::root_path(workdir(sources_dir)?),
                 StepText::root_path(workdir(build_dir)?),
@@ -4908,19 +4902,38 @@ const EPOCH_DERIVE_SCRIPT: &str = "buildcrab_derive_epoch() { \
 /// byte-identical; generated metadata timestamps equal
 /// the epoch under the profile. The caller defines `fail`,
 /// exports the epoch, and runs in the source root, so the
-/// artifacts sit in `..`. Exactly one `.buildinfo` and one
-/// `.changes`, one RFC 2822 `Build-Date` line, and one
-/// checksum row naming the buildinfo in every present
-/// modelled checksum field (sha256 and md5 required, sha1
-/// optional but complete when present) are the modelled
-/// shape; anything else fails closed naming it instead of
-/// rewriting bookkeeping it cannot judge.
+/// artifacts sit in `..`. The modelled shape is exactly
+/// one regular non-symlink `.buildinfo` and `.changes` (a
+/// present non-regular entry refuses naming it, never
+/// skipped as absent), one canonical RFC 2822
+/// `Build-Date`, one `Environment` `SOURCE_DATE_EPOCH` row
+/// equal to the derived epoch -- so a changelog rewritten
+/// during the build, dating the pin and the later
+/// baselibs repack at a new epoch while the built
+/// artifacts carry the old one, refuses instead of
+/// shipping inconsistent bookkeeping -- and canonical
+/// `Checksums-Sha1`, `Checksums-Sha256`, and `Files`
+/// headers only (sha256 and md5 required, sha1 optional
+/// but complete when present, any other `Checksums-*`
+/// field unmodelled), each present field carrying exactly
+/// one buildinfo row and every row the exact modelled
+/// arity and digest shape. Spelling variants of the
+/// modelled headers refuse rather than pass beside the
+/// pinned lines. Anything else fails closed naming it
+/// instead of rewriting bookkeeping it cannot judge, and
+/// a refusal rewrites neither file.
 const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     buildinfo=; changes=; \
-    for f in ../*.buildinfo; do [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+    for f in ../*.buildinfo; do \
+    [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+    [ -f \"$f\" ] && [ ! -L \"$f\" ] \
+    || fail \"$f beside the source root is not a regular file; cannot pin Build-Date\"; \
     test -z \"$buildinfo\" || fail 'more than one .buildinfo beside the source root'; \
     buildinfo=$f; done; \
-    for f in ../*.changes; do [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+    for f in ../*.changes; do \
+    [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+    [ -f \"$f\" ] && [ ! -L \"$f\" ] \
+    || fail \"$f beside the source root is not a regular file; cannot pin Build-Date\"; \
     test -z \"$changes\" || fail 'more than one .changes beside the source root'; \
     changes=$f; done; \
     if [ \"$1\" = required ]; then \
@@ -4937,38 +4950,65 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     || fail 'cannot render the changelog epoch as a Build-Date'; \
     tmp=../.buildcrab-buildinfo.tmp; \
     test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
-    awk -v date=\"$date\" ' \
+    awk -v date=\"$date\" -v epoch=\"$SOURCE_DATE_EPOCH\" ' \
     /^Build-Date: / { count++; \
     if ($0 !~ /^Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9][0-9] (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [+-][0-9][0-9][0-9][0-9]$/) exit 1; \
-    print \"Build-Date: \" date; next } \
-    { print } \
-    END { if (count != 1) exit 1 }' \"$buildinfo\" > \"$tmp\" \
-    || { rm -f \"$tmp\"; fail '.buildinfo does not carry exactly one RFC 2822 Build-Date line'; }; \
+    print \"Build-Date: \" date; field = \"Build-Date\"; prev = field; next } \
+    { lower = tolower($0); \
+    if (lower ~ /^build-date[ \t]*:/) exit 1; \
+    if ($0 ~ /^[\t ]*$/) { field = \"\"; prev = \"\" } \
+    else if ($0 ~ /^[^ \t]/) { field = $0; sub(/:.*/, \"\", field); \
+    name = tolower(field); sub(/[ \t]+$/, \"\", name); \
+    if (name == \"environment\" && $0 != \"Environment:\") exit 1; \
+    if (field == \"Environment\") present++; \
+    prev = field } \
+    else if ($0 ~ /^[ \t]/) { \
+    if (field == \"\" || prev == \"Build-Date\") exit 1; \
+    if ($0 ~ /^[ \t]SOURCE_DATE_EPOCH=/) { \
+    if (field != \"Environment\") exit 1; \
+    if ($0 !~ /^ SOURCE_DATE_EPOCH=\"[0-9]+\"$/) exit 1; \
+    value = $0; sub(/^ SOURCE_DATE_EPOCH=\"/, \"\", value); sub(/\"$/, \"\", value); \
+    if (value != epoch) exit 1; \
+    envcount++ } \
+    prev = \"\" } \
+    else { field = \"\"; prev = \"\" } \
+    print } \
+    END { if (count != 1 || present != 1 || envcount != 1) exit 1 }' \"$buildinfo\" > \"$tmp\" \
+    || { rm -f \"$tmp\"; fail '.buildinfo does not carry exactly one RFC 2822 Build-Date line and the derived epoch in Environment'; }; \
     chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .buildinfo mode'; }; \
-    mv \"$tmp\" \"$buildinfo\" || fail 'cannot replace .buildinfo with the pinned copy'; \
-    name=${buildinfo##*/}; size=$(stat -c %s \"$buildinfo\"); \
-    md5=$(md5sum \"$buildinfo\" | awk '{ print $1 }'); \
-    sha1=$(sha1sum \"$buildinfo\" | awk '{ print $1 }'); \
-    sha256=$(sha256sum \"$buildinfo\" | awk '{ print $1 }'); \
-    tmp=../.buildcrab-changes.tmp; \
-    test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
+    name=${buildinfo##*/}; size=$(stat -c %s \"$tmp\") \
+    || { rm -f \"$tmp\"; fail 'cannot size the pinned .buildinfo'; }; \
+    md5=$(md5sum \"$tmp\" | awk '{ print $1 }'); \
+    sha1=$(sha1sum \"$tmp\" | awk '{ print $1 }'); \
+    sha256=$(sha256sum \"$tmp\" | awk '{ print $1 }'); \
+    ctmp=../.buildcrab-changes.tmp; \
+    test ! -e \"$ctmp\" && test ! -L \"$ctmp\" \
+    || { rm -f \"$tmp\"; fail 'Build-Date pin temp file exists'; }; \
     awk -v name=\"$name\" -v size=\"$size\" -v md5=\"$md5\" -v sha1=\"$sha1\" -v sha256=\"$sha256\" ' \
-    /^[^ \t]/ { field = $0; sub(/:.*/, \"\", field); present[field]++ } \
-    /^[ \t]/ && field ~ /^Checksums-/ && field != \"Checksums-Sha1\" && field != \"Checksums-Sha256\" && $NF == name { exit 1 } \
-    /^[ \t]/ && (field == \"Checksums-Sha1\" || field == \"Checksums-Sha256\" || field == \"Files\") && $NF == name { \
-    if (NF < 3 || $1 !~ /^[0-9a-f]+$/ || $2 !~ /^[0-9]+$/) exit 1; \
+    /^[ \t]*$/ { field = \"\"; print; next } \
+    /^[^ \t]/ { field = $0; sub(/:.*/, \"\", field); \
+    lower = tolower(field); sub(/[ \t]+$/, \"\", lower); \
+    if (lower == \"checksums-sha1\" || lower == \"checksums-sha256\" || lower == \"files\") { \
+    if ($0 != field \":\" || (field != \"Checksums-Sha1\" && field != \"Checksums-Sha256\" && field != \"Files\")) exit 1 } \
+    else if (lower ~ /^checksums-/ || lower == \"build-date\") exit 1; \
+    present[field]++; print; next } \
+    /^[ \t]/ && field == \"\" { exit 1 } \
+    /^[ \t]/ && (field == \"Checksums-Sha1\" || field == \"Checksums-Sha256\" || field == \"Files\") { \
     digest = field == \"Files\" ? md5 : field == \"Checksums-Sha1\" ? sha1 : sha256; \
-    if (length($1) != length(digest)) exit 1; \
-    seen[field]++; $1 = digest; $2 = size; print \" \" $0; next } \
+    if (NF != (field == \"Files\" ? 5 : 3) || $1 !~ /^[0-9a-f]+$/ \
+    || length($1) != length(digest) || $2 !~ /^[0-9]+$/) exit 1; \
+    if ($NF == name) { seen[field]++; $1 = digest; $2 = size; print \" \" $0; next } \
+    print; next } \
     { print } \
     END { if (present[\"Checksums-Sha256\"] != 1 || present[\"Files\"] != 1 \
     || present[\"Checksums-Sha1\"] > 1) exit 1; \
     if (seen[\"Checksums-Sha256\"] != 1 || seen[\"Files\"] != 1) exit 1; \
     if (present[\"Checksums-Sha1\"] == 1 && seen[\"Checksums-Sha1\"] != 1) exit 1 }' \
-    \"$changes\" > \"$tmp\" \
-    || { rm -f \"$tmp\"; fail '.changes checksum rows naming the .buildinfo are not the modelled shape'; }; \
-    chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .changes mode'; }; \
-    mv \"$tmp\" \"$changes\" || fail 'cannot replace .changes with the recomputed copy'; }; ";
+    \"$changes\" > \"$ctmp\" \
+    || { rm -f \"$tmp\" \"$ctmp\"; fail '.changes checksum rows naming the .buildinfo are not the modelled shape'; }; \
+    chmod 0644 \"$ctmp\" || { rm -f \"$tmp\" \"$ctmp\"; fail 'cannot pin .changes mode'; }; \
+    mv \"$tmp\" \"$buildinfo\" || fail 'cannot replace .buildinfo with the pinned copy'; \
+    mv \"$ctmp\" \"$changes\" || fail 'cannot replace .changes with the recomputed copy'; };";
 
 /// The Build-Date pin step after the build step: derive
 /// the epoch from the same final changelog and pin the
@@ -5521,9 +5561,11 @@ impl RecipeBackend for DebBackend {
             "checks",
             "release",
             "metadata",
-            // The transform step dates a generated changelog
-            // entry from it, and dpkg-buildpackage reads it
-            // for reproducible build metadata.
+            // A declared epoch must agree with the
+            // changelog latest entry the steps derive from;
+            // the transform fake entry and the
+            // dpkg-buildpackage reproducible metadata date
+            // at that epoch.
             "source_date_epoch",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
@@ -6529,14 +6571,14 @@ mod tests {
         std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
         let changes = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
         std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
-        let script = format!(
-            "set -eu; umask 0022; \
-             fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
-             {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
-             buildcrab_derive_epoch debian/changelog; \
-             buildcrab_pin_build_date required"
-        );
-        let run = |declared: Option<&str>| {
+        let run_mode = |mode: &str, declared: Option<&str>| {
+            let script = format!(
+                "set -eu; umask 0022; \
+                 fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
+                 {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
+                 buildcrab_derive_epoch debian/changelog; \
+                 buildcrab_pin_build_date {mode}"
+            );
             let mut command = std::process::Command::new("/bin/sh");
             command
                 .args(["-c", &script, "deb-build-date-pin"])
@@ -6555,6 +6597,7 @@ mod tests {
             }
             command.output().unwrap()
         };
+        let run = |declared: Option<&str>| run_mode("required", declared);
         let output = run(None);
         assert!(
             output.status.success(),
@@ -6609,6 +6652,7 @@ mod tests {
         // instead of passing with a stale section; the
         // .changes stays byte-unchanged.
         let incomplete = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
         std::fs::write(dir.join("hello_1.0_amd64.changes"), incomplete).unwrap();
         let output = run(None);
         assert!(!output.status.success());
@@ -6621,6 +6665,10 @@ mod tests {
             std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
             incomplete
         );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
+            buildinfo
+        );
         // An absent Checksums-Sha1 section is the modelled
         // optional shape and pins cleanly.
         let absent = "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
@@ -6631,6 +6679,153 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // Rows naming other artifacts in the modelled
+        // fields are the real genchanges shape and pass
+        // unchanged beside the recomputed buildinfo row;
+        // other Environment variables pass beside the
+        // epoch row.
+        let multi = "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n DEB_BUILD_OPTIONS=\"parallel=4\"\n SOURCE_DATE_EPOCH=\"1704067200\"\n";
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), multi).unwrap();
+        let multi_changes = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.deb\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), multi_changes).unwrap();
+        let output = run(None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recomputed = std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap();
+        assert!(
+            recomputed.contains(" 999 hello_1.0_amd64.deb\n"),
+            "{recomputed}"
+        );
+        assert!(
+            !recomputed.contains(" 999 hello_1.0_amd64.buildinfo"),
+            "{recomputed}"
+        );
+        // Every other modelled-shape violation refuses
+        // rewriting neither file: an unknown checksum
+        // field present without the buildinfo row, a
+        // duplicate modelled header, spelling variants of
+        // the modelled headers, malformed row arity in
+        // buildinfo and other-artifact rows alike, a row
+        // separated from its header by a blank line, and
+        // an Environment epoch disagreeing with, absent
+        // from, or duplicated beside the derived epoch.
+        let refuse = |buildinfo_text: &str, changes_text: &str| {
+            std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo_text).unwrap();
+            std::fs::write(dir.join("hello_1.0_amd64.changes"), changes_text).unwrap();
+            let output = run(None);
+            assert!(
+                !output.status.success(),
+                "accepted: {buildinfo_text:?} {changes_text:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
+                buildinfo_text
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
+                changes_text
+            );
+        };
+        let good_changes = "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha512:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nBuild-Date:Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
+            good_changes,
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nbuild-date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
+            good_changes,
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nchecksums-sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 extra hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 extra hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
+        );
+        refuse(
+            buildinfo,
+            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n\n 0123456789012345678901234567890123456789012345678901234567890123 999 stray_1.0_amd64.deb\n",
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n\n FOO=\"bar\"\n",
+            good_changes,
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1767225600\"\n",
+            good_changes,
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\n",
+            good_changes,
+        );
+        refuse(
+            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
+            good_changes,
+        );
+        // A present but non-regular pair entry refuses
+        // naming it instead of being skipped: a symlinked
+        // pair in optional mode is not an absent pair, and
+        // a symlinked or directory entry beside the
+        // regular pair in required mode is not ignored
+        // bookkeeping left for collection.
+        std::fs::remove_file(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
+        std::fs::remove_file(dir.join("hello_1.0_amd64.changes")).unwrap();
+        std::fs::write(dir.join("target-buildinfo.txt"), buildinfo).unwrap();
+        std::fs::write(dir.join("target-changes.txt"), good_changes).unwrap();
+        std::os::unix::fs::symlink(
+            "target-buildinfo.txt",
+            dir.join("hello_1.0_amd64.buildinfo"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("target-changes.txt", dir.join("hello_1.0_amd64.changes"))
+            .unwrap();
+        let output = run_mode("optional", None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("is not a regular file"), "{stderr}");
+        std::fs::remove_file(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
+        std::fs::remove_file(dir.join("hello_1.0_amd64.changes")).unwrap();
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), good_changes).unwrap();
+        std::os::unix::fs::symlink(
+            "target-buildinfo.txt",
+            dir.join("stale_1.0_amd64.buildinfo"),
+        )
+        .unwrap();
+        let output = run(None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("is not a regular file"), "{stderr}");
+        std::fs::remove_file(dir.join("stale_1.0_amd64.buildinfo")).unwrap();
+        std::fs::create_dir(dir.join("stale_1.0_amd64.changes")).unwrap();
+        let output = run(None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("is not a regular file"), "{stderr}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -125,11 +125,39 @@ pub struct ExpectedArtifact {
     pub arch: String,
     pub directory: PathBuf,
     pub file_name: String,
+    /// A legacyversion baselibs artifact: `file_name` is
+    /// the glob pattern for its build-time-dated release,
+    /// and discovery matches the legacy version with a
+    /// twelve-digit release instead of one exact path.
+    pub legacy_version: Option<String>,
 }
 
 impl ExpectedArtifact {
     pub fn path(&self) -> PathBuf {
         self.directory.join(&self.file_name)
+    }
+
+    /// Whether a found path is this expected artifact: the
+    /// exact path, or the legacyversion shape in the
+    /// expected directory.
+    pub fn matches_path(&self, path: &Path) -> bool {
+        let Some(legacy_version) = &self.legacy_version else {
+            return path == self.path();
+        };
+        if path.parent() != Some(self.directory.as_path()) {
+            return false;
+        }
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        parse_rpm_file_name(file_name).is_ok_and(|parsed| {
+            parsed.name == self.package
+                && parsed.version == *legacy_version
+                && parsed.release.len() == 12
+                && parsed.release.chars().all(|c| c.is_ascii_digit())
+                && parsed.arch == self.arch
+                && !parsed.source
+        })
     }
 }
 
@@ -278,6 +306,7 @@ pub(crate) fn expected_artifacts_with_baselibs(
                 kind: ArtifactKind::Binary,
                 directory: layout.rpms_for_arch(&arch)?,
                 file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
+                legacy_version: None,
                 arch,
             });
         }
@@ -296,18 +325,32 @@ pub(crate) fn expected_artifacts_with_baselibs(
             kind: ArtifactKind::Source,
             directory: layout.srpms.clone(),
             file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
+            legacy_version: None,
             arch: arch.to_owned(),
         });
     }
     for package in generated {
+        let legacy_version = if package.legacy_version.is_empty() {
+            None
+        } else {
+            Some(package.legacy_version.clone())
+        };
+        let file_name = match &legacy_version {
+            Some(legacy) => format!(
+                "{}-{legacy}-*.{}.rpm",
+                package.generated, package.target_arch
+            ),
+            None => format!(
+                "{}-{version}-{release}.{}.rpm",
+                package.generated, package.target_arch
+            ),
+        };
         expected.push(ExpectedArtifact {
             package: package.generated.clone(),
             kind: ArtifactKind::Binary,
             directory: layout.rpms_for_arch(&package.target_arch)?,
-            file_name: format!(
-                "{}-{version}-{release}.{}.rpm",
-                package.generated, package.target_arch
-            ),
+            file_name,
+            legacy_version,
             arch: package.target_arch.clone(),
         });
     }
@@ -342,8 +385,10 @@ impl ArtifactReport {
 }
 
 /// Compare expected artifacts with the files present. Matching is
-/// by exact expected path, so a package in the wrong
-/// architecture directory is unexpected, not found.
+/// by exact expected path (the legacyversion baselibs shape
+/// by its dated-release pattern in the expected directory),
+/// so a package in the wrong architecture directory is
+/// unexpected, not found.
 pub fn discover_artifacts(
     config: &RpmConfig,
     request: &BuildRequest,
@@ -371,13 +416,16 @@ pub fn discover_artifacts(
     }
     let missing: Vec<ExpectedArtifact> = expected
         .iter()
-        .filter(|artifact| !found.iter().any(|f| f.path == artifact.path()))
+        .filter(|artifact| !found.iter().any(|f| artifact.matches_path(&f.path)))
         .cloned()
         .collect();
     let unexpected: Vec<FoundArtifact> = found
         .iter()
         .filter(|f| {
-            if expected.iter().any(|artifact| artifact.path() == f.path) {
+            if expected
+                .iter()
+                .any(|artifact| artifact.matches_path(&f.path))
+            {
                 return false;
             }
             // Optional debug packages of an expected binary.
@@ -474,11 +522,10 @@ mod tests {
                 "demo-1.2-3.nosrc.rpm"
             ]
         );
-        let present: Vec<PathBuf> = expected.iter().map(|a| a.path()).collect();
+        let mut present: Vec<PathBuf> = expected.iter().map(|a| a.path()).collect();
         let report = discover_artifacts(&config, &request(), &summary, &present).unwrap();
         assert!(report.is_complete(), "{report:?}");
 
-        let mut present = present;
         present.pop();
         present.push(PathBuf::from("topdir/RPMS/x86_64/foreign-1-1.x86_64.rpm"));
         let report = discover_artifacts(&config, &request(), &summary, &present).unwrap();
@@ -525,6 +572,52 @@ mod tests {
         assert_eq!(report.missing.len(), 1);
         assert_eq!(report.missing[0].file_name, "demo-32bit-1-1.x86_64.rpm");
         assert!(report.unexpected.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baselibs_legacyversion_artifact_matches_dated_release() {
+        // A legacyversion generated package carries the
+        // legacy version and a build-time-dated release, so
+        // its expected artifact is the dated-release
+        // pattern in the target directory.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-artifacts-baselibs-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("baselibs.conf"),
+            "targettype 32bit package demo\nlegacyversion 0.9\n",
+        )
+        .unwrap();
+        let summary = parse_spec("Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_arch("i586")
+            .unwrap()
+            .with_baselibs_internal(true);
+        let config = RpmConfig::default();
+        let expected = expected_artifacts(&config, &request, &summary).unwrap();
+        let generated = expected.last().unwrap();
+        assert_eq!(generated.file_name, "demo-32bit-0.9-*.x86_64.rpm");
+        let mut present: Vec<PathBuf> = expected[..expected.len() - 1]
+            .iter()
+            .map(|a| a.path())
+            .collect();
+        present.push(
+            generated
+                .directory
+                .join("demo-32bit-0.9-202612280506.x86_64.rpm"),
+        );
+        let report = discover_artifacts(&config, &request, &summary, &present).unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        // A non-dated release is not the legacy shape.
+        *present.last_mut().unwrap() = generated.directory.join("demo-32bit-0.9-1.x86_64.rpm");
+        let report = discover_artifacts(&config, &request, &summary, &present).unwrap();
+        assert!(!report.is_complete(), "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

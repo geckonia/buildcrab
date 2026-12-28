@@ -33,20 +33,23 @@
 //! a `32bit` or `64bit` target narrowed to exactly one
 //! target (unnarrowed naming matching several targets --
 //! global, locally declared, or both -- refuses instead of
-//! generating for every match), with no filter rule in
-//! its section and no placement directive stock would
-//! set for the target. Dependency
-//! directives (`provides`/`requires`/`prereq`/
-//! `recommends`/`supplements`/`suggests`/`obsoletes`/
-//! `conflicts`, quoted literal or `-regex` removal against
-//! the accumulated list), scriptlet directives
-//! (`pre`/`post`/`preun`/`postun`, quoted), and
-//! `autoreqprov` in the package's section (narrowed by
-//! their own and the section's prefixes) shape the
-//! generated package as stock shapes it, with
-//! `<name>`/`<targettype>`/`<targetarch>` substituted at
-//! planning and `<version>`/`<release>`/`<evr>`
-//! substituted from the built package at generation.
+//! generating for every match). Dependency directives
+//! (`provides`/`requires`/`prereq`/`recommends`/
+//! `supplements`/`suggests`/`obsoletes`/`conflicts`,
+//! quoted literal or `-regex` removal against the
+//! accumulated list), scriptlet directives
+//! (`pre`/`post`/`preun`/`postun`, quoted), `autoreqprov`,
+//! and `baselib`/`config` filter rules in the package's
+//! section shape the generated package as stock shapes
+//! it after the global config, placement directives
+//! (`prefix`/`extension`/`configdir`/`legacyversion`)
+//! set state wherever they sit, and `targetname` applies
+//! before any section or in the matching section, each
+//! narrowed by its own `arch`/`targettype`/`targetarch`
+//! prefixes. `<name>`/`<targettype>`/`<targetarch>` and
+//! the placement placeholders substitute at planning in
+//! file order and `<version>`/`<release>`/`<evr>`
+//! substitute from the built package at generation.
 //! Three stock silent drops are deliberate divergences,
 //! like file lang: a `suggests` directive carries (stock
 //! collects it and never prints it), a `postun` directive
@@ -55,12 +58,13 @@
 //! directive before any package section carries to every
 //! generated package (stock reads the global config first
 //! and resets package matching at its end, so a local
-//! directive before the first section is silently
-//! dropped; applying it is the divergence, not parity).
-//! A directive in a regex package
-//! section, a `<prefix>`/`<extension>`/`<configdir>`/
-//! `<match1>` substitution, a macro (`%`) or otherwise
-//! unmodelled value, and a program-form (`-p`) `post`/
+//! pre-section directive is silently dropped; applying
+//! it is the divergence, not parity). A shaping line in a
+//! regex package
+//! section that could apply, a `<match1>` substitution
+//! after a regex section, a macro (`%`) or otherwise
+//! unmodelled value, a filter regex outside the
+//! fail-closed bound, and a program-form (`-p`) `post`/
 //! `postun` that cannot combine with the ldconfig pair
 //! refuse naming the line. Naming behind prefixes in the bare form
 //! (`targettype 32bit demo`) generates here even though
@@ -73,11 +77,15 @@
 //! the source package's library payload as the stock
 //! global filter (`+.*/lib(64|ilp32)?/.*\.(so\..*|so|o|a|la|pc)$`,
 //! then the target type's exclusion) carries it, at the
-//! same paths, and relocates `*bin*-config` scripts
-//! (kde-config and ghosts excluded) to
-//! `/usr/lib/baselibs-<targettype>/bin` as the stock
-//! global config rule does, refusing a relocated-name
-//! collision instead of stock's silent overwrite; a
+//! same paths (under the `prefix` when one is set, with
+//! local filter rules adding, removing, moving, and
+//! symlinking payload as stock's rules do), and relocates
+//! `*bin*-config` scripts (kde-config and ghosts
+//! excluded) to the configdir
+//! (`/usr/lib/baselibs-<targettype>/bin` by default) as
+//! the stock global config rule does, refusing a
+//! generated-path collision instead of stock's silent
+//! overwrite; a
 //! `*-config` stock neither carries nor relocates drops
 //! under the filter as stock drops it. Parent
 //! directories are stock-shaped (`%dir` 0755 root, except
@@ -103,11 +111,8 @@
 //! divergence from that silent drop, like file
 //! capabilities; an owner or lang value carrying spec
 //! syntax and a hardlink group carrying a %ghost member
-//! refuse naming the shape,
-//! and pkgconfig `.pc` files
-//! under the library directories are carried — a filter
-//! rule in the local config is generation-shaping and
-//! refuses instead of being guessed at. Anything outside
+//! refuse naming the shape, and pkgconfig `.pc` files
+//! under the library directories are carried. Anything outside
 //! the modelled core refuses at init naming it, instead of
 //! silently building without the baselibs packages stock
 //! would create. Where stock generation creates nothing —
@@ -224,37 +229,27 @@ struct Blocked {
     prefixes: Prefixes,
 }
 
-/// How stock scopes one generation-shaping line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShapingKind {
-    /// `prefix`/`extension`/`configdir`/`legacyversion`:
-    /// stock sets these unconditionally in `parse_config`,
-    /// gated only by the line's own prefixes, whatever
-    /// package section the line sits in.
-    Placement,
-    /// `targetname`: stock sets it only while the current
-    /// section matches the package or before any package
-    /// section has been seen.
-    Targetname,
-    /// A filter rule (`baselib`/`config` or a bare
-    /// `+`/`-`/`"` rule): section-scoped in stock.
-    Filter,
-}
-
-/// One generation-shaping line the modelled core does not
-/// read (a filter rule or a placement directive), with
-/// its stock scoping, the section it sits in, and the
-/// prefixes narrowing both the section and the line:
-/// inert where generation creates nothing or stock would
-/// not apply it to the generation target, a refusal where
-/// it would shape a produced package.
+/// One filter rule or placement directive, with the
+/// section it sits in, the prefixes narrowing both the
+/// section and the line, and its file order: inert where
+/// generation creates nothing or the prefixes narrow it
+/// away from the generation target, applied (or refused,
+/// outside the modelled bound) where it would shape a
+/// produced package. `kind` is the directive word
+/// (`baselib` for a bare filter rule) and `value` the raw
+/// remainder after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShapingLine {
-    kind: ShapingKind,
     section: BlockedSection,
     section_prefixes: Prefixes,
     prefixes: Prefixes,
+    kind: String,
+    value: String,
     line: String,
+    order: usize,
+    /// A regex package section precedes this line, so a
+    /// `<match1>` substitution could carry its capture.
+    regex_seen: bool,
 }
 
 /// One dependency, scriptlet, or `autoreqprov` directive,
@@ -270,6 +265,10 @@ struct Directive {
     kind: String,
     value: String,
     line: String,
+    order: usize,
+    /// A regex package section precedes this line, so a
+    /// `<match1>` substitution could carry its capture.
+    regex_seen: bool,
 }
 
 /// The parsed `baselibs.conf`: named packages, `block!`
@@ -287,9 +286,8 @@ struct BaselibsConf {
     /// when the section matches a built package (or before
     /// any package line), so the section decides relevance.
     unrecognised: Vec<(BlockedSection, String)>,
-    /// Generation-shaping lines the modelled core does not
-    /// read (filter rules and the directives in
-    /// `SHAPING_DIRECTIVES`).
+    /// Filter rules and placement directives in file
+    /// order.
     shaping: Vec<ShapingLine>,
     /// Dependency, scriptlet, and `autoreqprov` directives
     /// in file order, applied per generated package.
@@ -389,6 +387,19 @@ pub struct BaselibsPackage {
     /// the ldconfig pair merged with any local scriptlet
     /// directives, placeholders as in `dependencies`.
     pub scriptlets: Vec<String>,
+    /// Payload prefix (`prefix` directive), empty for
+    /// none.
+    pub prefix: String,
+    /// Relocated-config directory (`configdir` directive,
+    /// the stock global default when unset).
+    pub configdir: String,
+    /// Legacy version (`legacyversion` directive), empty
+    /// for the source package's version.
+    pub legacy_version: String,
+    /// Filter rules in stock phase order (every `baselib`
+    /// rule, then every `config` rule), encoded for the
+    /// generation script.
+    pub rules: Vec<String>,
 }
 
 /// Validate an internal-baselibs request: the modelled
@@ -686,79 +697,6 @@ fn conf_generation(
                         "baselibs.conf names {package} and debuginfo generation is requested; baselibs debuginfo packages are outside the modelled core; refusing"
                     )));
                 }
-                // A generation-shaping line the modelled core
-                // does not read shapes the generated package
-                // in stock under its own scoping: a placement
-                // directive (`prefix`/`extension`/
-                // `configdir`/`legacyversion`) is set
-                // unconditionally, gated only by its own
-                // prefixes, in whatever section it sits --
-                // a section narrowed away from the target or
-                // another package's section does not make it
-                // inert; `targetname` is set only before any
-                // package section or in a section matching
-                // this package (a regex section could match);
-                // a filter rule is section-scoped the same
-                // way, before any section included. A line
-                // stock would set for the generation target
-                // refuses naming the line instead of
-                // generating unshaped; one narrowed away
-                // shapes nothing and stays inert. A
-                // dependency or scriptlet directive in a
-                // regex section refuses the same way: which
-                // packages the regex matches is not modelled.
-                if let Some(target) = targets.first() {
-                    let applies = |section: &BlockedSection,
-                                   section_prefixes: &Prefixes,
-                                   prefixes: &Prefixes| {
-                        (matches!(section, BlockedSection::All | BlockedSection::Regex(_))
-                            || matches!(section, BlockedSection::Named(name) if name == package))
-                            && section_prefixes.matches(package_arch, target)
-                            && prefixes.matches(package_arch, target)
-                    };
-                    if let Some(shaping) = conf.shaping.iter().find(|shaping| match shaping.kind {
-                        ShapingKind::Placement => {
-                            shaping.prefixes.matches(package_arch, target)
-                        }
-                        ShapingKind::Targetname => {
-                            shaping.prefixes.matches(package_arch, target)
-                                && (matches!(shaping.section, BlockedSection::All)
-                                    || ((matches!(shaping.section, BlockedSection::Regex(_))
-                                        || matches!(&shaping.section, BlockedSection::Named(name) if name == package))
-                                        && shaping
-                                            .section_prefixes
-                                            .matches(package_arch, target)))
-                        }
-                        ShapingKind::Filter => applies(
-                            &shaping.section,
-                            &shaping.section_prefixes,
-                            &shaping.prefixes,
-                        ),
-                    }) {
-                        return Err(BackendError::Unsupported(format!(
-                            "baselibs.conf carries a generation-shaping line \
-                             ({:?}) for {package}; baselibs generation is not \
-                             supported for it; refusing",
-                            shaping.line
-                        )));
-                    }
-                    if let Some(directive) = conf.directives.iter().find(|directive| {
-                        matches!(directive.section, BlockedSection::Regex(_))
-                            && applies(
-                                &directive.section,
-                                &directive.section_prefixes,
-                                &directive.prefixes,
-                            )
-                    }) {
-                        return Err(BackendError::Unsupported(format!(
-                            "baselibs.conf carries a directive ({:?}) in a regex \
-                             package section that could shape {package}; regex \
-                             section matching is not modelled and baselibs \
-                             generation is not supported for it; refusing",
-                            directive.line
-                        )));
-                    }
-                }
                 for (target_arch, target_type) in targets {
                     if !target_arch
                         .chars()
@@ -774,39 +712,22 @@ fn conf_generation(
                             "baselibs.conf names {package} for target architecture {target_arch:?}; baselibs generation is not supported for it; refusing"
                         )));
                     }
-                    let suffix = match target_type {
-                        "32bit" | "64bit" => target_type,
-                        _ => {
-                            return Err(BackendError::Unsupported(format!(
-                                "baselibs.conf names {package} for target type \
-                                 {target_type:?}; baselibs generation is not \
-                                 supported for that target type; refusing"
-                            )));
-                        }
-                    };
-                    if summary
-                        .package_names()
-                        .any(|built| built == format!("{package}-{suffix}"))
-                    {
+                    if !matches!(target_type, "32bit" | "64bit") {
                         return Err(BackendError::Unsupported(format!(
-                            "baselibs.conf names {package} but the spec already builds {package}-{suffix}; refusing to overwrite it"
+                            "baselibs.conf names {package} for target type \
+                             {target_type:?}; baselibs generation is not \
+                             supported for that target type; refusing"
                         )));
                     }
-                    let generated_name = format!("{package}-{suffix}");
-                    let applicable: Vec<&Directive> = conf
-                        .directives
-                        .iter()
-                        .filter(|directive| {
-                            (matches!(directive.section, BlockedSection::All)
-                                || matches!(&directive.section, BlockedSection::Named(name) if name == package))
-                                && directive
-                                    .section_prefixes
-                                    .matches(package_arch, &(target_arch, target_type))
-                                && directive
-                                    .prefixes
-                                    .matches(package_arch, &(target_arch, target_type))
-                        })
-                        .collect();
+                    let evaluated =
+                        evaluate_shaping(conf, package, package_arch, target_arch, target_type)?;
+                    let generated_name = evaluated.generated.clone();
+                    if summary.package_names().any(|built| built == generated_name) {
+                        return Err(BackendError::Unsupported(format!(
+                            "baselibs.conf names {package} but the spec already builds {generated_name}; refusing to overwrite it"
+                        )));
+                    }
+                    let applicable: Vec<&Directive> = evaluated.directives.iter().collect();
                     let (autoreqprov, dependencies, scriptlets) = resolve_directives(
                         &applicable,
                         summary,
@@ -814,6 +735,7 @@ fn conf_generation(
                         &generated_name,
                         target_arch,
                         target_type,
+                        &evaluated.prefix,
                     )?;
                     let entry = BaselibsPackage {
                         source: (*package).to_owned(),
@@ -823,6 +745,10 @@ fn conf_generation(
                         autoreqprov,
                         dependencies,
                         scriptlets,
+                        prefix: evaluated.prefix,
+                        configdir: evaluated.configdir,
+                        legacy_version: evaluated.legacy_version,
+                        rules: evaluated.rules,
                     };
                     if !generated.contains(&entry) {
                         generated.push(entry);
@@ -838,17 +764,24 @@ fn conf_generation(
 /// after the topdir argument -- `source-rpm generated-name
 /// target-arch target-type autoreqprov dependency-count
 /// dependency-lines... scriptlet-count
-/// scriptlet-lines...`, the lines planning resolved from
-/// the local config directives -- derive the baselibs
-/// package from the built source package. Dependency and
-/// scriptlet lines carry `<version>`/`<release>`/`<evr>`
-/// placeholders the script substitutes from the built
-/// package; a line carrying `%` or a newline, an unknown
-/// dependency tag, or a malformed count refuses. Library payload paths are carried
-/// at the same paths as stock's global filter carries
-/// them, `*bin*-config` scripts relocate to
-/// `/usr/lib/baselibs-<targettype>/bin`, parent directories
-/// are `%dir` 0755 root minus filesystem-owned ones; a
+/// scriptlet-lines... prefix configdir legacy-version
+/// rule-count rule-lines...`, the lines planning resolved
+/// from the local config directives -- derive the baselibs
+/// package from the built source package. Dependency,
+/// scriptlet, and rule lines carry
+/// `<version>`/`<release>`/`<evr>` placeholders the script
+/// substitutes from the built package; a line carrying
+/// `%` or a newline, an unknown dependency tag or rule,
+/// or a malformed count refuses. Library payload paths
+/// are carried at the same paths as stock's global filter
+/// carries them (under the prefix when one is set, with
+/// local `baselib` rules adding, removing, moving, and
+/// symlinking payload and local `config` rules selecting
+/// relocated config payload in stock phase order),
+/// `*bin*-config` scripts relocate to the configdir,
+/// parent directories are `%dir` 0755 root minus
+/// filesystem-owned ones and minus the prefix and its
+/// ancestors; a
 /// `%ghost`
 /// symlink is recreated as a symlink with its recorded
 /// target (never a 0-byte regular file); carried payload
@@ -941,6 +874,34 @@ while [ $# -gt 0 ]; do
     esac
     printf '%s\n' "$1" >> "$work/scriptlets"; shift; i=$((i + 1))
   done
+  blprefix=$1; blconfigdir=$2; legacyversion=$3; nrules=$4; shift 4
+  case "$blprefix" in
+    '') ;;
+    /*) case "$blprefix" in */|*//*|*/./*|*/../*|*/.|*/..|*[!A-Za-z0-9/._+~-]*)
+      printf '%s\n' "baselibs: prefix is not modelled: $blprefix" >&2; exit 1 ;; esac ;;
+    *) printf '%s\n' "baselibs: prefix is not modelled: $blprefix" >&2; exit 1 ;;
+  esac
+  case "$blconfigdir" in
+    /*) case "$blconfigdir" in */|*//*|*/./*|*/../*|*/.|*/..|*[!A-Za-z0-9/._+~-]*)
+      printf '%s\n' "baselibs: configdir is not modelled: $blconfigdir" >&2; exit 1 ;; esac ;;
+    *) printf '%s\n' "baselibs: configdir is not modelled: $blconfigdir" >&2; exit 1 ;;
+  esac
+  case "$legacyversion" in *[!A-Za-z0-9._+~-]*)
+    printf '%s\n' "baselibs: legacyversion is not modelled: $legacyversion" >&2; exit 1 ;;
+  esac
+  case "$nrules" in ''|*[!0-9]*) printf '%s\n' "baselibs: rule count is not modelled: $nrules" >&2; exit 1 ;; esac
+  if [ "$#" -lt "$nrules" ]; then printf '%s\n' "baselibs: rule lines missing; refusing" >&2; exit 1; fi
+  : > "$work/rules.raw"
+  i=0
+  while [ "$i" -lt "$nrules" ]; do
+    case "$1" in
+      *"
+"*) printf '%s\n' "baselibs: rule line is not modelled: $1" >&2; exit 1 ;;
+      rule-baselib-add"$(printf '\t')"*|rule-baselib-remove"$(printf '\t')"*|rule-baselib-move"$(printf '\t')"*|rule-baselib-move-literal"$(printf '\t')"*|rule-baselib-symlink"$(printf '\t')"*|rule-config-add"$(printf '\t')"*|rule-config-remove"$(printf '\t')"*) ;;
+      *) printf '%s\n' "baselibs: rule line is not modelled: $1" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$1" >> "$work/rules.raw"; shift; i=$((i + 1))
+  done
   # Work dir and topdir interpolate into the generated spec
   # (unquoted in %install, as _topdir/_buildrootdir macro
   # bodies), so both must be expansion-safe -- the same
@@ -956,6 +917,30 @@ while [ $# -gt 0 ]; do
     esac
   done
   mkdir -p "$work/stage" "$work/buildroot" "$work/sources" "$topdir/RPMS/$tarch" || exit 1
+  q() { rpm -qp --queryformat "%{$1}" "$src"; }
+  name=$(q NAME) || exit 1; version=$(q VERSION) || exit 1; release=$(q RELEASE) || exit 1
+  epoch=$(q EPOCH) || exit 1
+  for tag in name version release; do
+    eval "value=\$$tag"
+    case "$value" in ''|"(none)"|*"
+"*) printf '%s\n' "baselibs: source package carries no $tag; refusing" >&2; exit 1 ;; esac
+  done
+  case "$epoch" in ''|"(none)") epoch= ;; *[!0-9]*) printf '%s\n' "baselibs: epoch is not modelled: $epoch" >&2; exit 1 ;; esac
+  if [ -n "$epoch" ]; then evr="$epoch:$version-$release"; else evr="$version-$release"; fi
+  # Placeholder substitution with a separator delimiter no
+  # modelled line carries, so a boolean dependency or a
+  # rule alternation cannot break the substitution.
+  fs=$(printf '\037')
+  sed_repl() { printf '%s' "$1" | sed "s/[&\\$fs]/\\&/g"; }
+  evr_esc=$(sed_repl "$evr") || exit 1
+  version_esc=$(sed_repl "$version") || exit 1
+  release_esc=$(sed_repl "$release") || exit 1
+  subst_placeholders() {
+    sed "s$fs<evr>$fs$evr_esc${fs}g; s$fs<version>$fs$version_esc${fs}g; s$fs<release>$fs$release_esc${fs}g" "$1"
+  }
+  subst_placeholders "$work/rules.raw" > "$work/rules" || exit 1
+  awk -F'\t' '$1 ~ /^rule-baselib-/' "$work/rules" > "$work/rules-baselib" || exit 1
+  awk -F'\t' '$1 ~ /^rule-config-/' "$work/rules" > "$work/rules-config" || exit 1
   rpm -qp --queryformat '[%{FILENAMES}|%{FILEMODES}|%{FILELINKTOS}|%{FILEFLAGS}|%{FILEUSERNAME}|%{FILEGROUPNAME}|%{FILEVERIFYFLAGS}\n]' "$src" > "$work/files" || exit 1
   rpm -qp --queryformat '[%{FILEMODES}\n]' "$src" > "$work/modes" || exit 1
   # File capabilities join to the file records by position
@@ -1024,31 +1009,38 @@ while [ $# -gt 0 ]; do
   # checked archive first, then extract it checked.
   rpm2cpio "$src" > "$work/payload.cpio" || exit 1
   (cd "$work/stage" && cpio -idm --quiet < "$work/payload.cpio") || exit 1
-  : > "$work/kept"; : > "$work/configs"
-  while IFS='|' read -r path mode link flags user group verify caps lang inode device; do
-    if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
-      continue
+  # Selection in stock phase order over every payload
+  # record (directories included, as stock's rules match
+  # them): the global baselib filter, local baselib
+  # rules, the global config relocation, local config
+  # rules. A record carries its destination and kind
+  # (plain, move, config) plus the pre-config destination
+  # a config removal restores.
+  matches() {
+    if printf '%s\n' "$1" | grep -Eq -- "$2"; then return 0; fi
+    rc=$?
+    if [ "$rc" -gt 1 ]; then
+      printf '%s\n' "baselibs: filter rule is not modelled: $2; refusing" >&2; exit 1
     fi
-    # Stock global config rule: a *bin*-config script
-    # (kde-config excluded, ghosts excluded) relocates to
-    # /usr/lib/baselibs-<targettype>/bin, whatever tree it
-    # sits in; dropping it loses the -devel helper the
-    # generated package exists to carry.
-    case "$path" in
-      */kde-config) ;;
-      *bin*-config)
-        if [ $((flags & 64)) -eq 0 ]; then
-          dest="/usr/lib/baselibs-$ttype/bin/${path##*/}"
-          printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" >> "$work/configs"
-          continue
-        fi ;;
+    return 1
+  }
+  canonical_dest() {
+    case "$1" in
+      /*) ;;
+      *) printf '%s\n' "baselibs: generated path is not modelled: $1; refusing" >&2; exit 1 ;;
     esac
-    # Stock global filter carries library payload under any
-    # lib/lib64/libilp32 directory, not only the top library
-    # directories: 32bit then drops every lib64 path, 64bit
-    # drops the lib/libilp32 library files at the top trees
-    # (/usr/lib/demo/libdemo.so carries, /usr/lib/libdemo.so
-    # does not).
+    case "$1" in
+      /|*/|*//*|*/./*|*/../*|*/.|*/..|*[!A-Za-z0-9/._+~-]*)
+        printf '%s\n' "baselibs: generated path is not modelled: $1; refusing" >&2; exit 1 ;;
+    esac
+  }
+  awk '{ print $0 "||||" }' "$work/files" > "$work/records" || exit 1
+  : > "$work/symlinks"
+  # Global baselib filter: library payload under any
+  # lib/lib64/libilp32 directory, minus the target type's
+  # exclusion, at the same paths under the prefix.
+  : > "$work/records.new"
+  while IFS='|' read -r path mode link flags user group verify caps lang inode device dest kind predest prekind; do
     carry=0
     case "$path" in */lib/*|*/libilp32/*|*/lib64/*) carry=1 ;; esac
     if [ "$ttype" = 32bit ]; then
@@ -1056,17 +1048,111 @@ while [ $# -gt 0 ]; do
     else
       case "$path" in /lib/lib*|/usr/lib/lib*|/libilp32/lib*|/usr/libilp32/lib*) carry=0 ;; esac
     fi
-    if [ "$carry" -eq 0 ]; then continue; fi
-    # A *-config stock neither carries nor relocates
-    # (kde-config, a ghost, a non-bin config) drops under
-    # the extension filter as stock drops it.
-    case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$path" >> "$work/kept"
-  done < "$work/files"
-  if [ ! -s "$work/kept" ] && [ ! -s "$work/configs" ]; then
+    if [ "$carry" -eq 1 ]; then
+      case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) carry=0 ;; esac
+    fi
+    if [ "$carry" -eq 1 ]; then dest="$blprefix$path"; kind=plain; fi
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" "$kind" "$predest" "$prekind" >> "$work/records.new"
+  done < "$work/records"
+  mv "$work/records.new" "$work/records" || exit 1
+  # Local baselib rules.
+  while IFS="$(printf '\t')" read -r rkind rvalue rdest; do
+    case "$rkind" in
+      rule-baselib-symlink)
+        canonical_dest "$rvalue"
+        awk -F'|' -v linkpath="$rvalue" '$1 != linkpath' "$work/symlinks" > "$work/symlinks.new" || exit 1
+        mv "$work/symlinks.new" "$work/symlinks" || exit 1
+        printf '%s|%s\n' "$rvalue" "$rdest" >> "$work/symlinks"
+        continue ;;
+    esac
+    : > "$work/records.new"
+    while IFS='|' read -r path mode link flags user group verify caps lang inode device dest kind predest prekind; do
+      case "$rkind" in
+        rule-baselib-add)
+          if matches "$path" "$rvalue"; then dest="$blprefix$path"; kind=plain; predest=; prekind=; fi ;;
+        rule-baselib-remove)
+          if [ -n "$dest" ] && matches "$path" "$rvalue"; then dest=; kind=; predest=; prekind=; fi ;;
+        rule-baselib-move)
+          if matches "$path" "$rvalue"; then
+            delim=
+            for candidate in '|' '#' '@' '%' '^' '~' '!'; do
+              case "$rvalue$rdest" in *"$candidate"*) ;; *) delim=$candidate; break ;; esac
+            done
+            if [ -z "$delim" ]; then
+              printf '%s\n' "baselibs: move rule is not modelled: $rvalue; refusing" >&2; exit 1
+            fi
+            dest=$(printf '%s\n' "$path" | sed -E "s$delim$rvalue$delim$rdest$delim") || exit 1
+            canonical_dest "$dest"
+            kind=move; predest=; prekind=
+          fi ;;
+        rule-baselib-move-literal)
+          if [ "$path" = "$rvalue" ]; then dest=$rdest; kind=move; predest=; prekind=; fi ;;
+        *) printf '%s\n' "baselibs: rule line is not modelled: $rkind; refusing" >&2; exit 1 ;;
+      esac
+      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" "$kind" "$predest" "$prekind" >> "$work/records.new"
+    done < "$work/records"
+    mv "$work/records.new" "$work/records" || exit 1
+  done < "$work/rules-baselib"
+  # Global config relocation: a *bin*-config script
+  # (kde-config excluded, ghosts excluded) relocates to
+  # the configdir, whatever tree it sits in. A directory
+  # matching a config rule and payload both moved and
+  # config-relocated refuse instead of stock's silent
+  # overwrite or failed move.
+  : > "$work/records.new"
+  while IFS='|' read -r path mode link flags user group verify caps lang inode device dest kind predest prekind; do
+    case "$path" in
+      */kde-config) ;;
+      *bin*-config)
+        if [ $((flags & 64)) -eq 0 ]; then
+          if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
+            printf '%s\n' "baselibs: config rule matches a directory: $path; refusing" >&2; exit 1
+          fi
+          if [ "$kind" = move ]; then
+            printf '%s\n' "baselibs: payload both moved and config-relocated: $path; refusing" >&2; exit 1
+          fi
+          predest=$dest; prekind=$kind
+          dest="$blconfigdir/${path##*/}"; kind=config
+        fi ;;
+    esac
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" "$kind" "$predest" "$prekind" >> "$work/records.new"
+  done < "$work/records"
+  mv "$work/records.new" "$work/records" || exit 1
+  # Local config rules.
+  while IFS="$(printf '\t')" read -r rkind rvalue rdest; do
+    : > "$work/records.new"
+    while IFS='|' read -r path mode link flags user group verify caps lang inode device dest kind predest prekind; do
+      case "$rkind" in
+        rule-config-add)
+          if [ $((flags & 64)) -eq 0 ] && matches "$path" "$rvalue"; then
+            if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
+              printf '%s\n' "baselibs: config rule matches a directory: $path; refusing" >&2; exit 1
+            fi
+            if [ "$kind" = move ]; then
+              printf '%s\n' "baselibs: payload both moved and config-relocated: $path; refusing" >&2; exit 1
+            fi
+            if [ "$kind" != config ]; then
+              predest=$dest; prekind=$kind
+              dest="$blconfigdir/${path##*/}"; kind=config
+            fi
+          fi ;;
+        rule-config-remove)
+          if [ "$kind" = config ] && matches "$path" "$rvalue"; then
+            dest=$predest; kind=$prekind; predest=; prekind=
+          fi ;;
+        *) printf '%s\n' "baselibs: rule line is not modelled: $rkind; refusing" >&2; exit 1 ;;
+      esac
+      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" "$kind" "$predest" "$prekind" >> "$work/records.new"
+    done < "$work/records"
+    mv "$work/records.new" "$work/records" || exit 1
+  done < "$work/rules-config"
+  awk -F'|' '$12 != ""' "$work/records" > "$work/all" || exit 1
+  while IFS='|' read -r linkpath target; do
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$linkpath" 41471 "$target" 0 root root 4294967295 "" "" 0 0 "$linkpath" symlink "" "" >> "$work/all"
+  done < "$work/symlinks"
+  if [ ! -s "$work/all" ]; then
     printf '%s\n' "baselibs: no library payload in $src; refusing" >&2; exit 1
   fi
-  cat "$work/kept" "$work/configs" > "$work/all"
   # Two payloads landing on one generated path (relocated
   # scripts sharing a basename, as stock silently
   # overwrites) refuse naming the path.
@@ -1075,7 +1161,7 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "baselibs: generated path collision: $dup; refusing" >&2; exit 1
   fi
   : > "$work/files.list"; : > "$work/dests"; : > "$work/hardlinks"
-  while IFS='|' read -r path mode link flags user group verify caps lang inode device dest; do
+  while IFS='|' read -r path mode link flags user group verify caps lang inode device dest kind predest prekind; do
     case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $path" >&2; exit 1 ;; esac
     case "$dest" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $dest" >&2; exit 1 ;; esac
     case "$link" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: link target is not modelled: $path" >&2; exit 1 ;; esac
@@ -1155,9 +1241,24 @@ while [ $# -gt 0 ]; do
     fi
     if [ -n "$caps" ]; then directives="${directives}%caps($caps) "; fi
     if [ -n "$lang" ]; then directives="${directives}%lang($lang) "; fi
-    perm=$(printf '%o' $((mode & 4095)))
+    if [ "$mode" -ge 40960 ]; then perm=-; else perm=$(printf '%o' $((mode & 4095))); fi
     destfile="$work/buildroot$dest"
     mkdir -p "$(dirname "$destfile")" || exit 1
+    if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
+      if [ $((flags & 64)) -ne 0 ] || [ -n "$link" ]; then
+        printf '%s\n' "baselibs: ghost directory payload is not modelled: $path; refusing" >&2; exit 1
+      fi
+      mkdir -p "$destfile" || exit 1; chmod "$perm" "$destfile" || exit 1
+      printf '%s\n' "${directives}%dir %attr($perm,$user,$group) $dest" >> "$work/files.list"
+      printf '%s|%s\n' "$dest" "$mode" >> "$work/dests"
+      continue
+    fi
+    if [ "$kind" = symlink ]; then
+      ln -s -- "$link" "$destfile" || exit 1
+      printf '%s\n' "%attr(-,root,root) $dest" >> "$work/files.list"
+      printf '%s|%s\n' "$dest" "$mode" >> "$work/dests"
+      continue
+    fi
     # Hardlinked payload stays one hardlink group, as
     # stock preserves it through cpio extraction: a
     # carried regular file whose inode/device pair an
@@ -1191,27 +1292,32 @@ while [ $# -gt 0 ]; do
       cp -a "$work/stage$path" "$destfile" || exit 1
     fi
     printf '%s\n' "${directives}%attr($perm,$user,$group) $dest" >> "$work/files.list"
-    printf '%s\n' "$dest" >> "$work/dests"
+    printf '%s|%s\n' "$dest" "$mode" >> "$work/dests"
   done < "$work/all"
   # Parent directories as stock shapes them: every parent
   # of a generated path, %dir 0755 root, except directories
-  # the root filesystem package owns. Without a filesystem
+  # the root filesystem package owns and the payload
+  # prefix with its ancestors. Without a filesystem
   # package to judge by, parents stay owned rather than
-  # silently unowned.
+  # silently unowned. An explicit carried directory owns
+  # itself; a file destination as a parent refuses.
   rpm -ql filesystem > "$work/filesystem" 2>/dev/null || : > "$work/filesystem"
-  awk '{ p = $0; while (sub(/\/[^\/]+$/, "", p)) { if (p == "") p = "/"; print p; if (p == "/") break } }' "$work/dests" | sort -u > "$work/parents"
+  awk -F'|' '{ p = $1; while (sub(/\/[^\/]+$/, "", p)) { if (p == "") p = "/"; print p; if (p == "/") break } }' "$work/dests" | sort -u > "$work/parents"
   while read -r dir; do
     if [ "$dir" = / ]; then continue; fi
+    if [ -n "$blprefix" ]; then
+      case "$blprefix" in "$dir"|"$dir"/*) continue ;; esac
+    fi
     if grep -Fxq -- "$dir" "$work/filesystem"; then continue; fi
-    if grep -Fxq -- "$dir" "$work/dests"; then
+    destmode=$(awk -F'|' -v d="$dir" '$1 == d { print $2; exit }' "$work/dests") || exit 1
+    if [ -n "$destmode" ]; then
+      if [ "$destmode" -ge 16384 ] && [ "$destmode" -lt 24576 ]; then continue; fi
       printf '%s\n' "baselibs: generated path collision: $dir; refusing" >&2; exit 1
     fi
     mkdir -p "$work/buildroot$dir" || exit 1; chmod 755 "$work/buildroot$dir" || exit 1
     printf '%s\n' "%dir %attr(755,root,root) $dir" >> "$work/files.list"
   done < "$work/parents"
-  q() { rpm -qp --queryformat "%{$1}" "$src"; }
-  name=$(q NAME) || exit 1; version=$(q VERSION) || exit 1; release=$(q RELEASE) || exit 1
-  epoch=$(q EPOCH) || exit 1; license=$(q LICENSE) || exit 1; summary=$(q SUMMARY) || exit 1
+  license=$(q LICENSE) || exit 1; summary=$(q SUMMARY) || exit 1
   group=$(q GROUP) || exit 1; url=$(q URL) || exit 1; sourcerpm=$(q SOURCERPM) || exit 1
   distribution=$(q DISTRIBUTION) || exit 1; vendor=$(q VENDOR) || exit 1
   packager=$(q PACKAGER) || exit 1; disturl=$(q DISTURL) || exit 1
@@ -1331,6 +1437,8 @@ while [ $# -gt 0 ]; do
   # round-trips instead of shifting a day east of UTC as
   # stock's localtime rendering does.
   fs=$(printf '\036'); rs=$(printf '\037')
+  # (fs here is the changelog field separator; the
+  # placeholder delimiter above is restored below.)
   LC_ALL=C TZ=UTC rpm -qp --queryformat "[%{CHANGELOGTIME:date}$fs%{CHANGELOGNAME}$fs%{CHANGELOGTEXT}$rs]" "$src" > "$work/changelog.raw" || exit 1
   rpm -qp --queryformat '[%{CHANGELOGTIME}\n]' "$src" > "$work/changelog.times" || exit 1
   expected=$(awk 'END { print NR + 0 }' "$work/changelog.times") || exit 1
@@ -1377,15 +1485,25 @@ while [ $# -gt 0 ]; do
   packager=$(esc "$packager") || exit 1
   disturl=$(esc "$disturl") || exit 1
   prefixes=$(esc "$prefixes") || exit 1
-  # Directive placeholders substitute from the built
-  # package's exact EVR; the replacement text is escaped
-  # for sed so a version character cannot rewrite the
-  # substitution.
-  if [ -n "$epoch" ]; then evr="$epoch:$version-$release"; else evr="$version-$release"; fi
-  sed_repl() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
-  evr_esc=$(sed_repl "$evr") || exit 1
-  version_esc=$(sed_repl "$version") || exit 1
-  release_esc=$(sed_repl "$release") || exit 1
+  # A legacy version replaces the generated version and
+  # stamps the release from the source build time, as
+  # stock does; the stamp renders under UTC, like the
+  # changelog dates, where stock's localtime rendering
+  # shifts it east of UTC.
+  genversion=$version; genrelease=$release
+  if [ -n "$legacyversion" ]; then
+    genversion=$legacyversion
+    buildtime=$(LC_ALL=C TZ=UTC rpm -qp --queryformat '%{BUILDTIME:date}' "$src") || exit 1
+    genrelease=$(printf '%s\n' "$buildtime" | awk '
+      BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", names, " ");
+              for (i in names) months[names[i]] = i }
+      NF == 5 && $2 in months && $3 ~ /^[0-9][0-9]?$/ &&
+      $4 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ && $5 ~ /^[0-9][0-9][0-9][0-9]$/ {
+        split($4, t, ":"); printf "%04d%02d%02d%02d%02d", $5, months[$2], $3, t[1], t[2]; ok = 1 }
+      END { exit !ok }') || exit 1
+    case "$genrelease" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+      *) printf '%s\n' "baselibs: build time is not modelled: $buildtime; refusing" >&2; exit 1 ;; esac
+  fi
   {
     printf '%s\n' "Name: $srcname"
     printf '%s\n' "Version: $srcversion"
@@ -1398,8 +1516,8 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "%description"
     printf '%s\n' "Unneeded main package. Ignore."
     printf '%s\n' "%package -n $gen"
-    printf '%s\n' "Version: $version"
-    printf '%s\n' "Release: $release"
+    printf '%s\n' "Version: $genversion"
+    printf '%s\n' "Release: $genrelease"
     if [ -n "$epoch" ]; then printf '%s\n' "Epoch: $epoch"; fi
     printf '%s\n' "Summary: $summary"
     printf '%s\n' "License: $license"
@@ -1411,13 +1529,16 @@ while [ $# -gt 0 ]; do
     if [ -n "$icon_ext" ]; then printf '%s\n' "Icon: baselibs-icon.$icon_ext"; fi
     if [ -n "$prefixes" ]; then printf '%s\n' "Prefixes: $prefixes"; fi
     printf '%s\n' "Autoreqprov: $autoreqprov"
-    if [ -n "$epoch" ]; then printf '%s\n' "Provides: $gen = $epoch:$version-$release"; else printf '%s\n' "Provides: $gen = $version-$release"; fi
-    sed "s|<evr>|$evr_esc|g; s|<version>|$version_esc|g; s|<release>|$release_esc|g" "$work/deps"
+    if [ -n "$epoch" ]; then printf '%s\n' "Provides: $gen = $epoch:$genversion-$genrelease"; else printf '%s\n' "Provides: $gen = $genversion-$genrelease"; fi
+    subst_placeholders "$work/deps"
     printf '%s\n' "%description -n $gen"
+    if [ -n "$legacyversion" ]; then
+      printf '%s\n\n' "This rpm was re-packaged from $name-$version-$release"
+    fi
     sed 's/%/%%/g' "$work/description"; printf '\n'
     printf '%s\n' "%install"
     printf '%s\n' "mkdir -p %{buildroot} && cp -a $work/buildroot/. %{buildroot}/"
-    sed "s|<evr>|$evr_esc|g; s|<version>|$version_esc|g; s|<release>|$release_esc|g" "$work/scriptlets"
+    subst_placeholders "$work/scriptlets"
     printf '%s\n' "%files -n $gen -f $work/files.list"
     cat "$work/changelog.spec"
   } > "$work/gen.spec"
@@ -1631,14 +1752,622 @@ fn recipe_dir_relative(sources: &Path, parent: &Path) -> Result<PathBuf, Backend
         .map_err(|_| outside())
 }
 
+/// The shaping evaluation for one generated package: the
+/// generated name, placement state, encoded filter rules,
+/// and dependency/scriptlet directives with planning-known
+/// substitutions applied.
+struct EvaluatedShaping {
+    generated: String,
+    prefix: String,
+    configdir: String,
+    legacy_version: String,
+    rules: Vec<String>,
+    directives: Vec<Directive>,
+}
+
+/// Evaluate the shaping lines for `package` generating for
+/// one target as stock `mkbaselibs` evaluates the local
+/// config after the global one: placement directives set
+/// state wherever they sit, `targetname` applies before
+/// any package section or in the matching section, filter
+/// lines apply only in the matching section, and
+/// dependency, scriptlet, and `autoreqprov` lines apply
+/// in the matching section or before any section (the
+/// pre-section carry is a deliberate divergence from
+/// stock's silent drop). A shaping line in a regex
+/// package section
+/// that could apply refuses, as regex matching is not
+/// modelled. A line outside the modelled bound refuses
+/// naming it.
+fn evaluate_shaping(
+    conf: &BaselibsConf,
+    package: &str,
+    arch: &str,
+    target_arch: &str,
+    target_type: &str,
+) -> Result<EvaluatedShaping, BackendError> {
+    let refuse = |line: &str| {
+        BackendError::Unsupported(format!(
+            "baselibs.conf carries a generation-shaping line ({line:?}) for {package}; baselibs generation is not supported for it; refusing"
+        ))
+    };
+    // Stock global config state the local config starts
+    // from: no prefix, the target type's extension, the
+    // baselibs bin configdir, `<name>-<targettype>`.
+    let mut prefix = String::new();
+    let mut extension = if target_type == "32bit" { "32" } else { "64" }.to_owned();
+    let mut configdir = format!("/usr/lib/baselibs-{target_type}/bin");
+    let mut targetname = format!("{package}-{target_type}");
+    let mut legacy_version = String::new();
+    let mut baselib_rules: Vec<String> = Vec::new();
+    let mut config_rules: Vec<String> = Vec::new();
+    let mut directives: Vec<Directive> = Vec::new();
+    enum Event<'a> {
+        Directive(&'a Directive),
+        Shaping(&'a ShapingLine),
+    }
+    let mut events: Vec<(usize, Event<'_>)> = conf
+        .directives
+        .iter()
+        .map(|directive| (directive.order, Event::Directive(directive)))
+        .chain(
+            conf.shaping
+                .iter()
+                .map(|shaping| (shaping.order, Event::Shaping(shaping))),
+        )
+        .collect();
+    events.sort_by_key(|(order, _)| *order);
+    let substitute = |value: &str,
+                      regex_seen: bool,
+                      line: &str,
+                      prefix: &str,
+                      extension: &str,
+                      configdir: &str|
+     -> Result<String, BackendError> {
+        if value.contains("<match1>") && regex_seen {
+            return Err(refuse(line));
+        }
+        Ok(value
+            .replace("<targettype>", target_type)
+            .replace("<targetarch>", target_arch)
+            .replace("<name>", package)
+            .replace("<prefix>", prefix)
+            .replace("<extension>", extension)
+            .replace("<configdir>", configdir)
+            .replace("<match1>", ""))
+    };
+    for (_, event) in events {
+        match event {
+            Event::Directive(directive) => {
+                if !directive
+                    .section_prefixes
+                    .matches(arch, &(target_arch, target_type))
+                    || !directive
+                        .prefixes
+                        .matches(arch, &(target_arch, target_type))
+                {
+                    continue;
+                }
+                match &directive.section {
+                    BlockedSection::All => {}
+                    BlockedSection::Named(name) if name == package => {}
+                    BlockedSection::Regex(_) => return Err(refuse(&directive.line)),
+                    _ => continue,
+                }
+                let mut directive = directive.clone();
+                directive.value = substitute(
+                    &directive.value,
+                    directive.regex_seen,
+                    &directive.line,
+                    &prefix,
+                    &extension,
+                    &configdir,
+                )?;
+                directives.push(directive);
+            }
+            Event::Shaping(shaping) => {
+                if !shaping.prefixes.matches(arch, &(target_arch, target_type)) {
+                    continue;
+                }
+                let placement = matches!(
+                    shaping.kind.as_str(),
+                    "prefix" | "extension" | "configdir" | "legacyversion"
+                );
+                if !placement
+                    && !shaping
+                        .section_prefixes
+                        .matches(arch, &(target_arch, target_type))
+                {
+                    continue;
+                }
+                let applies = if placement {
+                    true
+                } else if shaping.kind == "targetname" {
+                    match &shaping.section {
+                        BlockedSection::All => true,
+                        BlockedSection::Named(name) => name == package,
+                        BlockedSection::Regex(_) => {
+                            return Err(refuse(&shaping.line));
+                        }
+                        BlockedSection::Inert => false,
+                    }
+                } else {
+                    match &shaping.section {
+                        BlockedSection::Named(name) => name == package,
+                        BlockedSection::Regex(_) => {
+                            return Err(refuse(&shaping.line));
+                        }
+                        BlockedSection::All | BlockedSection::Inert => false,
+                    }
+                };
+                if !applies {
+                    continue;
+                }
+                let value = substitute(
+                    &shaping.value,
+                    shaping.regex_seen,
+                    &shaping.line,
+                    &prefix,
+                    &extension,
+                    &configdir,
+                )?;
+                let value = value.trim();
+                match shaping.kind.as_str() {
+                    "prefix" => {
+                        if !is_canonical_absolute_path(value) {
+                            return Err(refuse(&shaping.line));
+                        }
+                        prefix = value.to_owned();
+                    }
+                    "extension" => {
+                        if value.is_empty()
+                            || !value.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.')
+                            })
+                        {
+                            return Err(refuse(&shaping.line));
+                        }
+                        extension = value.to_owned();
+                    }
+                    "configdir" => {
+                        if !is_canonical_absolute_path(value) {
+                            return Err(refuse(&shaping.line));
+                        }
+                        configdir = value.to_owned();
+                    }
+                    "legacyversion" => {
+                        if value.is_empty()
+                            || !value.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~')
+                            })
+                        {
+                            return Err(refuse(&shaping.line));
+                        }
+                        legacy_version = value.to_owned();
+                    }
+                    "targetname" => {
+                        if !value
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                            || !value.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.')
+                            })
+                        {
+                            return Err(refuse(&shaping.line));
+                        }
+                        targetname = value.to_owned();
+                    }
+                    "baselib" => baselib_rules.push(encode_baselib_rule(value, &shaping.line)?),
+                    "config" => config_rules.push(encode_config_rule(value, &shaping.line)?),
+                    _ => return Err(refuse(&shaping.line)),
+                }
+            }
+        }
+    }
+    // Stock phase order: every baselib rule applies before
+    // every config rule, whatever the config interleaving.
+    let mut rules = baselib_rules;
+    rules.extend(config_rules);
+    Ok(EvaluatedShaping {
+        generated: targetname,
+        prefix,
+        configdir,
+        legacy_version,
+        rules,
+        directives,
+    })
+}
+
+/// The inner text of a `"..."` quoted directive value, or
+/// `None` for any other shape: stock dies on an unquoted
+/// dependency or scriptlet rule.
+fn unquote(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.contains('"') {
+        return None;
+    }
+    Some(inner)
+}
+
+/// An absolute, canonical, spec-safe path: no empty, dot,
+/// or parent component, no trailing slash, and only the
+/// characters a generated spec path carries unquoted.
+fn is_canonical_absolute_path(value: &str) -> bool {
+    value.len() > 1
+        && value.starts_with('/')
+        && !value.ends_with('/')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '~' | '-'))
+        && value
+            .split('/')
+            .skip(1)
+            .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+/// One `baselib` filter rule encoded for the generation
+/// script, or a refusal naming the line: `+regex`,
+/// `-regex`, a move rule (`+regex -> dest` with capture
+/// substitution, or `+path -> dest` literal), and a quoted
+/// symlink rule (`"linkpath -> target"`).
+fn encode_baselib_rule(value: &str, line: &str) -> Result<String, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(format!(
+            "baselibs.conf carries a generation-shaping line ({line:?}); baselibs generation is not supported for it; refusing"
+        ))
+    };
+    if value.contains('\t') {
+        return Err(refuse());
+    }
+    if let Some(rule) = value.strip_prefix('+') {
+        if let Some((source, dest)) = rule.split_once("->") {
+            let (source, dest) = (source.trim_end(), dest.trim_start());
+            if dest
+                .chars()
+                .zip(dest.chars().skip(1))
+                .any(|(c, next)| c == '$' && ('1'..='9').contains(&next))
+            {
+                // Capture substitution: the regex must be
+                // anchored, so the script's `sed` replacement
+                // covers the whole path exactly as stock's
+                // match does, and every `$n` names a capture.
+                if !source.starts_with('^') || !source.ends_with('$') {
+                    return Err(refuse());
+                }
+                let translated = translate_regex(source, line)?;
+                let mut sed_dest = String::new();
+                let mut chars = dest.chars();
+                while let Some(c) = chars.next() {
+                    if c == '$' {
+                        let Some(digit) = chars.next().filter(|d| ('1'..='9').contains(d)) else {
+                            return Err(refuse());
+                        };
+                        let capture = digit as usize - '0' as usize;
+                        let Some(group) = translated
+                            .capture_map
+                            .get(capture - 1)
+                            .filter(|group| **group <= 9)
+                        else {
+                            return Err(refuse());
+                        };
+                        sed_dest.push('\\');
+                        sed_dest.push_str(&group.to_string());
+                    } else {
+                        sed_dest.push(c);
+                    }
+                }
+                if !is_canonical_absolute_path(
+                    &dest.replace(|c: char| c == '$' || c.is_ascii_digit(), "x"),
+                ) {
+                    return Err(refuse());
+                }
+                return Ok(format!("rule-baselib-move\t{}\t{sed_dest}", translated.ere));
+            }
+            if !is_canonical_absolute_path(source) || !is_canonical_absolute_path(dest) {
+                return Err(refuse());
+            }
+            return Ok(format!("rule-baselib-move-literal\t{source}\t{dest}"));
+        }
+        let translated = translate_regex(rule, line)?;
+        return Ok(format!("rule-baselib-add\t{}", translated.ere));
+    }
+    if let Some(rule) = value.strip_prefix('-') {
+        let translated = translate_regex(rule, line)?;
+        return Ok(format!("rule-baselib-remove\t{}", translated.ere));
+    }
+    if let Some(inner) = unquote(value) {
+        let Some((linkpath, target)) = inner.split_once("->") else {
+            return Err(refuse());
+        };
+        let (linkpath, target) = (linkpath.trim_end(), target.trim_start());
+        if !is_canonical_absolute_path(linkpath)
+            || target.is_empty()
+            || target.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '%' | '|' | '*' | '?' | '[' | ']' | '{' | '}' | '\\')
+            })
+        {
+            return Err(refuse());
+        }
+        return Ok(format!("rule-baselib-symlink\t{linkpath}\t{target}"));
+    }
+    Err(refuse())
+}
+
+/// One `config` filter rule encoded for the generation
+/// script: `+regex` selects relocated config payload,
+/// `-regex` deselects it; any other shape is the bad
+/// config rule stock dies on.
+fn encode_config_rule(value: &str, line: &str) -> Result<String, BackendError> {
+    if value.contains('\t') {
+        return Err(BackendError::Unsupported(format!(
+            "baselibs.conf carries a generation-shaping line ({line:?}); baselibs generation is not supported for it; refusing"
+        )));
+    }
+    if let Some(rule) = value.strip_prefix('+') {
+        let translated = translate_regex(rule, line)?;
+        return Ok(format!("rule-config-add\t{}", translated.ere));
+    }
+    if let Some(rule) = value.strip_prefix('-') {
+        let translated = translate_regex(rule, line)?;
+        return Ok(format!("rule-config-remove\t{}", translated.ere));
+    }
+    Err(BackendError::Unsupported(format!(
+        "baselibs.conf carries a generation-shaping line ({line:?}); baselibs generation is not supported for it; refusing"
+    )))
+}
+
+/// A stock regex translated to the ERE the generation
+/// script's `grep`/`sed` judge, with the capture map from
+/// stock capture numbers to ERE group numbers (a
+/// non-capturing group still captures in ERE).
+struct TranslatedRegex {
+    ere: String,
+    capture_map: Vec<usize>,
+}
+
+/// Translate a `baselibs.conf` regex to ERE, fail-closed:
+/// literals, `.`, anchors at the pattern edges, character
+/// classes, capturing and non-capturing groups,
+/// alternation, greedy quantifiers, and the `\d`/`\w`/`\s`
+/// classes (and negations) are modelled; lookaround,
+/// backreferences, non-greedy or possessive quantifiers,
+/// and every other escape refuse naming the line instead
+/// of being judged by a different regex dialect silently.
+fn translate_regex(pattern: &str, line: &str) -> Result<TranslatedRegex, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(format!(
+            "baselibs.conf carries a regex outside the modelled bound ({line:?}); baselibs generation is not supported for it; refusing"
+        ))
+    };
+    if pattern.is_empty() || pattern.len() > 512 {
+        return Err(refuse());
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut ere = String::new();
+    let mut capture_map: Vec<usize> = Vec::new();
+    let mut groups = 0usize;
+    let mut depth = 0usize;
+    // What the previous token was, for quantifier and
+    // alternation shape: 0 start/open/alternation, 1 atom,
+    // 2 quantifier, 3 anchor.
+    let mut prev = 0u8;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                let Some(&next) = chars.get(i + 1) else {
+                    return Err(refuse());
+                };
+                match next {
+                    'd' => ere.push_str("[0-9]"),
+                    'D' => ere.push_str("[^0-9]"),
+                    'w' => ere.push_str("[A-Za-z0-9_]"),
+                    'W' => ere.push_str("[^A-Za-z0-9_]"),
+                    's' => ere.push_str("[ \t]"),
+                    'S' => ere.push_str("[^ \t]"),
+                    '+' | '?' | '(' | ')' | '|' | '{' | '}' | '*' | '$' | '.' => {
+                        ere.push_str(&format!("[{next}]"));
+                    }
+                    '[' => ere.push_str("[[]"),
+                    ']' => ere.push_str("[]]"),
+                    '^' => ere.push_str("[\\^]"),
+                    '\\' => ere.push_str("[\\\\]"),
+                    c if c.is_ascii_punctuation() => ere.push(c),
+                    _ => return Err(refuse()),
+                }
+                prev = 1;
+                i += 2;
+            }
+            '[' => {
+                // Character class, carried verbatim: stock
+                // and ERE classes agree on ranges, negation,
+                // a leading `]` literal, and POSIX classes;
+                // a backslash inside one does not, and
+                // refuses.
+                let start = i;
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    i += 1;
+                }
+                let mut closed = false;
+                while i < chars.len() {
+                    match chars[i] {
+                        '\\' => return Err(refuse()),
+                        ']' => {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        '[' if chars.get(i + 1) == Some(&':') => {
+                            let rest: String = chars[i..].iter().collect();
+                            let Some(end) = rest.find(":]") else {
+                                return Err(refuse());
+                            };
+                            let name = &rest[2..end];
+                            if !matches!(
+                                name,
+                                "alnum"
+                                    | "alpha"
+                                    | "blank"
+                                    | "cntrl"
+                                    | "digit"
+                                    | "graph"
+                                    | "lower"
+                                    | "print"
+                                    | "punct"
+                                    | "space"
+                                    | "upper"
+                                    | "xdigit"
+                            ) {
+                                return Err(refuse());
+                            }
+                            i += end + 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed || i - start <= 2 {
+                    return Err(refuse());
+                }
+                ere.extend(&chars[start..i]);
+                prev = 1;
+            }
+            '(' => {
+                if chars.get(i + 1) == Some(&'?') {
+                    if chars.get(i + 2) != Some(&':') {
+                        return Err(refuse());
+                    }
+                    i += 3;
+                } else {
+                    capture_map.push(groups + 1);
+                    i += 1;
+                }
+                groups += 1;
+                depth += 1;
+                ere.push('(');
+                prev = 0;
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(refuse());
+                }
+                depth -= 1;
+                ere.push(')');
+                prev = 1;
+                i += 1;
+            }
+            '|' => {
+                if prev == 0 {
+                    return Err(refuse());
+                }
+                ere.push('|');
+                prev = 0;
+                i += 1;
+            }
+            '*' | '+' | '?' => {
+                if prev != 1 {
+                    return Err(refuse());
+                }
+                if matches!(chars.get(i + 1), Some('?' | '+')) {
+                    return Err(refuse());
+                }
+                ere.push(c);
+                prev = 2;
+                i += 1;
+            }
+            '{' => {
+                // A valid interval quantifies; any other
+                // `{` is the literal stock reads.
+                let rest: String = chars[i..].iter().collect();
+                let interval = rest.find('}').map(|end| &rest[1..end]).filter(|inner| {
+                    let (low, high) = match inner.split_once(',') {
+                        Some((low, high)) => (low, Some(high)),
+                        None => (*inner, None),
+                    };
+                    !low.is_empty()
+                        && low.chars().all(|c| c.is_ascii_digit())
+                        && high.is_none_or(|high| {
+                            high.is_empty() || high.chars().all(|c| c.is_ascii_digit())
+                        })
+                });
+                match interval {
+                    Some(inner) => {
+                        if prev != 1 {
+                            return Err(refuse());
+                        }
+                        let (low, high) = match inner.split_once(',') {
+                            Some((low, high)) => (low, Some(high)),
+                            None => (inner, None),
+                        };
+                        let low: u32 = low.parse().map_err(|_| refuse())?;
+                        if low > 1000 {
+                            return Err(refuse());
+                        }
+                        if let Some(high) = high.filter(|high| !high.is_empty()) {
+                            let high: u32 = high.parse().map_err(|_| refuse())?;
+                            if high < low || high > 1000 {
+                                return Err(refuse());
+                            }
+                        }
+                        let end = rest.find('}').unwrap();
+                        if matches!(chars.get(i + end + 1), Some('?' | '+')) {
+                            return Err(refuse());
+                        }
+                        ere.push_str(&rest[..=end]);
+                        prev = 2;
+                        i += end + 1;
+                    }
+                    None => {
+                        ere.push_str("[{]");
+                        prev = 1;
+                        i += 1;
+                    }
+                }
+            }
+            '^' => {
+                if i != 0 && !matches!(chars.get(i - 1), Some('(' | '|')) {
+                    return Err(refuse());
+                }
+                ere.push('^');
+                prev = 3;
+                i += 1;
+            }
+            '$' => {
+                if i + 1 != chars.len() && !matches!(chars.get(i + 1), Some(')' | '|')) {
+                    return Err(refuse());
+                }
+                ere.push('$');
+                prev = 3;
+                i += 1;
+            }
+            c if c.is_control() => return Err(refuse()),
+            c => {
+                ere.push(c);
+                prev = 1;
+                i += 1;
+            }
+        }
+    }
+    if depth != 0 || prev == 0 {
+        return Err(refuse());
+    }
+    Ok(TranslatedRegex { ere, capture_map })
+}
+
 /// Placement directives and filter rules shape the
 /// generated package but never decide whether generation
-/// happens for a named package, and the modelled core does
-/// not read them: inert when generation creates nothing or
-/// stock would not apply them to the generation target
-/// (see `ShapingKind` for the scoping stock gives each),
-/// a refusal when they would shape a produced package.
-/// Dependency, scriptlet, and `autoreqprov`
+/// happens for a named package: inert when generation
+/// creates nothing or their prefixes narrow them away
+/// from the generation target, applied by
+/// `evaluate_shaping` when they would shape a produced
+/// package. Dependency, scriptlet, and `autoreqprov`
 /// directives are modelled (`resolve_directives`).
 /// Anything else outside the naming grammar is
 /// unrecognised and refuses where naming could apply,
@@ -1688,26 +2417,18 @@ fn directive_refusal(line: &str, detail: &str) -> BackendError {
 }
 
 /// Substitute the placeholders planning knows (`<name>`,
-/// `<targettype>`, `<targetarch>`), refusing the placement
-/// and regex-match placeholders whose state is not
-/// modelled. `<version>`/`<release>`/`<evr>` stay for the
-/// generation script, which substitutes the built
-/// package's exact values.
+/// `<targettype>`, `<targetarch>`); placement and
+/// regex-match placeholders were resolved in file order
+/// by `evaluate_shaping`. `<version>`/`<release>`/`<evr>`
+/// stay for the generation script, which substitutes the
+/// built package's exact values.
 fn substitute_known(
     value: &str,
     package: &str,
     target_arch: &str,
     target_type: &str,
-    line: &str,
+    _line: &str,
 ) -> Result<String, BackendError> {
-    for placeholder in ["<prefix>", "<extension>", "<configdir>", "<match1>"] {
-        if value.contains(placeholder) {
-            return Err(directive_refusal(
-                line,
-                &format!("carries a {placeholder} substitution that is not modelled"),
-            ));
-        }
-    }
     Ok(value
         .replace("<targettype>", target_type)
         .replace("<targetarch>", target_arch)
@@ -1811,6 +2532,7 @@ fn resolve_directives(
     generated: &str,
     target_arch: &str,
     target_type: &str,
+    prefix: &str,
 ) -> Result<(bool, Vec<String>, Vec<String>), BackendError> {
     let mut autoreqprov = true;
     let mut dependencies: Vec<(&str, Vec<DependencyEntry>)> = DEPENDENCY_DIRECTIVES
@@ -1971,7 +2693,7 @@ fn resolve_directives(
     Ok((
         autoreqprov,
         dependency_lines,
-        render_scriptlets(&scriptlets, generated)?,
+        render_scriptlets(&scriptlets, generated, prefix)?,
     ))
 }
 
@@ -1985,13 +2707,27 @@ fn resolve_directives(
 fn render_scriptlets(
     scriptlets: &[(&str, Vec<(String, String)>)],
     generated: &str,
+    prefix: &str,
 ) -> Result<Vec<String>, BackendError> {
+    // With a payload prefix stock runs
+    // `/sbin/ldconfig -r <prefix>` in `%post`; the pair
+    // divergence carries the same command in `%postun`.
+    let ldconfig_command = if prefix.is_empty() {
+        "/sbin/ldconfig".to_owned()
+    } else {
+        format!("/sbin/ldconfig -r {prefix}")
+    };
     let mut lines = Vec::new();
     for (kind, entries) in scriptlets {
         let ldconfig = matches!(*kind, "post" | "postun");
         if entries.is_empty() {
             if ldconfig {
-                lines.push(format!("%{kind} -n {generated} -p /sbin/ldconfig"));
+                if prefix.is_empty() {
+                    lines.push(format!("%{kind} -n {generated} -p /sbin/ldconfig"));
+                } else {
+                    lines.push(format!("%{kind} -n {generated}"));
+                    lines.push(ldconfig_command.clone());
+                }
             }
             continue;
         }
@@ -2021,7 +2757,12 @@ fn render_scriptlets(
                     "is a program-form scriptlet that cannot combine with the ldconfig pair",
                 ));
             }
-            lines.push(format!("%{kind} -n {generated} {}", entries[0].0));
+            if ldconfig && !prefix.is_empty() {
+                lines.push(format!("%{kind} -n {generated}"));
+                lines.push(ldconfig_command.clone());
+            } else {
+                lines.push(format!("%{kind} -n {generated} {}", entries[0].0));
+            }
             continue;
         }
         if let Some(entry) = entries.iter().find(|entry| entry.0.starts_with("-p")) {
@@ -2032,7 +2773,7 @@ fn render_scriptlets(
         }
         lines.push(format!("%{kind} -n {generated}"));
         if ldconfig {
-            lines.push("/sbin/ldconfig".to_owned());
+            lines.push(ldconfig_command.clone());
         }
         lines.extend(entries.iter().map(|entry| entry.0.clone()));
     }
@@ -2060,9 +2801,29 @@ fn parse_conf(text: &str) -> BaselibsConf {
     // naming line seen, as stock tracks the current package.
     let mut section = BlockedSection::All;
     let mut section_prefixes = Prefixes::default();
+    let mut order = 0usize;
+    let mut regex_seen = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // A bare line starting `+`, `-`, or `"` is a
+        // baselib filter rule in stock, never a package
+        // name: a package so named needs the `package`
+        // form.
+        if line.starts_with(['+', '-', '"']) {
+            conf.shaping.push(ShapingLine {
+                section: section.clone(),
+                section_prefixes: section_prefixes.clone(),
+                prefixes: Prefixes::default(),
+                kind: "baselib".to_owned(),
+                value: line.to_owned(),
+                line: line.to_owned(),
+                order,
+                regex_seen,
+            });
+            order += 1;
             continue;
         }
         if is_package_name(line) {
@@ -2139,7 +2900,10 @@ fn parse_conf(text: &str) -> BaselibsConf {
         // rewrites to that form after stripping prefixes.
         let name = if tokens.len() == 2 && tokens[0] == "package" && is_package_name(tokens[1]) {
             Some(tokens[1])
-        } else if tokens.len() == 1 && is_package_name(tokens[0]) {
+        } else if tokens.len() == 1
+            && is_package_name(tokens[0])
+            && !tokens[0].starts_with(['+', '-', '"'])
+        {
             Some(tokens[0])
         } else {
             None
@@ -2169,7 +2933,9 @@ fn parse_conf(text: &str) -> BaselibsConf {
         // the `package <name>` or the bare form stock rewrites
         // to it; its section is inert.
         if (tokens.len() == 2 && tokens[0] == "package" && is_dotted_package_name(tokens[1]))
-            || (tokens.len() == 1 && is_dotted_package_name(tokens[0]))
+            || (tokens.len() == 1
+                && is_dotted_package_name(tokens[0])
+                && !tokens[0].starts_with(['+', '-', '"']))
         {
             section = BlockedSection::Inert;
             section_prefixes = prefixes;
@@ -2189,6 +2955,7 @@ fn parse_conf(text: &str) -> BaselibsConf {
         {
             section = BlockedSection::Regex(tokens[1].to_owned());
             section_prefixes = prefixes;
+            regex_seen = true;
             continue;
         }
         // Dependency, scriptlet, and `autoreqprov`
@@ -2213,30 +2980,43 @@ fn parse_conf(text: &str) -> BaselibsConf {
                 prefixes,
                 kind: tokens[0].to_owned(),
                 line: line.to_owned(),
+                order,
+                regex_seen,
             });
+            order += 1;
             continue;
         }
         // Filter rules and placement directives never decide
         // whether generation happens (see
         // `SHAPING_DIRECTIVES`); they are recorded with their
-        // section and prefixes so generation refuses where
-        // one would shape a produced package.
+        // section and prefixes and evaluated per generated
+        // package.
         if tokens.first().is_some_and(|first| {
             first.starts_with(['+', '-', '"'])
                 || (tokens.len() >= 2 && SHAPING_DIRECTIVES.contains(first))
         }) {
-            let kind = match tokens[0] {
-                "prefix" | "extension" | "configdir" | "legacyversion" => ShapingKind::Placement,
-                "targetname" => ShapingKind::Targetname,
-                _ => ShapingKind::Filter,
+            let (kind, value) = if SHAPING_DIRECTIVES.contains(&tokens[0]) {
+                (
+                    tokens[0].to_owned(),
+                    line_remainder(line, prefixes.words() + 1).to_owned(),
+                )
+            } else {
+                (
+                    "baselib".to_owned(),
+                    line_remainder(line, prefixes.words()).to_owned(),
+                )
             };
             conf.shaping.push(ShapingLine {
-                kind,
                 section: section.clone(),
                 section_prefixes: section_prefixes.clone(),
                 prefixes,
+                kind,
+                value,
                 line: line.to_owned(),
+                order,
+                regex_seen,
             });
+            order += 1;
             continue;
         }
         conf.unrecognised.push((section.clone(), line.to_owned()));
@@ -2524,14 +3304,17 @@ mod tests {
             "targetarch <targetarch> package demo\n",
             "package demo extra\n",
             "package demo\nfoo bar\n",
-            // Generation-shaping lines in the package section
-            // refuse instead of generating unshaped: a filter
-            // rule (including an explicit .pc inclusion), an
-            // extension, and a metadata directive.
-            "package demo\n+.*/usr/lib/.*\\.pc$\n",
-            "package demo\nextension 32\n",
-            "package demo\nprovides demo-compat\n",
-            "extension 32\npackage demo\n",
+            // Generation-shaping lines outside the modelled
+            // bound refuse instead of generating unshaped: a
+            // relative prefix, a bad targetname, a lookahead
+            // filter regex, an unanchored move rule, a quoted
+            // config rule, and an unquoted metadata directive.
+            "targettype 32bit package demo\nprefix relative/path\n",
+            "targettype 32bit package demo\ntargetname -bad\n",
+            "targettype 32bit package demo\n+^/usr/lib/(?=lib).*\\.so$\n",
+            "targettype 32bit package demo\n+/usr/lib/(.*\\.so) -> /opt/$1\n",
+            "targettype 32bit package demo\nconfig \"/usr/bin/demo-config -> /opt/demo-config\"\n",
+            "targettype 32bit package demo\nprovides demo-compat\n",
         ] {
             let (dir, summary) = fixture(SPEC, Some(conf));
             let error = match validate_baselibs_internal(
@@ -2565,20 +3348,21 @@ mod tests {
     fn conf_dependency_and_scriptlet_directives_generate() {
         // Dependency, scriptlet, and autoreqprov directives
         // in a named section shape the generated package as
-        // stock shapes it: quoted literals accumulate per
-        // kind, a `-regex` removal drops accumulated entries
-        // of its kind (the global `-devel` requires
-        // included), prefixes narrow a directive away from
-        // the generation target, and `<name>`/`<targettype>`
-        // substitute at planning while `<version>`/`<evr>`
-        // stay for generation in dependency and scriptlet
-        // lines alike; the `prein`/`postin` aliases land in
-        // `%pre`/`%post`. Three deliberate divergences from
-        // stock's silent drops: `suggests` carries, `postun`
-        // lands in `%postun`, and a directive before any
-        // section carries to every generated package (stock
-        // resets package matching after the global config,
-        // so a local pre-section directive is dropped).
+        // stock shapes it after the global config, and a
+        // line before any section carries to every generated
+        // package (the deliberate divergence from stock's
+        // silent drop): quoted
+        // literals accumulate per kind, a `-regex` removal
+        // drops accumulated entries of its kind (the global
+        // `-devel` requires included), prefixes narrow a
+        // directive away from the generation target, and
+        // `<name>`/`<targettype>` substitute at planning
+        // while `<version>`/`<evr>` stay for generation in
+        // dependency and scriptlet lines alike; the
+        // `prein`/`postin` aliases land in `%pre`/`%post`.
+        // `suggests` carries, `postun` lands in `%postun`,
+        // and a pre-section directive carries, the three
+        // deliberate divergences from stock's silent drops.
         let conf = "requires \"all-pkg\"\n\
                     targettype 32bit package demo\n\
                     provides \"demo-compat = <evr>\"\n\
@@ -2655,38 +3439,88 @@ mod tests {
     }
 
     #[test]
-    fn placement_directives_refuse_where_stock_sets_them() {
+    fn placement_directives_apply_where_stock_sets_them() {
         // Stock sets prefix/extension/configdir/
         // legacyversion unconditionally in parse_config,
         // gated only by the line's own arch/targettype/
         // targetarch prefixes: a placement line in a
         // section narrowed away from the generation target,
         // or in another package's section, still shapes
-        // the generated package and refuses. `targetname`
-        // keeps section logic (set only before any package
-        // section or in a matching one), and filter rules
-        // stay section-scoped.
-        for conf in [
-            "targettype 64bit package demo\nprefix /emul\ntargettype 32bit package demo\n",
-            "package other\nprefix /emul\ntargettype 32bit package demo\n",
-            "package other\nextension 32\ntargettype 32bit package demo\n",
-            "package other\nconfigdir /etc\ntargettype 32bit package demo\n",
-            "package other\nlegacyversion 1\ntargettype 32bit package demo\n",
-            "package other\ntargettype 32bit prefix /emul\ntargettype 32bit package demo\n",
-            "targetname demo-compat\ntargettype 32bit package demo\n",
-            "package foo.bar\nprefix /emul\ntargettype 32bit package demo\n",
-            "targettype 32bit package demo\ntargetname demo-compat\n",
-            "targettype 32bit package demo\npackage /demo.*/\ntargetname demo-compat\n",
+        // the generated package. `targetname` keeps section
+        // logic (set only before any package section or in
+        // a matching one; a regex section that could apply
+        // refuses), and filter rules stay section-scoped.
+        for (conf, generated, prefix) in [
+            (
+                "targettype 64bit package demo\nprefix /emul\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "/emul",
+            ),
+            (
+                "package other\nprefix /emul\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "/emul",
+            ),
+            (
+                "package other\nconfigdir /etc\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "",
+            ),
+            (
+                "package other\nlegacyversion 1\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "",
+            ),
+            (
+                "package other\ntargettype 32bit prefix /emul\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "/emul",
+            ),
+            (
+                "targetname demo-compat\ntargettype 32bit package demo\n",
+                "demo-compat",
+                "",
+            ),
+            (
+                "package foo.bar\nprefix /emul\ntargettype 32bit package demo\n",
+                "demo-32bit",
+                "/emul",
+            ),
+            (
+                "targettype 32bit package demo\ntargetname demo-compat\n",
+                "demo-compat",
+                "",
+            ),
         ] {
             let (dir, summary) = fixture(SPEC, Some(conf));
-            let error =
+            let packages =
                 baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
-                    .unwrap_err();
-            assert!(
-                error.to_string().contains("generation-shaping"),
-                "{conf:?}: {error}"
-            );
+                    .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+            assert_eq!(packages.len(), 1, "{conf:?}: {packages:?}");
+            assert_eq!(packages[0].generated, generated, "{conf:?}");
+            assert_eq!(packages[0].prefix, prefix, "{conf:?}");
         }
+        // Extension set in another section shapes the
+        // default targetname through <extension>.
+        let (dir, summary) = fixture(
+            SPEC,
+            Some("package other\nextension 32\ntargettype 32bit package demo\n"),
+        );
+        let packages =
+            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+                .unwrap();
+        assert_eq!(packages[0].generated, "demo-32bit");
+        // A targetname in a regex section that could apply
+        // refuses: which packages the regex matches is not
+        // modelled.
+        let (dir, summary) = fixture(
+            SPEC,
+            Some("targettype 32bit package demo\npackage /demo.*/\ntargetname demo-compat\n"),
+        );
+        let error =
+            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+                .unwrap_err();
+        assert!(error.to_string().contains("generation-shaping"), "{error}");
         for conf in [
             // A placement line narrowed away by its own
             // prefixes sets nothing in stock.
@@ -2706,6 +3540,8 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
             assert_eq!(packages.len(), 1, "{conf:?}: {packages:?}");
             assert_eq!(packages[0].generated, "demo-32bit");
+            assert_eq!(packages[0].prefix, "");
+            assert!(packages[0].rules.is_empty(), "{conf:?}: {packages:?}");
         }
     }
 
@@ -2716,11 +3552,10 @@ mod tests {
             // dies on the bad rule.
             "targettype 32bit package demo\nprovides demo-compat\n",
             "targettype 32bit package demo\npost echo hello\n",
-            // Macro and placement/match substitutions are not
-            // modelled.
+            // A macro value and a <match1> substitution after
+            // a regex section are not modelled.
             "targettype 32bit package demo\nrequires \"foo = %{version}\"\n",
-            "targettype 32bit package demo\nrequires \"<match1> = <version>\"\n",
-            "targettype 32bit package demo\npost \"echo <prefix>\"\n",
+            "package /demo.*/\ntargettype 32bit package demo\nrequires \"<match1> = <version>\"\n",
             // Autoreqprov outside on/off, a malformed removal
             // regex, and a dependency value carrying spec
             // syntax refuse naming the line.
@@ -2742,6 +3577,142 @@ mod tests {
             assert!(
                 error.to_string().contains("baselibs.conf"),
                 "{conf:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn conf_filter_and_placement_directives_generate() {
+        // Filter rules and placement directives apply as
+        // stock applies them after the global config:
+        // placement sets state wherever it sits (last wins),
+        // targetname and filter rules apply in the matching
+        // section, placement placeholders substitute in file
+        // order, and a pre-section dependency line carries.
+        let conf = "requires \"all-pkg\"\n\
+                    prefix /opt/ia32\n\
+                    targettype 32bit package demo\n\
+                    extension 32\n\
+                    targetname <name>-compat<extension>\n\
+                    configdir /opt/baselibs/bin\n\
+                    legacyversion 0.9\n\
+                    requires \"<configdir>/helper\"\n\
+                    post \"echo <prefix>\"\n\
+                    +^/usr/lib/(libextra\\.txt)$ -> /opt/moved/$1\n\
+                    -libdrop\n\
+                    \"/usr/lib/liblink.so -> libdemo.so\"\n\
+                    config +^/usr/share/demo/.*-helper$\n\
+                    config -kde-helper$\n\
+                    package other\n\
+                    prefix /opt/other\n";
+        let (dir, summary) = fixture(SPEC, Some(conf));
+        let packages =
+            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+                .unwrap();
+        assert_eq!(packages.len(), 1, "{packages:?}");
+        let demo = &packages[0];
+        assert_eq!(demo.generated, "demo-compat32");
+        assert_eq!(demo.prefix, "/opt/other");
+        assert_eq!(demo.configdir, "/opt/baselibs/bin");
+        assert_eq!(demo.legacy_version, "0.9");
+        assert_eq!(
+            demo.dependencies,
+            ["Requires: all-pkg", "Requires: /opt/baselibs/bin/helper"]
+        );
+        assert_eq!(
+            demo.scriptlets,
+            [
+                "%post -n demo-compat32",
+                "/sbin/ldconfig -r /opt/other",
+                "echo /opt/ia32",
+                "%postun -n demo-compat32",
+                "/sbin/ldconfig -r /opt/other",
+            ]
+        );
+        assert_eq!(
+            demo.rules,
+            [
+                "rule-baselib-move\t^/usr/lib/(libextra[.]txt)$\t/opt/moved/\\1",
+                "rule-baselib-remove\tlibdrop",
+                "rule-baselib-symlink\t/usr/lib/liblink.so\tlibdemo.so",
+                "rule-config-add\t^/usr/share/demo/.*-helper$",
+                "rule-config-remove\tkde-helper$",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_applies_filter_and_placement() {
+        // The generation script applies the encoded rules
+        // in stock phase order under the prefix and
+        // configdir, and a legacy version stamps the
+        // build-time-dated release.
+        let files = "/usr/lib/libdemo.so|33188||0|daemon|games|4294967295\n\
+                     /usr/lib/libdrop.so|33188||0|root|root|4294967295\n\
+                     /usr/lib/libextra.txt|33188||0|root|root|4294967295\n\
+                     /usr/bin/demo-config|33188||0|daemon|games|4294967295\n\
+                     /usr/share/demo/demo-helper|33188||0|root|root|4294967295\n\
+                     /usr/share/demo/kde-helper|33188||0|root|root|4294967295\n";
+        let modes = "33188\n33188\n33188\n33188\n33188\n33188\n";
+        let (ok, stderr, spec, files_list) = generation_stub_shaping(
+            files,
+            modes,
+            &[],
+            "topdir",
+            "demo-compat32",
+            "x86_64",
+            "32bit",
+            "on",
+            &[],
+            &[
+                "%post -n demo-compat32",
+                "/sbin/ldconfig -r /opt/ia32",
+                "%postun -n demo-compat32",
+                "/sbin/ldconfig -r /opt/ia32",
+            ],
+            "/opt/ia32",
+            "/opt/baselibs/bin",
+            "0.9",
+            &[
+                "rule-baselib-move\t^/usr/lib/(libextra[.]txt)$\t/opt/moved/\\1",
+                "rule-baselib-remove\tlibdrop",
+                "rule-baselib-symlink\t/usr/lib/liblink.so\tlibdemo.so",
+                "rule-config-add\t^/usr/share/demo/.*-helper$",
+                "rule-config-remove\tkde-helper$",
+            ],
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        assert!(spec.contains("Version: 0.9\n"), "{spec}");
+        assert!(spec.contains("Release: 202612280506\n"), "{spec}");
+        assert!(
+            spec.contains("Provides: demo-compat32 = 0.9-202612280506\n"),
+            "{spec}"
+        );
+        assert!(
+            spec.contains("This rpm was re-packaged from demo-1-1\n"),
+            "{spec}"
+        );
+        let files_list = files_list.expect("generated file list captured");
+        for want in [
+            "%attr(644,daemon,games) /opt/ia32/usr/lib/libdemo.so",
+            "%attr(644,root,root) /opt/moved/libextra.txt",
+            "%attr(-,root,root) /usr/lib/liblink.so",
+            "%attr(644,daemon,games) /opt/baselibs/bin/demo-config",
+            "%attr(644,root,root) /opt/baselibs/bin/demo-helper",
+        ] {
+            assert!(files_list.contains(want), "missing {want:?}: {files_list}");
+        }
+        for absent in [
+            "libdrop",
+            "kde-helper",
+            "%dir %attr(755,root,root) /opt\n",
+            "%dir %attr(755,root,root) /opt/ia32\n",
+        ] {
+            assert!(
+                !files_list.contains(absent),
+                "present {absent:?}: {files_list}"
             );
         }
     }
@@ -3618,6 +4589,10 @@ mod tests {
             "2",
             "%post -n demo-32bit -p /sbin/ldconfig",
             "%postun -n demo-32bit -p /sbin/ldconfig",
+            "",
+            "/usr/lib/baselibs-32bit/bin",
+            "",
+            "0",
         ]);
         let generated = topdir.join("RPMS/x86_64/demo-32bit-1-1.x86_64.rpm");
         assert!(generated.is_file(), "generated rpm built");
@@ -3796,6 +4771,42 @@ mod tests {
         dependencies: &[&str],
         scriptlets: &[&str],
     ) -> (bool, String, Option<String>, Option<String>) {
+        generation_stub_shaping(
+            files,
+            modes,
+            tags,
+            topdir_name,
+            generated,
+            target_arch,
+            target_type,
+            autoreqprov,
+            dependencies,
+            scriptlets,
+            "",
+            &format!("/usr/lib/baselibs-{target_type}/bin"),
+            "",
+            &[],
+        )
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn generation_stub_shaping(
+        files: &str,
+        modes: &str,
+        tags: &[(&str, &str)],
+        topdir_name: &str,
+        generated: &str,
+        target_arch: &str,
+        target_type: &str,
+        autoreqprov: &str,
+        dependencies: &[&str],
+        scriptlets: &[&str],
+        prefix: &str,
+        configdir: &str,
+        legacy_version: &str,
+        rules: &[&str],
+    ) -> (bool, String, Option<String>, Option<String>) {
         use std::os::unix::fs::PermissionsExt;
         let (dir, _summary) = fixture(SPEC, None);
         let bin = dir.path().join("bin");
@@ -3831,6 +4842,7 @@ mod tests {
              *'%{PACKAGER}'*) printf %s \"$STUB_PACKAGER\" ;;\n\
              *'%{DISTURL}'*) printf %s \"$STUB_DISTURL\" ;;\n\
              *'%{SOURCERPM}'*) printf %s \"${STUB_SOURCERPM-demo-1-1.src.rpm}\" ;;\n\
+             *BUILDTIME:date*) printf %s \"${STUB_BUILDTIME-Mon Dec 28 05:06:07 2026}\" ;;\n\
              *CHANGELOGTIME:date*) printf %s \"$STUB_CHANGELOG\" ;;\n\
              *CHANGELOGTIME*) printf %s \"$STUB_CHANGELOG_TIMES\" ;;\n\
              *'%{DESCRIPTION}'*) printf %s \"$STUB_DESCRIPTION\" ;;\n\
@@ -3880,6 +4892,11 @@ mod tests {
             .args(dependencies)
             .arg(scriptlets.len().to_string())
             .args(scriptlets)
+            .arg(prefix)
+            .arg(configdir)
+            .arg(legacy_version)
+            .arg(rules.len().to_string())
+            .args(rules)
             .env(
                 "PATH",
                 format!(
@@ -3971,14 +4988,14 @@ mod tests {
                 "ppc",
                 "64bit",
                 vec![
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /lib64/libdemo.so.1",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib64/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /lib64/libdemo.so.1",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib64/demo/libdemo.so.1.0",
                     "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib64/libdemo.a",
                     "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib64/pkgconfig/demo.pc",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib64/pkgconfig/libdemo.so",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib64/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/demo/libdemo.so.1.0",
                     "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib64/demo",
                     "%dir %attr(755,root,root) /usr/lib/demo",
                 ],
@@ -3989,11 +5006,11 @@ mod tests {
                 "x86_64",
                 "32bit",
                 vec![
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /lib/libdemo.so.1",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /lib/libdemo.so.1",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/demo/libdemo.so.1.0",
                     "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/libdemo.a",
                     "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
-                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib/demo",
                 ],
                 "/usr/share/demo-config",
@@ -4182,7 +5199,7 @@ mod tests {
         assert!(ok, "{stderr}");
         assert!(
             files_list.as_deref().is_some_and(|list| list.contains(
-                "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/libdemo.so"
+                "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/libdemo.so"
             )),
             "{files_list:?}"
         );
@@ -4640,7 +5657,7 @@ mod tests {
             "%doc %verify(not caps) %attr(644,root,root) /usr/lib/libdoc.so",
             "%license %verify(caps) %attr(644,root,root) /usr/lib/liblicense.so",
             "%readme %verify() %attr(644,root,root) /usr/lib/libreadme.so",
-            "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/libghost.so",
+            "%ghost %verify(not md5 size link mtime) %attr(-,root,root) /usr/lib/libghost.so",
             "%doc %license %readme %verify(md5 size) %attr(644,root,root) /usr/lib/libcombo.so",
             "%verify(not mtime) %attr(755,root,root) /usr/lib/baselibs-32bit/bin/demo-config",
             "%dir %attr(755,root,root) /usr/lib/baselibs-32bit",
@@ -4915,6 +5932,10 @@ mod tests {
             "2",
             "%post -n demo-32bit -p /sbin/ldconfig",
             "%postun -n demo-32bit -p /sbin/ldconfig",
+            "",
+            "/usr/lib/baselibs-32bit/bin",
+            "",
+            "0",
         ]);
         let generated = topdir.join("RPMS/x86_64/demo-32bit-1-1.x86_64.rpm");
         assert!(generated.is_file(), "generated rpm built");
@@ -5155,6 +6176,10 @@ mod tests {
             "2",
             "%post -n demo-32bit -p /sbin/ldconfig",
             "%postun -n demo-32bit -p /sbin/ldconfig",
+            "",
+            "/usr/lib/baselibs-32bit/bin",
+            "",
+            "0",
         ]);
         let generated = topdir.join("RPMS/x86_64/demo-32bit-1-1.x86_64.rpm");
         assert!(generated.is_file(), "generated rpm built");
@@ -5234,6 +6259,10 @@ mod tests {
                     "%post -n buildcrab-baselibs-32bit -p /sbin/ldconfig".into(),
                     "%postun -n buildcrab-baselibs-32bit -p /sbin/ldconfig".into(),
                 ],
+                prefix: String::new(),
+                configdir: "/usr/lib/baselibs-32bit/bin".into(),
+                legacy_version: String::new(),
+                rules: Vec::new(),
             }]
         );
         assert!(

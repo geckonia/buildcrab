@@ -2736,7 +2736,7 @@ META_SHAPED_RE = re.compile(
         + ("DESCRIPTION",)
         + META_TAIL_FIELDS
         + META_DEP_FIELDS
-        + ("CHANGELOG",)
+        + ("FILELANG", "CHANGELOG")
         + META_SECTIONS
     )
     + r")(?:[ \t]|$)"
@@ -3594,6 +3594,22 @@ def meta_problems(text, filename, package, main_name=None,
                 "with the rpm shape"
             )
 
+        seen_filelangs = set()
+        while pos < len(lines) and lines[pos].startswith("FILELANG\t"):
+            parts = lines[pos].split("\t")
+            if (
+                len(parts) != 3
+                or not parts[1].startswith("/")
+                or any(ord(c) < 32 for c in parts[1])
+                or not re.fullmatch(r"[A-Za-z0-9_.@:-]*", parts[2])
+                or parts[1] in seen_filelangs
+            ):
+                problems.append(
+                    f"meta FILELANG line does not parse: {lines[pos]!r}"
+                )
+            seen_filelangs.add(parts[1] if len(parts) > 1 else "")
+            pos += 1
+
         changelog_times = []
         seen_entries = set()
         while pos < len(lines) and lines[pos].startswith("CHANGELOG "):
@@ -4014,6 +4030,15 @@ def payload_problems_and_rows(text, filename, package,
 def _normalized_baselibs_meta(text, parsed):
     """Canonicalize the judged baselibs divergence shapes.
 
+    A carried file language canonicalizes to the empty
+    language stock's silent FILELANGS drop produces, and
+    a postuninstall scriptlet canonicalizes onto the
+    preuninstall list stock's postun misplacement
+    produces (merged after any preuninstall body, same
+    interpreter only); both are intentional divergences
+    recorded here, and any other language or scriptlet
+    shape compares verbatim.
+
     The SCRIPTS section canonicalizes only when it consists
     solely of one judged ldconfig form (stock's shell
     postinstall running /sbin/ldconfig, or the program
@@ -4029,6 +4054,71 @@ def _normalized_baselibs_meta(text, parsed):
     metadata and compares verbatim.
     """
     lines = text.splitlines()
+    # Carried file languages: stock drops FILELANGS.
+    lines = [
+        f"FILELANG\t{line.split(chr(9))[1]}\t"
+        if line.startswith("FILELANG\t")
+        and len(line.split("\t")) == 3
+        and line.split("\t")[2]
+        else line
+        for line in lines
+    ]
+    # Postun placement: stock pushes a postun directive
+    # onto the preun list.
+    if "SCRIPTS" in lines:
+        start = lines.index("SCRIPTS") + 1
+        end = start
+        while end < len(lines) and lines[end] not in (
+                "TRIGGERS", "FILETRIGGERS"):
+            end += 1
+        section = lines[start:end]
+        headers = (
+            "preinstall scriptlet (using ",
+            "postinstall scriptlet (using ",
+            "preuninstall scriptlet (using ",
+            "postuninstall scriptlet (using ",
+            "preinstall program: ",
+            "postinstall program: ",
+            "preuninstall program: ",
+            "postuninstall program: ",
+        )
+        blocks = []
+        for line in section:
+            if line.startswith(headers) or not blocks:
+                blocks.append([line])
+            else:
+                blocks[-1].append(line)
+        postun = [
+            block for block in blocks
+            if block[0].startswith("postuninstall scriptlet (using ")
+        ]
+        preun = [
+            block for block in blocks
+            if block[0].startswith("preuninstall scriptlet (using ")
+        ]
+        if len(postun) == 1 and len(preun) <= 1 and (
+            not preun
+            or preun[0][0].split(" (using ", 1)[1]
+            == postun[0][0].split(" (using ", 1)[1]
+        ):
+            merged = []
+            for block in blocks:
+                if block is postun[0]:
+                    if not preun:
+                        merged.append(
+                            ["preuninstall scriptlet (using "
+                             + block[0].split(" (using ", 1)[1]]
+                            + block[1:])
+                    continue
+                if preun and block is preun[0]:
+                    merged.append(block + postun[0][1:])
+                    continue
+                merged.append(block)
+            lines = (
+                lines[:start]
+                + [line for block in merged for line in block]
+                + lines[end:]
+            )
     # Devel base requires.
     name = parsed["name"]
     base = name.rsplit("-", 1)[0]

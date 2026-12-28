@@ -670,13 +670,131 @@ enum DscFormat {
     Git,
 }
 
+/// The compressions dpkg-source recognises on a stock
+/// source file, per format: `3.0` native and quilt
+/// debian/orig/component tarballs carry gz, bz2, lzma, or
+/// xz; `1.0` tarball, orig, and diff carry gz only. zst
+/// and a bare uncompressed `.tar` are unrecognized in
+/// every role (dpkg-source 1.22.22 extraction probe).
+/// The debtransform `debian.tar.zst` archive is a
+/// different surface, judged with the transform archives.
+fn stock_compressions(format: DscFormat) -> &'static [&'static str] {
+    match format {
+        DscFormat::Native | DscFormat::Quilt => &["gz", "bz2", "lzma", "xz"],
+        DscFormat::V1 => &["gz"],
+        DscFormat::Git => &[],
+    }
+}
+
 /// Whether `name` is `<prefix>.<ext>` for a tarball
-/// compression dpkg-source recognises. The bare prefix (an
-/// uncompressed `.tar`) is not a dpkg-source shape in any
-/// role and refuses like any other unlisted name.
+/// compression dpkg-source recognises in a `3.0` role.
 fn tarball_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(&format!("{prefix}."))
-        .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
+        .is_some_and(|ext| stock_compressions(DscFormat::Quilt).contains(&ext))
+}
+
+/// Whether `name` is `<prefix>.<ext>` for a compression
+/// dpkg-source recognises in a `1.0` role: gz only.
+fn v1_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(&format!("{prefix}."))
+        .is_some_and(|ext| stock_compressions(DscFormat::V1).contains(&ext))
+}
+
+/// The stock role prefixes a listed name may carry for
+/// `format`, for naming a rejected compression: the
+/// native tarball; the quilt debian and orig tarballs
+/// (component orig is matched by shape in the caller);
+/// the `1.0` tarball, orig tarball, and diff.
+fn stock_role_prefixes(source: &str, version: &str, format: DscFormat) -> Vec<String> {
+    let upstream = version
+        .rsplit_once('-')
+        .map(|(upstream, _)| upstream)
+        .filter(|upstream| !upstream.is_empty());
+    match format {
+        DscFormat::Native => vec![format!("{source}_{version}.tar")],
+        DscFormat::Quilt => {
+            let mut prefixes = vec![format!("{source}_{version}.debian.tar")];
+            if let Some(upstream) = upstream {
+                prefixes.push(format!("{source}_{upstream}.orig.tar"));
+            }
+            prefixes
+        }
+        DscFormat::V1 => {
+            let mut prefixes = vec![
+                format!("{source}_{version}.tar"),
+                format!("{source}_{version}.diff"),
+            ];
+            if let Some(upstream) = upstream {
+                prefixes.push(format!("{source}_{upstream}.orig.tar"));
+            }
+            prefixes
+        }
+        DscFormat::Git => Vec::new(),
+    }
+}
+
+/// The compression a stock-shaped listed name carries
+/// that dpkg-source does not recognise for `format`, as
+/// the bare extension (`"none"` for an uncompressed
+/// name), when the name otherwise matches a stock role
+/// for the format. A name matching no role, or carrying
+/// a multi-part suffix, is not a compression refusal and
+/// keeps the caller's generic refusal.
+fn rejected_stock_compression(
+    name: &str,
+    source: &str,
+    version: &str,
+    format: DscFormat,
+) -> Option<String> {
+    let accepted = stock_compressions(format);
+    if accepted.is_empty() {
+        return None;
+    }
+    // A detached signature is judged by the compression
+    // of the tarball it signs.
+    let signed = name.strip_suffix(".asc").unwrap_or(name);
+    let mut prefixes = stock_role_prefixes(source, version, format);
+    if format == DscFormat::Quilt {
+        // Component orig tarball:
+        // `<source>_<upstream>.orig-<component>.tar.*` with
+        // the component shape the quilt arm validates.
+        if let Some((upstream, _)) = version.rsplit_once('-')
+            && let Some(component) = signed
+                .strip_prefix(&format!("{source}_{upstream}.orig-"))
+                .and_then(|rest| rest.split_once(".tar").map(|(component, _)| component))
+                .filter(|component| {
+                    !component.is_empty()
+                        && component
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        && component
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        && component
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+        {
+            prefixes.push(format!("{source}_{upstream}.orig-{component}.tar"));
+        }
+    }
+    for prefix in &prefixes {
+        if signed == prefix {
+            return Some("none".to_owned());
+        }
+        if let Some(ext) = signed.strip_prefix(&format!("{prefix}.")) {
+            if !ext.is_empty()
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && !accepted.contains(&ext)
+            {
+                return Some(ext.to_owned());
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// The source files a `.dsc` lists, with the exact name of
@@ -767,6 +885,24 @@ fn dsc_source_files(
         ));
     }
     let names = names.clone();
+    // A stock-shaped name carrying a compression
+    // dpkg-source does not recognise for the format
+    // refuses here, naming the compression, instead of
+    // declaring and failing at extraction in the root.
+    for name in &names {
+        if let Some(compression) = rejected_stock_compression(name, source, version, format) {
+            let format_name = match format {
+                DscFormat::Native => "3.0 (native)",
+                DscFormat::Quilt => "3.0 (quilt)",
+                DscFormat::V1 => "1.0",
+                DscFormat::Git => "3.0 (git)",
+            };
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: source file {name:?} uses compression {compression:?}, which is not recognised by dpkg-source for a {format_name} source package; modelled compressions are {}",
+                stock_compressions(format).join(", ")
+            )));
+        }
+    }
     match format {
         DscFormat::Native => {
             if names.len() > 1 {
@@ -902,22 +1038,19 @@ fn dsc_source_files(
             let mut diff = None;
             let mut signature = None;
             for name in &names {
-                let slot = if tarball_name(name, &tar_prefix) {
+                let slot = if v1_name(name, &tar_prefix) {
                     &mut tarball
                 } else if orig_prefix
                     .as_deref()
-                    .is_some_and(|prefix| tarball_name(name, prefix))
+                    .is_some_and(|prefix| v1_name(name, prefix))
                 {
                     &mut orig
-                } else if name
-                    .strip_prefix(&format!("{diff_prefix}."))
-                    .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
-                {
+                } else if v1_name(name, &diff_prefix) {
                     &mut diff
                 } else if name.strip_suffix(".asc").is_some_and(|signed| {
                     orig_prefix
                         .as_deref()
-                        .is_some_and(|prefix| tarball_name(signed, prefix))
+                        .is_some_and(|prefix| v1_name(signed, prefix))
                 }) {
                     &mut signature
                 } else {
@@ -3871,19 +4004,48 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     // listing refuses naming it. Everything else with the
     // debtransform shape is a template and generates.
     let siblings = list_siblings(recipe_dir, ".dsc")?;
-    let native_tarball = |name: &str| {
-        let prefix = format!("{source}_{version_without_epoch}.tar");
-        name == prefix
-            || name
-                .strip_prefix(&format!("{prefix}."))
-                .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
-    };
     let dsc_format = match format.as_str() {
         "3.0 (native)" => Some(DscFormat::Native),
         "3.0 (quilt)" => Some(DscFormat::Quilt),
         "1.0" => Some(DscFormat::V1),
         "3.0 (git)" => Some(DscFormat::Git),
         _ => None,
+    };
+    // A stock-shaped sibling a `debian.foo` source stages
+    // by that prefix is a stock source file, not a
+    // debtransform trigger, whatever compression it
+    // carries: the stock arm judges it and refuses a
+    // compression dpkg-source does not recognise naming
+    // it, instead of the template arm generating from it.
+    // Component orig names are matched by their prefix
+    // shape here; the stock arm validates the component.
+    let stock_shaped_sibling = |name: &str| {
+        // An unlisted format keeps the native-shaped
+        // exemption, so its refusal stays the stock
+        // format refusal naming the format.
+        let format = dsc_format.unwrap_or(DscFormat::Native);
+        let signed = name.strip_suffix(".asc").unwrap_or(name);
+        let prefixes = stock_role_prefixes(&source, &version_without_epoch, format);
+        if prefixes.iter().any(|prefix| {
+            signed == prefix
+                || signed
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        }) {
+            return true;
+        }
+        // Component orig: `<source>_<upstream>.orig-<component>.tar`
+        // with an optional compression suffix.
+        format == DscFormat::Quilt
+            && version_without_epoch
+                .rsplit_once('-')
+                .and_then(|(upstream, _)| {
+                    signed.strip_prefix(&format!("{source}_{upstream}.orig-"))
+                })
+                .and_then(|rest| rest.split_once(".tar"))
+                .is_some_and(|(component, suffix)| {
+                    !component.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))
+                })
     };
     let stock_files: Vec<String> = dsc_format
         .and_then(|format| {
@@ -3895,7 +4057,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let debian_sibling = siblings.iter().any(|entry| {
         entry.name.starts_with("debian.")
             && entry.name != recipe_name
-            && !native_tarball(&entry.name)
+            && !stock_shaped_sibling(&entry.name)
             && !stock_files.contains(&entry.name)
             // A `debian.obscpio` beside a complete stock
             // listing is the stock overlay archive, not a
@@ -6840,6 +7002,180 @@ mod tests {
                 matches!(&error, BackendError::Unsupported(message)
                     if message.contains("Format") && message.contains(format)),
                 "{format}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn dsc_stock_compressions_match_dpkg_source_per_role() {
+        // dpkg-source 1.22.22 (Debian 13) extraction probe,
+        // per role: 3.0 native and quilt debian/orig/component
+        // tarballs accept gz/bz2/lzma/xz and reject zst and a
+        // bare .tar as unrecognized; 1.0 single/orig/diff
+        // accept gz only. A rejected compression refuses at
+        // declaration naming it, never declares and fails in
+        // the root. The debtransform debian.tar.zst archive
+        // shape is a different surface and stays modelled.
+        fn stock_dsc(format: &str, source: &str, version: &str, files: &[&str]) -> String {
+            let mut dsc = format!(
+                "Format: {format}\nSource: {source}\nBinary: hello\nArchitecture: amd64\nVersion: {version}\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nFiles:\n"
+            );
+            for file in files {
+                dsc.push_str(&format!(" 0123456789abcdef0123456789abcdef 1234 {file}\n"));
+            }
+            dsc
+        }
+        // Accepted 3.0 compressions declare, lzma included.
+        for (format, version, files) in [
+            ("3.0 (native)", "1.0", vec!["hello_1.0.tar.lzma"]),
+            ("3.0 (native)", "1.0", vec!["hello_1.0.tar.bz2"]),
+            (
+                "3.0 (quilt)",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.lzma", "hello_1.0-1.debian.tar.lzma"],
+            ),
+            (
+                "3.0 (quilt)",
+                "1.0-1",
+                vec![
+                    "hello_1.0.orig.tar.gz",
+                    "hello_1.0.orig-foo.tar.lzma",
+                    "hello_1.0-1.debian.tar.xz",
+                ],
+            ),
+        ] {
+            let dsc = stock_dsc(format, "hello", version, &files);
+            let (dir, request) = dsc_fixture(&dsc, &files);
+            assert!(
+                DebBackend::new().declare(&request).is_ok(),
+                "{format} {files:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Rejected compressions refuse naming the compression.
+        for (format, source, version, files, compression) in [
+            (
+                "3.0 (native)",
+                "hello",
+                "1.0",
+                vec!["hello_1.0.tar.zst"],
+                "zst",
+            ),
+            (
+                "3.0 (native)",
+                "hello",
+                "1.0",
+                vec!["hello_1.0.tar"],
+                "none",
+            ),
+            (
+                "3.0 (quilt)",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.debian.tar.zst"],
+                "zst",
+            ),
+            (
+                "3.0 (quilt)",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.zst", "hello_1.0-1.debian.tar.xz"],
+                "zst",
+            ),
+            (
+                "3.0 (quilt)",
+                "hello",
+                "1.0-1",
+                vec![
+                    "hello_1.0.orig.tar.gz",
+                    "hello_1.0.orig-foo.tar.zst",
+                    "hello_1.0-1.debian.tar.xz",
+                ],
+                "zst",
+            ),
+            (
+                "3.0 (quilt)",
+                "hello",
+                "1.0-1",
+                vec![
+                    "hello_1.0.orig.tar.gz",
+                    "hello_1.0-1.debian.tar.xz",
+                    "hello_1.0.orig.tar.zst.asc",
+                ],
+                "zst",
+            ),
+            ("1.0", "hello", "1.0", vec!["hello_1.0.tar.bz2"], "bz2"),
+            ("1.0", "hello", "1.0", vec!["hello_1.0.tar.lzma"], "lzma"),
+            ("1.0", "hello", "1.0", vec!["hello_1.0.tar.xz"], "xz"),
+            ("1.0", "hello", "1.0", vec!["hello_1.0.tar.zst"], "zst"),
+            (
+                "1.0",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.xz", "hello_1.0-1.diff.gz"],
+                "xz",
+            ),
+            (
+                "1.0",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.diff.bz2"],
+                "bz2",
+            ),
+            (
+                "1.0",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.diff.lzma"],
+                "lzma",
+            ),
+            (
+                "1.0",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.diff.zst"],
+                "zst",
+            ),
+            (
+                "1.0",
+                "hello",
+                "1.0-1",
+                vec![
+                    "hello_1.0.orig.tar.gz",
+                    "hello_1.0-1.diff.gz",
+                    "hello_1.0.orig.tar.xz.asc",
+                ],
+                "xz",
+            ),
+            // A debian.foo source stages its stock tarballs as
+            // debian.* siblings; a rejected compression there
+            // is still the stock refusal, not a debtransform
+            // template trigger.
+            (
+                "3.0 (native)",
+                "debian.foo",
+                "1.0",
+                vec!["debian.foo_1.0.tar.zst"],
+                "zst",
+            ),
+            (
+                "3.0 (quilt)",
+                "debian.foo",
+                "1.0-1",
+                vec![
+                    "debian.foo_1.0.orig.tar.gz",
+                    "debian.foo_1.0-1.debian.tar.zst",
+                ],
+                "zst",
+            ),
+        ] {
+            let dsc = stock_dsc(format, source, version, &files);
+            let error = dsc_err(&dsc, &files);
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(&format!("compression {compression:?}"))
+                        && message.contains("not recognised by dpkg-source")),
+                "{format} {files:?}: {error}"
             );
         }
     }

@@ -223,23 +223,6 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
     Ok(install_steps)
 }
 
-/// Request fields the image backends (kiwi, docker,
-/// preinstallimage, productcompose) honour: scheduler
-/// metadata and the release counter, accepted unstamped
-/// (the image tools stamp no scheduler counter into the
-/// artifact name the declaration carries), plus the
-/// variant where the format names one. The SBOM
-/// generation inputs ride the same list so the docker
-/// and kiwi backends can honour them;
-/// [`validate_image_init`] refuses that dist/configdir
-/// field for every other image backend, and each
-/// consuming backend judges it whole (kiwi only for a
-/// container type, the one stock generation passing
-/// dist/configdir). A field outside
-/// this list refuses at init through the shared field
-/// validation, never dropped.
-pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "variant", "sbom"];
-
 /// Request fields the container image backends (docker,
 /// kiwi) honour: the image fields plus the typed
 /// `source_date_epoch` the `container-timestamp:
@@ -249,13 +232,11 @@ pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "varia
 /// generation dist/configdir stock passes to the
 /// docker generation and the kiwi container generation
 /// (each backend judges that leg whole). Preinstallimage
-/// honours the epoch through
-/// [`PREINSTALL_REQUEST_FIELDS`] but not package
-/// summaries, and productcompose keeps
-/// [`IMAGE_REQUEST_FIELDS`], so package summaries
-/// travelling to either, and an epoch travelling to
-/// productcompose, refuse instead of dropping; no
-/// other stock recipe writes the sidecar.
+/// and productcompose honour the epoch through
+/// [`IMAGE_EPOCH_REQUEST_FIELDS`] but not package
+/// summaries, so package summaries travelling to either
+/// refuse instead of dropping; no other stock recipe
+/// writes the sidecar.
 pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
@@ -265,16 +246,25 @@ pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
     "package_summaries",
 ];
 
-/// Request fields the preinstallimage backend honours:
-/// the image fields plus the typed `source_date_epoch`
-/// arming its reproducible profile (canonical step
-/// environment, tar mtime clamp and member order,
-/// single-threaded compression, artifact mode/mtime
-/// pins). Productcompose keeps [`IMAGE_REQUEST_FIELDS`],
-/// so an epoch travelling to it refuses instead of
-/// dropping, and the container-only package summaries
-/// field refuses here likewise.
-pub(crate) const PREINSTALL_REQUEST_FIELDS: &[&str] = &[
+/// Request fields the preinstallimage and productcompose
+/// backends honour: scheduler metadata and the release
+/// counter, accepted unstamped (the image tools stamp no
+/// scheduler counter into the artifact name the
+/// declaration carries), the variant where the format
+/// names one, and the typed `source_date_epoch` arming
+/// each backend's reproducible profile (preinstallimage:
+/// canonical step environment, tar mtime clamp and
+/// member order, single-threaded compression, artifact
+/// mode/mtime pins; productcompose: canonical composer
+/// and milestone-writer environment, milestone mode/mtime
+/// pins). The SBOM generation inputs ride the same list
+/// so the docker and kiwi backends can honour them;
+/// [`validate_image_init`] refuses that dist/configdir
+/// field for these backends. The container-only package
+/// summaries field refuses here instead of dropping, and
+/// a field outside this list refuses at init through the
+/// shared field validation, never dropped.
+pub(crate) const IMAGE_EPOCH_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
     "variant",
@@ -1880,7 +1870,7 @@ mod tests {
             let error = validate_image_init(&request, label).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{label}: {error}");
             let error =
-                validate_image_plan(&request, label, &[], IMAGE_REQUEST_FIELDS).unwrap_err();
+                validate_image_plan(&request, label, &[], IMAGE_EPOCH_REQUEST_FIELDS).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{label}: {error}");
         }
         for fields in [

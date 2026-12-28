@@ -378,6 +378,21 @@ stay executor-owned.
   payload carries extended attributes the GNU spelling
   does not archive.
 
+- productcompose: a declared `source_date_epoch` arms
+  the profile instead of refusing at the request-field
+  check: the product-composer step and the milestone
+  writer step carry the canonical build environment,
+  and the writer-owned milestone stamps pin mode 0644
+  and the epoch mtime, removing any pre-existing stamp
+  first. Bounds not pinned: the tree, iso, and report
+  bytes stay product-composer's own, so a
+  composer-internal timestamp, ordering, or umask the
+  environment does not reach varies until that shape is
+  modelled, and the closure install scriptlets carry no
+  canonical environment. No claim covers those shapes
+  until perturbed-rerun evidence exists (#303; the kiwi
+  profile gap stays tracked there).
+
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are wired as described above; until a

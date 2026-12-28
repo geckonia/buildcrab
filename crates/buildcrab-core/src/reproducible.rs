@@ -604,6 +604,22 @@ pub fn preinstallimage_profile_environment(
     canonical_build_environment(epoch)
 }
 
+/// The productcompose reproducible profile environment
+/// for a declared epoch: the canonical build environment.
+/// The backend stamps it on the product-composer step and
+/// the milestone writer step, and the writer-owned
+/// milestone stamps pin mode 0644 and the epoch mtime.
+/// The bound is the composer itself: the tree, iso, and
+/// report bytes product-composer writes stay its own, so
+/// a composer-internal timestamp, ordering, or umask the
+/// environment does not reach is detected by the
+/// perturbed-rerun gate, never claimed.
+pub fn productcompose_profile_environment(
+    epoch: u64,
+) -> Result<BTreeMap<String, String>, ReproError> {
+    canonical_build_environment(epoch)
+}
+
 /// Compressor lines the arch profile appends to the generated
 /// `makepkg.conf` after it sources the root configuration, so
 /// package compression cannot depend on the CPU count: stock
@@ -1423,6 +1439,13 @@ mod tests {
         assert_eq!(preinstall["HOSTNAME"], CANONICAL_HOSTNAME);
         assert!(preinstallimage_profile_environment(0).is_err());
         assert!(preinstallimage_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
+
+        let productcompose = productcompose_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(productcompose["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(productcompose["TZ"], "UTC");
+        assert_eq!(productcompose["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert!(productcompose_profile_environment(0).is_err());
+        assert!(productcompose_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
         // Every pinned compressor is single-threaded; the
         // stock zstd line's -T0 never survives the profile.
         for line in ARCH_PROFILE_COMPRESSORS {

@@ -91,7 +91,7 @@ use buildcrab_core::runner::RunAs;
 use buildcrab_core::runner::StepText;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, PREINSTALL_REQUEST_FIELDS, other_artifact_spec, read_recipe,
+    IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS, other_artifact_spec, read_recipe,
     rpm_install_plan, validate_bare_name, validate_image_init, validate_image_plan,
     validate_recipe_name, workdir,
 };
@@ -780,7 +780,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        PREINSTALL_REQUEST_FIELDS
+        IMAGE_EPOCH_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -815,7 +815,7 @@ impl RecipeBackend for PreinstallImageBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "preinstallimage", &[], PREINSTALL_REQUEST_FIELDS)?;
+        validate_image_plan(request, "preinstallimage", &[], IMAGE_EPOCH_REQUEST_FIELDS)?;
         self.validate_init(request)?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;

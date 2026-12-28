@@ -498,7 +498,7 @@ debian-in-archive, and zstd debian archive forms)
 compared clean against stock obs-build on a local
 stack, and those shapes are claim evidence. The
 control-form overlay and the control-form
-`build.origtar` gzip export are claim evidence by the
+`build.origtar` export are claim evidence by the
 local dual-run route (`scripts/deb-overlay-dualrun.sh`,
 `scripts/deb-origtar-dualrun.sh`): OBS package sources
 upload as flat files (a nested `debian/control` upload
@@ -516,14 +516,18 @@ fixture is the `debian/control` spelling carrying both
 overlays; the `debian.control` spelling and each
 single-overlay subset are asserted directly at the
 declare/validate/plan level in unit tests, not
-dual-run. The origtar fixture is the gzip form, and
-the comparison also covers the exported tarball's
-listing and decompressed payload bytes (the gzip header
-timestamp is a waived difference: stock stamps
-wall-clock time, the engine exports with `gzip -n`);
-the pristine-tar delta form recreates through a
-different tool, is asserted at the same unit level,
-and still refuses on the claimed tuple.
+dual-run. The origtar fixture mixes the gzip form and
+the pristine-tar delta form in one directory, as stock
+exports each tarball by its own form, and the comparison
+also covers both exported tarballs' listings and
+decompressed payload bytes, the delta form's recreated
+bytes exactly (the gzip form's header timestamp is a
+waived difference: stock stamps wall-clock time, the
+engine exports with `gzip -n`). A root without
+`pristine-tar` refuses the delta form naming the tool,
+as stock recreation fails there too; more than one delta
+per tarball refuses at declaration instead of stock's
+first-glob pick.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

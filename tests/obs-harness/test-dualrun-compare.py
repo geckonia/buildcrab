@@ -5321,9 +5321,10 @@ try:
             stock_zst, "preinstallimage.tar.zst")
         assert problem is None and rows == base_rows, problem
         # A root-sized archive: expanded past one zstd
-        # block and compressed past one 64K read, so
-        # buffered-output drains interleave with pending
-        # input. Rows judge clean and equal the gzip rows.
+        # block, so a decompressed block overshoots the
+        # read size with compressed input still pending
+        # and buffered-output drains interleave with it.
+        # Rows judge clean and equal the gzip rows.
         big_specs = [
             {"name": f"usr/share/blob{index}",
              "data": bytes(

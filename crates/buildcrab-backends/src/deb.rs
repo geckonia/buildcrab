@@ -784,6 +784,15 @@ fn rejected_stock_compression(
         if signed == prefix {
             return Some("none".to_owned());
         }
+        // `.tgz` replaces the `.tar` of a tarball role
+        // prefix; dpkg-source does not recognise it in a
+        // stock role either, so it refuses by name like
+        // every other rejected compression.
+        if let Some(stem) = prefix.strip_suffix(".tar")
+            && signed == format!("{stem}.tgz")
+        {
+            return Some("tgz".to_owned());
+        }
         if let Some(ext) = signed.strip_prefix(&format!("{prefix}.")) {
             if !ext.is_empty()
                 && ext.chars().all(|c| c.is_ascii_alphanumeric())
@@ -4022,8 +4031,18 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let stock_shaped_sibling = |name: &str| {
         // An unlisted format keeps the native-shaped
         // exemption, so its refusal stays the stock
-        // format refusal naming the format.
-        let format = dsc_format.unwrap_or(DscFormat::Native);
+        // format refusal naming the format. A 3.0 (git)
+        // source carries no stock tarball role, so it
+        // keeps the same exemption: an unlisted
+        // native-shaped tarball sibling beside the bundle
+        // is a stray stock file, not a debtransform
+        // trigger, and the stock arm judges it (the
+        // sibling audit refuses it by name) instead of
+        // the template arm refusing the git format.
+        let format = match dsc_format {
+            Some(DscFormat::Git) | None => DscFormat::Native,
+            Some(format) => format,
+        };
         let signed = name.strip_suffix(".asc").unwrap_or(name);
         let prefixes = stock_role_prefixes(&source, &version_without_epoch, format);
         if prefixes.iter().any(|prefix| {
@@ -4031,6 +4050,10 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
                 || signed
                     .strip_prefix(prefix)
                     .is_some_and(|rest| rest.starts_with('.'))
+                // The `.tgz` spelling of a tarball role.
+                || prefix
+                    .strip_suffix(".tar")
+                    .is_some_and(|stem| signed == format!("{stem}.tgz"))
         }) {
             return true;
         }
@@ -4042,7 +4065,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
                 .and_then(|(upstream, _)| {
                     signed.strip_prefix(&format!("{source}_{upstream}.orig-"))
                 })
-                .and_then(|rest| rest.split_once(".tar"))
+                .and_then(|rest| rest.split_once(".tar").or_else(|| rest.split_once(".tgz")))
                 .is_some_and(|(component, suffix)| {
                     !component.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))
                 })
@@ -7068,6 +7091,14 @@ mod tests {
                 vec!["hello_1.0.tar"],
                 "none",
             ),
+            ("3.0 (native)", "hello", "1.0", vec!["hello_1.0.tgz"], "tgz"),
+            (
+                "3.0 (quilt)",
+                "hello",
+                "1.0-1",
+                vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.debian.tgz"],
+                "tgz",
+            ),
             (
                 "3.0 (quilt)",
                 "hello",
@@ -7290,6 +7321,27 @@ mod tests {
             dsc_err(&no_bundle, &["hello_1.0.tar.gz", "hello_1.0.gitshallow"]),
             BackendError::Unsupported(_)
         ));
+
+        // A `debian.foo` 3.0 (git) source with an unlisted
+        // native-shaped tarball sibling routes to the
+        // stock arm, not the debtransform template arm:
+        // the stray tarball is a stock-shaped sibling, so
+        // the sibling audit refuses it by name instead of
+        // the template arm refusing the git format. The
+        // bundle alone declares (above).
+        let git_foo = "Format: 3.0 (git)\nSource: debian.foo\nBinary: debian.foo\nArchitecture: amd64\nVersion: 1.0\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n debian.foo deb misc optional arch=amd64\nFiles:\n 0123456789abcdef0123456789abcdef 1234 debian.foo_1.0.git\n";
+        for stray in [
+            "debian.foo_1.0.tar.gz",
+            "debian.foo_1.0.tar.zst",
+            "debian.foo_1.0.tgz",
+        ] {
+            let error = dsc_err(git_foo, &["debian.foo_1.0.git", stray]);
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(stray) && !message.contains("debtransform")),
+                "{stray}: {error}"
+            );
+        }
 
         // A quilt orig signature beside its orig tarball
         // declares; signing the debian tarball refuses.
@@ -9508,9 +9560,10 @@ mod tests {
 
     #[test]
     fn debtransform_zst_debian_archive_and_series_strip_spelling() {
-        // A zstd debian archive is the same shape as the
-        // modelled upstream .tar.zst and stock-listing
-        // .debian.tar.zst: discovered as the single
+        // A zstd debian archive is the debtransform shape,
+        // distinct from a stock .debian.tar.zst listing
+        // (which refuses naming the compression, as
+        // dpkg-source rejects it): discovered as the single
         // debian.tar.zst sibling, or named by
         // DEBTRANSFORM-FILES-TAR. A series strip level may
         // carry its level as the next token (`-p 0`), the

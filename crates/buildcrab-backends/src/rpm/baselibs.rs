@@ -1,5 +1,9 @@
 //! Internal baselibs (`--baselibs-internal`), fail-closed.
 //!
+//! The literal `baselibs.conf` directive grammar is
+//! `opensuse_spec_model::baselibs`; generation policy,
+//! refusal bounds, and rendering stay here.
+//!
 //! Stock obs-build runs `mkbaselibs` from inside the build root
 //! after the build; when the root carries no `mkbaselibs`, the
 //! internal form warns and skips. Generation produces packages
@@ -123,6 +127,10 @@
 use std::path::{Path, PathBuf};
 
 use buildcrab_core::backend::BackendError;
+use opensuse_spec_model::baselibs::{
+    BaselibsConf, BaselibsDirective, BaselibsDirectiveKind, BaselibsNamed, BaselibsSection,
+    BaselibsShapingKind, BaselibsShapingLine, parse_baselibs_conf,
+};
 
 use super::spec::{SpecSummary, parse_spec};
 
@@ -167,214 +175,83 @@ pub(crate) fn modelled_baselibs_target(source: &str, target: &str) -> bool {
     })
 }
 
-/// The `arch`/`targettype`/`targetarch` prefixes narrowing
-/// one config line, stripped once each in that order with
-/// one exact value each, as `mkbaselibs` strips them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Prefixes {
-    arch: Option<String>,
-    targettype: Option<String>,
-    targetarch: Option<String>,
+/// Targets generation would use for a package built for
+/// `arch`: the global mapping plus local declarations.
+/// Generation policy over the spec-model grammar, so it
+/// stays here as free functions over [`BaselibsConf`].
+fn targets_for<'a>(conf: &'a BaselibsConf, arch: &str) -> Vec<(&'a str, &'a str)> {
+    let mut targets: Vec<(&str, &str)> = GLOBAL_TARGETS
+        .iter()
+        .filter(|(source, _, _)| *source == arch)
+        .map(|(_, targetarch, targettype)| (*targetarch, *targettype))
+        .collect();
+    for target in &conf.targets {
+        if target.source.as_deref().is_none_or(|source| source == arch) {
+            targets.push((&target.target_arch, &target.target_type));
+        }
+    }
+    targets
 }
 
-impl Prefixes {
-    /// Whether every present prefix matches one target
-    /// `(target arch, target type)` for a package built for
-    /// `arch`.
-    fn matches(&self, arch: &str, target: &(&str, &str)) -> bool {
-        self.arch.as_deref().is_none_or(|prefix| prefix == arch)
-            && self
-                .targettype
-                .as_deref()
-                .is_none_or(|prefix| prefix == target.1)
-            && self
-                .targetarch
-                .as_deref()
-                .is_none_or(|prefix| prefix == target.0)
+/// Named packages generation would produce for a package
+/// built for `arch`: a target exists for the architecture,
+/// every prefix on the naming line matches that one target,
+/// and no `block!` for the package (or for every package)
+/// matches the same target. Judged per target, as stock
+/// evaluates one target at a time: a block narrowed to one
+/// target type does not suppress generation for another.
+fn naming_for<'a>(conf: &'a BaselibsConf, arch: &str) -> Vec<&'a BaselibsNamed> {
+    let targets = targets_for(conf, arch);
+    if targets.is_empty() {
+        return Vec::new();
     }
+    conf.named
+        .iter()
+        .filter(|named| {
+            targets
+                .iter()
+                .any(|target| generates_for(conf, named, arch, target))
+        })
+        .collect()
+}
 
-    /// Prefix words on the line, for locating the value
-    /// after them in the original line text.
-    fn words(&self) -> usize {
-        2 * [
-            self.arch.is_some(),
-            self.targettype.is_some(),
-            self.targetarch.is_some(),
-        ]
+/// Whether generation produces `named` for one target:
+/// every prefix on the naming line matches that target,
+/// and no `block!` for the package (or for every
+/// package) matches the same target. The one per-target
+/// predicate both `naming_for` and `targets_matching`
+/// judge by, so the naming decision and the generated
+/// target list cannot diverge.
+fn generates_for(
+    conf: &BaselibsConf,
+    named: &BaselibsNamed,
+    arch: &str,
+    target: &(&str, &str),
+) -> bool {
+    named.prefixes.matches(arch, target)
+        && !conf.blocked.iter().any(|blocked| {
+            (matches!(&blocked.section, BaselibsSection::All)
+                || matches!(&blocked.section, BaselibsSection::Named(name) if name == &named.name))
+                && blocked.prefixes.matches(arch, target)
+        })
+}
+
+/// Targets generation would produce `named` for, judged
+/// per target exactly as `naming_for` judges naming.
+fn targets_matching<'a>(
+    conf: &'a BaselibsConf,
+    named: &BaselibsNamed,
+    arch: &str,
+) -> Vec<(&'a str, &'a str)> {
+    targets_for(conf, arch)
         .into_iter()
-        .filter(|present| *present)
-        .count()
-    }
-}
-
-/// One package a `baselibs.conf` names, with the prefixes that
-/// narrow when the naming applies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Named {
-    name: String,
-    prefixes: Prefixes,
-}
-
-/// The package section a `block!` line sits in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BlockedSection {
-    /// Before any package line: stock blocks every package.
-    All,
-    /// A literal package section: blocks that package.
-    Named(String),
-    /// A regex package section, carrying the pattern: which
-    /// literal packages it matches is not modelled, so a
-    /// `block!` here refuses where it could block
-    /// generation instead of suppressing nothing.
-    Regex(String),
-    /// A package section stock never collects (a dotted rpm
-    /// name): generation is never invoked for it, so its
-    /// section suppresses nothing and lines inside it are
-    /// inert for the no-op proof.
-    Inert,
-}
-
-/// One `block!` line: its package section and the prefixes
-/// narrowing the targets it blocks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Blocked {
-    name: BlockedSection,
-    prefixes: Prefixes,
-}
-
-/// One filter rule or placement directive, with the
-/// section it sits in, the prefixes narrowing both the
-/// section and the line, and its file order: inert where
-/// generation creates nothing or the prefixes narrow it
-/// away from the generation target, applied (or refused,
-/// outside the modelled bound) where it would shape a
-/// produced package. `kind` is the directive word
-/// (`baselib` for a bare filter rule) and `value` the raw
-/// remainder after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShapingLine {
-    section: BlockedSection,
-    section_prefixes: Prefixes,
-    prefixes: Prefixes,
-    kind: String,
-    value: String,
-    line: String,
-    order: usize,
-    /// A regex package section precedes this line, so a
-    /// `<match1>` substitution could carry its capture.
-    regex_seen: bool,
-}
-
-/// One dependency, scriptlet, or `autoreqprov` directive,
-/// with the section it sits in and the prefixes narrowing
-/// both the section and the line. `value` is the raw
-/// remainder after the directive word, substitutions
-/// unapplied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Directive {
-    section: BlockedSection,
-    section_prefixes: Prefixes,
-    prefixes: Prefixes,
-    kind: String,
-    value: String,
-    line: String,
-    order: usize,
-    /// A regex package section precedes this line, so a
-    /// `<match1>` substitution could carry its capture.
-    regex_seen: bool,
-}
-
-/// The parsed `baselibs.conf`: named packages, `block!`
-/// lines, locally declared targets as
-/// `(source arch, target arch, target type)` with `None` for a
-/// bare `targets` line that applies to every architecture,
-/// and lines outside the modelled grammar.
-#[derive(Debug, Default)]
-struct BaselibsConf {
-    named: Vec<Named>,
-    blocked: Vec<Blocked>,
-    targets: Vec<(Option<String>, String, String)>,
-    /// Lines outside the modelled grammar with the package
-    /// section they sit in: stock dies on such a line only
-    /// when the section matches a built package (or before
-    /// any package line), so the section decides relevance.
-    unrecognised: Vec<(BlockedSection, String)>,
-    /// Filter rules and placement directives in file
-    /// order.
-    shaping: Vec<ShapingLine>,
-    /// Dependency, scriptlet, and `autoreqprov` directives
-    /// in file order, applied per generated package.
-    directives: Vec<Directive>,
-}
-
-impl BaselibsConf {
-    /// Targets generation would use for a package built for
-    /// `arch`: the global mapping plus local declarations.
-    fn targets_for(&self, arch: &str) -> Vec<(&str, &str)> {
-        let mut targets: Vec<(&str, &str)> = GLOBAL_TARGETS
-            .iter()
-            .filter(|(source, _, _)| *source == arch)
-            .map(|(_, targetarch, targettype)| (*targetarch, *targettype))
-            .collect();
-        for (source, targetarch, targettype) in &self.targets {
-            if source.as_deref().is_none_or(|source| source == arch) {
-                targets.push((targetarch, targettype));
+        .filter(|target| generates_for(conf, named, arch, target))
+        .fold(Vec::new(), |mut unique, target| {
+            if !unique.contains(&target) {
+                unique.push(target);
             }
-        }
-        targets
-    }
-
-    /// Named packages generation would produce for a package
-    /// built for `arch`: a target exists for the architecture,
-    /// every prefix on the naming line matches that one target,
-    /// and no `block!` for the package (or for every package)
-    /// matches the same target. Judged per target, as stock
-    /// evaluates one target at a time: a block narrowed to one
-    /// target type does not suppress generation for another.
-    fn naming_for(&self, arch: &str) -> Vec<&Named> {
-        let targets = self.targets_for(arch);
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        self.named
-            .iter()
-            .filter(|named| {
-                targets
-                    .iter()
-                    .any(|target| self.generates_for(named, arch, target))
-            })
-            .collect()
-    }
-
-    /// Whether generation produces `named` for one target:
-    /// every prefix on the naming line matches that target,
-    /// and no `block!` for the package (or for every
-    /// package) matches the same target. The one per-target
-    /// predicate both `naming_for` and `targets_matching`
-    /// judge by, so the naming decision and the generated
-    /// target list cannot diverge.
-    fn generates_for(&self, named: &Named, arch: &str, target: &(&str, &str)) -> bool {
-        named.prefixes.matches(arch, target)
-            && !self.blocked.iter().any(|blocked| {
-                (matches!(&blocked.name, BlockedSection::All)
-                    || matches!(&blocked.name, BlockedSection::Named(name) if name == &named.name))
-                    && blocked.prefixes.matches(arch, target)
-            })
-    }
-
-    /// Targets generation would produce `named` for, judged
-    /// per target exactly as `naming_for` judges naming.
-    fn targets_matching(&self, named: &Named, arch: &str) -> Vec<(&str, &str)> {
-        self.targets_for(arch)
-            .into_iter()
-            .filter(|target| self.generates_for(named, arch, target))
-            .fold(Vec::new(), |mut unique, target| {
-                if !unique.contains(&target) {
-                    unique.push(target);
-                }
-                unique
-            })
-    }
+            unique
+        })
 }
 
 /// One baselibs package generation produces: the built
@@ -567,12 +444,12 @@ fn conf_generation(
         ));
     }
     let packages = package_arches(summary, arch);
-    let naming: Vec<&Named> = packages
+    let naming: Vec<&BaselibsNamed> = packages
         .iter()
         .flat_map(|(_, package_arches)| {
             package_arches
                 .iter()
-                .flat_map(|package_arch| conf.naming_for(package_arch))
+                .flat_map(|package_arch| naming_for(conf, package_arch))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -586,30 +463,31 @@ fn conf_generation(
     // it refuses naming the construct instead of assuming
     // the no-op — even when the modelled lines name only
     // other packages.
-    let section_relevant = |section: &BlockedSection| match section {
-        BlockedSection::All | BlockedSection::Regex(_) => true,
-        BlockedSection::Inert => false,
-        BlockedSection::Named(name) => summary.package_names().any(|package| {
+    let section_relevant = |section: &BaselibsSection| match section {
+        BaselibsSection::All | BaselibsSection::Regex(_) => true,
+        BaselibsSection::Inert => false,
+        BaselibsSection::Named(name) => summary.package_names().any(|package| {
             name == package
                 || *name == format!("{package}-debuginfo")
                 || *name == format!("{package}-debugsource")
                 || package.contains('%')
         }),
     };
-    if let Some((_, line)) = conf
+    if let Some(unrecognised) = conf
         .unrecognised
         .iter()
-        .find(|(section, _)| section_relevant(section))
+        .find(|unrecognised| section_relevant(&unrecognised.section))
         && packages.iter().any(|(_, package_arches)| {
             package_arches
                 .iter()
-                .any(|package_arch| !conf.targets_for(package_arch).is_empty())
+                .any(|package_arch| !targets_for(conf, package_arch).is_empty())
         })
     {
         return Err(BackendError::Unsupported(format!(
             "baselibs.conf carries a line outside the modelled grammar \
-             ({line:?}); baselibs generation cannot be verified and \
-             is not supported for it; refusing"
+             ({:?}); baselibs generation cannot be verified and \
+             is not supported for it; refusing",
+            unrecognised.line
         )));
     }
     if naming.is_empty() {
@@ -637,7 +515,7 @@ fn conf_generation(
     let mut generated: Vec<BaselibsPackage> = Vec::new();
     for (package, package_arches) in &packages {
         for package_arch in package_arches {
-            for named in conf.naming_for(package_arch) {
+            for named in naming_for(conf, package_arch) {
                 let debuginfo_variant = format!("{package}-debuginfo");
                 let debugsource = format!("{package}-debugsource");
                 if named.name != *package
@@ -670,7 +548,7 @@ fn conf_generation(
                         named.name
                     )));
                 }
-                let targets = conf.targets_matching(named, package_arch);
+                let targets = targets_matching(conf, named, package_arch);
                 // A `block!` in a regex package section could
                 // match this package in stock and suppress
                 // generation for a target its prefixes match;
@@ -679,16 +557,20 @@ fn conf_generation(
                 // generating past a possible block. A regex
                 // block narrowed away from every generation
                 // target suppresses nothing and stays inert.
-                if let Some(pattern) = conf.blocked.iter().find_map(|blocked| match &blocked.name {
-                    BlockedSection::Regex(pattern)
-                        if targets
-                            .iter()
-                            .any(|target| blocked.prefixes.matches(package_arch, target)) =>
-                    {
-                        Some(pattern)
-                    }
-                    _ => None,
-                }) {
+                if let Some(pattern) =
+                    conf.blocked
+                        .iter()
+                        .find_map(|blocked| match &blocked.section {
+                            BaselibsSection::Regex(pattern)
+                                if targets.iter().any(|target| {
+                                    blocked.prefixes.matches(package_arch, target)
+                                }) =>
+                            {
+                                Some(pattern)
+                            }
+                            _ => None,
+                        })
+                {
                     return Err(BackendError::Unsupported(format!(
                         "baselibs.conf carries a block! in regex package section {pattern:?} that could block {package}; regex block matching is not modelled and baselibs generation is not supported for it; refusing"
                     )));
@@ -740,7 +622,7 @@ fn conf_generation(
                             "baselibs.conf names {package} but the spec already builds {generated_name}; refusing to overwrite it"
                         )));
                     }
-                    let applicable: Vec<&Directive> = evaluated.directives.iter().collect();
+                    let applicable: Vec<&BaselibsDirective> = evaluated.directives.iter().collect();
                     let (autoreqprov, dependencies, scriptlets) = resolve_directives(
                         &applicable,
                         summary,
@@ -1650,7 +1532,7 @@ pub fn validate_baselibs_internal_recipe(
     {
         return Ok(());
     }
-    let naming: Vec<&Named> = confs
+    let naming: Vec<&BaselibsNamed> = confs
         .iter()
         .flat_map(|(_, conf)| conf.named.iter())
         .collect();
@@ -1722,7 +1604,7 @@ fn read_confs(sources: &Path, recipe: &Path) -> Result<Vec<(PathBuf, BaselibsCon
                 "cannot read baselibs.conf as UTF-8 text: {error}; refusing"
             ))
         })?;
-        confs.push((relative, parse_conf(&text)));
+        confs.push((relative, parse_baselibs_conf(&text)));
     }
     Ok(confs)
 }
@@ -1781,7 +1663,7 @@ struct EvaluatedShaping {
     configdir: String,
     legacy_version: String,
     rules: Vec<String>,
-    directives: Vec<Directive>,
+    directives: Vec<BaselibsDirective>,
 }
 
 /// Evaluate the shaping lines for `package` generating for
@@ -1820,10 +1702,10 @@ fn evaluate_shaping(
     let mut legacy_version = String::new();
     let mut baselib_rules: Vec<String> = Vec::new();
     let mut config_rules: Vec<String> = Vec::new();
-    let mut directives: Vec<Directive> = Vec::new();
+    let mut directives: Vec<BaselibsDirective> = Vec::new();
     enum Event<'a> {
-        Directive(&'a Directive),
-        Shaping(&'a ShapingLine),
+        Directive(&'a BaselibsDirective),
+        Shaping(&'a BaselibsShapingLine),
     }
     let mut events: Vec<(usize, Event<'_>)> = conf
         .directives
@@ -1868,9 +1750,9 @@ fn evaluate_shaping(
                     continue;
                 }
                 match &directive.section {
-                    BlockedSection::All => {}
-                    BlockedSection::Named(name) if name == package => {}
-                    BlockedSection::Regex(_) => return Err(refuse(&directive.line)),
+                    BaselibsSection::All => {}
+                    BaselibsSection::Named(name) if name == package => {}
+                    BaselibsSection::Regex(_) => return Err(refuse(&directive.line)),
                     _ => continue,
                 }
                 let mut directive = directive.clone();
@@ -1901,22 +1783,22 @@ fn evaluate_shaping(
                 }
                 let applies = if placement {
                     true
-                } else if shaping.kind == "targetname" {
+                } else if shaping.kind == BaselibsShapingKind::TargetName {
                     match &shaping.section {
-                        BlockedSection::All => true,
-                        BlockedSection::Named(name) => name == package,
-                        BlockedSection::Regex(_) => {
+                        BaselibsSection::All => true,
+                        BaselibsSection::Named(name) => name == package,
+                        BaselibsSection::Regex(_) => {
                             return Err(refuse(&shaping.line));
                         }
-                        BlockedSection::Inert => false,
+                        BaselibsSection::Inert => false,
                     }
                 } else {
                     match &shaping.section {
-                        BlockedSection::Named(name) => name == package,
-                        BlockedSection::Regex(_) => {
+                        BaselibsSection::Named(name) => name == package,
+                        BaselibsSection::Regex(_) => {
                             return Err(refuse(&shaping.line));
                         }
-                        BlockedSection::All | BlockedSection::Inert => false,
+                        BaselibsSection::All | BaselibsSection::Inert => false,
                     }
                 };
                 if !applies {
@@ -2390,27 +2272,6 @@ fn translate_regex(pattern: &str, line: &str) -> Result<TranslatedRegex, Backend
     Ok(TranslatedRegex { ere, capture_map })
 }
 
-/// Placement directives and filter rules shape the
-/// generated package but never decide whether generation
-/// happens for a named package: inert when generation
-/// creates nothing or their prefixes narrow them away
-/// from the generation target, applied by
-/// `evaluate_shaping` when they would shape a produced
-/// package. Dependency, scriptlet, and `autoreqprov`
-/// directives are modelled (`resolve_directives`).
-/// Anything else outside the naming grammar is
-/// unrecognised and refuses where naming could apply,
-/// rather than being read as inert by guesswork.
-const SHAPING_DIRECTIVES: &[&str] = &[
-    "extension",
-    "prefix",
-    "configdir",
-    "targetname",
-    "legacyversion",
-    "baselib",
-    "config",
-];
-
 /// Dependency directives in stock rendering order, with
 /// `suggests` where stock collects it: stock never prints
 /// the suggests list, so carrying it is a deliberate
@@ -2555,7 +2416,7 @@ struct DependencyEntry {
 /// and merge with the ldconfig `%post`/`%postun` pair, and
 /// anything outside that grammar refuses naming the line.
 fn resolve_directives(
-    directives: &[&Directive],
+    directives: &[&BaselibsDirective],
     summary: &SpecSummary,
     package: &str,
     generated: &str,
@@ -2590,7 +2451,7 @@ fn resolve_directives(
             target_type,
             &directive.line,
         )?;
-        if directive.kind == "autoreqprov" {
+        if directive.kind == BaselibsDirectiveKind::AutoreqProv {
             autoreqprov = match value.trim() {
                 "on" | "yes" | "true" | "1" => true,
                 "off" | "no" | "false" | "0" => false,
@@ -2605,7 +2466,7 @@ fn resolve_directives(
         }
         if let Some((_, entries)) = dependencies
             .iter_mut()
-            .find(|(kind, _)| *kind == directive.kind)
+            .find(|(kind, _)| *kind == directive.kind.as_str())
         {
             if let Some(pattern) = value.strip_prefix('-') {
                 if pattern.is_empty()
@@ -2682,7 +2543,7 @@ fn resolve_directives(
         }
         if let Some((_, section)) = SCRIPTLET_DIRECTIVES
             .iter()
-            .find(|(kind, _)| *kind == directive.kind)
+            .find(|(kind, _)| *kind == directive.kind.as_str())
         {
             if !(value.len() >= 2 && value.starts_with('"') && value.ends_with('"')) {
                 return Err(directive_refusal(
@@ -2807,271 +2668,6 @@ fn render_scriptlets(
         lines.extend(entries.iter().map(|entry| entry.0.clone()));
     }
     Ok(lines)
-}
-
-/// The remainder of a config line after `words`
-/// whitespace-separated words, trimmed: a directive value
-/// with its internal spacing preserved.
-fn line_remainder(line: &str, words: usize) -> &str {
-    let mut rest = line;
-    for _ in 0..words {
-        rest = rest.trim_start();
-        rest = rest
-            .split_once(char::is_whitespace)
-            .map(|(_, remainder)| remainder)
-            .unwrap_or("");
-    }
-    rest.trim_start()
-}
-
-fn parse_conf(text: &str) -> BaselibsConf {
-    let mut conf = BaselibsConf::default();
-    // The package section a `block!` line sits in: the last
-    // naming line seen, as stock tracks the current package.
-    let mut section = BlockedSection::All;
-    let mut section_prefixes = Prefixes::default();
-    let mut order = 0usize;
-    let mut regex_seen = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // A bare line starting `+`, `-`, or `"` is a
-        // baselib filter rule in stock, never a package
-        // name: a package so named needs the `package`
-        // form.
-        if line.starts_with(['+', '-', '"']) {
-            conf.shaping.push(ShapingLine {
-                section: section.clone(),
-                section_prefixes: section_prefixes.clone(),
-                prefixes: Prefixes::default(),
-                kind: "baselib".to_owned(),
-                value: line.to_owned(),
-                line: line.to_owned(),
-                order,
-                regex_seen,
-            });
-            order += 1;
-            continue;
-        }
-        if is_package_name(line) {
-            section = BlockedSection::Named(line.to_owned());
-            section_prefixes = Prefixes::default();
-            conf.named.push(Named {
-                name: line.to_owned(),
-                prefixes: Prefixes::default(),
-            });
-            continue;
-        }
-        let mut tokens: Vec<&str> = line.split_whitespace().collect();
-        // Local target declarations: `arch <arch> targets
-        // <targetarch>[:<targettype>] ...`, or a bare `targets`
-        // line applying to every architecture.
-        let targets_at = if tokens.first() == Some(&"targets") {
-            Some((None, 1))
-        } else if tokens.len() > 2 && tokens[0] == "arch" && tokens[2] == "targets" {
-            Some((Some(tokens[1].to_owned()), 3))
-        } else {
-            None
-        };
-        if let Some((source, start)) = targets_at {
-            if start == tokens.len() || source.as_deref().is_some_and(|arch| arch.contains('<')) {
-                conf.unrecognised.push((section.clone(), line.to_owned()));
-                continue;
-            }
-            // Stock splits the target list on whitespace only;
-            // a comma stays part of the one target token.
-            for target in &tokens[start..] {
-                let target = *target;
-                let (targetarch, targettype) = match target.split_once(':') {
-                    Some((targetarch, targettype)) => (targetarch, targettype),
-                    None => (target, ""),
-                };
-                conf.targets
-                    .push((source.clone(), targetarch.to_owned(), targettype.to_owned()));
-            }
-            continue;
-        }
-        // Prefixes as mkbaselibs strips them: `arch` once,
-        // then `targettype` once, then `targetarch` once, each
-        // one exact value. A repeated or out-of-order prefix
-        // stays in the line and makes it unrecognised below
-        // instead of narrowing by a grammar stock does not
-        // have. A substitution value (`<targettype>`) is
-        // likewise unmodelled. A line of prefixes alone names
-        // nothing.
-        let mut prefixes = Prefixes::default();
-        let mut unmodelled_prefix = false;
-        for kind in ["arch", "targettype", "targetarch"] {
-            if tokens.len() >= 2 && tokens[0] == kind {
-                if tokens[1].contains('<') {
-                    unmodelled_prefix = true;
-                    break;
-                }
-                let value = Some(tokens[1].to_owned());
-                match kind {
-                    "arch" => prefixes.arch = value,
-                    "targettype" => prefixes.targettype = value,
-                    _ => prefixes.targetarch = value,
-                }
-                tokens.drain(..2);
-            }
-        }
-        if unmodelled_prefix {
-            conf.unrecognised.push((section.clone(), line.to_owned()));
-            continue;
-        }
-        if tokens.is_empty() {
-            continue;
-        }
-        // Naming: `package <name>`, or the bare name stock
-        // rewrites to that form after stripping prefixes.
-        let name = if tokens.len() == 2 && tokens[0] == "package" && is_package_name(tokens[1]) {
-            Some(tokens[1])
-        } else if tokens.len() == 1
-            && is_package_name(tokens[0])
-            && !tokens[0].starts_with(['+', '-', '"'])
-        {
-            Some(tokens[0])
-        } else {
-            None
-        };
-        if let Some(name) = name {
-            section = BlockedSection::Named(name.to_owned());
-            section_prefixes = prefixes.clone();
-            let named = Named {
-                name: name.to_owned(),
-                prefixes,
-            };
-            if !conf.named.contains(&named) {
-                conf.named.push(named);
-            }
-            continue;
-        }
-        if tokens == ["block!"] {
-            conf.blocked.push(Blocked {
-                name: section.clone(),
-                prefixes,
-            });
-            continue;
-        }
-        // A dotted package name is outside the charset stock
-        // collects rpm names in (the dot form is the deb
-        // variant), so naming it generates nothing in either
-        // the `package <name>` or the bare form stock rewrites
-        // to it; its section is inert.
-        if (tokens.len() == 2 && tokens[0] == "package" && is_dotted_package_name(tokens[1]))
-            || (tokens.len() == 1
-                && is_dotted_package_name(tokens[0])
-                && !tokens[0].starts_with(['+', '-', '"']))
-        {
-            section = BlockedSection::Inert;
-            section_prefixes = prefixes;
-            continue;
-        }
-        // A regex package section (`package /.../`) names no
-        // package by itself in stock — the named-package gate
-        // collects literal names only — so it arms no naming
-        // here; a `block!` inside it is judged in
-        // `conf_generation`, where the generation targets it
-        // could block are known.
-        if tokens.len() == 2
-            && tokens[0] == "package"
-            && tokens[1].starts_with('/')
-            && tokens[1].ends_with('/')
-            && tokens[1].len() > 2
-        {
-            section = BlockedSection::Regex(tokens[1].to_owned());
-            section_prefixes = prefixes;
-            regex_seen = true;
-            continue;
-        }
-        // Dependency, scriptlet, and `autoreqprov`
-        // directives never decide whether generation
-        // happens; they are recorded with their section and
-        // prefixes and resolved per generated package. The
-        // value is the raw remainder after the directive
-        // word, spacing inside quotes preserved.
-        if tokens.len() >= 2
-            && (DEPENDENCY_DIRECTIVES
-                .iter()
-                .any(|(kind, _)| *kind == tokens[0])
-                || SCRIPTLET_DIRECTIVES
-                    .iter()
-                    .any(|(kind, _)| *kind == tokens[0])
-                || tokens[0] == "autoreqprov")
-        {
-            conf.directives.push(Directive {
-                section: section.clone(),
-                section_prefixes: section_prefixes.clone(),
-                value: line_remainder(line, prefixes.words() + 1).to_owned(),
-                prefixes,
-                kind: tokens[0].to_owned(),
-                line: line.to_owned(),
-                order,
-                regex_seen,
-            });
-            order += 1;
-            continue;
-        }
-        // Filter rules and placement directives never decide
-        // whether generation happens (see
-        // `SHAPING_DIRECTIVES`); they are recorded with their
-        // section and prefixes and evaluated per generated
-        // package.
-        if tokens.first().is_some_and(|first| {
-            first.starts_with(['+', '-', '"'])
-                || (tokens.len() >= 2 && SHAPING_DIRECTIVES.contains(first))
-        }) {
-            let (kind, value) = if SHAPING_DIRECTIVES.contains(&tokens[0]) {
-                (
-                    tokens[0].to_owned(),
-                    line_remainder(line, prefixes.words() + 1).to_owned(),
-                )
-            } else {
-                (
-                    "baselib".to_owned(),
-                    line_remainder(line, prefixes.words()).to_owned(),
-                )
-            };
-            conf.shaping.push(ShapingLine {
-                section: section.clone(),
-                section_prefixes: section_prefixes.clone(),
-                prefixes,
-                kind,
-                value,
-                line: line.to_owned(),
-                order,
-                regex_seen,
-            });
-            order += 1;
-            continue;
-        }
-        conf.unrecognised.push((section.clone(), line.to_owned()));
-    }
-    conf
-}
-
-/// The package-name charset `mkbaselibs` collects rpm names
-/// in (`get_pkgnames`): `[-+_a-zA-Z0-9]+`, no dot and no
-/// first-character restriction — the dotted charset is the
-/// deb variant (`get_debpkgnames`).
-fn is_package_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_'))
-}
-
-/// A dotted name in the deb charset
-/// (`[-+_a-zA-Z0-9.]+` carrying a dot): a real package name
-/// stock's rpm collection never picks up.
-fn is_dotted_package_name(value: &str) -> bool {
-    value.contains('.')
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.'))
 }
 
 #[cfg(test)]

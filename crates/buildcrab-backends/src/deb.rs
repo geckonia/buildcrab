@@ -121,6 +121,10 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::StepText;
 use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 use deb822_lossless::{Deb822, Paragraph};
+use opensuse_spec_model::baselibs::{
+    BaselibsDirectiveKind, BaselibsNamed, BaselibsSection, BaselibsShapingKind, BaselibsTarget,
+    parse_baselibs_deb_conf,
+};
 
 use super::{
     check_unique, claimed_tuple, provider_declaration_check, provider_dirs_step,
@@ -1572,43 +1576,31 @@ fn judge_obscpio(path: &Path) -> Result<ObscpioJudged, BackendError> {
     })
 }
 
-/// A parsed `baselibs-deb.conf`: the packages it names, the
+/// A judged `baselibs-deb.conf`: the packages it names, the
 /// targets it declares, and the generation-shaping
 /// directives it carries, each with the package section it
 /// sits in (`None` before any package section, or in a regex
-/// section, where it can apply to any named package).
+/// section, where it can apply to any named package). The
+/// literal grammar is `opensuse_spec_model::baselibs`; the
+/// deb generation policy over it stays here.
 #[derive(Debug, Default)]
 struct BaselibsConfig {
     named: Vec<BaselibsNamed>,
     blocked: Vec<BaselibsNamed>,
-    targets: Vec<(Option<String>, String, String)>,
+    targets: Vec<BaselibsTarget>,
     shaping: Vec<(Option<String>, String)>,
 }
 
-/// One `baselibs-deb.conf` package naming (or `block!`),
-/// narrowed by the `arch` / `targettype` / `targetarch`
-/// prefixes stock strips in that order.
-#[derive(Debug, Clone)]
-struct BaselibsNamed {
-    name: String,
-    arch: Option<String>,
-    targettype: Option<String>,
-    targetarch: Option<String>,
-}
-
-impl BaselibsNamed {
-    fn matches(&self, name: &str, arch: &str, targetarch: &str, targettype: &str) -> bool {
-        self.name == name
-            && self.arch.as_deref().is_none_or(|value| value == arch)
-            && self
-                .targettype
-                .as_deref()
-                .is_none_or(|value| value == targettype)
-            && self
-                .targetarch
-                .as_deref()
-                .is_none_or(|value| value == targetarch)
-    }
+/// Whether one naming (or `block!`) applies to `name` built
+/// for `arch` generating for `(targetarch, targettype)`.
+fn baselibs_named_matches(
+    named: &BaselibsNamed,
+    name: &str,
+    arch: &str,
+    targetarch: &str,
+    targettype: &str,
+) -> bool {
+    named.name == name && named.prefixes.matches(arch, &(targetarch, targettype))
 }
 
 /// One baselibs generation the plan runs: the built package
@@ -1622,141 +1614,83 @@ struct BaselibsPair {
     targettype: String,
 }
 
-/// Parse a `baselibs-deb.conf` in the shape stock
-/// `mkbaselibs` reads: blank and comment lines, `arch <arch>
-/// targets <target>...` declarations, package namings (bare
-/// or `package <name>`, narrowed by prefixes), `block!`, and
-/// section directives. Directives the deb generation ignores
-/// (payload filters, `extension`, `configdir`, `targetname`,
-/// `legacyversion`, `autoreqprov`) parse and drop, as stock
-/// drops them for debs; generation-shaping directives
-/// (relations, maintainer scripts, `prefix`) are recorded
-/// for the judge. A line stock cannot read refuses naming
-/// it, as stock dies on it.
+/// Parse a `baselibs-deb.conf` through the spec-model
+/// grammar and judge the deb policy over it: directives
+/// the deb generation ignores (payload filters, `extension`,
+/// `configdir`, `targetname`, `legacyversion`,
+/// `autoreqprov`) parse and drop, as stock drops them for
+/// debs; generation-shaping directives (relations,
+/// maintainer scripts, `prefix`) are recorded for the
+/// judge. A line outside the grammar, a naming that is not
+/// a valid Debian package name, and a target with no
+/// architecture refuse naming it, as stock dies on it.
 fn parse_baselibs_config(text: &str, what: &str) -> Result<BaselibsConfig, BackendError> {
-    let mut config = BaselibsConfig::default();
-    let mut section: Option<String> = None;
-    let mut regex_section = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        // Target declarations: `arch <arch> targets ...` or
-        // a bare `targets ...` applying to every arch.
-        let target_decl = match tokens.as_slice() {
-            ["arch", arch, "targets", rest @ ..] if !rest.is_empty() => {
-                Some((Some((*arch).to_owned()), rest))
-            }
-            ["targets", rest @ ..] if !rest.is_empty() => Some((None, rest)),
-            _ => None,
-        };
-        if let Some((arch, rest)) = target_decl {
-            for target in rest {
-                let (targetarch, targettype) = match target.split_once(':') {
-                    Some((targetarch, targettype)) => (targetarch, targettype),
-                    None => (*target, ""),
-                };
-                if targetarch.is_empty() {
-                    return Err(BackendError::Unsupported(format!(
-                        "{what}: baselibs-deb.conf target {} is not modelled; targets are <arch>:<type>",
-                        named_value(target)
-                    )));
-                }
-                config
-                    .targets
-                    .push((arch.clone(), targetarch.to_owned(), targettype.to_owned()));
-            }
-            continue;
-        }
-        // Prefixes, stripped once each in stock order.
-        let mut rest = tokens.as_slice();
-        let mut prefixes: [Option<String>; 3] = [None, None, None];
-        for (index, keyword) in ["arch", "targettype", "targetarch"].iter().enumerate() {
-            if rest.len() > 2 && rest[0] == *keyword {
-                prefixes[index] = Some(rest[1].to_owned());
-                rest = &rest[2..];
-            }
-        }
-        let [arch, targettype, targetarch] = prefixes;
-        let named = |name: &str| BaselibsNamed {
-            name: name.to_owned(),
-            arch: arch.clone(),
-            targettype: targettype.clone(),
-            targetarch: targetarch.clone(),
-        };
-        match rest {
-            ["package", name] | [name] if valid_package_name(name) => {
-                config.named.push(named(name));
-                section = Some((*name).to_owned());
-                regex_section = false;
-            }
-            ["package", name] if name.starts_with('/') && name.ends_with('/') => {
-                section = None;
-                regex_section = true;
-            }
-            ["block!"] => {
-                if regex_section {
-                    config.shaping.push((None, "block!".into()));
-                } else if let Some(name) = &section {
-                    config.blocked.push(named(name));
-                } else {
-                    config.shaping.push((None, "block!".into()));
-                }
-            }
-            [keyword, ..]
-                if matches!(
-                    *keyword,
-                    "requires"
-                        | "provides"
-                        | "prereq"
-                        | "obsoletes"
-                        | "conflicts"
-                        | "recommends"
-                        | "supplements"
-                        | "suggests"
-                        | "pre"
-                        | "prein"
-                        | "post"
-                        | "postin"
-                        | "preun"
-                        | "postun"
-                        | "prefix"
-                ) =>
-            {
-                config.shaping.push((
-                    if regex_section { None } else { section.clone() },
-                    (*keyword).to_owned(),
-                ));
-            }
-            [keyword, ..]
-                if matches!(
-                    *keyword,
-                    "baselib"
-                        | "config"
-                        | "extension"
-                        | "configdir"
-                        | "targetname"
-                        | "legacyversion"
-                        | "autoreqprov"
-                ) =>
-            {
-                // The deb generation ignores these, as stock
-                // does: payload filters never filter a deb.
-            }
-            [first, ..] if first.starts_with(['+', '-', '"']) => {
-                // A payload filter line; ignored for debs.
-            }
-            _ => {
-                return Err(BackendError::Unsupported(format!(
-                    "{what}: baselibs-deb.conf line {} is not modelled; stock mkbaselibs cannot read it either",
-                    named_value(line)
-                )));
-            }
+    let conf = parse_baselibs_deb_conf(text);
+    if let Some(unrecognised) = conf.unrecognised.first() {
+        return Err(BackendError::Unsupported(format!(
+            "{what}: baselibs-deb.conf line {} is not modelled; stock mkbaselibs cannot read it either",
+            named_value(&unrecognised.line)
+        )));
+    }
+    for named in &conf.named {
+        if !valid_package_name(&named.name) {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: baselibs-deb.conf line {} is not modelled; stock mkbaselibs cannot read it either",
+                named_value(&named.name)
+            )));
         }
     }
-    Ok(config)
+    for target in &conf.targets {
+        if target.target_arch.is_empty() {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: baselibs-deb.conf target {} is not modelled; targets are <arch>:<type>",
+                named_value(&format!(":{}", target.target_type))
+            )));
+        }
+    }
+    let section_name = |section: &BaselibsSection| match section {
+        BaselibsSection::Named(name) => Some(name.clone()),
+        _ => None,
+    };
+    let mut shaping: Vec<(usize, Option<String>, String)> = Vec::new();
+    for directive in &conf.directives {
+        if directive.kind != BaselibsDirectiveKind::AutoreqProv {
+            shaping.push((
+                directive.order,
+                section_name(&directive.section),
+                directive.kind.as_str().to_owned(),
+            ));
+        }
+    }
+    for line in &conf.shaping {
+        if line.kind == BaselibsShapingKind::Prefix {
+            shaping.push((
+                line.order,
+                section_name(&line.section),
+                line.kind.as_str().to_owned(),
+            ));
+        }
+    }
+    let mut blocked = Vec::new();
+    for block in &conf.blocked {
+        match &block.section {
+            BaselibsSection::Named(name) => blocked.push(BaselibsNamed {
+                name: name.clone(),
+                prefixes: block.prefixes.clone(),
+            }),
+            _ => shaping.push((block.order, None, "block!".to_owned())),
+        }
+    }
+    shaping.sort_by_key(|(order, _, _)| *order);
+    Ok(BaselibsConfig {
+        named: conf.named,
+        blocked,
+        targets: conf.targets,
+        shaping: shaping
+            .into_iter()
+            .map(|(_, section, directive)| (section, directive))
+            .collect(),
+    })
 }
 
 /// Judge a parsed `baselibs-deb.conf` against the declared
@@ -1801,28 +1735,26 @@ fn baselibs_pairs(
             .filter(|(source, _, _)| source == arch)
             .map(|(_, targetarch, targettype)| ((*targetarch).to_owned(), (*targettype).to_owned()))
             .collect();
-        for (declared_arch, targetarch, targettype) in &config.targets {
-            if declared_arch.as_deref().is_none_or(|value| value == arch)
+        for target in &config.targets {
+            if target.source.as_deref().is_none_or(|value| value == arch)
                 && !targets.iter().any(|(seen_arch, seen_type)| {
-                    seen_arch == targetarch && seen_type == targettype
+                    seen_arch == &target.target_arch && seen_type == &target.target_type
                 })
             {
-                targets.push((targetarch.clone(), targettype.clone()));
+                targets.push((target.target_arch.clone(), target.target_type.clone()));
             }
         }
         for (targetarch, targettype) in targets {
             if !config
                 .named
                 .iter()
-                .any(|named| named.matches(name, arch, &targetarch, &targettype))
+                .any(|named| baselibs_named_matches(named, name, arch, &targetarch, &targettype))
             {
                 continue;
             }
-            if config
-                .blocked
-                .iter()
-                .any(|blocked| blocked.matches(name, arch, &targetarch, &targettype))
-            {
+            if config.blocked.iter().any(|blocked| {
+                baselibs_named_matches(blocked, name, arch, &targetarch, &targettype)
+            }) {
                 continue;
             }
             if !matches!(targettype.as_str(), "32bit" | "64bit") {

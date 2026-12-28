@@ -5107,15 +5107,25 @@ impl RecipeBackend for DebBackend {
         // `waived_differences` and refuse on the claimed
         // tuple at init until a clean dual-run covers them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-24",
+            corpus_run: "obs-harness-full-deb-2026-12-28",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
                 "buildcrab-extra",
+                "buildcrab-quilt",
+                "buildcrab-component",
+                "buildcrab-diff",
+                "buildcrab-clearsigned",
+                "buildcrab-buildscript",
+                "buildcrab-baselibs",
+                "buildcrab-transform-diff",
+                "buildcrab-transform-quilt",
+                "buildcrab-transform-archive",
+                "buildcrab-transform-zst",
                 "buildcrab-failing",
                 "buildcrab-unresolvable",
             ],
-            date: "2026-12-24",
+            date: "2026-12-28",
             contract_version: 1,
             format: "deb",
             distro: "debian",
@@ -5124,13 +5134,13 @@ impl RecipeBackend for DebBackend {
             mode: ExecutionMode::EngineRoot,
             waived_differences: &[
                 "scheduler release incarnation in binary names and modelled meta fields",
-                "buildinfo Build-Date wall-clock and the changes checksums carrying it",
+                "buildinfo Build-Date and SOURCE_DATE_EPOCH wall-clock and the changes checksums carrying them",
                 "regenerated source tarball compared by payload entries, not entry prefix, modes, or mtimes",
                 "dsc, changes and buildinfo checksum lines naming the source tarball, dsc, or buildinfo",
                 "_statistics values and download subtree, shape compared per arm",
                 "_buildenv content beyond presence and per-arm identity checks",
                 "build log text beyond canonical stage markers",
-                "payload mtimes",
+                "payload mtimes and linked source artifact mtimes stock preserves",
                 "deb Installed-Size and control-meta length and digest",
             ],
         };

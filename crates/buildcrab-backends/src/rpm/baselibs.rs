@@ -69,6 +69,14 @@
 //! generation deliberately does not replicate; flag or
 //! verify bits with no exact directive rendering refuse
 //! naming the path instead of dropping as stock does),
+//! carried payload keeps its owner and group exactly as
+//! stock renders them and hardlinked payload stays one
+//! hardlink group, and file lang metadata carries where
+//! stock drops FILELANGS silently -- a deliberate
+//! divergence from that silent drop, like file
+//! capabilities; an owner or lang value carrying spec
+//! syntax and a hardlink group carrying a %ghost member
+//! refuse naming the shape,
 //! and pkgconfig `.pc` files
 //! under the library directories are carried — a filter
 //! rule in the local config is generation-shaping and
@@ -669,8 +677,9 @@ fn conf_generation(
 /// (`%config` variants, `%doc`, `%license`, `%readme`,
 /// `%verify` positive and not-bit-inverted, caps
 /// included), and flag or verify bits with no exact
-/// directive rendering, non-root owners, and paths
-/// carrying whitespace or `%`
+/// directive rendering, an owner or lang value carrying
+/// spec syntax, a hardlink group carrying a %ghost
+/// member, and paths carrying whitespace or `%`
 /// refuse naming the path, and a pipe or newline in any
 /// file-list field or a noncanonical path component
 /// (dot, parent, or empty) refuses naming the record
@@ -693,7 +702,12 @@ fn conf_generation(
 /// dropping them; capabilities on a `%ghost` payload
 /// refuse). A relative, trailing-slash, or otherwise
 /// unmodelled prefix and a non-hex icon payload refuse
-/// naming the shape. Absent optional metadata (epoch,
+/// naming the shape. Carried payload keeps its
+/// owner and group exactly as stock renders them and
+/// hardlinked payload stays one hardlink group; file
+/// lang metadata carries where stock drops FILELANGS
+/// silently, a deliberate divergence from that silent
+/// drop. Absent optional metadata (epoch,
 /// group, url, distribution, vendor, packager, disturl)
 /// omits,
 /// absent required metadata (name, version, release,
@@ -754,8 +768,34 @@ while [ $# -gt 0 ]; do
   if [ "$caps_expected" -ne 0 ] && [ "$caps_expected" -ne "$modes_expected" ]; then
     printf '%s\n' "baselibs: capability list carries $caps_expected records for $modes_expected files; refusing" >&2; exit 1
   fi
-  paste -d'|' "$work/files" "$work/caps" > "$work/files.caps" || exit 1
-  mv "$work/files.caps" "$work/files" || exit 1
+  # File lang metadata and hardlink identity join to the
+  # file records by position from their own queries, like
+  # capabilities: stock never queries FILELANGS and
+  # silently drops it, so carrying it is a deliberate
+  # divergence from that silent drop; the inode/device
+  # pair is the hardlink grouping stock preserves through
+  # cpio extraction. A count that does not join to the
+  # file list (a newline inside a value forges records)
+  # refuses; an absent tag joins as all-empty (lang) or
+  # all-zero (inode/device, which groups nothing).
+  rpm -qp --queryformat '[%{FILELANGS}\n]' "$src" > "$work/langs" || exit 1
+  langs_expected=$(awk 'END { print NR }' "$work/langs") || exit 1
+  if [ "$langs_expected" -ne 0 ] && [ "$langs_expected" -ne "$modes_expected" ]; then
+    printf '%s\n' "baselibs: lang list carries $langs_expected records for $modes_expected files; refusing" >&2; exit 1
+  fi
+  if [ "$langs_expected" -eq 0 ]; then
+    awk -v n="$modes_expected" 'BEGIN { for (i = 0; i < n; i++) print "" }' > "$work/langs" || exit 1
+  fi
+  rpm -qp --queryformat '[%{FILEINODES}|%{FILEDEVICES}\n]' "$src" > "$work/inodes" || exit 1
+  inodes_expected=$(awk 'END { print NR }' "$work/inodes") || exit 1
+  if [ "$inodes_expected" -ne 0 ] && [ "$inodes_expected" -ne "$modes_expected" ]; then
+    printf '%s\n' "baselibs: inode list carries $inodes_expected records for $modes_expected files; refusing" >&2; exit 1
+  fi
+  if [ "$inodes_expected" -eq 0 ]; then
+    awk -v n="$modes_expected" 'BEGIN { for (i = 0; i < n; i++) print "0|0" }' > "$work/inodes" || exit 1
+  fi
+  paste -d'|' "$work/files" "$work/caps" "$work/langs" "$work/inodes" > "$work/files.joined" || exit 1
+  mv "$work/files.joined" "$work/files" || exit 1
   # A pipe or newline inside a path, link target, or owner
   # breaks the record shape (extra field, fragment line, or
   # more lines than files) and selection would silently skip
@@ -766,7 +806,7 @@ while [ $# -gt 0 ]; do
   # refuse naming it.
   expected=$(awk 'END { print NR }' "$work/modes") || exit 1
   awk -F'|' -v expected="$expected" '
-    NF != 8 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ || $4 > 4294967295 || $7 > 4294967295 || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) || $8 !~ /^[A-Za-z0-9_,=+ -]*$/ || $8 ~ /^ / || $8 ~ / $/ || ($8 != "" && $8 !~ /[=+]/) {
+    NR <= expected && (NF != 11 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ || $10 !~ /^[0-9]+$/ || $11 !~ /^[0-9]+$/ || $4 > 4294967295 || $7 > 4294967295 || $10 > 4294967295 || $11 > 4294967295 || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) || $8 !~ /^[A-Za-z0-9_,=+ -]*$/ || $8 ~ /^ / || $8 ~ / $/ || ($8 != "" && $8 !~ /[=+]/)) {
       print "baselibs: file record is not modelled: " $0 > "/dev/stderr"; bad = 1; exit
     }
     END {
@@ -781,7 +821,7 @@ while [ $# -gt 0 ]; do
   rpm2cpio "$src" > "$work/payload.cpio" || exit 1
   (cd "$work/stage" && cpio -idm --quiet < "$work/payload.cpio") || exit 1
   : > "$work/kept"; : > "$work/configs"
-  while IFS='|' read -r path mode link flags user group verify caps; do
+  while IFS='|' read -r path mode link flags user group verify caps lang inode device; do
     if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
       continue
     fi
@@ -795,7 +835,7 @@ while [ $# -gt 0 ]; do
       *bin*-config)
         if [ $((flags & 64)) -eq 0 ]; then
           dest="/usr/lib/baselibs-$ttype/bin/${path##*/}"
-          printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$dest" >> "$work/configs"
+          printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$dest" >> "$work/configs"
           continue
         fi ;;
     esac
@@ -817,7 +857,7 @@ while [ $# -gt 0 ]; do
     # (kde-config, a ghost, a non-bin config) drops under
     # the extension filter as stock drops it.
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$path" >> "$work/kept"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$lang" "$inode" "$device" "$path" >> "$work/kept"
   done < "$work/files"
   if [ ! -s "$work/kept" ] && [ ! -s "$work/configs" ]; then
     printf '%s\n' "baselibs: no library payload in $src; refusing" >&2; exit 1
@@ -826,21 +866,39 @@ while [ $# -gt 0 ]; do
   # Two payloads landing on one generated path (relocated
   # scripts sharing a basename, as stock silently
   # overwrites) refuse naming the path.
-  dup=$(awk -F'|' '{ print $9 }' "$work/all" | sort | uniq -d | head -n 1)
+  dup=$(awk -F'|' '{ print $12 }' "$work/all" | sort | uniq -d | head -n 1)
   if [ -n "$dup" ]; then
     printf '%s\n' "baselibs: generated path collision: $dup; refusing" >&2; exit 1
   fi
-  : > "$work/files.list"; : > "$work/dests"
-  while IFS='|' read -r path mode link flags user group verify caps dest; do
+  : > "$work/files.list"; : > "$work/dests"; : > "$work/hardlinks"
+  while IFS='|' read -r path mode link flags user group verify caps lang inode device dest; do
     case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $path" >&2; exit 1 ;; esac
     case "$dest" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $dest" >&2; exit 1 ;; esac
     case "$link" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: link target is not modelled: $path" >&2; exit 1 ;; esac
     if [ "$mode" -lt 16384 ] || [ "$mode" -ge 49152 ] || { [ "$mode" -ge 24576 ] && [ "$mode" -lt 32768 ]; } || { [ "$mode" -ge 40960 ] && [ -z "$link" ]; }; then
       printf '%s\n' "baselibs: unsupported file type on $path; refusing" >&2; exit 1
     fi
-    if [ "$user" != root ] || [ "$group" != root ]; then
-      printf '%s\n' "baselibs: non-root owner on $path ($user:$group); refusing" >&2; exit 1
-    fi
+    # Carried payload keeps its owner and group exactly
+    # as stock renders them in %attr. A name carrying
+    # spec syntax (a comma splits the %attr fields, a
+    # parenthesis or space injects directives) refuses
+    # naming the path and owner instead of mangling it.
+    case "$user" in ''|-|*[!A-Za-z0-9_.+@$-]*)
+      printf '%s\n' "baselibs: owner is not modelled: $path ($user:$group); refusing" >&2; exit 1 ;;
+    esac
+    case "$group" in ''|-|*[!A-Za-z0-9_.+@$-]*)
+      printf '%s\n' "baselibs: owner is not modelled: $path ($user:$group); refusing" >&2; exit 1 ;;
+    esac
+    # File lang metadata carries as %lang where stock
+    # drops FILELANGS silently. A value carrying spec
+    # syntax or a malformed lang list (empty element,
+    # leading or trailing separator) refuses naming the
+    # path and value.
+    case "$lang" in
+      '') ;;
+      *[!A-Za-z0-9_.:@-]*|[!A-Za-z0-9]*|*[!A-Za-z0-9]|*[.:@-][.:@-]*)
+        printf '%s\n' "baselibs: lang is not modelled: $path ($lang); refusing" >&2; exit 1 ;;
+    esac
     # Carried payload keeps its file-flag and verify
     # metadata exactly. Stock mkbaselibs renders either
     # of missingok/noreplace as both (silently adding the
@@ -892,18 +950,43 @@ while [ $# -gt 0 ]; do
       directives="${directives}%verify(not${names}) "
     fi
     if [ -n "$caps" ]; then directives="${directives}%caps($caps) "; fi
+    if [ -n "$lang" ]; then directives="${directives}%lang($lang) "; fi
     perm=$(printf '%o' $((mode & 4095)))
     destfile="$work/buildroot$dest"
     mkdir -p "$(dirname "$destfile")" || exit 1
+    # Hardlinked payload stays one hardlink group, as
+    # stock preserves it through cpio extraction: a
+    # carried regular file whose inode/device pair an
+    # earlier carried regular file already claimed links
+    # to that destination instead of copying. A group
+    # carrying a %ghost member cannot be recreated
+    # exactly (the ghost content is not in the payload),
+    # so it refuses naming the path, in either order.
+    hardlink_first=
+    if [ "$mode" -ge 32768 ] && [ "$mode" -lt 40960 ] && [ "$inode" -ne 0 ]; then
+      hardlink_first=$(awk -F'|' -v key="$inode:$device" '$1 == key { print $2 "|" $3; exit }' "$work/hardlinks") || exit 1
+      if [ -n "$hardlink_first" ]; then
+        if [ $((flags & 64)) -ne 0 ] || [ "${hardlink_first##*|}" -ne 0 ]; then
+          printf '%s\n' "baselibs: hardlink group carries ghost payload: $path; refusing" >&2; exit 1
+        fi
+        hardlink_first=${hardlink_first%|*}
+      else
+        ghost_member=0
+        if [ $((flags & 64)) -ne 0 ]; then ghost_member=1; fi
+        printf '%s|%s|%s\n' "$inode:$device" "$dest" "$ghost_member" >> "$work/hardlinks" || exit 1
+      fi
+    fi
     if [ $((flags & 64)) -ne 0 ]; then
       if [ -n "$caps" ]; then
         printf '%s\n' "baselibs: capabilities on ghost payload: $path; refusing" >&2; exit 1
       fi
       if [ -n "$link" ]; then ln -s -- "$link" "$destfile" || exit 1; else : > "$destfile"; chmod "$perm" "$destfile" || exit 1; fi
+    elif [ -n "$hardlink_first" ]; then
+      ln -- "$work/buildroot$hardlink_first" "$destfile" || exit 1
     else
       cp -a "$work/stage$path" "$destfile" || exit 1
     fi
-    printf '%s\n' "${directives}%attr($perm,root,root) $dest" >> "$work/files.list"
+    printf '%s\n' "${directives}%attr($perm,$user,$group) $dest" >> "$work/files.list"
     printf '%s\n' "$dest" >> "$work/dests"
   done < "$work/all"
   # Parent directories as stock shapes them: every parent
@@ -2872,6 +2955,8 @@ mod tests {
              *FILENAMES*) cat \"$STUB_FILES\" ;;\n\
              *FILEMODES*) cat \"$STUB_MODES\" ;;\n\
              *FILECAPS*) printf %s \"$STUB_FILECAPS\" ;;\n\
+             *FILELANGS*) printf %s \"$STUB_FILELANGS\" ;;\n\
+             *FILEINODES*) printf %s \"$STUB_FILEINODES\" ;;\n\
              *PREFIXES*) printf %s \"$STUB_PREFIXES\" ;;\n\
              *'%{GIF}'*) printf %s \"$STUB_GIF\" ;;\n\
              *'%{XPM}'*) printf %s \"$STUB_XPM\" ;;\n\
@@ -2961,6 +3046,8 @@ mod tests {
             .env("STUB_CHANGELOG", "")
             .env("STUB_CHANGELOG_TIMES", "")
             .env("STUB_FILECAPS", "\n".repeat(modes.lines().count()))
+            .env("STUB_FILELANGS", "\n".repeat(modes.lines().count()))
+            .env("STUB_FILEINODES", "0|0\n".repeat(modes.lines().count()))
             .env("STUB_PREFIXES", "")
             .env("STUB_GIF", "(none)")
             .env("STUB_XPM", "(none)")
@@ -3928,6 +4015,241 @@ mod tests {
             caps.contains("/usr/lib/demo/libdemo.so.1.0|cap_net_bind_service=ep"),
             "{caps}"
         );
+    }
+
+    #[test]
+    fn generation_script_carries_owner_lang_and_hardlinks() {
+        // Carried payload keeps its owner and group exactly
+        // as stock mkbaselibs renders them (%attr user/group,
+        // relocated *-config included) instead of refusing a
+        // non-root owner, hardlinked payload stays one
+        // hardlink group, and file lang metadata carries
+        // where stock drops FILELANGS silently -- a
+        // deliberate divergence from that silent drop, like
+        // file capabilities.
+        let files = "/usr/lib/demo/libdemo.so.1.0|33261||0|daemon|games|4294967295\n\
+                     /usr/lib/demo/libdemo.so.1|33261||0|daemon|games|4294967295\n\
+                     /usr/lib/demo/liblang.so|33188||0|bin|daemon|4294967295\n\
+                     /usr/bin/demo-config|33261||0|daemon|games|4294967295\n";
+        let (ok, stderr, _spec, files_list) = generation_stub_target(
+            files,
+            "33261\n33261\n33188\n33261\n",
+            &[
+                ("STUB_FILELANGS", "\n\nde:fr\n\n"),
+                ("STUB_FILEINODES", "7|1\n7|1\n8|1\n9|1\n"),
+            ],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "{stderr}");
+        let files_list = files_list.expect("files list captured");
+        for want in [
+            "%attr(755,daemon,games) /usr/lib/demo/libdemo.so.1.0",
+            "%attr(755,daemon,games) /usr/lib/demo/libdemo.so.1",
+            "%lang(de:fr) %attr(644,bin,daemon) /usr/lib/demo/liblang.so",
+            "%attr(755,daemon,games) /usr/lib/baselibs-32bit/bin/demo-config",
+        ] {
+            assert!(files_list.contains(want), "missing {want:?}: {files_list}");
+        }
+        // Unmodelled shapes refuse naming the shape instead
+        // of injecting spec syntax or dropping metadata: an
+        // owner or group carrying spec syntax, a lang value
+        // carrying spec syntax or a malformed lang list, a
+        // lang or inode count that does not join to the
+        // file list, and a hardlink group carrying a %ghost
+        // member in either order (the ghost content is not
+        // in the payload, so the group cannot be recreated
+        // exactly).
+        let regular = "/usr/lib/demo/libdemo.so.1.0|33188||0|root|root|4294967295\n";
+        for (files, modes, tags, want) in [
+            (
+                "/usr/lib/demo/libdemo.so.1.0|33188||0|daemon) %post|root|4294967295\n",
+                "33188\n",
+                vec![],
+                "owner is not modelled",
+            ),
+            (
+                "/usr/lib/demo/libdemo.so.1.0|33188||0|root|games,root|4294967295\n",
+                "33188\n",
+                vec![],
+                "owner is not modelled",
+            ),
+            (
+                "/usr/lib/demo/libdemo.so.1.0|33188||0|-|root|4294967295\n",
+                "33188\n",
+                vec![],
+                "owner is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILELANGS", "de) %post\n")],
+                "lang is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILELANGS", "-de\n")],
+                "lang is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILELANGS", "de:\n")],
+                "lang is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILELANGS", "de\nfr\n")],
+                "lang list carries 2 records for 1 files",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILEINODES", "7|1\n8|1\n")],
+                "inode list carries 2 records for 1 files",
+            ),
+            (
+                "/usr/lib/demo/libdemo.so.1.0|33188||0|root|root|4294967295\n\
+                 /usr/lib/demo/libghost.so|33188||64|root|root|4294967256\n",
+                "33188\n33188\n",
+                vec![("STUB_FILEINODES", "7|1\n7|1\n")],
+                "hardlink group carries ghost payload",
+            ),
+            (
+                "/usr/lib/demo/libghost.so|33188||64|root|root|4294967256\n\
+                 /usr/lib/demo/libdemo.so.1.0|33188||0|root|root|4294967295\n",
+                "33188\n33188\n",
+                vec![("STUB_FILEINODES", "7|1\n7|1\n")],
+                "hardlink group carries ghost payload",
+            ),
+        ] {
+            let (ok, stderr, _spec) = generation_stub(files, modes, &tags);
+            assert!(!ok, "{files:?} {tags:?}: accepted");
+            assert!(stderr.contains(want), "{files:?} {tags:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn generation_script_owner_lang_hardlink_end_to_end() {
+        // End to end where the root tools exist: a source
+        // package carrying a non-root-owned hardlinked
+        // library pair, a %lang library, a non-root-owned
+        // relocated *-config script, and a %lang %ghost
+        // symlink generates a package carrying owner, group,
+        // lang, and the hardlink grouping exactly.
+        for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
+            if std::process::Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                return;
+            }
+        }
+        let (dir, _summary) = fixture(SPEC, None);
+        let topdir = dir.path().join("topdir");
+        for sub in ["SPECS", "RPMS", "BUILD", "BUILDROOT", "SOURCES", "SRPMS"] {
+            std::fs::create_dir_all(topdir.join(sub)).unwrap();
+        }
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\n\
+                    License: MIT\nBuildArch: x86_64\n\n\
+                    %description\ndemo\n\n%install\n\
+                    mkdir -p %{buildroot}/usr/lib/demo %{buildroot}/usr/bin\n\
+                    echo payload > %{buildroot}/usr/lib/demo/libdemo.so.1.0\n\
+                    ln %{buildroot}/usr/lib/demo/libdemo.so.1.0 \
+                    %{buildroot}/usr/lib/demo/libdemo.so.1\n\
+                    echo lang > %{buildroot}/usr/lib/demo/liblang.so\n\
+                    ln -s libdemo.so.1.0 %{buildroot}/usr/lib/libdemo.so\n\
+                    printf '#!/bin/sh\\n' > %{buildroot}/usr/bin/demo-config\n\
+                    chmod +x %{buildroot}/usr/bin/demo-config\n\n%files\n\
+                    %attr(755,daemon,games) /usr/lib/demo/libdemo.so.1.0\n\
+                    %attr(755,daemon,games) /usr/lib/demo/libdemo.so.1\n\
+                    %lang(de:fr) %attr(644,bin,daemon) \
+                    /usr/lib/demo/liblang.so\n\
+                    %lang(de) %ghost %attr(-,daemon,games) /usr/lib/libdemo.so\n\
+                    %attr(755,daemon,games) /usr/bin/demo-config\n";
+        std::fs::write(topdir.join("SPECS/demo.spec"), spec).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        run(&[
+            "rpmbuild",
+            "-bb",
+            "--target",
+            "x86_64",
+            "--define",
+            &format!("_topdir {}", topdir.display()),
+            topdir.join("SPECS/demo.spec").to_str().unwrap(),
+        ]);
+        let source = topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm");
+        run(&[
+            "/bin/sh",
+            "-c",
+            BASELIBS_GENERATION_SCRIPT,
+            "buildcrab-baselibs",
+            topdir.to_str().unwrap(),
+            source.to_str().unwrap(),
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        ]);
+        let generated = topdir.join("RPMS/x86_64/demo-32bit-1-1.x86_64.rpm");
+        assert!(generated.is_file(), "generated rpm built");
+        let owners = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "[%{FILENAMES}|%{FILEUSERNAME}|%{FILEGROUPNAME}\n]",
+            generated.to_str().unwrap(),
+        ]);
+        for want in [
+            "/usr/lib/demo/libdemo.so.1.0|daemon|games",
+            "/usr/lib/demo/libdemo.so.1|daemon|games",
+            "/usr/lib/demo/liblang.so|bin|daemon",
+            "/usr/lib/libdemo.so|daemon|games",
+            "/usr/lib/baselibs-32bit/bin/demo-config|daemon|games",
+        ] {
+            assert!(owners.contains(want), "missing {want:?}: {owners}");
+        }
+        let langs = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "[%{BASENAMES}|%{FILELANGS}\n]",
+            generated.to_str().unwrap(),
+        ]);
+        for want in ["liblang.so|de:fr", "libdemo.so|de"] {
+            assert!(langs.contains(want), "missing {want:?}: {langs}");
+        }
+        let inodes = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "[%{BASENAMES}|%{FILEINODES}\n]",
+            generated.to_str().unwrap(),
+        ]);
+        let inode_of = |name: &str| {
+            inodes
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}|")))
+                .unwrap_or_else(|| panic!("{name} in {inodes}"))
+                .to_owned()
+        };
+        assert_eq!(inode_of("libdemo.so.1.0"), inode_of("libdemo.so.1"));
+        assert_ne!(inode_of("libdemo.so.1.0"), inode_of("liblang.so"));
     }
 
     #[test]

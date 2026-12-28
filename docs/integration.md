@@ -117,7 +117,15 @@ One engine, two caller surfaces:
   silently drops them, a deliberate divergence from
   that silent drop recorded here; capabilities on a
   `%ghost` payload and a relative or otherwise
-  unmodelled prefix refuse naming the shape. Explicit
+  unmodelled prefix refuse naming the shape. Carried
+  payload keeps its owner and group exactly as stock
+  renders them and hardlinked payload stays one
+  hardlink group; file lang metadata carries where
+  stock drops FILELANGS silently, a deliberate
+  divergence from that silent drop recorded here; an
+  owner or lang value carrying spec syntax and a
+  hardlink group carrying a `%ghost` member refuse
+  naming the shape. Explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package
   with no library or relocated-config payload fails the

@@ -1616,7 +1616,7 @@ grep -q 'repro-worker:1' "$HARNESS_DIR/worker-entry.sh" \
 # may return to those scripts.
 for deb_proof in deb-overlay-dualrun.sh deb-origtar-dualrun.sh \
     deb-dsc-shapes-dualrun.sh; do
-    if grep -E '\| (sort|awk|sed|head|tail|sha256sum|grep|tr)' \
+    if grep -E '\| (sort|awk|sed|head|tail|sha256sum|grep|tr)\b' \
         "$HARNESS_DIR/../../scripts/$deb_proof" >/dev/null; then
         fail_test "$deb_proof carries a producer pipeline"
     fi

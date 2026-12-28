@@ -27,15 +27,19 @@
 //! the scheduler parser ignores them, so the declared
 //! set does not change, and product-composer applies
 //! them with selected-flavor values overriding the
-//! global ones. An empty identity value refuses: an
-//! empty flavor value does not override in
-//! product-composer and an empty directory name falls
-//! back to the default there. `version_from_package`
-//! must already resolve in the first architecture's
-//! set, where product-composer looks it up in the
-//! pool; the scheduler parser does not declare it, so
-//! a package outside the resolved set refuses instead
-//! of silently widening the closure. Source, debug,
+//! global ones only when truthy, as product-composer
+//! applies them: an empty or null flavor value
+//! inherits the global one. An empty global value
+//! refuses instead of falling back to the composer's
+//! default. `version_from_package` must already
+//! resolve under the first architecture or noarch,
+//! where product-composer looks it up in the pool for
+//! the first architecture; a package resolved only
+//! under a qualified `architecture=` override to
+//! another arch does not satisfy that lookup. The
+//! scheduler parser does not declare it, so a package
+//! outside that set refuses instead of silently
+//! widening the closure. Source, debug,
 //! build_options, scc, repodata, installcheck, and
 //! every other top-level or flavor key refuse by
 //! name. The `__all__` set refuses when applicable: it names the whole
@@ -245,6 +249,13 @@ fn check_keys(
     Ok(())
 }
 
+const IDENTITY_KEYS: &[&str] = &[
+    "edition",
+    "update",
+    "product_directory_name",
+    "version_from_package",
+];
+
 const ISO_KEYS: &[&str] = &[
     "publisher",
     "volume_id",
@@ -333,8 +344,12 @@ fn check_nested_keys(
             "flavor ",
         )?;
         for (key, value) in flavor {
-            if value.is_null() {
-                let key = key.as_str().unwrap_or_default();
+            // Identity keys override only when truthy in
+            // product-composer, so a null flavor value
+            // inherits the global one like an empty
+            // string does; other flavor keys refuse.
+            let key = key.as_str().unwrap_or_default();
+            if value.is_null() && !IDENTITY_KEYS.contains(&key) {
                 return Err(unsupported(format!(
                     "productcompose flavor {key} is empty; refusing"
                 )));
@@ -528,6 +543,15 @@ struct Resolver<'a> {
     sets: &'a [PackageSet],
 }
 
+/// A resolved package with the architecture it
+/// resolved under, after any qualified
+/// `architecture=` override. The declared set is the
+/// names alone; the arch only judges whether a
+/// package satisfies the first-architecture
+/// `version_from_package` pool lookup, which matches
+/// an rpm of the first arch or noarch.
+type ResolvedPackage = (String, String);
+
 impl Resolver<'_> {
     fn resolve(
         &self,
@@ -535,7 +559,7 @@ impl Resolver<'_> {
         arch: &str,
         flavor: Option<&str>,
         stack: &mut Vec<(String, String, Option<String>)>,
-    ) -> Result<Vec<String>, BackendError> {
+    ) -> Result<Vec<ResolvedPackage>, BackendError> {
         let (name, arch, flavor) = parse_reference(name, arch, flavor)?;
         let (name, arch, flavor) = (name.as_str(), arch.as_str(), flavor.as_deref());
         // A cycle is per name/architecture/flavor, as
@@ -580,11 +604,15 @@ impl Resolver<'_> {
         arch: &str,
         flavor: Option<&str>,
         stack: &mut Vec<(String, String, Option<String>)>,
-    ) -> Result<Vec<String>, BackendError> {
-        let mut packages: Vec<String> = Vec::new();
-        let push = |packages: &mut Vec<String>, package: &str| {
-            if !packages.iter().any(|seen| seen == package) {
-                packages.push(package.to_owned());
+    ) -> Result<Vec<ResolvedPackage>, BackendError> {
+        // Dedup by name and resolved arch together: the
+        // same package resolving under two arches keeps
+        // both, so a first-arch resolution beside a
+        // qualified other-arch one still counts.
+        let mut packages: Vec<ResolvedPackage> = Vec::new();
+        let push = |packages: &mut Vec<ResolvedPackage>, package: ResolvedPackage| {
+            if !packages.contains(&package) {
+                packages.push(package);
             }
         };
         for package in &set.packages {
@@ -596,20 +624,28 @@ impl Resolver<'_> {
                 ));
             }
             validate_bare_name("productcompose package", package)?;
-            push(&mut packages, package);
+            push(&mut packages, (package.clone(), arch.to_owned()));
         }
         for added in &set.add {
             for package in self.resolve(added, arch, flavor, stack)? {
-                push(&mut packages, &package);
+                push(&mut packages, package);
             }
         }
         for subtracted in &set.sub {
             let removed = self.resolve(subtracted, arch, flavor, stack)?;
-            packages.retain(|package| !removed.contains(package));
+            packages.retain(|(package, _)| !removed.iter().any(|(seen, _)| seen == package));
         }
         for intersected in &set.intersect {
             let kept = self.resolve(intersected, arch, flavor, stack)?;
-            packages.retain(|package| kept.contains(package));
+            packages.retain(|(package, _)| kept.iter().any(|(seen, _)| seen == package));
+            // A kept package also resolved under the
+            // intersected reference's arch, so that
+            // resolution counts beside its own.
+            for package in kept {
+                if packages.iter().any(|(seen, _)| seen == &package.0) {
+                    push(&mut packages, package);
+                }
+            }
         }
         Ok(packages)
     }
@@ -782,14 +818,17 @@ fn parse_productcompose(
     // Product identity keys are composer-delegated: the
     // scheduler parser ignores them and the selected
     // flavor's value overrides the global one in
-    // product-composer. Only the effective value is
-    // judged, as with the merged iso fields; an empty
-    // effective value refuses instead of falling back
-    // to the composer's default.
-    let identity = |global: &Option<String>, flavor: Option<&Option<String>>| {
-        flavor
-            .and_then(|value| value.clone())
-            .or_else(|| global.clone())
+    // product-composer only when truthy, so an empty
+    // or null flavor value inherits the global one.
+    // Only the effective value is judged, as with the
+    // merged iso fields; an empty global value refuses
+    // instead of falling back to the composer's
+    // default.
+    let identity = |global: &Option<String>, flavor: Option<&Option<String>>| match flavor
+        .and_then(|value| value.clone())
+    {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => global.clone(),
     };
     let edition = identity(
         &parsed.edition,
@@ -870,8 +909,19 @@ fn parse_productcompose(
             {
                 continue;
             }
-            for package in resolver.resolve(entry, seen_arch, variant, &mut Vec::new())? {
-                if index == 0 && !first_arch_packages.contains(&package) {
+            for (package, resolved_arch) in
+                resolver.resolve(entry, seen_arch, variant, &mut Vec::new())?
+            {
+                // Only a resolution under the first arch
+                // or noarch satisfies the composer's
+                // first-architecture pool lookup; a
+                // qualified architecture= override to
+                // another arch resolving in this first
+                // iteration does not.
+                if index == 0
+                    && (resolved_arch == architectures[0] || resolved_arch == "noarch")
+                    && !first_arch_packages.contains(&package)
+                {
                     first_arch_packages.push(package.clone());
                 }
                 if !packages.contains(&package) {
@@ -894,9 +944,10 @@ fn parse_productcompose(
         }
     }
     // product-composer looks version_from_package up in
-    // the pool for the first architecture and dies
-    // without it; the scheduler parser does not declare
-    // it, so refuse a package the resolved set does not
+    // the pool for the first architecture, matching an
+    // rpm of that arch or noarch, and dies without it;
+    // the scheduler parser does not declare it, so
+    // refuse a package the first-arch set does not
     // already carry instead of widening the closure.
     if let Some(package) = &version_from_package
         && !first_arch_packages.contains(package)
@@ -1572,11 +1623,108 @@ packagesets:
 ";
         let error = declare_error(text, None);
         assert!(error.contains("version_from_package"), "{error}");
+        // A qualified architecture= entry resolving in
+        // the first iteration does not satisfy the
+        // first-architecture lookup unless its arch is
+        // the first arch or noarch: the composer pool
+        // lookup for x86_64 matches only an x86_64 or
+        // noarch rpm, so an aarch64-resolved package
+        // refuses here instead of dying there. Nested
+        // qualified adds propagate the same way.
+        for content in [
+            "content: ['arm-set architecture=aarch64']",
+            "content: [main]",
+        ] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64, aarch64]\n\
+                 {content}\nversion_from_package: arm-package\n\
+                 packagesets:\n- name: main\n  \
+                 add: ['arm-set architecture=aarch64']\n\
+                 - name: arm-set\n  architectures: [aarch64]\n  \
+                 packages: [arm-package]\n"
+            );
+            let error = declare_error(&text, None);
+            assert!(error.contains("version_from_package"), "{content}: {error}");
+        }
+        // Qualified to the first arch or to noarch does
+        // satisfy it, as does the same package also
+        // resolving unqualified under the first arch
+        // beside an aarch64-qualified resolution.
+        for (content, package, sets) in [
+            (
+                "content: ['x86-set architecture=x86_64']",
+                "x86-package",
+                "- name: x86-set\n  architectures: [x86_64]\n  \
+                 packages: [x86-package]\n",
+            ),
+            (
+                "content: ['noarch-set architecture=noarch']",
+                "noarch-package",
+                "- name: noarch-set\n  architectures: [noarch]\n  \
+                 packages: [noarch-package]\n",
+            ),
+            (
+                "content: ['arm-set architecture=aarch64', main]",
+                "shared-package",
+                "- name: main\n  packages: [shared-package]\n\
+                 - name: arm-set\n  architectures: [aarch64]\n  \
+                 packages: [shared-package]\n",
+            ),
+            (
+                "content: ['main architecture=aarch64']",
+                "shared-package",
+                "- name: main\n  packages: [shared-package]\n  \
+                 intersect: ['x86-set architecture=x86_64']\n\
+                 - name: x86-set\n  architectures: [x86_64]\n  \
+                 packages: [shared-package]\n",
+            ),
+        ] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64, aarch64]\n\
+                 {content}\nversion_from_package: {package}\n\
+                 packagesets:\n{sets}"
+            );
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), [package], "{content}");
+        }
 
-        // Empty identity values refuse: an empty flavor
-        // value does not override in product-composer,
-        // and an empty product_directory_name falls back
-        // to the default directory there.
+        // An empty or null flavor identity value does
+        // not override in product-composer (truthy
+        // override only), so it inherits the global
+        // value; with no global it inherits absence.
+        for flavor_value in ["''", ""] {
+            let text = FLAVORED
+                .replace(
+                    "content: [mainset]\n",
+                    "content: [mainset]\nedition: enterprise\n\
+                     version_from_package: extra-package\n",
+                )
+                .replace(
+                    "    content: [extraset]\n    iso:",
+                    &format!(
+                        "    content: [extraset]\n    edition: {flavor_value}\n    \
+                         version_from_package: {flavor_value}\n    iso:"
+                    ),
+                );
+            let (_dir, request) = request_with_variant(&text, Some("extra"));
+            assert_eq!(
+                deps(&request),
+                ["extra-package", "baseiso-agama-installer"],
+                "flavor value {flavor_value:?}"
+            );
+            let text = FLAVORED.replace(
+                "    content: [extraset]\n    iso:",
+                &format!("    content: [extraset]\n    edition: {flavor_value}\n    iso:"),
+            );
+            let (_dir, request) = request_with_variant(&text, Some("extra"));
+            assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        }
+
+        // An empty global identity value still refuses:
+        // it is the effective value once an empty or
+        // null flavor value inherits it, and an empty
+        // product_directory_name falls back to the
+        // default directory in product-composer.
         for (text, variant, needle) in [
             (
                 format!("{RECIPE}product_directory_name: ''\n"),
@@ -1585,10 +1733,22 @@ packagesets:
             ),
             (format!("{RECIPE}edition: ''\n"), None, "edition"),
             (
-                FLAVORED.replace(
-                    "    content: [extraset]\n    iso:",
-                    "    content: [extraset]\n    edition: ''\n    iso:",
-                ),
+                FLAVORED
+                    .replace("content: [mainset]\n", "content: [mainset]\nedition: ''\n")
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    edition: ''\n    iso:",
+                    ),
+                Some("extra"),
+                "edition",
+            ),
+            (
+                FLAVORED
+                    .replace("content: [mainset]\n", "content: [mainset]\nedition: ''\n")
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    edition:\n    iso:",
+                    ),
                 Some("extra"),
                 "edition",
             ),

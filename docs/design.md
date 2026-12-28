@@ -187,7 +187,14 @@ Target supported set (not yet supported):
   `OTHER/_modulemd.yaml` from the built RPMs in stock
   `writemodulemd` rendering shape — document markers,
   template key order, inline lists, folded description;
-  a `.pst` sidecar, a non-regular-file sidecar,
+  a `.pst` sidecar (recorded scope decision: it is the
+  production OBS input, so OBS-server module-stream
+  builds stay on obs-build until a typed Storable reader
+  safe on package-controlled input exists — the only
+  Rust candidate, `chrysalis`, is unmaintained and
+  aborts on crafted nesting/counts; revisit on a fixed
+  release or another maintained reader), a
+  non-regular-file sidecar,
   unmodelled document kinds, structural shapes stock
   would mangle, and exotic stream shapes refuse naming
   the construct or field — stock `writemodulemd` stamps
@@ -550,7 +557,7 @@ stage, naming the capability.
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks, with its own corpus. |
 | Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim requires a clean dual-run corpus, expressed as config data and declared backend capabilities, not release-specific code paths. Unclaimed targets refuse loudly rather than build wrong. |
-| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses. |
+| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |
 | Ostree repo publishing, signed flatpak bundles | Current obs-build behaviour is unsigned bundle, ostree repo discarded. Parity scope; differentiator only if a real instance asks. |

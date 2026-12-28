@@ -1618,7 +1618,17 @@ mkdir -p "$(dirname "$out")" || exit 1
 cat "$work/out" > "$out" || exit 1
 chmod 644 "$out" || exit 1
 if [ -n "$epoch_mtime" ]; then
-  touch -d "@$epoch_mtime" "$out" || exit 1
+  # GNU touch takes @epoch; BSD touch takes an ISO
+  # timestamp, which BSD date derives from the epoch.
+  touch -d "@$epoch_mtime" "$out" 2>/dev/null || {
+    # BSD touch clamps past 9223372036 instead of
+    # refusing; the roundtrip keeps a GNU date (where
+    # -r names a reference file) from pinning wrong.
+    [ "$epoch_mtime" -le 9223372036 ] &&
+    iso=$(date -u -r "$epoch_mtime" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) &&
+    [ "$(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$iso" +%s 2>/dev/null)" = "$epoch_mtime" ] &&
+    touch -d "$iso" "$out"
+  } || exit 1
 fi
 "##;
 
@@ -2373,11 +2383,21 @@ data:
                 std::fs::create_dir_all(out.parent().unwrap()).unwrap();
                 std::fs::write(out, "stale\n").unwrap();
                 std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
-                let status = std::process::Command::new("touch")
+                // GNU touch takes @epoch; BSD touch takes
+                // the ISO spelling of the same instant.
+                let mut status = std::process::Command::new("touch")
                     .args(["-d", "@1234567890"])
+                    .stderr(std::process::Stdio::null())
                     .arg(out)
                     .status()
                     .unwrap();
+                if !status.success() {
+                    status = std::process::Command::new("touch")
+                        .args(["-d", "2009-02-13T23:31:30Z"])
+                        .arg(out)
+                        .status()
+                        .unwrap();
+                }
                 assert!(status.success());
             });
             assert!(

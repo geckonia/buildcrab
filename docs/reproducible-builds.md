@@ -191,8 +191,11 @@ stay executor-owned.
   non-profile value refuse naming the macro; a value
   already carrying the profile semantics passes (an rpm-true
   boolean spelling — `Y`/`yes` in any case or a nonzero
-  number, so the openSUSE `Y` and Fedora-style `1` spellings
-  both judge true while `true`/`on` read false in rpm — or
+  number rpm reads as true (rpm parses numbers base 0, so
+  a leading zero makes the value octal and `08`/`09`/`018`
+  read as false), so the openSUSE `Y` and Fedora-style `1`
+  spellings both judge true while `true`/`on` read false
+  in rpm — or
   `build_mtime_policy clamp_to_buildtime`, the stock
   openSUSE value, which clamps to the package build time
   the profile forces to the declared epoch, the same

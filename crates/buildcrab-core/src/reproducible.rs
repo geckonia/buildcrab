@@ -332,10 +332,14 @@ pub const RPM_PROFILE_MACROS: &[(&str, &str)] = &[
 /// semantics, so it passes judgement instead of refusing as
 /// a non-profile value. The canonical value always passes.
 /// The boolean profile macros also pass in any rpm-true
-/// spelling (`Y`/`yes` in any case, or a nonzero number):
-/// openSUSE configuration spells them `Y`, Fedora-style
-/// configuration `1`, and rpm reads both as true, while
-/// `true`/`on` read as false and refuse. `build_mtime_policy`
+/// spelling (`Y`/`yes` in any case, or a nonzero number
+/// rpm reads as true): openSUSE configuration spells them
+/// `Y`, Fedora-style configuration `1`, and rpm reads both
+/// as true, while `true`/`on` read as false and refuse.
+/// rpm parses numbers base 0, so a leading zero makes the
+/// value octal: `01` reads as true, but `08`/`09`/`018`
+/// carry trailing non-octal digits, read as false, and
+/// refuse. `build_mtime_policy`
 /// also passes as `clamp_to_buildtime`, the stock openSUSE
 /// value: it clamps file mtimes to the package build time,
 /// and the profile forces that build time to the declared
@@ -368,15 +372,27 @@ pub fn rpm_profile_macro_value_accepted(name: &str, value: &str) -> bool {
 }
 
 /// Whether `value` is an rpm-true boolean spelling: `y` or
-/// `yes` in any case, or a nonzero decimal number. The
-/// plausible spellings only; a signed, suffixed, or
-/// otherwise exotic value is not guessed at.
+/// `yes` in any case, or a nonzero number rpm reads as
+/// true. rpm parses numbers base 0 with trailing
+/// characters reading as false, so a leading zero makes
+/// the value octal: `01` is true, while `08`/`09`/`018`
+/// are false. The plausible spellings only; a signed,
+/// suffixed, or otherwise exotic value is not guessed at.
 fn rpm_boolean_true(value: &str) -> bool {
-    value.eq_ignore_ascii_case("y")
-        || value.eq_ignore_ascii_case("yes")
-        || (!value.is_empty()
-            && value.bytes().all(|b| b.is_ascii_digit())
-            && value.bytes().any(|b| b != b'0'))
+    if value.eq_ignore_ascii_case("y") || value.eq_ignore_ascii_case("yes") {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    match bytes.first() {
+        // Decimal: a nonzero leading digit, digits only.
+        Some(b'1'..=b'9') => bytes.iter().all(u8::is_ascii_digit),
+        // Octal: a leading zero, octal digits only, and a
+        // nonzero digit among them.
+        Some(b'0') => {
+            bytes.iter().all(|b| matches!(b, b'0'..=b'7')) && bytes.iter().any(|b| *b != b'0')
+        }
+        _ => false,
+    }
 }
 
 /// Pin an rpm payload compression value to a fixed thread
@@ -1402,14 +1418,18 @@ mod tests {
             "clamp_mtime_to_source_date_epoch",
             "use_source_date_epoch_as_buildtime",
         ] {
-            for value in ["Y", "y", "yes", "YES", "1", "01", "2"] {
+            for value in ["Y", "y", "yes", "YES", "1", "01", "010", "2"] {
                 assert!(
                     rpm_profile_macro_value_accepted(name, value),
                     "{name}={value}"
                 );
             }
+            // rpm parses numbers base 0: a leading zero
+            // makes the value octal, so 08/09/018 carry
+            // trailing non-octal digits and read as false.
             for value in [
-                "N", "n", "no", "0", "00", "true", "on", "", "-1", "1foo", "%{?x}",
+                "N", "n", "no", "0", "00", "08", "09", "018", "true", "on", "", "-1", "1foo",
+                "%{?x}",
             ] {
                 assert!(
                     !rpm_profile_macro_value_accepted(name, value),

@@ -529,6 +529,7 @@ def buildinfo_modelled(root, expect):
         return False
     seen_singleton = set()
     seen_repeatable = set()
+    bdep_binaries = {}
     arch_value = None
     for child in root:
         if (child.tail or "").strip():
@@ -570,15 +571,28 @@ def buildinfo_modelled(root, expect):
             # preinstall/notmeta build-root entry, and both
             # are scheduler evidence. An exact repeat (same
             # identity, same class) is still a duplicate.
-            key = (tag, child.get("name"), child.get("arch"),
-                   child.get("project"), child.get("repository"),
-                   tuple(child.get(flag) for flag in (
-                       "preinstall", "vminstall", "cbpreinstall",
-                       "cbinstall", "runscripts", "notmeta",
-                       "noinstall", "installonly", "sysroot")))
+            identity = (child.get("name"), child.get("arch"),
+                        child.get("project"),
+                        child.get("repository"))
+            # A flag spelled 0 is the absent flag, not a
+            # distinct install class.
+            key = (tag,) + identity + (tuple(
+                child.get(flag) if child.get(flag) == "1"
+                else None for flag in (
+                    "preinstall", "vminstall", "cbpreinstall",
+                    "cbinstall", "runscripts", "notmeta",
+                    "noinstall", "installonly", "sysroot")),)
             if key in seen_repeatable:
                 return False
             seen_repeatable.add(key)
+            # The same package in two install classes is
+            # one resolved binary: a version, release, or
+            # header digest disagreement between classes
+            # is not scheduler evidence.
+            binary = (child.get("epoch"), child.get("version"),
+                      child.get("release"), child.get("hdrmd5"))
+            if bdep_binaries.setdefault(identity, binary)                     != binary:
+                return False
         elif tag in ("path", "syspath", "containerpath"):
             if len(child) or (child.text or "").strip():
                 return False

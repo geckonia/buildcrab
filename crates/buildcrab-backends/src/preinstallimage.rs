@@ -41,7 +41,11 @@
 //! or `#!` directive, a conditional (`%if`), or a macro
 //! construct refuses instead of being approximated. The caller-resolved rpm
 //! closure installs into the prepared root; the build
-//! steps then tar the root uncompressed over the stock
+//! steps then write the stock `.preinstall_image/`
+//! records (one `<hdrmd5> <name>-<evr> <buildtime>-<arch>`
+//! file per installed package, the set downstream
+//! preinstall consumption reads back), tar the root
+//! uncompressed over the stock
 //! top-level set, write `preinstallimage.info` as
 //! `<hdrmd5>  <package>` lines from the solver-recorded
 //! header digests (the rpmlist `rpmid:` values for the
@@ -614,21 +618,28 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
     Ok(PreinstallRecipe { name, requires })
 }
 
-/// The `preinstallimage.info` content: one
-/// `<hdrmd5>  <package>` line per installed package, in
-/// package-name order, as stock writes it from the
-/// `.preinstall_image/` records `init_buildsystem`
-/// creates while installing, computing the header md5
-/// from each staged rpm file. The modelled source is the
-/// solver-recorded header digest on each resolved
-/// dependency (the rpmlist `rpmid:` value, which the
-/// scheduler records for the same file); a staged-only
-/// dependency installs nothing and carries no line, and
+/// The installed set both stock record surfaces carry:
+/// `(package, hdrmd5)` per installed dependency, in
+/// package-name order. Stock `init_buildsystem` writes
+/// `.preinstall_image/<package>` records while installing,
+/// computing the header md5 from each staged rpm file,
+/// and `recipe_build_preinstallimage` writes
+/// `preinstallimage.info` from those records; the tar
+/// packages the records themselves, and downstream
+/// preinstall consumption reads them back. The modelled
+/// source is the solver-recorded header digest on each
+/// resolved dependency (the rpmlist `rpmid:` value, which
+/// the scheduler records for the same file); a staged-only
+/// dependency installs nothing and carries no record, and
 /// an installed dependency without a recorded digest
-/// refuses instead of writing an info file stock would
-/// never produce. The header md5 is not queryable from
-/// the installed root, so there is no rpmdb fallback.
-fn info_content(request: &BuildRequest) -> Result<String, BackendError> {
+/// refuses instead of writing records stock would never
+/// produce. The header md5 is not queryable from the
+/// installed root, so there is no rpmdb fallback. A
+/// package name that is not a bare record filename
+/// refuses: stock records are scheduler package names,
+/// and a capability-shaped name would write a record the
+/// stock glob never reads back.
+fn installed_records(request: &BuildRequest) -> Result<Vec<(&str, &str)>, BackendError> {
     let mut installed: Vec<(&str, &str)> = Vec::new();
     for dependency in request
         .dependencies()
@@ -639,14 +650,25 @@ fn info_content(request: &BuildRequest) -> Result<String, BackendError> {
             unsupported(format!(
                 "preinstallimage dependency {:?} carries no solver header md5 \
                  (rpmlist rpmid:); refusing to write preinstallimage.info \
-                 without it",
+                 and its .preinstall_image record without it",
                 dependency.name()
             ))
         })?;
+        if dependency.name().starts_with('.')
+            || dependency.name().contains([':', '(', ')'])
+            || validate_bare_name("preinstallimage dependency", dependency.name()).is_err()
+        {
+            return Err(unsupported(format!(
+                "preinstallimage dependency {:?} is not a bare package \
+                 name; refusing to write its .preinstall_image record",
+                dependency.name()
+            )));
+        }
         if installed.iter().any(|(name, _)| *name == dependency.name()) {
             return Err(unsupported(format!(
                 "preinstallimage dependency {:?} resolves twice; refusing \
-                 to write preinstallimage.info for a duplicated package",
+                 to write preinstallimage.info and .preinstall_image \
+                 records for a duplicated package",
                 dependency.name()
             )));
         }
@@ -663,7 +685,15 @@ fn info_content(request: &BuildRequest) -> Result<String, BackendError> {
     // is filename order; judged here as byte order (the
     // C-locale glob order), not host locale collation.
     installed.sort_by(|left, right| left.0.cmp(right.0));
-    Ok(installed
+    Ok(installed)
+}
+
+/// The `preinstallimage.info` content: one
+/// `<hdrmd5>  <package>` line per installed package, in
+/// package-name order, as stock writes it from its
+/// `.preinstall_image/` records.
+fn info_content(request: &BuildRequest) -> Result<String, BackendError> {
+    Ok(installed_records(request)?
         .iter()
         .map(|(name, hdrmd5)| format!("{hdrmd5}  {name}\n"))
         .collect())
@@ -755,8 +785,11 @@ impl RecipeBackend for PreinstallImageBackend {
         let other = request.root_layout().other().to_owned();
         let info = other.join("preinstallimage.info");
         let archive = other.join("preinstallimage.tar");
-        // Stock order: tar the installed root uncompressed
-        // over its top-level set, write the info file, then
+        // Stock order: the `.preinstall_image/` records
+        // exist before the tar (init_buildsystem writes
+        // them while installing and the tar packages them),
+        // then tar the installed root uncompressed over its
+        // top-level set, write the info file, then
         // compress. All steps run as root: the root tree is
         // root-owned after install. Paths ride as $1 so no
         // shell quoting of a layout path is approximated.
@@ -823,6 +856,98 @@ impl RecipeBackend for PreinstallImageBackend {
                 excludes.push(fixed.to_owned());
             }
         }
+        // The records step writes the stock record set
+        // into the root before the tar packages it: one
+        // `.preinstall_image/<package>` file per installed
+        // dependency carrying `<hdrmd5> <name>-<evr>
+        // <buildtime>-<arch>`, the `init_buildsystem`
+        // record shape (epoch omitted when absent or zero,
+        // release and arch omitted when unrecorded,
+        // buildtime zero when unrecorded, as stock
+        // `getbuildid` judges them). The hdrmd5 rides as a
+        // positional pair per package (the solver-recorded
+        // value, as the info file carries); the EVR,
+        // buildtime, and arch judge from the installed
+        // root rpmdb, the one place the installed header
+        // fields remain queryable. A root without rpm, a
+        // package the rpmdb does not carry exactly once
+        // under its own name, or a field shape the stock
+        // record reader would misparse refuses by name
+        // instead of tarring a record set stock would
+        // never produce. A pre-existing records path
+        // clears first, as stock clears it at init: the
+        // whole directory goes (dotfiles included, where a
+        // non-dot glob would tar a stale dotfile), and a
+        // symlinked or regular-file path is removed rather
+        // than followed or refused on a raw mkdir error.
+        let records = installed_records(request)?;
+        let mut records_args = vec![
+            StepText::literal("-c"),
+            StepText::literal(
+                "root=$1; shift; \
+                 command -v rpm >/dev/null 2>&1 || { \
+                 echo \"preinstallimage root carries no rpm to judge \
+                 .preinstall_image records; refusing\" >&2; exit 1; }; \
+                 { rm -rf -- \"$root/.preinstall_image\" && \
+                 mkdir -p \"$root/.preinstall_image\"; } || { \
+                 echo \"preinstallimage cannot clear the records \
+                 directory $root/.preinstall_image; refusing\" >&2; \
+                 exit 1; }; \
+                 tab=$(printf '\\t'); \
+                 while test $# -ge 2; do pkg=$1; md5=$2; shift 2; \
+                 out=$(rpm -q --qf \
+                 '%{NAME}\\t%{EPOCH}\\t%{VERSION}\\t%{RELEASE}\\t%{BUILDTIME}\\t%{ARCH}\\n' \
+                 -- \"$pkg\") || { \
+                 echo \"preinstallimage package $pkg is not in the \
+                 installed root rpmdb; refusing to write its \
+                 .preinstall_image record\" >&2; exit 1; }; \
+                 case \"$out\" in *\"
+\"*) echo \"preinstallimage package $pkg resolves more than \
+                 once in the installed root rpmdb; refusing to write \
+                 its .preinstall_image record\" >&2; exit 1 ;; esac; \
+                 rest=$out; name=${rest%%$tab*}; rest=${rest#*$tab}; \
+                 epoch=${rest%%$tab*}; rest=${rest#*$tab}; \
+                 version=${rest%%$tab*}; rest=${rest#*$tab}; \
+                 release=${rest%%$tab*}; rest=${rest#*$tab}; \
+                 buildtime=${rest%%$tab*}; arch=${rest#*$tab}; \
+                 test \"$name\" = \"$pkg\" && test -n \"$version\" || { \
+                 echo \"preinstallimage package $pkg rpmdb identity \
+                 does not match its dependency name; refusing\" >&2; \
+                 exit 1; }; \
+                 case \"$version$release$arch\" in *[[:space:]]*) \
+                 echo \"preinstallimage package $pkg rpmdb field \
+                 carries whitespace; refusing\" >&2; exit 1 ;; esac; \
+                 evr=$version; \
+                 case \"$epoch\" in ''|'(none)'|0) ;; *[!0-9]*) \
+                 echo \"preinstallimage package $pkg rpmdb epoch is \
+                 not numeric; refusing\" >&2; exit 1 ;; \
+                 *) evr=\"$epoch:$version\" ;; esac; \
+                 case \"$release\" in ''|'(none)') ;; \
+                 *) evr=\"$evr-$release\" ;; esac; \
+                 case \"$buildtime\" in ''|'(none)') buildtime=0 ;; \
+                 *[!0-9]*) echo \"preinstallimage package $pkg \
+                 rpmdb buildtime is not numeric; refusing\" >&2; \
+                 exit 1 ;; esac; \
+                 stamp=$buildtime; \
+                 case \"$arch\" in ''|'(none)') ;; \
+                 *) stamp=\"$buildtime-$arch\" ;; esac; \
+                 printf '%s %s-%s %s\\n' \"$md5\" \"$name\" \"$evr\" \
+                 \"$stamp\" > \"$root/.preinstall_image/$pkg\" || exit 1; \
+                 done",
+            ),
+            StepText::literal("sh"),
+            StepText::literal("/"),
+        ];
+        for (name, hdrmd5) in &records {
+            records_args.push(StepText::literal(*name));
+            records_args.push(StepText::literal(*hdrmd5));
+        }
+        let records_step = Step::build(
+            "preinstallimage-records",
+            BuildCommand::new_typed("sh", records_args)?,
+        )
+        .with_run_as(RunAs::Root)
+        .with_sys_chroot(true);
         let mut tar_args = vec![
             StepText::literal("-c"),
             StepText::literal(
@@ -903,7 +1028,7 @@ impl RecipeBackend for PreinstallImageBackend {
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other])
-            .with_build_steps(vec![tar_step, info_step, compress_step])
+            .with_build_steps(vec![records_step, tar_step, info_step, compress_step])
             .with_artifact_specs(vec![
                 other_artifact_spec(request, "preinstallimage", "preinstallimage.tar.zst")?,
                 other_artifact_spec(request, "preinstallimage-info", "preinstallimage.info")?,
@@ -983,6 +1108,7 @@ mod tests {
         assert_eq!(
             step_ids,
             [
+                "preinstallimage-records",
                 "preinstallimage-tar",
                 "preinstallimage-info",
                 "preinstallimage-compress"
@@ -1026,7 +1152,7 @@ mod tests {
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps().len(), 4);
         // An indented Name is not a keyword to stock, so
         // the recipe is nameless and declares the same way.
         assert_eq!(
@@ -1290,7 +1416,7 @@ mod tests {
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let info_args = plan.build_steps()[1].command.args();
+        let info_args = plan.build_steps()[2].command.args();
         assert!(
             info_args
                 .iter()
@@ -1305,7 +1431,7 @@ mod tests {
         // engine layout directories excluded under the
         // default layout. The archive is uncompressed; the
         // compression step pins stock `zstd -19`.
-        let tar_args = plan.build_steps()[0].command.args();
+        let tar_args = plan.build_steps()[1].command.args();
         let script = tar_args
             .iter()
             .find(|arg| arg.contains("topdirs"))
@@ -1330,7 +1456,7 @@ mod tests {
                 "tar must exclude layout dir {needle} under the default layout"
             );
         }
-        let compress_args = plan.build_steps()[2].command.args();
+        let compress_args = plan.build_steps()[3].command.args();
         assert!(
             compress_args
                 .iter()
@@ -1362,6 +1488,14 @@ mod tests {
                 vec![dep("bash", Some(BASH_MD5)).with_noinstall(true)],
                 "installs no package",
             ),
+            (
+                vec![dep("libfoo.so.6()(64bit)", Some(BASH_MD5))],
+                "not a bare package name",
+            ),
+            (
+                vec![dep(".hidden", Some(BASH_MD5))],
+                "not a bare package name",
+            ),
         ] {
             let (_dir, request) = request_with_deps(RECIPE, deps);
             let error = PreinstallImageBackend::new()
@@ -1370,6 +1504,172 @@ mod tests {
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn records_script_executes_the_stock_shape() {
+        // Execute the planned records script against a
+        // fixture root with a stub rpm answering the
+        // rpmdb query: the record files carry the stock
+        // `<hdrmd5> <name>-<evr> <buildtime>-<arch>` shape
+        // (epoch only when recorded non-zero, release,
+        // buildtime, and arch omitted or zeroed when
+        // unrecorded), a stale record clears (dotfiles
+        // included), a symlinked or regular-file records
+        // path is replaced rather than followed, and a
+        // missing, duplicated, or
+        // mismatched rpmdb identity refuses by name.
+        let (_dir, request) = request_with_deps(
+            RECIPE,
+            vec![
+                dep("coreutils", Some(COREUTILS_MD5)),
+                dep("bash", Some(BASH_MD5)),
+            ],
+        );
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let records_args = plan.build_steps()[0].command.args();
+        // Positional pairs ride in package-name order,
+        // the info file's set and order.
+        assert_eq!(
+            &records_args[records_args.len() - 4..],
+            ["bash", BASH_MD5, "coreutils", COREUTILS_MD5]
+        );
+        let script = records_args
+            .iter()
+            .find(|arg| arg.contains(".preinstall_image"))
+            .expect("records step carries the script")
+            .resolve("");
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-preinstallimage-records-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stub = root.join("stub-bin");
+        std::fs::create_dir_all(&stub).unwrap();
+        std::fs::write(
+            stub.join("rpm"),
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do pkg=$arg; done\n\
+             case \"$pkg\" in\n\
+             bash) printf 'bash\\t(none)\\t5.2\\t1.1\\t1700000000\\tx86_64\\n' ;;\n\
+             coreutils) printf 'coreutils\\t2\\t9.5\\t2\\t1700000001\\tnoarch\\n' ;;\n\
+             plain) printf 'plain\\t0\\t1.0\\t(none)\\t(none)\\t(none)\\n' ;;\n\
+             multi) printf 'multi\\t(none)\\t1\\t1\\t1\\tx86_64\\nmulti\\t(none)\\t1\\t1\\t1\\ti686\\n' ;;\n\
+             mismatch) printf 'other\\t(none)\\t1\\t1\\t1\\tx86_64\\n' ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(stub.join("rpm"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let run = |pairs: &[&str], path: &std::path::Path| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &script, "sh", root.to_str().unwrap()])
+                .args(pairs)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        let path = format!(
+            "{}:{}",
+            stub.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let path = std::path::Path::new(&path);
+        // A stale record from a previous root clears,
+        // dotfiles included: the whole records directory
+        // goes, not just its non-dot glob.
+        std::fs::create_dir_all(root.join(".preinstall_image")).unwrap();
+        std::fs::write(root.join(".preinstall_image/stale"), "stale\n").unwrap();
+        std::fs::write(root.join(".preinstall_image/.hidden"), "stale\n").unwrap();
+        let output = run(
+            &[
+                "bash",
+                BASH_MD5,
+                "coreutils",
+                COREUTILS_MD5,
+                "plain",
+                BASH_MD5,
+            ],
+            path,
+        );
+        assert!(
+            output.status.success(),
+            "records script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".preinstall_image/bash")).unwrap(),
+            format!("{BASH_MD5} bash-5.2-1.1 1700000000-x86_64\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".preinstall_image/coreutils")).unwrap(),
+            format!("{COREUTILS_MD5} coreutils-2:9.5-2 1700000001-noarch\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".preinstall_image/plain")).unwrap(),
+            format!("{BASH_MD5} plain-1.0 0\n")
+        );
+        assert!(!root.join(".preinstall_image/stale").exists());
+        assert!(!root.join(".preinstall_image/.hidden").exists());
+        // A symlinked records directory is replaced, and
+        // the link target gains no records.
+        std::fs::remove_dir_all(root.join(".preinstall_image")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere/keep"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join(".preinstall_image")).unwrap();
+        let output = run(&["bash", BASH_MD5], path);
+        assert!(
+            output.status.success(),
+            "records symlink script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join(".preinstall_image/bash").is_file());
+        assert!(!root.join("elsewhere/bash").exists());
+        assert!(root.join("elsewhere/keep").is_file());
+        // A regular file at the records path is removed
+        // whole and recreated as the records directory.
+        std::fs::remove_dir_all(root.join(".preinstall_image")).unwrap();
+        std::fs::write(root.join(".preinstall_image"), "stale\n").unwrap();
+        let output = run(&["bash", BASH_MD5], path);
+        assert!(
+            output.status.success(),
+            "records regular-file script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join(".preinstall_image/bash").is_file());
+        // Missing, duplicated, and mismatched rpmdb
+        // identities refuse by name; a root without rpm
+        // refuses before writing anything.
+        for (pkg, needle) in [
+            ("absent", "is not in the installed root rpmdb"),
+            ("multi", "resolves more than once"),
+            ("mismatch", "identity does not match"),
+        ] {
+            let output = run(&[pkg, BASH_MD5], path);
+            assert!(!output.status.success(), "{pkg} must refuse");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(needle),
+                "{pkg} refusal: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let output = run(&["bash", BASH_MD5], &root.join("no-bin"));
+        assert!(!output.status.success(), "no rpm must refuse");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("root carries no rpm"),
+            "no-rpm refusal: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn tar_script_executes_the_stock_set() {
@@ -1384,7 +1684,7 @@ mod tests {
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = plan.build_steps()[0]
+        let script = plan.build_steps()[1]
             .command
             .args()
             .iter()

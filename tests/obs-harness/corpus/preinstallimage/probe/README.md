@@ -92,9 +92,15 @@ silently, a deliberate fail-closed divergence), the
 info lines come from the solver-recorded header
 digests (the rpmlist `rpmid:` values for the files
 stock computes the digest from while installing,
-refusing an installed package without one; the
-archive carries no `.preinstall_image/` records,
-which stock packages), the tar tool is chosen by
+refusing an installed package without one), the
+`.preinstall_image/` records stock packages are
+written before the tar from the same installed set
+and digests, with EVR, buildtime, and arch judged
+from the installed root rpmdb (a root without rpm,
+or a package the rpmdb does not carry exactly once
+under its own name, refuses instead of tarring a
+record set stock would never produce), the tar tool
+is chosen by
 root presence where stock chooses by host presence,
 and compression pins
 the stock-preferred `zstd -19` shape so the declared

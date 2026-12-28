@@ -2171,6 +2171,22 @@ root, problem = obs_model.parse_xml_document(
     dup_body.encode())
 assert problem is None, problem
 assert not obs_model.buildinfo_modelled(root, kiwi_expect)
+# A flag spelled 0 is the absent flag, not a distinct
+# install class, and the same package in two classes
+# must be one resolved binary.
+zero_body = kiwi_body.replace(
+    "preinstall='1' notmeta='1'", "noinstall='1' preinstall='0'")
+root, problem = obs_model.parse_xml_document(
+    zero_body.encode())
+assert problem is None, problem
+assert not obs_model.buildinfo_modelled(root, kiwi_expect)
+skew_body = kiwi_body.replace(
+    "preinstall='1' notmeta='1' version='5.3'",
+    "preinstall='1' notmeta='1' version='9.9'")
+root, problem = obs_model.parse_xml_document(
+    skew_body.encode())
+assert problem is None, problem
+assert not obs_model.buildinfo_modelled(root, kiwi_expect)
 MODELEOF
 for bad_body in \
     "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>nothing provides $dep</error></buildinfo>" \

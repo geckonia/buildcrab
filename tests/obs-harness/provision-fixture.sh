@@ -2450,7 +2450,7 @@ if [ -n "$AUX_PROJECT" ]; then
         # still references it.
         if budget_run_bounded 30 grep -q '%qemu_tools' "$aux_conf"; then
             case "$ARCH" in
-                x86_64|aarch64|ppc64le|s390x|riscv)
+                x86_64|aarch64|ppc64le|s390x|riscv64)
                     qemu_tools='qemu-tools'
                     ;;
                 *)

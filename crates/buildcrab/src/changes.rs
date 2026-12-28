@@ -1029,11 +1029,9 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             false,
         )
         .unwrap_err();
-        // The stock model reads a signed five-digit token
-        // in the year range as a year where the zone
-        // belongs, so the refusal names the missing zone;
-        // either way the heading refuses, never converts.
-        assert!(error.contains("no time zone"), "{error}");
+        // A signed five-digit zone token has no modelled
+        // offset, so the heading refuses, never converts.
+        assert!(error.contains("no modelled offset"), "{error}");
     }
 
     #[test]

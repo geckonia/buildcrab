@@ -5144,6 +5144,29 @@ case "$findcap_out" in
     *"rc=0 unreadable=1 count=1"*) ;;
     *) fail_test "find_capture partial nameless recipe accepted: $findcap_out" ;;
 esac
+# Stock reads the tag case-insensitively and anchors it:
+# a lowercase declaration is the nameless shape, an
+# indented Name: is no keyword, and an empty Name: or
+# empty declaration proves nothing.
+rm -rf "$tmp/findcap2"
+setup_findcap cap-nameless 'buildrequires: bash coreutils
+  Name: buildcrab-other'
+findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture lowercase/indented nameless shape refused: $findcap_out" ;;
+esac
+for malformed in 'Name:
+BuildRequires: bash' 'BuildRequires:'; do
+    rm -rf "$tmp/findcap2"
+    setup_findcap cap-good 'BuildRequires: bash coreutils'
+    setup_findcap cap-bad "$malformed"
+    findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+    case "$findcap_out" in
+        *"rc=0 unreadable=1 count=1"*) ;;
+        *) fail_test "find_capture malformed nameless shape accepted: $findcap_out" ;;
+    esac
+done
 rm -rf "$tmp/findcap2"
 setup_findcap cap-nameless 'BuildRequires: bash coreutils'
 setup_findcap cap-other 'name: buildcrab-other

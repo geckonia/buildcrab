@@ -16,7 +16,9 @@
 # The pinned sha256 values are the package identity: a
 # download that does not match refuses, a materialised
 # file set that differs from the manifest refuses, and
-# a recipe that does not name the package refuses. A
+# a recipe that does not name the package refuses (the
+# nameless preinstallimage recipe excepted: its pinned
+# digest is the identity). A
 # cache directory whose marker names the pins and holds
 # every manifest file is reused without a download.
 # Arch and flatpak recipes carry a network source

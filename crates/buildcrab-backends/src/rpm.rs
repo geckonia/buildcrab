@@ -587,6 +587,9 @@ impl RpmBackend {
             }
             _ => (source, summary),
         };
+        if let Some(epoch) = request.source_date_epoch() {
+            validate_spec_reproducible_profile(&source, epoch)?;
+        }
         // Internal baselibs: the modelled generation plan, or
         // a refusal naming what is outside it — never a build
         // without the baselibs packages stock would create.
@@ -690,10 +693,14 @@ impl RpmBackend {
                 let mtime = epoch.checked_add(1).ok_or_else(|| {
                     BackendError::Unsupported("source_date_epoch has no mtime successor".into())
                 })?;
-                Some(std::collections::BTreeMap::from([
-                    ("SOURCE_DATE_EPOCH".into(), epoch.to_string().into()),
-                    ("SOURCE_DATE_EPOCH_MTIME".into(), mtime.to_string().into()),
-                ]))
+                let mut env: std::collections::BTreeMap<String, StepText> =
+                    buildcrab_core::reproducible::canonical_build_environment(epoch)
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                        .into_iter()
+                        .map(|(key, value)| (key, value.into()))
+                        .collect();
+                env.insert("SOURCE_DATE_EPOCH_MTIME".into(), mtime.to_string().into());
+                Some(env)
             }
             None => None,
         };
@@ -1418,11 +1425,427 @@ fn apply_request_values(
     if let Some(vcs) = request.metadata().vcs() {
         config.macros_mut().define("vcs", vcs)?;
     }
+    // A declared epoch arms the reproducible profile: the
+    // engine sets the profile macros itself instead of
+    // trusting project configuration to carry them. Without
+    // a declared epoch no profile is invented and no epoch
+    // is stamped, as stock builds at build time then; that
+    // shape carries no reproducibility claim.
+    if let Some(epoch) = request.source_date_epoch() {
+        apply_reproducible_profile(config, distro_optflags.as_deref(), epoch)?;
+    }
     // A dangling distro continuation would swallow the
     // plan's own appended macro lines into its body; refuse
     // it here so init sees the same refusal as plan.
     config.macros().validate_rpmmacros()?;
     Ok((distro_optflags, effective_release))
+}
+
+/// Native-CPU optflags spellings: each makes the CPU
+/// baseline ambient host state, so each refuses under the
+/// reproducible profile wherever a walked definition
+/// carries it, under any macro name: the distro optflags
+/// setting, distro/caller macro definitions, and recipe
+/// definitions alike, so an expansion such as
+/// `optflags %{myflags}` cannot smuggle a native flag past
+/// the literal optflags check. An expansion-valued CPU flag
+/// (`-march=%{cpu}` with `cpu` defined `native`) carries no
+/// literal native flag in any walked definition, so it
+/// fails closed naming the macro instead of judging the
+/// expansion. Other expansions are not refused: a recipe
+/// `optflags` self-reference appending a fixed baseline and
+/// the stock distro optflags `%{?_lto_cflags}` reference
+/// pass when no walked definition carries a native or
+/// expansion-valued CPU flag. A distro/caller
+/// `optflags` macro already refuses in the rpmmacros
+/// staging guard, since the platform macros reload over
+/// it.
+const NATIVE_OPTFLAGS: [&str; 3] = ["-march=native", "-mtune=native", "-mcpu=native"];
+
+/// The native optflag `value` carries, if any. A substring
+/// match, so an expansion default such as
+/// `%{?native:-march=native}` judges too, not only a bare
+/// flag token.
+fn native_optflag(value: &str) -> Option<&'static str> {
+    NATIVE_OPTFLAGS
+        .into_iter()
+        .find(|flag| value.contains(flag))
+}
+
+/// The CPU flag `value` carries that refuses under the
+/// profile, if any: a literal native flag, or an
+/// expansion-valued one (`-march=%{cpu}`, `-mtune=%{cpu}`,
+/// `-mcpu=%{cpu}`) whose expansion no walked definition
+/// judges, returned whole so the refusal names the macro
+/// it expands.
+fn refused_cpu_flag(value: &str) -> Option<String> {
+    if let Some(flag) = native_optflag(value) {
+        return Some(flag.to_owned());
+    }
+    for prefix in ["-march=%{", "-mtune=%{", "-mcpu=%{"] {
+        if let Some(index) = value.find(prefix) {
+            let rest = &value[index..];
+            let end = rest.find('}').map_or(rest.len(), |close| close + 1);
+            return Some(rest[..end].to_owned());
+        }
+    }
+    None
+}
+
+/// Judge one payload compression value from `source`: a
+/// single literal token whose thread flag can be pinned.
+/// Returns the pinned value. A macro-expansion or
+/// multi-token value cannot be judged, so it refuses
+/// naming the macro instead of passing a thread count the
+/// profile cannot see.
+fn judge_payload_value(source: &str, name: &str, value: &str) -> Result<String, BackendError> {
+    use buildcrab_core::reproducible::strip_payload_threads;
+    if value.contains('%') || value.split_ascii_whitespace().count() != 1 {
+        return Err(BackendError::Unsupported(format!(
+            "{source} defines reproducible profile macro {name} to a value \
+             that cannot be judged; refusing to build stamped reproducible"
+        )));
+    }
+    strip_payload_threads(value).map_err(|error| {
+        BackendError::Unsupported(format!(
+            "{source} defines reproducible profile macro {name}: {error}; \
+             refusing to build stamped reproducible"
+        ))
+    })
+}
+
+/// Judge one `source_date_epoch` macro value from `source`
+/// against the declared epoch beside it in the build
+/// environment: a consistent numeric definition passes (the
+/// declared epoch pins in the staged macros), an
+/// inconsistent or non-numeric one refuses naming the
+/// macro and its source, since rpm would clamp to a
+/// different epoch than the environment declares.
+fn judge_source_date_epoch_value(
+    source: &str,
+    value: &str,
+    epoch: u64,
+) -> Result<(), BackendError> {
+    if value.trim_ascii().parse::<u64>() == Ok(epoch) {
+        return Ok(());
+    }
+    Err(BackendError::Unsupported(format!(
+        "{source} defines reproducible profile macro source_date_epoch \
+         inconsistently with the declared epoch; refusing to build \
+         stamped reproducible"
+    )))
+}
+
+/// Apply the rpm reproducible profile to `config`: judge
+/// distro/caller values first, then define the profile
+/// macros last so they win. A profile macro undefined or
+/// set to a non-profile value by distro or caller macros
+/// refuses naming the macro: a deliberate opt-out is never
+/// silently overridden, and never silently passed as
+/// reproducible either. A continued definition, whose value
+/// no single line carries, refuses the same way rather
+/// than passing unjudged. Payload compression thread flags
+/// strip to a pinned count at the same type and level, and
+/// a native-CPU flag in the distro optflags setting or in
+/// any distro/caller macro definition, under any name,
+/// refuses, since the CPU baseline is ambient host state
+/// and an expansion into optflags would smuggle it. A
+/// `source_date_epoch` macro definition judges against the
+/// declared epoch: consistent
+/// passes, inconsistent or undefined refuses, and the
+/// declared epoch pins in the staged macros either way.
+fn apply_reproducible_profile(
+    config: &mut RpmConfig,
+    optflags: Option<&str>,
+    epoch: u64,
+) -> Result<(), BackendError> {
+    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
+    for &(name, value) in RPM_PROFILE_MACROS {
+        if config.macros().is_undefined(name) {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} is undefined by distro or \
+                 caller macros; refusing to build stamped reproducible"
+            )));
+        }
+        if config.macros().is_defined(name) && config.macros().get(name).is_none() {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} carries a continued \
+                 definition from distro or caller macros that cannot be \
+                 judged; refusing to build stamped reproducible"
+            )));
+        }
+        if let Some(existing) = config.macros().get(name)
+            && existing != value
+        {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} carries a non-profile \
+                 value from distro or caller macros; refusing to build \
+                 stamped reproducible"
+            )));
+        }
+    }
+    if let Some(flag) = optflags.and_then(refused_cpu_flag) {
+        return Err(BackendError::Unsupported(format!(
+            "distro optflags carry {flag}; refusing to build \
+             stamped reproducible"
+        )));
+    }
+    for (name, value) in config.macros().definitions() {
+        if let Some(flag) = refused_cpu_flag(&value) {
+            return Err(BackendError::Unsupported(format!(
+                "distro or caller macros define {name} carrying {flag}; \
+                 refusing to build stamped reproducible"
+            )));
+        }
+    }
+    if config.macros().is_undefined("source_date_epoch") {
+        return Err(BackendError::Unsupported(
+            "reproducible profile macro source_date_epoch is undefined by \
+             distro or caller macros; refusing to build stamped reproducible"
+                .into(),
+        ));
+    }
+    if config.macros().is_defined("source_date_epoch")
+        && config.macros().get("source_date_epoch").is_none()
+    {
+        return Err(BackendError::Unsupported(
+            "reproducible profile macro source_date_epoch carries a continued \
+             definition from distro or caller macros that cannot be judged; \
+             refusing to build stamped reproducible"
+                .into(),
+        ));
+    }
+    if let Some(existing) = config.macros().get("source_date_epoch") {
+        judge_source_date_epoch_value("distro or caller macros", existing, epoch)?;
+    }
+    let mut payloads = Vec::new();
+    for name in ["_binary_payload", "_source_payload"] {
+        if config.macros().is_undefined(name) {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} is undefined by distro or \
+                 caller macros; refusing to build stamped reproducible"
+            )));
+        }
+        if config.macros().is_defined(name) && config.macros().get(name).is_none() {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} carries a continued \
+                 definition from distro or caller macros that cannot be \
+                 judged; refusing to build stamped reproducible"
+            )));
+        }
+        if let Some(existing) = config.macros().get(name) {
+            let stripped = judge_payload_value("distro or caller macros", name, existing)?;
+            if stripped != existing {
+                payloads.push((name, stripped));
+            }
+        }
+    }
+    for (name, value) in payloads {
+        config.macros_mut().define(name, value)?;
+    }
+    config
+        .macros_mut()
+        .define("source_date_epoch", epoch.to_string())?;
+    for &(name, value) in RPM_PROFILE_MACROS {
+        config.macros_mut().define(name, value)?;
+    }
+    Ok(())
+}
+
+/// The definition directive a trimmed recipe line carries
+/// (`%define`, `%global`, `%undefine`, and the braced
+/// `%{define:...}` spellings), as `(directive, rest,
+/// braced)`. The unbraced directive must end at a boundary,
+/// so a macro named e.g. `%define_foo` is not a definition;
+/// the braced form carries the name directly.
+fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)> {
+    let (directive, rest, braced) = if let Some(rest) = line.strip_prefix("%define") {
+        ("define", rest, false)
+    } else if let Some(rest) = line.strip_prefix("%global") {
+        ("global", rest, false)
+    } else if let Some(rest) = line.strip_prefix("%undefine") {
+        ("undefine", rest, false)
+    } else if let Some(rest) = line.strip_prefix("%{define:") {
+        ("define", rest, true)
+    } else if let Some(rest) = line.strip_prefix("%{global:") {
+        ("global", rest, true)
+    } else {
+        let rest = line.strip_prefix("%{undefine:")?;
+        ("undefine", rest, true)
+    };
+    if !braced
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some((directive, rest, braced))
+}
+
+/// Judge recipe macro definitions against the reproducible
+/// profile. A spec `%define`/`%global` of a profile macro
+/// to a non-profile value, or a `%undefine` of one, refuses
+/// naming the macro, and so do the sibling judged macros:
+/// a native or expansion-valued CPU flag in any definition
+/// (so expanding that macro into `optflags` cannot smuggle
+/// it), a threaded
+/// `_binary_payload`/`_source_payload` definition (a spec
+/// definition wins at parse, so its thread flag cannot be
+/// stripped in rpmmacros the way a distro/caller value
+/// pins), an `optflags`/payload/`source_date_epoch`
+/// undefine, and a `source_date_epoch` definition
+/// inconsistent with the declared epoch. Consistent or
+/// unthreaded literal definitions pass. Only the plausible
+/// line shapes are judged (`%define`, `%global`,
+/// `%undefine`, and the `%{define:...}` spellings, with
+/// option flags and backslash continuations joined);
+/// anything more exotic is detection-gate territory, never
+/// silently claimed reproducible.
+fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), BackendError> {
+    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
+    // Join backslash continuations only while the logical
+    // line is a definition directive, so a definition split
+    // across lines judges as the one definition rpm reads.
+    // A standalone comment or %dnl line does not continue
+    // whatever it ends with (the macro-file Continuation
+    // rule in config.rs), and neither does any other
+    // non-definition line: joining those would swallow the
+    // next definition into a line this scan skips. Inside a
+    // continued definition every line joins physically,
+    // comments included.
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in source.lines() {
+        let continues =
+            pending.is_some() || recipe_definition_directive(line.trim_ascii_start()).is_some();
+        match (continues, line.trim_ascii_end().strip_suffix('\\')) {
+            (true, Some(head)) => {
+                let mut logical = pending.take().unwrap_or_default();
+                logical.push_str(head);
+                pending = Some(logical);
+            }
+            (true, None) => {
+                let mut logical = pending.take().unwrap_or_default();
+                logical.push_str(line);
+                logical_lines.push(logical);
+            }
+            (false, _) => logical_lines.push(line.to_owned()),
+        }
+    }
+    if let Some(logical) = pending {
+        logical_lines.push(logical);
+    }
+    for line in &logical_lines {
+        let line = line.trim_ascii_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((directive, rest, braced)) = recipe_definition_directive(line) else {
+            continue;
+        };
+        let mut tokens = rest.split_ascii_whitespace();
+        let mut name = None;
+        for token in tokens.by_ref() {
+            if token.starts_with('-') {
+                continue;
+            }
+            name = Some(token);
+            break;
+        }
+        let Some(name) = name else { continue };
+        // The braced form carries one outer closing brace on
+        // the name (undefine) or the value; strip exactly
+        // that one, so an expansion ending the value
+        // (`-march=%{cpu}`) keeps its own brace for judging.
+        let name = name.split('(').next().unwrap_or(name);
+        let name = if braced {
+            name.strip_suffix('}').unwrap_or(name)
+        } else {
+            name
+        };
+        let value = tokens.collect::<Vec<_>>().join(" ");
+        let value = if braced {
+            value.strip_suffix('}').unwrap_or(&value)
+        } else {
+            &value
+        };
+        let value = value.trim_ascii();
+        if let Some((_, profile_value)) = RPM_PROFILE_MACROS
+            .iter()
+            .find(|(macro_name, _)| *macro_name == name)
+        {
+            if directive == "undefine" {
+                return Err(BackendError::Unsupported(format!(
+                    "recipe undefines reproducible profile macro {name}; \
+                     refusing to build stamped reproducible"
+                )));
+            }
+            if value != *profile_value {
+                return Err(BackendError::Unsupported(format!(
+                    "recipe defines reproducible profile macro {name} to a \
+                     non-profile value; refusing to build stamped reproducible"
+                )));
+            }
+            continue;
+        }
+        match name {
+            "optflags" => {
+                if directive == "undefine" {
+                    return Err(BackendError::Unsupported(
+                        "recipe undefines reproducible profile macro optflags; \
+                         refusing to build stamped reproducible"
+                            .into(),
+                    ));
+                }
+                if let Some(flag) = refused_cpu_flag(value) {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe optflags carry {flag}; refusing to build \
+                         stamped reproducible"
+                    )));
+                }
+            }
+            "_binary_payload" | "_source_payload" => {
+                if directive == "undefine" {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe undefines reproducible profile macro {name}; \
+                         refusing to build stamped reproducible"
+                    )));
+                }
+                let pinned = judge_payload_value("recipe", name, value)?;
+                if pinned != value {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe defines reproducible profile macro {name} with \
+                         threaded payload compression that cannot be pinned \
+                         in rpmmacros; refusing to build stamped reproducible"
+                    )));
+                }
+            }
+            "source_date_epoch" => {
+                if directive == "undefine" {
+                    return Err(BackendError::Unsupported(
+                        "recipe undefines reproducible profile macro \
+                         source_date_epoch; refusing to build stamped \
+                         reproducible"
+                            .into(),
+                    ));
+                }
+                judge_source_date_epoch_value("recipe", value, epoch)?;
+            }
+            _ => {
+                if directive != "undefine"
+                    && let Some(flag) = refused_cpu_flag(value)
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe defines {name} carrying {flag}; refusing \
+                         to build stamped reproducible"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
@@ -2105,6 +2528,18 @@ impl RecipeBackend for RpmBackend {
         // `plan` re-checks through the same code.
         let mut scratch = self.config.clone();
         apply_request_values(&mut scratch, request)?;
+        // A recipe profile override refuses at init too, so
+        // --clean cannot delete an unmarked root before the
+        // plan refusal; plan re-checks the same scan.
+        if let Some(epoch) = request.source_date_epoch() {
+            build::validate_recipe_path(request.recipe())?;
+            let path = recipe_inside_sources(request)?;
+            let raw_source = std::fs::read_to_string(&path).map_err(|error| {
+                BackendError::InvalidRecipe(format!("cannot read recipe: {error}"))
+            })?;
+            let source = substitute_recipe_tokens(&raw_source, request)?;
+            validate_spec_reproducible_profile(&source, epoch)?;
+        }
         // The claimed entries' evidence covers the plain
         // spec shape only. Engine claim matching judges the
         // tuple only, so the modulemd stamp and baselibs
@@ -3829,6 +4264,610 @@ stray prose
             .unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reproducible_profile_wiring_and_overrides() {
+        use buildcrab_core::contract::DistroConfig;
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let backend = RpmBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        let epoch = request
+            .clone()
+            .with_source_date_epoch(1_765_972_800)
+            .unwrap();
+        // Declared epoch: profile macros defined, canonical
+        // build environment stamped on the rpmbuild step.
+        let built = plan(&epoch).unwrap();
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        let rpmbuild = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmbuild")
+            .unwrap();
+        let args = format!("{:?}", rpmbuild.command.args());
+        for define in [
+            "want_reproducible_builds 1",
+            "clamp_mtime_to_source_date_epoch Y",
+            "use_source_date_epoch_as_buildtime Y",
+            "_buildhost reproducible",
+        ] {
+            assert!(
+                macros.contains(&format!("%{define}")) || args.contains(define),
+                "{define} missing from macros:\n{macros}\nargs: {args}"
+            );
+        }
+        for (key, value) in [
+            ("SOURCE_DATE_EPOCH", "1765972800"),
+            ("SOURCE_DATE_EPOCH_MTIME", "1765972801"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            ("PYTHONHASHSEED", "0"),
+        ] {
+            assert_eq!(
+                rpmbuild.env.get(key).map(|v| v.resolve("/")),
+                Some(value.to_owned()),
+                "{key}"
+            );
+        }
+        // No epoch: no profile invented.
+        let plain = plan(&request).unwrap();
+        let plain_macros = plain
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        assert!(
+            !plain_macros.contains("want_reproducible_builds"),
+            "{plain_macros}"
+        );
+        // Distro profile values that agree pass; threaded
+        // payload compression strips to a pinned count.
+        let agreeing = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec![
+                        "%want_reproducible_builds 1".into(),
+                        "%_binary_payload w19T8.zstdio".into(),
+                    ],
+                )
+                .unwrap(),
+        );
+        let built = plan(&agreeing).unwrap();
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        let args = format!(
+            "{:?}",
+            built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "rpmbuild")
+                .unwrap()
+                .command
+                .args()
+        );
+        assert!(
+            macros.contains("%_binary_payload w19.zstdio")
+                || args.contains("_binary_payload w19.zstdio"),
+            "thread flag not stripped:\n{macros}\n{args}"
+        );
+        // Overrides refuse naming the macro, at plan and init.
+        for macros_setting in [
+            "%want_reproducible_builds 0",
+            "%_buildhost otherhost",
+            "%undefine clamp_mtime_to_source_date_epoch",
+        ] {
+            let bad = epoch.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("macros", vec![macros_setting.into()])
+                    .unwrap(),
+            );
+            let error = plan(&bad).unwrap_err();
+            assert!(
+                error.to_string().contains("reproducible profile macro"),
+                "{macros_setting}: {error}"
+            );
+            assert!(backend.validate_init(&bad).is_err(), "{macros_setting}");
+        }
+        // Caller defines override the same way.
+        let bad = epoch
+            .clone()
+            .with_defines(vec!["_buildhost otherhost".into()])
+            .unwrap();
+        assert!(plan(&bad).is_err());
+        // -march=native optflags refuse under the profile.
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("optflags", vec!["x86_64 -O2 -march=native".into()])
+                .unwrap(),
+        );
+        let error = plan(&bad).unwrap_err();
+        assert!(error.to_string().contains("-march=native"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Recipe definitions of profile macros judge too.
+        for spec in [
+            "%global _buildhost otherhost\nName: demo\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%undefine want_reproducible_builds\n",
+            "%{define:_buildhost otherhost}\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("reproducible profile macro"),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A recipe definition agreeing with the profile passes.
+        let (dir, request) =
+            plan_fixture("%global _buildhost reproducible\nName: demo\nVersion: 1\nRelease: 1\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Native optflags refuse from every source: the
+        // distro optflags setting and recipe definitions
+        // alike, for each native spelling, at plan and init.
+        for flag in ["-march=native", "-mtune=native", "-mcpu=native"] {
+            let (dir, request) =
+                plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let bad = epoch.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("optflags", vec![format!("x86_64 -O2 {flag}")])
+                    .unwrap(),
+            );
+            let error = plan(&bad).unwrap_err();
+            assert!(error.to_string().contains(flag), "{flag}: {error}");
+            assert!(backend.validate_init(&bad).is_err(), "{flag}");
+            let _ = std::fs::remove_dir_all(dir);
+
+            let spec = format!("%global optflags -O2 {flag}\nName: demo\nVersion: 1\nRelease: 1\n");
+            let (dir, request) = plan_fixture(&spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("optflags") && error.to_string().contains(flag),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A continued recipe optflags definition judges as
+        // one definition, and a non-native recipe optflags
+        // definition passes.
+        let (dir, request) = plan_fixture(
+            "%global optflags -O2 \\\n    -march=native\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_err());
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, request) = plan_fixture(
+            "%global optflags -O2 -march=x86-64-v3\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Indirect native optflags refuse from every source:
+        // a native flag defined under any macro name and
+        // expanded into optflags cannot smuggle the host CPU
+        // baseline past the literal optflags check, at plan
+        // and init. The definition itself refuses naming the
+        // macro and flag, continued distro definitions judge
+        // joined, and a comment carrying the flag text is not
+        // a definition.
+        let (dir, request) = plan_fixture(
+            "%global myflags -march=native\n%global optflags %{myflags}\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let error = plan(&epoch).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=native"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        for macros_setting in [
+            vec!["%myflags -march=native".to_owned()],
+            vec!["%myflags -O2 \\".to_owned(), "-march=native".to_owned()],
+        ] {
+            let bad = epoch.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("macros", macros_setting)
+                    .unwrap()
+                    .with_setting("optflags", vec!["x86_64 -O2 %{myflags}".into()])
+                    .unwrap(),
+            );
+            let error = plan(&bad).unwrap_err();
+            assert!(
+                error.to_string().contains("myflags")
+                    && error.to_string().contains("-march=native"),
+                "{error}"
+            );
+            assert!(backend.validate_init(&bad).is_err());
+        }
+        let bad = epoch
+            .clone()
+            .with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("optflags", vec!["x86_64 -O2 %{myflags}".into()])
+                    .unwrap(),
+            )
+            .with_defines(vec!["myflags -march=native".into()])
+            .unwrap();
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=native"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        // Legitimate expansions pin: a recipe optflags
+        // self-reference appending a fixed baseline, the
+        // stock distro optflags LTO reference, and a distro
+        // comment naming the flag all pass plan and init.
+        let good = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec!["# -march=native is not used".into()])
+                .unwrap()
+                .with_setting(
+                    "optflags",
+                    vec!["x86_64 -O2 -march=x86-64-v3 %{?_lto_cflags}".into()],
+                )
+                .unwrap(),
+        );
+        assert!(plan(&good).is_ok());
+        assert!(backend.validate_init(&good).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, request) = plan_fixture(
+            "%global optflags %{optflags} -march=x86-64-v3\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        assert!(backend.validate_init(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A standalone comment or %dnl line does not continue
+        // in rpm, whatever it ends with: a trailing backslash
+        // there must not swallow the next definition into the
+        // comment logical line. The swallowed native define
+        // and profile override both judge at plan and init.
+        for prefix in ["# comment \\\n", "%dnl comment \\\n"] {
+            for (spec, needle) in [
+                (
+                    format!(
+                        "{prefix}%global myflags -march=native\n%global optflags %{{myflags}}\nName: demo\nVersion: 1\nRelease: 1\n"
+                    ),
+                    "myflags",
+                ),
+                (
+                    format!(
+                        "{prefix}%global _buildhost otherhost\nName: demo\nVersion: 1\nRelease: 1\n"
+                    ),
+                    "_buildhost",
+                ),
+            ] {
+                let (dir, request) = plan_fixture(&spec);
+                let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+                let error = plan(&epoch).unwrap_err();
+                assert!(error.to_string().contains(needle), "{spec}: {error}");
+                assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        // A composed native flag (`-march=%{cpu}` with
+        // `cpu` defined `native`) carries no literal native
+        // flag in any walked definition, so an expansion-
+        // valued CPU flag fails closed naming the macro, for
+        // each CPU-flag spelling and from every source:
+        // recipe definitions (indirect and optflags itself),
+        // distro macros, the distro optflags setting, and
+        // caller defines, at plan and init.
+        for flag in ["-march", "-mtune", "-mcpu"] {
+            let spec = format!(
+                "%global cpu native\n%global myflags {flag}=%{{cpu}}\n%global optflags %{{myflags}}\nName: demo\nVersion: 1\nRelease: 1\n"
+            );
+            let (dir, request) = plan_fixture(&spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("myflags")
+                    && error.to_string().contains(&format!("{flag}=%{{cpu}}")),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) = plan_fixture(
+            "%global cpu native\n%global optflags -march=%{cpu}\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let error = plan(&epoch).unwrap_err();
+        assert!(
+            error.to_string().contains("optflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        // The braced spelling judges the same, outer brace
+        // stripped without eating the expansion's own.
+        let (dir, request) =
+            plan_fixture("%{global:myflags -march=%{cpu}}\nName: demo\nVersion: 1\nRelease: 1\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let error = plan(&epoch).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&epoch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec![
+                        "%cpu native".to_owned(),
+                        "%myflags -march=%{cpu}".to_owned(),
+                    ],
+                )
+                .unwrap()
+                .with_setting("optflags", vec!["x86_64 -O2 %{myflags}".into()])
+                .unwrap(),
+        );
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec!["%cpu native".into()])
+                .unwrap()
+                .with_setting("optflags", vec!["x86_64 -march=%{cpu}".into()])
+                .unwrap(),
+        );
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("optflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let bad = epoch
+            .clone()
+            .with_defines(vec!["cpu native".into(), "myflags -march=%{cpu}".into()])
+            .unwrap();
+        let error = plan(&bad).unwrap_err();
+        assert!(
+            error.to_string().contains("myflags") && error.to_string().contains("-march=%{cpu}"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&bad).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Threaded recipe payload definitions refuse naming
+        // the macro (a spec %global wins at parse, so the
+        // thread flag cannot be stripped in rpmmacros);
+        // unthreaded recipe payload definitions pass.
+        for spec in [
+            "%global _binary_payload w19T8.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global _source_payload w6T4.xzdio\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%{global:_binary_payload w19T8.zstdio}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%undefine _binary_payload\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%undefine _source_payload\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%undefine optflags\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("_binary_payload")
+                    || error.to_string().contains("_source_payload")
+                    || error.to_string().contains("optflags"),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) = plan_fixture(
+            "%global _binary_payload w19.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A source_date_epoch macro definition beside the
+        // declared epoch env judges by source: consistent
+        // definitions pass and the declared epoch pins in
+        // the staged macros; inconsistent, non-numeric, or
+        // undefined definitions refuse naming the macro at
+        // plan and init.
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let built = plan(&epoch).unwrap();
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        let args = format!(
+            "{:?}",
+            built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "rpmbuild")
+                .unwrap()
+                .command
+                .args()
+        );
+        assert!(
+            macros.contains("%source_date_epoch 1765972800")
+                || args.contains("source_date_epoch 1765972800"),
+            "declared epoch not pinned:\n{macros}\nargs: {args}"
+        );
+        for macros_setting in [
+            "%source_date_epoch 1765972800",
+            "%_source_payload w6T4.xzdio",
+        ] {
+            let good = epoch.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("macros", vec![macros_setting.into()])
+                    .unwrap(),
+            );
+            assert!(plan(&good).is_ok(), "{macros_setting}");
+            assert!(backend.validate_init(&good).is_ok(), "{macros_setting}");
+        }
+        let good = epoch
+            .clone()
+            .with_defines(vec!["source_date_epoch 1765972800".into()])
+            .unwrap();
+        assert!(plan(&good).is_ok());
+        for macros_setting in [
+            "%source_date_epoch 1111111111",
+            "%source_date_epoch notanepoch",
+            "%undefine source_date_epoch",
+            "%undefine _binary_payload",
+            "%source_date_epoch \\",
+            "%_binary_payload \\",
+        ] {
+            let bad = epoch.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting(
+                        "macros",
+                        if macros_setting.ends_with('\\') {
+                            vec![macros_setting.into(), "1765972800".into()]
+                        } else {
+                            vec![macros_setting.into()]
+                        },
+                    )
+                    .unwrap(),
+            );
+            let error = plan(&bad).unwrap_err();
+            assert!(
+                error.to_string().contains("source_date_epoch")
+                    || error.to_string().contains("_binary_payload"),
+                "{macros_setting}: {error}"
+            );
+            assert!(backend.validate_init(&bad).is_err(), "{macros_setting}");
+        }
+        let bad = epoch
+            .clone()
+            .with_defines(vec!["source_date_epoch 1111111111".into()])
+            .unwrap();
+        let error = plan(&bad).unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
+        assert!(backend.validate_init(&bad).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        for spec in [
+            "%global source_date_epoch 1111111111\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global source_date_epoch %{epoch}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%undefine source_date_epoch\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            let error = plan(&epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("source_date_epoch"),
+                "{spec}: {error}"
+            );
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) = plan_fixture(
+            "%global source_date_epoch 1765972800\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        assert!(backend.validate_init(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A distro/caller optflags macro refuses in the
+        // staging guard (platform reload), native or not,
+        // and a caller threaded payload pins like a distro
+        // one.
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        let bad = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec!["%optflags -O2 -march=native".into()])
+                .unwrap(),
+        );
+        assert!(plan(&bad).is_err());
+        assert!(backend.validate_init(&bad).is_err());
+        let bad = epoch
+            .clone()
+            .with_defines(vec!["optflags -O2 -march=native".into()])
+            .unwrap();
+        assert!(plan(&bad).is_err());
+        assert!(backend.validate_init(&bad).is_err());
+        let good = epoch
+            .clone()
+            .with_defines(vec!["_source_payload w6T4.xzdio".into()])
+            .unwrap();
+        let built = plan(&good).unwrap();
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        assert!(
+            macros.contains("%_source_payload w6.xzdio"),
+            "caller payload thread flag not stripped:\n{macros}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // The %define and braced spellings judge like %global.
+        for spec in [
+            "%define optflags -O2 -mtune=native\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%{define:_source_payload w6T4.xzdio}\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            assert!(plan(&epoch).is_err(), "{spec}");
+            assert!(backend.validate_init(&epoch).is_err(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

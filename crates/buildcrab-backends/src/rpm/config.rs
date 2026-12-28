@@ -420,6 +420,67 @@ impl MacroSet {
         self.entries.is_empty()
     }
 
+    /// Every definition in entry order as `(name, value)`,
+    /// continued verbatim definitions joined across their
+    /// body lines. Comments, undefines, and directives are
+    /// not definitions and carry no value here. A caller
+    /// judging definition values (for example refusing a
+    /// native-CPU flag under any macro name, so an expansion
+    /// into a judged macro cannot smuggle it) walks this
+    /// instead of probing names one by one.
+    pub fn definitions(&self) -> Vec<(String, String)> {
+        let mut definitions = Vec::new();
+        let mut pending: Option<(String, String)> = None;
+        for entry in &self.entries {
+            if let Some((name, mut value)) = pending.take() {
+                match entry {
+                    MacroEntry::Verbatim(line) => {
+                        value.push(' ');
+                        value.push_str(line.trim_ascii().trim_end_matches('\\').trim_ascii());
+                        if line.ends_with('\\') {
+                            pending = Some((name, value));
+                        } else {
+                            definitions.push((name, value));
+                        }
+                        continue;
+                    }
+                    MacroEntry::Define(_) => {
+                        // A dangling continuation before a
+                        // define entry refuses in staging
+                        // validation; the fragment still
+                        // judges here.
+                        definitions.push((name, value));
+                    }
+                }
+            }
+            match entry {
+                MacroEntry::Define(define) => {
+                    definitions.push((define.name.clone(), define.value.clone()));
+                }
+                MacroEntry::Verbatim(line) => {
+                    if let VerbatimKind::Define { name, value, .. } = classify_verbatim(line) {
+                        if line_continues(line) {
+                            pending = Some((
+                                name,
+                                value
+                                    .trim_ascii()
+                                    .trim_end_matches('\\')
+                                    .trim_ascii()
+                                    .to_owned(),
+                            ));
+                        } else {
+                            definitions.push((name, value));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(definition) = pending {
+            definitions.push(definition);
+        }
+        definitions
+    }
+
     /// Remove every entry defining or undefining `name`,
     /// returning whether any was present.
     pub fn remove(&mut self, name: &str) -> bool {

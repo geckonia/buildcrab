@@ -3,9 +3,12 @@
 Reproducibility is a claim axis beside parity, and conjunctive
 with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
-`buildcrab-core::reproducible`; no backend consumes it yet and
-no tuple carries a reproducibility claim. Claimed entries are
-the README status line, unchanged by this document.
+`buildcrab-core::reproducible`; the rpm and deb backends
+consume it as a profile (below), and no tuple carries a
+reproducibility claim yet: hash-exactness is not proven by a
+perturbed-environment rerun or a matched-profile dual-run, so
+claimed entries and their comparator waivers are the README
+status line, unchanged by this document.
 
 ## Definitions
 
@@ -116,12 +119,62 @@ Each backend profile records its macros, epoch derivation,
 counter handling, compression type and level with thread
 settings pinned, and tool versions in the manifest. The
 engine sets the profile itself instead of trusting project
-configuration to carry it; configuration that unsets the
-profile stamps the result not-reproducible. Payload files are
-never silently post-processed to force reproducibility; the
-environment is fixed and the package is flagged. Writer-owned
-formats sort and clamp archive members with numeric owners and
+configuration to carry it. Payload files are never silently
+post-processed to force reproducibility; the environment is
+fixed and the package is flagged. Writer-owned formats sort
+and clamp archive members with numeric owners and
 deterministic compression. Mount-populated filesystem images
 are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
+
+The rpm and deb profiles arm on a declared
+`source_date_epoch` (the adapter derives it from the latest
+changelog entry; the backend invents no epoch, and an
+epoch-less build carries no reproducibility claim). Build
+steps then carry the canonical build environment (epoch,
+`TZ=UTC`, `LC_ALL=C.UTF-8`, hostname `reproducible`, hash
+seeds); identity and path variables stay executor-owned.
+
+- rpm: the engine defines `want_reproducible_builds`,
+  `source_date_epoch_from_changelog`,
+  `clamp_mtime_to_source_date_epoch`,
+  `build_mtime_policy`, `use_source_date_epoch_as_buildtime`,
+  and `_buildhost reproducible` itself, stamps
+  `SOURCE_DATE_EPOCH_MTIME` at epoch+1 beside the epoch, and
+  strips payload compression thread flags at the same type
+  and level, and pins the declared epoch as the
+  `source_date_epoch` macro. Distro, caller, or recipe
+  values that undefine a profile macro or set it to a
+  non-profile value refuse naming the macro, as do
+  a native-CPU flag (`-march=native`, `-mtune=native`,
+  `-mcpu=native`) in the distro optflags setting or in any
+  distro, caller, or recipe macro definition under any
+  name, and an expansion-valued CPU flag (`-march=%{cpu}`,
+  `-mtune=%{cpu}`, `-mcpu=%{cpu}`) in the distro optflags
+  setting or any such definition, so expanding another
+  macro into `optflags` cannot smuggle a native baseline
+  (other expansions pass when no walked definition carries
+  a native or expansion-valued CPU flag: a recipe `optflags`
+  self-reference appending a fixed baseline and the stock
+  distro `%{?_lto_cflags}` reference are legitimate), a
+  threaded recipe payload definition (a spec definition
+  wins at parse, so it cannot be stripped in
+  rpmmacros), a threaded payload shape that cannot be
+  pinned, and a `source_date_epoch` macro definition
+  inconsistent with the declared epoch from any source; a
+  consistent definition passes. Debuginfo macros come from
+  distro configuration, never invented.
+- deb: build steps assert the dpkg-buildflags reproducible
+  area (`timeless`, `fixfilepath`, `fixdebugpath`) through
+  `DEB_BUILD_MAINT_OPTIONS` and pin `DPKG_DEB_THREADS_MAX`
+  to one. The epoch travels on the `dpkg-buildpackage`,
+  debtransform, build-script, and baselibs steps alike;
+  provider-owns-root mode refuses a declared epoch, since
+  sbuild derives its own and would drop it.
+
+The corpus repro gate (perturbed-environment rerun on the
+smoke and full tiers) and comparator waiver shrink under
+matched profiles are not wired yet (#244); until that evidence
+exists the rpm buildhost/buildtime and payload-mtime waivers
+stay, and no tuple is reproducibility-claimed.

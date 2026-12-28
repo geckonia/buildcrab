@@ -14,7 +14,8 @@ writes per arm in repro mode:
      "profile": {name: value, ...},
      "outer": {"wall_time": ..., "timezone": ...,
                "locale": ..., "tmpdir": ..., "umask": ...,
-               "junk_env": ...}}
+               "junk_env": ..., "hostname": ..., "home": ...,
+               "cpu_count": ..., "build_path": ...}}
 
 The gate builds one canonical manifest per snapshot --
 package, backend, epoch, profile, result, and every
@@ -32,8 +33,8 @@ epoch, profile, result) and every modelled outer dimension
 must actually differ between the arms, wall time strictly
 later on the rerun: an unperturbed rerun proves nothing
 and refuses instead of passing. Dimensions this harness
-cannot perturb (hostname, uid/gid, build path, CPU count,
-directory order, HOME) are not claimed by this gate; the
+cannot perturb (uid/gid, directory order) are not claimed
+by this gate; the
 matched-profile comparator judges buildhost/buildtime/
 payload mtimes exact instead. The declared epoch/profile
 are operator assertions, so for rpm they are also verified
@@ -73,6 +74,10 @@ OUTER_DIMENSIONS = (
     "tmpdir",
     "umask",
     "junk_env",
+    "hostname",
+    "home",
+    "cpu_count",
+    "build_path",
 )
 # One modelled epoch window with the comparator and
 # run-harness: a declared epoch or wall time outside
@@ -177,11 +182,40 @@ def _declared(snapshot, label, problems):
     ):
         problems.append(f"{label} repro wall_time is implausible: {wall!r}")
         return None
+    cpu_count = outer["cpu_count"]
+    if (
+        not isinstance(cpu_count, int)
+        or isinstance(cpu_count, bool)
+        or not 1 <= cpu_count <= 1024
+    ):
+        problems.append(
+            f"{label} repro outer cpu_count is implausible: "
+            f"{cpu_count!r}"
+        )
+        return None
     for dimension in OUTER_DIMENSIONS[1:]:
+        if dimension == "cpu_count":
+            continue
         if not _printable(outer[dimension]):
             problems.append(
                 f"{label} repro outer {dimension} is implausible: "
                 f"{outer[dimension]!r}"
+            )
+            return None
+    if not re.fullmatch(
+        r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", outer["hostname"]
+    ):
+        problems.append(
+            f"{label} repro outer hostname is not a modelled "
+            f"hostname: {outer['hostname']!r}"
+        )
+        return None
+    for dimension in ("home", "build_path"):
+        if not _safe_name(outer[dimension][1:]) \
+                or not outer[dimension].startswith("/"):
+            problems.append(
+                f"{label} repro outer {dimension} is not a "
+                f"modelled absolute path: {outer[dimension]!r}"
             )
             return None
     if not re.fullmatch(r"0[0-7]{3}", outer["umask"]):

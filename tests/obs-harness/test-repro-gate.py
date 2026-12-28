@@ -72,6 +72,10 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "tmpdir": "/tmp",
             "umask": "0022",
             "junk_env": "baseline",
+            "hostname": "repro-baseline",
+            "home": "/root",
+            "cpu_count": 2,
+            "build_path": "/var/cache/obs/worker/root_1",
         }
         if arm == "baseline"
         else {
@@ -81,6 +85,10 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "tmpdir": "/tmp/repro-perturbed",
             "umask": "0027",
             "junk_env": "perturbed",
+            "hostname": "repro-perturbed",
+            "home": "/tmp/repro-home",
+            "cpu_count": 1,
+            "build_path": "/var/cache/obs/worker/root-perturbed",
         }
     )
     record = {
@@ -478,4 +486,48 @@ finally:
 if FAILURES:
     print(f"{len(FAILURES)} failures: {FAILURES}")
     sys.exit(1)
+
+def unperturbed_hostname(baseline, perturbed):
+    for arm in (baseline, perturbed):
+        record = json.loads((arm / "repro-env.json").read_text())
+        record["outer"]["hostname"] = "repro-baseline"
+        (arm / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(unperturbed_hostname)
+check(
+    "unperturbed hostname refuses",
+    problems
+    == ["outer hostname is not perturbed: 'repro-baseline' in both arms"],
+    problems,
+)
+
+
+def implausible_cpu(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["cpu_count"] = 0
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(implausible_cpu)
+check(
+    "implausible cpu_count refuses",
+    any("cpu_count is implausible" in problem for problem in problems),
+    problems,
+)
+
+
+def relative_home(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["home"] = "relative/home"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(relative_home)
+check(
+    "relative home refuses",
+    any("home is not a modelled" in problem for problem in problems),
+    problems,
+)
+
 print("all repro-gate tests passed")

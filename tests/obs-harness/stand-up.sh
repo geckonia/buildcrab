@@ -477,6 +477,11 @@ export REPRO_LC_ALL="${REPRO_LC_ALL:-}"
 export REPRO_TMPDIR="${REPRO_TMPDIR:-}"
 export REPRO_UMASK="${REPRO_UMASK:-}"
 export REPRO_JUNK="${REPRO_JUNK:-}"
+export REPRO_HOSTNAME="${REPRO_HOSTNAME:-}"
+export REPRO_HOME="${REPRO_HOME:-}"
+export REPRO_CPUS="${REPRO_CPUS:-}"
+export REPRO_BUILD_PATH="${REPRO_BUILD_PATH:-}"
+export REPRO_STATEDIR="${REPRO_STATEDIR:-}"
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2

@@ -44,7 +44,25 @@ case "${REPRO_UMASK:-0022}" in
         exit 1
         ;;
 esac
-mkdir -p "${TMPDIR:-/tmp}"
+mkdir -p "${TMPDIR:-/tmp}" "${HOME:-/root}"
+# Repro CPU-count perturbation: judged before setup; the
+# affinity mask is applied to bs_worker below so nproc in
+# the build root sees the modelled count. An unmodelled
+# count, or a missing taskset, refuses instead of running
+# unperturbed under a perturbed record.
+case "${REPRO_CPUS:-}" in
+    '') ;;
+    [1-9]|[1-9][0-9])
+        command -v taskset >/dev/null 2>&1 || {
+            echo "worker-entry: REPRO_CPUS set but taskset is missing" >&2
+            exit 1
+        }
+        ;;
+    *)
+        echo "worker-entry: REPRO_CPUS is not a modelled count: ${REPRO_CPUS:-}" >&2
+        exit 1
+        ;;
+esac
 worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$worker_dir/corpus.sh"
@@ -128,7 +146,24 @@ setup_build_dir() {
         "$statedir/build/init_buildsystem"
 }
 
-mkdir -p /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache
+# WORKER_ROOT is the build path: supported only under
+# /var/cache/obs/worker, the tree this entry creates and
+# the repro gate records as the build_path dimension.
+worker_root="${WORKER_ROOT:-/var/cache/obs/worker/root_1}"
+case "/$worker_root/" in
+    */../*|*/./*)
+        echo "worker-entry: WORKER_ROOT must not contain dot segments: $worker_root" >&2
+        exit 1
+        ;;
+esac
+case "$worker_root" in
+    /var/cache/obs/worker/*) ;;
+    *)
+        echo "worker-entry: WORKER_ROOT must be under /var/cache/obs/worker: $worker_root" >&2
+        exit 1
+        ;;
+esac
+mkdir -p "$worker_root" /var/cache/obs/worker/cache
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"
@@ -228,11 +263,25 @@ if [ "$FIXTURE_ARCH" = aarch64 ]; then
 fi
 
 chown -R obsrun:obsrun /srv/obs/run/
-exec /obs/src/backend/bs_worker --hardstatus \
+# The worker id is stable across repro arms: the hostname
+# is a perturbed dimension there, and a hostname-derived
+# id would leave the baseline worker registered stale.
+# Outside repro mode REPRO_CPUS is empty and the id keeps
+# its hostname-derived shape.
+worker_id="$HOSTNAME:1"
+cpu_prefix=()
+if [ -n "${REPRO_CPUS:-}" ]; then
+    worker_id="repro-worker:1"
+    cpu_prefix=(taskset -c "0-$((REPRO_CPUS - 1))")
+    if [ "$REPRO_CPUS" = 1 ]; then
+        cpu_prefix=(taskset -c 0)
+    fi
+fi
+exec "${cpu_prefix[@]}" /obs/src/backend/bs_worker --hardstatus \
     "${worker_arch_args[@]}" \
-    --root /var/cache/obs/worker/root_1 \
+    --root "$worker_root" \
     --statedir "$statedir" \
-    --id "$HOSTNAME:1" \
+    --id "$worker_id" \
     --reposerver http://backend:5252 \
     --hostlabel OBS_WORKER_SECURITY_LEVEL_ \
     --jobs 1 \

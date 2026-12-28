@@ -1604,6 +1604,14 @@ grep -q 'REPRO_TZ' "$HARNESS_DIR/docker-compose.worker.yml" \
     || fail_test "worker compose lacks repro perturbation env"
 grep -q 'REPRO_UMASK' "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry lacks repro umask"
+grep -q 'REPRO_HOSTNAME' "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose lacks repro hostname"
+grep -q 'REPRO_CPUS' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry lacks repro cpu count"
+grep -q 'WORKER_ROOT' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry lacks repro build path"
+grep -q 'repro-worker:1' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry lacks stable repro worker id"
 
 # Canonical bounded integers: leading zeros are octal in
 # arithmetic and decimal in sleep/test, and an unbounded

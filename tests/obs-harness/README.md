@@ -251,8 +251,9 @@ the fixture provisioner.
 The reproducible perturbed-rerun gate runs the engine arm
 twice on the smoke/full tiers (rpm/deb profiles only), the
 second under a perturbed outer environment (timezone,
-locale, `TMPDIR`, umask, junk environment, later wall
-time), and requires a byte-identical artifact manifest
+locale, `TMPDIR`, umask, junk environment, hostname,
+`HOME`, CPU count, build path, later wall time), and
+requires a byte-identical artifact manifest
 per package with zero normalization (`repro-gate.py`;
 run records are presence-checked, never hashed, and an
 unperturbed rerun refuses). The matched profile epoch is
@@ -270,9 +271,11 @@ same declaration (rpm only) shrinks the comparator
 buildhost/buildtime and payload-mtime waivers to exact
 profile values; without it the waivers stay. A clean gate
 run is evidence toward a reproducibility claim, not the
-claim itself: hostname, uid/gid, build path, CPU count,
-directory order, and `HOME` are not perturbed by this
-harness and stay unproven by it.
+claim itself: uid/gid and directory order are not
+perturbed by this harness and stay unproven by it (the
+worker must run as root, the in-root build user is the
+canonical profile identity, and readdir order is set by
+source extraction; both need executor-level design).
 
 CI runs the stack under docker compose on the GitHub runner,
 where the privileged worker container is genuinely privileged;

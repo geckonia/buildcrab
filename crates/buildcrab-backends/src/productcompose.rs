@@ -26,7 +26,14 @@
 //! top-level or flavor key refuse by name. The `__all__`
 //! set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
-//! Qualified set references (`set flavor=x`) and set
+//! Qualified set references (`set architecture=x
+//! flavor=y`, in the stock qualifier order) resolve
+//! under the overridden architecture and flavor, as
+//! the scheduler parser and product-composer both
+//! resolve them; an empty or dotted qualified flavor,
+//! a non-scheduler qualified architecture, and a
+//! malformed qualifier refuse instead of silently
+//! resolving a different set than the one built. Set
 //! cycles refuse instead of truncating. No entry is
 //! claimed and every productcompose target refuses at
 //! the claimed-entry check until a clean dual-run corpus
@@ -379,7 +386,39 @@ fn check_flavor_variant(variant: Option<&str>) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn check_reference(name: &str) -> Result<(), BackendError> {
+/// A qualified reference overrides the architecture
+/// and flavor a set resolves under, in the stock
+/// qualifier order `architecture=` / `flavor=` /
+/// `architecture=` with the last architecture winning:
+/// the scheduler parser and product-composer parse the
+/// same grammar and propagate the override into nested
+/// `add`/`sub`/`intersect` references. An empty
+/// `flavor=` diverges between them (the scheduler
+/// resolves unflavored, product-composer keeps the
+/// current flavor), a dotted or otherwise non-flavor
+/// qualified flavor names no selectable flavor, and a
+/// qualified architecture outside the scheduler arch
+/// names silently drops filtered sets in both; those
+/// and any malformed qualifier refuse by name instead
+/// of declaring a different set than the one built.
+fn parse_reference(
+    reference: &str,
+    arch: &str,
+    flavor: Option<&str>,
+) -> Result<(String, String, Option<String>), BackendError> {
+    let malformed = || {
+        unsupported(format!(
+            "productcompose qualified packageset reference {reference:?} is \
+             not modelled; refusing"
+        ))
+    };
+    if reference.starts_with(|c: char| c.is_whitespace()) {
+        return Err(malformed());
+    }
+    let mut tokens = reference.split_whitespace();
+    let Some(name) = tokens.next() else {
+        return Err(malformed());
+    };
     if name == "__all__" {
         return Err(unsupported(
             "productcompose __all__ set is not modelled: only the scheduler \
@@ -387,13 +426,64 @@ fn check_reference(name: &str) -> Result<(), BackendError> {
                 .into(),
         ));
     }
-    if name.chars().any(|c| c.is_whitespace() || c == '=') {
-        return Err(unsupported(format!(
-            "productcompose qualified packageset reference {name:?} is not \
-             modelled; refusing"
-        )));
+    if name.contains('=') {
+        return Err(malformed());
     }
-    validate_bare_name("productcompose packageset name", name)
+    validate_bare_name("productcompose packageset name", name)?;
+    let mut arch = arch.to_owned();
+    let mut flavor = flavor.map(str::to_owned);
+    // Stock qualifier slots: architecture, flavor,
+    // architecture. Anything outside that sequence is
+    // not a qualified reference in either parser.
+    let mut slot = 0;
+    for token in tokens {
+        if let Some(value) = token.strip_prefix("architecture=") {
+            // Consumes the first architecture slot, or
+            // the trailing one after the flavor slot.
+            if slot == 0 {
+                slot = 1;
+            } else if slot <= 2 {
+                slot = 3;
+            } else {
+                return Err(malformed());
+            }
+            if value.is_empty() {
+                return Err(malformed());
+            }
+            validate_architecture(value)?;
+            arch = value.to_owned();
+        } else if let Some(value) = token.strip_prefix("flavor=") {
+            if slot > 1 {
+                return Err(malformed());
+            }
+            slot = 2;
+            if !valid_flavor_name(value) {
+                return Err(unsupported(format!(
+                    "productcompose qualified packageset flavor {value:?} \
+                     is not a flavor name; refusing"
+                )));
+            }
+            flavor = Some(value.to_owned());
+        } else {
+            return Err(malformed());
+        }
+    }
+    Ok((name.to_owned(), arch, flavor))
+}
+
+/// A selectable flavor name: the same shape packageset
+/// flavor filters must name.
+fn valid_flavor_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
 struct Resolver<'a> {
@@ -406,10 +496,16 @@ impl Resolver<'_> {
         name: &str,
         arch: &str,
         flavor: Option<&str>,
-        stack: &mut Vec<String>,
+        stack: &mut Vec<(String, String, Option<String>)>,
     ) -> Result<Vec<String>, BackendError> {
-        check_reference(name)?;
-        if stack.iter().any(|seen| seen == name) {
+        let (name, arch, flavor) = parse_reference(name, arch, flavor)?;
+        let (name, arch, flavor) = (name.as_str(), arch.as_str(), flavor.as_deref());
+        // A cycle is per name/architecture/flavor, as
+        // stock caches it: referencing the same set
+        // under a qualified architecture or flavor is
+        // a different resolution, not a cycle.
+        let key = (name.to_owned(), arch.to_owned(), flavor.map(str::to_owned));
+        if stack.contains(&key) {
             return Err(unsupported(format!(
                 "productcompose packageset cycle through {name:?}; refusing"
             )));
@@ -434,7 +530,7 @@ impl Resolver<'_> {
                 "productcompose packageset {name:?} repeats for arch {arch}"
             )));
         }
-        stack.push(name.to_owned());
+        stack.push(key);
         let resolved = self.resolve_set(set, arch, flavor, stack);
         stack.pop();
         resolved
@@ -445,7 +541,7 @@ impl Resolver<'_> {
         set: &PackageSet,
         arch: &str,
         flavor: Option<&str>,
-        stack: &mut Vec<String>,
+        stack: &mut Vec<(String, String, Option<String>)>,
     ) -> Result<Vec<String>, BackendError> {
         let mut packages: Vec<String> = Vec::new();
         let push = |packages: &mut Vec<String>, package: &str| {
@@ -658,18 +754,7 @@ fn parse_productcompose(
             validate_architecture(seen)?;
         }
         for seen in &set.flavors {
-            let valid = seen
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-                && seen
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && seen
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-            if !valid {
+            if !valid_flavor_name(seen) {
                 return Err(unsupported(format!(
                     "productcompose packageset flavor filter {seen:?} \
                      is not a flavor name; refusing"
@@ -1186,9 +1271,18 @@ packagesets:
         let error = declare_error(&cyclic, None);
         assert!(error.contains("cycle"), "{error}");
 
-        let qualified = text.replace("intersect: [keep-set]", "add: ['keep-set flavor=extra']");
-        let error = declare_error(&qualified, None);
-        assert!(error.contains("qualified"), "{error}");
+        // A qualified reference resolves under its
+        // flavor override even in the unflavored job.
+        let qualified = text.replace("intersect: [keep-set]", "add: ['extra-set flavor=extra']");
+        let qualified = format!(
+            "{qualified}- name: extra-set\n  flavors: [extra]\n  \
+             packages: [extra-package]\n"
+        );
+        let (_dir, request) = request_with(&qualified);
+        assert_eq!(
+            deps(&request),
+            ["keep-package", "drop-package", "extra-package"]
+        );
 
         let unknown = text.replace("intersect: [keep-set]", "add: [missing-set]");
         let error = declare_error(&unknown, None);
@@ -1213,6 +1307,109 @@ packagesets:
 ";
         let (_dir, request) = request_with(text);
         assert_eq!(deps(&request), ["x86-package", "arm-package"]);
+    }
+
+    #[test]
+    fn qualified_references_resolve_under_stock_overrides() {
+        // Stock-probed on both parsers: a qualified
+        // architecture or flavor overrides the job's,
+        // the last architecture qualifier wins, either
+        // qualifier order resolves, and the override
+        // propagates into nested references.
+        let text = "\
+name: example
+architectures: [x86_64]
+content: [main]
+packagesets:
+- name: main
+  add: ['archset architecture=aarch64', 'flavorset flavor=extra', 'mid architecture=aarch64']
+- name: archset
+  architectures: [aarch64]
+  packages: [arm-package]
+- name: archset
+  architectures: [x86_64]
+  packages: [x86-package]
+- name: flavorset
+  flavors: [extra]
+  packages: [extra-package]
+- name: mid
+  add: [archset]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["arm-package", "extra-package"]);
+
+        // Last architecture wins; flavor-then-architecture
+        // is the same stock grammar.
+        for reference in [
+            "archset architecture=x86_64 architecture=aarch64",
+            "archset flavor=extra architecture=aarch64",
+            "archset architecture=aarch64 flavor=extra",
+        ] {
+            let text = text.replace(
+                "'archset architecture=aarch64', 'flavorset flavor=extra', 'mid architecture=aarch64'",
+                &format!("'{reference}'"),
+            );
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), ["arm-package"], "{reference}");
+        }
+
+        // A qualified content entry resolves the same.
+        let text = text.replace(
+            "content: [main]",
+            "content: ['archset architecture=aarch64']",
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["arm-package"]);
+
+        // Referencing the same set under a qualified
+        // architecture is a different stock cache key,
+        // not a cycle; the plain self-reference is.
+        let text = "\
+name: example
+architectures: [x86_64]
+content: [main]
+packagesets:
+- name: main
+  architectures: [x86_64]
+  packages: [x86-package]
+  add: ['main architecture=aarch64']
+- name: main
+  architectures: [aarch64]
+  packages: [arm-package]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["x86-package", "arm-package"]);
+        let cyclic = text.replace("main architecture=aarch64", "main");
+        let error = declare_error(&cyclic, None);
+        assert!(error.contains("cycle"), "{error}");
+
+        // Divergent or malformed qualifiers refuse by
+        // name: empty flavor= resolves unflavored in
+        // the scheduler parser and keeps the current
+        // flavor in product-composer; a bogus qualified
+        // architecture silently drops filtered sets in
+        // both; a malformed qualifier resolves empty
+        // in the scheduler and dies in product-composer.
+        for (reference, needle) in [
+            ("flavorset flavor=", "flavor"),
+            ("flavorset flavor=extra.foo", "flavor"),
+            ("archset architecture=x86-64", "architecture"),
+            ("archset architecture=", "qualified"),
+            ("archset foo=bar", "qualified"),
+            ("archset flavor=extra flavor=other", "qualified"),
+            (
+                "archset architecture=aarch64 architecture=x86_64 architecture=aarch64",
+                "qualified",
+            ),
+            ("__all__ architecture=aarch64", "__all__"),
+        ] {
+            let text = format!(
+                "name: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: ['{reference}']\n- name: archset\n  architectures: [aarch64]\n  packages: [arm-package]\n- name: flavorset\n  flavors: [extra]\n  packages: [extra-package]\n"
+            );
+            let error = declare_error(&text, None);
+            assert!(error.contains(needle), "{reference}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
     }
 
     #[test]

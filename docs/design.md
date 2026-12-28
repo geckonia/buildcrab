@@ -242,9 +242,12 @@ Target supported set (not yet supported):
   with flavor/architecture-filtered set resolution,
   flavors selected by variant, milestone stamping,
   iso/baseiso with the baseiso dependency and root step,
-  product-composer delegation; dotted flavors,
-  non-scheduler architecture names, source, debug,
-  build_options, scc, and other keys refuse by name),
+  qualified packageset references resolving under their
+  architecture/flavor overrides, product-composer
+  delegation; dotted flavors, empty or dotted qualified
+  flavors, non-scheduler architecture names, malformed
+  qualifiers, source, debug, build_options, scc, and
+  other keys refuse by name),
   unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,

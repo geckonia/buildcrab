@@ -299,7 +299,13 @@ the source rebuild as stock does. The `1.0` form declares
 its single tarball, or its orig tarball plus diff, and the
 `3.0 (git)` form its bundle plus optional shallow file; a
 detached orig signature declares beside the orig tarball
-it signs in the quilt and `1.0` forms. `3.0 (custom)` is
+it signs in the quilt and `1.0` forms. Stock compressions
+match dpkg-source per format: `3.0` native and quilt
+debian/orig/component tarballs carry gz, bz2, lzma, or xz,
+`1.0` tarball/orig/diff carry gz only, and zst or a bare
+uncompressed tarball refuses at declaration naming the
+compression (the debtransform `debian.tar.zst` archive is
+a separate modelled shape). `3.0 (custom)` is
 not a format a generated `.dsc` carries (the generated
 file names the target format), so it refuses naming the
 bound, as every unlisted format does. A sibling

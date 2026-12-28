@@ -870,6 +870,7 @@ mod tests {
                     kind: "rpm".into(),
                     name_is_placeholder: false,
                 }],
+                ..Default::default()
             },
             ExecutionMode::EngineRoot,
         )

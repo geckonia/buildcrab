@@ -2614,6 +2614,7 @@ mod tests {
                         name_is_placeholder: false,
                     }]
                 }),
+                ..Default::default()
             })
         }
 
@@ -4548,6 +4549,7 @@ mod tests {
                     kind: "fake-artifact".into(),
                     name_is_placeholder: false,
                 }],
+                ..Default::default()
             },
             ExecutionMode::EngineRoot,
         )
@@ -6157,6 +6159,7 @@ mod tests {
                         kind: "fake-artifact".into(),
                         name_is_placeholder: false,
                     }],
+                    ..Default::default()
                 },
                 ExecutionMode::EngineRoot,
             )

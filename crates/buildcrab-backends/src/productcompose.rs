@@ -46,15 +46,19 @@
 //! selected-flavor value overrides the global one
 //! only when truthy, so an empty flavor installcheck
 //! list and a null flavor repodata inherit the
-//! global values. A repodata outside `all`/`split`
-//! and an installcheck entry other than
-//! `ignore_errors` refuse by name, as
-//! product-composer's schema dies on them. The
-//! top-level `bcntsynctag` is the scheduler's OBS
+//! global values. Every stated value is judged,
+//! in an unselected flavor too: a repodata outside
+//! `all`/`split` and an installcheck entry other
+//! than `ignore_errors` refuse by name, as
+//! product-composer validates the whole document
+//! before merging the selected flavor and its
+//! schema dies on them. The top-level
+//! `bcntsynctag` is the scheduler's OBS
 //! build-counter sync tag, carried as declared
-//! metadata neither parser builds from; an empty
-//! tag and a flavor tag refuse, as neither parser
-//! applies them. Source, debug, build_options, scc,
+//! metadata neither parser builds from; a bare
+//! tag reads as unset, while an empty tag and a
+//! flavor tag refuse, as neither parser applies
+//! them. Source, debug, build_options, scc,
 //! and every other top-level or flavor key refuse
 //! by name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
@@ -152,7 +156,11 @@ struct ProductCompose {
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
     // unselected flavor builds in its own job, so its
-    // keys and shapes do not refuse this one.
+    // keys and shapes do not refuse this one, except
+    // schema-invalid repodata/installcheck values,
+    // which the pre-scan judges in every flavor
+    // because product-composer validates the whole
+    // document before merging the selected flavor.
     #[serde(default, deserialize_with = "null_as_default")]
     flavors: BTreeMap<String, yaml_serde::Value>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -294,6 +302,50 @@ const ISO_KEYS: &[&str] = &[
     "checksums",
 ];
 
+/// Judge one flavor's tree-key values against
+/// product-composer's schema: it validates the whole
+/// document before merging the selected flavor, so a
+/// schema-invalid repodata or installcheck in an
+/// unselected flavor dies for the selected job too,
+/// unlike schema-valid unmodelled keys there. A null
+/// value is the no-op/inherit shape and passes.
+fn check_flavor_tree_keys(flavor: &yaml_serde::Mapping) -> Result<(), BackendError> {
+    if let Some(repodata) = flavor.get("repodata")
+        && !repodata.is_null()
+        && !matches!(repodata.as_str(), Some("all" | "split"))
+    {
+        return Err(unsupported(match repodata.as_str() {
+            Some(repodata) => {
+                format!("productcompose repodata {repodata:?} is not modelled; refusing")
+            }
+            None => "productcompose repodata is not modelled; refusing".into(),
+        }));
+    }
+    if let Some(installcheck) = flavor.get("installcheck")
+        && !installcheck.is_null()
+    {
+        let Some(entries) = installcheck.as_sequence() else {
+            return Err(unsupported(
+                "productcompose installcheck is not modelled; refusing".into(),
+            ));
+        };
+        for entry in entries {
+            if entry.as_str() != Some("ignore_errors") {
+                return Err(unsupported(match entry.as_str() {
+                    Some(entry) => format!(
+                        "productcompose installcheck entry {entry:?} is not \
+                         modelled; refusing"
+                    ),
+                    None => "productcompose installcheck entry is not \
+                             modelled; refusing"
+                        .into(),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_nested_keys(
     mapping: &yaml_serde::Mapping,
     variant: Option<&str>,
@@ -331,6 +383,16 @@ fn check_nested_keys(
         return Err(unsupported(
             "productcompose flavors is not a mapping; refusing".into(),
         ));
+    }
+    if let Some(flavors) = mapping
+        .get("flavors")
+        .and_then(|flavors| flavors.as_mapping())
+    {
+        for (_, flavor) in flavors {
+            if let Some(flavor) = flavor.as_mapping() {
+                check_flavor_tree_keys(flavor)?;
+            }
+        }
     }
     // A bare key reads as an empty list in stock
     // recipes; judged overrides refuse it instead of
@@ -900,7 +962,10 @@ fn parse_productcompose(
     // product-composer's schema dies on a repodata
     // outside all/split (empty included) and on an
     // installcheck entry other than ignore_errors,
-    // in the global and the selected flavor alike.
+    // in the global value even when a valid flavor
+    // value overrides it; every flavor's values,
+    // unselected included, are judged in the
+    // pre-scan.
     for repodata in [
         parsed.repodata.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.repodata.as_ref()),
@@ -936,7 +1001,8 @@ fn parse_productcompose(
     // metadata: the scheduler parser carries the
     // top-level value and product-composer builds
     // nothing from it, so the declared set does not
-    // change. An empty tag refuses instead of
+    // change. A bare tag reads as unset in both
+    // parsers; an empty tag refuses instead of
     // silently reading as unset, as the scheduler
     // parser treats it.
     if let Some(bcntsynctag) = &parsed.bcntsynctag {
@@ -1866,9 +1932,17 @@ packagesets:
         let (_dir, request) = request_with(&text);
         assert_eq!(deps(&request), ["skelcd-example"]);
 
-        // Bare and empty global installcheck and a null
-        // repodata are the composer's no-op shapes.
-        for extra in ["installcheck:\n", "installcheck: []\n", "repodata:\n"] {
+        // Bare and empty global installcheck, a null
+        // repodata, and a bare bcntsynctag are the
+        // no-op shapes: a null tag reads as unset in
+        // both parsers, while an empty one refuses
+        // below.
+        for extra in [
+            "installcheck:\n",
+            "installcheck: []\n",
+            "repodata:\n",
+            "bcntsynctag:\n",
+        ] {
             let text = format!("{RECIPE}{extra}");
             let (_dir, request) = request_with(&text);
             assert_eq!(deps(&request), ["skelcd-example"], "{extra}");
@@ -1878,8 +1952,9 @@ packagesets:
         // value; an empty flavor installcheck list and
         // a null flavor repodata do not override in
         // product-composer (truthy override only), so
-        // they inherit the global values. An unselected
-        // flavor's keys do not refuse.
+        // they inherit the global values. A valid tree
+        // value in an unselected flavor does not refuse
+        // either; a schema-invalid one does, below.
         let text = FLAVORED
             .replace(
                 "content: [mainset]\n",
@@ -1892,7 +1967,8 @@ packagesets:
             )
             .replace(
                 "  arm:\n    architectures: [aarch64]",
-                "  arm:\n    repodata: bogus\n    architectures: [aarch64]",
+                "  arm:\n    repodata: all\n    installcheck: [ignore_errors]\n    \
+                 architectures: [aarch64]",
             );
         let (_dir, request) = request_with_variant(&text, Some("extra"));
         assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
@@ -1911,9 +1987,13 @@ packagesets:
 
         // Shapes product-composer's schema dies on
         // refuse by name instead of dying there: a
-        // repodata outside all/split (empty included, in
-        // the global or the selected flavor) and an
-        // installcheck entry other than ignore_errors.
+        // repodata outside all/split (empty included)
+        // and an installcheck entry other than
+        // ignore_errors, in the global value even when
+        // a valid selected-flavor value overrides it
+        // and in every flavor, unselected included,
+        // because product-composer validates the whole
+        // document before merging the selected flavor.
         // An empty bcntsynctag refuses: the scheduler
         // parser treats it as unset, so accepting it
         // would silently drop the sync tag. A flavor
@@ -1939,6 +2019,88 @@ packagesets:
                 FLAVORED.replace(
                     "    content: [extraset]\n    iso:",
                     "    content: [extraset]\n    installcheck: [bogus]\n    iso:",
+                ),
+                Some("extra"),
+                "installcheck",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    repodata: bogus\n    iso:",
+                ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED
+                    .replace(
+                        "content: [mainset]\n",
+                        "content: [mainset]\nrepodata: bogus\n",
+                    )
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    repodata: all\n    iso:",
+                    ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED
+                    .replace(
+                        "content: [mainset]\n",
+                        "content: [mainset]\ninstallcheck: [bogus]\n",
+                    )
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    installcheck: [ignore_errors]\n    iso:",
+                    ),
+                Some("extra"),
+                "installcheck",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    repodata: bogus\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    repodata: bogus\n    architectures: [aarch64]",
+                ),
+                None,
+                "repodata",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    repodata: ''\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    installcheck: [bogus]\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "installcheck",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    repodata: [all]\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "repodata",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    installcheck: ignore_errors\n    architectures: [aarch64]",
                 ),
                 Some("extra"),
                 "installcheck",

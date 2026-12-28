@@ -294,9 +294,15 @@ Target supported set (not yet supported):
   product_directory_name/version_from_package as
   composer-delegated identity keys with flavor
   overrides, repodata/installcheck as
-  composer-delegated tree keys with flavor
-  overrides, top-level bcntsynctag as scheduler
-  sync metadata, product-composer delegation;
+  composer-delegated tree keys with truthy-only
+  flavor overrides (a repodata outside
+  all/split and an installcheck entry other
+  than ignore_errors refuse by name in the
+  global value and every flavor, unselected
+  included), top-level bcntsynctag as scheduler
+  sync metadata (a bare tag reads as unset; an
+  empty or flavor tag refuses), product-composer
+  delegation;
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
   malformed qualifiers, source, debug,

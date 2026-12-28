@@ -336,7 +336,9 @@ fn optional_string(data: &Mapping, key: &str, field: &str) -> Result<(), String>
 /// The stream identity and modelled structural sections
 /// of a modulemd v2 document. Runs after `stamp_data`, so
 /// dependency lists are already in mapping form and the
-/// rebuilt license/artifacts blocks are sentinels.
+/// rebuilt license/artifacts blocks are sentinels; the
+/// input `license.content` shape is judged in
+/// `stamp_data` before the sentinel replaces it.
 fn validate_stream(data: &Mapping) -> Result<(), String> {
     validate_identity(data.get(Value::from("name")), "data.name")?;
     validate_identity(data.get(Value::from("stream")), "data.stream")?;
@@ -375,7 +377,6 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
     optional_string(data, "description", "data.description")?;
     if let Some(license) = data.get(Value::from("license")).and_then(Value::as_mapping) {
         optional_string_list(license, "module", "data.license.module")?;
-        optional_string_list(license, "content", "data.license.content")?;
     }
     if let Some(profiles) = data.get(Value::from("profiles")) {
         let profiles = profiles
@@ -545,7 +546,12 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
                 let profiles = profiles
                     .as_mapping()
                     .ok_or("modulemd defaults data.intents profiles is not a mapping")?;
-                for names in profiles.values() {
+                for (stream, names) in profiles {
+                    let stream = stream.as_str().unwrap_or_default();
+                    validate_identity(
+                        Some(&Value::from(stream)),
+                        "defaults data.intents profiles stream",
+                    )?;
                     string_list(names, "defaults data.intents profiles")?;
                 }
             }
@@ -695,6 +701,11 @@ fn stamp_data(
             data.insert(Value::from(LICENSE_SENTINEL), Value::from(""));
         }
         Some(Value::Mapping(mut license)) => {
+            // The content shape is judged on the input
+            // before the sentinel replaces it: an exotic
+            // stale content refuses by field instead of
+            // being silently discarded by the stamp.
+            optional_string_list(&license, "content", "data.license.content")?;
             license.remove(Value::from("content"));
             if license.is_empty() {
                 data.insert(Value::from(LICENSE_EMPTY_SENTINEL), Value::from(""));
@@ -718,6 +729,13 @@ fn stamp_data(
             *component = Value::Mapping(Mapping::new());
         }
         if let Some(component) = component.as_mapping_mut() {
+            // Judged on the input before the disturl
+            // overwrites it, as license.content is above.
+            optional_string(
+                component,
+                "ref",
+                &format!("data.components.rpms.{source_package}.ref"),
+            )?;
             component.insert(Value::from("ref"), Value::from(disturl));
         }
     }
@@ -1918,6 +1936,14 @@ data:
                 "data.license",
             ),
             (
+                SIDECAR.replace("content:\n      - StaleLicense", "content: StaleLicense"),
+                "data.license.content",
+            ),
+            (
+                SIDECAR.replace("- StaleLicense", "- 42"),
+                "data.license.content",
+            ),
+            (
                 SIDECAR.replace(
                     "        rationale: The demo package",
                     "        rationale: [demo]",
@@ -1950,11 +1976,32 @@ data:
                 "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  profiles:\n    stable: default\n",
                 "defaults data.profiles",
             ),
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  profiles:\n    'a:b': [default]\n",
+                "defaults data.profiles stream",
+            ),
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  intents:\n    default:\n      stream: 'a:b'\n",
+                "defaults data.intents stream",
+            ),
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  intents:\n    default:\n      profiles:\n        'a:b': [default]\n",
+                "defaults data.intents profiles stream",
+            ),
         ] {
             let text = format!("{SIDECAR}---\n{defaults}");
             let error = render_template(&text, "demo", None).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
+        // A source component ref the disturl stamp would
+        // overwrite is judged on the input shape, not
+        // silently discarded by the stamp.
+        let text = SIDECAR.replace("ref: oldref", "ref: [oldref]");
+        let error = render_template(&text, "demo", Some("obs://example/demo")).unwrap_err();
+        assert!(
+            error.contains("data.components.rpms.demo.ref"),
+            "{error} lacks ref field"
+        );
     }
 
     #[test]

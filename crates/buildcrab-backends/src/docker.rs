@@ -164,6 +164,51 @@ fn validate_tag(tag: &str) -> Result<(), BackendError> {
     }
 }
 
+/// One repository component in docker reference grammar:
+/// lowercase alphanumeric segments joined by `.`, `_`,
+/// `__`, or one or more `-` (the same grammar the
+/// annotation registry reference is judged by in the
+/// contract). Every other separator shape refuses.
+fn valid_repository_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    loop {
+        let start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_lowercase() || bytes[index].is_ascii_digit())
+        {
+            index += 1;
+        }
+        if index == start {
+            return false;
+        }
+        if index == bytes.len() {
+            return true;
+        }
+        match bytes[index] {
+            b'.' => index += 1,
+            b'_' => {
+                index += 1;
+                if index < bytes.len() && bytes[index] == b'_' {
+                    index += 1;
+                }
+            }
+            b'-' => {
+                while index < bytes.len() && bytes[index] == b'-' {
+                    index += 1;
+                }
+            }
+            _ => return false,
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+    }
+}
+
 /// A modelled image reference: lowercase repository
 /// components separated by `/`, an optional `:tag`
 /// (defaulting to `latest`). A digest, a
@@ -194,16 +239,7 @@ fn parse_base_image(reference: &str) -> Result<BaseImage, BackendError> {
         _ if !reference.contains(':') => (reference, "latest"),
         _ => return Err(refuse()),
     };
-    let component = |part: &str| {
-        !part.is_empty()
-            && part.split(['.', '_', '-']).all(|segment| {
-                !segment.is_empty()
-                    && segment
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
-    };
-    if name.is_empty() || name.len() > 255 || !name.split('/').all(component) {
+    if name.is_empty() || name.len() > 255 || !name.split('/').all(valid_repository_component) {
         return Err(refuse());
     }
     if tag.is_empty()
@@ -590,6 +626,59 @@ fn declaration(
     })
 }
 
+/// Whether an annotation `registry_refname` names the
+/// recipe's `FROM` base: exactly `name:tag`, the same
+/// under a registry prefix (`registry/name:tag`, as a
+/// pulled base is recorded), or the bare repository
+/// (registry-prefixed or not) when a digest pins it or
+/// the tag is the default `latest` a bare name implies.
+fn refname_matches_base(refname: &str, base: &BaseImage) -> bool {
+    let (name, digest_pinned) = match refname.split_once('@') {
+        Some((name, _digest)) => (name, true),
+        None => (refname, false),
+    };
+    let tagged = format!("{}:{}", base.name, base.tag);
+    let prefixed = |candidate: &str| {
+        name.strip_suffix(candidate)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+    };
+    name == tagged
+        || prefixed(&tagged)
+        || ((digest_pinned || base.tag == "latest") && (name == base.name || prefixed(&base.name)))
+}
+
+/// The staged base-container annotation judged against
+/// the recipe, at init and again where the sidecar
+/// renders. Registry fields beside `FROM scratch`
+/// refuse instead of stock's silent drop, and a
+/// `registry_refname` naming a different image than
+/// the `FROM` base refuses instead of stock rendering
+/// caller metadata verbatim: the sidecar would publish
+/// false base provenance.
+fn validate_annotation(request: &BuildRequest, recipe: &DockerRecipe) -> Result<(), BackendError> {
+    let Some(annotation) = request.metadata().container_annotation() else {
+        return Ok(());
+    };
+    if annotation.has_registry_fields() && recipe.base.is_none() {
+        return Err(unsupported(
+            "docker base-container annotation registry fields are staged beside a \
+             FROM scratch recipe; refusing instead of dropping them"
+                .into(),
+        ));
+    }
+    if let (Some(refname), Some(base)) = (annotation.registry_refname(), &recipe.base)
+        && !refname_matches_base(refname, base)
+    {
+        return Err(unsupported(format!(
+            "docker base-container annotation registry_refname {refname} does not match \
+             the FROM base image {}:{}; refusing instead of publishing a mismatched \
+             base_registry_refname",
+            base.name, base.tag
+        )));
+    }
+    Ok(())
+}
+
 /// The `<stem>.containerinfo` sidecar in stock shape,
 /// rendered by the shared containerinfo model: name
 /// only from `#!BuildName:` (no tag fallback), version
@@ -620,20 +709,7 @@ fn containerinfo(
             })?,
     };
     let annotation = request.metadata().container_annotation();
-    if let Some(annotation) = annotation
-        && annotation.has_registry_fields()
-        && recipe.base.is_none()
-    {
-        // Stock renders base_registry_* only with a base
-        // container and silently drops staged registry
-        // fields beside FROM scratch; refuse by name
-        // instead of losing them.
-        return Err(unsupported(
-            "docker base-container annotation registry fields are staged beside a \
-             FROM scratch recipe; refusing instead of dropping them"
-                .into(),
-        ));
-    }
+    validate_annotation(request, recipe)?;
     ContainerInfo {
         name: recipe.name.clone(),
         version: effective_version(recipe),
@@ -798,19 +874,15 @@ impl RecipeBackend for DockerBackend {
             .container_annotation()
             .is_some_and(|annotation| annotation.has_registry_fields())
         {
-            // Registry fields beside FROM scratch refuse
-            // at init, not only at plan: stock drops them
-            // silently, and init is where a staged
-            // annotation the recipe cannot carry is named.
+            // Registry fields beside FROM scratch, and a
+            // registry_refname naming another image than
+            // the FROM base, refuse at init, not only at
+            // plan: stock drops or renders them silently,
+            // and init is where a staged annotation the
+            // recipe cannot carry is named.
             recipe_inside_sources(request)?;
             let recipe = parse_docker(&read_recipe(request)?, request.release())?;
-            if recipe.base.is_none() {
-                return Err(unsupported(
-                    "docker base-container annotation registry fields are staged beside a \
-                     FROM scratch recipe; refusing instead of dropping them"
-                        .into(),
-                ));
-            }
+            validate_annotation(request, &recipe)?;
         }
         if !request.dependencies().is_empty() {
             // Judge the resolved base dependency whole
@@ -1802,6 +1874,73 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
         assert_eq!(parsed["repos"][0]["priority"], 42);
         assert!(parsed.get("base_registry_refname").is_none());
+    }
+
+    #[test]
+    fn annotation_refname_mismatched_against_from_refuses() {
+        use buildcrab_core::contract::{AnnotationRepo, ContainerAnnotation};
+        let annotation_with = |refname: &str| {
+            ContainerAnnotation::new(
+                vec![AnnotationRepo::new("https://example.invalid/anno/", Some(42)).unwrap()],
+                Some(refname.to_owned()),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // A refname naming another image (or another tag)
+        // than the FROM base refuses at init and plan
+        // instead of publishing false base provenance.
+        for refname in [
+            "registry.example.invalid/other:1.2",
+            "registry.example.invalid/base:9.9",
+            "registry.example.invalid/base",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+            let request = request
+                .with_dependencies([base_dependency()].into_iter().collect())
+                .with_metadata(
+                    buildcrab_core::contract::BuildMetadata::default()
+                        .with_container_annotation(annotation_with(refname)),
+                );
+            let error = DockerBackend::new().validate_init(&request).unwrap_err();
+            assert!(
+                error.to_string().contains("does not match"),
+                "{refname}: {error}"
+            );
+            assert!(
+                DockerBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{refname}"
+            );
+        }
+        // The same base under a registry prefix, and
+        // digest-pinned without a tag, still render.
+        for refname in [
+            "registry.example.invalid/base:1.2",
+            "mirror.example.invalid/registry.example.invalid/base:1.2",
+            "registry.example.invalid/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+            let request = request
+                .with_dependencies([base_dependency()].into_iter().collect())
+                .with_metadata(
+                    buildcrab_core::contract::BuildMetadata::default()
+                        .with_buildtime(1_700_000_000)
+                        .with_container_annotation(annotation_with(refname)),
+                );
+            let plan = DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let info = plan
+                .config_files()
+                .iter()
+                .find(|file| file.path.to_string_lossy().ends_with(".containerinfo"))
+                .expect("containerinfo config file");
+            let parsed: serde_json::Value = serde_json::from_str(&info.contents).unwrap();
+            assert_eq!(parsed["base_registry_refname"], refname);
+        }
     }
 
     #[test]

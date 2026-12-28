@@ -222,7 +222,11 @@ Target supported set (not yet supported):
   metadata (stock `containers/annotation`, numeric
   repo priorities, registry fields only with a base
   container and refused beside `FROM scratch` instead
-  of stock's silent drop) while recipe repositories
+  of stock's silent drop; a query/fragment repo URL
+  and a registry refname naming another image than the
+  `FROM` base refuse instead of stock rendering caller
+  metadata verbatim into the published sidecar) while
+  recipe repositories
   refuse with the offline build, and
   SBOM generation is not modelled: the
   `sbom:<format>` buildflag refuses by name (as for

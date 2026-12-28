@@ -246,12 +246,21 @@ Target supported set (not yet supported):
   artifacts (no bundle step is modelled) and fails on
   an empty or failed generation instead, and no
   `--dist`/`--configdir` is passed, as stock passes
-  none for the non-container types modelled here.
-  A container type (docker/oci) refuses an SBOM request
-  by name: stock generates theirs from the saved
-  container archive in the container postprocess,
-  which the modelled postprocess does not generate
-  (#234). Container postprocess is modelled for the
+  none for the non-container types. A container type
+  (docker/oci) generates each requested format from
+  the saved container archive in the container
+  postprocess, beside the archive under its stem
+  (`<stem>.docker.spdx.json`, cyclonedx shortened to
+  cdx), through `generate_sbom --dist/--configdir/
+  --arch` with the metadata buildtime/vcs/disturl
+  stamps and `--container-docker-archive` or
+  `--container-oci-archive` by archive suffix, as
+  stock passes them; the dist/configdir travel as
+  the typed `sbom` request field, required for a
+  container SBOM request and refused where no
+  container generation consumes it, and the OBS
+  adapter carries it exactly for the container
+  types. Container postprocess is modelled for the
   docker/oci types in stock
   `postprocess_kiwi_containers` shape: a step after
   kiwi-ng uncompresses each bundle container archive
@@ -275,8 +284,13 @@ Target supported set (not yet supported):
   succeeds with no container archive at all; the
   modelled step fails closed on a missing, empty,
   duplicated, or unmodelled-name archive, a
-  pre-existing containerinfo, and any
-  uncompress/sha256/containerinfo write failure.
+  pre-existing containerinfo or SBOM sidecar, a
+  missing `generate_sbom`, and any
+  uncompress/sha256/containerinfo/SBOM generation
+  failure, empty SBOM included (stock deletes an
+  empty or failed container SBOM result and
+  succeeds); a failed step removes the containerinfo
+  and SBOM sidecars it already wrote.
   Unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with

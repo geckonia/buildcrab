@@ -458,6 +458,18 @@ fn validate_no_collision(
     Ok(())
 }
 
+/// Entry-count bound for a store archive: headroom over
+/// the cache the engine itself packs (the marker and root
+/// entries wrapup adds on top of cache content), far past
+/// what a real cache carries. Judged through a named
+/// predicate so the exact boundary is pinned without a
+/// two-million-entry fixture archive.
+const MAX_ENTRIES: usize = 2_000_016;
+
+fn entry_count_over_bound(count: usize) -> bool {
+    count > MAX_ENTRIES
+}
+
 /// Validate a caller-placed store archive before staging:
 /// a plain (uncompressed), non-empty tar whose every entry
 /// is a regular file or directory under a component-clean
@@ -501,7 +513,6 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
     // a cache this engine produced or honours.
     const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
     const MAX_ENTRY_BYTES: u64 = 1536 * 1024 * 1024;
-    const MAX_ENTRIES: usize = 2_000_016;
     if metadata.len() > MAX_ARCHIVE_BYTES {
         return Err(BackendError::Unsupported(format!(
             "sccache store archive {path:?} is {} bytes, over the {MAX_ARCHIVE_BYTES} byte cache bound",
@@ -543,7 +554,7 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
             ))
         })?;
         count += 1;
-        if count > MAX_ENTRIES {
+        if entry_count_over_bound(count) {
             return Err(BackendError::Unsupported(format!(
                 "sccache store archive {path:?} carries over {MAX_ENTRIES} entries"
             )));
@@ -2125,5 +2136,13 @@ mod tests {
                 assert!(error.to_string().contains("empty"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn archive_entry_count_bound_is_exact() {
+        assert_eq!(MAX_ENTRIES, 2_000_016);
+        assert!(!entry_count_over_bound(0));
+        assert!(!entry_count_over_bound(MAX_ENTRIES));
+        assert!(entry_count_over_bound(MAX_ENTRIES + 1));
     }
 }

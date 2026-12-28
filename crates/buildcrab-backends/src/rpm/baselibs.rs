@@ -4017,6 +4017,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn generation_script_carries_owner_lang_and_hardlinks() {
         // Carried payload keeps its owner and group exactly

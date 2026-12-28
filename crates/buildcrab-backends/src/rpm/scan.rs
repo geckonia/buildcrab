@@ -2159,9 +2159,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                             kind,
                             ConditionalKind::Elif
                                 | ConditionalKind::ElifArch
-                                | ConditionalKind::ElifNArch
                                 | ConditionalKind::ElifOs
-                                | ConditionalKind::ElifNos
                         )
                 })
             });
@@ -2740,7 +2738,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 if kind.is_branch() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 let literal_arch_list = scanner.build_arch.as_ref().is_some_and(|arch| {
-                    matches!(kind, ConditionalKind::ElifArch | ConditionalKind::ElifNArch)
+                    matches!(kind, ConditionalKind::ElifArch)
                         && is_literal_arch_token(arch)
                         && rest.split_whitespace().next().is_some()
                         && rest.split_whitespace().all(is_literal_arch_token)
@@ -2753,15 +2751,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 if let Some(top) = scanner.branch_stack.last_mut() {
                     *top = match (kind, *top) {
                         (ConditionalKind::Else, Some(taken)) => Some(!taken),
-                        (ConditionalKind::ElifArch | ConditionalKind::ElifNArch, Some(true)) => {
-                            Some(false)
-                        }
+                        (ConditionalKind::ElifArch, Some(true)) => Some(false),
                         (ConditionalKind::ElifArch, Some(false)) if arch_listed => Some(true),
-                        (ConditionalKind::ElifNArch, Some(false))
-                            if literal_arch_list && !arch_listed =>
-                        {
-                            Some(true)
-                        }
                         _ => None,
                     };
                 }
@@ -13411,8 +13402,6 @@ mod tests {
                 "dnl",
                 "elif",
                 "elifarch",
-                "elifnarch",
-                "elifnos",
                 "elifos",
                 "else",
                 "endif",
@@ -13524,7 +13513,7 @@ mod tests {
                 "{name} opener"
             );
         }
-        for name in ["elif", "elifarch", "elifnarch", "elifos", "elifnos", "else"] {
+        for name in ["elif", "elifarch", "elifos", "else"] {
             assert!(
                 conditional_kind(name).is_some_and(|kind| kind.is_branch()),
                 "{name} branch"
@@ -13534,7 +13523,12 @@ mod tests {
             conditional_kind("endif").is_some_and(|kind| kind.is_closer()),
             "endif closer"
         );
+        // `%elifnarch` / `%elifnos` are not conditional
+        // branches in rpm or obs-build; the model does not
+        // classify them and neither does this scan.
         for name in [
+            "elifnarch",
+            "elifnos",
             "IF",
             "If",
             "iffoo",

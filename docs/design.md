@@ -436,11 +436,26 @@ Target supported set (not yet supported):
   outside the composer schema in the global value
   or any flavor, a bare global or selected-flavor
   list, a top-level remove, and a flavor remove
-  of an unset option refuse by name),
+  of an unset option refuse by name), top-level
+  scc as composer-carried product metadata and a
+  packageset supportstatus in the composer
+  l3/l2/acc/unsupported vocabulary (an scc
+  outside the composer schema in the global value
+  or any flavor, a selected-flavor scc the
+  composer never merges, and a supportstatus
+  outside that vocabulary refuse by name),
+  constrained package specs declaring name with
+  constraint (a constrained sub/intersect entry
+  the scheduler resolves by name while the
+  composer resolves by version refuses by name; a
+  bare or byte-identical entry resolves the same
+  in both), a stated product_compose_schema
+  outside 0.1/0.2 refusing by name with the
+  schema-0.0 packages/unpack_packages shape,
   product-composer delegation;
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
-  malformed qualifiers, source, debug, scc, and
+  malformed qualifiers, source, debug, and
   other keys refuse by name),
   unclaimed
 

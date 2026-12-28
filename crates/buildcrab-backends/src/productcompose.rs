@@ -75,8 +75,35 @@
 //! selected-flavor list product-composer crashes
 //! on, and an option outside the composer schema
 //! in the global value or any flavor refuse by
-//! name. Source, debug, scc, and every other
-//! top-level or flavor key refuse by name. The `__all__` set refuses when applicable: it names the whole
+//! name. The top-level `scc` product metadata and
+//! a packageset `supportstatus` model the same
+//! way: the scheduler parser ignores both,
+//! product-composer validates the whole document
+//! against its schema, carries scc for the product
+//! registration, and stamps the support status on
+//! the set's packages. An scc outside that schema
+//! in the global value or any flavor, a
+//! selected-flavor scc product-composer never
+//! merges, and a supportstatus outside its
+//! l3/l2/acc/unsupported vocabulary (with the
+//! optional `=` override prefix) refuse by name.
+//! A constrained package spec (`foo >= 1.0`)
+//! declares its name with the constraint, as the
+//! scheduler parser declares the spec and
+//! product-composer selects by it; a constrained
+//! `sub`/`intersect` entry the scheduler parser
+//! resolves by name alone while product-composer
+//! resolves by version refuses by name,
+//! where a bare entry and a byte-identical
+//! constrained entry resolve the same in both. A
+//! stated `product_compose_schema` outside
+//! 0.1/0.2 refuses by name, as product-composer's
+//! schema dies on it; the schema-0.0 top-level
+//! `packages`/`unpack_packages` shape refuses the
+//! same way instead of declaring a set the
+//! composer never builds. Source, debug, and
+//! every other top-level or flavor key refuse by
+//! name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
 //! Qualified set references (`set architecture=x
 //! flavor=y`, in the stock qualifier order) resolve
@@ -172,12 +199,17 @@ struct ProductCompose {
     build_options: Option<Vec<String>>,
     #[serde(default)]
     remove_build_options: Option<Vec<String>>,
+    // Judged against product-composer's schema in
+    // the pre-scan; the value itself is carried
+    // product metadata neither parser builds from.
+    #[serde(default)]
+    scc: Option<yaml_serde::Value>,
     #[serde(default)]
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
     // unselected flavor builds in its own job, so its
     // keys and shapes do not refuse this one, except
-    // schema-invalid repodata/installcheck and
+    // schema-invalid repodata/installcheck, scc, and
     // build-option values, which the pre-scan judges
     // in every flavor
     // because product-composer validates the whole
@@ -250,6 +282,10 @@ struct Iso {
 struct PackageSet {
     #[serde(default)]
     name: Option<String>,
+    // Judged against the composer vocabulary in
+    // the pre-scan, in every set.
+    #[serde(default)]
+    supportstatus: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     flavors: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -278,7 +314,7 @@ impl PackageSet {
 
 struct ProductRecipe {
     name: String,
-    packages: Vec<String>,
+    packages: Vec<(String, Option<String>)>,
     flavor: Option<String>,
     milestone: Option<String>,
     baseiso: Option<String>,
@@ -423,6 +459,183 @@ fn check_build_option_list(mapping: &yaml_serde::Mapping, key: &str) -> Result<(
     Ok(())
 }
 
+/// A stated schema version product-composer's
+/// schema dies on refuses by name: it accepts only
+/// 0.1/0.2, converting a numeric value to its
+/// string form first, so the schema-0.0 shape the
+/// scheduler parser still compat-reads never
+/// declares a set the composer builds.
+fn check_schema(mapping: &yaml_serde::Mapping) -> Result<(), BackendError> {
+    let Some(value) = mapping.get("product_compose_schema") else {
+        return Ok(());
+    };
+    let valid = matches!(value.as_str(), Some("0.1" | "0.2"))
+        || value
+            .as_f64()
+            .is_some_and(|schema| schema == 0.1 || schema == 0.2);
+    if valid {
+        Ok(())
+    } else {
+        Err(unsupported(
+            "productcompose product_compose_schema is not modelled; \
+             refusing"
+                .into(),
+        ))
+    }
+}
+
+/// The `scc` product metadata against
+/// product-composer's schema, which validates the
+/// whole document before merging the selected
+/// flavor: a schema-invalid scc in an unselected
+/// flavor dies for the selected job too. A bare
+/// scc reads as unset. Unknown keys and empty
+/// stated fields refuse by name instead of
+/// silently dropping, as the schema ignores the
+/// keys and carries the empty fields.
+fn check_scc(value: Option<&yaml_serde::Value>, what: &str) -> Result<(), BackendError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(scc) = value.as_mapping() else {
+        return Err(unsupported(format!(
+            "productcompose {what} is not modelled; refusing"
+        )));
+    };
+    check_keys(
+        scc,
+        &[
+            "description",
+            "family",
+            "product-class",
+            "free",
+            "predecessors",
+            "product-name-prefix",
+            "shortname",
+            "base_products",
+            "root_products",
+            "recommended_for",
+            "migration_extra_for",
+        ],
+        &format!("{what} "),
+    )?;
+    for key in [
+        "description",
+        "family",
+        "product-class",
+        "product-name-prefix",
+        "shortname",
+    ] {
+        if let Some(field) = scc.get(key)
+            && !field.is_null()
+            && !field.as_str().is_some_and(|field| {
+                !field.trim().is_empty()
+                    && field
+                        .chars()
+                        .all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            })
+        {
+            return Err(unsupported(format!(
+                "productcompose {what} {key} is not modelled; refusing"
+            )));
+        }
+    }
+    if let Some(free) = scc.get("free")
+        && !free.is_null()
+        && free.as_bool().is_none()
+    {
+        return Err(unsupported(format!(
+            "productcompose {what} free is not modelled; refusing"
+        )));
+    }
+    for key in [
+        "predecessors",
+        "base_products",
+        "root_products",
+        "recommended_for",
+        "migration_extra_for",
+    ] {
+        let Some(entries) = scc.get(key) else {
+            continue;
+        };
+        if entries.is_null() {
+            continue;
+        }
+        let Some(entries) = entries.as_sequence() else {
+            return Err(unsupported(format!(
+                "productcompose {what} {key} is not modelled; refusing"
+            )));
+        };
+        for entry in entries {
+            let Some(entry) = entry.as_mapping() else {
+                return Err(unsupported(format!(
+                    "productcompose {what} {key} entry is not modelled; \
+                     refusing"
+                )));
+            };
+            check_keys(entry, &["cpe", "online"], &format!("{what} {key} "))?;
+            if !entry.get("cpe").is_some_and(|cpe| {
+                cpe.as_str().is_some_and(|cpe| {
+                    !cpe.is_empty() && cpe.chars().all(|c| !c.is_whitespace() && !c.is_control())
+                })
+            }) {
+                return Err(unsupported(format!(
+                    "productcompose {what} {key} cpe is not modelled; \
+                     refusing"
+                )));
+            }
+            if let Some(online) = entry.get("online")
+                && !online.is_null()
+                && online.as_bool().is_none()
+            {
+                return Err(unsupported(format!(
+                    "productcompose {what} {key} online is not modelled; \
+                     refusing"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A packageset support status against the
+/// vocabulary product-composer defines for it,
+/// with the optional `=` override prefix: the
+/// schema validates every set in the document, so
+/// an unmodelled value refuses by name in any set
+/// instead of stamping an unmodelled keyword on
+/// the tree. A bare value reads as unset.
+fn check_supportstatus(set: &yaml_serde::Mapping) -> Result<(), BackendError> {
+    let Some(value) = set.get("supportstatus") else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let valid = value.as_str().is_some_and(|status| {
+        matches!(
+            status.strip_prefix('=').unwrap_or(status),
+            "l3" | "l2" | "acc" | "unsupported"
+        )
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(unsupported(match value.as_str() {
+            Some(status) => format!(
+                "productcompose packageset supportstatus {status:?} is not \
+                 modelled; refusing"
+            ),
+            None => "productcompose packageset supportstatus is not \
+                     modelled; refusing"
+                .into(),
+        }))
+    }
+}
+
 fn check_nested_keys(
     mapping: &yaml_serde::Mapping,
     variant: Option<&str>,
@@ -449,12 +662,15 @@ fn check_nested_keys(
             "installcheck",
             "build_options",
             "remove_build_options",
+            "scc",
             "iso",
             "flavors",
             "packagesets",
         ],
         "",
     )?;
+    check_schema(mapping)?;
+    check_scc(mapping.get("scc"), "scc")?;
     if mapping
         .get("flavors")
         .is_some_and(|value| !value.is_null() && !value.is_mapping())
@@ -487,6 +703,7 @@ fn check_nested_keys(
                 check_flavor_tree_keys(flavor)?;
                 check_build_option_list(flavor, "build_options")?;
                 check_build_option_list(flavor, "remove_build_options")?;
+                check_scc(flavor.get("scc"), "flavor scc")?;
             }
         }
     }
@@ -570,6 +787,7 @@ fn check_nested_keys(
                     set,
                     &[
                         "name",
+                        "supportstatus",
                         "flavors",
                         "architectures",
                         "packages",
@@ -579,6 +797,7 @@ fn check_nested_keys(
                     ],
                     "packageset ",
                 )?;
+                check_supportstatus(set)?;
                 if set.get("name").is_some_and(|value| value.is_null()) {
                     return Err(unsupported(
                         "productcompose packageset name is empty; refusing".into(),
@@ -736,14 +955,98 @@ struct Resolver<'a> {
     sets: &'a [PackageSet],
 }
 
-/// A resolved package with the architecture it
-/// resolved under, after any qualified
-/// `architecture=` override. The declared set is the
-/// names alone; the arch only judges whether a
-/// package satisfies the first-architecture
-/// `version_from_package` pool lookup, which matches
-/// an rpm of the first arch or noarch.
-type ResolvedPackage = (String, String);
+/// A resolved package spec with the architecture
+/// it resolved under, after any qualified
+/// `architecture=` override. The declared set is
+/// the name with its constraint; the arch only
+/// judges whether a package satisfies the
+/// first-architecture `version_from_package` pool
+/// lookup, which matches an rpm of the first arch
+/// or noarch. Every declared raw spelling is kept
+/// because a constrained `sub`/`intersect` entry
+/// resolves the same in both parsers only
+/// byte-identical, and dedup by name, constraint,
+/// and arch must not lose a spelling.
+#[derive(Clone)]
+struct ResolvedPackage {
+    name: String,
+    constraint: Option<String>,
+    raws: Vec<String>,
+    arch: String,
+}
+
+impl ResolvedPackage {
+    fn shares_raw(&self, other: &Self) -> bool {
+        self.raws.iter().any(|raw| other.raws.contains(raw))
+    }
+}
+
+/// One packageset entry: a bare name, or a
+/// constrained spec `name op evr` with the
+/// operator `<`, `<=`, `=`, `>=`, or `>` and an
+/// `[epoch:]version[-release]` evr, as the
+/// scheduler parser declares the spec verbatim
+/// and product-composer selects by name, operator,
+/// and evr. A shape either parser mangles or dies
+/// on refuses by name: whitespace product-composer
+/// silently strips, an operator outside that set
+/// it misparses, and an evr with a second epoch or
+/// release separator it crashes on.
+fn parse_package_spec(spec: &str) -> Result<(String, Option<String>), BackendError> {
+    let malformed = || {
+        unsupported(format!(
+            "productcompose package spec {spec:?} is not modelled; refusing"
+        ))
+    };
+    if spec.trim() != spec || spec.chars().any(|c| c.is_control()) {
+        return Err(malformed());
+    }
+    let Some(index) = spec.find(['<', '>', '=']) else {
+        validate_bare_name("productcompose package", spec)?;
+        return Ok((spec.to_owned(), None));
+    };
+    let name = spec[..index].strip_suffix(' ').unwrap_or(&spec[..index]);
+    if validate_bare_name("productcompose package", name).is_err() {
+        return Err(malformed());
+    }
+    let rest = &spec[index..];
+    let (operator, evr) =
+        if let Some(evr) = rest.strip_prefix("<=").or_else(|| rest.strip_prefix(">=")) {
+            (&rest[..2], evr)
+        } else {
+            (&rest[..1], &rest[1..])
+        };
+    let evr = evr.strip_prefix(' ').unwrap_or(evr);
+    let (epoch, version_release) = match evr.split_once(':') {
+        Some((epoch, rest)) => (Some(epoch), rest),
+        None => (None, evr),
+    };
+    let (version, release) = match version_release.split_once('-') {
+        Some((version, release)) => (version, Some(release)),
+        None => (version_release, None),
+    };
+    let valid_evr = !evr.is_empty()
+        && evr.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^' | ':' | '-')
+        })
+        && epoch.is_none_or(|epoch| !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()))
+        && version
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !version.contains([':', '-'])
+        && release.is_none_or(|release| {
+            release
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && !release.contains([':', '-'])
+        });
+    if !valid_evr {
+        return Err(malformed());
+    }
+    Ok((name.to_owned(), Some(format!("{operator} {evr}"))))
+}
 
 impl Resolver<'_> {
     fn resolve(
@@ -798,16 +1101,27 @@ impl Resolver<'_> {
         flavor: Option<&str>,
         stack: &mut Vec<(String, String, Option<String>)>,
     ) -> Result<Vec<ResolvedPackage>, BackendError> {
-        // Dedup by name and resolved arch together: the
-        // same package resolving under two arches keeps
-        // both, so a first-arch resolution beside a
-        // qualified other-arch one still counts.
+        // Dedup by name, constraint, and resolved arch
+        // together: the same package resolving under
+        // two arches keeps both, so a first-arch
+        // resolution beside a qualified other-arch one
+        // still counts.
         let mut packages: Vec<ResolvedPackage> = Vec::new();
-        let push = |packages: &mut Vec<ResolvedPackage>, package: ResolvedPackage| {
-            if !packages.contains(&package) {
+        fn push(packages: &mut Vec<ResolvedPackage>, package: ResolvedPackage) {
+            if let Some(seen) = packages.iter_mut().find(|seen| {
+                seen.name == package.name
+                    && seen.constraint == package.constraint
+                    && seen.arch == package.arch
+            }) {
+                for raw in package.raws {
+                    if !seen.raws.contains(&raw) {
+                        seen.raws.push(raw);
+                    }
+                }
+            } else {
                 packages.push(package);
             }
-        };
+        }
         for package in &set.packages {
             if package == "__all__" {
                 return Err(unsupported(
@@ -816,8 +1130,16 @@ impl Resolver<'_> {
                         .into(),
                 ));
             }
-            validate_bare_name("productcompose package", package)?;
-            push(&mut packages, (package.clone(), arch.to_owned()));
+            let (name, constraint) = parse_package_spec(package)?;
+            push(
+                &mut packages,
+                ResolvedPackage {
+                    name,
+                    constraint,
+                    raws: vec![package.clone()],
+                    arch: arch.to_owned(),
+                },
+            );
         }
         for added in &set.add {
             for package in self.resolve(added, arch, flavor, stack)? {
@@ -826,19 +1148,77 @@ impl Resolver<'_> {
         }
         for subtracted in &set.sub {
             let removed = self.resolve(subtracted, arch, flavor, stack)?;
-            packages.retain(|(package, _)| !removed.iter().any(|(seen, _)| seen == package));
+            // A bare sub entry removes the name and a
+            // byte-identical constrained entry removes
+            // the spec in both parsers. Any other
+            // constrained sub entry for a present name
+            // resolves by name alone in the scheduler
+            // parser, which keeps the entry, while
+            // product-composer resolves it by version;
+            // refuse it by name.
+            let mut kept: Vec<ResolvedPackage> = Vec::new();
+            for package in packages {
+                let same: Vec<&ResolvedPackage> = removed
+                    .iter()
+                    .filter(|seen| seen.name == package.name)
+                    .collect();
+                if same
+                    .iter()
+                    .any(|seen| seen.constraint.is_none() || seen.shares_raw(&package))
+                {
+                    continue;
+                }
+                if let Some(seen) = same.first() {
+                    return Err(unsupported(format!(
+                        "productcompose packageset sub entry {:?} is not \
+                         modelled; refusing",
+                        seen.raws[0]
+                    )));
+                }
+                kept.push(package);
+            }
+            packages = kept;
         }
         for intersected in &set.intersect {
-            let kept = self.resolve(intersected, arch, flavor, stack)?;
-            packages.retain(|(package, _)| kept.iter().any(|(seen, _)| seen == package));
-            // A kept package also resolved under the
-            // intersected reference's arch, so that
-            // resolution counts beside its own.
-            for package in kept {
-                if packages.iter().any(|(seen, _)| seen == &package.0) {
-                    push(&mut packages, package);
+            let kept_set = self.resolve(intersected, arch, flavor, stack)?;
+            // A bare intersect entry and a byte-identical
+            // constrained entry keep the spec unchanged
+            // in both parsers. Any other constrained
+            // intersect entry for a present name keeps
+            // the entry as stated in the scheduler
+            // parser while product-composer resolves it
+            // by version; refuse it by name.
+            let mut kept: Vec<ResolvedPackage> = Vec::new();
+            for package in packages {
+                let same: Vec<&ResolvedPackage> = kept_set
+                    .iter()
+                    .filter(|seen| seen.name == package.name)
+                    .collect();
+                if same.is_empty() {
+                    continue;
                 }
+                if let Some(seen) = same
+                    .iter()
+                    .find(|seen| seen.constraint.is_some() && !seen.shares_raw(&package))
+                {
+                    return Err(unsupported(format!(
+                        "productcompose packageset intersect entry {:?} is \
+                         not modelled; refusing",
+                        seen.raws[0]
+                    )));
+                }
+                // A kept package also resolved under the
+                // intersected reference's arch, so that
+                // resolution counts beside its own
+                // without changing the declared spec.
+                for seen in &same {
+                    let mut resolved = package.clone();
+                    resolved.arch = seen.arch.clone();
+                    push(&mut kept, resolved);
+                }
+                push(&mut kept, package);
             }
+            packages = kept;
         }
         Ok(packages)
     }
@@ -916,6 +1296,7 @@ fn parse_productcompose(
         .map_err(|error| BackendError::InvalidRecipe(format!("productcompose YAML: {error}")))?;
     let _ = (
         &parsed.product_compose_schema,
+        &parsed.scc,
         &parsed.vendor,
         &parsed.version,
         &parsed.product_type,
@@ -1177,6 +1558,7 @@ fn parse_productcompose(
     let _ = (&iso.publisher, &iso.volume_id, &iso.tree, &iso.joliet);
 
     for set in &parsed.packagesets {
+        let _ = &set.supportstatus;
         validate_bare_name("productcompose packageset name", set.name())?;
         for seen in &set.architectures {
             validate_architecture(seen)?;
@@ -1209,7 +1591,7 @@ fn parse_productcompose(
     let resolver = Resolver {
         sets: &parsed.packagesets,
     };
-    let mut packages: Vec<String> = Vec::new();
+    let mut packages: Vec<(String, Option<String>)> = Vec::new();
     let mut first_arch_packages: Vec<String> = Vec::new();
     // Stock collects the declared set over every listed
     // architecture; the medium carries all of them.
@@ -1221,9 +1603,7 @@ fn parse_productcompose(
             {
                 continue;
             }
-            for (package, resolved_arch) in
-                resolver.resolve(entry, seen_arch, variant, &mut Vec::new())?
-            {
+            for package in resolver.resolve(entry, seen_arch, variant, &mut Vec::new())? {
                 // Only a resolution under the first arch
                 // or noarch satisfies the composer's
                 // first-architecture pool lookup; a
@@ -1231,13 +1611,14 @@ fn parse_productcompose(
                 // another arch resolving in this first
                 // iteration does not.
                 if index == 0
-                    && (resolved_arch == architectures[0] || resolved_arch == "noarch")
-                    && !first_arch_packages.contains(&package)
+                    && (package.arch == architectures[0] || package.arch == "noarch")
+                    && !first_arch_packages.contains(&package.name)
                 {
-                    first_arch_packages.push(package.clone());
+                    first_arch_packages.push(package.name.clone());
                 }
-                if !packages.contains(&package) {
-                    packages.push(package);
+                let declared = (package.name, package.constraint);
+                if !packages.contains(&declared) {
+                    packages.push(declared);
                 }
             }
         }
@@ -1250,7 +1631,7 @@ fn parse_productcompose(
     // The base image arrives as the baseiso-<name>
     // package in the closure, as stock declares it.
     if let Some(base) = &iso.base {
-        let dependency = format!("baseiso-{base}");
+        let dependency = (format!("baseiso-{base}"), None);
         if !packages.contains(&dependency) {
             packages.push(dependency);
         }
@@ -1292,9 +1673,9 @@ fn declaration(request: &BuildRequest, recipe: &ProductRecipe) -> Declaration {
         dependencies: recipe
             .packages
             .iter()
-            .map(|name| Dependency {
+            .map(|(name, constraint)| Dependency {
                 name: name.clone(),
-                constraint: None,
+                constraint: constraint.clone(),
             })
             .collect(),
         outputs: vec![Output {
@@ -1505,7 +1886,10 @@ packagesets:
             .unwrap()
             .dependencies
             .iter()
-            .map(|dep| dep.name.clone())
+            .map(|dep| match &dep.constraint {
+                Some(constraint) => format!("{} {constraint}", dep.name),
+                None => dep.name.clone(),
+            })
             .collect()
     }
 
@@ -2449,18 +2833,242 @@ packagesets:
     }
 
     #[test]
+    fn scc_supportstatus_and_constrained_specs_model_as_delegated() {
+        // The scheduler parser ignores scc and a
+        // packageset supportstatus; product-composer
+        // validates the whole document against its
+        // schema, carries scc as product metadata, and
+        // stamps the support status on the packages of
+        // the set, so the declared set does not change.
+        let text = format!(
+            "{}\
+scc:\n  description: >\n    Example product.\n  family: sle\n  \
+product-class: '7261'\n  free: true\n  shortname: EXAMPLE\n  \
+product-name-prefix: Example-Product-\n  predecessors:\n  - \
+cpe: cpe:/o:example:product:1\n    online: true\n  base_products:\n  \
+- cpe: cpe:/o:example:product:2\n",
+            RECIPE.replace(
+                "- name: blacklist\n  packages: [bad-package]",
+                "- name: blacklist\n  supportstatus: =l3\n  packages: [bad-package]",
+            )
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        // A bare scc and a bare supportstatus read as
+        // unset in product-composer and pass; a
+        // schema-valid scc in an unselected flavor does
+        // not refuse the selected job.
+        let text = format!(
+            "{}scc:\n",
+            RECIPE.replace(
+                "- name: blacklist\n  packages: [bad-package]",
+                "- name: blacklist\n  supportstatus:\n  packages: [bad-package]",
+            )
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        let text = FLAVORED.replace(
+            "  arm:\n    architectures: [aarch64]",
+            "  arm:\n    scc:\n      description: arm product\n    \
+             architectures: [aarch64]",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+
+        // Constrained package specs declare the name
+        // with its constraint, as the scheduler parser
+        // declares the spec and product-composer
+        // selects by it. A bare sub entry removes a
+        // constrained entry and a byte-identical
+        // constrained sub entry removes it in both
+        // parsers; a bare or byte-identical intersect
+        // entry keeps it unchanged in both.
+        let constrained = "\
+product_compose_schema: 0.1\nname: example\nversion: 1.0\n\
+architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
+- name: main\n  packages: ['foo >= 1.0', 'bar<2', baz]\n";
+        let (_dir, request) = request_with(constrained);
+        assert_eq!(deps(&request), ["foo >= 1.0", "bar < 2", "baz"]);
+        for (setop, entry, expected) in [
+            ("sub", "foo", ["bar < 2", "baz"].as_slice()),
+            ("sub", "'foo >= 1.0'", ["bar < 2", "baz"].as_slice()),
+            ("intersect", "foo", ["foo >= 1.0"].as_slice()),
+            ("intersect", "'foo >= 1.0'", ["foo >= 1.0"].as_slice()),
+        ] {
+            let text = format!(
+                "{constrained}  {setop}: [other]\n- name: other\n  \
+                 packages: [{entry}]\n"
+            );
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), expected, "{setop} {entry}");
+        }
+        // Duplicate raw spellings of one spec keep
+        // both spellings through dedup, so a
+        // byte-identical sub/intersect entry in
+        // either spelling resolves instead of
+        // refusing on the spelling dedup dropped.
+        let spelled = "\
+product_compose_schema: 0.1\nname: example\nversion: 1.0\n\
+architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
+- name: main\n  packages: ['foo>=1.0', 'foo >= 1.0', 'bar<2']\n";
+        for (setop, entry, expected) in [
+            ("sub", "'foo >= 1.0'", ["bar < 2"].as_slice()),
+            ("sub", "'foo>=1.0'", ["bar < 2"].as_slice()),
+            ("intersect", "'foo >= 1.0'", ["foo >= 1.0"].as_slice()),
+            ("intersect", "'foo>=1.0'", ["foo >= 1.0"].as_slice()),
+        ] {
+            let text = format!(
+                "{spelled}  {setop}: [other]\n- name: other\n  \
+                 packages: [{entry}]\n"
+            );
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), expected, "{setop} {entry}");
+        }
+        // version_from_package resolves by name, so a
+        // constrained entry satisfies the pool lookup.
+        let text = format!("{constrained}version_from_package: foo\n");
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["foo >= 1.0", "bar < 2", "baz"]);
+
+        // Shapes stock dies on, silently drops, or
+        // resolves differently in the two parsers
+        // refuse by name: an scc outside the composer
+        // schema in the global value or any flavor, a
+        // selected-flavor scc product-composer never
+        // merges, a supportstatus outside the composer
+        // vocabulary, a stated schema outside 0.1/0.2
+        // (the schema-0.0 packages/unpack_packages
+        // shape included), a malformed constrained
+        // spec, and a constrained sub/intersect entry
+        // the scheduler parser resolves by name while
+        // product-composer resolves by version.
+        for (text, variant, needle) in [
+            (format!("{RECIPE}scc: hello\n"), None, "scc"),
+            (format!("{RECIPE}scc:\n  bogus: example\n"), None, "bogus"),
+            (
+                format!("{RECIPE}scc:\n  predecessors:\n  - online: true\n"),
+                None,
+                "scc",
+            ),
+            (format!("{RECIPE}scc:\n  free: yesplease\n"), None, "scc"),
+            (format!("{RECIPE}scc:\n  description: 42\n"), None, "scc"),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    scc:\n      \
+                     description: extra product\n    iso:",
+                ),
+                Some("extra"),
+                "scc",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    scc: hello\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "scc",
+            ),
+            (
+                RECIPE.replace(
+                    "- name: blacklist\n  packages: [bad-package]",
+                    "- name: blacklist\n  supportstatus: banana\n  \
+                     packages: [bad-package]",
+                ),
+                None,
+                "supportstatus",
+            ),
+            (
+                RECIPE.replace(
+                    "- name: blacklist\n  packages: [bad-package]",
+                    "- name: blacklist\n  supportstatus: 42\n  \
+                     packages: [bad-package]",
+                ),
+                None,
+                "supportstatus",
+            ),
+            (
+                RECIPE.replace(
+                    "- name: blacklist\n  packages: [bad-package]",
+                    "- name: blacklist\n  supportstatus: ''\n  \
+                     packages: [bad-package]",
+                ),
+                None,
+                "supportstatus",
+            ),
+            (
+                RECIPE.replace("product_compose_schema: 0.2", "product_compose_schema: 0.0"),
+                None,
+                "product_compose_schema",
+            ),
+            (
+                RECIPE.replace("product_compose_schema: 0.2", "product_compose_schema: 0.3"),
+                None,
+                "product_compose_schema",
+            ),
+            (
+                "name: example\narchitectures: [x86_64]\npackages: [foo]\n\
+                 unpack_packages: [bar]\n"
+                    .to_owned(),
+                None,
+                "packages",
+            ),
+            (
+                constrained.replace("'foo >= 1.0'", "'foo == 1.0'"),
+                None,
+                "foo == 1.0",
+            ),
+            (
+                constrained.replace("'foo >= 1.0'", "'foo >= '"),
+                None,
+                "foo >=",
+            ),
+            (
+                constrained.replace("'foo >= 1.0'", "'foo >= 1:2:3'"),
+                None,
+                "foo >= 1:2:3",
+            ),
+            (
+                constrained.replace("'foo >= 1.0'", "'foo >= 1.0-2-3'"),
+                None,
+                "foo >= 1.0-2-3",
+            ),
+            (
+                format!(
+                    "{constrained}  sub: [other]\n- name: other\n  \
+                     packages: ['foo >= 2.0']\n"
+                ),
+                None,
+                "sub",
+            ),
+            (
+                format!(
+                    "{constrained}  sub: [other]\n- name: other\n  \
+                     packages: ['foo>=1.0']\n"
+                ),
+                None,
+                "sub",
+            ),
+            (
+                format!(
+                    "{constrained}  intersect: [other]\n- name: other\n  \
+                     packages: ['foo >= 2.0']\n"
+                ),
+                None,
+                "intersect",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (format!("{RECIPE}source: split\n"), "source"),
             (format!("{RECIPE}debug: split\n"), "debug"),
-            (format!("{RECIPE}scc:\n  description: example\n"), "scc"),
-            (
-                RECIPE.replace(
-                    "- name: blacklist\n  packages: [bad-package]",
-                    "- name: blacklist\n  supportstatus: l3\n  packages: [bad-package]",
-                ),
-                "supportstatus",
-            ),
             (format!("{RECIPE}iso:\n  vendor_id: EXAMPLE\n"), "vendor_id"),
             (format!("{RECIPE}iso:\n  checksums: [md5]\n"), "checksums"),
             (format!("{RECIPE}iso:\n  tree: keep\n"), "tree"),

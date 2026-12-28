@@ -300,6 +300,49 @@ const DEB_OVERLAY: Case = Case {
     ..DEB_HELLO
 };
 
+// The obscpio form: a debian.obscpio overlay beside the
+// debian/ tree merges its debian/control and
+// debian/changelog over the tree, so the built package
+// carries the archive name and version (local dual-run
+// proof; the flat OBS corpus upload cannot carry the
+// source tree).
+const DEB_OBSCPIO: Case = Case {
+    key: "deb_obscpio_builds",
+    fixture: "deb/obscpio",
+    artifact_names: &[
+        "buildcrab-e2e-obscpio_1.2.5_all.deb",
+        "buildcrab-e2e-obscpio_1.2.5_amd64.changes",
+        "buildcrab-e2e-obscpio_1.2.5_amd64.buildinfo",
+        "buildcrab-e2e-obscpio_1.2.5.dsc",
+        "buildcrab-e2e-obscpio_1.2.5.tar.xz",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-obscpio",
+        "Version: 1.2.5",
+        "Architecture: all",
+    ],
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-obscpio'",
+    ..DEB_HELLO
+};
+
+// The .dsc obscpio form: the overlay archive beside a
+// stock .dsc unpacks over the extracted debian/ tree,
+// replacing the install file so the payload gains the
+// overlay copy (local dual-run proof).
+const DEB_DSC_OBSCPIO: Case = Case {
+    key: "deb_dsc_obscpio_builds",
+    fixture: "deb/dsc-obscpio",
+    recipe: "buildcrab-e2e-hello_1.2.3.dsc",
+    artifact_names: &[
+        "buildcrab-e2e-hello_1.2.3_all.deb",
+        "buildcrab-e2e-hello_1.2.3_amd64.changes",
+        "buildcrab-e2e-hello_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-hello_1.2.3.dsc",
+        "buildcrab-e2e-hello_1.2.3.tar.xz",
+    ],
+    ..DEB_HELLO
+};
+
 // The stamped include-binaries quilt form: a stock quilt
 // .dsc carrying OBS-DCH-RELEASE: 1 and DEBTRANSFORM-FILES
 // stamps the changelog version and rebuilds the source
@@ -506,6 +549,8 @@ const ALL_CASES: &[&Case] = &[
     &DEB_BASELIBS,
     &DEB_ORIGTAR,
     &DEB_OVERLAY,
+    &DEB_OBSCPIO,
+    &DEB_DSC_OBSCPIO,
     &DEB_DSC_STAMPINC,
     &DEB_DSC_GIT,
     &DEB_BROKEN,
@@ -1410,6 +1455,8 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("deb_baselibs_builds", deb_baselibs_builds),
         ("deb_origtar_builds", deb_origtar_builds),
         ("deb_overlay_builds", deb_overlay_builds),
+        ("deb_obscpio_builds", deb_obscpio_builds),
+        ("deb_dsc_obscpio_builds", deb_dsc_obscpio_builds),
         ("deb_dsc_stampinc_builds", deb_dsc_stampinc_builds),
         ("deb_dsc_git_builds", deb_dsc_git_builds),
         ("deb_broken_fails_closed", deb_broken_fails_closed),
@@ -1480,6 +1527,18 @@ fn deb_origtar_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_overlay_builds() {
     run_case(&DEB_OVERLAY);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_obscpio_builds() {
+    run_case(&DEB_OBSCPIO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_obscpio_builds() {
+    run_case(&DEB_DSC_OBSCPIO);
 }
 
 #[test]

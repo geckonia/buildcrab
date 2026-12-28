@@ -2744,12 +2744,13 @@ mod tests {
             // target that does not apply suppresses nothing;
             // both still refuse below, not here.
             Some("package demo\nblock!\npackage other\n"),
-            // Prefixes alone name nothing; an unknown line in
-            // another package's section is inert, as stock dies
-            // only when the section matches. An arch prefix is
-            // one exact value: a comma list never equals the
-            // build arch, so stock skips the line.
-            Some("arch i586\ntargettype 32bit\n"),
+            // An unknown line in another package's section
+            // is inert, as stock dies only when the section
+            // matches. An arch prefix is one exact value: a
+            // comma list never equals the build arch, so
+            // stock skips the line. Prefixes alone are not
+            // a noop: they refuse below, in
+            // `malformed_targets_and_section_forms_are_unrecognised`.
             Some("arch ppc,i586 package demo\n"),
             Some("package other\nfoo bar\npackage other extra\n"),
             Some("arch ppc,i586 package other\n"),
@@ -4176,6 +4177,13 @@ mod tests {
     #[test]
     fn malformed_targets_and_section_forms_are_unrecognised() {
         for conf in [
+            // Prefixes alone name and narrow nothing: the
+            // grammar records them unrecognised instead of
+            // dropping them, so generation refuses rather
+            // than applying the following naming unnarrowed.
+            "arch i586\ntargettype 32bit\n",
+            "arch i586\ndemo\n",
+            "targettype 32bit\ndemo\n",
             "arch i586 targets\n",
             "arch <arch> targets x86_64:32bit\n",
             "foo demo.foo\n",

@@ -4,18 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
-# A newer pull-request or non-main branch-push run cancels the
-# superseded run on the same ref. Main, scheduled, tag, and
-# other runs get a per-run group, so they never cancel or
-# queue behind another run.
+# A newer pull request or branch run, main included, cancels
+# the superseded run on the same ref: the newest main tree
+# contains every earlier merge, so adjudicating it alone is
+# enough. Scheduled, tag, and release runs get a per-run
+# group, so they never cancel or queue behind another run.
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.ref }}${{ github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/')) }}
+    ${{ github.workflow }}-${{ github.ref }}${{
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/'))) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   lint:
@@ -29,7 +38,7 @@ jobs:
       # dependency-review; the shared lint action runs every
       # check and fails naming each failed one. Dependency
       # review runs on pull request events only.
-      - uses: geckonia/shared-ci-actions/lint@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+      - uses: geckonia/shared-ci-actions/lint@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           checks: actionlint,typos,narration,dependency-review
           narration-scan: both

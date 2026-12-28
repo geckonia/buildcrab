@@ -1605,6 +1605,21 @@ grep -q 'REPRO_TZ' "$HARNESS_DIR/docker-compose.worker.yml" \
 grep -q 'REPRO_UMASK' "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry lacks repro umask"
 
+# The deb dual-run proof scripts judge producer status
+# before sorting: a pipeline reports only its last
+# command, so a failed archive listing would compare
+# partial identical listings clean. No producer pipeline
+# may return to those scripts.
+for deb_proof in deb-overlay-dualrun.sh deb-origtar-dualrun.sh \
+    deb-dsc-shapes-dualrun.sh; do
+    if grep -E '\| (sort|awk|sed|head|tail|sha256sum|grep|tr)' \
+        "$HARNESS_DIR/../../scripts/$deb_proof" >/dev/null; then
+        fail_test "$deb_proof carries a producer pipeline"
+    fi
+    grep -q 'producer failed' "$HARNESS_DIR/../../scripts/$deb_proof" \
+        || fail_test "$deb_proof lacks producer-status capture"
+done
+
 # Canonical bounded integers: leading zeros are octal in
 # arithmetic and decimal in sleep/test, and an unbounded
 # magnitude wraps int64; both unbound the wait they cap.

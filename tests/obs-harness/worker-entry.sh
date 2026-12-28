@@ -90,6 +90,49 @@ case "${REPRO_CPU_AFFINITY:-}" in
             echo "worker-entry: REPRO_CPU_AFFINITY set but taskset is unavailable; refusing unpinned" >&2
             exit 1
         fi
+        # Canonical numeric IDs, no duplicates: taskset reads
+        # 0,00 as the single CPU 0, which would fake a count
+        # perturbation. Then verify the effective mask: the
+        # kernel silently intersects the requested set with
+        # the container's allowed CPUs, so a requested pair
+        # can land as one CPU; refuse instead of recording a
+        # perturbation that did not happen.
+        cpu_seen=" "
+        IFS=, read -ra cpu_ids <<<"$REPRO_CPU_AFFINITY"
+        for cpu_id in "${cpu_ids[@]}"; do
+            case "$cpu_id" in
+                0?*)
+                    echo "worker-entry: REPRO_CPU_AFFINITY has a non-canonical CPU id: $REPRO_CPU_AFFINITY" >&2
+                    exit 1
+                    ;;
+            esac
+            case "$cpu_seen" in
+                *" $cpu_id "*)
+                    echo "worker-entry: REPRO_CPU_AFFINITY repeats a CPU: $REPRO_CPU_AFFINITY" >&2
+                    exit 1
+                    ;;
+            esac
+            cpu_seen="$cpu_seen$cpu_id "
+        done
+        effective="$(taskset -c "$REPRO_CPU_AFFINITY" sh -c 'sed -n "s/^Cpus_allowed_list:[[:space:]]*//p" /proc/self/status')" || effective=""
+        effective_ids=""
+        IFS=, read -ra effective_parts <<<"$effective"
+        for part in "${effective_parts[@]}"; do
+            case "$part" in
+                *-*)
+                    for ((cpu_id = ${part%-*}; cpu_id <= ${part#*-}; cpu_id++)); do
+                        effective_ids="${effective_ids:+$effective_ids,}$cpu_id"
+                    done
+                    ;;
+                '') ;;
+                *) effective_ids="${effective_ids:+$effective_ids,}$part" ;;
+            esac
+        done
+        requested_sorted="$(printf '%s\n' "${cpu_ids[@]}" | sort -n | paste -sd, -)"
+        if [ "$effective_ids" != "$requested_sorted" ]; then
+            echo "worker-entry: REPRO_CPU_AFFINITY $REPRO_CPU_AFFINITY lands as effective mask ${effective:-unreadable}; refusing a CPU perturbation that did not happen (two allowed CPUs required)" >&2
+            exit 1
+        fi
         ;;
 esac
 case "${REPRO_DIR_ORDER:-sorted}" in

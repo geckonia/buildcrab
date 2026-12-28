@@ -620,6 +620,24 @@ pub fn productcompose_profile_environment(
     canonical_build_environment(epoch)
 }
 
+/// The kiwi reproducible profile environment for a
+/// declared epoch: the canonical build environment.
+/// The backend stamps it on the kiwi-ng step and every
+/// writer step beside it (container postprocess,
+/// package summaries, SBOM generation), so timezone,
+/// locale, hostname, and hash seeds travel beside
+/// `SOURCE_DATE_EPOCH` instead of leaking ambient host
+/// values into the image description build. The bound
+/// is kiwi-ng itself: the image bytes it writes stay
+/// its own, so a kiwi-internal timestamp, ordering, or
+/// umask the environment does not reach -- and the
+/// mount-populated filesystem shapes an epoch alone
+/// does not make bit-identical -- are detected by the
+/// perturbed-rerun gate, never claimed.
+pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    canonical_build_environment(epoch)
+}
+
 /// Compressor lines the arch profile appends to the generated
 /// `makepkg.conf` after it sources the root configuration, so
 /// package compression cannot depend on the CPU count: stock
@@ -1446,6 +1464,15 @@ mod tests {
         assert_eq!(productcompose["HOSTNAME"], CANONICAL_HOSTNAME);
         assert!(productcompose_profile_environment(0).is_err());
         assert!(productcompose_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
+
+        let kiwi = kiwi_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(kiwi["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(kiwi["TZ"], "UTC");
+        assert_eq!(kiwi["LC_ALL"], "C.UTF-8");
+        assert_eq!(kiwi["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert_eq!(kiwi["PYTHONHASHSEED"], "0");
+        assert!(kiwi_profile_environment(0).is_err());
+        assert!(kiwi_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
         // Every pinned compressor is single-threaded; the
         // stock zstd line's -T0 never survives the profile.
         for line in ARCH_PROFILE_COMPRESSORS {

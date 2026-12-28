@@ -3610,7 +3610,7 @@ case $tarfile in
     mkdir -p "$build/deb-zip-tmp"
     unzip -q -d "$build/deb-zip-tmp" -- "$tarpath" \
       || fail "cannot extract $tarfile"
-    (cd "$build/deb-zip-tmp" && tar -czf "$out/$orig" .) \
+    (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n > "$out/$orig") \
       || fail "cannot convert $tarfile"
     rm -rf "$build/deb-zip-tmp" ;;
   *) fail "source archive $tarfile is not modelled" ;;
@@ -3852,7 +3852,8 @@ if [ "$format" = quilt ]; then
     cp "$out/generated-series" "$staging/debian/patches/series"
   fi
   (cd "$staging" && find . -mindepth 1 -maxdepth 1 -printf '%f\0' | sort -z \
-     | tar --sort=name --owner=0 --group=0 --numeric-owner --null -T - \
+     | tar --sort=name --owner=0 --group=0 --numeric-owner \
+         --mtime="@$SOURCE_DATE_EPOCH" --null -T - \
          -cf "$out/debian.tar") \
     || fail "cannot create the debian tarball"
   gzip -n9 -c "$out/debian.tar" > "$out/$artifact"
@@ -13100,6 +13101,22 @@ mod tests {
             assert!(
                 listing.lines().any(|line| line == expected),
                 "{expected}: {listing}"
+            );
+        }
+        // Member mtimes clamp to the changelog epoch
+        // (1704067200), never wall time.
+        let verbose = std::process::Command::new("tar")
+            .arg("--full-time")
+            .arg("-tvzf")
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(verbose.status.success());
+        let verbose = String::from_utf8(verbose.stdout).unwrap();
+        for line in verbose.lines() {
+            assert!(
+                line.contains("2024-01-01 00:00:00"),
+                "member mtime is the epoch: {line}"
             );
         }
         let _ = std::fs::remove_dir_all(dir);

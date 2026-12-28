@@ -6295,13 +6295,11 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
 /// an epoch of 0 refuses, the numeric flag form is the
 /// explicit zero pin). Docker is always a container
 /// build, so a malformed or implausible epoch refuses
-/// naming the variable. For kiwi the adapter does not
-/// know the image type and stock reads the epoch only
-/// for its container type, so a malformed or
-/// implausible epoch is left unstamped: a container
-/// type then refuses at the backend for the missing
-/// epoch, a non-container type passes unstamped as
-/// stock.
+/// naming the variable. For kiwi a malformed or
+/// implausible epoch is left unstamped and the backend
+/// refuses for the missing epoch the flag names,
+/// whatever the image type: the declared epoch arms
+/// the reproducible profile on every kiwi type.
 fn container_env_epoch(backend: &str, epoch: &str) -> Result<Option<u64>, String> {
     let judged = (!epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()))
         .then(|| epoch.parse::<u64>().ok())

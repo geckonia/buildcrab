@@ -5320,6 +5320,25 @@ try:
         rows, problem = archive_rows(
             stock_zst, "preinstallimage.tar.zst")
         assert problem is None and rows == base_rows, problem
+        # A root-sized archive: expanded past one zstd
+        # block and compressed past one 64K read, so
+        # buffered-output drains interleave with pending
+        # input. Rows judge clean and equal the gzip rows.
+        big_specs = [
+            {"name": f"usr/share/blob{index}",
+             "data": bytes(
+                 (index * 131 + offset * 17) % 251
+                 for offset in range(100_000))}
+            for index in range(20)]
+        big_tar = root_tar_bytes(big_specs)
+        big_gz_rows, problem = archive_rows(
+            gzip.compress(big_tar))
+        assert problem is None and big_gz_rows, problem
+        big_zst_rows, problem = archive_rows(
+            zstd_bytes(big_tar),
+            "preinstallimage.tar.zst")
+        assert problem is None, problem
+        assert big_zst_rows == big_gz_rows
 
     # Info shape: order normalizes, shape/value report,
     # malformed refuses even identical in both arms.

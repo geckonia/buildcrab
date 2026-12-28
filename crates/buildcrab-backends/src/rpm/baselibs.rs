@@ -2174,7 +2174,10 @@ fn translate_regex(pattern: &str, line: &str) -> Result<TranslatedRegex, Backend
                     }
                     '[' => ere.push_str("[[]"),
                     ']' => ere.push_str("[]]"),
-                    '^' => ere.push_str("[\\^]"),
+                    // A literal caret has no exact ERE class
+                    // form ([\^] also matches a backslash),
+                    // so it refuses instead of widening.
+                    '^' => return Err(refuse()),
                     '\\' => ere.push_str("[\\\\]"),
                     c if c.is_ascii_punctuation() => ere.push(c),
                     _ => return Err(refuse()),
@@ -3312,6 +3315,9 @@ mod tests {
             "targettype 32bit package demo\nprefix relative/path\n",
             "targettype 32bit package demo\ntargetname -bad\n",
             "targettype 32bit package demo\n+^/usr/lib/(?=lib).*\\.so$\n",
+            // A literal-caret escape has no exact ERE form
+            // and refuses instead of matching a backslash.
+            "targettype 32bit package demo\n+/usr/lib/\\^lib.*\\.so$\n",
             "targettype 32bit package demo\n+/usr/lib/(.*\\.so) -> /opt/$1\n",
             "targettype 32bit package demo\nconfig \"/usr/bin/demo-config -> /opt/demo-config\"\n",
             "targettype 32bit package demo\nprovides demo-compat\n",
@@ -3500,8 +3506,9 @@ mod tests {
             assert_eq!(packages[0].generated, generated, "{conf:?}");
             assert_eq!(packages[0].prefix, prefix, "{conf:?}");
         }
-        // Extension set in another section shapes the
-        // default targetname through <extension>.
+        // Extension set in another section is state for
+        // <extension> substitution; the default targetname
+        // stays <name>-<targettype>.
         let (dir, summary) = fixture(
             SPEC,
             Some("package other\nextension 32\ntargettype 32bit package demo\n"),

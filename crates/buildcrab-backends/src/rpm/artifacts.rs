@@ -419,13 +419,26 @@ pub fn discover_artifacts(
         .filter(|artifact| !found.iter().any(|f| artifact.matches_path(&f.path)))
         .cloned()
         .collect();
+    // A legacyversion artifact claims one dated-release
+    // file; a second dated file for it is unexpected, not
+    // a second copy of the expected artifact.
+    let mut claimed_legacy: Vec<usize> = Vec::new();
     let unexpected: Vec<FoundArtifact> = found
         .iter()
         .filter(|f| {
             if expected
                 .iter()
-                .any(|artifact| artifact.matches_path(&f.path))
+                .any(|artifact| artifact.legacy_version.is_none() && artifact.matches_path(&f.path))
             {
+                return false;
+            }
+            if let Some(index) = expected.iter().position(|artifact| {
+                artifact.legacy_version.is_some() && artifact.matches_path(&f.path)
+            }) {
+                if claimed_legacy.contains(&index) {
+                    return true;
+                }
+                claimed_legacy.push(index);
                 return false;
             }
             // Optional debug packages of an expected binary.
@@ -618,6 +631,19 @@ mod tests {
         *present.last_mut().unwrap() = generated.directory.join("demo-32bit-0.9-1.x86_64.rpm");
         let report = discover_artifacts(&config, &request, &summary, &present).unwrap();
         assert!(!report.is_complete(), "{report:?}");
+        // A second dated release is unexpected: the legacy
+        // artifact claims one dated file, not every match.
+        *present.last_mut().unwrap() = generated
+            .directory
+            .join("demo-32bit-0.9-202612280506.x86_64.rpm");
+        present.push(
+            generated
+                .directory
+                .join("demo-32bit-0.9-202612280507.x86_64.rpm"),
+        );
+        let report = discover_artifacts(&config, &request, &summary, &present).unwrap();
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.unexpected.len(), 1, "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

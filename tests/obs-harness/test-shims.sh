@@ -5042,6 +5042,66 @@ for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD" \
         *) fail_test "find_capture $backend target budget refusal skipped: $findcap_out" ;;
     esac
 done
+# find_capture on the nameless preinstallimage shape: the
+# Factory preinstallimage-base recipe carries no Name:
+# line, so correlation judges the complete nameless shape
+# (dependency declaration, no name field) for that
+# corpus-declared package only. A partial copy with no
+# declaration is unreadable, a nameless recipe beside a
+# named package proves nothing, and a recipe naming
+# another package is that package's dispatch.
+run_find_capture_pkg() {
+    # $1 = package
+    # shellcheck disable=SC2016 # $1..$4 are the inner parameters
+    env HARNESS_DIR="$tmp/findcap2" CAPTURES_BEFORE="" \
+        BACKEND=preinstallimage WAIT_TIMEOUT_SECONDS=1 \
+        WAIT_POLL_SECONDS=1 \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+        bash -c '
+            . "$1/budget.sh"
+            . "$1/corpus.sh"
+            . "$1/engine-grammar.sh"
+            . "$2"
+            . "$3"
+            find_capture "$4" /usr/lib/build/build
+            echo "rc=$? unreadable=$CAPTURE_UNREADABLE count=$CAPTURE_COUNT"
+        ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+            "$tmp/find-capture.sh" "$1" 2>&1
+}
+backend=preinstallimage
+recipe_name=_preinstallimage
+rm -rf "$tmp/findcap2"
+setup_findcap cap-nameless 'BuildRequires: bash coreutils
+#!BuildIgnore: coreutils'
+findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture nameless preinstallimage-base refused: $findcap_out" ;;
+esac
+setup_findcap cap-good 'Name: buildcrab-hello
+BuildRequires: bash'
+findcap_out="$(run_find_capture_pkg buildcrab-hello)"
+case "$findcap_out" in
+    *"rc=0 unreadable=1 count=1"*) ;;
+    *) fail_test "find_capture nameless recipe proved a named package: $findcap_out" ;;
+esac
+rm -rf "$tmp/findcap2"
+setup_findcap cap-good 'BuildRequires: bash coreutils'
+setup_findcap cap-partial '# maintainer comment only'
+findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+case "$findcap_out" in
+    *"rc=0 unreadable=1 count=1"*) ;;
+    *) fail_test "find_capture partial nameless recipe accepted: $findcap_out" ;;
+esac
+rm -rf "$tmp/findcap2"
+setup_findcap cap-nameless 'BuildRequires: bash coreutils'
+setup_findcap cap-other 'name: buildcrab-other
+BuildRequires: bash'
+findcap_out="$(run_find_capture_pkg preinstallimage-base)"
+case "$findcap_out" in
+    *"rc=0 unreadable=0 count=1"*) ;;
+    *) fail_test "find_capture nameless beside another package refused: $findcap_out" ;;
+esac
 # find_capture on rpm, where the recipe name identifies the
 # package: a concurrent build of another package beside a
 # complete capture (still recording, so no exit code yet, or
@@ -6386,7 +6446,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
                 [ -n "$file" ] || exit 1
             done <<<"$pins"
             case "$backend:$pkg" in
-                arch:cowsay|flatpak:converternow|kiwi:tumbleweed-container|preinstallimage:preinstallimage-base)
+                arch:cowsay|flatpak:converternow|kiwi:tumbleweed-container)
                     read -r tsha tfile \
                         <<<"$(real_transformed "$backend" "$pkg")" \
                         || exit 1
@@ -6687,14 +6747,15 @@ grep -q "does not verify against the pin; refetching" \
     || fail_test "fetch-real-corpus cache refetch unnamed: $(cat "$fetch_tmp/out")"
 grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
     || fail_test "fetch-real-corpus cache refetch did not reach the digest check"
-# The preinstallimage fetch prepends the Name: line the
-# Factory recipe omits, records the pinned transformed
-# digest, and reuses only a cache carrying exactly that
-# transformed line: a nameless cache with no transformed
-# line, and a marker asserting another transformed
-# digest, both refetch instead of provisioning a shape
-# the fresh fetch refuses. The fixture base holds the
-# pinned upstream bytes; the digest pin is the identity.
+# The preinstallimage fetch materialises the nameless
+# Factory recipe byte-identical: no Name: line prepended,
+# no transformed digest recorded, and only a cache
+# carrying exactly the pinned bytes verifies. A cache
+# from the prepend shape (Name: line plus a transformed
+# marker line) refetches instead of provisioning a
+# recipe upstream never carried. The fixture base holds
+# the pinned upstream bytes; the digest pin is the
+# identity.
 mkdir -p "$fetch_tmp/prebase" "$fetch_tmp/precache"
 printf 'BuildRequires: bash\n#!BuildIgnore: brp-trim-desktopfiles\n#!BuildIgnore: cputype-armv6\n' \
     > "$fetch_tmp/prebase/_preinstallimage"
@@ -6703,17 +6764,13 @@ REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
     "$fetch_tmp/precache" preinstallimage tumbleweed \
     >"$fetch_tmp/out" 2>&1 \
     || fail_test "fetch-real-corpus preinstallimage fetch failed: $(cat "$fetch_tmp/out")"
-[ "$(head -n 1 \
-    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
-    = "Name: preinstallimage-base" ] \
-    || fail_test "fetch-real-corpus did not prepend the Name: line"
-[ "$(grep -c '^Name:' \
-    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
-    = 1 ] \
-    || fail_test "fetch-real-corpus prepended Name: more than once"
-grep -q '^transformed 27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage$' \
-    "$fetch_tmp/precache/preinstallimage-base/.pinned" \
-    || fail_test "fetch-real-corpus marker lacks the pinned transformed digest"
+cmp "$fetch_tmp/prebase/_preinstallimage" \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage" \
+    || fail_test "fetch-real-corpus rewrote the nameless recipe"
+if grep -q '^transformed ' \
+    "$fetch_tmp/precache/preinstallimage-base/.pinned"; then
+    fail_test "fetch-real-corpus recorded a transformed digest for the byte-identical recipe"
+fi
 REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
     bash "$HARNESS_DIR/fetch-real-corpus.sh" \
     "$fetch_tmp/precache" preinstallimage tumbleweed \
@@ -6721,16 +6778,24 @@ REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
     || fail_test "fetch-real-corpus preinstallimage cache reuse failed"
 grep -q "pinned sources cached" "$fetch_tmp/out" \
     || fail_test "fetch-real-corpus did not reuse the verified preinstallimage cache"
-# Nameless recipe, coherent marker without a transformed
-# line (pin line plus the upstream per-file digest): the
-# untransformed pinned file must not verify, and only
-# the missing-transformed check can reject it.
-cp "$fetch_tmp/prebase/_preinstallimage" \
+# Prepend-shape cache: Name: line restored coherently
+# with a transformed marker line naming the altered
+# file. The marker claim no longer verifies, so the
+# fetch refetches the pinned bytes.
+printf 'Name: preinstallimage-base\n' \
+    > "$fetch_tmp/marker-recipe"
+cat "$fetch_tmp/prebase/_preinstallimage" \
+    >> "$fetch_tmp/marker-recipe"
+cp "$fetch_tmp/marker-recipe" \
     "$fetch_tmp/precache/preinstallimage-base/_preinstallimage"
+altered_sha="$(sha256sum \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage" \
+    | cut -d' ' -f1)"
 head -n 1 "$fetch_tmp/precache/preinstallimage-base/.pinned" \
     > "$fetch_tmp/marker"
-printf '%s  _preinstallimage\n' \
-    694dbe11bdd643003f030b26b30b0cd2c247bcdb1f5cbba7b9557392bb3aecd3 \
+printf 'transformed %s _preinstallimage\n' "$altered_sha" \
+    >> "$fetch_tmp/marker"
+printf '%s  _preinstallimage\n' "$altered_sha" \
     >> "$fetch_tmp/marker"
 mv "$fetch_tmp/marker" \
     "$fetch_tmp/precache/preinstallimage-base/.pinned"
@@ -6738,37 +6803,13 @@ REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
     bash "$HARNESS_DIR/fetch-real-corpus.sh" \
     "$fetch_tmp/precache" preinstallimage tumbleweed \
     >"$fetch_tmp/out" 2>&1 \
-    || fail_test "fetch-real-corpus nameless-cache refetch failed: $(cat "$fetch_tmp/out")"
+    || fail_test "fetch-real-corpus prepend-cache refetch failed: $(cat "$fetch_tmp/out")"
 grep -q "does not verify against the pin; refetching" \
     "$fetch_tmp/out" \
-    || fail_test "fetch-real-corpus reused a nameless preinstallimage cache"
-[ "$(head -n 1 \
-    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
-    = "Name: preinstallimage-base" ] \
-    || fail_test "fetch-real-corpus refetch did not restore the Name: line"
-# A marker asserting another transformed digest for a
-# coherently re-digested recipe (transformed and
-# per-file lines both naming the altered file) is not
-# the pinned corpus; only the pinned-transformed check
-# can reject it.
-printf '# altered\n' \
-    >> "$fetch_tmp/precache/preinstallimage-base/_preinstallimage"
-altered_sha="$(sha256sum \
+    || fail_test "fetch-real-corpus reused a prepend-shape preinstallimage cache"
+cmp "$fetch_tmp/prebase/_preinstallimage" \
     "$fetch_tmp/precache/preinstallimage-base/_preinstallimage" \
-    | cut -d' ' -f1)"
-sed -i "s/^transformed [0-9a-f]* /transformed $altered_sha /; s/^[0-9a-f]*  _preinstallimage$/$altered_sha  _preinstallimage/" \
-    "$fetch_tmp/precache/preinstallimage-base/.pinned"
-REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
-    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
-    "$fetch_tmp/precache" preinstallimage tumbleweed \
-    >"$fetch_tmp/out" 2>&1 \
-    || fail_test "fetch-real-corpus asserted-digest refetch failed: $(cat "$fetch_tmp/out")"
-grep -q "does not verify against the pin; refetching" \
-    "$fetch_tmp/out" \
-    || fail_test "fetch-real-corpus reused a self-asserted transformed digest"
-grep -q '^transformed 27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage$' \
-    "$fetch_tmp/precache/preinstallimage-base/.pinned" \
-    || fail_test "fetch-real-corpus refetch did not restore the pinned transformed digest"
+    || fail_test "fetch-real-corpus refetch did not restore the pinned bytes"
 rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies

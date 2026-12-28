@@ -60,11 +60,10 @@
 # repository, as in the synthetic kiwi corpus) and
 # refuses any other repository shape. The Factory
 # preinstallimage recipe carries no Name: line (the OBS
-# package name supplies the identity upstream); the
-# fetch prepends exactly that Name: line and refuses any
-# other shape, so capture correlation and the modelled
-# core read the package identity from the recipe both
-# arms build.
+# package name supplies the identity upstream) and
+# materialises byte-identical; capture correlation
+# judges the nameless shape and the modelled core reads
+# the identity from the request package.
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Package names repeat
@@ -296,6 +295,20 @@ backend_recipe() {
         apk) echo "APKBUILD" ;;
         kiwi) echo "$base.kiwi" ;;
         preinstallimage) echo "_preinstallimage" ;;
+        *) return 1 ;;
+    esac
+}
+
+# recipe_nameless <backend> <package>: the recipe carries
+# no name field upstream, the OBS package name supplying
+# the identity (the Factory preinstallimage-base shape:
+# BuildRequires and #!BuildIgnore lines only). Capture
+# correlation judges such a package by the complete
+# nameless shape instead of a name grep; every other
+# package's recorded recipe must name it.
+recipe_nameless() {
+    case "$1:$2" in
+        preinstallimage:preinstallimage-base) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -589,8 +602,8 @@ real_pins() {
 
 # real_transformed <backend> <package>: prints
 # "<sha256> <file>" for the recipe the fetch rewrites
-# (arch/flatpak network source, kiwi network repository,
-# preinstallimage missing Name: line), or returns
+# (arch/flatpak network source, kiwi network
+# repository), or returns
 # nonzero where the fetch rewrites nothing. The
 # transformed digest is pinned here, not only recorded
 # in the cache marker: a cache whose marker asserts any
@@ -606,9 +619,6 @@ real_transformed() {
             ;;
         kiwi:tumbleweed-container)
             echo "d373e9880019286377fc30c9e06c97b4b8db30c41cc7dfe11e05c816f637d488 tumbleweed-container.kiwi"
-            ;;
-        preinstallimage:preinstallimage-base)
-            echo "27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage"
             ;;
         *) return 1 ;;
     esac

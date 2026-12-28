@@ -3,7 +3,10 @@
 //! header digests.
 //!
 //! Narrow core: the spec-like `_preinstallimage` recipe
-//! carrying `Name:`, `BuildRequires:`, and
+//! carrying an optional `Name:` (the Factory
+//! preinstallimage-base/minimal recipes carry none, the
+//! OBS package name supplying the identity upstream, and
+//! stock builds them as-is), `BuildRequires:`, and
 //! `#!BuildIgnore:` lines, parsed as stock `Build::Rpm`
 //! parses them: the keyword is case-insensitive, the
 //! dependency list splits on commas and whitespace, and
@@ -83,7 +86,10 @@ impl PreinstallImageBackend {
 }
 
 struct PreinstallRecipe {
-    name: String,
+    // Absent on the Factory shape; identity is the
+    // request package, and declaration and plan do not
+    // read the parsed name.
+    name: Option<String>,
     requires: Vec<Dependency>,
 }
 
@@ -579,9 +585,6 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
             }
         }
     }
-    let name = name.ok_or_else(|| {
-        BackendError::InvalidRecipe("preinstallimage recipe carries no Name:".into())
-    })?;
     // BuildIgnore drops the named package from the
     // declared set, as the scheduler ignores it despite
     // existing dependencies; a constrained declaration of
@@ -1009,6 +1012,29 @@ mod tests {
     }
 
     #[test]
+    fn nameless_recipe_declares_and_plans_like_stock() {
+        // The Factory preinstallimage-base/minimal shape:
+        // BuildRequires and #!BuildIgnore only, the OBS
+        // package name supplying the identity upstream.
+        // Stock builds it as-is; the parsed name is unused
+        // in declaration and plan, so absence declares the
+        // same dependencies and plans the same steps.
+        let text = "BuildRequires: bash coreutils\n#!BuildIgnore: coreutils\n";
+        assert_eq!(declared_deps(text), ["bash"]);
+        let (_dir, request) = request_with_deps(text, vec![dep("bash", Some(BASH_MD5))]);
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 3);
+        // An indented Name is not a keyword to stock, so
+        // the recipe is nameless and declares the same way.
+        assert_eq!(
+            declared_deps("  Name: base\nBuildRequires: bash\n"),
+            ["bash"]
+        );
+    }
+
+    #[test]
     fn stock_dep_shapes_declare_as_stock_parses_them() {
         // Stock Build::Rpm lowercases the keyword and
         // splits the dependency list on commas and
@@ -1154,7 +1180,20 @@ mod tests {
                 RECIPE.replace("bash coreutils", "bash >= user:secret"),
                 "constraint",
             ),
-            (RECIPE.replace("Name: base\n", ""), "Name"),
+            // Absent Name: accepts like stock, but the
+            // rest of the shape still refuses by name: an
+            // unmodelled tag, no declared dependency, a
+            // repeated or empty Name:.
+            (
+                "BuildRequires: bash\nVersion: 1\n".into(),
+                "tag is not modelled",
+            ),
+            ("#!BuildIgnore: bash\n".into(), "declares no BuildRequires"),
+            (
+                "Name: base\nName: other\nBuildRequires: bash\n".into(),
+                "repeats Name",
+            ),
+            ("Name:\nBuildRequires: bash\n".into(), "Name"),
             // Unknown #! directives refuse by name: stock
             // acts on AlsoNative/OnlyNative native lists,
             // BuildConstraint/BuildTarget dispatch,
@@ -1194,9 +1233,9 @@ mod tests {
                 "Name: base\nBuildRequires: bash\n#!BuildIgnore: !bash\n".into(),
                 "bare name",
             ),
-            // An indented Name is not a keyword to stock,
-            // while an indented conditional still is one.
-            ("  Name: base\nBuildRequires: bash\n".into(), "Name"),
+            // An indented conditional is still a keyword
+            // shape stock acts on (an indented Name is not
+            // one and declares nameless, judged above).
             (format!("  %if 1\n{RECIPE}%endif\n"), "conditional"),
         ] {
             let (_dir, request) = request_with(&text);

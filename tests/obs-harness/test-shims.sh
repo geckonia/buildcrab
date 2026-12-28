@@ -5409,6 +5409,45 @@ case "$stock_out" in
     *"stock buildcrab-hello"*)
         fail_test "engine shape apk no-apk mislabelled stock: $stock_out" ;;
 esac
+# A succeeded kiwi baseline whose only primary is a
+# compressed container archive (.docker.tar.xz /
+# .oci.tar.xz) or a vmx-compressed vhd/vhdfixed
+# (.xz/.bz2) publishes a modelled primary
+# (dualrun-compare.py KIWI_PRIMARY_SUFFIXES), so the
+# stock-shape check accepts it; unmodelled compression
+# or a generic tar.xz is not a primary and still fails.
+for kiwi_primary in \
+    buildcrab-hello.x86_64-1.0.docker.tar.xz \
+    buildcrab-hello.x86_64-1.0.oci.tar.xz \
+    buildcrab-hello.x86_64-1.0.vhd.xz \
+    buildcrab-hello.x86_64-1.0.vhd.bz2 \
+    buildcrab-hello.x86_64-1.0.vhdfixed.xz \
+    buildcrab-hello.x86_64-1.0.vhdfixed.bz2 \
+    ; do
+    printf '_buildenv\n_statistics\n%s\n' "$kiwi_primary" \
+        > "$tmp/stockshape/dualrun/engine/buildcrab-hello/binaries.txt"
+    stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded kiwi)" \
+        || fail_test "engine shape kiwi $kiwi_primary exited: $stock_out"
+    case "$stock_out" in
+        *"continued failures=0"*) ;;
+        *) fail_test "engine shape kiwi $kiwi_primary not accepted: $stock_out" ;;
+    esac
+done
+for kiwi_nonprimary in \
+    buildcrab-hello.x86_64-1.0.docker.tar.bz2 \
+    buildcrab-hello.x86_64-1.0.tar.xz \
+    buildcrab-hello.x86_64-1.0.vhd.gz \
+    buildcrab-hello.x86_64-1.0.packages \
+    ; do
+    printf '_buildenv\n_statistics\n%s\n' "$kiwi_nonprimary" \
+        > "$tmp/stockshape/dualrun/engine/buildcrab-hello/binaries.txt"
+    stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded kiwi)" \
+        || fail_test "engine shape kiwi $kiwi_nonprimary exited: $stock_out"
+    case "$stock_out" in
+        *"binaries lack a kiwi image artifact"*"continued failures=1"*) ;;
+        *) fail_test "engine shape kiwi $kiwi_nonprimary not refused: $stock_out" ;;
+    esac
+done
 sed -n '/^wait_backend_restart() {/,/^}/p' "$HARNESS_DIR/stand-up.sh" \
     > "$tmp/wait-backend.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$tmp/engine-stub"

@@ -1,0 +1,5 @@
+buildcrab-e2e-overlay (1.2.4) unstable; urgency=medium
+
+  * Live e2e corpus overlay package.
+
+ -- Buildcrab E2E <e2e@example.invalid>  Mon, 01 Jan 2024 00:00:00 +0000

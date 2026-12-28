@@ -40,6 +40,18 @@ const CASES: &[Case] = &[
     },
     Case {
         backend: "rpm",
+        fixture: "rpm/modulemd",
+        recipe: "buildcrab-e2e-hello.spec",
+        arch: "x86_64",
+        distro: "opensuse-tumbleweed",
+        distro_release: None,
+        variant: None,
+        declared: Some("_modulemd.yaml"),
+        dependencies: None,
+        builder: "rpmbuild",
+    },
+    Case {
+        backend: "rpm",
         fixture: "rpm/broken",
         recipe: "buildcrab-e2e-hello.spec",
         arch: "x86_64",
@@ -438,6 +450,80 @@ fn fixture_cases_detect_declare_and_plan() {
             let _ = fs::remove_dir_all(&dir);
         }
     }
+}
+
+#[test]
+fn modulemd_fixture_declares_and_plans_stamp() {
+    // The modulemd recipe shape: a spec with a
+    // `_modulemd.yml` sidecar detects as rpm, declares
+    // the sidecar input and the `_modulemd.yaml` module
+    // artifact, and plans the stamp step after rpmlint.
+    // An exotic stream identity refuses declare and plan
+    // naming the field instead of stamping it.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus");
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "buildcrab-fixture-modulemd-{}-{id}",
+        std::process::id()
+    ));
+    let sources = dir.join("src");
+    copy_generated(&corpus.join("rpm/modulemd"), &sources, "1.2.3");
+    let request = BuildRequest::new(
+        None,
+        "buildcrab-e2e-hello.spec",
+        sources.clone(),
+        "x86_64",
+        DistroConfig::new("opensuse-tumbleweed").expect("distro"),
+        RootLayout::new(dir.clone()).expect("layout"),
+    )
+    .expect("request");
+    let registry = registry();
+    let detected = registry
+        .detect("buildcrab-e2e-hello.spec")
+        .expect("detect")
+        .expect("claimed");
+    assert_eq!(detected.id(), "rpm");
+    let backend = registry.get("rpm").expect("backend");
+    let declaration = backend.declare(&request).expect("declare");
+    assert!(
+        declaration
+            .inputs
+            .iter()
+            .any(|input| input.name == "modulemd:_modulemd.yml"),
+        "sidecar declared: {:?}",
+        declaration.inputs
+    );
+    assert!(
+        declaration
+            .outputs
+            .iter()
+            .any(|output| output.name == "_modulemd.yaml" && output.kind == "modulemd"),
+        "module artifact declared: {:?}",
+        declaration.outputs
+    );
+    let plan = backend
+        .plan(&PlanContext::new(&request, backend.default_mode()))
+        .expect("plan");
+    let step_ids: Vec<&str> = plan
+        .build_steps()
+        .iter()
+        .map(|step| step.id.as_str())
+        .collect();
+    let modulemd_at = step_ids.iter().position(|id| *id == "modulemd").unwrap();
+    let rpmlint_at = step_ids.iter().position(|id| *id == "rpmlint").unwrap();
+    assert!(modulemd_at > rpmlint_at, "stamp after checks: {step_ids:?}");
+
+    let sidecar = sources.join("_modulemd.yml");
+    let text = fs::read_to_string(&sidecar).expect("sidecar");
+    fs::write(&sidecar, text.replace("stream: stable", "stream: 'a:b'")).expect("mutate");
+    let error = backend.declare(&request).unwrap_err();
+    assert!(error.to_string().contains("data.stream"), "{error}");
+    let error = backend
+        .plan(&PlanContext::new(&request, backend.default_mode()))
+        .unwrap_err();
+    assert!(error.to_string().contains("data.stream"), "{error}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

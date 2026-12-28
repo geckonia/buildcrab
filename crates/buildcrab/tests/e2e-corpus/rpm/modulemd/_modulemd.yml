@@ -1,0 +1,29 @@
+document: modulemd
+version: 2
+data:
+  name: buildcrab-e2e-hello
+  stream: stable
+  version: 20260101000000
+  context: abc123
+  arch: x86_64
+  summary: Buildcrab e2e corpus module
+  description: >-
+    Corpus module for the buildcrab fixture e2e.
+  license:
+    module:
+      - Apache-2.0
+  dependencies:
+    - requires:
+        - platform:el9
+  profiles:
+    default:
+      description: Default profile
+      rpms:
+        - buildcrab-e2e-hello
+  api:
+    rpms:
+      - buildcrab-e2e-hello
+  components:
+    rpms:
+      buildcrab-e2e-hello:
+        rationale: Corpus package for the buildcrab fixture e2e.

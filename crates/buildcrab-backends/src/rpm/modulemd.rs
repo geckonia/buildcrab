@@ -36,7 +36,20 @@
 //! documents, a sidecar that is not a regular file, and a
 //! sidecar that cannot be read refuse naming the file
 //! instead of building without the module artifact stock
-//! would write.
+//! would write. The stream identity and structural
+//! sections refuse by field on exotic shapes: stock
+//! `writemodulemd` stamps a missing name/stream/version,
+//! a punctuated stream or context, an implausible arch,
+//! and non-mapping profiles/api/filter/
+//! buildopts sections verbatim, publishing a module
+//! document no repository metadata can select on. That
+//! fail-open stamp is a deliberate divergence: the
+//! NSVCA identity (name, stream, version, context, arch)
+//! plus summary must name a plausible stream and the
+//! modelled sections must carry their modulemd v2
+//! shapes, or the build
+//! refuses naming the field. Unknown keys still render
+//! sorted after the ordered ones, as stock renders them.
 
 use std::path::PathBuf;
 
@@ -181,12 +194,14 @@ fn render_template(
             documents.push(value);
         }
     }
-    let mut modulemd_count = 0;
-    let mut rendered = String::new();
-    for document in &mut documents {
+    // First pass judges document kinds and the exactly-one
+    // bound, so a defaults-only sidecar refuses on that
+    // bound rather than on a defaults field.
+    let mut kinds = Vec::new();
+    for document in &documents {
         validate_keys(document)?;
         let mapping = document
-            .as_mapping_mut()
+            .as_mapping()
             .ok_or("modulemd document is not a mapping")?;
         let kind = mapping
             .get(Value::from("document"))
@@ -198,8 +213,7 @@ fn render_template(
             .and_then(version_number)
             .ok_or("modulemd document carries no numeric version")?;
         match (kind.as_str(), version) {
-            ("modulemd", 2) => modulemd_count += 1,
-            ("modulemd-defaults", 1) => {}
+            ("modulemd", 2) | ("modulemd-defaults", 1) => {}
             ("modulemd", _) => return Err("modulemd document version is not 2".into()),
             ("modulemd-defaults", _) => {
                 return Err("modulemd-defaults document version is not 1".into());
@@ -212,8 +226,32 @@ fn render_template(
         {
             return Err("modulemd document carries no data mapping".into());
         }
+        kinds.push(kind);
+    }
+    let modulemd_count = kinds.iter().filter(|kind| *kind == "modulemd").count();
+    if modulemd_count != 1 {
+        return Err(format!(
+            "need exactly one modulemd document, found {modulemd_count}"
+        ));
+    }
+    let mut rendered = String::new();
+    for (document, kind) in documents.iter_mut().zip(&kinds) {
+        let mapping = document
+            .as_mapping_mut()
+            .ok_or("modulemd document is not a mapping")?;
         if kind == "modulemd" {
             stamp_data(mapping, source_package, disturl)?;
+            let data = mapping
+                .get(Value::from("data"))
+                .and_then(Value::as_mapping)
+                .ok_or("modulemd document carries no data mapping")?;
+            validate_stream(data)?;
+        } else {
+            let data = mapping
+                .get(Value::from("data"))
+                .and_then(Value::as_mapping)
+                .ok_or("modulemd document carries no data mapping")?;
+            validate_defaults(data)?;
         }
         let template = if kind == "modulemd-defaults" {
             defaults_template()
@@ -221,15 +259,299 @@ fn render_template(
             modulemd_template()
         };
         rendered.push_str("---\n");
-        rendered.push_str(&render_value(document, Some(&template), 0, &kind)?);
+        rendered.push_str(&render_value(document, Some(&template), 0, kind)?);
         rendered.push_str("\n...\n");
     }
-    if modulemd_count != 1 {
+    Ok(rendered)
+}
+
+/// An identity field as text: a string, or a number stock
+/// quotes (`stream: 8` is the `8` stream, `stream: 5.6`
+/// the `5.6` stream).
+fn identity_text(value: Option<&Value>, field: &str) -> Result<String, String> {
+    match value {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Number(number)) => Ok(number_text(number)),
+        _ => Err(format!("modulemd {field} is missing or not a string")),
+    }
+}
+
+/// A name/stream identity: alphanumerics with `.`, `_`,
+/// `-`, `+` inside, never leading or trailing punctuation.
+/// A colon, space, or slash would break the NSVC identity
+/// and the dependency `name:stream` spelling stock
+/// converts, so it refuses instead of stamping verbatim.
+fn validate_identity(value: Option<&Value>, field: &str) -> Result<String, String> {
+    let text = identity_text(value, field)?;
+    let plausible = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && text
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric());
+    if plausible {
+        Ok(text)
+    } else {
+        Err(format!(
+            "modulemd {field} {text:?} is not a plausible identity"
+        ))
+    }
+}
+
+fn string_list(value: &Value, field: &str) -> Result<(), String> {
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("modulemd {field} is not a sequence of strings"))?;
+    if items
+        .iter()
+        .all(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+    {
+        Ok(())
+    } else {
+        Err(format!("modulemd {field} is not a sequence of strings"))
+    }
+}
+
+fn optional_string_list(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
+    match data.get(Value::from(key)) {
+        Some(value) => string_list(value, field),
+        None => Ok(()),
+    }
+}
+
+fn optional_string(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
+    match data.get(Value::from(key)) {
+        Some(value) if value.as_str().is_some() => Ok(()),
+        Some(_) => Err(format!("modulemd {field} is not a string")),
+        None => Ok(()),
+    }
+}
+
+/// The stream identity and modelled structural sections
+/// of a modulemd v2 document. Runs after `stamp_data`, so
+/// dependency lists are already in mapping form and the
+/// rebuilt license/artifacts blocks are sentinels.
+fn validate_stream(data: &Mapping) -> Result<(), String> {
+    validate_identity(data.get(Value::from("name")), "data.name")?;
+    validate_identity(data.get(Value::from("stream")), "data.stream")?;
+    if data
+        .get(Value::from("version"))
+        .and_then(version_number)
+        .is_none()
+    {
+        return Err("modulemd data.version is missing or not an unsigned integer".into());
+    }
+    let context = identity_text(data.get(Value::from("context")), "data.context")?;
+    if context.is_empty()
+        || context.len() > 13
+        || !context
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return Err(format!(
-            "need exactly one modulemd document, found {modulemd_count}"
+            "modulemd data.context {context:?} is not a plausible context"
         ));
     }
-    Ok(rendered)
+    let stream_arch = identity_text(data.get(Value::from("arch")), "data.arch")?;
+    if stream_arch.is_empty()
+        || !stream_arch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!(
+            "modulemd data.arch {stream_arch:?} is not a plausible arch"
+        ));
+    }
+    match data.get(Value::from("summary")) {
+        Some(Value::String(text)) if !text.trim().is_empty() => {}
+        _ => return Err("modulemd data.summary is missing or not a string".into()),
+    }
+    optional_string(data, "description", "data.description")?;
+    if let Some(license) = data.get(Value::from("license")).and_then(Value::as_mapping) {
+        optional_string_list(license, "module", "data.license.module")?;
+        optional_string_list(license, "content", "data.license.content")?;
+    }
+    if let Some(profiles) = data.get(Value::from("profiles")) {
+        let profiles = profiles
+            .as_mapping()
+            .ok_or("modulemd data.profiles is not a mapping")?;
+        for (name, profile) in profiles {
+            let name = name.as_str().unwrap_or_default();
+            let profile = profile
+                .as_mapping()
+                .ok_or_else(|| format!("modulemd data.profiles.{name} is not a mapping"))?;
+            optional_string(profile, "description", "data.profiles description")?;
+            optional_string_list(profile, "rpms", "data.profiles rpms")?;
+        }
+    }
+    for section in ["api", "filter"] {
+        if let Some(value) = data.get(Value::from(section)) {
+            let mapping = value
+                .as_mapping()
+                .ok_or_else(|| format!("modulemd data.{section} is not a mapping"))?;
+            optional_string_list(mapping, "rpms", &format!("data.{section}.rpms"))?;
+        }
+    }
+    if let Some(buildopts) = data.get(Value::from("buildopts")) {
+        let buildopts = buildopts
+            .as_mapping()
+            .ok_or("modulemd data.buildopts is not a mapping")?;
+        optional_string_list(buildopts, "arches", "data.buildopts.arches")?;
+        if let Some(rpms) = buildopts.get(Value::from("rpms")) {
+            let rpms = rpms
+                .as_mapping()
+                .ok_or("modulemd data.buildopts.rpms is not a mapping")?;
+            optional_string(rpms, "macros", "data.buildopts.rpms.macros")?;
+            optional_string_list(rpms, "whitelist", "data.buildopts.rpms.whitelist")?;
+        }
+    }
+    if let Some(levels) = data.get(Value::from("servicelevels")) {
+        let levels = levels
+            .as_mapping()
+            .ok_or("modulemd data.servicelevels is not a mapping")?;
+        for (name, level) in levels {
+            let name = name.as_str().unwrap_or_default();
+            let level = level
+                .as_mapping()
+                .ok_or_else(|| format!("modulemd data.servicelevels.{name} is not a mapping"))?;
+            optional_string(level, "eol", "data.servicelevels eol")?;
+        }
+    }
+    if let Some(references) = data.get(Value::from("references")) {
+        let references = references
+            .as_mapping()
+            .ok_or("modulemd data.references is not a mapping")?;
+        for (name, value) in references {
+            if value.as_str().is_none() {
+                let name = name.as_str().unwrap_or_default();
+                return Err(format!("modulemd data.references.{name} is not a string"));
+            }
+        }
+    }
+    if let Some(xmd) = data.get(Value::from("xmd"))
+        && !xmd.is_mapping()
+    {
+        return Err("modulemd data.xmd is not a mapping".into());
+    }
+    if let Some(dependencies) = data
+        .get(Value::from("dependencies"))
+        .and_then(Value::as_sequence)
+    {
+        for dependency in dependencies {
+            let Some(dependency) = dependency.as_mapping() else {
+                continue;
+            };
+            for key in ["requires", "buildrequires"] {
+                if let Some(mapping) = dependency.get(Value::from(key)).and_then(Value::as_mapping)
+                {
+                    for (name, streams) in mapping {
+                        let name = name.as_str().unwrap_or_default();
+                        validate_identity(
+                            Some(&Value::from(name)),
+                            &format!("data.dependencies {key} name"),
+                        )?;
+                        // An empty stream list is the stock
+                        // `name:` conversion, kept as stock
+                        // renders it; entries are identities.
+                        let streams = streams.as_sequence().ok_or_else(|| {
+                            format!("modulemd data.dependencies {key} streams is not a sequence")
+                        })?;
+                        for stream in streams {
+                            validate_identity(
+                                Some(stream),
+                                &format!("data.dependencies {key} stream"),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(components) = data
+        .get(Value::from("components"))
+        .and_then(Value::as_mapping)
+    {
+        for section in ["rpms", "modules"] {
+            let Some(entries) = components
+                .get(Value::from(section))
+                .and_then(Value::as_mapping)
+            else {
+                continue;
+            };
+            for (name, entry) in entries {
+                let Some(entry) = entry.as_mapping() else {
+                    continue;
+                };
+                let name = name.as_str().unwrap_or_default();
+                for key in ["rationale", "repository", "cache", "ref", "name"] {
+                    optional_string(
+                        entry,
+                        key,
+                        &format!("data.components.{section}.{name}.{key}"),
+                    )?;
+                }
+                for key in ["arches", "multilib", "buildafter"] {
+                    optional_string_list(
+                        entry,
+                        key,
+                        &format!("data.components.{section}.{name}.{key}"),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A modulemd-defaults v1 document: the module it defaults
+/// for, and plausible stream/profile shapes when present.
+fn validate_defaults(data: &Mapping) -> Result<(), String> {
+    validate_identity(data.get(Value::from("module")), "defaults data.module")?;
+    if data.get(Value::from("stream")).is_some() {
+        validate_identity(data.get(Value::from("stream")), "defaults data.stream")?;
+    }
+    if let Some(profiles) = data.get(Value::from("profiles")) {
+        let profiles = profiles
+            .as_mapping()
+            .ok_or("modulemd defaults data.profiles is not a mapping")?;
+        for (stream, names) in profiles {
+            let stream = stream.as_str().unwrap_or_default();
+            validate_identity(Some(&Value::from(stream)), "defaults data.profiles stream")?;
+            string_list(names, "defaults data.profiles")?;
+        }
+    }
+    if let Some(intents) = data.get(Value::from("intents")) {
+        let intents = intents
+            .as_mapping()
+            .ok_or("modulemd defaults data.intents is not a mapping")?;
+        for (name, intent) in intents {
+            let name = name.as_str().unwrap_or_default();
+            let intent = intent
+                .as_mapping()
+                .ok_or_else(|| format!("modulemd defaults data.intents.{name} is not a mapping"))?;
+            if intent.get(Value::from("stream")).is_some() {
+                validate_identity(
+                    intent.get(Value::from("stream")),
+                    "defaults data.intents stream",
+                )?;
+            }
+            if let Some(profiles) = intent.get(Value::from("profiles")) {
+                let profiles = profiles
+                    .as_mapping()
+                    .ok_or("modulemd defaults data.intents profiles is not a mapping")?;
+                for names in profiles.values() {
+                    string_list(names, "defaults data.intents profiles")?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A document version as stock compares it numerically:
@@ -1477,6 +1799,176 @@ data:
         ] {
             let error = render_template(text, "demo", None).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
+        }
+    }
+
+    #[test]
+    fn template_refuses_exotic_stream_identity() {
+        // Stock writemodulemd stamps every shape below
+        // verbatim (probed on noisynator stock obs-build):
+        // a missing name/stream/version, a stream carrying
+        // a space, slash, or colon, an overlong or
+        // punctuated context, and an unknown arch all exit
+        // 0. The stamped document is the module stream
+        // identity (NSVCA) repository metadata selects on,
+        // so an identity that cannot name a stream refuses
+        // by field instead of publishing a broken module:
+        // deliberate fail-closed divergence from stock.
+        for (text, needle) in [
+            (SIDECAR.replace("  name: demo\n", ""), "data.name"),
+            (SIDECAR.replace("name: demo", "name: 'de mo'"), "data.name"),
+            (
+                SIDECAR.replace("name: demo", "name: 'demo:stable'"),
+                "data.name",
+            ),
+            (SIDECAR.replace("  stream: stable\n", ""), "data.stream"),
+            (
+                SIDECAR.replace("stream: stable", "stream: 'sta ble/x'"),
+                "data.stream",
+            ),
+            (
+                SIDECAR.replace("stream: stable", "stream: 'a:b'"),
+                "data.stream",
+            ),
+            (
+                SIDECAR.replace("  version: 20260101000000\n", ""),
+                "data.version",
+            ),
+            (
+                SIDECAR.replace("version: 20260101000000", "version: -1"),
+                "data.version",
+            ),
+            (
+                SIDECAR.replace("version: 20260101000000", "version: 1.5"),
+                "data.version",
+            ),
+            (SIDECAR.replace("  context: abc123\n", ""), "data.context"),
+            (
+                SIDECAR.replace("context: abc123", "context: 'a b-c!'"),
+                "data.context",
+            ),
+            (
+                SIDECAR.replace("context: abc123", "context: abcdefghijklmn"),
+                "data.context",
+            ),
+            (SIDECAR.replace("  arch: x86_64\n", ""), "data.arch"),
+            (
+                SIDECAR.replace("arch: x86_64", "arch: 'x86 64'"),
+                "data.arch",
+            ),
+            (
+                SIDECAR.replace("  summary: Demo module\n", ""),
+                "data.summary",
+            ),
+            (
+                SIDECAR.replace("summary: Demo module", "summary: [Demo]"),
+                "data.summary",
+            ),
+        ] {
+            let error = render_template(&text, "demo", None).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
+        // The stream arch is judged plausible, not equal
+        // to the request arch: a baselibs or cross build
+        // request arch is not necessarily the stream arch,
+        // and stock states no equality to enforce.
+        assert!(render_template(SIDECAR, "demo", None).is_ok());
+        // A numeric stream spelling stock quotes is the
+        // same stream, not an exotic shape.
+        let text = SIDECAR.replace("stream: stable", "stream: 5.6");
+        let template = render_template(&text, "demo", None).unwrap();
+        assert!(template.contains("stream: \"5.6\""), "{template}");
+    }
+
+    #[test]
+    fn template_refuses_exotic_stream_sections() {
+        // Stock stamps each structural section below in
+        // whatever shape it arrives (probed); a section
+        // that is not the modulemd v2 shape cannot be
+        // consumed as module metadata, so it refuses by
+        // section instead of being carried into the
+        // published document.
+        for (insert, needle) in [
+            ("  profiles: [default]\n", "data.profiles"),
+            (
+                "  profiles:\n    default:\n      rpms: demo\n",
+                "data.profiles",
+            ),
+            ("  api: [demo]\n", "data.api"),
+            ("  api:\n    rpms: demo\n", "data.api"),
+            ("  filter:\n    rpms: [42]\n", "data.filter"),
+            ("  buildopts: [x]\n", "data.buildopts"),
+            (
+                "  buildopts:\n    rpms:\n      macros:\n        _foo: bar\n",
+                "data.buildopts",
+            ),
+            ("  buildopts:\n    arches: x86_64\n", "data.buildopts"),
+            ("  servicelevels: [rawhide]\n", "data.servicelevels"),
+            ("  references: [x]\n", "data.references"),
+            ("  xmd: hello\n", "data.xmd"),
+            ("  description: [Demo]\n", "data.description"),
+        ] {
+            let text = SIDECAR.replace("  components:", &format!("{insert}  components:"));
+            let error = render_template(&text, "demo", None).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
+        for (text, needle) in [
+            (
+                SIDECAR.replace("module:\n      - MIT", "module: MIT"),
+                "data.license",
+            ),
+            (
+                SIDECAR.replace(
+                    "        rationale: The demo package",
+                    "        rationale: [demo]",
+                ),
+                "components.rpms",
+            ),
+            (
+                SIDECAR.replace(
+                    "        rationale: The demo package",
+                    "        arches: x86_64",
+                ),
+                "components.rpms",
+            ),
+        ] {
+            let error = render_template(&text, "demo", None).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
+        // A defaults document without its module, or with
+        // an exotic stream/profile shape, refuses by field.
+        for (defaults, needle) in [
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  stream: stable\n",
+                "defaults data.module",
+            ),
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: 'a:b'\n",
+                "defaults data.stream",
+            ),
+            (
+                "document: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  profiles:\n    stable: default\n",
+                "defaults data.profiles",
+            ),
+        ] {
+            let text = format!("{SIDECAR}---\n{defaults}");
+            let error = render_template(&text, "demo", None).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
+    }
+
+    #[test]
+    fn template_keeps_plausible_stream_sections() {
+        // The plausible modulemd v2 section shapes render
+        // as before: profiles, api, filter, buildopts,
+        // servicelevels, references, and xmd mappings.
+        let text = SIDECAR.replace(
+            "  components:",
+            "  profiles:\n    default:\n      description: Default profile\n      rpms: [demo]\n  api:\n    rpms: [demo]\n  filter:\n    rpms: [demo-debug]\n  buildopts:\n    rpms:\n      whitelist: [demo]\n    arches: [x86_64]\n  servicelevels:\n    rawhide:\n      eol: '2027-01-01'\n  references:\n    documentation: https://example.invalid/demo\n  xmd:\n    obs: demo\n  components:",
+        );
+        let template = render_template(&text, "demo", None).unwrap();
+        for needle in ["profiles:", "api:", "filter:", "servicelevels:", "xmd:"] {
+            assert!(template.contains(needle), "{template} lacks {needle}");
         }
     }
 

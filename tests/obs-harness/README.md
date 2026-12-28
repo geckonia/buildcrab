@@ -254,7 +254,8 @@ second under a perturbed outer environment (timezone,
 locale, `TMPDIR`, umask, junk environment, `HOME`, CPU
 affinity pinned with `taskset` so the CPU count differs,
 worker build-root path, statedir/build symlink creation
-order, later wall time), and requires a byte-identical
+order, worker hostname, later wall time), and requires
+a byte-identical
 artifact manifest
 per package with zero normalization (`repro-gate.py`;
 run records are presence-checked, never hashed, and an
@@ -273,10 +274,11 @@ same declaration (rpm only) shrinks the comparator
 buildhost/buildtime and payload-mtime waivers to exact
 profile values; without it the waivers stay. A clean gate
 run is evidence toward a reproducibility claim, not the
-claim itself: hostname and uid/gid are not perturbed by
-this harness and stay unproven by it (hostname derives
-the worker registration id; uid/gid is the image build
-user), and directory order is perturbed only as the
+claim itself: uid/gid is not perturbed by this harness
+and stays unproven by it (it is the image build user),
+the worker id is held stable across arms so the perturbed
+hostname leaves no stale registration, and directory
+order is perturbed only as the
 worker statedir/build listing order, not payload
 directory order inside the build root.
 

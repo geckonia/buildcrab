@@ -234,7 +234,7 @@ setup_build_dir() {
 }
 
 mkdir -p "$build_root" /var/cache/obs/worker/cache
-echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted}"
+echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted} hostname=$HOSTNAME"
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"
@@ -334,11 +334,20 @@ if [ "$FIXTURE_ARCH" = aarch64 ]; then
 fi
 
 chown -R obsrun:obsrun /srv/obs/run/
+# The worker id is stable across repro arms: the hostname
+# is a perturbed dimension there, and a hostname-derived
+# id would leave the baseline worker registered stale.
+# Outside repro mode REPRO_HOSTNAME is empty and the id
+# keeps its hostname-derived shape.
+worker_id="$HOSTNAME:1"
+if [ -n "${REPRO_HOSTNAME:-}" ]; then
+    worker_id="repro-worker:1"
+fi
 worker_cmd=(/obs/src/backend/bs_worker --hardstatus
     "${worker_arch_args[@]}"
     --root "$build_root"
     --statedir "$statedir" \
-    --id "$HOSTNAME:1" \
+    --id "$worker_id" \
     --reposerver http://backend:5252 \
     --hostlabel OBS_WORKER_SECURITY_LEVEL_ \
     --jobs 1 \

@@ -16,7 +16,7 @@ writes per arm in repro mode:
                "locale": ..., "tmpdir": ..., "umask": ...,
                "junk_env": ..., "home": ...,
                "cpu_affinity": ..., "build_path": ...,
-               "dir_order": ...}}
+               "dir_order": ..., "hostname": ...}}
 
 The gate builds one canonical manifest per snapshot --
 package, backend, epoch, profile, result, and every
@@ -34,12 +34,14 @@ epoch, profile, result) and every modelled outer dimension
 must actually differ between the arms, wall time strictly
 later on the rerun: an unperturbed rerun proves nothing
 and refuses instead of passing. Dimensions this harness
-cannot perturb (hostname, uid/gid) are not claimed by
-this gate; HOME, CPU affinity (the pinned CPU count must
-differ, not only which CPUs), the worker build-root path,
-and the statedir/build symlink creation order (readdir
-order of that directory) are perturbed and judged like
-the other dimensions. Directory order is claimed only
+cannot perturb (uid/gid) are not claimed by this gate;
+HOME, CPU affinity (the pinned CPU count must differ, not
+only which CPUs), the worker build-root path, the
+statedir/build symlink creation order (readdir order of
+that directory), and the worker hostname (the worker id
+is held stable across arms, so no stale registration
+remains) are perturbed and judged like the other
+dimensions. Directory order is claimed only
 for that worker directory listing, not for payload
 directory order inside the build root. The
 matched-profile comparator judges buildhost/buildtime/
@@ -85,6 +87,7 @@ OUTER_DIMENSIONS = (
     "cpu_affinity",
     "build_path",
     "dir_order",
+    "hostname",
 )
 # One modelled epoch window with the comparator and
 # run-harness: a declared epoch or wall time outside
@@ -215,6 +218,14 @@ def _declared(snapshot, label, problems):
         problems.append(
             f"{label} repro outer cpu_affinity is not a CPU "
             f"list: {outer['cpu_affinity']!r}"
+        )
+        return None
+    if not re.fullmatch(
+        r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", outer["hostname"]
+    ):
+        problems.append(
+            f"{label} repro outer hostname is not a modelled "
+            f"hostname: {outer['hostname']!r}"
         )
         return None
     if outer["dir_order"] not in ("sorted", "reverse"):

@@ -18,7 +18,7 @@ use buildcrab_core::backend::BackendError;
 use opensuse_spec_model::prjconf::{
     ConditionError, ConditionalKind, PrjconfLine, PrjconfMacros, classify_line,
 };
-use opensuse_spec_model::spec::is_rpm_whitespace;
+use opensuse_spec_model::spec::{is_macro_name, is_rpm_whitespace};
 
 use crate::rpm::config::{MacroSet, RpmConfig};
 
@@ -151,15 +151,25 @@ fn check_no_argument(name: &str, rest: &str, line_number: usize) -> Result<(), B
 /// evaluation: the standard macros `read_config` seeds, overlaid
 /// with the macros defined so far. A macro defined without a
 /// modelled single-line value (a continued definition) is
-/// unknown, never read as undefined.
+/// unknown, never read as undefined. A final `%undefine` /
+/// `%undef` forgets the name even when only the standard
+/// seeding defined it. Arch-blind, `_target_cpu` is unknown:
+/// seeding it empty would silently select `%if` branches
+/// keyed on it.
 fn condition_macros(macros: &MacroSet, arch: &str) -> PrjconfMacros {
     let mut table = PrjconfMacros::with_std_macros(arch);
+    if arch.is_empty() {
+        table.mark_unknown("_target_cpu");
+    }
     for (name, _) in macros.definitions() {
         match macros.get(&name) {
             Some(value) => table.define(&name, value),
             None if macros.is_defined(&name) => table.mark_unknown(&name),
             None => table.forget(&name),
         }
+    }
+    for name in macros.undefines() {
+        table.forget(&name);
     }
     table
 }
@@ -177,8 +187,8 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
 /// `%if`/`%elif`/`%else`/`%endif`, the arch forms
 /// (`%ifarch`/`%ifnarch`/`%elifarch`), and the OS forms
 /// (`%ifos`/`%ifnos`/`%elifos`, selecting on Linux) select
-/// the active directives and macro blocks, evaluating only
-/// the quoted-comparison shape prjconf carries. Every
+/// the active directives and macro blocks, evaluating
+/// conditions with the shared prjconf grammar. Every
 /// conditional directive is recognised in every branch, so
 /// an unmodelled form refuses instead of guessing which
 /// branch the solver took or dropping the selected one.
@@ -294,13 +304,32 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             }
             continue;
         }
-        if matches!(classified, PrjconfLine::PercentLine { .. }) {
+        if let PrjconfLine::PercentLine { word, argument } = classified {
             if !active {
                 continue;
             }
             // %define/%global/%undefine outside a Macros block
-            // are macro environment, in order.
-            let macros = MacroSet::parse_rpmmacros(line).map_err(|error| {
+            // are macro environment, in order. The prjconf
+            // spelling `%undef name` is the same undefine;
+            // macro-file parsing would read it as a definition
+            // of a macro named `undef`, so translate it first.
+            let line = if word == "undef" {
+                let mut parts = argument.splitn(2, is_rpm_whitespace);
+                let name = parts.next().unwrap_or_default();
+                let rest = parts
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(is_rpm_whitespace);
+                if !is_macro_name(name) || !(rest.is_empty() || rest.starts_with('#')) {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: %undef needs one macro name"
+                    )));
+                }
+                format!("%undefine {name}")
+            } else {
+                line.to_owned()
+            };
+            let macros = MacroSet::parse_rpmmacros(&line).map_err(|error| {
                 BackendError::InvalidRecipe(format!("buildconfig line {line_number}: {error}"))
             })?;
             config.macros.merge(&macros);
@@ -992,6 +1021,34 @@ RegistryURL: https://registry.opensuse.org\n\
             parse_buildconfig_for_arch(live, "x86_64").unwrap().prefer,
             ["a", "b"]
         );
+    }
+
+    #[test]
+    fn undefines_forget_standard_and_defined_macros() {
+        // A final undefine removes the name from condition
+        // evaluation even when only the standard seeding
+        // defined it; the condition then refuses instead of
+        // selecting on the seeded value.
+        for text in [
+            "%undefine _target_cpu\n%if \"%{_target_cpu}\" == \"x86_64\"\nPrefer: a\n%endif\n",
+            "Macros:\n%undefine _target_cpu\n:Macros\n%if \"%{_target_cpu}\" == \"x86_64\"\nPrefer: a\n%endif\n",
+            "%define _project x\n%undef _project\n%if \"%{_project}\" == \"x\"\nPrefer: a\n%endif\n",
+        ] {
+            assert!(
+                parse_buildconfig_for_arch(text, "x86_64").is_err(),
+                "{text:?}"
+            );
+        }
+        assert!(
+            parse_buildconfig_for_arch(
+                "%undefine ix86\n%ifarch %ix86\nPrefer: a\n%endif\n",
+                "i686"
+            )
+            .is_err()
+        );
+        // Arch-blind, _target_cpu is unknown, never seeded
+        // empty to select a branch keyed on it.
+        assert!(parse_buildconfig("%if \"%{_target_cpu}\" == \"\"\nPrefer: a\n%endif\n").is_err());
     }
 
     #[test]

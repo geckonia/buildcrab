@@ -3,8 +3,8 @@
 //! header digests.
 //!
 //! Narrow core: the spec-like `_preinstallimage` recipe
-//! carrying `Name:`, `BuildRequires:`, and
-//! `#!BuildIgnore:` lines, parsed as stock `Build::Rpm`
+//! carrying an optional `Name:` beside `BuildRequires:`
+//! and `#!BuildIgnore:` lines, parsed as stock `Build::Rpm`
 //! parses them: the keyword is case-insensitive, the
 //! dependency list splits on commas and whitespace, and
 //! the `BuildPrereq:`/`#!BuildRequires:` aliases add
@@ -12,7 +12,14 @@
 //! `#!BuildConflicts:` drop them like `#!BuildIgnore:`.
 //! Stock anchors the keyword at the line start, so an
 //! indented tag or directive line carries nothing. A
-//! version constraint declares as the dependency's
+//! recipe with no `Name:` (the Factory
+//! `preinstallimage-base`/`preinstallimage-minimal`
+//! shape) declares with the request package as its
+//! identity, as stock builds it under the OBS package
+//! name; a nameless recipe whose request carries no
+//! package identity refuses instead of declaring an
+//! unnamed build. A version constraint declares as
+//! the dependency's
 //! opaque constraint (stock `=>`/`=<` spellings
 //! normalised as stock normalises them) and a rich
 //! dependency declares verbatim, as the rpm backend
@@ -500,7 +507,10 @@ fn unknown_directive(tag: &str) -> BackendError {
     }
 }
 
-fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
+fn parse_preinstallimage(
+    text: &str,
+    request_package: Option<&str>,
+) -> Result<PreinstallRecipe, BackendError> {
     let mut name = None;
     let mut requires: Vec<Dependency> = Vec::new();
     let mut drops: Vec<Dependency> = Vec::new();
@@ -579,9 +589,24 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
             }
         }
     }
-    let name = name.ok_or_else(|| {
-        BackendError::InvalidRecipe("preinstallimage recipe carries no Name:".into())
-    })?;
+    // Stock builds a nameless recipe under the OBS
+    // package name, so the request package supplies the
+    // identity the recipe omits. With neither, there is
+    // no identity to declare and the recipe refuses.
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let package = request_package.ok_or_else(|| {
+                BackendError::InvalidRecipe(
+                    "preinstallimage recipe carries no Name: and the request \
+                     carries no package identity; refusing"
+                        .into(),
+                )
+            })?;
+            validate_bare_name("preinstallimage Name", package)?;
+            package.to_owned()
+        }
+    };
     // BuildIgnore drops the named package from the
     // declared set, as the scheduler ignores it despite
     // existing dependencies; a constrained declaration of
@@ -730,7 +755,7 @@ impl RecipeBackend for PreinstallImageBackend {
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;
-        let recipe = parse_preinstallimage(&read_recipe(request)?)?;
+        let recipe = parse_preinstallimage(&read_recipe(request)?, request.metadata().package())?;
         Ok(declaration(request, &recipe))
     }
 
@@ -746,7 +771,7 @@ impl RecipeBackend for PreinstallImageBackend {
         self.validate_init(request)?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;
-        let recipe = parse_preinstallimage(&read_recipe(request)?)?;
+        let recipe = parse_preinstallimage(&read_recipe(request)?, request.metadata().package())?;
         let _ = &recipe.name;
         let other = request.root_layout().other().to_owned();
         let info = other.join("preinstallimage.info");
@@ -994,6 +1019,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nameless_recipe_declares_with_request_package_identity() {
+        // The Factory preinstallimage-base/minimal recipes
+        // carry no Name: line; stock builds them as-is with
+        // the OBS package name supplying the identity. The
+        // modelled core accepts the same shape when the
+        // request carries that package identity, and the
+        // declaration and plan match the named shape.
+        let text = "BuildRequires: bash coreutils\n#!BuildIgnore: coreutils\n";
+        let (_dir, request) = request_with_deps(text, vec![dep("bash", Some(BASH_MD5))]);
+        let request = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_package("preinstallimage-base")
+                .unwrap(),
+        );
+        let backend = PreinstallImageBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        let deps: Vec<&str> = declared
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert_eq!(deps, ["bash"]);
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 3);
+        // An indented Name: is not a keyword to stock, so
+        // it is the nameless shape and likewise takes the
+        // request package identity.
+        let (_dir, request) = request_with("  Name: base\nBuildRequires: bash\n");
+        let request = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_package("preinstallimage-minimal")
+                .unwrap(),
+        );
+        assert_eq!(backend.declare(&request).unwrap().dependencies.len(), 1);
+    }
+
     fn declared_deps(text: &str) -> Vec<String> {
         let (_dir, request) = request_with(text);
         PreinstallImageBackend::new()
@@ -1154,7 +1218,18 @@ mod tests {
                 RECIPE.replace("bash coreutils", "bash >= user:secret"),
                 "constraint",
             ),
+            // A nameless recipe with no request package
+            // identity refuses: neither the recipe nor the
+            // request names the package stock would build.
             (RECIPE.replace("Name: base\n", ""), "Name"),
+            // Nameless does not widen the modelled surface:
+            // a conditional or an unmodelled directive in a
+            // nameless recipe still refuses by name.
+            ("%if 1\nBuildRequires: bash\n%endif\n".into(), "conditional"),
+            (
+                "BuildRequires: bash\n#!AlsoNative: gcc\n".into(),
+                "AlsoNative",
+            ),
             // Unknown #! directives refuse by name: stock
             // acts on AlsoNative/OnlyNative native lists,
             // BuildConstraint/BuildTarget dispatch,
@@ -1195,7 +1270,9 @@ mod tests {
                 "bare name",
             ),
             // An indented Name is not a keyword to stock,
-            // while an indented conditional still is one.
+            // so without a request package identity the
+            // recipe is nameless and refuses, while an
+            // indented conditional still is one.
             ("  Name: base\nBuildRequires: bash\n".into(), "Name"),
             (format!("  %if 1\n{RECIPE}%endif\n"), "conditional"),
         ] {

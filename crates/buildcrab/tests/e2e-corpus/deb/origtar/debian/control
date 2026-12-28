@@ -1,4 +1,4 @@
-Source: buildcrab-e2e-hello
+Source: buildcrab-e2e-origtar
 Section: misc
 Priority: optional
 Maintainer: Buildcrab E2E <e2e@example.invalid>
@@ -6,7 +6,7 @@ Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 
-Package: buildcrab-e2e-hello
+Package: buildcrab-e2e-origtar
 Architecture: all
 Description: Live e2e corpus package
  Minimal real package for the live e2e corpus: one payload file,

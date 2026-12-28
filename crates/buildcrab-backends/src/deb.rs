@@ -5381,12 +5381,13 @@ impl RecipeBackend for DebBackend {
         }
         // The claimed entry's evidence covers the plain
         // control/native shapes, the control-form
-        // debian.control/debian.changelog overlay (proven
-        // by the local dual-run route, as the flat OBS
-        // corpus upload cannot carry a source tree), and
-        // the full-tier corpus shapes: quilt (component
-        // orig included), 1.0, clearsigned, build.script,
-        // and debtransform (diff, quilt,
+        // debian.control/debian.changelog overlay and the
+        // control-form build.origtar gzip export (both
+        // proven by the local dual-run route, as the flat
+        // OBS corpus upload cannot carry a source tree),
+        // and the full-tier corpus shapes: quilt
+        // (component orig included), 1.0, clearsigned,
+        // build.script, and debtransform (diff, quilt,
         // debian-in-archive, and zstd debian archive
         // forms). Engine claim matching judges the tuple
         // only, so every other modelled shape is enforced
@@ -5395,8 +5396,9 @@ impl RecipeBackend for DebBackend {
         // claimed tuple in the 3.0 (git) source format, or
         // carrying an include-binaries source rebuild, a
         // debian.obscpio overlay, a release stamp, a
-        // build.origtar export, or baselibs generation,
-        // refuses by name instead of executing unproven.
+        // build.origtar pristine-tar delta, or baselibs
+        // generation, refuses by name instead of executing
+        // unproven.
         // The shapes are judged by the same declaration
         // planning uses, so a baselibs config generating
         // nothing is the proven no-op it plans as, and the
@@ -5407,8 +5409,8 @@ impl RecipeBackend for DebBackend {
             match recipe_form(request)? {
                 RecipeForm::Control => {
                     let (_declaration, _overlays, origtar, baselibs) = declare_control(request)?;
-                    if !origtar.is_empty() {
-                        shapes.push("build.origtar export".into());
+                    if origtar.iter().any(|entry| entry.delta.is_some()) {
+                        shapes.push("build.origtar pristine-tar delta".into());
                     }
                     if !baselibs.is_empty() {
                         shapes.push("baselibs generation".into());
@@ -5438,7 +5440,7 @@ impl RecipeBackend for DebBackend {
                 return Err(unproven_claimed_shape(
                     "deb",
                     request,
-                    "the plain control/native, control-form overlay, and full-tier corpus shapes",
+                    "the plain control/native, control-form overlay, control-form build.origtar gzip export, and full-tier corpus shapes",
                     &shapes,
                 ));
             }
@@ -5478,29 +5480,32 @@ impl RecipeBackend for DebBackend {
     fn claimed(&self) -> &'static [Claimed] {
         // Claimed entry: deb on Debian 13 x86_64, proven by
         // the full dual-run corpus against stock obs-build,
-        // plus the local overlay dual-run for the
-        // control-form shape the flat OBS corpus upload
-        // cannot carry (a source tree with a
-        // debian.control/debian.changelog overlay; stock
-        // builds it from a scmsync tree). The evidence
-        // tuple is the entry tuple; a corpus difference or
-        // contract change unclaims it until re-proven. The
-        // evidence scope is the plain control/native
-        // shapes, the control-form overlay, and the
-        // full-tier corpus shapes named in the package
-        // list: quilt (component orig included), 1.0,
-        // clearsigned, build.script, and debtransform
-        // (diff, quilt, debian-in-archive, and zstd debian
-        // archive forms). The 3.0 (git) source format,
+        // plus the local overlay and origtar dual-runs for
+        // the control-form shapes the flat OBS corpus
+        // upload cannot carry (a source tree with a
+        // debian.control/debian.changelog overlay or a
+        // build.origtar directory; stock builds both from
+        // a scmsync tree). The evidence tuple is the entry
+        // tuple; a corpus difference or contract change
+        // unclaims it until re-proven. The evidence scope
+        // is the plain control/native shapes, the
+        // control-form overlay, the control-form
+        // build.origtar gzip export, and the full-tier
+        // corpus shapes named in the package list: quilt
+        // (component orig included), 1.0, clearsigned,
+        // build.script, and debtransform (diff, quilt,
+        // debian-in-archive, and zstd debian archive
+        // forms). The 3.0 (git) source format,
         // include-binaries, the debian.obscpio overlay, the
-        // release stamp, the build.origtar export, and
-        // baselibs generation are a scope limitation of
-        // this claim, not a comparator normalization, so
-        // they stay out of `waived_differences` and refuse
-        // on the claimed tuple at init until a clean
-        // dual-run covers them.
+        // release stamp, the build.origtar pristine-tar
+        // delta form, and baselibs generation are a scope
+        // limitation of this claim, not a comparator
+        // normalization, so they stay out of
+        // `waived_differences` and refuse on the claimed
+        // tuple at init until a clean dual-run covers
+        // them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay",
+            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -5518,6 +5523,7 @@ impl RecipeBackend for DebBackend {
                 "buildcrab-failing",
                 "buildcrab-unresolvable",
                 "buildcrab-e2e-overlay",
+                "buildcrab-e2e-origtar",
             ],
             date: "2026-12-28",
             contract_version: 1,
@@ -5536,6 +5542,7 @@ impl RecipeBackend for DebBackend {
                 "build log text beyond canonical stage markers",
                 "payload mtimes and linked source artifact mtimes stock preserves",
                 "deb Installed-Size and control-meta length and digest",
+                "build.origtar export gzip header timestamp, exported tar payload compared",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -8939,8 +8946,9 @@ mod tests {
     #[test]
     fn claimed_tuple_refuses_unproven_shapes() {
         // The claimed entry's evidence covers the plain
-        // control/native shapes, the control-form overlay,
-        // and the full-tier corpus shapes (quilt, 1.0,
+        // control/native shapes, the control-form overlay
+        // and build.origtar gzip export, and the full-tier
+        // corpus shapes (quilt, 1.0,
         // clearsigned, build.script, debtransform): every
         // other modelled shape
         // matching the claimed tuple refuses at init naming
@@ -9084,12 +9092,43 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
 
-        // The control-form build.origtar export refuses.
+        // The control-form build.origtar gzip export is
+        // claim evidence: the local dual-run proof covers
+        // the shape stock builds from a source tree, which
+        // the flat OBS corpus upload cannot carry. The
+        // declared input is exactly the exported tarball.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         std::fs::create_dir(dir.join("build.origtar")).unwrap();
         std::fs::write(dir.join("build.origtar/hello_1.0.orig.tar"), "tar").unwrap();
-        assert_refuses(&request, "build.origtar");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        let declaration = backend.declare(&request).unwrap();
+        let inputs: Vec<&str> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(inputs, ["recipe", "origtar:hello_1.0.orig.tar"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The pristine-tar delta form recreates through a
+        // different tool than the gzip export the dual-run
+        // covers, so it stays refusing on the claimed tuple
+        // naming the delta shape.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::create_dir(dir.join("build.origtar")).unwrap();
+        std::fs::write(dir.join("build.origtar/hello_1.0.orig.tar"), "tar").unwrap();
+        std::fs::write(
+            dir.join("build.origtar/hello_1.0.orig.tar.gz.delta"),
+            "delta",
+        )
+        .unwrap();
+        // A gzip-only tarball beside the delta form does
+        // not widen the claim: the mixed directory refuses
+        // as a whole.
+        std::fs::write(dir.join("build.origtar/data_1.0.tar"), "tar").unwrap();
+        assert_refuses(&request, "build.origtar pristine-tar delta");
         let _ = std::fs::remove_dir_all(dir);
 
         // A control-form build.script already refuses in

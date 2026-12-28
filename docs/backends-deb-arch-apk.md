@@ -497,25 +497,33 @@ config, and debtransform diff, quilt,
 debian-in-archive, and zstd debian archive forms)
 compared clean against stock obs-build on a local
 stack, and those shapes are claim evidence. The
-control-form overlay is claim evidence by the local
-dual-run route (`scripts/deb-overlay-dualrun.sh`):
-OBS package sources upload as flat files (a nested
-`debian/control` upload has no route), so no
-control-form package dual-runs in the corpus, and
-the stock arm instead runs the stock control-form
-prepare and build over the same source tree the
-engine arm builds on the claimed tuple, comparing
-artifact names, `.deb` identity fields and payload,
-`.dsc` identity, the source tarball payload listing,
-and `.changes`/`.buildinfo` Source/Version identity;
-build-date-bearing checksums and Installed-Size are
-waived differences. The fixture is the
-`debian/control` spelling carrying both overlays; the
-`debian.control` spelling and each single-overlay
-subset are asserted directly at the
+control-form overlay and the control-form
+`build.origtar` gzip export are claim evidence by the
+local dual-run route (`scripts/deb-overlay-dualrun.sh`,
+`scripts/deb-origtar-dualrun.sh`): OBS package sources
+upload as flat files (a nested `debian/control` upload
+has no route, and neither does a `build.origtar`
+directory), so no control-form package dual-runs in
+the corpus, and the stock arm instead runs the stock
+control-form prepare and build over the same source
+tree the engine arm builds on the claimed tuple,
+comparing artifact names, `.deb` identity fields and
+payload, `.dsc` identity, the source tarball payload
+listing, and `.changes`/`.buildinfo` Source/Version
+identity; build-date-bearing checksums and
+Installed-Size are waived differences. The overlay
+fixture is the `debian/control` spelling carrying both
+overlays; the `debian.control` spelling and each
+single-overlay subset are asserted directly at the
 declare/validate/plan level in unit tests, not
-dual-run. The `build.origtar` export stays
-fixture-proven and refuses on the claimed tuple.
+dual-run. The origtar fixture is the gzip form, and
+the comparison also covers the exported tarball's
+listing and decompressed payload bytes (the gzip header
+timestamp is a waived difference: stock stamps
+wall-clock time, the engine exports with `gzip -n`);
+the pristine-tar delta form recreates through a
+different tool, is asserted at the same unit level,
+and still refuses on the claimed tuple.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

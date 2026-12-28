@@ -325,9 +325,12 @@ Target supported set (not yet supported):
   (`--container-oci-archive` beside a non-gzip
   compression, as stock switches it); a
   requested format with no dist/configdir refuses
-  by name, a generation failure fails the build,
-  and an empty result is removed with the artifact
-  optional, as stock. Generation runs in the
+  by name and a generation failure fails the build,
+  as stock. Stock removes an empty result and
+  succeeds, shipping no SBOM for a requested
+  format; that fail-open shape diverges fail-closed
+  here: an empty result fails the step naming the
+  format and the artifact is required. Generation runs in the
   prepared root where every plan step runs; stock
   runs host-side, so the tool and the named dist
   config must be present in the root and host-side

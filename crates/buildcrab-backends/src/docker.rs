@@ -61,9 +61,13 @@
 //! request refuses by name instead of generating
 //! against a guessed config, and a config with no
 //! requested format refuses instead of dropping. As
-//! stock, a generation failure fails the build and an
-//! empty result is removed, the artifact optional even
-//! when requested. Generation runs in the prepared
+//! stock, a generation failure fails the build. Stock
+//! removes an empty result and succeeds, shipping no
+//! SBOM for a requested format; that fail-open shape
+//! diverges fail-closed here: an empty result fails
+//! the step naming the format and the artifact is
+//! required, so a requested SBOM never drops
+//! silently. Generation runs in the prepared
 //! root, where every plan step runs; stock runs it
 //! host-side, so the tool and the named dist config
 //! must be present in the root and a host-only
@@ -1140,9 +1144,11 @@ fn packages_step(
 /// `--container-${archive_format}-archive`),
 /// `--no-files-generation` from the recipe directive,
 /// the archive), stdout to the sidecar. As stock, a
-/// generation failure fails the step naming the format
-/// and an empty result is removed with the build
-/// succeeding, the artifact spec optional. The step
+/// generation failure fails the step naming the
+/// format; an empty result fails it too, where stock
+/// removes the sidecar and succeeds — the deliberate
+/// fail-closed divergence, with the artifact spec
+/// required. The step
 /// runs in the prepared root like every plan step;
 /// stock runs host-side, so the tool and the named
 /// dist config must be present in the root. Values
@@ -1183,7 +1189,8 @@ fn sbom_step(
         if test -s \"$tmp\"; then \
         mv \"$tmp\" \"$out\" \
         || { rm -f \"$tmp\" \"$out\"; fail \"cannot write $out\"; }; \
-        else rm -f \"$tmp\" \"$out\"; fi; }; \
+        else rm -f \"$tmp\" \"$out\"; \
+        fail \"generate_sbom produced an empty $format SBOM\"; fi; }; \
         while test $# -ge 2; do \
         format=$1; out=$2; shift 2; gen \"$format\" \"$out\"; done; \
         test $# -eq 0 || fail 'unpaired sbom format/output argument'";
@@ -1862,10 +1869,11 @@ impl RecipeBackend for DockerBackend {
             for format in &flags.sbom_formats {
                 let name = sbom_file_name(&stem, format)
                     .map_err(|error| unsupported(error.to_string()))?;
-                // Stock removes an empty result and
-                // succeeds: the artifact is optional even
-                // when requested.
-                artifact_specs.push(other_artifact_spec(request, "sbom", &name)?.optional());
+                // Required: the step fails closed on an
+                // empty result where stock removes the
+                // sidecar and succeeds, so a requested
+                // SBOM is never silently absent.
+                artifact_specs.push(other_artifact_spec(request, "sbom", &name)?);
                 sbom_outputs.push((format.clone(), other.join(name)));
             }
             steps.push(sbom_step(
@@ -3331,10 +3339,12 @@ mod tests {
         // buildflag beside the archive via generate_sbom
         // (sort -u) with --dist/--configdir/--arch against
         // the dist config, #!SbomNoFilesGeneration passing
-        // --no-files-generation, stdout to the sidecar, an
-        // empty result removed (the artifact is optional
-        // even when requested), and a generation failure
-        // failing the build.
+        // --no-files-generation, stdout to the sidecar, and
+        // a generation failure failing the build. Stock
+        // removes an empty result and succeeds; the step
+        // fails closed instead and the artifact is
+        // required, so a requested SBOM never drops
+        // silently.
         let text = format!("#!SbomNoFilesGeneration\n{RECIPE}");
         let (_dir, request) = request_with("Dockerfile", &text);
         let request = flagged(
@@ -3372,8 +3382,8 @@ mod tests {
             assert!(
                 plan.artifact_specs()
                     .iter()
-                    .any(|spec| spec.pattern().ends_with(suffix) && !spec.required()),
-                "sbom artifact spec {suffix} optional as stock: {:?}",
+                    .any(|spec| spec.pattern().ends_with(suffix) && spec.required()),
+                "sbom artifact spec {suffix} required: {:?}",
                 plan.artifact_specs()
             );
         }
@@ -3401,7 +3411,7 @@ mod tests {
         for needle in [
             "--dist \"$dist\" --configdir \"$configdir\" --arch \"$arch\" --format \"$format\"",
             "set -- \"$@\" \"$archive_flag\"",
-            "else rm -f \"$tmp\" \"$out\"; fi",
+            "generate_sbom produced an empty $format SBOM",
             "generate_sbom failed for $format",
         ] {
             assert!(args[1].contains(needle), "{needle}: {}", args[1]);
@@ -3602,6 +3612,138 @@ mod tests {
                 .is_err(),
             "config without a requested format must refuse at plan"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sbom_step_script_executes_stdout_to_artifact_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Execute the planned step script against a stub
+        // generate_sbom (only the tool path is substituted):
+        // stdout lands in each sidecar with the stock argv,
+        // an empty result fails naming the format instead
+        // of stock remove-and-succeed, and a tool failure
+        // fails removing any stale sidecar.
+        let text = format!("#!SbomNoFilesGeneration\n{RECIPE}");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx"]).with_sbom(
+            buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                .unwrap(),
+        );
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-sbom")
+            .expect("sbom generation step");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-docker-sbom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("generate_sbom");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"$SBOM_STUB_LOG\"\n\
+             case \"$SBOM_STUB_MODE\" in\n\
+             empty) exit 0 ;;\n\
+             fail) echo stub-boom >&2; exit 3 ;;\n\
+             *) printf '{\"format\":\"%s\"}\\n' \"$8\" ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(args.len(), 16, "{args:?}");
+        let script = args[1].replace(
+            "/usr/lib/build/generate_sbom",
+            &format!("'{}'", stub.display()),
+        );
+        assert!(!script.contains("/usr/lib/build/generate_sbom"), "{script}");
+        let archive = dir.join("image.tar");
+        std::fs::write(&archive, "archive").unwrap();
+        let log = dir.join("argv.log");
+        let run = |mode: &str| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", &script, "buildcrab-docker-sbom"])
+                .arg(&archive)
+                .args(&args[4..12]);
+            for pair in args[12..].chunks(2) {
+                let name = std::path::Path::new(&pair[1])
+                    .file_name()
+                    .unwrap()
+                    .to_owned();
+                command.arg(&pair[0]).arg(dir.join(name));
+            }
+            command
+                .env("SBOM_STUB_LOG", &log)
+                .env("SBOM_STUB_MODE", mode)
+                .output()
+                .unwrap()
+        };
+        let sidecars: Vec<std::path::PathBuf> = args[12..]
+            .chunks(2)
+            .map(|pair| dir.join(std::path::Path::new(&pair[1]).file_name().unwrap()))
+            .collect();
+        assert_eq!(sidecars.len(), 2, "{args:?}");
+        let out = run("ok");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for (sidecar, format) in sidecars.iter().zip(["cyclonedx", "spdx"]) {
+            assert_eq!(
+                std::fs::read_to_string(sidecar).unwrap(),
+                format!("{{\"format\":\"{format}\"}}\n"),
+                "{sidecar:?}"
+            );
+        }
+        let argv = std::fs::read_to_string(&log).unwrap();
+        for format in ["cyclonedx", "spdx"] {
+            assert!(
+                argv.contains(&format!(
+                    "--dist tumbleweed --configdir /usr/lib/build/configs \
+                     --arch x86_64 --format {format} --container-docker-archive \
+                     --no-files-generation {}",
+                    archive.display()
+                )),
+                "{format} stock argv: {argv}"
+            );
+        }
+        // Empty stdout on exit 0 fails closed naming the
+        // format; no sidecar is created.
+        for sidecar in &sidecars {
+            std::fs::remove_file(sidecar).unwrap();
+        }
+        let out = run("empty");
+        assert!(!out.status.success(), "empty SBOM must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("empty cyclonedx SBOM"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(sidecars.iter().all(|sidecar| !sidecar.exists()));
+        // Tool failure fails the step and removes a stale
+        // sidecar instead of shipping it.
+        std::fs::write(&sidecars[0], "stale").unwrap();
+        let out = run("fail");
+        assert!(!out.status.success(), "tool failure must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("generate_sbom failed for cyclonedx"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!sidecars[0].exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

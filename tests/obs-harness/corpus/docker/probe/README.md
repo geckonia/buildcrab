@@ -96,7 +96,13 @@ stamps them); the stock
 `.packages` when skopeo/umoci are missing (probed on
 a saved scratch archive) and the stock recipe ignores
 its exit status, where the modelled introspection
-step fails closed naming the missing tool. An empty `.packages`
+step fails closed naming the missing tool. Stock
+removes an empty SBOM result and succeeds, shipping
+no SBOM for a requested format (`test -s ... ||
+rm -f` above; `generate_sbom` prints its JSON
+document on success, so empty stdout on exit 0 is
+anomalous); the modelled step fails closed naming
+the format and the artifact is required. An empty `.packages`
 from an image with no rpm packages is stock shape
 and stays. Base images load from
 `containers/*.tar*`: `docker load` when the archive

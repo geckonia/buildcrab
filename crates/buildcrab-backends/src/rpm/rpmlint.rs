@@ -51,12 +51,14 @@ mkdir -p "$dir" || exit 1
 # A legacyversion baselibs artifact reaches the step as
 # its dated-release glob pattern; expand pattern
 # arguments in-root, leaving an unmatched pattern literal
-# so rpmlint fails naming it.
+# so rpmlint fails naming it. IFS is emptied for the
+# expansion so a space in the pattern's directory does
+# not field-split it before the glob runs.
 n=$#; i=0
 while [ "$i" -lt "$n" ]; do
   arg=$1; shift
   case "$arg" in
-    *'*'*) set -- "$@" $arg ;;
+    *'*'*) oldifs=$IFS; IFS=; set -- "$@" $arg; IFS=$oldifs ;;
     *) set -- "$@" "$arg" ;;
   esac
   i=$((i + 1))
@@ -211,6 +213,32 @@ mod tests {
         let log = run.log.expect("log written");
         assert!(
             log.contains("demo-32bit-0.9-202612280506.x86_64.rpm"),
+            "{log}"
+        );
+        assert!(!log.contains('*'), "{log}");
+        // A space in the pattern's directory does not
+        // field-split the pattern before it expands.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpmlint-glob-space-{}",
+            std::process::id()
+        ));
+        let pattern = dir
+            .join("OTHER dir/demo-32bit-0.9-*.x86_64.rpm")
+            .to_string_lossy()
+            .into_owned();
+        let run = run_script("glob-space", Some(0), &[&pattern], "", "", |log| {
+            let other_dir = log.parent().unwrap().parent().unwrap().join("OTHER dir");
+            std::fs::create_dir_all(&other_dir).unwrap();
+            std::fs::write(
+                other_dir.join("demo-32bit-0.9-202612280506.x86_64.rpm"),
+                "rpm",
+            )
+            .unwrap();
+        });
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let log = run.log.expect("log written");
+        assert!(
+            log.contains("OTHER dir/demo-32bit-0.9-202612280506.x86_64.rpm"),
             "{log}"
         );
         assert!(!log.contains('*'), "{log}");

@@ -163,8 +163,9 @@ One engine, two caller surfaces:
   `post`/`postun` that cannot combine with the ldconfig
   pair refuse naming the line. Explicit source-package
   Requires/Obsoletes/Conflicts/Recommends and triggers
-  are not carried, and a named package with no library
-  or relocated-config payload fails the generation step.
+  are not carried, and a named package with no library,
+  relocated-config, or symlink-rule payload fails the
+  generation step.
   Naming outside the modelled core (unnarrowed naming
   matching several targets, debuginfo/debugsource
   variants or debuginfo generation, noarch or conditional

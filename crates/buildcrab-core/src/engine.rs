@@ -941,6 +941,18 @@ fn artifact_failure(error: &ArtifactError) -> Failure {
     Failure::new(kind, error.to_string())
 }
 
+/// Validate a collected manifest against a plan's declared
+/// outputs, as the artifacts stage does: every declared
+/// output must match a distinct produced artifact (see
+/// `check_declared_outputs`). The diagnostic names the
+/// output that was not produced.
+pub fn validate_declared_outputs(
+    plan: &BuildPlan,
+    manifest: &ArtifactManifest,
+) -> Result<(), String> {
+    check_declared_outputs(plan, manifest).map_err(|failure| failure.diagnostic)
+}
+
 /// Every declared output must match a distinct produced artifact
 /// of the same kind whose file name carries the output name: the
 /// artifact path equals the output name (path-shaped names), the

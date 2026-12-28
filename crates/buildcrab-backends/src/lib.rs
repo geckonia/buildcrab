@@ -244,16 +244,37 @@ pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "varia
 /// `source_date_epoch` the `container-timestamp:
 /// source_date_epoch` buildflag resolves through and
 /// the package summaries enablement stock carries as
-/// the `repos/.pkgsummaries` marker. The other image
-/// backends keep [`IMAGE_REQUEST_FIELDS`], so either
-/// field travelling to them refuses instead of
-/// dropping; no other stock recipe writes the sidecar.
+/// the `repos/.pkgsummaries` marker. Preinstallimage
+/// honours the epoch through
+/// [`PREINSTALL_REQUEST_FIELDS`] but not package
+/// summaries, and productcompose keeps
+/// [`IMAGE_REQUEST_FIELDS`], so package summaries
+/// travelling to either, and an epoch travelling to
+/// productcompose, refuse instead of dropping; no
+/// other stock recipe writes the sidecar.
 pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
     "variant",
     "source_date_epoch",
     "package_summaries",
+];
+
+/// Request fields the preinstallimage backend honours:
+/// the image fields plus the typed `source_date_epoch`
+/// arming its reproducible profile (canonical step
+/// environment, tar mtime clamp and member order,
+/// single-threaded compression, artifact mode/mtime
+/// pins). Productcompose keeps [`IMAGE_REQUEST_FIELDS`],
+/// so an epoch travelling to it refuses instead of
+/// dropping, and the container-only package summaries
+/// field refuses here likewise.
+pub(crate) const PREINSTALL_REQUEST_FIELDS: &[&str] = &[
+    "metadata",
+    "release",
+    "variant",
+    "sbom",
+    "source_date_epoch",
 ];
 
 /// Package-summaries enablement for a container backend:

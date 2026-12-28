@@ -156,6 +156,20 @@
 //! claimed and every productcompose target refuses at
 //! the claimed-entry check until a clean dual-run corpus
 //! leg claims it.
+//!
+//! A declared `source_date_epoch` arms the reproducible
+//! profile: the canonical build environment travels on
+//! the product-composer step and the milestone writer
+//! step, and the writer-owned milestone stamps pin mode
+//! 0644 and the epoch mtime, removing any pre-existing
+//! stamp first so no ambient mode or symlink target
+//! survives the write. The tree, iso, and report bytes
+//! stay product-composer's own: a composer-internal
+//! timestamp, ordering, or umask the environment does
+//! not reach is a bound the perturbed-rerun gate
+//! detects, and no claim covers it. An epoch-less plan
+//! is the stock shape exactly; no epoch is invented and
+//! no tuple gains a claim.
 
 use std::collections::BTreeMap;
 
@@ -172,7 +186,7 @@ use buildcrab_core::runner::{RunAs, StepText};
 use serde::Deserialize;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
+    IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS, other_artifact_spec, read_recipe,
     rpm_install_plan, staged_recipe_dir, validate_bare_name, validate_image_init,
     validate_image_plan, workdir,
 };
@@ -2036,6 +2050,25 @@ fn parse_productcompose(
     })
 }
 
+/// The productcompose reproducible profile environment
+/// for the composer and milestone writer steps, when an
+/// epoch is declared. Without a declared epoch the map
+/// is empty and no profile is invented.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::productcompose_profile_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+        None => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
 fn declaration(request: &BuildRequest, recipe: &ProductRecipe) -> Declaration {
     Declaration {
         inputs: vec![Input {
@@ -2078,7 +2111,7 @@ impl RecipeBackend for ProductComposeBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        IMAGE_REQUEST_FIELDS
+        IMAGE_EPOCH_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -2111,7 +2144,7 @@ impl RecipeBackend for ProductComposeBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "productcompose", &[], IMAGE_REQUEST_FIELDS)?;
+        validate_image_plan(request, "productcompose", &[], IMAGE_EPOCH_REQUEST_FIELDS)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe =
@@ -2142,19 +2175,51 @@ impl RecipeBackend for ProductComposeBackend {
         } else {
             RunAs::BuildUser
         };
+        let profile_env = reproducible_step_env(request)?;
         let mut steps = vec![
             Step::build(
                 "product-composer",
                 BuildCommand::new_typed("product-composer", args)?,
             )
             .with_workdir(workdir(&staged_recipe_dir(request))?)
-            .with_run_as(run_as),
+            .with_run_as(run_as)
+            .with_env(profile_env.clone()),
         ];
         if let Some(milestone) = &recipe.milestone {
             // Stock stamps the milestone beside every iso,
             // report, and product directory in the output.
             // Paths and the milestone ride as $1/$2 so no
-            // shell quoting is approximated.
+            // shell quoting is approximated. Under a
+            // declared epoch the writer-owned stamp pins
+            // mode 0644 and the epoch mtime, and a
+            // pre-existing stamp is removed first so no
+            // ambient mode or symlink target survives the
+            // write; any pin failure fails the step instead
+            // of publishing an unpinned stamp. GNU touch
+            // takes @epoch; BSD touch takes the ISO form
+            // BSD date derives, roundtrip-checked so a GNU
+            // date cannot pin a wrong time.
+            let milestone_script = match request.source_date_epoch() {
+                Some(epoch) => format!(
+                    "cd \"$1\" || exit 1; \
+                     stamp() {{ rm -f \"$1\" && printf '%s\\n' \"$2\" > \"$1\" \
+                     && chmod 0644 \"$1\" && {{ touch -d @{epoch} \"$1\" 2>/dev/null || \
+                     {{ iso=$(date -u -r {epoch} +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
+                     && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
+                     = {epoch} && touch -d \"$iso\" \"$1\"; }}; }} || exit 1; }}; \
+                     for i in *; do case \"$i\" in \
+                     *.iso) stamp \"${{i%.iso}}.milestone\" \"$2\" ;; \
+                     *.report) stamp \"${{i%.report}}.milestone\" \"$2\" ;; \
+                     *) test -d \"$i\" || continue; \
+                     stamp \"$i.milestone\" \"$2\" ;; esac; done"
+                ),
+                None => "cd \"$1\" || exit 1; for i in *; do case \"$i\" in \
+                         *.iso) printf '%s\\n' \"$2\" > \"${i%.iso}.milestone\" ;; \
+                         *.report) printf '%s\\n' \"$2\" > \"${i%.report}.milestone\" ;; \
+                         *) test -d \"$i\" || continue; \
+                         printf '%s\\n' \"$2\" > \"$i.milestone\" ;; esac; done"
+                    .to_owned(),
+            };
             steps.push(
                 Step::build(
                     "productcompose-milestone",
@@ -2162,13 +2227,7 @@ impl RecipeBackend for ProductComposeBackend {
                         "sh",
                         vec![
                             StepText::literal("-c"),
-                            StepText::literal(
-                                "cd \"$1\" || exit 1; for i in *; do case \"$i\" in \
-                                 *.iso) printf '%s\\n' \"$2\" > \"${i%.iso}.milestone\" ;; \
-                                 *.report) printf '%s\\n' \"$2\" > \"${i%.report}.milestone\" ;; \
-                                 *) test -d \"$i\" || continue; \
-                                 printf '%s\\n' \"$2\" > \"$i.milestone\" ;; esac; done",
-                            ),
+                            StepText::literal(milestone_script),
                             StepText::literal("sh"),
                             StepText::root_path(workdir(&other)?),
                             StepText::literal(milestone.clone()),
@@ -2176,7 +2235,8 @@ impl RecipeBackend for ProductComposeBackend {
                     )?,
                 )
                 .with_workdir(workdir(&staged_recipe_dir(request))?)
-                .with_run_as(run_as),
+                .with_run_as(run_as)
+                .with_env(profile_env),
             );
         }
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
@@ -2400,6 +2460,153 @@ packagesets:
             args.iter().any(|arg| arg.contains(".milestone")),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn declared_epoch_arms_the_reproducible_profile() {
+        let text = format!("{RECIPE}milestone: Beta1\n");
+        // Epoch-less: the stock shape exactly, no step
+        // environment and no writer pin on the milestone
+        // stamp.
+        let (_dir, request) = request_with(&text);
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 2);
+        for step in plan.build_steps() {
+            assert!(step.env.is_empty(), "{} env", step.id);
+        }
+        let script = |plan: &BuildPlan| {
+            plan.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(!script(&plan).contains("chmod"), "{}", script(&plan));
+        assert!(!script(&plan).contains("touch"), "{}", script(&plan));
+
+        // Declared epoch: the field is honoured instead of
+        // refusing, every composer step carries the
+        // canonical environment, and the writer-owned
+        // milestone stamp pins mode 0644 and the epoch
+        // mtime after removing any pre-existing output.
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(
+            ProductComposeBackend::new()
+                .supported_request_fields()
+                .contains(&"source_date_epoch")
+        );
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 2);
+        for step in plan.build_steps() {
+            for (key, expected) in [
+                ("SOURCE_DATE_EPOCH", "1767225600"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("LANG", "C.UTF-8"),
+                ("HOSTNAME", "reproducible"),
+                ("PYTHONHASHSEED", "0"),
+                ("PERL_HASH_SEED", "0"),
+                ("PERL_PERTURB_KEYS", "0"),
+                ("ZERO_AR_DATE", "1"),
+            ] {
+                assert_eq!(
+                    step.env.get(key).map(|value| value.resolve("")),
+                    Some(expected.to_owned()),
+                    "{} {key}",
+                    step.id
+                );
+            }
+        }
+        let milestone = script(&plan);
+        for needle in ["rm -f", "chmod 0644", "touch -d @1767225600", ".milestone"] {
+            assert!(
+                milestone.contains(needle),
+                "milestone script carries {needle}: {milestone}"
+            );
+        }
+
+        // The container-only package summaries field still
+        // refuses instead of dropping.
+        let request = request.with_package_summaries(true);
+        let error = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("package_summaries"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_milestone_writer_pins_mode_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        // Writer-level proof: the epoch milestone script
+        // stamps beside iso, report, and product
+        // directory, skips plain files, replaces a
+        // pre-existing symlinked stamp instead of writing
+        // through it, and pins mode 0644 and the epoch
+        // mtime regardless of the ambient umask.
+        let text = format!("{RECIPE}milestone: Beta1\n");
+        let (dir, request) = request_with(&text);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .find(|arg| arg.contains("stamp()"))
+            .expect("milestone step carries the writer script")
+            .resolve("");
+        let other = dir.join("other");
+        std::fs::create_dir_all(other.join("example")).unwrap();
+        std::fs::write(other.join("disc.iso"), "iso").unwrap();
+        std::fs::write(other.join("summary.report"), "report").unwrap();
+        std::fs::write(other.join("plain.txt"), "plain").unwrap();
+        let outside = dir.join("outside");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, other.join("example.milestone")).unwrap();
+        std::fs::write(other.join("disc.milestone"), "stale").unwrap();
+        std::fs::set_permissions(
+            other.join("disc.milestone"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "sh", other.to_str().unwrap(), "Beta1"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "milestone writer: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
+        assert!(!other.join("plain.txt.milestone").exists());
+        for stamp in ["disc.milestone", "summary.milestone", "example.milestone"] {
+            let path = other.join(stamp);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "Beta1\n",
+                "{stamp}"
+            );
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o644, "{stamp} mode");
+            let mtime = metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert_eq!(mtime, 1_767_225_600, "{stamp} mtime");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -60,11 +60,9 @@
 //! one sidecar under the recipe-name stem beside the
 //! image artifacts (no bundle step is modelled) and
 //! fails on an empty or failed generation instead.
-//! Container image types (docker/oci) refuse an SBOM
-//! request by name: stock generates theirs from the
-//! saved container archive in the container
-//! postprocess, which the modelled postprocess does
-//! not generate (#234). A judged
+//! Container image types (docker/oci) generate theirs
+//! from the saved container archive in the container
+//! postprocess below, as stock does. A judged
 //! `container-timestamp` buildflag (numeric
 //! epoch, `source_date_epoch` through the typed request
 //! field, or `scm` through the sources
@@ -119,8 +117,30 @@
 //! a missing, empty, duplicated, or unmodelled-name
 //! archive, a pre-existing containerinfo, and any
 //! uncompress/sha256/containerinfo write failure, and
-//! writes no sidecar it did not generate. Container
-//! SBOM from the saved archive stays refused (#234).
+//! writes no sidecar it did not generate. The same
+//! step then generates each requested SBOM format
+//! (sorted unique) from each named archive beside it
+//! (`<stem>.docker.spdx.json` / `<stem>.oci.cdx.json`
+//! and kin, the stock `${archive%.tar}.<format>.json`
+//! naming with cyclonedx shortened to cdx) through
+//! `generate_sbom --dist/--configdir/--arch` with the
+//! metadata buildtime/vcs/disturl stamps and
+//! `--container-docker-archive` or
+//! `--container-oci-archive` by archive suffix, as
+//! stock `postprocess_kiwi_containers` passes them;
+//! the dist/configdir travel as the typed `sbom`
+//! request field, required for a container SBOM
+//! request and refused where no container generation
+//! consumes it (the non-container generation passes
+//! none, as stock passes none there). Stock deletes
+//! an empty container SBOM result and succeeds, and
+//! ignores a failed generation the same way; here an
+//! empty or failed generation, a missing tool, or a
+//! pre-existing SBOM sidecar fails the step naming
+//! the format, removes the containerinfo and SBOM
+//! sidecars this run already wrote, and leaves any
+//! pre-existing sidecar untouched — a deliberate
+//! fail-closed divergence.
 //! Deliberate
 //! divergence: stock ignores the introspection exit
 //! status and the shell redirection leaves an empty
@@ -997,18 +1017,35 @@ fn judge_container_postprocess(
 /// removing the compressed pair, then write
 /// `<stem>.docker.containerinfo`/
 /// `<stem>.oci.containerinfo` per archive from the
-/// judged prefix/suffix around its file name. Stock
-/// silently removes an empty/failed containerinfo and
-/// succeeds, and succeeds with no archive at all;
-/// here a missing, empty, duplicated, or
-/// unmodelled-name archive, a pre-existing
-/// containerinfo, and any uncompress, sha256, or
-/// containerinfo failure fails the step and leaves no
+/// judged prefix/suffix around its file name, then
+/// generate each requested SBOM format from that
+/// archive beside it in stock argv shape
+/// (`--dist/--configdir/--arch/--format`, the metadata
+/// buildtime/vcs/disturl stamps, the
+/// `--container-<format>-archive` flag by suffix).
+/// Stock silently removes an empty/failed
+/// containerinfo and succeeds, succeeds with no
+/// archive at all, and deletes an empty or failed
+/// SBOM result and succeeds; here a missing, empty,
+/// duplicated, or unmodelled-name archive, a
+/// pre-existing containerinfo or SBOM sidecar, a
+/// missing `generate_sbom`, and any uncompress,
+/// sha256, containerinfo, or SBOM generation failure
+/// (empty included) fails the step and leaves no
 /// sidecar it did not generate — a deliberate
-/// fail-closed divergence.
-const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; found=0; \
-    fail() { echo \"kiwi container postprocess: $1\" >&2; exit 1; }; \
+/// fail-closed divergence. Values travel as positional
+/// parameters, the sorted-unique formats after the
+/// stamp arguments, never interpolated.
+const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
+    dist=$4; configdir=$5; arch=$6; vcs=$7; disturl=$8; buildtime=$9; \
+    shift 9; formats=\"$*\"; found=0; made=''; \
+    fail() { if test -n \"$made\"; then \
+    printf '%s' \"$made\" | while IFS= read -r f; do rm -f \"$f\"; done; fi; \
+    echo \"kiwi container postprocess: $1\" >&2; exit 1; }; \
     test -d \"$dir\" || fail \"target directory $dir is missing\"; \
+    if test $# -gt 0; then \
+    test -x /usr/lib/build/generate_sbom \
+    || fail 'generate_sbom is not installed in the build root'; fi; \
     for xz in \"$dir\"/*.docker.tar.xz \"$dir\"/*.oci.tar.xz; do \
     test -e \"$xz\" || test -L \"$xz\" || continue; \
     tar=${xz%.xz}; \
@@ -1040,7 +1077,34 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; found=
     tmp=$(mktemp) || fail 'cannot create a temporary file'; \
     if printf '%s%s%s' \"$prefix\" \"$base\" \"$suffix\" > \"$tmp\" && \
     test -s \"$tmp\" && mv \"$tmp\" \"$info\"; then found=1; \
+    made=\"$made$info\n\"; \
     else rm -f \"$tmp\"; fail \"writing containerinfo for $tar failed\"; fi; \
+    case \"$base\" in *.oci.tar) containerformat=oci;; \
+    *) containerformat=docker;; esac; \
+    for format in $formats; do \
+    case \"$format\" in cyclonedx) sbomsuffix=cdx;; \
+    spdx|spdx3) sbomsuffix=$format;; \
+    *) fail \"sbom format $format is not modelled\";; esac; \
+    out=${tar%.tar}.$sbomsuffix.json; \
+    if test -e \"$out\" || test -L \"$out\"; then \
+    fail \"sbom sidecar $out already exists; refusing to overwrite\"; fi; \
+    set -- --dist \"$dist\" --configdir \"$configdir\" \
+    --arch \"$arch\" --format \"$format\"; \
+    if test -n \"$buildtime\"; then set -- \"$@\" \"--buildtime=$buildtime\"; fi; \
+    if test -n \"$vcs\"; then set -- \"$@\" \"--vcs=$vcs\"; fi; \
+    if test -n \"$disturl\"; then set -- \"$@\" \"--disturl=$disturl\"; fi; \
+    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    /usr/lib/build/generate_sbom \"$@\" \
+    \"--container-$containerformat-archive\" \"$tar\" > \"$tmp\" \
+    || { rm -f \"$tmp\"; \
+    fail \"generate_sbom failed for $format from $base\"; }; \
+    test -s \"$tmp\" \
+    || { rm -f \"$tmp\"; \
+    fail \"generate_sbom produced an empty $format SBOM from $base\"; }; \
+    if mv \"$tmp\" \"$out\"; then \
+    made=\"$made$out\n\"; \
+    else rm -f \"$tmp\"; fail \"cannot write $out\"; fi; \
+    done; \
     done; \
     test \"$found\" = 1 || fail \"no docker/oci container archive in $dir\"";
 
@@ -1048,22 +1112,58 @@ fn container_postprocess_step(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
     target_dir: &std::path::Path,
+    sbom_formats: &[String],
 ) -> Result<Step, BackendError> {
     let (prefix, suffix) = containerinfo_parts(request, recipe)?;
+    // The caller judged the dist/configdir present
+    // exactly when formats are requested (`judge_sbom`).
+    let (dist, configdir) = match request.sbom() {
+        Some(sbom) => (
+            sbom.dist().to_owned(),
+            sbom.configdir().to_string_lossy().into_owned(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(CONTAINER_POSTPROCESS_SCRIPT),
+        StepText::literal("sh"),
+        StepText::root_path(workdir(target_dir)?),
+        StepText::literal(prefix),
+        StepText::literal(suffix),
+        StepText::literal(dist),
+        StepText::literal(configdir),
+        StepText::literal(request.arch()),
+        StepText::literal(request.metadata().vcs().unwrap_or_default()),
+        StepText::literal(request.metadata().disturl().unwrap_or_default()),
+        StepText::literal(
+            request
+                .metadata()
+                .buildtime()
+                .map(|buildtime| buildtime.to_string())
+                .unwrap_or_default(),
+        ),
+    ];
+    for format in sbom_formats {
+        args.push(StepText::literal(format.clone()));
+    }
     Ok(Step::build(
         "kiwi-container-postprocess",
-        BuildCommand::new_typed(
-            "sh",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(CONTAINER_POSTPROCESS_SCRIPT),
-                StepText::literal("sh"),
-                StepText::root_path(workdir(target_dir)?),
-                StepText::literal(prefix),
-                StepText::literal(suffix),
-            ],
-        )?,
+        BuildCommand::new_typed("sh", args)?,
     ))
+}
+
+/// Whether a kiwi recipe text chooses a docker/oci
+/// container type for the target arch, judged through
+/// the same parse the backend plans from. The OBS
+/// adapter uses it to carry the SBOM dist/configdir
+/// exactly for the container generation stock passes
+/// them to; an unparsable recipe errors here and
+/// refuses whole at the backend.
+pub fn kiwi_container_type(text: &str, target_arch: &str) -> Result<bool, String> {
+    parse_kiwi(text, target_arch)
+        .map(|recipe| container_type(&recipe))
+        .map_err(|error| error.to_string())
 }
 
 /// The kiwi-consumed buildflags judged whole from the
@@ -1105,23 +1205,38 @@ fn kiwi_sbom_formats(request: &BuildRequest) -> Result<Vec<String>, BackendError
     Ok(formats)
 }
 
-/// Stock generates a container type's SBOM from the
-/// saved container archive (`--container-<format>-archive`
-/// in `postprocess_kiwi_containers`); the modelled
-/// container postprocess uncompresses and names that
-/// archive but does not generate its SBOM (#234), so an
-/// SBOM request for a docker/oci type refuses by name
-/// instead of generating from the image root under a
-/// different shape.
-fn judge_sbom_type(recipe: &KiwiRecipe, formats: &[String]) -> Result<(), BackendError> {
-    if !formats.is_empty() && matches!(recipe.image_type.as_str(), "docker" | "oci") {
-        return Err(unsupported(format!(
-            "kiwi {} container SBOM generation from the saved archive is not \
-             modelled; refusing instead of generating from the image root",
+/// Judge the SBOM dist/configdir leg whole: stock
+/// passes `--dist/--configdir/--arch` only to the
+/// container generation in
+/// `postprocess_kiwi_containers`, so a container SBOM
+/// request without the typed config refuses instead
+/// of generating against a guessed config, and a
+/// config no container generation consumes (a
+/// non-container type, whose stock generation passes
+/// none, or no requested format) refuses instead of
+/// dropping.
+fn judge_sbom(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+    formats: &[String],
+) -> Result<(), BackendError> {
+    match (
+        container_type(recipe) && !formats.is_empty(),
+        request.sbom(),
+    ) {
+        (true, None) => Err(unsupported(format!(
+            "kiwi {} container sbom generation requires the sbom \
+             dist/configdir in the request; refusing instead of \
+             generating against a guessed config",
             recipe.image_type
-        )));
+        ))),
+        (false, Some(_)) => Err(unsupported(
+            "request sbom dist/configdir is consumed only by kiwi \
+             container sbom generation; refusing instead of dropping it"
+                .into(),
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The SBOM generation step: one `generate_sbom` run per
@@ -1138,8 +1253,8 @@ fn judge_sbom_type(recipe: &KiwiRecipe, formats: &[String]) -> Result<(), Backen
 /// deliberate fail-closed divergence. No
 /// `--dist`/`--configdir` is passed, as stock passes
 /// none for the non-container types modelled here
-/// (the container shape that passes them refuses
-/// above). Values travel as positional
+/// (the container generation that passes them rides
+/// the container postprocess step). Values travel as positional
 /// parameters, format/output pairs after the image root
 /// and the stamp arguments, never interpolated.
 fn sbom_step(
@@ -1196,6 +1311,18 @@ fn sbom_step(
     ))
 }
 
+/// The declared kind of a container SBOM sidecar: the
+/// format rides in the kind because the declared name is
+/// the stable recipe-name prefix (the versioned stem is
+/// unknown until kiwi-ng runs), so prefix plus a plain
+/// `sbom` kind would repeat for every requested format.
+/// The artifact spec for the format suffix carries the
+/// same kind, so output validation matches each format
+/// against its own sidecar.
+fn container_sbom_kind(format: &str) -> String {
+    format!("sbom-{format}")
+}
+
 fn declaration(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
@@ -1233,10 +1360,28 @@ fn declaration(
         });
     }
     for format in sbom_formats {
+        // A container SBOM lands beside the archive
+        // under its versioned stem
+        // (`<name>.x86_64-1.2.3.docker.spdx.json`),
+        // unknown until kiwi-ng runs; declared under
+        // the stable recipe-name prefix with the sbom
+        // kind, like the containerinfo, so output
+        // validation matches the versioned sidecar and
+        // the format-suffix spec glob collects it. A
+        // non-container SBOM is written by the modelled
+        // step under the exact recipe-name stem.
+        let (name, kind) = if container_type(recipe) {
+            (recipe.name.clone(), container_sbom_kind(format))
+        } else {
+            (
+                sbom_file_name(&recipe.name, format)
+                    .map_err(|error| unsupported(error.to_string()))?,
+                "sbom".into(),
+            )
+        };
         outputs.push(Output {
-            name: sbom_file_name(&recipe.name, format)
-                .map_err(|error| unsupported(error.to_string()))?,
-            kind: "sbom".into(),
+            name,
+            kind,
             name_is_placeholder: false,
         });
     }
@@ -1298,7 +1443,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
-        kiwi_sbom_formats(request)?;
+        let formats = kiwi_sbom_formats(request)?;
         validate_image_init(request, "kiwi")?;
         // The scheduler repository wiring judges whole at
         // init, readable recipe or not: an unmodelled
@@ -1319,9 +1464,22 @@ impl RecipeBackend for KiwiBackend {
                     container_type(&recipe),
                 )?;
                 summaries_for(request, &recipe)?;
+                judge_sbom(request, &recipe, &formats)?;
                 judge_container_postprocess(request, &recipe)?;
             }
             Err(_) => {
+                // No requested format consumes the SBOM
+                // dist/configdir whatever the type; with
+                // formats the type decides at
+                // declare/plan, where the recipe is read.
+                if formats.is_empty() && request.sbom().is_some() {
+                    return Err(unsupported(
+                        "request sbom dist/configdir is consumed only by kiwi \
+                         container sbom generation; refusing instead of \
+                         dropping it"
+                            .into(),
+                    ));
+                }
                 // The type is unknown, so field consumption
                 // judges at declare/plan; an escaping marker
                 // refuses here regardless of the recipe.
@@ -1353,7 +1511,7 @@ impl RecipeBackend for KiwiBackend {
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
-        judge_sbom_type(&recipe, &formats)?;
+        judge_sbom(request, &recipe, &formats)?;
         judge_container_postprocess(request, &recipe)?;
         declaration(request, &recipe, summaries_for(request, &recipe)?, &formats)
     }
@@ -1376,7 +1534,7 @@ impl RecipeBackend for KiwiBackend {
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
-        judge_sbom_type(&recipe, &formats)?;
+        judge_sbom(request, &recipe, &formats)?;
         let other = request.root_layout().other().to_owned();
         let target_dir = other.join("kiwi");
         // kiwi-ng builds the image from the staged
@@ -1447,11 +1605,16 @@ impl RecipeBackend for KiwiBackend {
         let mut steps = vec![step];
         let mut specs = Vec::new();
         if container_type(&recipe) {
-            // Stock postprocess order: uncompress and
-            // containerinfo before the summaries
-            // introspection, which then pairs the
-            // uncompressed archive.
-            steps.push(container_postprocess_step(request, &recipe, &target_dir)?);
+            // Stock postprocess order: uncompress,
+            // containerinfo, and the SBOM from each named
+            // archive before the summaries introspection,
+            // which then pairs the uncompressed archive.
+            steps.push(container_postprocess_step(
+                request,
+                &recipe,
+                &target_dir,
+                &formats,
+            )?);
             // Before the kiwi/** spec: the collector takes
             // the first matching kind, and the sidecar
             // must record containerinfo, not kiwi-image.
@@ -1460,6 +1623,21 @@ impl RecipeBackend for KiwiBackend {
                 "containerinfo",
                 "kiwi/*.containerinfo",
             )?);
+            // The SBOM sidecars land beside each archive
+            // under its stem; collected by format suffix
+            // ahead of kiwi/** so they record the format
+            // kind, not kiwi-image.
+            for format in &formats {
+                let suffix = match format.as_str() {
+                    "cyclonedx" => "cdx",
+                    other => other,
+                };
+                specs.push(other_artifact_spec(
+                    request,
+                    &container_sbom_kind(format),
+                    &format!("kiwi/*.{suffix}.json"),
+                )?);
+            }
         }
         if summaries {
             steps.push(pkgsummaries_step(&target_dir)?);
@@ -1472,7 +1650,7 @@ impl RecipeBackend for KiwiBackend {
                 "kiwi/*.pkgsummaries",
             )?);
         }
-        if !formats.is_empty() {
+        if !formats.is_empty() && !container_type(&recipe) {
             // Stock generates from KIWIROOT-<type>, the
             // compat link to KIWI-<type>/build/image-root;
             // the modelled target dir carries the same
@@ -1762,8 +1940,8 @@ mod tests {
         // bundle carries none; the modelled step writes
         // the named sidecar beside the image artifacts
         // and fails closed on an empty or failed
-        // generation. A container type refuses by name:
-        // stock generates theirs from the saved archive.
+        // generation. A container type generates from
+        // the saved archive in the postprocess below.
         let (_dir, request) = request_with(RECIPE);
         let request = flagged(
             &request,
@@ -1827,13 +2005,29 @@ mod tests {
             .declare(&flagged(&request, &["sbom:banana"]))
             .unwrap_err();
         assert!(error.to_string().contains("sbom"), "{error}");
-        // A container type refuses an SBOM request by name.
+        // A container type generates from the saved
+        // archive: with the dist/configdir stock passes,
+        // the SBOM sidecar declares beside the archive.
         for image_type in ["docker", "oci"] {
             let (_dir, request) = request_with(&RECIPE.replace("oem", image_type));
-            let error = backend
-                .declare(&flagged(&request, &["sbom:spdx"]))
-                .unwrap_err();
-            assert!(error.to_string().contains("container SBOM"), "{error}");
+            let declared = backend
+                .declare(
+                    &flagged(&request, &["sbom:spdx"]).with_sbom(
+                        buildcrab_core::contract::SbomConfig::new(
+                            "tumbleweed",
+                            "/usr/lib/build/configs",
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
+            assert!(
+                declared.outputs.iter().any(|output| {
+                    output.kind == "sbom-spdx" && output.name == "buildcrab-kiwi"
+                }),
+                "{image_type} sbom declared: {:?}",
+                declared.outputs
+            );
         }
         // Scheduler flags beside the SBOM request pass on a
         // direct request; an unknown flag refuses whole-set
@@ -1848,6 +2042,364 @@ mod tests {
             .declare(&flagged(&request, &["sbom:spdx", "bananaflag:1"]))
             .unwrap_err();
         assert!(error.to_string().contains("bananaflag"), "{error}");
+    }
+
+    fn sbom_config() -> buildcrab_core::contract::SbomConfig {
+        buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs").unwrap()
+    }
+
+    #[test]
+    fn container_sbom_declared_planned_and_judged_whole() {
+        // Stock postprocess_kiwi_containers generates
+        // each sbom:<format> (sort -u) from the saved
+        // archive beside it with --dist/--configdir/
+        // --arch; the declaration names the sidecars
+        // under the recipe-name prefix, the specs collect
+        // them by format suffix ahead of kiwi/**, and
+        // generation rides the postprocess step (no
+        // separate image-root step).
+        let backend = KiwiBackend::new();
+        for image_type in ["docker", "oci"] {
+            let (dir, request) = request_with(&RECIPE.replace("oem", image_type));
+            let request = flagged(
+                &request,
+                &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx", "sbom:spdx3"],
+            )
+            .with_sbom(sbom_config())
+            .with_package_summaries(true);
+            backend.validate_init(&request).unwrap();
+            let declared = backend.declare(&request).unwrap();
+            let sbom_outputs: Vec<&Output> = declared
+                .outputs
+                .iter()
+                .filter(|output| output.kind.starts_with("sbom-"))
+                .collect();
+            assert_eq!(sbom_outputs.len(), 3, "{image_type} sbom outputs");
+            assert!(
+                sbom_outputs
+                    .iter()
+                    .all(|output| output.name == "buildcrab-kiwi"),
+                "{image_type} sbom declared under recipe prefix: {sbom_outputs:?}"
+            );
+            let plan = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"],
+                "{image_type} stock postprocess order"
+            );
+            let kinds: Vec<&str> = plan.artifact_specs().iter().map(|s| s.kind()).collect();
+            assert_eq!(
+                kinds,
+                [
+                    "containerinfo",
+                    "sbom-cyclonedx",
+                    "sbom-spdx",
+                    "sbom-spdx3",
+                    "pkgsummaries",
+                    "kiwi-image"
+                ],
+                "{image_type} spec kinds"
+            );
+            let patterns: Vec<&str> = plan.artifact_specs().iter().map(|s| s.pattern()).collect();
+            assert!(
+                patterns[1].ends_with("kiwi/*.cdx.json")
+                    && patterns[2].ends_with("kiwi/*.spdx.json")
+                    && patterns[3].ends_with("kiwi/*.spdx3.json"),
+                "{image_type} sbom spec patterns sorted: {patterns:?}"
+            );
+            // Formats travel sorted unique as stock sort -u.
+            let args: Vec<String> = plan.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            assert_eq!(&args[args.len() - 3..], ["cyclonedx", "spdx", "spdx3"]);
+            assert_eq!(args[6], "tumbleweed");
+            assert_eq!(args[7], "/usr/lib/build/configs");
+            assert_eq!(args[8], "x86_64");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A container SBOM request without the
+        // dist/configdir refuses at init, declare, and
+        // plan instead of guessing a config.
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let request = flagged(&request, &["sbom:spdx"]);
+        for error in [
+            backend.validate_init(&request).unwrap_err(),
+            backend.declare(&request).unwrap_err(),
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("dist/configdir"), "{error}");
+        }
+        // A config no container generation consumes
+        // refuses instead of dropping: non-container
+        // with a format (stock passes none there),
+        // container or not with no format.
+        for (text, flags) in [
+            (RECIPE.to_owned(), &["sbom:spdx"][..]),
+            (RECIPE.replace("oem", "docker"), &[][..]),
+            (RECIPE.to_owned(), &[][..]),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let request = flagged(&request, flags).with_sbom(sbom_config());
+            assert!(backend.validate_init(&request).is_err(), "{flags:?}");
+            let error = backend.declare(&request).unwrap_err();
+            assert!(error.to_string().contains("sbom"), "{error}");
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_postprocess_script_generates_sbom_from_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        // Stub-tool execution like the docker SBOM
+        // step: only the generate_sbom path is
+        // substituted, the planned script and arguments
+        // run as planned.
+        let (dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx"])
+            .with_sbom(sbom_config())
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_buildtime(1_700_000_000)
+                    .with_disturl("obs://example.invalid/demo/buildcrab-kiwi")
+                    .unwrap()
+                    .with_vcs("https://example.invalid/demo.git")
+                    .unwrap(),
+            );
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args: Vec<String> = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        let bin = dir.join("bin");
+        let target = dir.join("kiwi");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        stub("xzdec", "cat");
+        let tool = stub(
+            "generate_sbom",
+            "echo \"$*\" >> \"$SBOM_LOG\"; echo '{\"sbom\":true}'",
+        );
+        let log = dir.join("sbom.log");
+        let run = |script: &str, target: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .arg(target)
+                .args(&args[4..])
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .env("SBOM_LOG", &log)
+                .output()
+                .unwrap()
+        };
+        // Quoted: the tempdir carries parentheses.
+        let script = args[1].replace(
+            "/usr/lib/build/generate_sbom",
+            &format!("'{}'", tool.display()),
+        );
+        // Compressed docker archive: uncompressed,
+        // containerinfo, then both SBOM formats beside
+        // the archive under the stock naming.
+        std::fs::write(target.join("img.docker.tar.xz"), "archive").unwrap();
+        let out = run(&script, &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in ["img.docker.cdx.json", "img.docker.spdx.json"] {
+            assert_eq!(
+                std::fs::read_to_string(target.join(name)).unwrap(),
+                "{\"sbom\":true}\n",
+                "{name}"
+            );
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "sorted unique formats: {logged}");
+        assert!(
+            lines[0].starts_with(
+                "--dist tumbleweed --configdir /usr/lib/build/configs \
+                 --arch x86_64 --format cyclonedx --buildtime=1700000000 \
+                 --vcs=https://example.invalid/demo.git \
+                 --disturl=obs://example.invalid/demo/buildcrab-kiwi \
+                 --container-docker-archive "
+            ) && lines[0].ends_with("img.docker.tar"),
+            "stock argv: {}",
+            lines[0]
+        );
+        assert!(lines[1].contains("--format spdx"), "{}", lines[1]);
+        // A second run refuses the pre-existing
+        // containerinfo; with that removed it refuses
+        // the pre-existing SBOM sidecar instead of
+        // overwriting either.
+        assert!(!run(&script, &target).status.success());
+        std::fs::remove_file(target.join("img.docker.containerinfo")).unwrap();
+        let out = run(&script, &target);
+        assert!(!out.status.success(), "existing sbom must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("already exists"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The containerinfo written before the
+        // pre-existing sidecar refusal is removed.
+        assert!(!target.join("img.docker.containerinfo").exists());
+        for name in [
+            "img.docker.tar",
+            "img.docker.cdx.json",
+            "img.docker.spdx.json",
+        ] {
+            std::fs::remove_file(target.join(name)).unwrap();
+        }
+        // Oci archive selects the oci archive flag and
+        // naming.
+        std::fs::write(target.join("img.oci.tar"), "archive").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        let out = run(&script, &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(target.join("img.oci.spdx.json").exists());
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("--container-oci-archive"),
+            "oci flag"
+        );
+        for name in [
+            "img.oci.tar",
+            "img.oci.containerinfo",
+            "img.oci.cdx.json",
+            "img.oci.spdx.json",
+        ] {
+            std::fs::remove_file(target.join(name)).unwrap();
+        }
+        // Both archive shapes in one bundle each get
+        // their SBOMs: the format list survives the
+        // per-archive generation argv.
+        stub(
+            "generate_sbom",
+            "echo \"$*\" >> \"$SBOM_LOG\"; echo '{\"sbom\":true}'",
+        );
+        std::fs::write(target.join("img.docker.tar"), "archive").unwrap();
+        std::fs::write(target.join("img.oci.tar"), "archive").unwrap();
+        let out = run(&script, &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in [
+            "img.docker.cdx.json",
+            "img.docker.spdx.json",
+            "img.oci.cdx.json",
+            "img.oci.spdx.json",
+        ] {
+            assert!(target.join(name).exists(), "{name}");
+            std::fs::remove_file(target.join(name)).unwrap();
+        }
+        for name in [
+            "img.docker.tar",
+            "img.docker.containerinfo",
+            "img.oci.tar",
+            "img.oci.containerinfo",
+        ] {
+            std::fs::remove_file(target.join(name)).unwrap();
+        }
+        // Empty generation fails closed naming the
+        // format, leaving no sidecar: stock deletes the
+        // empty result and succeeds.
+        stub("generate_sbom", "exit 0");
+        std::fs::write(target.join("img.docker.tar"), "archive").unwrap();
+        let out = run(&script, &target);
+        assert!(!out.status.success(), "empty sbom must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("empty cyclonedx SBOM"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert!(!target.join("img.docker.containerinfo").exists());
+        // Failed generation fails closed the same way.
+        stub("generate_sbom", "exit 1");
+        let out = run(&script, &target);
+        assert!(!out.status.success(), "failed sbom must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("generate_sbom failed for cyclonedx"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert!(!target.join("img.docker.containerinfo").exists());
+        // A later format failing removes the sidecars
+        // and containerinfo this run already wrote; a
+        // pre-existing later sidecar is left untouched
+        // while the earlier generated one is removed.
+        stub(
+            "generate_sbom",
+            "case \"$*\" in *'--format spdx '*) exit 1;; \
+             *) echo '{\"sbom\":true}';; esac",
+        );
+        let out = run(&script, &target);
+        assert!(!out.status.success(), "later format must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("generate_sbom failed for spdx"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert!(!target.join("img.docker.containerinfo").exists());
+        assert!(target.join("img.docker.tar").exists());
+        stub("generate_sbom", "echo '{\"sbom\":true}'");
+        std::fs::write(target.join("img.docker.spdx.json"), "pre-existing\n").unwrap();
+        let out = run(&script, &target);
+        assert!(!out.status.success(), "existing later sbom must fail");
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert!(!target.join("img.docker.containerinfo").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("img.docker.spdx.json")).unwrap(),
+            "pre-existing\n"
+        );
+        std::fs::remove_file(target.join("img.docker.spdx.json")).unwrap();
+        // A missing tool fails before any sidecar.
+        let missing = args[1].replace("/usr/lib/build/generate_sbom", "/nonexistent/generate_sbom");
+        let out = run(&missing, &target);
+        assert!(!out.status.success(), "missing tool must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not installed"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.containerinfo").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2590,7 +3142,7 @@ mod tests {
     fn versioned_container_sidecars_satisfy_declared_outputs() {
         // kiwi-ng bundle naming carries arch and version
         // (`<name>.x86_64-1.2.3.docker.tar`), so the
-        // containerinfo and pkgsummaries sidecars land
+        // containerinfo, pkgsummaries, and SBOM sidecars land
         // under that stem, never under the recipe name
         // and type. The declarations carry the stable
         // recipe-name prefix with the sidecar kind, and
@@ -2600,7 +3152,9 @@ mod tests {
         for image_type in ["docker", "oci"] {
             let text = RECIPE.replace("oem", image_type);
             let (dir, request) = request_with(&text);
-            let request = request.with_package_summaries(true);
+            let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx"])
+                .with_package_summaries(true)
+                .with_sbom(sbom_config());
             let backend = KiwiBackend::new();
             let plan = backend
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -2614,10 +3168,22 @@ mod tests {
                     .unwrap_or_else(|| panic!("{image_type} declares {kind}"));
                 assert_eq!(output.name, "buildcrab-kiwi", "{image_type} {kind}");
             }
+            let sbom_outputs: Vec<&Output> = plan
+                .declaration()
+                .outputs
+                .iter()
+                .filter(|output| output.kind.starts_with("sbom-"))
+                .collect();
+            assert_eq!(sbom_outputs.len(), 2, "{image_type} sbom outputs");
+            assert!(
+                sbom_outputs
+                    .iter()
+                    .all(|output| output.name == "buildcrab-kiwi"),
+                "{image_type} sbom declared under recipe prefix: {sbom_outputs:?}"
+            );
             let stem = "buildcrab-kiwi.x86_64-1.2.3";
-            let artifact = |kind: &str, name: String| {
-                ArtifactRef::new(kind, format!("kiwi/{name}")).unwrap()
-            };
+            let artifact =
+                |kind: &str, name: String| ArtifactRef::new(kind, format!("kiwi/{name}")).unwrap();
             let manifest = ArtifactManifest::new(
                 vec![
                     artifact("kiwi-image", format!("{stem}.{image_type}.tar")),
@@ -2626,27 +3192,28 @@ mod tests {
                         format!("{stem}.{image_type}.containerinfo"),
                     ),
                     artifact("pkgsummaries", format!("{stem}.pkgsummaries")),
+                    artifact("sbom-spdx", format!("{stem}.{image_type}.spdx.json")),
+                    artifact("sbom-cyclonedx", format!("{stem}.{image_type}.cdx.json")),
                 ],
                 false,
             )
             .unwrap();
             buildcrab_core::engine::validate_declared_outputs(&plan, &manifest)
-                .unwrap_or_else(|error| {
-                    panic!("{image_type} versioned sidecars refused: {error}")
-                });
+                .unwrap_or_else(|error| panic!("{image_type} versioned sidecars refused: {error}"));
             // A missing containerinfo still fails naming
             // the kind, never satisfied by the archive.
             let manifest = ArtifactManifest::new(
                 vec![
                     artifact("kiwi-image", format!("{stem}.{image_type}.tar")),
                     artifact("pkgsummaries", format!("{stem}.pkgsummaries")),
+                    artifact("sbom-spdx", format!("{stem}.{image_type}.spdx.json")),
+                    artifact("sbom-cyclonedx", format!("{stem}.{image_type}.cdx.json")),
                 ],
                 false,
             )
             .unwrap();
             let error =
-                buildcrab_core::engine::validate_declared_outputs(&plan, &manifest)
-                    .unwrap_err();
+                buildcrab_core::engine::validate_declared_outputs(&plan, &manifest).unwrap_err();
             assert!(error.contains("containerinfo"), "{image_type}: {error}");
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -2683,7 +3250,7 @@ mod tests {
             .iter()
             .map(|arg| arg.resolve(""))
             .collect();
-        let (prefix, suffix) = (&args[4], &args[5]);
+        let stamp_args = &args[4..];
 
         let bin = dir.join("bin");
         let target = dir.join("kiwi");
@@ -2699,8 +3266,7 @@ mod tests {
             std::process::Command::new("sh")
                 .args(["-c", CONTAINER_POSTPROCESS_SCRIPT, "sh"])
                 .arg(target)
-                .arg(prefix)
-                .arg(suffix)
+                .args(stamp_args)
                 .env(
                     "PATH",
                     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),

@@ -345,9 +345,12 @@ from a sibling `debian.control`, else `Package-List`, else
 `Binary` + `Architecture` with the `.deb` artifact spec a
 glob where per-package architectures are unknown. The final
 version gains `-1` when the template carries no Debian
-revision and `+<release>` under a release tag, which
-refuses without a scheduler release. An in-root transform
-step generates the stock source package — orig tarball
+revision and `+<release>` under a release tag
+(`DEBTRANSFORM-RELEASE` or `OBS-DCH-RELEASE` with a
+truthy value, as stock debtransform tests it: anything
+but empty or `0`; an empty or `0` tag builds
+unstamped), which refuses without a scheduler
+release. An in-root transform step generates the stock source package — orig tarball
 (converted to gzip), a `1.0` diff or quilt debian tarball,
 and the rewritten `.dsc` with checksums — judging archive
 contents there: traversal entries, links or special files
@@ -451,8 +454,8 @@ unlisted source format, unknown `DEBTRANSFORM*` fields
 and a `DEBTRANSFORM*` field other than
 `DEBTRANSFORM-FILES` on a stock quilt listing, an
 unlisted `debian.tar.*` compression, a series option
-other than `-p<level>`, a release tag value other than
-`1` or without a scheduler release, `Build-Conflicts*`
+other than `-p<level>`, a truthy release tag without a
+scheduler release, `Build-Conflicts*`
 (declaration carries no conflicts field), a binary
 `Build-Profiles` or non-`deb` `Package-Type`, a
 baselibs-deb `x86` target or local generation-shaping

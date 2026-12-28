@@ -3079,6 +3079,23 @@ mod tests {
         }
     }
 
+    /// The generation-script end-to-end tests build an
+    /// x86_64 fixture package with the host rpmbuild;
+    /// a host whose rpmbuild has no x86_64 target
+    /// (arm64 macOS) skips them like a missing tool.
+    fn host_rpmbuild_builds_x86_64() -> bool {
+        let Ok(output) = std::process::Command::new("rpmbuild")
+            .arg("--showrc")
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("compatible build archs:"))
+            .is_some_and(|archs| archs.split_whitespace().any(|arch| arch == "x86_64"))
+    }
+
     fn fixture(spec: &str, conf: Option<&str>) -> (Fixture, SpecSummary) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -4609,6 +4626,9 @@ mod tests {
         // symlink with its recorded target (never a 0-byte
         // regular file) and the .pc file is carried, as
         // stock's global filter carries it.
+        if !host_rpmbuild_builds_x86_64() {
+            return;
+        }
         for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio", "awk"] {
             if std::process::Command::new(tool)
                 .arg("--version")
@@ -5963,6 +5983,9 @@ mod tests {
         // package carrying two prefixes, a GIF icon, and a
         // capability-carrying library generates a package
         // carrying all three exactly.
+        if !host_rpmbuild_builds_x86_64() {
+            return;
+        }
         for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
             if std::process::Command::new(tool)
                 .arg("--version")
@@ -6203,6 +6226,9 @@ mod tests {
         // relocated *-config script, and a %lang %ghost
         // symlink generates a package carrying owner, group,
         // lang, and the hardlink grouping exactly.
+        if !host_rpmbuild_builds_x86_64() {
+            return;
+        }
         for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
             if std::process::Command::new(tool)
                 .arg("--version")

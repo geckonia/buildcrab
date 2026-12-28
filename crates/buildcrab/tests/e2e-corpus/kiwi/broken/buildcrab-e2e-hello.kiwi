@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<image name="buildcrab-e2e-hello" schemaversion="7.4">
+  <description type="system">
+    <author>buildcrab fixture</author>
+    <contact>buildcrab@example.invalid</contact>
+    <specification>buildcrab kiwi fixture broken image</specification>
+  </description>
+  <preferences>
+    <version>1.2.3</version>
+    <packagemanager>zypper</packagemanager>
+    <type image="oem" filesystem="ext4"/>
+  </preferences>
+  <repository type="rpm-md">
+    <source path="obsrepositories:/"/>
+  </repository>
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+  <packages type="image">
+    <!-- Deliberately broken: no pool carries this package,
+         so building against a real pool must fail. -->
+    <package name="buildcrab-e2e-missing"/>
+  </packages>
+</image>

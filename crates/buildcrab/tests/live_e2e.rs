@@ -250,10 +250,12 @@ const DEB_BASELIBS: Case = Case {
     ..DEB_HELLO
 };
 
-// The origtar form: the control-form build.origtar tarball
-// exports gzipped beside the source root before the build,
-// on the claimed tuple (local dual-run proof; the flat OBS
-// corpus upload cannot carry the directory).
+// The origtar form: the control-form build.origtar
+// directory exports beside the source root before the
+// build, one tarball gzipped and one recreated through
+// its pristine-tar delta, on the claimed tuple (local
+// dual-run proof; the flat OBS corpus upload cannot carry
+// the directory).
 const DEB_ORIGTAR: Case = Case {
     key: "deb_origtar_builds",
     fixture: "deb/origtar",
@@ -264,6 +266,7 @@ const DEB_ORIGTAR: Case = Case {
         "buildcrab-e2e-origtar_1.2.3.dsc",
         "buildcrab-e2e-origtar_1.2.3.tar.xz",
         "upstream.tar.gz",
+        "pristine.tar.gz",
     ],
     metadata_expect: &[
         "Package: buildcrab-e2e-origtar",

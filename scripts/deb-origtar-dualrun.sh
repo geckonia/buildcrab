@@ -1,13 +1,16 @@
 #!/bin/sh
 # Local dual-run proof for the control-form build.origtar
-# gzip export.
+# export, gzip and pristine-tar delta forms mixed in one
+# directory.
 #
 # The OBS corpus cannot carry this shape: package sources
 # upload as flat files, so no build.origtar directory
 # dual-runs there. Stock builds the shape from a source
 # tree (scmsync): recipe_prepare_dsc exports each
-# build.origtar/*.tar gzipped beside the topdir
-# (dsc_export_origtar), removes the directory, moves the
+# build.origtar/*.tar beside the topdir
+# (dsc_export_origtar), recreating through its
+# pristine-tar delta when one is present and gzipping
+# otherwise, removes the directory, moves the
 # sources to BUILD, and dpkg-buildpackage builds
 # source-inclusive. This script runs that stock arm and
 # the engine arm (scripts/e2e-live.sh deb_origtar_builds,
@@ -20,18 +23,16 @@
 # Maintainer, Build-Depends), the source tarball payload
 # listing (entry prefix waived, so a build.origtar tree
 # leaking into either source package differs), the
-# .changes/.buildinfo Source/Version identity, and the
-# exported upstream.tar.gz tar payload (listing, content,
-# and decompressed bytes). The gzip header timestamp is
-# not compared: stock gzip stamps wall-clock time, the
-# engine exports with gzip -n, matching the claim
-# evidence waived differences. Build-date-bearing content
-# (.buildinfo and .changes checksums and dates,
-# Installed-Size) is not compared either. The fixture is
-# the gzip form; the pristine-tar delta form recreates
-# through a different tool, is asserted at the
-# declare/validate_init/plan level in unit tests, and
-# still refuses on the claimed tuple.
+# .changes/.buildinfo Source/Version identity, and both
+# exported tarballs (upstream.tar.gz gzipped,
+# pristine.tar.gz recreated through its delta: listing,
+# content, and decompressed bytes, the delta form's
+# recreated bytes exactly). The gzip form's header
+# timestamp is not compared: stock gzip stamps wall-clock
+# time, the engine exports with gzip -n, matching the
+# claim evidence waived differences. Build-date-bearing
+# content (.buildinfo and .changes checksums and dates,
+# Installed-Size) is not compared either.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -68,7 +69,24 @@ podman run --rm --network=none \
         chmod +x /usr/bin/buildcrab-e2e-dep
         cp -a /src /tmp/SOURCES
         for tar in /tmp/SOURCES/build.origtar/*.tar; do
-            gzip < "$tar" > "/tmp/$(basename "$tar").gz"
+            delta=
+            for candidate in "$tar"*.delta ""; do
+                if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+                    delta=$candidate
+                    break
+                fi
+            done
+            if [ -n "$delta" ]; then
+                output=$(basename "$delta" .delta)
+                mkdir /tmp/pristine_tar_tmp
+                (cd /tmp/pristine_tar_tmp && tar xf - && cd * && \
+                    pristine-tar gentar \
+                    "/tmp/SOURCES/build.origtar/$(basename "$delta")" \
+                    "/tmp/$output") < "$tar"
+                rm -rf /tmp/pristine_tar_tmp
+            else
+                gzip < "$tar" > "/tmp/$(basename "$tar").gz"
+            fi
         done
         rm -rf /tmp/SOURCES/build.origtar
         mv /tmp/SOURCES /tmp/BUILD
@@ -77,7 +95,8 @@ podman run --rm --network=none \
             cat /tmp/stock-build.log >&2
             exit 1
         }
-        cp /tmp/buildcrab-e2e-origtar_1.2.3* /tmp/upstream.tar.gz /out/
+        cp /tmp/buildcrab-e2e-origtar_1.2.3* /tmp/upstream.tar.gz \
+            /tmp/pristine.tar.gz /out/
     '
 
 # Engine arm: the claimed-tuple live e2e case, keeping its
@@ -101,14 +120,16 @@ fi
 engine_dir=$(dirname "$engine_deb")
 mkdir "$work/engine"
 cp "$engine_dir"/buildcrab-e2e-origtar_1.2.3* "$work/engine/"
-# The export lands beside the source root, in the same
+# The exports land beside the source root, in the same
 # artifact directory as the .deb; a copy anywhere else in
 # the case root is not the exported artifact.
-if [ ! -f "$engine_dir/upstream.tar.gz" ]; then
-    echo "deb-origtar-dualrun: engine upstream.tar.gz not beside the .deb in $engine_dir" >&2
-    exit 1
-fi
-cp "$engine_dir/upstream.tar.gz" "$work/engine/"
+for export in upstream.tar.gz pristine.tar.gz; do
+    if [ ! -f "$engine_dir/$export" ]; then
+        echo "deb-origtar-dualrun: engine $export not beside the .deb in $engine_dir" >&2
+        exit 1
+    fi
+    cp "$engine_dir/$export" "$work/engine/"
+done
 
 # Compare inside the image, where dpkg-deb lives.
 podman run --rm --network=none \
@@ -176,18 +197,26 @@ podman run --rm --network=none \
                 fi
             done
         done
-        stock_orig=$(tar -tzf /stock/upstream.tar.gz | sort)
-        engine_orig=$(tar -tzf /engine/upstream.tar.gz | sort)
-        if [ "$stock_orig" != "$engine_orig" ]; then
-            echo "exported origtar listing differs:" >&2
-            echo "stock: $stock_orig" >&2
-            echo "engine: $engine_orig" >&2
-            exit 1
-        fi
-        stock_orig_sum=$(gzip -dc /stock/upstream.tar.gz | sha256sum | awk "{print \$1}")
-        engine_orig_sum=$(gzip -dc /engine/upstream.tar.gz | sha256sum | awk "{print \$1}")
-        if [ "$stock_orig_sum" != "$engine_orig_sum" ]; then
-            echo "exported origtar payload bytes differ" >&2
+        for export in upstream.tar.gz pristine.tar.gz; do
+            stock_orig=$(tar -tzf "/stock/$export" | sort)
+            engine_orig=$(tar -tzf "/engine/$export" | sort)
+            if [ "$stock_orig" != "$engine_orig" ]; then
+                echo "exported $export listing differs:" >&2
+                echo "stock: $stock_orig" >&2
+                echo "engine: $engine_orig" >&2
+                exit 1
+            fi
+            stock_orig_sum=$(gzip -dc "/stock/$export" | sha256sum | awk "{print \$1}")
+            engine_orig_sum=$(gzip -dc "/engine/$export" | sha256sum | awk "{print \$1}")
+            if [ "$stock_orig_sum" != "$engine_orig_sum" ]; then
+                echo "exported $export payload bytes differ" >&2
+                exit 1
+            fi
+        done
+        # The delta form recreates the original tarball
+        # byte-identical in both arms, gzip header included.
+        if ! cmp -s /stock/pristine.tar.gz /engine/pristine.tar.gz; then
+            echo "exported pristine.tar.gz recreated bytes differ" >&2
             exit 1
         fi
         echo "deb origtar dual-run clean: $stock_names" | tr "\n" " "

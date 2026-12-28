@@ -510,9 +510,8 @@ overlay and `build.origtar` export are not in the corpus,
 whose upload shape is flat files — both are claim
 evidence by the local dual-run route
 (`scripts/deb-overlay-dualrun.sh`,
-`scripts/deb-origtar-dualrun.sh`); the origtar
-pristine-tar delta form stays fixture-tested and
-refuses on the claimed tuple); arch `PKGBUILD`
+`scripts/deb-origtar-dualrun.sh`, the origtar fixture
+mixing the gzip and pristine-tar delta forms); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with

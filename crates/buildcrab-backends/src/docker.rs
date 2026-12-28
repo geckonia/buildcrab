@@ -78,7 +78,25 @@
 //! or `scm` through the sources `_scmsync.obsinfo`
 //! mtime) stamps podman `--timestamp=<epoch>`; garbage
 //! and a missing named input refuse instead of stock
-//! warn-and-continue. Build
+//! warn-and-continue. A declared `source_date_epoch`
+//! arms the reproducible profile whether or not the
+//! flag travels: the timestamp stamps the declared
+//! epoch, every plan step (load, build, save/push,
+//! packages, SBOM) carries the canonical build
+//! environment with the Go compression scheduler pinned
+//! to one processor (`GOMAXPROCS=1`; podman spells no
+//! compression thread option), and the containerinfo
+//! and SBOM buildtime stamps are the declared epoch
+//! instead of wall time or a differing metadata stamp.
+//! A flag naming a different epoch than the declared
+//! one refuses instead of picking a winner. Bounds not
+//! pinned: the OCI-archive push stamps tar member
+//! mtimes with wall time (the compressed blobs and the
+//! docker-archive save are deterministic under the
+//! stamp), and the recipe `RUN` environment stays the
+//! recipe and base image's declared shape, which no
+//! step environment reaches (#305, #306). An epoch-less
+//! build is stock exact and carries no profile. Build
 //! arguments are modelled: each
 //! `dockerarg:NAME=value` buildflag passes as a typed
 //! `--build-arg` in config order, then a flavour
@@ -177,11 +195,11 @@ use super::docker_containerinfo::{
     version_from_tags,
 };
 use super::{
-    BuildflagContext, BuildflagPolicy, DOCKER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
-    docker_build_args, other_artifact_spec, package_identity, package_summaries_enabled,
-    parse_dockerarg, read_recipe, resolve_container_timestamp, staged_recipe_dir,
-    validate_buildflags, validate_distro_settings, validate_image_init, validate_image_plan,
-    workdir,
+    BuildflagContext, BuildflagPolicy, ContainerTimestamp, DOCKER_REQUEST_FIELDS,
+    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, other_artifact_spec,
+    package_identity, package_summaries_enabled, parse_dockerarg, read_recipe, scm_timestamp,
+    staged_recipe_dir, validate_buildflags, validate_distro_settings, validate_image_init,
+    validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -1184,8 +1202,8 @@ fn sbom_step(
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
             request
-                .metadata()
-                .buildtime()
+                .source_date_epoch()
+                .or_else(|| request.metadata().buildtime())
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1328,8 +1346,9 @@ fn validate_annotation(request: &BuildRequest, recipe: &DockerRecipe) -> Result<
 /// BuildVersion or first numeric tag, release the
 /// scheduler counter (never `#!BuildRelease:`),
 /// milestone from `#!Milestone:`, tags normalised with
-/// `:latest`, buildtime from request metadata else the
-/// current time as stock stamps it, disturl from
+/// `:latest`, buildtime the declared epoch under the
+/// reproducible profile, else request metadata, else
+/// the current time as stock stamps it, disturl from
 /// request metadata. Repos and base-registry fields
 /// ride from the typed base-container annotation in
 /// request metadata (stock `containers/annotation`):
@@ -1342,7 +1361,13 @@ fn containerinfo(
     recipe: &DockerRecipe,
     stem: &str,
 ) -> Result<String, BackendError> {
-    let buildtime = match request.metadata().buildtime() {
+    // Under the reproducible profile the generated
+    // metadata timestamp is the declared epoch, never
+    // wall time or a differing metadata stamp.
+    let buildtime = match request
+        .source_date_epoch()
+        .or_else(|| request.metadata().buildtime())
+    {
         Some(buildtime) => buildtime,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1486,6 +1511,63 @@ fn container_formats(request: &BuildRequest) -> Result<(&'static str, &'static s
     Ok((build_format, compression))
 }
 
+/// The epoch the plan stamps as podman
+/// `--timestamp=<epoch>`, judged whole at every
+/// boundary. A declared `source_date_epoch` arms the
+/// reproducible profile and stamps itself whether or
+/// not the `container-timestamp` flag travels; a flag
+/// naming the same epoch (numeric or `scm`) agrees, a
+/// flag naming a different epoch refuses instead of
+/// picking a winner between present inputs, and a
+/// `source_date_epoch` flag with no declared epoch
+/// refuses instead of stock warn-and-continue. Without
+/// a declared epoch the flag alone stamps as stock,
+/// and no flag stamps nothing.
+fn docker_timestamp(request: &BuildRequest) -> Result<Option<u64>, BackendError> {
+    let flag = container_timestamp_flag(request, BuildflagPolicy::docker())?;
+    let declared = request.source_date_epoch();
+    let flagged = match flag {
+        None => None,
+        Some(ContainerTimestamp::Epoch(epoch)) => Some(epoch),
+        Some(ContainerTimestamp::Scm) => Some(scm_timestamp(request)?),
+        Some(ContainerTimestamp::SourceDateEpoch) => Some(declared.ok_or_else(|| {
+            unsupported(
+                "buildflag container-timestamp:source_date_epoch has no \
+                 source_date_epoch on the request; refusing instead of \
+                 building unpinned"
+                    .into(),
+            )
+        })?),
+    };
+    match (flagged, declared) {
+        (Some(flagged), Some(declared)) if flagged != declared => Err(unsupported(format!(
+            "container-timestamp epoch {flagged} disagrees with the declared \
+             source_date_epoch {declared}; refusing instead of picking a winner"
+        ))),
+        (Some(flagged), _) => Ok(Some(flagged)),
+        (None, declared) => Ok(declared),
+    }
+}
+
+/// The docker reproducible profile environment for
+/// every plan step, when an epoch is declared. Without
+/// a declared epoch the map is empty and no profile is
+/// invented.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::docker_profile_environment(epoch)
+                .map_err(|error| unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+        None => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -1524,7 +1606,7 @@ impl RecipeBackend for DockerBackend {
         // Judge the container timestamp whole at init:
         // a garbage flag or a missing named input refuses
         // before the root is adopted, not at plan.
-        resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
+        docker_timestamp(request)?;
         container_formats(request)?;
         if request
             .metadata()
@@ -1579,7 +1661,7 @@ impl RecipeBackend for DockerBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         let flags = docker_buildflags(request)?;
-        resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
+        docker_timestamp(request)?;
         container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
@@ -1660,9 +1742,10 @@ impl RecipeBackend for DockerBackend {
             build_args.push(StepText::literal(format!("BUILD_FLAVOR={flavor}")));
         }
         // The judged container timestamp, stamped as
-        // stock stamps it for podman; no flag, no option.
-        if let Some(epoch) = resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?
-        {
+        // stock stamps it for podman; a declared epoch
+        // stamps itself even with no flag, arming the
+        // reproducible profile.
+        if let Some(epoch) = docker_timestamp(request)? {
             build_args.push(StepText::literal(format!("--timestamp={epoch}")));
         }
         // Stock appends the disturl as an
@@ -1793,6 +1876,16 @@ impl RecipeBackend for DockerBackend {
                 &sbom_outputs,
             )?);
         }
+        // The reproducible profile environment travels
+        // on every step, so the podman, save/push,
+        // packages, and SBOM processes see canonical
+        // values instead of ambient ones; epoch-less,
+        // the map is empty and steps stay stock.
+        let profile_env = reproducible_step_env(request)?;
+        let steps = steps
+            .into_iter()
+            .map(|step| step.with_env(profile_env.clone()))
+            .collect();
         let plan = BuildPlan::new(
             declaration(request, &recipe, flavor, pkgsummaries, &flags.sbom_formats)?,
             context.mode(),
@@ -2045,16 +2138,146 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
-        // A typed epoch no flag consumes refuses instead
-        // of dropping.
-        let (_dir, request) = request_with("Dockerfile", RECIPE);
-        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
-        assert!(DockerBackend::new().declare(&request).is_err());
+        // A typed epoch beside a flag naming a different
+        // epoch refuses: present inputs that disagree
+        // never pick a winner.
         let (_dir, request) = request_with("Dockerfile", RECIPE);
         let request = with_buildflags(request, &["container-timestamp:123"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
+        assert!(DockerBackend::new().validate_init(&request).is_err());
         assert!(DockerBackend::new().declare(&request).is_err());
+        assert!(
+            DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn declared_epoch_arms_reproducible_profile_without_flag() {
+        // A typed epoch alone arms the profile: the
+        // timestamp stamps without the buildflag, every
+        // step (load and SBOM included) carries the
+        // canonical environment with the compression
+        // thread count pinned, and the containerinfo and
+        // SBOM buildtime stamps are the epoch, not wall
+        // time or a differing metadata stamp.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let backend = DockerBackend::new();
+        assert!(backend.validate_init(&request).is_ok());
+        assert!(backend.declare(&request).is_ok());
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            build_args(&request)
+                .iter()
+                .any(|arg| arg == "--timestamp=1767225600"),
+            "{:?}",
+            build_args(&request)
+        );
+        let profile: std::collections::BTreeMap<String, StepText> =
+            buildcrab_core::reproducible::docker_profile_environment(1_767_225_600)
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect();
+        assert_eq!(profile["GOMAXPROCS"].to_string(), "1");
+        assert_eq!(profile["SOURCE_DATE_EPOCH"].to_string(), "1767225600");
+        assert_eq!(profile["TZ"].to_string(), "UTC");
+        for step in plan.build_steps() {
+            assert_eq!(step.env, profile, "step {}", step.id);
+        }
+        let containerinfo = &plan.config_files()[0].contents;
+        assert!(
+            containerinfo.contains("\"buildtime\" : 1767225600"),
+            "{containerinfo}"
+        );
+        // The load and SBOM steps carry the profile
+        // directly under a declared epoch, and the SBOM
+        // buildtime stamp is the declared epoch over a
+        // differing metadata stamp.
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let request = with_buildflags(
+            request.with_dependencies([base_dependency()].into_iter().collect()),
+            &["sbom:spdx"],
+        )
+        .with_sbom(
+            buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                .unwrap(),
+        )
+        .with_metadata(
+            buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
+        )
+        .with_source_date_epoch(1_767_225_600)
+        .unwrap();
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for id in ["podman-load", "docker-sbom"] {
+            let step = plan
+                .build_steps()
+                .iter()
+                .find(|step| step.id == id)
+                .expect(id);
+            assert_eq!(step.env, profile, "step {id}");
+        }
+        let sbom_args: Vec<String> = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-sbom")
+            .expect("docker-sbom step")
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            sbom_args.iter().any(|arg| arg == "1767225600"),
+            "sbom buildtime is the declared epoch: {sbom_args:?}"
+        );
+        assert!(
+            !sbom_args.iter().any(|arg| arg == "1700000000"),
+            "sbom buildtime is not the metadata stamp: {sbom_args:?}"
+        );
+        let containerinfo = &plan.config_files()[0].contents;
+        assert!(
+            containerinfo.contains("\"buildtime\" : 1767225600"),
+            "{containerinfo}"
+        );
+        // A flag naming the same epoch, numeric or scm,
+        // agrees with the profile and stamps as stock.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:1767225600"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(DockerBackend::new().declare(&request).is_ok());
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        std::fs::write(
+            dir.join("_scmsync.obsinfo"),
+            "commit: abc\nmtime: 1767225600\n",
+        )
+        .unwrap();
+        let request = with_buildflags(request, &["container-timestamp:scm"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(DockerBackend::new().declare(&request).is_ok());
+        // An scm mtime disagreeing with the declared
+        // epoch refuses.
+        std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 123\n").unwrap();
+        assert!(DockerBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        // Epoch-less stays stock: no stamp, no profile
+        // environment on any step.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for step in plan.build_steps() {
+            assert!(step.env.is_empty(), "step {}", step.id);
+        }
     }
 
     #[test]

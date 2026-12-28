@@ -241,6 +241,28 @@ seeds); identity and path variables stay executor-owned.
   is modelled; the perturbed-rerun gate is what detects
   it, and no claim covers it.
 
+- docker: a declared `source_date_epoch` arms the
+  profile with or without the `container-timestamp`
+  buildflag: podman `--timestamp=<declared epoch>`
+  stamps, every plan step (load, build, save/push,
+  packages, SBOM) carries the canonical build
+  environment plus `GOMAXPROCS=1` (podman spells no
+  compression thread option; the Go compression
+  writers follow the scheduler count), and the
+  containerinfo and SBOM buildtime stamps are the
+  declared epoch instead of wall time or a differing
+  metadata stamp. A flag naming a different epoch
+  refuses. Bounds not pinned: the OCI-archive push
+  stamps tar member mtimes with wall time and ignores
+  `SOURCE_DATE_EPOCH`, so a non-gzip archive wrapper
+  varies across runs even though its compressed blobs
+  and the docker-archive save are deterministic under
+  the stamp; and the recipe `RUN` environment stays
+  the recipe and base image's declared `ENV`/`ARG`
+  shape, which no step environment reaches. No claim
+  covers those shapes until that evidence exists
+  (#305, #306).
+
 - flatpak: the builder argv carries
   `--override-source-date-epoch=<declared epoch>`,
   replacing the builder default epoch (the manifest

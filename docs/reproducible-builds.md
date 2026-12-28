@@ -145,7 +145,15 @@ seeds); identity and path variables stay executor-owned.
   `SOURCE_DATE_EPOCH_MTIME` at epoch+1 beside the epoch, and
   strips payload compression thread flags at the same type
   and level, and pins the declared epoch as the
-  `source_date_epoch` macro. Distro, caller, or recipe
+  `source_date_epoch` macro. Every writer step carries
+  that epoch environment (rpmbuild, baselibs generation,
+  the genbuildreqs probe, the rpmlint log writer, and
+  the modulemd stamp); the writer-owned artifacts they
+  stamp directly (`OTHER/_generated_buildreqs`,
+  `OTHER/rpmlint.log`, `OTHER/_modulemd.yaml`)
+  pin mode 0644 and, under the epoch, the epoch+1 mtime
+  clamp instead of ambient umask and wall time. Distro,
+  caller, or recipe
   values that undefine a profile macro or set it to a
   non-profile value refuse naming the macro, as do
   a native-CPU flag (`-march=native`, `-mtune=native`,

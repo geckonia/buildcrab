@@ -1122,10 +1122,41 @@ fn stock_folded(text: &str, indent: usize) -> String {
 /// naming the package instead of writing a document the
 /// publisher would misread. Items render in stock shape:
 /// sequence items at the key indent, NEVRAs plain, license
-/// strings under stock quoting.
+/// strings under stock quoting. The stamped artifact
+/// carries canonical metadata: mode 0644 regardless of the
+/// ambient umask or a pre-existing file's mode, and under
+/// a declared epoch (the step environment carries
+/// `SOURCE_DATE_EPOCH`/`SOURCE_DATE_EPOCH_MTIME` beside
+/// rpmbuild and baselibs) the mtime clamp instead of wall
+/// time; a non-numeric epoch environment (both variables
+/// validated when present, leading zeros decimal, never
+/// octal) or a symlinked / non-regular pre-existing
+/// output refuses before anything is probed or written.
 pub const MODULEMD_STAMP_SCRIPT: &str = r##"set -e
 export LC_ALL=C
 topdir=$1; template=$2; out=$3
+# Validate the epoch environment and the output shape
+# before probing the artifact tree or writing anything:
+# both epoch variables validate when present, leading
+# zeros are decimal (strip them, never octal arithmetic),
+# and the mtime clamp is SOURCE_DATE_EPOCH_MTIME when
+# set, else epoch+1.
+epoch_mtime=
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  case "$SOURCE_DATE_EPOCH" in *[!0-9]*) echo "modulemd: SOURCE_DATE_EPOCH is not numeric: $SOURCE_DATE_EPOCH" >&2; exit 1;; esac
+  epoch=$SOURCE_DATE_EPOCH
+  while case "$epoch" in 0?*) true;; *) false;; esac; do epoch=${epoch#0}; done
+  [ "${#epoch}" -gt 10 ] && { echo "modulemd: SOURCE_DATE_EPOCH is out of range: $SOURCE_DATE_EPOCH" >&2; exit 1; }
+  epoch_mtime=$((epoch + 1))
+fi
+if [ -n "${SOURCE_DATE_EPOCH_MTIME:-}" ]; then
+  case "$SOURCE_DATE_EPOCH_MTIME" in *[!0-9]*) echo "modulemd: SOURCE_DATE_EPOCH_MTIME is not numeric: $SOURCE_DATE_EPOCH_MTIME" >&2; exit 1;; esac
+  epoch_mtime=$SOURCE_DATE_EPOCH_MTIME
+  while case "$epoch_mtime" in 0?*) true;; *) false;; esac; do epoch_mtime=${epoch_mtime#0}; done
+  [ "${#epoch_mtime}" -gt 10 ] && { echo "modulemd: SOURCE_DATE_EPOCH_MTIME is out of range: $SOURCE_DATE_EPOCH_MTIME" >&2; exit 1; }
+fi
+[ -L "$out" ] && { echo "modulemd: output is a symlink: $out" >&2; exit 1; }
+[ -e "$out" ] && [ ! -f "$out" ] && { echo "modulemd: output is not a regular file: $out" >&2; exit 1; }
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 # Fail closed on an artifact tree that cannot be read in
@@ -1244,7 +1275,11 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
 ' "$template" > "$work/out" || exit 1
 [ -s "$work/out" ] || { echo "modulemd: stamped document is empty; refusing" >&2; exit 1; }
 mkdir -p "$(dirname "$out")" || exit 1
-cat "$work/out" > "$out"
+cat "$work/out" > "$out" || exit 1
+chmod 644 "$out" || exit 1
+if [ -n "$epoch_mtime" ]; then
+  touch -d "@$epoch_mtime" "$out" || exit 1
+fi
 "##;
 
 #[cfg(test)]
@@ -1662,6 +1697,158 @@ data:
             Some(3)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The stamped artifact carries canonical metadata: mode
+    // 0644 whatever the ambient umask or a pre-existing
+    // file's mode, and under a declared epoch the mtime
+    // clamp (SOURCE_DATE_EPOCH_MTIME, else epoch+1) instead
+    // of wall time. A non-numeric epoch environment or a
+    // symlinked output refuses instead of stamping through
+    // it with ambient metadata.
+    #[cfg(unix)]
+    #[test]
+    fn stamp_script_pins_output_mode_and_mtime_under_epoch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn run(
+            case: &str,
+            epoch: &str,
+            epoch_mtime: &str,
+            setup: impl Fn(&std::path::Path),
+        ) -> (bool, String, Option<(u32, u64)>) {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-modulemd-stamp-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let topdir = dir.join("topdir");
+            std::fs::create_dir_all(topdir.join("RPMS/x86_64")).unwrap();
+            std::fs::create_dir_all(topdir.join("SRPMS")).unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm"), b"rpm").unwrap();
+            std::fs::write(topdir.join("SRPMS/demo-1-1.src.rpm"), b"rpm").unwrap();
+            let stub = dir.join("bin/rpm");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let template = render_template(SIDECAR, "demo", None).unwrap();
+            let template_path = dir.join("template.yaml");
+            std::fs::write(&template_path, &template).unwrap();
+            let out = topdir.join("OTHER/_modulemd.yaml");
+            setup(&out);
+            let path = format!(
+                "{}:{}",
+                dir.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    MODULEMD_STAMP_SCRIPT,
+                    "buildcrab-modulemd",
+                    topdir.to_str().unwrap(),
+                    template_path.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                ])
+                .env("PATH", path)
+                .env("SOURCE_DATE_EPOCH", epoch)
+                .env("SOURCE_DATE_EPOCH_MTIME", epoch_mtime)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let metadata = std::fs::metadata(&out).ok().map(|metadata| {
+                (
+                    metadata.permissions().mode() & 0o777,
+                    metadata
+                        .modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            (output.status.success(), stderr, metadata)
+        }
+
+        // Pre-existing 0600 output: mode and mtime pin to the
+        // declared clamp, not the file's ambient metadata.
+        let (ok, stderr, metadata) = run("epoch-mtime", "1765972800", "1765972801", |out| {
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(out, "stale\n").unwrap();
+            std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        assert!(ok, "epoch stamp: {stderr}");
+        assert_eq!(metadata, Some((0o644, 1_765_972_801)));
+        // Epoch alone derives the same clamp (epoch+1).
+        let (ok, stderr, metadata) = run("epoch-only", "1765972800", "", |_| {});
+        assert!(ok, "epoch-only stamp: {stderr}");
+        assert_eq!(metadata, Some((0o644, 1_765_972_801)));
+        // No epoch: mode still canonical, mtime unpinned.
+        let (ok, stderr, metadata) = run("no-epoch", "", "", |out| {
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(out, "stale\n").unwrap();
+            std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        assert!(ok, "epoch-less stamp: {stderr}");
+        assert_eq!(metadata.map(|(mode, _)| mode), Some(0o644));
+        // Leading zeros are decimal, never octal: 010
+        // derives mtime 11, 08 derives 9, and a zero-padded
+        // mtime clamps to its decimal value.
+        for (case, epoch, epoch_mtime, mtime) in [
+            ("leading-zero-epoch", "010", "", 11),
+            ("octal-digit-epoch", "08", "", 9),
+            ("padded-epoch", "0000000008", "", 9),
+            ("padded-mtime", "1765972800", "0001765972801", 1_765_972_801),
+        ] {
+            let (ok, stderr, metadata) = run(case, epoch, epoch_mtime, |_| {});
+            assert!(ok, "{case}: {stderr}");
+            assert_eq!(metadata, Some((0o644, mtime)), "{case}");
+        }
+        // Non-numeric epoch environment refuses by name,
+        // both variables validated when present (a valid
+        // mtime does not excuse a non-numeric epoch), and
+        // refusal is before any stamp: a pre-existing
+        // output keeps its content, mode, and mtime.
+        for (case, epoch, epoch_mtime) in [
+            ("bad-epoch", "notanepoch", ""),
+            ("bad-mtime", "1765972800", "notanepoch"),
+            ("bad-epoch-valid-mtime", "notanepoch", "1765972801"),
+            ("bad-mtime-valid-epoch", "1765972800", "08x"),
+        ] {
+            let (ok, stderr, metadata) = run(case, epoch, epoch_mtime, |out| {
+                std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+                std::fs::write(out, "stale\n").unwrap();
+                std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let status = std::process::Command::new("touch")
+                    .args(["-d", "@1234567890"])
+                    .arg(out)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            });
+            assert!(
+                !ok && stderr.contains("SOURCE_DATE_EPOCH"),
+                "{case}: {stderr}"
+            );
+            assert_eq!(
+                metadata,
+                Some((0o600, 1_234_567_890)),
+                "{case}: refusal must precede the stamp"
+            );
+        }
+        // A symlinked output is never stamped through.
+        let (ok, stderr, _) = run("symlinked-out", "1765972800", "1765972801", |out| {
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            let target = out.parent().unwrap().join("target.yaml");
+            std::fs::write(&target, "stale\n").unwrap();
+            std::os::unix::fs::symlink(&target, out).unwrap();
+        });
+        assert!(!ok && stderr.contains("symlink"), "symlinked out: {stderr}");
     }
 
     // The stamp script fails closed on an artifact tree it

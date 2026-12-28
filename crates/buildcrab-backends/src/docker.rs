@@ -85,22 +85,60 @@
 //! warn-and-continue. A declared `source_date_epoch`
 //! arms the reproducible profile whether or not the
 //! flag travels: the timestamp stamps the declared
-//! epoch, every plan step (load, build, save/push,
-//! packages, SBOM) carries the canonical build
+//! epoch, every plan step (load, save/push, archive
+//! pin, packages, SBOM) carries the canonical build
 //! environment with the Go compression scheduler pinned
 //! to one processor (`GOMAXPROCS=1`; podman spells no
 //! compression thread option), and the containerinfo
 //! and SBOM buildtime stamps are the declared epoch
 //! instead of wall time or a differing metadata stamp.
-//! A flag naming a different epoch than the declared
-//! one refuses instead of picking a winner. Bounds not
-//! pinned: the OCI-archive push stamps tar member
-//! mtimes with wall time (the compressed blobs and the
-//! docker-archive save are deterministic under the
-//! stamp), and the recipe `RUN` environment stays the
-//! recipe and base image's declared shape, which no
-//! step environment reaches (#305, #306). An epoch-less
-//! build is stock exact and carries no profile. Build
+//! The build step environment drops
+//! `SOURCE_DATE_EPOCH`: podman refuses `--timestamp`
+//! beside an environment or build-arg epoch as
+//! ambiguous (probed), so the timestamp is that step's
+//! epoch carrier. The canonical profile also reaches
+//! the recipe `RUN` environment through podman
+//! `--env` stamps, the one carrier that reaches `RUN`
+//! and instruction expansion over base-image `ENV` and
+//! `ARG` defaults (probed; a `--build-arg` reaches only
+//! a declared `ARG`, and `SOURCE_DATE_EPOCH` beside
+//! `--timestamp` refuses); the final image config
+//! therefore carries the canonical profile in its
+//! `Env`, a deliberate divergence from the stock
+//! recipe/base-only shape, stated because the stock
+//! shape leaves `RUN` ambient-shaped. A declared
+//! carrier naming a canonical key with a non-profile
+//! value — recipe `ENV`, `ARG` default, or
+//! `dockerarg:` — refuses instead of being silently
+//! overridden by the stamp, an expansion-valued
+//! canonical carrier fails closed unjudged, and a
+//! `dockerarg:` naming `SOURCE_DATE_EPOCH` beside a
+//! stamped timestamp refuses as the podman ambiguity
+//! it is. After the save/push step the archive is
+//! pinned before the sidecars introspect it: a
+//! non-gzip OCI archive is writer-retarred with member
+//! order sorted, owners zeroed, modes pinned, and
+//! member mtimes stamped at the epoch, its member
+//! shape judged whole and GNU tar required, because
+//! the podman push stamps wrapper mtimes with wall
+//! time and ignores `SOURCE_DATE_EPOCH` (probed) — a
+//! writer-owned wrapper shape diverging from stock
+//! wrapper bytes, whose compressed blobs are already
+//! deterministic under the stamp; a gzip docker
+//! archive, whose save zeroes member mtimes, pins only
+//! the archive file mode and mtime, as the OCI archive
+//! file does beside its retar. A flag naming a
+//! different epoch than the declared one refuses
+//! instead of picking a winner. The bound is the
+//! recipe's own command shape (a valueless predefined
+//! proxy `ARG`, which takes the host value into `RUN`,
+//! refuses as an unjudged host transfer): a `RUN` line assigning
+//! its own environment, and identity/path defaults
+//! (`HOME`, `PATH`, the UTS hostname) the base image
+//! and executor declare, stay declared-input-shaped,
+//! detected by the perturbed-rerun gate, never
+//! claimed. An epoch-less build is stock exact and
+//! carries no profile. Build
 //! arguments are modelled: each
 //! `dockerarg:NAME=value` buildflag passes as a typed
 //! `--build-arg` in config order, then a flavour
@@ -224,6 +262,24 @@ struct DockerRecipe {
     milestone: Option<String>,
     nosquash: bool,
     sbom_no_files_generation: bool,
+    /// Declared environment carriers (`ENV` entries and
+    /// `ARG` declarations, effective value judged) the
+    /// reproducible profile judges; collected always,
+    /// judged only under a declared epoch, so an
+    /// epoch-less recipe stays stock exact.
+    env_carriers: Vec<EnvCarrier>,
+}
+
+/// One declared environment carrier in the recipe: an
+/// `ENV` entry or an `ARG` declaration with its
+/// effective value (`None` for a valueless `ARG`, which
+/// the profile `--env` stamp fills), or an unparsable
+/// carrier line whose shape cannot be judged.
+struct EnvCarrier {
+    name: String,
+    value: Option<String>,
+    kind: &'static str,
+    unparsable: bool,
 }
 
 /// One modelled base image: the `FROM` reference split
@@ -492,6 +548,117 @@ fn expand_from(reference: &str, vars: &ArgVars) -> Result<String, BackendError> 
     Ok(expanded)
 }
 
+/// Split an `ENV`/`ARG` instruction tail into tokens,
+/// honouring single- and double-quoted spans and
+/// backslash escapes inside double quotes and outside
+/// quotes, as podman reads the plausible shapes
+/// (`ENV TZ=UTC LANG="C.UTF-8"`, `ARG TZ="Quoted
+/// Arg"`). Expansion `$` stays literal in the token:
+/// the profile judge refuses an expansion-valued
+/// canonical carrier unjudged rather than expanding
+/// it. An unclosed quote or a trailing escape is the
+/// unparsable shape, reported as `None` so the judge
+/// can fail closed under a declared epoch while an
+/// epoch-less recipe stays podman's to judge.
+fn env_tokens(rest: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut chars = rest.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            return Some(tokens);
+        }
+        let mut token = String::new();
+        while let Some(c) = chars.peek().copied() {
+            match c {
+                c if c.is_whitespace() => break,
+                '\'' | '"' => {
+                    chars.next();
+                    loop {
+                        match chars.next() {
+                            None => return None,
+                            Some(close) if close == c => break,
+                            Some('\\') if c == '"' => {
+                                let escaped = chars.next()?;
+                                token.push(escaped);
+                            }
+                            Some(other) => token.push(other),
+                        }
+                    }
+                }
+                '\\' => {
+                    chars.next();
+                    token.push(chars.next()?);
+                }
+                other => {
+                    chars.next();
+                    token.push(other);
+                }
+            }
+        }
+        tokens.push(token);
+    }
+}
+
+/// The declared carriers one `ENV` instruction carries:
+/// the pair form (`ENV NAME=value ...`) tokenised
+/// whole, or the legacy form (`ENV NAME value...`)
+/// whose value is the rest of the line verbatim. An
+/// unparsable or valueless shape records one unparsable
+/// carrier so the profile judge fails closed; the
+/// epoch-less build never judges it.
+fn env_instruction_carriers(rest: &str) -> Vec<EnvCarrier> {
+    let unparsable = || {
+        vec![EnvCarrier {
+            name: String::new(),
+            value: None,
+            kind: "ENV",
+            unparsable: true,
+        }]
+    };
+    let Some(tokens) = env_tokens(rest) else {
+        return unparsable();
+    };
+    let Some(first) = tokens.first() else {
+        return unparsable();
+    };
+    if !first.contains('=') {
+        // Legacy form: the value is the raw remainder
+        // after the name, not the tokenised form.
+        let Some((name, value)) = rest.split_once(char::is_whitespace) else {
+            return unparsable();
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return unparsable();
+        }
+        return vec![EnvCarrier {
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            kind: "ENV",
+            unparsable: false,
+        }];
+    }
+    let mut carriers = Vec::new();
+    for token in tokens {
+        let Some((name, value)) = token.split_once('=') else {
+            return unparsable();
+        };
+        if name.is_empty() {
+            return unparsable();
+        }
+        carriers.push(EnvCarrier {
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            kind: "ENV",
+            unparsable: false,
+        });
+    }
+    carriers
+}
+
 fn parse_docker(
     text: &str,
     scheduler_release: Option<&str>,
@@ -521,6 +688,7 @@ fn parse_docker(
     let mut milestone = None;
     let mut nosquash = false;
     let mut sbom_no_files_generation = false;
+    let mut env_carriers: Vec<EnvCarrier> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -684,6 +852,12 @@ fn parse_docker(
                             None => arg_value(&arg_vars, name).cloned().flatten(),
                         },
                     };
+                    env_carriers.push(EnvCarrier {
+                        name: name.to_owned(),
+                        value: value.clone(),
+                        kind: "ARG",
+                        unparsable: false,
+                    });
                     arg_vars.push((name.to_owned(), value));
                 }
             }
@@ -723,6 +897,43 @@ fn parse_docker(
                 } else {
                     Some(parse_base_image(&reference)?)
                 });
+            }
+            "ARG" => {
+                // An ARG after FROM is podman's for the
+                // build; its declared carriers are
+                // collected for the reproducible profile
+                // judge, effective value judged: a
+                // dockerarg value wins over the default,
+                // as podman resolves it.
+                match env_tokens(rest) {
+                    Some(tokens) if !tokens.is_empty() => {
+                        for token in tokens {
+                            let (name, default) = match token.split_once('=') {
+                                Some((name, default)) => (name, Some(default.to_owned())),
+                                None => (token.as_str(), None),
+                            };
+                            let value = match arg_value(&build_vars, name) {
+                                Some(value) => value.clone(),
+                                None => default,
+                            };
+                            env_carriers.push(EnvCarrier {
+                                name: name.to_owned(),
+                                value,
+                                kind: "ARG",
+                                unparsable: false,
+                            });
+                        }
+                    }
+                    _ => env_carriers.push(EnvCarrier {
+                        name: String::new(),
+                        value: None,
+                        kind: "ARG",
+                        unparsable: true,
+                    }),
+                }
+            }
+            "ENV" => {
+                env_carriers.extend(env_instruction_carriers(rest));
             }
             "ADD" => {
                 if rest.contains("://") {
@@ -849,6 +1060,7 @@ fn parse_docker(
         milestone,
         nosquash,
         sbom_no_files_generation,
+        env_carriers,
     })
 }
 
@@ -1576,6 +1788,218 @@ fn reproducible_step_env(
     }
 }
 
+/// Judge a `dockerarg:` naming `SOURCE_DATE_EPOCH`
+/// beside a stamped `--timestamp`: podman refuses the
+/// pair as ambiguous (probed, at any value), so the
+/// shape refuses at the boundary naming the carrier
+/// instead of failing the build step. Judged whenever
+/// a timestamp stamps, declared epoch or flag alone.
+fn judge_timestamp_dockerarg(
+    request: &BuildRequest,
+    dockerargs: &[String],
+) -> Result<(), BackendError> {
+    if docker_timestamp(request)?.is_none() {
+        return Ok(());
+    }
+    for dockerarg in dockerargs {
+        if let Some((name, _)) = parse_dockerarg(dockerarg)
+            && name == "SOURCE_DATE_EPOCH"
+        {
+            return Err(unsupported(
+                "docker dockerarg SOURCE_DATE_EPOCH beside the stamped \
+                 container timestamp is ambiguous to podman; refusing \
+                 instead of failing the build step"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Judge the declared environment carriers against the
+/// reproducible profile, flatpak-manifest style: a
+/// recipe `ENV` entry, `ARG` declaration, or
+/// `dockerarg:` naming a canonical profile key with a
+/// value other than the profile value refuses naming
+/// the key and carrier, instead of the `--env` stamp
+/// silently overriding a declared value; a consistent
+/// value and a valueless `ARG` (which the stamp fills)
+/// pass, a non-canonical key is the recipe's own
+/// environment and passes, and an expansion-valued or
+/// unparsable carrier cannot be judged and fails
+/// closed. Epoch-less, nothing judges and the recipe
+/// shape stays stock.
+fn judge_profile_carriers(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+    dockerargs: &[String],
+) -> Result<(), BackendError> {
+    let Some(epoch) = request.source_date_epoch() else {
+        return Ok(());
+    };
+    let profile = buildcrab_core::reproducible::docker_profile_environment(epoch)
+        .map_err(|error| unsupported(error.to_string()))?;
+    let judge = |name: &str, value: Option<&str>, kind: &str| -> Result<(), BackendError> {
+        let Some(expected) = profile.get(name) else {
+            return Ok(());
+        };
+        match value {
+            None => Ok(()),
+            Some(value) if value.contains('$') => Err(unsupported(format!(
+                "docker {kind} {name} carries an expansion value that \
+                 cannot be judged against the reproducible profile; \
+                 refusing instead of building stamped reproducible \
+                 with an unjudged override"
+            ))),
+            Some(value) if value != expected => Err(unsupported(format!(
+                "docker {kind} {name} is inconsistent with the \
+                 reproducible profile value {expected:?}; refusing \
+                 instead of building stamped reproducible with an \
+                 override"
+            ))),
+            Some(_) => Ok(()),
+        }
+    };
+    for dockerarg in dockerargs {
+        if let Some((name, value)) = parse_dockerarg(dockerarg) {
+            judge(name, Some(value), "dockerarg")?;
+        }
+    }
+    for carrier in &recipe.env_carriers {
+        // A valueless ARG naming a predefined proxy
+        // variable takes the host environment value into
+        // RUN (probed), an unjudged host transfer like
+        // flatpak secret-env; a declared default or
+        // dockerarg value is a declared input and
+        // passes, as does a recipe ENV entry.
+        if carrier.kind == "ARG"
+            && carrier.value.is_none()
+            && matches!(
+                carrier.name.as_str(),
+                "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "FTP_PROXY"
+                    | "NO_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "ftp_proxy"
+                    | "no_proxy"
+            )
+        {
+            return Err(unsupported(format!(
+                "docker ARG {} transfers a predefined proxy variable \
+                 from the host environment; refusing instead of \
+                 building stamped reproducible with an unjudged \
+                 host transfer",
+                carrier.name
+            )));
+        }
+        if carrier.unparsable {
+            return Err(unsupported(format!(
+                "docker {} carrier shape cannot be judged against the \
+                 reproducible profile; refusing instead of building \
+                 stamped reproducible with an unjudged override",
+                carrier.kind
+            )));
+        }
+        judge(&carrier.name, carrier.value.as_deref(), carrier.kind)?;
+    }
+    Ok(())
+}
+
+/// The archive pin step under a declared epoch, run
+/// after the save/push step and before the sidecars
+/// introspect the archive. A non-gzip OCI archive is
+/// writer-retarred: the podman push stamps tar member
+/// mtimes with wall time and ignores
+/// `SOURCE_DATE_EPOCH` (probed), so the member shape
+/// judges whole (the `blobs/sha256/<digest>` layout
+/// beside `index.json` and `oci-layout`, no duplicates,
+/// nothing else), extraction and retar pin member
+/// order bytewise, owners to zero, directory/file
+/// modes to 0755/0644, and member mtimes to the epoch,
+/// and a root without GNU tar fails the step naming it
+/// instead of publishing an unpinned wrapper. A gzip
+/// docker archive's save already zeroes member
+/// mtimes, so only the archive file pins. Either way
+/// the archive file mode and mtime pin to 0644 and the
+/// epoch. Values travel as positional parameters,
+/// never interpolated.
+fn archive_pin_step(
+    archive: &std::path::Path,
+    epoch: u64,
+    oci_archive: bool,
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"docker archive-pin: $1\" >&2; exit 1; }; \
+        archive=$1; epoch=$2; oci=$3; \
+        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
+        if test \"$oci\" = 1; then \
+        case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) ;; \
+        *) fail 'GNU tar is not installed in the build root; refusing to publish an unpinned OCI archive wrapper' ;; esac; \
+        tmp=$(mktemp -d) || fail 'cannot create a temporary directory'; \
+        trap 'chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"' EXIT; \
+        tar -tf \"$archive\" > \"$tmp/members\" \
+        || fail \"cannot list archive $archive\"; \
+        test -z \"$(sort \"$tmp/members\" | uniq -d)\" \
+        || fail \"archive $archive carries duplicate members; refusing\"; \
+        blobs=0; \
+        while IFS= read -r member; do \
+        case \"$member\" in \
+        blobs/|blobs/sha256/|index.json|oci-layout) ;; \
+        blobs/sha256/*) \
+        digest=${member#blobs/sha256/}; \
+        test \"${#digest}\" -eq 64 \
+        || fail \"archive member $member is not a sha256 blob; refusing\"; \
+        case \"$digest\" in *[!0-9a-f]*) \
+        fail \"archive member $member is not a sha256 blob; refusing\" ;; esac; \
+        blobs=$((blobs + 1)) ;; \
+        *) fail \"archive member $member is not a modelled OCI archive member; refusing\" ;; \
+        esac; done < \"$tmp/members\"; \
+        test \"$blobs\" -gt 0 \
+        || fail \"archive $archive carries no blobs; refusing\"; \
+        grep -qx 'index.json' \"$tmp/members\" \
+        || fail \"archive $archive carries no index.json; refusing\"; \
+        grep -qx 'oci-layout' \"$tmp/members\" \
+        || fail \"archive $archive carries no oci-layout; refusing\"; \
+        tar -tvf \"$archive\" > \"$tmp/types\" \
+        || fail \"cannot list archive $archive\"; \
+        while IFS= read -r line; do \
+        case \"$line\" in d*|-*) ;; \
+        *) fail \"archive $archive carries a non-file member; refusing\" ;; \
+        esac; done < \"$tmp/types\"; \
+        mkdir \"$tmp/tree\"; \
+        tar -xpf \"$archive\" -C \"$tmp/tree\" \
+        || fail \"cannot extract archive $archive\"; \
+        find \"$tmp/tree\" -type d -exec chmod 0755 {} +; \
+        find \"$tmp/tree\" -type f -exec chmod 0644 {} +; \
+        test -z \"$(find \"$tmp/tree\" ! -type d ! -type f -print)\" \
+        || fail \"archive $archive carries a non-file member; refusing\"; \
+        tar --sort=name --numeric-owner --owner=0 --group=0 \
+        --mtime=@\"$epoch\" --pax-option=delete=atime,delete=ctime \
+        -cf \"$tmp/archive.tar\" -C \"$tmp/tree\" blobs index.json oci-layout \
+        || fail \"cannot retar archive $archive\"; \
+        mv \"$tmp/archive.tar\" \"$archive\" \
+        || fail \"cannot write archive $archive\"; \
+        fi; \
+        chmod 0644 \"$archive\"; \
+        touch -d @\"$epoch\" \"$archive\"";
+    Ok(Step::build(
+        "docker-archive-pin",
+        BuildCommand::new_typed(
+            "/bin/sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(SCRIPT),
+                StepText::literal("buildcrab-docker-archive-pin"),
+                StepText::root_path(workdir(archive)?),
+                StepText::literal(epoch.to_string()),
+                StepText::literal(if oci_archive { "1" } else { "0" }),
+            ],
+        )?,
+    ))
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -1616,6 +2040,7 @@ impl RecipeBackend for DockerBackend {
         // a garbage flag or a missing named input refuses
         // before the root is adopted, not at plan.
         docker_timestamp(request)?;
+        judge_timestamp_dockerarg(request, &flags.dockerargs)?;
         container_formats(request)?;
         if request
             .metadata()
@@ -1672,6 +2097,7 @@ impl RecipeBackend for DockerBackend {
         super::refuse_modulemd_sidecar(request, "docker")?;
         let flags = docker_buildflags(request)?;
         docker_timestamp(request)?;
+        judge_timestamp_dockerarg(request, &flags.dockerargs)?;
         container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
@@ -1681,6 +2107,7 @@ impl RecipeBackend for DockerBackend {
             &flags.dockerargs,
             name.strip_prefix("Dockerfile."),
         )?;
+        judge_profile_carriers(request, &recipe, &flags.dockerargs)?;
         declaration(
             request,
             &recipe,
@@ -1711,6 +2138,7 @@ impl RecipeBackend for DockerBackend {
             &flags.dockerargs,
             flavor,
         )?;
+        judge_profile_carriers(request, &recipe, &flags.dockerargs)?;
         let stem = artifact_stem(request, &recipe, flavor)?;
         let pkgsummaries = pkgsummaries_requested(request)?;
         let staged_base = staged_base_image(request, &recipe)?;
@@ -1758,6 +2186,23 @@ impl RecipeBackend for DockerBackend {
         // reproducible profile.
         if let Some(epoch) = docker_timestamp(request)? {
             build_args.push(StepText::literal(format!("--timestamp={epoch}")));
+        }
+        // Under a declared epoch the canonical profile
+        // reaches the recipe RUN environment through
+        // `--env` stamps: the one carrier that reaches
+        // RUN and instruction expansion over base ENV
+        // and ARG defaults (probed), where a build-arg
+        // reaches only a declared ARG and an epoch
+        // build-arg beside `--timestamp` refuses. The
+        // final image config carries the profile in
+        // its Env, the stated divergence from stock.
+        if let Some(epoch) = request.source_date_epoch() {
+            let profile = buildcrab_core::reproducible::docker_profile_environment(epoch)
+                .map_err(|error| unsupported(error.to_string()))?;
+            for (key, value) in profile {
+                build_args.push(StepText::literal("--env"));
+                build_args.push(StepText::literal(format!("{key}={value}")));
+            }
         }
         // Stock appends the disturl as an
         // `org.openbuildservice.disturl` LABEL when the
@@ -1837,6 +2282,13 @@ impl RecipeBackend for DockerBackend {
         }
         steps.push(build_step);
         steps.push(save_step);
+        // Under a declared epoch the saved archive pins
+        // before the sidecars introspect it: the OCI
+        // wrapper retars deterministic, the gzip
+        // archive file pins mode and mtime.
+        if let Some(epoch) = request.source_date_epoch() {
+            steps.push(archive_pin_step(&archive, epoch, compression != "gzip")?);
+        }
         let packages = other.join(format!("{stem}.packages"));
         let basepackages = other.join(format!("{stem}.basepackages"));
         let summaries = other.join(format!("{stem}.pkgsummaries"));
@@ -1890,13 +2342,24 @@ impl RecipeBackend for DockerBackend {
         }
         // The reproducible profile environment travels
         // on every step, so the podman, save/push,
-        // packages, and SBOM processes see canonical
-        // values instead of ambient ones; epoch-less,
-        // the map is empty and steps stay stock.
+        // archive-pin, packages, and SBOM processes see
+        // canonical values instead of ambient ones;
+        // epoch-less, the map is empty and steps stay
+        // stock. The build step drops SOURCE_DATE_EPOCH:
+        // podman refuses `--timestamp` beside an
+        // environment epoch as ambiguous (probed), so
+        // the timestamp carries the epoch there and the
+        // `--env` stamps carry it into RUN.
         let profile_env = reproducible_step_env(request)?;
         let steps = steps
             .into_iter()
-            .map(|step| step.with_env(profile_env.clone()))
+            .map(|step| {
+                let mut env = profile_env.clone();
+                if step.id == "podman-build" {
+                    env.remove("SOURCE_DATE_EPOCH");
+                }
+                step.with_env(env)
+            })
             .collect();
         let plan = BuildPlan::new(
             declaration(request, &recipe, flavor, pkgsummaries, &flags.sbom_formats)?,
@@ -2203,7 +2666,17 @@ mod tests {
         assert_eq!(profile["SOURCE_DATE_EPOCH"].to_string(), "1767225600");
         assert_eq!(profile["TZ"].to_string(), "UTC");
         for step in plan.build_steps() {
-            assert_eq!(step.env, profile, "step {}", step.id);
+            if step.id == "podman-build" {
+                // The build step environment drops the
+                // epoch podman refuses beside
+                // `--timestamp`; the timestamp and the
+                // `--env` stamps carry it.
+                let mut expected = profile.clone();
+                expected.remove("SOURCE_DATE_EPOCH");
+                assert_eq!(step.env, expected, "step {}", step.id);
+            } else {
+                assert_eq!(step.env, profile, "step {}", step.id);
+            }
         }
         let containerinfo = &plan.config_files()[0].contents;
         assert!(
@@ -2293,6 +2766,368 @@ mod tests {
         for step in plan.build_steps() {
             assert!(step.env.is_empty(), "step {}", step.id);
         }
+    }
+
+    #[test]
+    fn profile_stamps_canonical_run_environment_and_judges_carriers() {
+        // The canonical profile reaches the recipe RUN
+        // environment through podman `--env` stamps (the
+        // one carrier that reaches RUN and instruction
+        // expansion over base ENV and ARG defaults,
+        // probed), while the build step environment
+        // itself drops SOURCE_DATE_EPOCH: podman refuses
+        // `--timestamp` beside an environment or
+        // build-arg epoch as ambiguous (probed), so the
+        // timestamp is that step's epoch carrier and
+        // every other step keeps the full profile.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let build = build_args(&request);
+        for stamp in [
+            "SOURCE_DATE_EPOCH=1767225600",
+            "TZ=UTC",
+            "LC_ALL=C.UTF-8",
+            "LANG=C.UTF-8",
+            "HOSTNAME=reproducible",
+            "PYTHONHASHSEED=0",
+            "PERL_HASH_SEED=0",
+            "PERL_PERTURB_KEYS=0",
+            "ZERO_AR_DATE=1",
+            "GOMAXPROCS=1",
+        ] {
+            assert!(
+                build.windows(2).any(|pair| pair == ["--env", stamp]),
+                "--env {stamp} in {build:?}"
+            );
+        }
+        let profile: std::collections::BTreeMap<String, StepText> =
+            buildcrab_core::reproducible::docker_profile_environment(1_767_225_600)
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect();
+        for step in plan.build_steps() {
+            if step.id == "podman-build" {
+                let mut expected = profile.clone();
+                expected.remove("SOURCE_DATE_EPOCH");
+                assert_eq!(step.env, expected, "step {}", step.id);
+            } else {
+                assert_eq!(step.env, profile, "step {}", step.id);
+            }
+        }
+        // Consistent declared carriers pass: recipe ENV,
+        // ARG default, and dockerarg naming canonical
+        // keys with the profile values.
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             ARG LC_ALL=C.UTF-8\nENV TZ=UTC LANG=\"C.UTF-8\"\nCOPY app /app\n",
+        );
+        let request = with_buildflags(request, &["dockerarg:PYTHONHASHSEED=0"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(DockerBackend::new().declare(&request).is_ok());
+        assert!(
+            DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_ok()
+        );
+        // A declared carrier naming a canonical key with
+        // a non-profile value refuses at declare and
+        // plan instead of being silently overridden by
+        // the stamp, in every carrier shape: recipe ENV
+        // (pair and legacy forms), ARG default after and
+        // before FROM, and dockerarg. An expansion-valued
+        // canonical ENV cannot be judged and fails
+        // closed. A dockerarg naming SOURCE_DATE_EPOCH
+        // refuses even at the declared epoch: podman
+        // refuses it beside `--timestamp` as ambiguous.
+        for (text, flags) in [
+            (
+                "#!BuildTag: example/app:latest\nFROM scratch\nENV TZ=Europe/Prague\nCOPY app /app\n",
+                &[][..],
+            ),
+            (
+                "#!BuildTag: example/app:latest\nFROM scratch\nENV TZ Europe/Prague\nCOPY app /app\n",
+                &[][..],
+            ),
+            (
+                "#!BuildTag: example/app:latest\nFROM scratch\nARG TZ=Europe/Prague\nCOPY app /app\n",
+                &[][..],
+            ),
+            (
+                "ARG TZ=Europe/Prague\n#!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n",
+                &[][..],
+            ),
+            (
+                "#!BuildTag: example/app:latest\nFROM scratch\nENV TZ=$ZONE\nCOPY app /app\n",
+                &[][..],
+            ),
+            (RECIPE, &["dockerarg:TZ=Europe/Prague"][..]),
+            (RECIPE, &["dockerarg:SOURCE_DATE_EPOCH=1767225600"][..]),
+            (
+                "#!BuildTag: example/app:latest\nFROM scratch\nARG HTTP_PROXY\nCOPY app /app\n",
+                &[][..],
+            ),
+        ] {
+            let (_dir, request) = request_with("Dockerfile", text);
+            let request = with_buildflags(request, flags)
+                .with_source_date_epoch(1_767_225_600)
+                .unwrap();
+            assert!(
+                DockerBackend::new().declare(&request).is_err(),
+                "{text} {flags:?}"
+            );
+            assert!(
+                DockerBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{text} {flags:?}"
+            );
+        }
+        // Epoch-less carriers stay stock: no stamp, no
+        // judging, the recipe shape builds as declared.
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nFROM scratch\nENV TZ=Europe/Prague\nCOPY app /app\n",
+        );
+        assert!(DockerBackend::new().declare(&request).is_ok());
+        assert!(
+            !build_args(&request).iter().any(|arg| arg == "--env"),
+            "{:?}",
+            build_args(&request)
+        );
+        // A timestamp flag alone beside a dockerarg epoch
+        // is the same podman ambiguity, judged at every
+        // boundary instead of failing the build step.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(
+            request,
+            &[
+                "container-timestamp:1767225600",
+                "dockerarg:SOURCE_DATE_EPOCH=1767225600",
+            ],
+        );
+        assert!(DockerBackend::new().validate_init(&request).is_err());
+        assert!(DockerBackend::new().declare(&request).is_err());
+        assert!(
+            DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_pins_archive_wrapper_and_file() {
+        // Under the profile the saved archive is pinned
+        // after the save/push step, before the sidecars
+        // introspect it: a non-gzip OCI archive is
+        // writer-retarred (member order sorted, owners
+        // zeroed, member mtimes stamped at the epoch,
+        // shape judged whole, GNU tar required) because
+        // the podman push stamps wrapper mtimes with
+        // wall time and ignores SOURCE_DATE_EPOCH
+        // (probed); a gzip docker archive needs only the
+        // file mode and mtime pinned, its members
+        // already zeroed by the save.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-compression-format:zstd"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "podman-build",
+                "podman-save",
+                "docker-archive-pin",
+                "docker-packages"
+            ],
+            "{ids:?}"
+        );
+        let pin = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-archive-pin")
+            .expect("docker-archive-pin step");
+        let script = pin.command.args()[1].to_string();
+        for needle in [
+            "--sort=name",
+            "--numeric-owner",
+            "--owner=0",
+            "--group=0",
+            "--mtime=@",
+            "blobs/sha256/",
+            "index.json",
+            "oci-layout",
+            "GNU tar",
+            "chmod 0644",
+            "touch -d @",
+        ] {
+            assert!(script.contains(needle), "{needle} in {script}");
+        }
+        // Gzip under the profile pins the file only.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let pin = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-archive-pin")
+            .expect("docker-archive-pin step");
+        let script = pin.command.args()[1].to_string();
+        assert!(script.contains("chmod 0644"), "{script}");
+        assert!(script.contains("touch -d @"), "{script}");
+        // The oci positional decides the retar branch:
+        // gzip pins the file only.
+        assert_eq!(pin.command.args()[5].to_string(), "0");
+        // Epoch-less stays stock: no pin step either way.
+        for flags in [&[][..], &["container-compression-format:zstd"][..]] {
+            let (_dir, request) = request_with("Dockerfile", RECIPE);
+            let request = with_buildflags(request, flags);
+            let plan = DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert!(
+                !plan
+                    .build_steps()
+                    .iter()
+                    .any(|step| step.id == "docker-archive-pin"),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_pin_script_retars_perturbed_oci_archives_identical() {
+        // Writer-level perturbed rerun: two OCI archives
+        // with the same blobs but differing member order,
+        // modes, and wall mtimes retar to identical bytes
+        // under the pin script, member mtimes stamped at
+        // the epoch; an unmodelled member refuses. Hosts
+        // without GNU tar take the fail-closed bound and
+        // skip the equality leg, as the preinstallimage
+        // tar test does.
+        let gnu_tar = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+            .unwrap_or(false);
+        if !gnu_tar {
+            return;
+        }
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-compression-format:zstd"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-archive-pin")
+            .expect("docker-archive-pin step")
+            .command
+            .args()[1]
+            .resolve("");
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-docker-pin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let blob = "a".repeat(64);
+        let mut pinned = Vec::new();
+        for (index, members) in [
+            vec!["blobs", "index.json", "oci-layout"],
+            vec!["oci-layout", "index.json", "blobs"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tree = base.join(format!("tree{index}"));
+            std::fs::create_dir_all(tree.join("blobs/sha256")).unwrap();
+            std::fs::write(tree.join(format!("blobs/sha256/{blob}")), "blob-bytes").unwrap();
+            std::fs::write(tree.join("index.json"), "{}").unwrap();
+            std::fs::write(tree.join("oci-layout"), "{}").unwrap();
+            let archive = base.join(format!("image{index}.tar"));
+            let status = std::process::Command::new("tar")
+                .arg("-cf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&tree)
+                .args(members)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            // Perturb the file shape the pin must erase.
+            let status = std::process::Command::new("touch")
+                .arg("-d")
+                .arg(format!("@{}", 1_700_000_000 + index))
+                .arg(&archive)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script, "buildcrab-docker-archive-pin"])
+                .arg(&archive)
+                .args(["1767225600", "1"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "pin run {index}");
+            pinned.push(std::fs::read(&archive).unwrap());
+        }
+        assert_eq!(
+            pinned[0], pinned[1],
+            "perturbed OCI archives retar identical"
+        );
+        let listing = std::process::Command::new("tar")
+            .arg("-tvf")
+            .arg(base.join("image0.tar"))
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(listing.contains("2026-01-01"), "{listing}");
+        assert!(!listing.contains("2023"), "{listing}");
+        // An unmodelled member refuses instead of
+        // publishing a wrapper shape the judge never saw.
+        let tree = base.join("tree-extra");
+        std::fs::create_dir_all(tree.join("blobs/sha256")).unwrap();
+        std::fs::write(tree.join(format!("blobs/sha256/{blob}")), "blob-bytes").unwrap();
+        std::fs::write(tree.join("index.json"), "{}").unwrap();
+        std::fs::write(tree.join("oci-layout"), "{}").unwrap();
+        std::fs::write(tree.join("extra.txt"), "extra").unwrap();
+        let archive = base.join("extra.tar");
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&tree)
+            .args(["blobs", "index.json", "oci-layout", "extra.txt"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "buildcrab-docker-archive-pin"])
+            .arg(&archive)
+            .args(["1767225600", "1"])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "extra member refuses");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

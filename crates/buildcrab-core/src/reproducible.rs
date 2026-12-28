@@ -505,16 +505,16 @@ fn deb_profile_options(env: &mut BTreeMap<String, String>) {
 /// follows `GOMAXPROCS`, and podman spells no compression
 /// thread option, so the environment is the only pin;
 /// without it archive bytes can follow the host CPU
-/// count. The bound is the archive wrapper: the
-/// docker-archive save zeroes member mtimes, but the
-/// OCI-archive push stamps tar member mtimes with wall
-/// time and ignores `SOURCE_DATE_EPOCH`, so a non-gzip
-/// archive is not byte-identical across runs until that
-/// wrapper is pinned. The step environment fixes the
-/// podman, save/push, packages, and SBOM processes; the
-/// recipe `RUN` environment stays the recipe and base
-/// image's declared `ENV`/`ARG` shape, which no step
-/// environment reaches.
+/// count. The backend stamps the same map into the
+/// recipe `RUN` environment through podman `--env`
+/// (the carrier that reaches `RUN` and expansion over
+/// base `ENV` and `ARG` defaults), judges declared
+/// carriers naming these keys against it, drops
+/// `SOURCE_DATE_EPOCH` from the build step environment
+/// podman refuses beside `--timestamp`, and retars the
+/// OCI archive wrapper whose member mtimes the push
+/// stamps with wall time; the docker-archive save
+/// already zeroes member mtimes.
 pub fn docker_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     let mut env = canonical_build_environment(epoch)?;
     env.insert("GOMAXPROCS".to_owned(), "1".to_owned());

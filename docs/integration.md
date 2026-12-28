@@ -71,7 +71,15 @@ One engine, two caller surfaces:
   directories `%dir` 0755 root except filesystem-owned
   ones (without a filesystem package, parents stay owned
   where stock refuses to generate at all), a `%ghost`
-  symlink kept as a ghost symlink with its recorded target, and auto-requires/provides with an
+  symlink kept as a ghost symlink with its recorded
+  target, carried payload keeping its file-flag and
+  verify metadata exactly (`%config` variants, `%doc`,
+  `%license`, `%readme`, `%verify` in positive and
+  not-bit-inverted form, caps included; stock renders
+  either of missingok/noreplace as both and drops the
+  caps bit, silent changes not replicated, and flag or
+  verify bits with no exact directive rendering refuse
+  naming the path), and auto-requires/provides with an
   ldconfig scriptlet pair. Two metadata shapes deliberately
   diverge from stock's loose forms, recorded as intentional
   divergences by the dual-run comparator: the ldconfig
@@ -99,7 +107,7 @@ One engine, two caller surfaces:
   date, where stock's localtime rendering shifts the
   date a day east of UTC. An unmodelled changelog record
   refuses instead of dropping the entry.
-  File-flag/capability metadata, explicit
+  Capability metadata, explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package
   with no library or relocated-config payload fails the

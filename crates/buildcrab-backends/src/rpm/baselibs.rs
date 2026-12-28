@@ -60,7 +60,16 @@
 //! fidelity is the point: a `%ghost` symlink (the
 //! update-alternatives shape) stays a ghost symlink with
 //! its recorded target, never the 0-byte regular file
-//! stock `mkbaselibs` creates, and pkgconfig `.pc` files
+//! stock `mkbaselibs` creates, carried payload keeps its
+//! file-flag and verify metadata exactly (`%config`
+//! variants, `%doc`, `%license`, `%readme`, `%verify` in
+//! positive and not-bit-inverted form, caps included --
+//! stock renders either of missingok/noreplace as both
+//! and drops the caps bit, silent metadata changes this
+//! generation deliberately does not replicate; flag or
+//! verify bits with no exact directive rendering refuse
+//! naming the path instead of dropping as stock does),
+//! and pkgconfig `.pc` files
 //! under the library directories are carried — a filter
 //! rule in the local config is generation-shaping and
 //! refuses instead of being guessed at. Anything outside
@@ -655,8 +664,13 @@ fn conf_generation(
 /// are `%dir` 0755 root minus filesystem-owned ones; a
 /// `%ghost`
 /// symlink is recreated as a symlink with its recorded
-/// target (never a 0-byte regular file); config files,
-/// non-root owners, and paths carrying whitespace or `%`
+/// target (never a 0-byte regular file); carried payload
+/// keeps its file-flag and verify metadata exactly
+/// (`%config` variants, `%doc`, `%license`, `%readme`,
+/// `%verify` positive and not-bit-inverted, caps
+/// included), and flag or verify bits with no exact
+/// directive rendering, non-root owners, and paths
+/// carrying whitespace or `%`
 /// refuse naming the path, and a pipe or newline in any
 /// file-list field or a noncanonical path component
 /// (dot, parent, or empty) refuses naming the record
@@ -713,7 +727,7 @@ while [ $# -gt 0 ]; do
     esac
   done
   mkdir -p "$work/stage" "$work/buildroot" "$topdir/RPMS/$tarch" || exit 1
-  rpm -qp --queryformat '[%{FILENAMES}|%{FILEMODES}|%{FILELINKTOS}|%{FILEFLAGS}|%{FILEUSERNAME}|%{FILEGROUPNAME}\n]' "$src" > "$work/files" || exit 1
+  rpm -qp --queryformat '[%{FILENAMES}|%{FILEMODES}|%{FILELINKTOS}|%{FILEFLAGS}|%{FILEUSERNAME}|%{FILEGROUPNAME}|%{FILEVERIFYFLAGS}\n]' "$src" > "$work/files" || exit 1
   rpm -qp --queryformat '[%{FILEMODES}\n]' "$src" > "$work/modes" || exit 1
   # A pipe or newline inside a path, link target, or owner
   # breaks the record shape (extra field, fragment line, or
@@ -725,7 +739,7 @@ while [ $# -gt 0 ]; do
   # refuse naming it.
   expected=$(awk 'END { print NR }' "$work/modes") || exit 1
   awk -F'|' -v expected="$expected" '
-    NF != 6 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) {
+    NF != 7 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ || $4 > 4294967295 || $7 > 4294967295 || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) {
       print "baselibs: file record is not modelled: " $0 > "/dev/stderr"; bad = 1; exit
     }
     END {
@@ -740,7 +754,7 @@ while [ $# -gt 0 ]; do
   rpm2cpio "$src" > "$work/payload.cpio" || exit 1
   (cd "$work/stage" && cpio -idm --quiet < "$work/payload.cpio") || exit 1
   : > "$work/kept"; : > "$work/configs"
-  while IFS='|' read -r path mode link flags user group; do
+  while IFS='|' read -r path mode link flags user group verify; do
     if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
       continue
     fi
@@ -754,7 +768,7 @@ while [ $# -gt 0 ]; do
       *bin*-config)
         if [ $((flags & 64)) -eq 0 ]; then
           dest="/usr/lib/baselibs-$ttype/bin/${path##*/}"
-          printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$dest" >> "$work/configs"
+          printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$dest" >> "$work/configs"
           continue
         fi ;;
     esac
@@ -776,7 +790,7 @@ while [ $# -gt 0 ]; do
     # (kde-config, a ghost, a non-bin config) drops under
     # the extension filter as stock drops it.
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
-    printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$path" >> "$work/kept"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$path" >> "$work/kept"
   done < "$work/files"
   if [ ! -s "$work/kept" ] && [ ! -s "$work/configs" ]; then
     printf '%s\n' "baselibs: no library payload in $src; refusing" >&2; exit 1
@@ -785,12 +799,12 @@ while [ $# -gt 0 ]; do
   # Two payloads landing on one generated path (relocated
   # scripts sharing a basename, as stock silently
   # overwrites) refuse naming the path.
-  dup=$(awk -F'|' '{ print $7 }' "$work/all" | sort | uniq -d | head -n 1)
+  dup=$(awk -F'|' '{ print $8 }' "$work/all" | sort | uniq -d | head -n 1)
   if [ -n "$dup" ]; then
     printf '%s\n' "baselibs: generated path collision: $dup; refusing" >&2; exit 1
   fi
   : > "$work/files.list"; : > "$work/dests"
-  while IFS='|' read -r path mode link flags user group dest; do
+  while IFS='|' read -r path mode link flags user group verify dest; do
     case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $path" >&2; exit 1 ;; esac
     case "$dest" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $dest" >&2; exit 1 ;; esac
     case "$link" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: link target is not modelled: $path" >&2; exit 1 ;; esac
@@ -800,19 +814,65 @@ while [ $# -gt 0 ]; do
     if [ "$user" != root ] || [ "$group" != root ]; then
       printf '%s\n' "baselibs: non-root owner on $path ($user:$group); refusing" >&2; exit 1
     fi
+    # Carried payload keeps its file-flag and verify
+    # metadata exactly. Stock mkbaselibs renders either
+    # of missingok/noreplace as both (silently adding the
+    # other bit) and drops the verify caps bit; neither
+    # silent change is replicated. Bits with no exact
+    # directive rendering -- icon/specfile/pubkey/
+    # artifact/unused flag bits, missingok or noreplace
+    # without the config bit, verify bits outside the
+    # nine named attributes in either the positive or
+    # the not-bit-inverted form, and ghost verify values
+    # rpmbuild's ghost adjustment (clearing md5, size,
+    # link, and mtime) cannot produce -- refuse naming
+    # the path and the value instead of dropping as
+    # stock does.
+    if [ $((flags & ~475)) -ne 0 ] || { [ $((flags & 24)) -ne 0 ] && [ $((flags & 1)) -eq 0 ]; }; then
+      printf '%s\n' "baselibs: file flags are not modelled: $path (flags $flags); refusing" >&2; exit 1
+    fi
+    directives=
     if [ $((flags & 1)) -ne 0 ]; then
-      printf '%s\n' "baselibs: config file in library payload: $path; refusing" >&2; exit 1
+      if [ $((flags & 24)) -eq 24 ]; then directives="%config(missingok noreplace) "
+      elif [ $((flags & 8)) -ne 0 ]; then directives="%config(missingok) "
+      elif [ $((flags & 16)) -ne 0 ]; then directives="%config(noreplace) "
+      else directives="%config "; fi
+    fi
+    if [ $((flags & 2)) -ne 0 ]; then directives="${directives}%doc "; fi
+    if [ $((flags & 64)) -ne 0 ]; then directives="${directives}%ghost "; fi
+    if [ $((flags & 128)) -ne 0 ]; then directives="${directives}%license "; fi
+    if [ $((flags & 256)) -ne 0 ]; then directives="${directives}%readme "; fi
+    if [ "$verify" -eq 4294967295 ] && [ $((flags & 64)) -eq 0 ]; then
+      :
+    elif [ "$verify" -le 511 ]; then
+      if [ $((flags & 64)) -ne 0 ] && [ $((verify & 39)) -ne 0 ]; then
+        printf '%s\n' "baselibs: file verify flags are not modelled: $path (verify $verify); refusing" >&2; exit 1
+      fi
+      names=
+      for pair in 1:md5 2:size 4:link 8:user 16:group 32:mtime 64:mode 128:rdev 256:caps; do
+        if [ $((verify & ${pair%%:*})) -ne 0 ]; then names="$names ${pair#*:}"; fi
+      done
+      directives="${directives}%verify(${names# }) "
+    else
+      inverted=$((verify ^ 4294967295))
+      if [ $((inverted & ~511)) -ne 0 ] || { [ $((flags & 64)) -ne 0 ] && [ $((inverted & 39)) -ne 39 ]; }; then
+        printf '%s\n' "baselibs: file verify flags are not modelled: $path (verify $verify); refusing" >&2; exit 1
+      fi
+      names=
+      for pair in 1:md5 2:size 4:link 8:user 16:group 32:mtime 64:mode 128:rdev 256:caps; do
+        if [ $((inverted & ${pair%%:*})) -ne 0 ]; then names="$names ${pair#*:}"; fi
+      done
+      directives="${directives}%verify(not${names}) "
     fi
     perm=$(printf '%o' $((mode & 4095)))
     destfile="$work/buildroot$dest"
     mkdir -p "$(dirname "$destfile")" || exit 1
     if [ $((flags & 64)) -ne 0 ]; then
       if [ -n "$link" ]; then ln -s -- "$link" "$destfile" || exit 1; else : > "$destfile"; chmod "$perm" "$destfile" || exit 1; fi
-      printf '%s\n' "%ghost %attr($perm,root,root) $dest" >> "$work/files.list"
     else
       cp -a "$work/stage$path" "$destfile" || exit 1
-      printf '%s\n' "%attr($perm,root,root) $dest" >> "$work/files.list"
     fi
+    printf '%s\n' "${directives}%attr($perm,root,root) $dest" >> "$work/files.list"
     printf '%s\n' "$dest" >> "$work/dests"
   done < "$work/all"
   # Parent directories as stock shapes them: every parent
@@ -2825,26 +2885,26 @@ mod tests {
         // one the extension filter drops it too: stock
         // neither carries nor relocates it, so generation
         // completes carrying just the library payload.
-        let mixed = "/lib64|16877||0|root|root\n\
-                     /usr/lib64|16877||0|root|root\n\
-                     /usr/lib64/demo|16877||0|root|root\n\
-                     /lib|16877||0|root|root\n\
-                     /usr/lib|16877||0|root|root\n\
-                     /usr/lib/demo|16877||0|root|root\n\
-                     /lib64/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n\
-                     /usr/lib64/demo/libdemo.so.1.0|41471|libdemo.so.1|64|root|root\n\
-                     /usr/lib64/libdemo.a|33188||64|root|root\n\
-                     /lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n\
-                     /usr/lib/demo/libdemo.so.1.0|41471|libdemo.so.1|64|root|root\n\
-                     /usr/lib/libdemo.a|33188||64|root|root\n\
-                     /usr/lib64/pkgconfig|16877||0|root|root\n\
-                     /usr/lib/pkgconfig|16877||0|root|root\n\
-                     /usr/lib64/pkgconfig/demo.pc|33188||64|root|root\n\
-                     /usr/lib/pkgconfig/demo.pc|33188||64|root|root\n\
-                     /usr/lib64/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root\n\
-                     /usr/lib/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root\n\
-                     /usr/lib64/demo-data.txt|33188||0|root|root\n\
-                     /usr/lib/demo-data.txt|33188||0|root|root\n";
+        let mixed = "/lib64|16877||0|root|root|4294967295\n\
+                     /usr/lib64|16877||0|root|root|4294967295\n\
+                     /usr/lib64/demo|16877||0|root|root|4294967295\n\
+                     /lib|16877||0|root|root|4294967295\n\
+                     /usr/lib|16877||0|root|root|4294967295\n\
+                     /usr/lib/demo|16877||0|root|root|4294967295\n\
+                     /lib64/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib64/demo/libdemo.so.1.0|41471|libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib64/libdemo.a|33188||64|root|root|4294967256\n\
+                     /lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib/demo/libdemo.so.1.0|41471|libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib/libdemo.a|33188||64|root|root|4294967256\n\
+                     /usr/lib64/pkgconfig|16877||0|root|root|4294967295\n\
+                     /usr/lib/pkgconfig|16877||0|root|root|4294967295\n\
+                     /usr/lib64/pkgconfig/demo.pc|33188||64|root|root|4294967256\n\
+                     /usr/lib/pkgconfig/demo.pc|33188||64|root|root|4294967256\n\
+                     /usr/lib64/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib/pkgconfig/libdemo.so|41471|../libdemo.so.1|64|root|root|4294967256\n\
+                     /usr/lib64/demo-data.txt|33188||0|root|root|4294967295\n\
+                     /usr/lib/demo-data.txt|33188||0|root|root|4294967295\n";
         let modes = "16877\n16877\n16877\n16877\n16877\n16877\n\
                      41471\n41471\n33188\n41471\n41471\n33188\n\
                      16877\n16877\n33188\n33188\n41471\n41471\n\
@@ -2855,14 +2915,14 @@ mod tests {
                 "ppc",
                 "64bit",
                 vec![
-                    "%ghost %attr(777,root,root) /lib64/libdemo.so.1",
-                    "%ghost %attr(777,root,root) /usr/lib64/demo/libdemo.so.1.0",
-                    "%ghost %attr(644,root,root) /usr/lib64/libdemo.a",
-                    "%ghost %attr(644,root,root) /usr/lib64/pkgconfig/demo.pc",
-                    "%ghost %attr(777,root,root) /usr/lib64/pkgconfig/libdemo.so",
-                    "%ghost %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
-                    "%ghost %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
-                    "%ghost %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /lib64/libdemo.so.1",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib64/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib64/libdemo.a",
+                    "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib64/pkgconfig/demo.pc",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib64/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib64/demo",
                     "%dir %attr(755,root,root) /usr/lib/demo",
                 ],
@@ -2873,17 +2933,17 @@ mod tests {
                 "x86_64",
                 "32bit",
                 vec![
-                    "%ghost %attr(777,root,root) /lib/libdemo.so.1",
-                    "%ghost %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
-                    "%ghost %attr(644,root,root) /usr/lib/libdemo.a",
-                    "%ghost %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
-                    "%ghost %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /lib/libdemo.so.1",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/demo/libdemo.so.1.0",
+                    "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/libdemo.a",
+                    "%ghost %verify(not md5 size link mtime) %attr(644,root,root) /usr/lib/pkgconfig/demo.pc",
+                    "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/pkgconfig/libdemo.so",
                     "%dir %attr(755,root,root) /usr/lib/demo",
                 ],
                 "/usr/share/demo-config",
             ),
         ] {
-            let files = format!("{mixed}{config}|33188||0|root|root\n");
+            let files = format!("{mixed}{config}|33188||0|root|root|4294967295\n");
             let modes = format!("{modes}33188\n");
             let (ok, stderr, spec, files_list) = generation_stub_target(
                 &files,
@@ -2925,7 +2985,7 @@ mod tests {
             } else {
                 "/usr/lib/demo-config"
             };
-            let files = format!("{mixed}{selected_config}|33188||0|root|root\n");
+            let files = format!("{mixed}{selected_config}|33188||0|root|root|4294967295\n");
             let (ok, stderr, _spec, files_list) = generation_stub_target(
                 &files,
                 &modes,
@@ -2952,7 +3012,7 @@ mod tests {
         // fail after the main build. Paths outside the
         // expansion-safe domain planning validates against
         // still refuse in the script.
-        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root\n";
+        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root|4294967256\n";
         let (ok, stderr, spec) = generation_stub_topdir(ghost, "41471\n", &[], "~top");
         assert!(ok, "~top topdir refused: {stderr}");
         assert!(spec.is_some(), "generated spec captured");
@@ -2969,23 +3029,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generation_script_refuses_unmodelled_records_and_metadata() {
-        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root\n";
+        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root|4294967256\n";
         // A pipe or newline in any file-list field breaks the
         // record shape; selection must never silently skip or
         // misread the payload behind it.
         for (files, modes, want) in [
             (
-                format!("{ghost}/usr/lib/lib|foo.so|33188||0|root|root\n"),
+                format!("{ghost}/usr/lib/lib|foo.so|33188||0|root|root|4294967295\n"),
                 "41471\n33188\n",
                 "file record is not modelled: /usr/lib/lib|foo.so",
             ),
             (
-                format!("{ghost}/usr/lib/lib\nfoo.so|33188||0|root|root\n"),
+                format!("{ghost}/usr/lib/lib\nfoo.so|33188||0|root|root|4294967295\n"),
                 "41471\n33188\n",
                 "file record is not modelled: /usr/lib/lib",
             ),
             (
-                format!("{ghost}/usr/lib/liblink.so|41471|x|64|root|64|root|root\n"),
+                format!("{ghost}/usr/lib/liblink.so|41471|x|64|root|64|root|root|4294967256\n"),
                 "41471\n41471\n",
                 "file record is not modelled: /usr/lib/liblink.so",
             ),
@@ -2998,8 +3058,8 @@ mod tests {
             // the line count alone proves the newline.
             (
                 format!(
-                    "{ghost}/usr/lib/a|33188||0|root|root\n\
-                     /usr/lib/libfoo.so|33188||0|root|root\n"
+                    "{ghost}/usr/lib/a|33188||0|root|root|4294967295\n\
+                     /usr/lib/libfoo.so|33188||0|root|root|4294967295\n"
                 ),
                 "41471\n33188\n",
                 "file list carries 3 records for 2 files",
@@ -3015,23 +3075,23 @@ mod tests {
         // files and directories alike, wherever they sit.
         for (files, modes) in [
             (
-                format!("{ghost}/usr/lib/../lib/libevil.so|33188||0|root|root\n"),
+                format!("{ghost}/usr/lib/../lib/libevil.so|33188||0|root|root|4294967295\n"),
                 "41471\n33188\n",
             ),
             (
-                format!("{ghost}/usr/lib/./demo|16877||0|root|root\n"),
+                format!("{ghost}/usr/lib/./demo|16877||0|root|root|4294967295\n"),
                 "41471\n16877\n",
             ),
             (
-                format!("{ghost}/usr/lib/demo/..|16877||0|root|root\n"),
+                format!("{ghost}/usr/lib/demo/..|16877||0|root|root|4294967295\n"),
                 "41471\n16877\n",
             ),
             (
-                format!("{ghost}/usr/lib//libevil.so|33188||0|root|root\n"),
+                format!("{ghost}/usr/lib//libevil.so|33188||0|root|root|4294967295\n"),
                 "41471\n33188\n",
             ),
             (
-                format!("{ghost}/etc/../etc/passwd|33188||0|root|root\n"),
+                format!("{ghost}/etc/../etc/passwd|33188||0|root|root|4294967295\n"),
                 "41471\n33188\n",
             ),
         ] {
@@ -3046,7 +3106,7 @@ mod tests {
         // link target are canonical payload, not components
         // concatenated into a filesystem path.
         let (ok, stderr, _spec) = generation_stub(
-            "/usr/lib/.libok.so|41471|../alternatives/libok.so|64|root|root\n",
+            "/usr/lib/.libok.so|41471|../alternatives/libok.so|64|root|root|4294967256\n",
             "41471\n",
             &[],
         );
@@ -3055,7 +3115,7 @@ mod tests {
         // by the link filter and must be created as a link,
         // not parsed as an ln option.
         let (ok, stderr, _spec, files_list) = generation_stub_target(
-            "/usr/lib/libdemo.so|41471|-demo|64|root|root\n",
+            "/usr/lib/libdemo.so|41471|-demo|64|root|root|4294967256\n",
             "41471\n",
             &[],
             "topdir",
@@ -3065,9 +3125,9 @@ mod tests {
         );
         assert!(ok, "{stderr}");
         assert!(
-            files_list.as_deref().is_some_and(
-                |list| list.contains("%ghost %attr(777,root,root) /usr/lib/libdemo.so")
-            ),
+            files_list.as_deref().is_some_and(|list| list.contains(
+                "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/libdemo.so"
+            )),
             "{files_list:?}"
         );
         // Both extraction commands are checked independently:
@@ -3148,7 +3208,8 @@ mod tests {
         // stock's post-only shell scriptlet and version-only
         // requires. An absent or malformed SOURCERPM
         // refuses instead of inventing provenance.
-        let ghost = "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n";
+        let ghost =
+            "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root|4294967256\n";
         let (ok, stderr, spec, _files) = generation_stub_target(
             ghost,
             "41471\n",
@@ -3199,7 +3260,7 @@ mod tests {
         // dates at noon UTC, so the entry time round-trips;
         // stock's localtime rendering shifts the date east
         // of UTC) and % escaped in name and text.
-        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root\n";
+        let ghost = "/usr/lib/libok.so|41471|/etc/alternatives/libok.so|64|root|root|4294967256\n";
         let entries = "Wed Dec 24 12:00:00 2025\u{1e}Jane 100% Doe <jane@example.com> - 1-1\u{1e}\
                        - fix 100% thing\n- second line\u{1f}\
                        Mon Dec  1 12:00:00 2025\u{1e}John Roe <john@example.com> - 0.9-1\u{1e}- initial\u{1f}";
@@ -3272,13 +3333,13 @@ mod tests {
         // directories are stock-shaped: 0755 root, filesystem
         // directories unowned. A relocated-name collision
         // refuses instead of stock's silent overwrite.
-        let files = "/usr/lib/libdemo.so.1|33188||0|root|root\n\
-                     /opt/demo/lib/libopt.so.1|33188||0|root|root\n\
-                     /usr/libilp32/libilp.so.1|33188||0|root|root\n\
-                     /opt/demo/lib64/libwrong.so.1|33188||0|root|root\n\
-                     /usr/bin/demo-config|33261||0|root|root\n\
-                     /usr/bin/kde-config|33261||0|root|root\n\
-                     /usr/bin/demo-helper|33261||0|root|root\n";
+        let files = "/usr/lib/libdemo.so.1|33188||0|root|root|4294967295\n\
+                     /opt/demo/lib/libopt.so.1|33188||0|root|root|4294967295\n\
+                     /usr/libilp32/libilp.so.1|33188||0|root|root|4294967295\n\
+                     /opt/demo/lib64/libwrong.so.1|33188||0|root|root|4294967295\n\
+                     /usr/bin/demo-config|33261||0|root|root|4294967295\n\
+                     /usr/bin/kde-config|33261||0|root|root|4294967295\n\
+                     /usr/bin/demo-helper|33261||0|root|root|4294967295\n";
         let modes = "33188\n33188\n33188\n33188\n33261\n33261\n33261\n";
         let (ok, stderr, _spec, files_list) =
             generation_stub_target(files, modes, &[], "topdir", "demo-32bit", "x86_64", "32bit");
@@ -3302,7 +3363,7 @@ mod tests {
         // Config-only generation: stock generates the package
         // carrying just the relocated script.
         let (ok, stderr, _spec, files_list) = generation_stub_target(
-            "/usr/bin/demo-config|33261||0|root|root\n",
+            "/usr/bin/demo-config|33261||0|root|root|4294967295\n",
             "33261\n",
             &[],
             "topdir",
@@ -3323,10 +3384,10 @@ mod tests {
         // the extension filter; generation completes
         // carrying just the library, as stock generates.
         let (ok, stderr, _spec, files_list) = generation_stub_target(
-            "/usr/lib/libdemo.so.1|33188||0|root|root\n\
-             /usr/lib/kde-config|33261||0|root|root\n\
-             /usr/lib/bin/demo-config|33261||64|root|root\n\
-             /usr/lib/demo/demo-config|33261||0|root|root\n",
+            "/usr/lib/libdemo.so.1|33188||0|root|root|4294967295\n\
+             /usr/lib/kde-config|33261||0|root|root|4294967295\n\
+             /usr/lib/bin/demo-config|33261||64|root|root|4294967256\n\
+             /usr/lib/demo/demo-config|33261||0|root|root|4294967295\n",
             "33188\n33261\n33261\n33261\n",
             &[],
             "topdir",
@@ -3343,9 +3404,9 @@ mod tests {
         );
         // Two scripts relocating to one name refuse.
         let (ok, stderr, _spec, _files_list) = generation_stub_target(
-            "/usr/lib/libdemo.so.1|33188||0|root|root\n\
-             /usr/bin/demo-config|33261||0|root|root\n\
-             /opt/demo/bin/demo-config|33261||0|root|root\n",
+            "/usr/lib/libdemo.so.1|33188||0|root|root|4294967295\n\
+             /usr/bin/demo-config|33261||0|root|root|4294967295\n\
+             /opt/demo/bin/demo-config|33261||0|root|root|4294967295\n",
             "33188\n33261\n33261\n",
             &[],
             "topdir",
@@ -3368,7 +3429,8 @@ mod tests {
         // reprocess the already-built payload. Dropping the
         // tags silently loses the provenance the dual-run
         // comparator compares verbatim.
-        let ghost = "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n";
+        let ghost =
+            "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root|4294967256\n";
         let (ok, stderr, spec) = generation_stub(
             ghost,
             "41471\n",
@@ -3410,6 +3472,95 @@ mod tests {
             generation_stub(ghost, "41471\n", &[("STUB_VENDOR", "demo\nBuildArch: ppc")]);
         assert!(!ok, "newline vendor accepted");
         assert!(stderr.contains("vendor is not modelled"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_carries_file_flags_and_verify() {
+        // Carried payload keeps its file-flag and verify
+        // metadata exactly: every %config variant (stock
+        // mkbaselibs renders either of missingok/noreplace
+        // as both, silently adding the other bit -- the
+        // exact carry is the deliberate divergence),
+        // %doc/%license/%readme/%ghost, and %verify in both
+        // the positive and the not-bit-inverted form,
+        // caps included (stock drops the caps bit).
+        // Relocated *-config scripts carry theirs too; a
+        // dropped file's flags drop with the file.
+        let files = "/usr/lib/libboth.pc|33188||25|root|root|4294967295\n\
+                     /usr/lib/libnoreplace.pc|33188||17|root|root|4294967295\n\
+                     /usr/lib/libmissingok.pc|33188||9|root|root|4294967295\n\
+                     /usr/lib/libplain.pc|33188||1|root|root|4294967295\n\
+                     /usr/lib/libdoc.so|33188||2|root|root|4294967039\n\
+                     /usr/lib/liblicense.so|33188||128|root|root|256\n\
+                     /usr/lib/libreadme.so|33188||256|root|root|0\n\
+                     /usr/lib/libghost.so|41471|libghost.so.1|64|root|root|4294967256\n\
+                     /usr/lib/libcombo.so|33188||386|root|root|3\n\
+                     /usr/lib/libdropped.txt|33188||4|root|root|32768\n\
+                     /usr/bin/demo-config|33261||0|root|root|4294967263\n";
+        let modes = "33188\n33188\n33188\n33188\n33188\n33188\n33188\n41471\n33188\n33188\n33261\n";
+        let (ok, stderr, _spec, files_list) =
+            generation_stub_target(files, modes, &[], "topdir", "demo-32bit", "x86_64", "32bit");
+        assert!(ok, "{stderr}");
+        let files_list = files_list.expect("generated file list captured");
+        let mut lines: Vec<&str> = files_list.lines().collect();
+        lines.sort_unstable();
+        let mut expected = vec![
+            "%config(missingok noreplace) %attr(644,root,root) /usr/lib/libboth.pc",
+            "%config(noreplace) %attr(644,root,root) /usr/lib/libnoreplace.pc",
+            "%config(missingok) %attr(644,root,root) /usr/lib/libmissingok.pc",
+            "%config %attr(644,root,root) /usr/lib/libplain.pc",
+            "%doc %verify(not caps) %attr(644,root,root) /usr/lib/libdoc.so",
+            "%license %verify(caps) %attr(644,root,root) /usr/lib/liblicense.so",
+            "%readme %verify() %attr(644,root,root) /usr/lib/libreadme.so",
+            "%ghost %verify(not md5 size link mtime) %attr(777,root,root) /usr/lib/libghost.so",
+            "%doc %license %readme %verify(md5 size) %attr(644,root,root) /usr/lib/libcombo.so",
+            "%verify(not mtime) %attr(755,root,root) /usr/lib/baselibs-32bit/bin/demo-config",
+            "%dir %attr(755,root,root) /usr/lib/baselibs-32bit",
+            "%dir %attr(755,root,root) /usr/lib/baselibs-32bit/bin",
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected, "{files_list}");
+        // Flag bits with no exact directive rendering --
+        // icon, specfile, pubkey, artifact, an unused bit,
+        // and missingok/noreplace without the config bit
+        // stock would silently add -- refuse naming the
+        // path and the flags instead of dropping silently
+        // as stock does.
+        for flags in [4, 32, 2048, 4096, 512, 8, 16] {
+            let files = format!("/usr/lib/libx.so|33188||{flags}|root|root|4294967295\n");
+            let (ok, stderr, _spec) = generation_stub(&files, "33188\n", &[]);
+            assert!(!ok, "flags {flags}: accepted");
+            assert!(
+                stderr.contains(&format!(
+                    "file flags are not modelled: /usr/lib/libx.so (flags {flags})"
+                )),
+                "flags {flags}: {stderr}"
+            );
+        }
+        // Verify values no %verify form renders exactly --
+        // a contexts bit in either form, and ghost values
+        // rpmbuild's ghost adjustment cannot produce (the
+        // all-bits value, a positive ghost-bit value, an
+        // inverted form missing the ghost bits) -- refuse
+        // naming the path and the value.
+        for (flags, verify) in [
+            (0, 32768u32),
+            (0, 4294934527u32),
+            (64, 4294967295u32),
+            (64, 1u32),
+            (64, 4294967039u32),
+        ] {
+            let files = format!("/usr/lib/libx.so|33188||{flags}|root|root|{verify}\n");
+            let (ok, stderr, _spec) = generation_stub(&files, "33188\n", &[]);
+            assert!(!ok, "flags {flags} verify {verify}: accepted");
+            assert!(
+                stderr.contains(&format!(
+                    "file verify flags are not modelled: /usr/lib/libx.so (verify {verify})"
+                )),
+                "flags {flags} verify {verify}: {stderr}"
+            );
+        }
     }
 
     #[test]

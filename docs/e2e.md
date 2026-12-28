@@ -108,7 +108,7 @@ claimed entries and requires a case per claimed backend.
 | Backend | Claimed tuple | Image base | Good case | Broken case |
 |---|---|---|---|---|
 | rpm | `openSUSE:Factory` x86_64 | openSUSE Tumbleweed + `rpm-build`, `rpmlint` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
-| deb | `debian` 13 x86_64 | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot`, `pristine-tar` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, the `debian.control` overlay, the `build.origtar` export, `.dsc`+tarball, and stamped `.dsc` fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
+| deb | `debian` 13 x86_64 | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot`, `pristine-tar`, `git` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, the `debian.control` overlay, the `build.origtar` export, `.dsc`+tarball, stamped `.dsc`, stamped include-binaries quilt, and 3.0 (git) bundle fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
 | arch | `archlinux` x86_64 | Arch Linux + `base-devel` | `.pkg.tar.zst`, plus the release-stamped pkgrel, metadata via `.PKGINFO` | `build()` exits 3 |
 | apk | `alpine` 3.20 x86_64, declaration-less | Alpine 3.20 + `alpine-sdk` | `.apk` + `APKINDEX.tar.gz` + ephemeral public key, metadata via `.PKGINFO` | `build()` exits 3 |
 | flatpak | `org.freedesktop.Platform` 24.08 x86_64, rpm closure | Ubuntu 24.04 + `flatpak-builder`, `rpm`, `python3`, Freedesktop 24.08 runtime/SDK | `.flatpak` bundle under `OTHER/` | module build exits 3 |

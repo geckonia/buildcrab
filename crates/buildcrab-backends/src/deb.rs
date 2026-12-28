@@ -2062,14 +2062,6 @@ struct DscDeclared {
     /// a debtransform template, whose generated source set
     /// the transform step already places.
     source_files: Vec<String>,
-    /// The declared source format, judged at declaration;
-    /// the claimed-tuple shape gate reads it. A debtransform
-    /// template carries its template format here and is
-    /// judged by the transform shape instead.
-    format: DscFormat,
-    /// The PGP-clearsigned spelling, judged at declaration
-    /// where the armor is stripped.
-    clearsigned: bool,
 }
 
 /// A parsed `debian/control` (or sibling `debian.control`):
@@ -2604,10 +2596,9 @@ fn declare_transform(
     recipe_dir: &Path,
     recipe_name: &str,
 ) -> Result<DscDeclared, BackendError> {
-    let (format, quilt) = match format {
-        "3.0 (quilt)" => (DscFormat::Quilt, true),
-        "1.0" => (DscFormat::V1, false),
-        "3.0 (native)" => (DscFormat::Native, false),
+    let quilt = match format {
+        "3.0 (quilt)" => true,
+        "1.0" | "3.0 (native)" => false,
         _ => {
             return Err(BackendError::Unsupported(format!(
                 ".dsc: Format {} with debtransform is not modelled; only 1.0, 3.0 (native), and 3.0 (quilt) templates transform",
@@ -3393,8 +3384,6 @@ fn declare_transform(
         build_script: stock_siblings.build_script,
         include_binaries: false,
         obscpio: None,
-        format,
-        clearsigned: false,
         source_files: Vec::new(),
         transform: Some(Debtransform {
             source: source.to_owned(),
@@ -3965,7 +3954,6 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
-    let clearsigned = text.starts_with("-----BEGIN PGP SIGNED MESSAGE-----");
     let text = unsigned_dsc_text(&text)?;
     let dsc = parse(&text, ".dsc")?;
     let mut paragraphs = dsc.paragraphs();
@@ -4143,7 +4131,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         // one: declaration read the unsigned body, and the
         // generated .dsc the transform writes carries no
         // signature, as stock debtransform strips the armor.
-        let mut declared = declare_transform(
+        let declared = declare_transform(
             request,
             &paragraph,
             &format,
@@ -4154,7 +4142,6 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             recipe_dir,
             &recipe_name,
         )?;
-        declared.clearsigned = clearsigned;
         return Ok(declared);
     }
     let Some(format) = dsc_format else {
@@ -4349,8 +4336,6 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         transform: None,
         source_files,
         baselibs,
-        format,
-        clearsigned,
     })
 }
 
@@ -5389,7 +5374,10 @@ impl RecipeBackend for DebBackend {
         // pristine-tar delta forms mixed in one directory
         // (both proven by the local dual-run route, as the
         // flat OBS corpus upload cannot carry a source
-        // tree),
+        // tree), the stamped include-binaries quilt rebuild
+        // and the 3.0 (git) bundle (proven by the same
+        // local dual-run route against the stock
+        // build-recipe-dsc prepare and build steps),
         // and the full-tier corpus shapes: quilt
         // (component orig included), 1.0, clearsigned,
         // build.script, and debtransform (diff, quilt,
@@ -5398,11 +5386,9 @@ impl RecipeBackend for DebBackend {
         // only, so every other modelled shape is enforced
         // here, at the claim boundary validate_init runs
         // on before that match: a request matching the
-        // claimed tuple in the 3.0 (git) source format, or
-        // carrying an include-binaries source rebuild, a
-        // debian.obscpio overlay, a release stamp, or
-        // baselibs generation, refuses by name instead of
-        // executing unproven.
+        // claimed tuple carrying a debian.obscpio overlay
+        // or baselibs generation refuses by name instead
+        // of executing unproven.
         // The shapes are judged by the same declaration
         // planning uses, so a baselibs config generating
         // nothing is the proven no-op it plans as, and the
@@ -5419,17 +5405,8 @@ impl RecipeBackend for DebBackend {
                 }
                 RecipeForm::Dsc => {
                     let declared = declare_dsc(request)?;
-                    if declared.transform.is_none() && declared.format == DscFormat::Git {
-                        shapes.push("3.0 (git)".into());
-                    }
-                    if declared.include_binaries {
-                        shapes.push("include-binaries".into());
-                    }
                     if declared.obscpio.is_some() {
                         shapes.push("debian.obscpio overlay".into());
-                    }
-                    if declared.stamp.is_some() {
-                        shapes.push("release stamp".into());
                     }
                     if !declared.baselibs.is_empty() {
                         shapes.push("baselibs generation".into());
@@ -5486,27 +5463,31 @@ impl RecipeBackend for DebBackend {
         // upload cannot carry (a source tree with a
         // debian.control/debian.changelog overlay or a
         // build.origtar directory; stock builds both from
-        // a scmsync tree). The evidence tuple is the entry
-        // tuple; a corpus difference or contract change
-        // unclaims it until re-proven. The evidence scope
-        // is the plain control/native shapes, the
-        // control-form overlay, the control-form
-        // build.origtar export (gzip and pristine-tar
-        // delta forms mixed in one directory), and the
-        // full-tier corpus shapes named in the package
-        // list: quilt (component orig included), 1.0,
-        // clearsigned, build.script, and debtransform
-        // (diff, quilt, debian-in-archive, and zstd
-        // debian archive forms). The 3.0 (git) source format,
-        // include-binaries, the debian.obscpio overlay, the
-        // release stamp, and baselibs generation are a
-        // scope limitation of this claim, not a comparator
-        // normalization, so they stay out of
-        // `waived_differences` and refuse on the claimed
-        // tuple at init until a clean dual-run covers
-        // them.
+        // a scmsync tree), and the local dual-run for the
+        // stamped include-binaries quilt rebuild and the
+        // 3.0 (git) bundle against the stock
+        // build-recipe-dsc prepare and build steps. The
+        // evidence tuple is the entry tuple; a corpus
+        // difference or contract change unclaims it until
+        // re-proven. The evidence scope is the plain
+        // control/native shapes, the control-form overlay,
+        // the control-form build.origtar export (gzip and
+        // pristine-tar delta forms mixed in one
+        // directory), the release stamp and
+        // include-binaries rebuild combined on one quilt
+        // source, the 3.0 (git) bundle, and the full-tier
+        // corpus shapes named in the package list: quilt
+        // (component orig included), 1.0, clearsigned,
+        // build.script, and debtransform (diff, quilt,
+        // debian-in-archive, and zstd debian archive
+        // forms). The debian.obscpio overlay and baselibs
+        // generation are a scope limitation of this claim,
+        // not a comparator normalization, so they stay out
+        // of `waived_differences` and refuse on the
+        // claimed tuple at init until a clean dual-run
+        // covers them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta",
+            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -5525,6 +5506,8 @@ impl RecipeBackend for DebBackend {
                 "buildcrab-unresolvable",
                 "buildcrab-e2e-overlay",
                 "buildcrab-e2e-origtar",
+                "buildcrab-e2e-stampinc",
+                "buildcrab-e2e-git",
             ],
             date: "2026-12-28",
             contract_version: 1,
@@ -5544,6 +5527,7 @@ impl RecipeBackend for DebBackend {
                 "payload mtimes and linked source artifact mtimes stock preserves",
                 "deb Installed-Size and control-meta length and digest",
                 "build.origtar gzip-form header timestamp, exported tar payload compared; delta form byte-identical",
+                "3.0 (git) bundle compared by heads, not bytes",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -8948,10 +8932,11 @@ mod tests {
     fn claimed_tuple_refuses_unproven_shapes() {
         // The claimed entry's evidence covers the plain
         // control/native shapes, the control-form overlay
-        // and build.origtar export, and the full-tier
-        // corpus shapes (quilt, 1.0,
-        // clearsigned, build.script, debtransform): every
-        // other modelled shape
+        // and build.origtar export, the stamped
+        // include-binaries quilt rebuild, the 3.0 (git)
+        // bundle, and the full-tier corpus shapes (quilt,
+        // 1.0, clearsigned, build.script, debtransform):
+        // every other modelled shape
         // matching the claimed tuple refuses at init naming
         // the shape, instead of executing unproven. The
         // same shapes on an unclaimed tuple stay plannable
@@ -9167,11 +9152,13 @@ mod tests {
         assert_refuses(&request, "debian.obscpio");
         let _ = std::fs::remove_dir_all(dir);
 
-        // The release stamp (OBS-DCH-RELEASE: 1) refuses.
+        // The release stamp (OBS-DCH-RELEASE: 1) is claim
+        // evidence: the local dual-run proof covers the
+        // stamped quilt rebuild.
         let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
         let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
         let request = request.with_release("6.1").unwrap();
-        assert_refuses(&request, "release stamp");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // The 1.0 source formats pass: orig plus diff, and
@@ -9185,7 +9172,9 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // The 3.0 (git) bundle refuses.
+        // The 3.0 (git) bundle is claim evidence: the
+        // local dual-run proof covers the bundle extract
+        // and rebuild.
         let git = DSC
             .replace("3.0 (native)", "3.0 (git)")
             .replace("hello_1.0.tar.gz", "hello_1.0.git");
@@ -9195,18 +9184,26 @@ mod tests {
         );
         let git = format!("{git} 0123456789abcdef0123456789abcdef 1234 hello_1.0.gitshallow\n");
         let (dir, request) = dsc_fixture(&git, &["hello_1.0.git", "hello_1.0.gitshallow"]);
-        assert_refuses(&request, "3.0 (git)");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // A stock quilt DEBTRANSFORM-FILES names the
-        // include-binaries shape it adds; quilt alone is
-        // proven, the include-binaries rebuild is not.
+        // include-binaries shape it adds; the stamped
+        // include-binaries rebuild is claim evidence on
+        // the local dual-run route, alone and combined
+        // with the release stamp.
         let include = QUILT.replace(
             "Format: 3.0 (quilt)\n",
             "Format: 3.0 (quilt)\nDEBTRANSFORM-FILES: hello_1.0.orig.tar.gz hello_1.0-1.debian.tar.xz\n",
         );
         let (dir, request) = dsc_fixture(&include, QUILT_FILES);
-        assert_refuses(&request, "include-binaries");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+        let stamped_include =
+            include.replace("Version: 1.0-1\n", "Version: 1.0-1\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&stamped_include, QUILT_FILES);
+        let request = request.with_release("6.1").unwrap();
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

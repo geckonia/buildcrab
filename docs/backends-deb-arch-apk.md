@@ -523,7 +523,21 @@ also covers both exported tarballs' listings and
 decompressed payload bytes, the delta form's recreated
 bytes exactly (the gzip form's header timestamp is a
 waived difference: stock stamps wall-clock time, the
-engine exports with `gzip -n`). A root without
+engine exports with `gzip -n`). The stamped
+include-binaries quilt rebuild and the `3.0 (git)`
+bundle are claim evidence by the same local route
+(`scripts/deb-dsc-shapes-dualrun.sh`): the stock arm
+runs the build-recipe-dsc extract, changelog stamp, and
+`dpkg-buildpackage --source-option=--include-binaries`
+steps over the same fixture sources the engine arm
+builds on the claimed tuple, comparing artifact names,
+`.deb` identity and payload, `.dsc` identity, the
+rebuilt debian tarball listing and binary bytes, and
+the rebuilt bundle heads; the stampinc fixture's debian
+tarball carries a binary file under `debian/` with no
+include-binaries list, so the rebuild only succeeds
+with the flag stock adds for a quilt
+`DEBTRANSFORM-FILES`. A root without
 `pristine-tar` refuses the delta form naming the tool,
 as stock recreation fails there too; more than one delta
 per tarball refuses at declaration instead of stock's

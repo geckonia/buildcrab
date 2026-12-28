@@ -441,6 +441,29 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
     canonical_build_environment(epoch)
 }
 
+/// The flatpak reproducible profile environment for a
+/// declared epoch: the canonical build environment.
+/// The backend passes
+/// `--override-source-date-epoch=<epoch>` (since 1.3.1;
+/// an override of 0 disables the epoch in the build
+/// environment, a shape the request contract already
+/// refuses), replacing the builder default epoch: the
+/// manifest file's modification time before
+/// flatpak-builder 1.5, the fixed epoch 1321009871
+/// since. The argv override is the epoch carrier into
+/// the module sandbox and the stamped `manifest.json`
+/// `source-date-epoch`; this environment fixes the
+/// builder and bundle steps themselves (timezone,
+/// locale, hostname, hash seeds) around it. The bound
+/// is the sandbox: only the epoch reaches it, so
+/// sandbox defaults such as `LC_ALL=en_US.utf8` stay
+/// flatpak-builder's, not the canonical `C.UTF-8`, and
+/// step-environment inheritance into the sandbox
+/// (timezone, hash seeds) is unproven.
+pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    canonical_build_environment(epoch)
+}
+
 /// Compressor lines the arch profile appends to the generated
 /// `makepkg.conf` after it sources the root configuration, so
 /// package compression cannot depend on the CPU count: stock
@@ -1242,6 +1265,12 @@ mod tests {
         // The packager travels in makepkg.conf, not the env.
         assert!(!arch.contains_key("PACKAGER"));
         assert!(arch_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
+
+        let flatpak = flatpak_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(flatpak["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(flatpak["TZ"], "UTC");
+        assert_eq!(flatpak["LC_ALL"], "C.UTF-8");
+        assert!(flatpak_profile_environment(0).is_err());
         // Every pinned compressor is single-threaded; the
         // stock zstd line's -T0 never survives the profile.
         for line in ARCH_PROFILE_COMPRESSORS {

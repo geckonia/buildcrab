@@ -61,6 +61,38 @@
 //! root layout into the pinned installation directories as
 //! build steps, and the rpm-closure shape refuses, as
 //! flatpak-builder cannot install an rpm closure.
+//!
+//! A declared `source_date_epoch` arms the reproducible
+//! profile in both modes: the builder argv carries
+//! `--override-source-date-epoch=<epoch>` (replacing the
+//! builder default epoch: the manifest file's
+//! modification time before flatpak-builder 1.5, the
+//! fixed epoch 1321009871 since), jobs pin to one when
+//! the request declares none, and the builder and bundle
+//! steps carry the canonical build environment. A
+//! manifest `build-options` env entry naming a canonical
+//! profile key with a non-profile value refuses naming
+//! the key, at top level and per module, in the flat
+//! mapping and in the `arch` entry for the request arch,
+//! as does a canonical `secret-env` host transfer (in
+//! `build-options` or directly on a module) and a
+//! canonical `--env=` / `--unset-env=` carrier in
+//! `build-args`, whose `--env-fd=` contents cannot be
+//! judged and fail closed; other-arch and inactive
+//! entries never reach the build and pass. The step
+//! environment fixes the builder and bundle processes;
+//! only the epoch is carried into the module sandbox
+//! (via the argv override), so sandbox defaults such as
+//! `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
+//! canonical `C.UTF-8`, and step-environment inheritance
+//! into the sandbox (timezone, hash seeds) is unproven
+//! (bound tracked with the other flatpak bounds).
+//! `test-args` affect tests only, and `config-opts`,
+//! `secret-opts`, and `build-commands` are the recipe's
+//! own configure/build arguments, not judged env
+//! carriers. An epoch-less plan is the stock
+//! shape exactly; no epoch is invented and no tuple
+//! gains a reproducibility claim from the wiring alone.
 
 pub mod manifest;
 
@@ -79,7 +111,7 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
-pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
+pub use manifest::{BuildOptions, Manifest, ManifestFormat, Module, Source, parse_manifest};
 
 use super::{
     claimed_tuple, provider_declaration_check, provider_dirs_step, provider_local_packages,
@@ -1013,10 +1045,13 @@ impl FlatpakBackend {
         // directories inside the root (below); the
         // no-dependency shape leaves the prepared root
         // as the caller staged it.
+        let profile_env = reproducible_step_env(request)?;
         let closure = install.as_ref().is_some_and(|install| !install.bundle_pair);
         let builder_step = if install.as_ref().is_some_and(|install| install.bundle_pair) {
             directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
-            builder_step.with_env(installation_env())
+            let mut env = installation_env();
+            env.extend(profile_env.clone());
+            builder_step.with_env(env)
         } else if closure {
             // The chroot shape stock builds in: the kernel
             // refuses user namespaces to a chrooted process,
@@ -1035,6 +1070,7 @@ impl FlatpakBackend {
             // prepared root, so under a container mount
             // prefix the literal in-root path would name
             // the image's /usr/lib, not the shim.
+            env.extend(profile_env.clone());
             env.insert(
                 "FLATPAK_BWRAP".to_owned(),
                 StepText::root_path(
@@ -1045,8 +1081,10 @@ impl FlatpakBackend {
                 .with_nested_userns(false)
                 .with_run_as(RunAs::Root)
                 .with_env(env)
-        } else {
+        } else if profile_env.is_empty() {
             builder_step
+        } else {
+            builder_step.with_env(profile_env.clone())
         };
         let spec = ArtifactSpec::new(
             "flatpak-bundle",
@@ -1057,13 +1095,18 @@ impl FlatpakBackend {
             ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let bundle_step = if profile_env.is_empty() {
+            Step::build("flatpak-bundle", bundle)
+        } else {
+            Step::build("flatpak-bundle", bundle).with_env(profile_env)
+        };
         let mut plan = BuildPlan::new(declaration, context.mode())
             .with_install(install.map_or_else(
                 || InstallPlan::new(Vec::new()).expect("empty install plan is valid"),
                 |install| install.plan,
             ))
             .with_directories(directories)
-            .with_build_steps(vec![builder_step, Step::build("flatpak-bundle", bundle)])
+            .with_build_steps(vec![builder_step, bundle_step])
             .with_artifact_specs(vec![spec]);
         if closure {
             plan = plan.with_config_files(vec![ConfigFile {
@@ -1121,9 +1164,28 @@ fn builder_and_bundle_commands(
         "--state-dir={}/.flatpak-builder",
         validate_argv_dir("build directory", request.root_layout().build())?
     ))?;
-    let builder = match request.jobs() {
-        Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
+    // The reproducible profile arms on a declared epoch:
+    // the epoch override travels in argv, replacing the
+    // builder default (manifest mtime before
+    // flatpak-builder 1.5, fixed epoch since), and its
+    // default job count follows
+    // the CPU count, so an undeclared job count pins to
+    // one. Declared jobs are a declared input and stay
+    // honoured. The manifest build-options env is judged
+    // against the profile here, where both plan shapes
+    // pass, so engine-root and provider-owns-root cannot
+    // drift.
+    let builder = match request.source_date_epoch() {
+        Some(epoch) => {
+            judge_manifest_profile_env(manifest, request.arch(), epoch)?;
+            builder.with_leading_arg(format!("--override-source-date-epoch={epoch}"))?
+        }
         None => builder,
+    };
+    let builder = match (request.jobs(), request.source_date_epoch()) {
+        (Some(jobs), _) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
+        (None, Some(_)) => builder.with_leading_arg("--jobs=1")?,
+        (None, None) => builder,
     };
     let bundle = bundle_command(
         manifest,
@@ -1191,9 +1253,26 @@ fn provider_flatpak_plan(
         }
         DependencyShape::RpmClosure => return Err(provider_rpm_closure_refusal()),
     };
+    // The profile spelling travels in provider mode too:
+    // the builder argv override and the step environment
+    // are the same flatpak-builder invocation the engine
+    // root runs, so no provider refusal is needed.
+    let profile_env = reproducible_step_env(request)?;
+    let builder_step = if profile_env.is_empty() {
+        builder_step
+    } else {
+        let mut env = builder_step.env.clone();
+        env.extend(profile_env.clone());
+        builder_step.with_env(env)
+    };
+    let bundle_step = if profile_env.is_empty() {
+        Step::build("flatpak-bundle", bundle)
+    } else {
+        Step::build("flatpak-bundle", bundle).with_env(profile_env)
+    };
     steps.insert(0, provider_dirs_step(&directories)?);
     steps.push(builder_step);
-    steps.push(Step::build("flatpak-bundle", bundle));
+    steps.push(bundle_step);
     let spec = ArtifactSpec::new(
         "flatpak-bundle",
         format!(
@@ -1356,8 +1435,11 @@ impl RecipeBackend for FlatpakBackend {
         // incarnation/disturl/buildtime), as bs_worker
         // passes --disturl for every backend; a host_arch
         // differing from the target refuses in
-        // validate_metadata, never silently native.
-        &["release", "metadata"]
+        // validate_metadata, never silently native. A
+        // declared source_date_epoch arms the reproducible
+        // profile on the builder and bundle steps in both
+        // execution modes.
+        &["release", "metadata", "source_date_epoch"]
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
@@ -2066,6 +2148,278 @@ fn installation_env() -> BTreeMap<String, StepText> {
         )
     })
     .collect()
+}
+
+/// The flatpak reproducible profile environment for the
+/// builder and bundle steps, when an epoch is declared.
+/// Without a declared epoch the map is empty and no
+/// profile is invented.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::flatpak_profile_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Judge the manifest `build-options` env carriers
+/// against the reproducible profile: an entry naming a
+/// canonical profile key (`SOURCE_DATE_EPOCH`, `TZ`,
+/// locale, hostname, hash seeds) with a value other than
+/// the profile value refuses naming the key, at top
+/// level and in every module active for the arch, nested
+/// included, in the flat mapping and in the `arch`
+/// entry for the request arch (per-arch build-options
+/// override the main ones for that arch, so the flat
+/// mapping alone does not judge the build). `secret-env`
+/// transfers a host variable into the
+/// build-commands/post-install environment, in
+/// `build-options` or directly on a module: the value is
+/// host-side and unjudged, so any canonical name refuses
+/// under a declared epoch. `build-args` are extra
+/// options passed to `flatpak build`, so a canonical
+/// `--env=` / `--unset-env=` carrier there judges the
+/// same way in the same scopes, an unparsable carrier
+/// fails closed, and `--env-fd=` fails closed because
+/// the environment it reads cannot be judged. A
+/// consistent value passes; a non-canonical key is the recipe's own
+/// environment and passes; other-arch entries and
+/// inactive modules never reach the sandbox and pass.
+/// The builder applies build-options env inside the
+/// module sandbox, so an inconsistent entry would
+/// override the profile where the payload is built,
+/// whatever order the builder itself stamps the epoch
+/// in.
+fn judge_manifest_profile_env(
+    manifest: &Manifest,
+    arch: &str,
+    epoch: u64,
+) -> Result<(), BackendError> {
+    let profile = buildcrab_core::reproducible::flatpak_profile_environment(epoch)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    judge_build_options(&manifest.build_options, arch, &profile, "manifest")?;
+    fn judge_modules(
+        modules: &[Module],
+        arch: &str,
+        profile: &BTreeMap<String, String>,
+    ) -> Result<(), BackendError> {
+        for module in modules {
+            if !module.is_active(arch) {
+                continue;
+            }
+            let module_where = format!("module {:?}", module.name);
+            judge_build_options(&module.build_options, arch, profile, &module_where)?;
+            judge_profile_secret_env(&module.secret_env, profile, &module_where)?;
+            judge_modules(&module.modules, arch, profile)?;
+        }
+        Ok(())
+    }
+    judge_modules(&manifest.modules, arch, &profile)
+}
+
+fn judge_build_options(
+    options: &BuildOptions,
+    arch: &str,
+    profile: &BTreeMap<String, String>,
+    where_: &str,
+) -> Result<(), BackendError> {
+    judge_profile_env(&options.env, profile, where_)?;
+    judge_profile_secret_env(
+        &options.secret_env,
+        profile,
+        &format!("{where_} build-options"),
+    )?;
+    judge_profile_build_args(&options.build_args, profile, where_)?;
+    if let Some(arch_options) = options.arch.get(arch) {
+        let arch_where = format!("{where_} arch {arch:?}");
+        if !arch_options.arch.is_empty() {
+            // An arch mapping inside the arch-scoped
+            // mapping is not a documented shape; refuse
+            // rather than guess which entry the builder
+            // applies.
+            return Err(BackendError::Unsupported(format!(
+                "flatpak {arch_where} build-options carries a nested arch \
+                 mapping; refusing instead of building stamped reproducible \
+                 with an unjudged override"
+            )));
+        }
+        judge_profile_env(&arch_options.env, profile, &arch_where)?;
+        judge_profile_secret_env(
+            &arch_options.secret_env,
+            profile,
+            &format!("{arch_where} build-options"),
+        )?;
+        judge_profile_build_args(&arch_options.build_args, profile, &arch_where)?;
+    }
+    Ok(())
+}
+
+fn judge_profile_env(
+    env: &BTreeMap<String, serde_json::Value>,
+    profile: &BTreeMap<String, String>,
+    where_: &str,
+) -> Result<(), BackendError> {
+    for (key, value) in env {
+        let Some(expected) = profile.get(key) else {
+            continue;
+        };
+        let consistent = match value {
+            serde_json::Value::String(text) => text == expected,
+            serde_json::Value::Number(number) => {
+                number.as_u64().is_some_and(|n| n.to_string() == *expected)
+            }
+            _ => false,
+        };
+        if !consistent {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak {where_} build-options env {key} is inconsistent \
+                 with the reproducible profile value {expected:?}; refusing \
+                 instead of building stamped reproducible with an override"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Judge `secret-env`: a canonical key transferred from
+/// the host environment refuses naming the key, because
+/// the transferred value is host-side and cannot be
+/// shown consistent with the profile; a non-string entry
+/// or a name that is not a plain variable name cannot be
+/// judged and fails closed. Non-canonical names are the
+/// recipe's own transfer and pass.
+fn judge_profile_secret_env(
+    names: &[serde_json::Value],
+    profile: &BTreeMap<String, String>,
+    where_: &str,
+) -> Result<(), BackendError> {
+    for name in names {
+        let Some(name) = name.as_str().filter(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) else {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak {where_} secret-env entry is not a plain \
+                 variable name and cannot be judged; refusing instead \
+                 of building stamped reproducible with an unjudged \
+                 host transfer"
+            )));
+        };
+        if profile.contains_key(name) {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak {where_} secret-env {name} transfers a \
+                 canonical profile key from the host environment; \
+                 refusing instead of building stamped reproducible \
+                 with an override"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Judge `build-args` `--env` / `--unset-env` carriers
+/// (both `--env=KEY=value` and the separate-argument
+/// form `flatpak build` also accepts) against the
+/// profile. `--env-fd` reads the environment from a
+/// file descriptor, so its contents cannot be judged
+/// and it fails closed in either form. A carrier that
+/// cannot be parsed, or an entry that is not a string
+/// at all, fails closed:
+/// the carrier reaches the sandbox, so passing it
+/// unjudged would stamp the build reproducible with an
+/// override the judge never saw. Arguments after `--`
+/// are not options and pass.
+fn judge_profile_build_args(
+    build_args: &[serde_json::Value],
+    profile: &BTreeMap<String, String>,
+    where_: &str,
+) -> Result<(), BackendError> {
+    let unparsable = |detail: &str| {
+        BackendError::Unsupported(format!(
+            "flatpak {where_} build-options build-args {detail}; refusing \
+             instead of building stamped reproducible with an unjudged \
+             env carrier"
+        ))
+    };
+    let mut args = build_args.iter();
+    while let Some(entry) = args.next() {
+        let Some(arg) = entry.as_str() else {
+            return Err(unparsable("entry is not a string"));
+        };
+        if arg == "--" {
+            break;
+        }
+        let (unset, payload) = if let Some(payload) = arg.strip_prefix("--env=") {
+            (false, payload.to_owned())
+        } else if let Some(payload) = arg.strip_prefix("--unset-env=") {
+            (true, payload.to_owned())
+        } else if arg == "--env" || arg == "--unset-env" {
+            let payload = args
+                .next()
+                .and_then(|entry| entry.as_str())
+                .filter(|payload| !payload.starts_with('-'))
+                .ok_or_else(|| unparsable(&format!("{arg} carries no value")))?;
+            (arg == "--unset-env", payload.to_owned())
+        } else if arg == "--env-fd" || arg.starts_with("--env-fd=") {
+            return Err(unparsable(
+                "--env-fd carries environment that cannot be judged",
+            ));
+        } else if arg.starts_with("--env") || arg.starts_with("--unset-env") {
+            return Err(unparsable("env carrier is not a judged form"));
+        } else {
+            continue;
+        };
+        if unset {
+            if payload.is_empty()
+                || payload.contains('=')
+                || payload.chars().any(char::is_whitespace)
+            {
+                return Err(unparsable("--unset-env names no plain key"));
+            }
+            if profile.contains_key(&payload) {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {where_} build-options build-args \
+                     --unset-env={payload} removes a canonical profile key; \
+                     refusing instead of building stamped reproducible \
+                     with an override"
+                )));
+            }
+        } else {
+            let Some((key, value)) = payload.split_once('=') else {
+                // Name a plain key, never echo a value.
+                let detail = if !payload.is_empty()
+                    && payload
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    format!("--env={payload} carries no value for {payload}")
+                } else {
+                    "--env carries no value".to_owned()
+                };
+                return Err(unparsable(&detail));
+            };
+            if key.is_empty() || key.chars().any(char::is_whitespace) {
+                return Err(unparsable("--env names no plain key"));
+            }
+            if let Some(expected) = profile.get(key)
+                && value != expected
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {where_} build-options build-args env {key} \
+                         is inconsistent with the reproducible profile value \
+                         {expected:?}; refusing instead of building stamped \
+                         reproducible with an override"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The pinned installation directories are written,
@@ -2837,6 +3191,546 @@ modules:
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn reproducible_profile_arms_on_declared_epoch() {
+        use std::num::NonZeroU32;
+        let backend = FlatpakBackend::default();
+        // Epoch-less: stock shape, no profile argv or env invented.
+        let (dir, request) = write_manifest("repro-epochless", LOCAL_YAML, bound_request());
+        let built = plan(&backend, &request).unwrap();
+        let args = built.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(
+            !args.iter().any(|arg| arg.contains("source-date-epoch")),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--jobs")),
+            "{args:?}"
+        );
+        assert!(built.build_steps()[0].env.is_empty());
+        assert!(built.build_steps()[1].env.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Declared epoch: the builder argv carries the epoch
+        // override (replacing the builder default epoch),
+        // jobs pin to one when the
+        // request declares none, and both steps carry the
+        // canonical build environment.
+        let (dir, request) = write_manifest("repro-epoch", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        for mode in [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot] {
+            let built = backend.plan(&PlanContext::new(&request, mode)).unwrap();
+            let builder = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "flatpak-builder")
+                .unwrap();
+            let args = builder.command.resolved_args("/buildroot").unwrap();
+            assert!(
+                args.contains(&"--override-source-date-epoch=1767225600".to_owned()),
+                "{mode:?} {args:?}"
+            );
+            assert!(args.contains(&"--jobs=1".to_owned()), "{mode:?} {args:?}");
+            let bundle = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "flatpak-bundle")
+                .unwrap();
+            for step in [builder, bundle] {
+                for (key, expected) in [
+                    ("SOURCE_DATE_EPOCH", "1767225600"),
+                    ("TZ", "UTC"),
+                    ("LC_ALL", "C.UTF-8"),
+                    ("HOSTNAME", "reproducible"),
+                    ("PYTHONHASHSEED", "0"),
+                ] {
+                    assert_eq!(
+                        step.env.get(key).map(|value| value.resolve("")),
+                        Some(expected.to_owned()),
+                        "{mode:?} {} {key}",
+                        step.id
+                    );
+                }
+            }
+        }
+        // The resolved shapes merge the profile environment
+        // with the pinned installation directories instead
+        // of replacing them: staged bundle pair and rpm
+        // closure (which also keeps its bwrap shim) alike.
+        for (label, deps) in [
+            (
+                "repro-pair",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ],
+            ),
+            (
+                "repro-closure",
+                vec![
+                    dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ],
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, LOCAL_YAML, bound_request());
+            let request = request
+                .with_dependencies(deps.into_iter().collect())
+                .with_source_date_epoch(1_767_225_600)
+                .unwrap();
+            let built = plan(&backend, &request).unwrap();
+            let builder = &built.build_steps()[0];
+            for key in [
+                "FLATPAK_SYSTEM_DIR",
+                "FLATPAK_USER_DIR",
+                "FLATPAK_CONFIG_DIR",
+                "SOURCE_DATE_EPOCH",
+                "TZ",
+            ] {
+                assert!(builder.env.contains_key(key), "{label} {key}");
+            }
+            if label == "repro-closure" {
+                assert!(builder.env.contains_key("FLATPAK_BWRAP"), "{label}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Declared jobs are a declared input and stay honoured.
+        let request = request.with_jobs(NonZeroU32::new(4).unwrap());
+        let built = plan(&backend, &request).unwrap();
+        let args = built.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(args.contains(&"--jobs=4".to_owned()), "{args:?}");
+        assert!(!args.contains(&"--jobs=1".to_owned()), "{args:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_refuses_manifest_env_override() {
+        let backend = FlatpakBackend::default();
+        // A manifest build-options env entry naming a canonical
+        // profile key with a non-profile value refuses naming
+        // the key, at top level and per module; a consistent
+        // value passes.
+        for (label, content, key) in [
+            (
+                "repro-env-top",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  env:\n    SOURCE_DATE_EPOCH: '111'\n",
+                ),
+                "SOURCE_DATE_EPOCH",
+            ),
+            (
+                "repro-env-module",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    env:\n      TZ: Europe/London\n",
+                ),
+                "TZ",
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            let error = plan(&backend, &request).unwrap_err();
+            assert!(error.to_string().contains(key), "{label}: {error}");
+            assert!(
+                error.to_string().contains("build-options"),
+                "{label}: {error}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let consistent = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild-options:\n  env:\n    SOURCE_DATE_EPOCH: '1767225600'\n    TZ: UTC\n",
+        );
+        let (dir, request) = write_manifest("repro-env-ok", &consistent, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A numeric epoch value judges by its digits, an
+        // inactive module's override never reaches the
+        // sandbox, and a nested active module's does.
+        let numeric = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild-options:\n  env:\n    SOURCE_DATE_EPOCH: 1767225600\n",
+        );
+        let (dir, request) = write_manifest("repro-env-numeric", &numeric, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let inactive = LOCAL_YAML.replace(
+            "  buildsystem: simple\n",
+            "  buildsystem: simple\n  only-arches: [aarch64]\n  build-options:\n    env:\n      TZ: Europe/London\n",
+        );
+        let (dir, request) = write_manifest("repro-env-inactive", &inactive, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A nested active module's override refuses too.
+        let nested = LOCAL_YAML.replace(
+            "  sources:\n",
+            "  modules:\n  - name: nested\n    buildsystem: simple\n    build-options:\n      env:\n        LC_ALL: en_US.UTF-8\n    sources:\n    - type: file\n      path: hello.txt\n  sources:\n",
+        );
+        let (dir, request) = write_manifest("repro-env-nested", &nested, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(error.to_string().contains("LC_ALL"), "{error}");
+        assert!(error.to_string().contains("nested"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Epoch-less, the same manifest env is the recipe's own
+        // shape and no profile judges it.
+        let (dir, request) = write_manifest(
+            "repro-env-epochless",
+            &LOCAL_YAML.replace(
+                "command: app\n",
+                "command: app\nbuild-options:\n  env:\n    SOURCE_DATE_EPOCH: '111'\n",
+            ),
+            bound_request(),
+        );
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_refuses_arch_and_build_args_override() {
+        let backend = FlatpakBackend::default();
+        // Per-arch build-options override the main ones for
+        // that arch, top level, per module, and nested: an
+        // entry for the request arch naming a canonical key
+        // with a non-profile value refuses naming the key,
+        // exactly like the flat env entry. build-args reach
+        // `flatpak build`, so a canonical --env/--unset-env
+        // carrier there refuses the same way.
+        for (label, content, key) in [
+            (
+                "repro-arch-top",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    x86_64:\n      env:\n        TZ: Europe/London\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-arch-module",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    arch:\n      x86_64:\n        env:\n          TZ: Europe/London\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-arch-nested",
+                LOCAL_YAML.replace(
+                    "  sources:\n",
+                    "  modules:\n  - name: nested\n    buildsystem: simple\n    build-options:\n      arch:\n        x86_64:\n          env:\n            LC_ALL: en_US.UTF-8\n    sources:\n    - type: file\n      path: hello.txt\n  sources:\n",
+                ),
+                "LC_ALL",
+            ),
+            (
+                "repro-build-args-top",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--env=TZ=Europe/London\"]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-build-args-module-unset",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    build-args: [\"--unset-env=TZ\"]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-build-args-arch",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    x86_64:\n      build-args: [\"--env\", \"TZ=Europe/London\"]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-build-args-unset-separate",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    build-args: [\"--unset-env\", \"HOSTNAME\"]\n",
+                ),
+                "HOSTNAME",
+            ),
+            (
+                "repro-build-args-env-no-value",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--env=TZ\"]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-build-args-env-dangling",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--env\"]\n",
+                ),
+                "build-args",
+            ),
+            (
+                "repro-build-args-alias",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild_options:\n  build_args: [\"--env=TZ=Europe/London\"]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-build-args-non-string",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [42]\n",
+                ),
+                "build-args",
+            ),
+            (
+                "repro-build-args-unset-empty",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--unset-env=\"]\n",
+                ),
+                "build-args",
+            ),
+            (
+                "repro-env-null-canonical",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    x86_64:\n      env:\n        TZ:\n",
+                ),
+                "TZ",
+            ),
+            // secret-env transfers a host variable into the
+            // build-commands/post-install environment: a
+            // canonical name refuses in every scope, as the
+            // transferred value is host-side and unjudged.
+            (
+                "repro-secret-env-top",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  secret-env: [TZ]\n",
+                ),
+                "secret-env",
+            ),
+            (
+                "repro-secret-env-module-options",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    secret-env: [SOURCE_DATE_EPOCH]\n",
+                ),
+                "SOURCE_DATE_EPOCH",
+            ),
+            (
+                "repro-secret-env-module-direct",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  secret-env: [TZ]\n",
+                ),
+                "secret-env",
+            ),
+            (
+                "repro-secret-env-arch-module",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    arch:\n      x86_64:\n        secret-env: [SOURCE_DATE_EPOCH]\n",
+                ),
+                "SOURCE_DATE_EPOCH",
+            ),
+            (
+                "repro-secret-env-nested",
+                LOCAL_YAML.replace(
+                    "  sources:\n",
+                    "  modules:\n  - name: nested\n    buildsystem: simple\n    secret-env: [LC_ALL]\n    sources:\n    - type: file\n      path: hello.txt\n  sources:\n",
+                ),
+                "LC_ALL",
+            ),
+            (
+                "repro-secret-env-alias",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild_options:\n  secret_env: [TZ]\n",
+                ),
+                "TZ",
+            ),
+            (
+                "repro-secret-env-non-string",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  secret-env: [42]\n",
+                ),
+                "secret-env",
+            ),
+            (
+                "repro-secret-env-not-a-name",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  secret-env: ['TZ=UTC']\n",
+                ),
+                "secret-env",
+            ),
+            // --env-fd reads the environment from a file
+            // descriptor: its contents cannot be judged.
+            (
+                "repro-build-args-env-fd",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--env-fd=3\"]\n",
+                ),
+                "env-fd",
+            ),
+            (
+                "repro-build-args-env-fd-separate",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    build-args: [\"--env-fd\", \"3\"]\n",
+                ),
+                "env-fd",
+            ),
+            (
+                "repro-build-args-env-fd-arch",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    x86_64:\n      build-args: [\"--env-fd=3\"]\n",
+                ),
+                "env-fd",
+            ),
+            (
+                "repro-build-args-env-fd-dangling",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  build-args: [\"--env-fd\"]\n",
+                ),
+                "env-fd",
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            let error = plan(&backend, &request).unwrap_err();
+            assert!(error.to_string().contains(key), "{label}: {error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Other-arch entries never reach this build, a
+        // consistent arch value passes, and non-canonical or
+        // consistent build-args carriers are the recipe's own.
+        for (label, content) in [
+            (
+                "repro-arch-other",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    aarch64:\n      env:\n        TZ: Europe/London\n      build-args: [\"--env=TZ=Europe/London\", \"--unset-env=HOSTNAME\"]\n",
+                ),
+            ),
+            (
+                "repro-arch-module-other",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  build-options:\n    arch:\n      aarch64:\n        env:\n          TZ: Europe/London\n",
+                ),
+            ),
+            (
+                "repro-arch-consistent",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    x86_64:\n      env:\n        TZ: UTC\n        SOURCE_DATE_EPOCH: 1767225600\n      build-args: [\"--env=TZ=UTC\", \"--env=RECIPE_OWN=1\", \"--unset-env=RECIPE_OWN\"]\n",
+                ),
+            ),
+            (
+                "repro-arch-nulls",
+                LOCAL_YAML
+                    .replace(
+                        "command: app\n",
+                        "command: app\nbuild-options:\n  arch:\n  build-args:\n  secret-env:\n",
+                    )
+                    .replace(
+                        "  buildsystem: simple\n",
+                        "  buildsystem: simple\n  secret-env:\n  build-options:\n    arch:\n      x86_64:\n",
+                    ),
+            ),
+            (
+                "repro-secret-env-non-canonical",
+                LOCAL_YAML
+                    .replace(
+                        "command: app\n",
+                        "command: app\nbuild-options:\n  secret-env: [RECIPE_OWN]\n  build-args: [\"--env\", \"TZ=UTC\"]\n",
+                    )
+                    .replace(
+                        "  buildsystem: simple\n",
+                        "  buildsystem: simple\n  secret-env: [RECIPE_OWN]\n",
+                    ),
+            ),
+            (
+                "repro-secret-env-other-arch",
+                LOCAL_YAML.replace(
+                    "command: app\n",
+                    "command: app\nbuild-options:\n  arch:\n    aarch64:\n      secret-env: [TZ]\n      build-args: [\"--env-fd=3\"]\n",
+                ),
+            ),
+            (
+                "repro-secret-env-inactive",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  only-arches: [aarch64]\n  secret-env: [TZ]\n  build-options:\n    secret-env: [TZ]\n    build-args: [\"--env-fd=3\"]\n",
+                ),
+            ),
+            (
+                "repro-secret-env-disabled-and-skip",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  disabled: true\n  secret-env: [TZ]\n",
+                ),
+            ),
+            (
+                "repro-secret-env-nested-under-inactive",
+                LOCAL_YAML
+                    .replace(
+                        "  buildsystem: simple\n",
+                        "  buildsystem: simple\n  only-arches: [aarch64]\n",
+                    )
+                    .replace(
+                        "  sources:\n",
+                        "  modules:\n  - name: nested\n    buildsystem: simple\n    secret-env: [TZ]\n    build-options:\n      arch:\n        x86_64:\n          env:\n            TZ: Europe/London\n    sources:\n    - type: file\n      path: hello.txt\n  sources:\n",
+                    ),
+            ),
+            (
+                "repro-arch-inactive-module",
+                LOCAL_YAML.replace(
+                    "  buildsystem: simple\n",
+                    "  buildsystem: simple\n  only-arches: [aarch64]\n  build-options:\n    arch:\n      x86_64:\n        env:\n          TZ: Europe/London\n    build-args: [\"--env=TZ=Europe/London\"]\n",
+                ),
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            plan(&backend, &request).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Epoch-less, arch, build-args, and secret-env
+        // entries are the recipe's own shape and no
+        // profile judges them.
+        let (dir, request) = write_manifest(
+            "repro-arch-epochless",
+            &LOCAL_YAML.replace(
+                "command: app\n",
+                "command: app\nbuild-options:\n  secret-env: [TZ]\n  arch:\n    x86_64:\n      env:\n        TZ: Europe/London\n      build-args: [\"--env=TZ=Europe/London\", \"--env-fd=3\"]\n",
+            ),
+            bound_request(),
+        );
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5239,7 +6133,10 @@ modules:
                 "installonly"
             ]
         );
-        assert_eq!(backend.supported_request_fields(), ["release", "metadata"]);
+        assert_eq!(
+            backend.supported_request_fields(),
+            ["release", "metadata", "source_date_epoch"]
+        );
         assert_eq!(backend.capabilities(), ["flatpak"]);
         assert_eq!(
             backend.execution_modes(),

@@ -6,6 +6,7 @@
 //! Properties that change the declared dependencies or the output
 //! kind are rejected as unsupported instead of being ignored.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use buildcrab_core::backend::BackendError;
@@ -54,6 +55,12 @@ pub struct Manifest {
     pub metadata: Option<String>,
     /// Version from the `#!BuildVersion:` comment, `0` when absent.
     pub build_version: String,
+    /// Top-level `build-options` as written, reduced to
+    /// the env carriers. Modelled so the reproducible
+    /// profile can judge a canonical-key override; every
+    /// other build option is flatpak-builder's to
+    /// interpret.
+    pub build_options: BuildOptions,
     pub modules: Vec<Module>,
 }
 
@@ -76,6 +83,14 @@ pub struct Module {
     pub disabled: bool,
     pub only_arches: Vec<String>,
     pub skip_arches: Vec<String>,
+    /// Module `build-options` as written, reduced to the
+    /// env carriers, for the reproducible profile
+    /// judgement on the manifest.
+    pub build_options: BuildOptions,
+    /// Module-level `secret-env` host variables transferred
+    /// into the build-commands/post-install environment,
+    /// as written, for the same judgement.
+    pub secret_env: Vec<serde_json::Value>,
     pub sources: Vec<Source>,
     pub modules: Vec<Module>,
 }
@@ -275,6 +290,8 @@ struct RawManifest {
     )]
     add_build_extensions: Option<serde_json::Value>,
     var: Option<serde_json::Value>,
+    #[serde(rename = "build-options", alias = "build_options", default)]
+    build_options: Option<RawBuildOptions>,
     #[serde(default)]
     modules: Vec<RawModuleEntry>,
 }
@@ -365,6 +382,9 @@ impl RawManifest {
             branch: self.branch,
             metadata: self.metadata,
             build_version,
+            build_options: self
+                .build_options
+                .map_or_default(|options| options.into_build_options()),
             modules,
         })
     }
@@ -571,6 +591,61 @@ impl RawModuleEntry {
     }
 }
 
+/// A `build-options` mapping, reduced to its env
+/// carriers: the `env` entries, the `secret-env` host
+/// variables transferred into the build-commands/
+/// post-install environment, the `build-args` extra
+/// `flatpak build` options (which carry `--env=` /
+/// `--unset-env=` / `--env-fd=`), and the
+/// per-architecture `arch` mapping of build-options
+/// objects overriding the main one for that arch.
+/// These are the only parts the backend judges (against the reproducible profile);
+/// other build options stay flatpak-builder's to
+/// interpret at build time. Values stay as written so
+/// the judge can fail closed on a canonical carrier it
+/// cannot parse, while an entry for another arch or an
+/// inactive module passes unjudged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuildOptions {
+    pub env: BTreeMap<String, serde_json::Value>,
+    pub secret_env: Vec<serde_json::Value>,
+    pub build_args: Vec<serde_json::Value>,
+    pub arch: BTreeMap<String, BuildOptions>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawBuildOptions {
+    #[serde(default)]
+    env: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(rename = "secret-env", alias = "secret_env", default)]
+    secret_env: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "build-args", alias = "build_args", default)]
+    build_args: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    arch: Option<BTreeMap<String, Option<RawBuildOptions>>>,
+}
+
+impl RawBuildOptions {
+    fn into_build_options(self) -> BuildOptions {
+        BuildOptions {
+            env: self.env.unwrap_or_default(),
+            secret_env: self.secret_env.unwrap_or_default(),
+            build_args: self.build_args.unwrap_or_default(),
+            arch: self
+                .arch
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(arch, options)| {
+                    (
+                        arch,
+                        options.map_or_default(|options| options.into_build_options()),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawModule {
     name: Option<String>,
@@ -583,6 +658,10 @@ struct RawModule {
     only_arches: Vec<String>,
     #[serde(rename = "skip-arches", alias = "skip_arches", default)]
     skip_arches: Vec<String>,
+    #[serde(rename = "build-options", alias = "build_options", default)]
+    build_options: Option<RawBuildOptions>,
+    #[serde(rename = "secret-env", alias = "secret_env", default)]
+    secret_env: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     sources: Vec<RawSourceEntry>,
     #[serde(default)]
@@ -646,6 +725,10 @@ impl RawModule {
             disabled: self.disabled,
             only_arches: self.only_arches,
             skip_arches: self.skip_arches,
+            build_options: self
+                .build_options
+                .map_or_default(|options| options.into_build_options()),
+            secret_env: self.secret_env.unwrap_or_default(),
             sources,
             modules,
         })

@@ -9,12 +9,10 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use buildcrab_core::backend::BackendError;
+use opensuse_spec_model::spec::{ProvidedMacroKind, ProvidedMacroOrigin, is_macro_name};
 
 fn validate_macro_name(name: &str) -> Result<(), BackendError> {
-    let mut chars = name.chars();
-    let valid = matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if valid {
+    if is_macro_name(name) {
         Ok(())
     } else {
         Err(BackendError::InvalidRecipe("invalid macro name".into()))
@@ -117,50 +115,16 @@ fn name_boundary(rest: &str) -> bool {
         .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
-/// rpm built-in macro names: defining or undefining one in
-/// a macro file errors in rpm and silently leaves it unset.
-/// Definable lookalikes (nil, defined, with, if, include)
-/// are not listed.
-const RPM_BUILTINS: &[&str] = &[
-    "define",
-    "global",
-    "undefine",
-    "dnl",
-    "load",
-    "verbose",
-    "expand",
-    "lua",
-    "echo",
-    "warn",
-    "error",
-    "trace",
-    "dump",
-    "getncpus",
-    "u2p",
-    "uncompress",
-    "expr",
-    "getenv",
-    "P",
-    "S",
-    "basename",
-    "dirname",
-    "exists",
-    "getconfdir",
-    "gsub",
-    "len",
-    "lower",
-    "macrobody",
-    "quote",
-    "rep",
-    "reverse",
-    "rpmversion",
-    "shescape",
-    "shrink",
-    "sub",
-    "suffix",
-    "upper",
-    "url2path",
-];
+/// Whether `name` is an rpm built-in macro function:
+/// defining or undefining one in a macro file errors in
+/// rpm and silently leaves it unset. The shared model's
+/// origin fact is the classification; the macro-file
+/// kinds (nil, defined, with, ...) are definable
+/// lookalikes and answer false.
+fn rpm_builtin(name: &str) -> bool {
+    ProvidedMacroKind::classify_name(name)
+        .is_some_and(|kind| kind.origin() == ProvidedMacroOrigin::Builtin)
+}
 
 fn is_dnl_line(trimmed: &str) -> bool {
     trimmed.strip_prefix("%dnl").is_some_and(name_boundary)
@@ -861,17 +825,14 @@ impl MacroSet {
                         .into(),
                 ));
             }
-            if defined_name
-                .as_deref()
-                .is_some_and(|name| RPM_BUILTINS.contains(&name))
-            {
+            if defined_name.as_deref().is_some_and(rpm_builtin) {
                 return Err(BackendError::Unsupported(
                     "rpm built-in macro cannot be defined or undefined; refusing".into(),
                 ));
             }
             if let MacroEntry::Verbatim(line) = entry {
                 match classify_verbatim(line) {
-                    VerbatimKind::Undefine(name) if RPM_BUILTINS.contains(&name.as_str()) => {
+                    VerbatimKind::Undefine(name) if rpm_builtin(&name) => {
                         return Err(BackendError::Unsupported(
                             "rpm built-in macro cannot be defined or undefined; refusing".into(),
                         ));
@@ -992,10 +953,10 @@ impl MacroSet {
         let mut continuation = Continuation::default();
         for entry in &self.entries {
             let builtin = match entry {
-                MacroEntry::Define(define) => RPM_BUILTINS.contains(&define.name.as_str()),
+                MacroEntry::Define(define) => rpm_builtin(&define.name),
                 MacroEntry::Verbatim(line) => match classify_verbatim(line) {
                     VerbatimKind::Define { name, .. } | VerbatimKind::Undefine(name) => {
-                        RPM_BUILTINS.contains(&name.as_str())
+                        rpm_builtin(&name)
                     }
                     _ => false,
                 },

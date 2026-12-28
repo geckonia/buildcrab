@@ -30,7 +30,9 @@
 
 use buildcrab_core::backend::{BackendError, Dependency};
 use opensuse_spec_model::document::macro_spans;
-use opensuse_spec_model::spec::skip_define_options;
+use opensuse_spec_model::spec::{
+    is_macro_name, is_rpm_whitespace, is_separator_whitespace, skip_define_options,
+};
 use rpm_spec::ast::{
     BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroDefKind, MacroKind,
     MacroRef, PackageName, PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text,
@@ -311,8 +313,7 @@ fn modelled_literal_define(
     // form, in every spelling rpm accepts.
     let named = |tail: &str, construct: &str| -> Option<(bool, bool)> {
         let after = tail.strip_prefix(construct)?;
-        let after = after
-            .trim_start_matches(|c: char| crate::rpm::scan::is_separator_whitespace(c) || c == ':');
+        let after = after.trim_start_matches(|c: char| is_separator_whitespace(c) || c == ':');
         let options = skip_define_options(after);
         let (after, expand, global) = (options.rest, options.expand, options.global);
         let name_len = after
@@ -344,16 +345,13 @@ fn modelled_literal_define(
             let after = after.strip_prefix(':').unwrap_or(after);
             // The malformed separator may sit past a
             // space/tab run or the define options.
-            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
+            let after = after.trim_start_matches(is_separator_whitespace);
             let after = skip_define_options(after).rest;
-            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
-            if !after.starts_with(|c: char| {
-                (c.is_ascii_whitespace() || c == '\u{b}')
-                    && !crate::rpm::scan::is_separator_whitespace(c)
-            }) {
+            let after = after.trim_start_matches(is_separator_whitespace);
+            if !after.starts_with(|c: char| is_rpm_whitespace(c) && !is_separator_whitespace(c)) {
                 return false;
             }
-            let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            let after = after.trim_start_matches(is_rpm_whitespace);
             let after = skip_define_options(after).rest;
             let name_len = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -413,9 +411,8 @@ fn modelled_literal_define(
             let mut rest = source;
             while let Some(index) = rest.find(construct) {
                 let after = &rest[index + construct.len()..];
-                let after = after.trim_start_matches(|c: char| {
-                    crate::rpm::scan::is_separator_whitespace(c) || c == ':'
-                });
+                let after =
+                    after.trim_start_matches(|c: char| is_separator_whitespace(c) || c == ':');
                 let after = skip_define_options(after).rest;
                 let name_len = after
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -461,7 +458,7 @@ fn modelled_literal_define(
         }
         let trimmed = line.trim();
         let mut tokens = trimmed
-            .split(crate::rpm::scan::is_separator_whitespace)
+            .split(is_separator_whitespace)
             .filter(|token| !token.is_empty());
         if let (Some("%define" | "%global"), Some(name), Some(value), None) =
             (tokens.next(), tokens.next(), tokens.next(), tokens.next())
@@ -515,11 +512,11 @@ fn modelled_literal_defines(
     for line in source.lines() {
         let trimmed = line.trim();
         let mut tokens = trimmed
-            .split(crate::rpm::scan::is_separator_whitespace)
+            .split(is_separator_whitespace)
             .filter(|token| !token.is_empty());
         match (tokens.next(), tokens.next(), tokens.next(), tokens.next()) {
             (Some("%define" | "%global"), Some(name), Some(_), None)
-                if macro_name_valid(name) && !candidates.iter().any(|c| c == name) =>
+                if is_macro_name(name) && !candidates.iter().any(|c| c == name) =>
             {
                 candidates.push(name.to_owned());
             }
@@ -801,7 +798,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     }
     if source
         .chars()
-        .any(|c| c.is_whitespace() && !c.is_ascii_whitespace() && c != '\u{b}')
+        .any(|c| c.is_whitespace() && !is_rpm_whitespace(c))
     {
         return Err(BackendError::InvalidRecipe(
             "spec contains non-ASCII whitespace; refusing".into(),
@@ -1444,11 +1441,6 @@ const METADATA_TAGS: &[&str] = &[
     "url",
 ];
 
-fn macro_name_valid(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Macro segments in a rendered definition body.
 #[derive(Default)]
 struct BodySegments {
@@ -1536,7 +1528,7 @@ fn scan_body_segments(body: &str, segments: &mut BodySegments) {
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .unwrap_or(rest.len());
         let name = &rest[..end];
-        if !macro_name_valid(name) {
+        if !is_macro_name(name) {
             segments.invalid = true;
             return;
         }
@@ -1580,7 +1572,7 @@ fn scan_braced_segment(inner: &str, segments: &mut BodySegments) {
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(rest.len());
     let name = &rest[..end];
-    if !macro_name_valid(name) {
+    if !is_macro_name(name) {
         segments.invalid = true;
         return;
     }
@@ -1705,7 +1697,7 @@ fn parse_definition_text(text: &str) -> Option<(String, String)> {
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(rest.len());
     let name = &rest[..end];
-    if !macro_name_valid(name) {
+    if !is_macro_name(name) {
         return None;
     }
     let tail = &rest[end..];
@@ -1834,7 +1826,7 @@ struct BareStatement {
 fn bare_statement_from_macro(mac: &MacroRef) -> BareStatement {
     let definition_keyword = matches!(mac.name.as_str(), "define" | "global" | "undefine")
         && matches!(mac.kind, MacroKind::Builtin(_));
-    let unmodelled_form = !macro_name_valid(&mac.name)
+    let unmodelled_form = !is_macro_name(&mac.name)
         || !matches!(
             mac.kind,
             MacroKind::Plain | MacroKind::Braced | MacroKind::Parametric
@@ -1913,7 +1905,7 @@ fn bare_statement_from_line(line: &str) -> Option<BareStatement> {
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .unwrap_or(rest.len());
         let name = &rest[..end];
-        if !macro_name_valid(name) {
+        if !is_macro_name(name) {
             return None;
         }
         let tail = &rest[end..];
@@ -1945,7 +1937,7 @@ fn bare_statement_from_line(line: &str) -> Option<BareStatement> {
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(rest.len());
     let name = &rest[..end];
-    if !macro_name_valid(name) {
+    if !is_macro_name(name) {
         return None;
     }
     let tail = rest[end..].trim();
@@ -1997,7 +1989,7 @@ fn modelled_bare_statement(partial: &mut Partial, source: &str, statement: &Bare
         };
         if statement.name == "undefine" {
             let name = text.trim();
-            if !macro_name_valid(name) {
+            if !is_macro_name(name) {
                 return false;
             }
             partial.macro_definitions.push(MacroDefinition {

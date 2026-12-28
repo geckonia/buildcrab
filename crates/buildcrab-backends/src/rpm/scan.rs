@@ -71,10 +71,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use opensuse_spec_model::document::{MacroKind, first_macro_span, macro_spans};
+use opensuse_spec_model::document::{
+    MacroConstructKind, MacroKind, first_macro_span, macro_spans, parse_macro_construct,
+};
 use opensuse_spec_model::spec::{
-    ConditionalKind, ParserDirectiveKind, SectionKind, parse_macro_definition,
+    ConditionalKind, ParserDirectiveKind, ProvidedMacroExpansion, ProvidedMacroKind,
+    ProvidedMacroOrigin, SectionKind, is_macro_name, is_rpm_whitespace, parse_macro_definition,
     parse_macro_definition_argument, parse_macro_undefinition, skip_define_options,
+    source_patch_macro_name,
 };
 
 /// Which unrepresentable declaration a hazard threatens.
@@ -305,30 +309,15 @@ fn target_names() -> impl Iterator<Item = &'static str> {
     section_targets().chain(directive_targets())
 }
 
-/// The `%name` token in a stack buffer: classification
-/// never allocates in the scan walks.
-fn directive_token<'a>(name: &str, buf: &'a mut [u8; 24], lower: bool) -> Option<&'a str> {
-    if name.len() + 1 > buf.len() || !name.is_ascii() {
-        return None;
-    }
-    buf[0] = b'%';
-    for (dst, src) in buf[1..=name.len()].iter_mut().zip(name.bytes()) {
-        *dst = if lower { src.to_ascii_lowercase() } else { src };
-    }
-    std::str::from_utf8(&buf[..=name.len()]).ok()
-}
-
 /// The canonical section name `name` opens, by the shared
-/// model exact, case-insensitive classification
+/// model exact, case-insensitive bare-name classification
 /// (`preparation` opens nothing). `%end` opens nothing
 /// here: it closes a `%lua` block, so the model `End`
 /// kind is excluded.
 pub(crate) fn section_header(name: &str) -> Option<&'static str> {
-    let mut buf = [0u8; 24];
-    let token = directive_token(name, &mut buf, false)?;
-    match SectionKind::classify(token) {
+    match SectionKind::classify_name(name) {
         Some(SectionKind::End) | None => None,
-        Some(kind) => kind.as_str().strip_prefix('%'),
+        Some(kind) => Some(kind.name()),
     }
 }
 
@@ -351,12 +340,18 @@ fn is_directive_target_exact(name: &str) -> bool {
 }
 
 fn directive_target(name: &str, case_insensitive: bool) -> bool {
-    let mut buf = [0u8; 24];
-    let Some(token) = directive_token(name, &mut buf, case_insensitive) else {
-        return false;
+    // The case-insensitive refusal reading lowercases the
+    // bare name; the model classification itself is
+    // exact-case for conditional/parser directives.
+    let lowered;
+    let name = if case_insensitive {
+        lowered = name.to_ascii_lowercase();
+        &lowered
+    } else {
+        name
     };
-    ConditionalKind::classify(token).is_some()
-        || ParserDirectiveKind::classify(token).is_some_and(|kind| {
+    ConditionalKind::classify_name(name).is_some()
+        || ParserDirectiveKind::classify_name(name).is_some_and(|kind| {
             !matches!(
                 kind,
                 ParserDirectiveKind::Bcond
@@ -372,65 +367,115 @@ fn directive_target(name: &str, case_insensitive: bool) -> bool {
 /// above. Openers, branches, and the closer are the
 /// model's `is_opener`/`is_branch`/`is_closer` partition.
 pub(crate) fn conditional_kind(name: &str) -> Option<ConditionalKind> {
-    let mut buf = [0u8; 24];
-    ConditionalKind::classify(directive_token(name, &mut buf, false)?)
+    ConditionalKind::classify_name(name)
 }
 
 /// The parser directive kind `name` is, exact-case like
 /// rpm, for the sites that judge the name as written.
 fn parser_directive_kind(name: &str) -> Option<ParserDirectiveKind> {
-    let mut buf = [0u8; 24];
-    ParserDirectiveKind::classify(directive_token(name, &mut buf, false)?)
+    ParserDirectiveKind::classify_name(name)
 }
 
-/// Builtins that produce no text: their argument, where rpm
-/// expands it at all, is scanned for side effects. `nil`,
-/// `dnl`, and `verbose` do not expand their argument.
-const NON_TEXT_BUILTINS: &[&str] = &[
-    "nil",
-    "dnl",
-    "verbose",
-    "defined",
-    "undefined",
-    "with",
-    "without",
-    "echo",
-    "warn",
-    "error",
-    "discard",
-];
+/// The rpm-provided macro classification is the shared
+/// model's literal fact layer (which names rpm provides,
+/// where from, what an invocation expands to, whether its
+/// output can carry a newline); which forms may pass,
+/// refuse, or count as defined in this scan is policy
+/// selected from those facts here, never a second name
+/// list beside the model. A name the model does not know
+/// is no provided macro: it may be a distro, config, or
+/// tag-registered macro, judged by the scan's other
+/// state, and `%discard` is such an unknown rpm does not
+/// provide, kept as the one local name below.
+fn provided_macro(name: &str) -> bool {
+    ProvidedMacroKind::classify_name(name).is_some() || name == "discard"
+}
 
-/// Builtins known to transform text. This list only decides
-/// whether a midline form with a clean argument may pass: a
-/// transforming builtin missing from it refuses midline as
-/// an unknown form, and every form on or off the list
-/// refuses in header position, so the failure mode of an
-/// incomplete list is over-refusal, never a bypass.
-const TRANSFORMING_BUILTINS: &[&str] = &[
-    "expand", "lua", "expr", "reverse", "quote", "lower", "upper", "shrink", "url2path", "sub",
-    "gsub", "rep", "basename", "dirname", "suffix", "getenv",
-];
+/// Provided forms that produce no section text: the
+/// empty/aborting kinds minus the side-effecting
+/// definition, load, dump, and trace forms, plus the
+/// definedness family and `%verbose`, whose output is a
+/// `0`/`1` or a verbosity level, and the local
+/// `%discard`. Their argument, where rpm expands it at
+/// all, is scanned for side effects; `nil`, `dnl`, and
+/// `verbose` do not expand theirs.
+fn non_text_provided(name: &str) -> bool {
+    if name == "discard" {
+        return true;
+    }
+    let Some(kind) = ProvidedMacroKind::classify_name(name) else {
+        return false;
+    };
+    match kind.expansion() {
+        ProvidedMacroExpansion::Empty | ProvidedMacroExpansion::Aborts => !matches!(
+            kind,
+            ProvidedMacroKind::Define
+                | ProvidedMacroKind::Global
+                | ProvidedMacroKind::Load
+                | ProvidedMacroKind::Undefine
+                | ProvidedMacroKind::Dump
+                | ProvidedMacroKind::Trace
+        ),
+        ProvidedMacroExpansion::Text => matches!(
+            kind,
+            ProvidedMacroKind::Verbose
+                | ProvidedMacroKind::Defined
+                | ProvidedMacroKind::Undefined
+                | ProvidedMacroKind::With
+                | ProvidedMacroKind::Without
+        ),
+        // A new expansion class upstream is unjudged here:
+        // not non-text until this scan classifies it.
+        _ => false,
+    }
+}
 
-/// Transforming builtins whose output can carry a newline
-/// the argument does not contain.
-const NEWLINE_BUILTINS: &[&str] = &["lua", "expr", "getenv"];
+/// Provided forms known to transform their argument text:
+/// text-expanding kinds whose output this scan judges
+/// from the argument, so a midline form with a clean
+/// argument may pass and every form refuses in header
+/// position. The definedness family and `%verbose` are
+/// non-text above; `%getncpus`, `%u2p`, `%uncompress`,
+/// and `%P`/`%S` produce a count, a command, or a
+/// registered filename rather than argument text, so
+/// they stay unknown forms here. The exact partition is
+/// pinned by a differential test over the model's kind
+/// enumeration, so a kind added upstream is judged for
+/// this scan on the repin instead of silently joining a
+/// pass set by its expansion fact alone.
+fn transforming_provided(name: &str) -> bool {
+    ProvidedMacroKind::classify_name(name).is_some_and(|kind| {
+        kind.expansion() == ProvidedMacroExpansion::Text
+            && !matches!(
+                kind,
+                ProvidedMacroKind::Verbose
+                    | ProvidedMacroKind::Defined
+                    | ProvidedMacroKind::Undefined
+                    | ProvidedMacroKind::With
+                    | ProvidedMacroKind::Without
+                    | ProvidedMacroKind::GetNCpus
+                    | ProvidedMacroKind::U2p
+                    | ProvidedMacroKind::Uncompress
+                    | ProvidedMacroKind::Patch
+                    | ProvidedMacroKind::Source
+            )
+    })
+}
 
-/// Builtin names rpm defines itself, beyond the non-text
-/// and transforming lists: a conditional on one expands
-/// its value, a negated conditional does not.
-const BUILTIN_DEFINED: &[&str] = &[
-    "define",
-    "global",
-    "undefine",
-    "load",
-    "getncpus",
-    "trace",
-    "dump",
-    "u2p",
-    "uncompress",
-    "P",
-    "S",
-];
+/// Transforming forms whose output can carry a newline
+/// the argument does not contain, so they can start a
+/// header midline: the model's newline fact, plus
+/// `%expr` as this scan's conservative policy (a string
+/// literal's `\n` stays literal in rpm), minus
+/// `%expand`, whose re-expansion the argument analysis
+/// and must-empty machinery already judge instead of a
+/// blanket newline refusal.
+fn newline_provided(name: &str) -> bool {
+    ProvidedMacroKind::classify_name(name).is_some_and(|kind| {
+        kind == ProvidedMacroKind::Expr
+            || (kind.may_introduce_newline() && kind != ProvidedMacroKind::Expand)
+    })
+}
 
 /// Core rpm macro names defined by the macro configuration
 /// or by the spec tags themselves, before any definition
@@ -1821,42 +1866,10 @@ fn body_has_param_ref(body: &str) -> bool {
 }
 
 /// A `Source<n>`/`Patch<n>` tag, registering the
-/// uppercase `SOURCE<n>`/`PATCH<n>` macro.
+/// uppercase `SOURCE<n>`/`PATCH<n>` macro the shared
+/// model names.
 fn is_source_patch_tag(tag: &str) -> bool {
-    source_patch_macro(tag).is_some()
-}
-
-/// The macro a `Source<n>`/`Patch<n>` tag registers:
-/// unnumbered is 0, leading zeros normalise away.
-fn source_patch_macro(tag: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    for prefix in ["source", "patch"] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
-        {
-            let number: u64 = if rest.is_empty() {
-                0
-            } else {
-                rest.parse().ok()?
-            };
-            if number >= 2_147_483_648 {
-                return None;
-            }
-            return Some(format!("{}{number}", prefix.to_ascii_uppercase()));
-        }
-    }
-    None
-}
-
-/// A plain macro name, the only argument form whose
-/// `defined`/`with` return is certainly `0` or `1`.
-fn is_plain_macro_name(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    source_patch_macro_name(tag).is_some()
 }
 
 /// A tag line whose name carries a macro construct: the
@@ -2491,7 +2504,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                                 name.as_str(),
                                 "defined" | "undefined" | "with" | "without"
                             ))
-                            || TRANSFORMING_BUILTINS.contains(&name.as_str())
+                            || transforming_provided(&name)
                             || matches!(
                                 name.as_str(),
                                 "define" | "global" | "undefine" | "load" | "trace" | "dump"
@@ -2594,7 +2607,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             }
             let names: Vec<String> = if matches!(tag.as_str(), "source" | "patch") {
                 Vec::new()
-            } else if let Some(name) = source_patch_macro(&tag) {
+            } else if let Some(name) = source_patch_macro_name(&tag) {
                 // A numbered tag advances the next index.
                 let number: u64 = name
                     .trim_start_matches(|c: char| c.is_ascii_alphabetic())
@@ -2768,29 +2781,19 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     }
 }
 
-/// rpm whitespace is ASCII whitespace plus vertical tab:
-/// a non-ASCII space neither indents a section nor
-/// separates a directive from its argument, while VT and
-/// FF indent directives and glue empty expansions like a
-/// space.
-fn is_rpm_whitespace(c: char) -> bool {
-    c.is_ascii_whitespace() || c == '\u{b}'
-}
-
+// rpm whitespace (ASCII whitespace plus VT) and the
+// narrower definition separator whitespace (space/tab
+// only) are the shared model's predicates: a non-ASCII
+// space neither indents a section nor separates a
+// directive from its argument, while VT and FF indent
+// directives and glue empty expansions like a space, and
+// a definition separated by them does not take effect.
 fn trim_ascii_start(text: &str) -> &str {
     text.trim_start_matches(is_rpm_whitespace)
 }
 
 fn starts_ascii_whitespace(text: &str) -> bool {
     text.starts_with(is_rpm_whitespace)
-}
-
-/// Separator whitespace after a definition keyword and
-/// before its body is space/tab only in rpm: VT, FF, and
-/// CR indent and glue, but a definition separated by them
-/// does not take effect.
-pub(crate) fn is_separator_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t')
 }
 
 /// Whether a macro definition line continues on the next
@@ -2965,7 +2968,10 @@ fn has_plain_definition(text: &str) -> bool {
     false
 }
 
-/// One `%` construct in analysed text.
+/// One `%` construct in analysed text: the shared
+/// model's typed interior, read into the scan's refusal
+/// classes. The literal grammar is the model's; which
+/// class refuses where is this scan's policy.
 struct Construct<'a> {
     /// Byte range end in the analysed text.
     end: usize,
@@ -2990,11 +2996,18 @@ enum ConstructKind<'a> {
         conditional: bool,
         argument: Option<&'a str>,
     },
-    /// `%{...}` whose name is itself constructed.
+    /// A brace interior the model does not type: a
+    /// constructed name, an exotic tail, a whitespace-form
+    /// definition keyword, an unconditional brace
+    /// `%include` (no invocation in rpm), an unclosed
+    /// parameter form, or a span read under the model's
+    /// exotic fallback. Refused as the unknown form,
+    /// never guessed at.
     Constructed,
-    /// A brace parameter reference: `%{1}`, `%{*}`,
-    /// `%{#}`, `%{-a}`, `%{-a*}`, or a conditional option
-    /// form carrying its value.
+    /// A brace parameter reference: `%{1}`, `%{*}`, `%{#}`,
+    /// `%{-a}`, `%{-a*}`, a literal-space-suffix spelling
+    /// (`%{-a foo}`, whose suffix rpm drops), or a
+    /// conditional option form carrying its value.
     Parameter { value: Option<&'a str> },
     /// A `%` forming no construct (`%1`, `%-`, a trailing
     /// `%`): literal or a parameter reference.
@@ -3002,181 +3015,40 @@ enum ConstructKind<'a> {
 }
 
 /// Parse the construct at `start`, where `text[start]` is
-/// `%`. Returns `None` only at end of text.
+/// `%`, through the shared model's typed interior.
 fn parse_construct(text: &str, start: usize) -> Construct<'_> {
-    let bytes = text.as_bytes();
-    let other = Construct {
-        end: start + 1,
-        closed: true,
-        kind: ConstructKind::Other,
-    };
-    let Some(&next) = bytes.get(start + 1) else {
-        return other;
-    };
-    match next {
-        b'-' => Construct {
-            end: start + 2,
-            closed: true,
-            kind: ConstructKind::Other,
+    let construct = parse_macro_construct(text, start).expect("a % stands at the construct start");
+    let kind = match construct.kind {
+        MacroConstructKind::Escaped => ConstructKind::Escaped,
+        MacroConstructKind::Shell => ConstructKind::ShellOrExpr {
+            construct: "%(...)",
         },
-        b'%' => Construct {
-            end: start + 2,
-            closed: true,
-            kind: ConstructKind::Escaped,
+        MacroConstructKind::Expression => ConstructKind::ShellOrExpr {
+            construct: "%[...]",
         },
-        b'(' => {
-            // The model span contract: quoted/escaped
-            // closers close nothing, unterminated runs to
-            // the end unclosed. Shell refuses as generation
-            // everywhere, exotic boundary included.
-            let span = first_macro_span(&text[start..]).expect("a %( opener is a span");
-            Construct {
-                end: start + span.span.end,
-                closed: span.closed,
-                kind: ConstructKind::ShellOrExpr {
-                    construct: "%(...)",
-                },
-            }
-        }
-        b'[' => {
-            // The model spans only the brace and paren
-            // forms; the expression form keeps plain
-            // bracket counting.
-            let mut depth = 0usize;
-            let mut index = start + 1;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            index += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                index += 1;
-            }
-            Construct {
-                end: index,
-                closed: depth == 0,
-                kind: ConstructKind::ShellOrExpr {
-                    construct: "%[...]",
-                },
-            }
-        }
-        b'{' => {
-            // The model span contract: a balanced quote is
-            // inert, a backslash escapes, plain delimiters
-            // count against the nearest macro frame, and
-            // unterminated runs to the end unclosed. An
-            // exotic-fallback boundary (`exact` false) is
-            // the unknown form, unclosed: it refuses as
-            // such instead of reading the fallback end.
-            let span = first_macro_span(&text[start..]).expect("a %{ opener is a span");
-            let end = start + span.span.end;
-            let closed = span.closed;
-            if !span.exact {
-                return Construct {
-                    end,
-                    closed: false,
-                    kind: ConstructKind::Constructed,
-                };
-            }
-            let inner_end = if closed { end - 1 } else { end };
-            let inner = &text[start + 2..inner_end];
-            // Brace parameter references are not constructed
-            // names: they expand by the invocation state.
-            let parameter_value =
-                conditional_option(&text[start..end], true).map(|(_, value, _, _)| value);
-            let is_parameter = matches!(inner, "*" | "#")
-                || (inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_digit()))
-                || option_reference(&text[start..end]).is_some()
-                || parameter_value.is_some();
-            if is_parameter {
-                // The conditional value as written, for
-                // analysing what it can introduce.
-                let value = inner
-                    .split_once(':')
-                    .filter(|_| parameter_value.is_some())
-                    .map(|(_, value)| value);
-                return Construct {
-                    end,
-                    closed,
-                    kind: ConstructKind::Parameter { value },
-                };
-            }
-            let (conditional, inner) = if let Some(rest) = inner
-                .strip_prefix("!?")
-                .or_else(|| inner.strip_prefix("?!"))
-            {
-                (true, rest)
-            } else if let Some(rest) = inner.strip_prefix('?') {
-                (true, rest)
-            } else {
-                (false, inner)
-            };
-            let name_end = inner
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(inner.len());
-            let (name, tail) = inner.split_at(name_end);
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                return Construct {
-                    end,
-                    closed,
-                    kind: ConstructKind::Constructed,
-                };
-            }
-            let argument = if tail.is_empty() {
-                None
-            } else if let Some(arg) = tail.strip_prefix(':') {
-                Some(arg)
-            } else if starts_ascii_whitespace(tail)
-                && !matches!(name, "define" | "global" | "undefine" | "load")
-            {
-                // Only a colon separates a brace definition
-                // argument in rpm; a space form is an unknown
-                // tag, not a definition.
-                Some(trim_ascii_start(tail))
-            } else {
-                return Construct {
-                    end,
-                    closed,
-                    kind: ConstructKind::Constructed,
-                };
-            };
-            Construct {
-                end,
-                closed,
-                kind: ConstructKind::Brace {
-                    name,
-                    conditional,
-                    argument,
-                },
-            }
-        }
-        _ => {
-            let rest = &text[start + 1..];
-            let rest = rest
-                .strip_prefix("!?")
-                .or_else(|| rest.strip_prefix("?!"))
-                .or_else(|| rest.strip_prefix('?'))
-                .unwrap_or(rest);
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            let name = &rest[..end];
-            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                Construct {
-                    end: text.len() - rest.len() + end,
-                    closed: true,
-                    kind: ConstructKind::Plain { name },
-                }
-            } else {
-                other
-            }
-        }
+        MacroConstructKind::Plain { name, .. } => ConstructKind::Plain { name },
+        MacroConstructKind::Brace {
+            name,
+            conditional,
+            argument,
+            ..
+        } => ConstructKind::Brace {
+            name,
+            conditional: conditional.is_some(),
+            argument: argument.map(|argument| argument.text),
+        },
+        MacroConstructKind::Parameter { value, .. } => ConstructKind::Parameter { value },
+        MacroConstructKind::Unsupported => ConstructKind::Constructed,
+        MacroConstructKind::Other => ConstructKind::Other,
+        // The model enum is non-exhaustive: a kind added
+        // upstream is unjudged here and refuses as the
+        // unknown form until this scan classifies it.
+        _ => ConstructKind::Constructed,
+    };
+    Construct {
+        end: construct.span.end,
+        closed: construct.closed,
+        kind,
     }
 }
 
@@ -3186,8 +3058,8 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
 fn case_variant_builtin(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     name != lowered
-        && (NON_TEXT_BUILTINS.contains(&lowered.as_str())
-            || TRANSFORMING_BUILTINS.contains(&lowered.as_str())
+        && (non_text_provided(&lowered)
+            || transforming_provided(&lowered)
             || matches!(
                 lowered.as_str(),
                 "define" | "global" | "undefine" | "load" | "include"
@@ -3314,7 +3186,7 @@ impl Scanner {
         // tracked user definition stands.
         if self.spliced_tag_unmodelled
             && (TAG_DEFINED.iter().any(|tag| tag.eq_ignore_ascii_case(name))
-                || source_patch_macro(name).is_some())
+                || source_patch_macro_name(name).is_some())
         {
             return Definedness::Maybe;
         }
@@ -3368,11 +3240,7 @@ impl Scanner {
         if self.in_preamble && BUILD_TIME_DEFINED.contains(&name) {
             return Definedness::Undefined;
         }
-        if NON_TEXT_BUILTINS.contains(&name)
-            || TRANSFORMING_BUILTINS.contains(&name)
-            || BUILTIN_DEFINED.contains(&name)
-            || CONFIG_DEFINED.contains(&name)
-        {
+        if provided_macro(name) || CONFIG_DEFINED.contains(&name) {
             return Definedness::Defined;
         }
         if name.eq_ignore_ascii_case("include")
@@ -3394,7 +3262,10 @@ impl Scanner {
     /// judges like any macro; undefined or maybe, the
     /// form refuses uncertain both ways.
     fn exempt_builtin(&self, name: &str) -> bool {
-        matches!(name, "nil" | "defined" | "undefined" | "with" | "without")
+        // The macro-file five are exactly the provided
+        // kinds a spec definition can shadow.
+        ProvidedMacroKind::classify_name(name)
+            .is_some_and(|kind| kind.origin() == ProvidedMacroOrigin::MacroFile)
             && !self.bodies.contains_key(name)
             && self.definedness(name) == Definedness::Defined
     }
@@ -3407,7 +3278,7 @@ impl Scanner {
     /// non-text builtins always (rpm refuses to redefine
     /// them).
     fn non_text_builtin(&self, name: &str) -> bool {
-        NON_TEXT_BUILTINS.contains(&name)
+        non_text_provided(name)
             && match name {
                 "nil" | "defined" | "undefined" | "with" | "without" => self.exempt_builtin(name),
                 "discard" => !self.bodies.contains_key(name),
@@ -3449,7 +3320,7 @@ impl Scanner {
             || TAG_DEFINED
                 .iter()
                 .any(|tag| tag.to_ascii_uppercase() == name)
-            || source_patch_macro(name).is_some_and(|macro_name| macro_name == name)
+            || source_patch_macro_name(name).is_some_and(|macro_name| macro_name == name)
     }
 
     /// A generation event may have registered any tag,
@@ -3481,10 +3352,10 @@ impl Scanner {
         pending & 2 != 0
             || (pending & 1 != 0 && Self::tag_source_patch_class(name))
             || (pending & 4 != 0
-                && source_patch_macro(name)
+                && source_patch_macro_name(name)
                     .is_some_and(|macro_name| macro_name == name && name.starts_with("SOURCE")))
             || (pending & 8 != 0
-                && source_patch_macro(name)
+                && source_patch_macro_name(name)
                     .is_some_and(|macro_name| macro_name == name && name.starts_with("PATCH")))
     }
 
@@ -3550,7 +3421,7 @@ impl Scanner {
                 .chain(self.conditional_names.iter())
                 .chain(self.defined_after_spliced.iter())
                 .filter(|name| {
-                    source_patch_macro(name)
+                    source_patch_macro_name(name)
                         .is_some_and(|macro_name| macro_name == **name && name.starts_with(&upper))
                 })
                 .cloned()
@@ -3768,10 +3639,8 @@ impl Scanner {
                         && self.non_text_builtin(name)
                     {
                         0
-                    } else if TRANSFORMING_BUILTINS.contains(&name)
-                        && !self.bodies.contains_key(name)
-                    {
-                        if NEWLINE_BUILTINS.contains(&name) {
+                    } else if transforming_provided(name) && !self.bodies.contains_key(name) {
+                        if newline_provided(name) {
                             2
                         } else {
                             argument.map_or(0, |argument| {
@@ -3868,7 +3737,7 @@ impl Scanner {
         TAG_DEFINED
             .iter()
             .any(|known| known.eq_ignore_ascii_case(tag))
-            || source_patch_macro(tag).is_some()
+            || source_patch_macro_name(tag).is_some()
             || matches!(
                 tag.to_ascii_lowercase().as_str(),
                 "source" | "patch" | "buildarch" | "buildarchitectures"
@@ -4043,9 +3912,7 @@ impl Scanner {
             } else if TAG_DEFINED.contains(&name) && self.tag_registered.contains(name) {
                 self.defined_certain.insert(name.to_owned());
             } else if CONFIG_DEFINED.contains(&name)
-                || BUILTIN_DEFINED.contains(&name)
-                || NON_TEXT_BUILTINS.contains(&name)
-                || TRANSFORMING_BUILTINS.contains(&name)
+                || provided_macro(name)
                 || (BUILD_TIME_DEFINED.contains(&name) && !self.in_preamble)
             {
                 self.defined_certain.remove(name);
@@ -4070,11 +3937,7 @@ impl Scanner {
             self.defined_certain.remove(name);
             self.undefined_certain.insert(name.to_owned());
             self.underlying_gone.insert(name.to_owned());
-        } else if CONFIG_DEFINED.contains(&name)
-            || BUILTIN_DEFINED.contains(&name)
-            || NON_TEXT_BUILTINS.contains(&name)
-            || TRANSFORMING_BUILTINS.contains(&name)
-        {
+        } else if CONFIG_DEFINED.contains(&name) || provided_macro(name) {
             *self.underlying_pops.entry(name.to_owned()).or_insert(0) += 1;
             let level = self
                 .underlying_levels
@@ -4395,7 +4258,7 @@ impl Scanner {
                     if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
                         construct.kind
                         && !(self.non_text_builtin(name) && name != "discard")
-                        && !TRANSFORMING_BUILTINS.contains(&name)
+                        && !transforming_provided(name)
                         && !is_directive_target(name)
                         && !is_section_header(name)
                         && {
@@ -4696,7 +4559,7 @@ impl Scanner {
                                 starts_completing: false,
                             },
                             ("defined" | "undefined" | "with" | "without", Some(argument))
-                                if is_plain_macro_name(argument) && self.exempt_builtin(name) =>
+                                if is_macro_name(argument) && self.exempt_builtin(name) =>
                             {
                                 CaptureSegment {
                                     empty_possible: false,
@@ -4833,9 +4696,7 @@ impl Scanner {
                 && !self.defined.contains(name)
                 && !self.defined_certain.contains(name)
                 && !CONFIG_DEFINED.contains(&name)
-                && !BUILTIN_DEFINED.contains(&name)
-                && !NON_TEXT_BUILTINS.contains(&name)
-                && !TRANSFORMING_BUILTINS.contains(&name)
+                && !provided_macro(name)
                 && !TAG_DEFINED.contains(&name)
             {
                 self.undefined_certain.insert(name.to_owned());
@@ -5177,8 +5038,8 @@ impl Scanner {
                                     effects.or(self.body_effects(argument));
                                 }
                             }
-                            _ if TRANSFORMING_BUILTINS.contains(&name) => {
-                                if NEWLINE_BUILTINS.contains(&name) {
+                            _ if transforming_provided(name) => {
+                                if newline_provided(name) {
                                     effects.changelog = true;
                                     effects.package = true;
                                     effects.defines = true;
@@ -5636,11 +5497,7 @@ impl Scanner {
                     {
                         self.defined_certain.insert(name.clone());
                         self.undefined_certain.remove(&name);
-                    } else if CONFIG_DEFINED.contains(&name.as_str())
-                        || BUILTIN_DEFINED.contains(&name.as_str())
-                        || NON_TEXT_BUILTINS.contains(&name.as_str())
-                        || TRANSFORMING_BUILTINS.contains(&name.as_str())
-                    {
+                    } else if CONFIG_DEFINED.contains(&name.as_str()) || provided_macro(&name) {
                         self.defined_certain.remove(&name);
                         self.undefined_certain.remove(&name);
                     } else {
@@ -5877,16 +5734,9 @@ impl Scanner {
                         // leading or trailing space means rpm
                         // does not undefine.
                         let name = argument;
-                        if (conditional || is_conditional)
-                            && !name.is_empty()
-                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                        {
+                        if (conditional || is_conditional) && is_macro_name(name) {
                             self.conditional_undefine_name(name);
-                        } else if !name.is_empty()
-                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                        {
+                        } else if is_macro_name(name) {
                             self.undefine_name(name);
                         }
                     }
@@ -6057,7 +5907,7 @@ impl Scanner {
             {
                 if name == "load" {
                     hazards.add_include("%{load:...}".to_owned());
-                } else if TRANSFORMING_BUILTINS.contains(&name)
+                } else if transforming_provided(name)
                     && argument.to_ascii_lowercase().contains("define")
                     && !argument.contains("%{define:")
                     && !argument.contains("%{global:")
@@ -6689,10 +6539,10 @@ impl Scanner {
                     // neither is empty. Other argument
                     // spellings are not modelled.
                     return argument.is_none_or(|argument| {
-                        !argument.contains(':') && !is_plain_macro_name(argument)
+                        !argument.contains(':') && !is_macro_name(argument)
                     });
                 }
-                if TRANSFORMING_BUILTINS.contains(name) {
+                if transforming_provided(name) {
                     return argument.is_some_and(|argument| {
                         self.text_is_empty_depth(argument, visited, state, depth + 1)
                     });
@@ -6878,11 +6728,11 @@ impl Scanner {
                 {
                     return argument.is_none_or(|argument| {
                         !argument.contains(':')
-                            && !is_plain_macro_name(argument)
+                            && !is_macro_name(argument)
                             && self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
                 }
-                if TRANSFORMING_BUILTINS.contains(name) {
+                if transforming_provided(name) {
                     return argument.is_some_and(|argument| {
                         self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
@@ -7644,7 +7494,7 @@ impl Scanner {
                     {
                         (String::new(), false)
                     }
-                    _ if self.non_text_builtin(name) || TRANSFORMING_BUILTINS.contains(name) => {
+                    _ if self.non_text_builtin(name) || transforming_provided(name) => {
                         match argument {
                             Some(argument) => self.text_fragments(argument, depth + 1, visited),
                             None => (String::new(), false),
@@ -7870,7 +7720,7 @@ impl Scanner {
             hazards.add_include("%include".to_owned());
             return;
         }
-        if TRANSFORMING_BUILTINS.contains(&name) && rest.starts_with('{') {
+        if transforming_provided(name) && rest.starts_with('{') {
             // `%lua{...}` and friends: a generation form
             // with no modelled argument syntax.
             hazards.add_both(HazardKind::Generation, format!("%{{{name}:...}}"));
@@ -8012,9 +7862,7 @@ impl Scanner {
                         };
                     hazards.merge(self.analyse(argument, argument_position));
                     if matches!(name, "defined" | "undefined" | "with" | "without")
-                        && !is_plain_macro_name(
-                            argument.split(':').next().unwrap_or(argument).trim(),
-                        )
+                        && !is_macro_name(argument.split(':').next().unwrap_or(argument).trim())
                         && argument.contains('%')
                     {
                         // The name part expands before the
@@ -8055,7 +7903,7 @@ impl Scanner {
                     hazards.merge(self.analyse(argument, argument_position));
                 }
             }
-            _ if TRANSFORMING_BUILTINS.contains(&name) => {
+            _ if transforming_provided(name) => {
                 let construct = format!("%{{{name}:...}}");
                 if let Some(argument) = argument {
                     // The argument's own hazards name the
@@ -8102,7 +7950,7 @@ impl Scanner {
                 if !empty_output
                     && (at_header
                         || position.generation_counts_anywhere()
-                        || NEWLINE_BUILTINS.contains(&name))
+                        || newline_provided(name))
                 {
                     hazards.add_both(HazardKind::Generation, construct);
                 }
@@ -13183,12 +13031,12 @@ mod tests {
     }
 
     #[test]
-    fn is_plain_macro_name_forms() {
+    fn macro_name_forms() {
         for name in ["foo", "_foo", "foo1_", "_", "F2"] {
-            assert!(is_plain_macro_name(name), "{name}");
+            assert!(is_macro_name(name), "{name}");
         }
         for name in ["", "1foo", "foo-bar", "foo bar", "foo.bar"] {
-            assert!(!is_plain_macro_name(name), "{name}");
+            assert!(!is_macro_name(name), "{name}");
         }
     }
 
@@ -13325,6 +13173,136 @@ mod tests {
         let construct = parse_construct("%1", 0);
         assert_eq!(construct.end, 1);
         assert!(matches!(construct.kind, ConstructKind::Other));
+    }
+
+    #[test]
+    fn provided_macro_adoption_probes() {
+        // rpm-provided transforming kinds the local lists
+        // missed judge from the shared model: clean midline
+        // argument passes, header position and a section in
+        // the argument refuse as generation, and the
+        // newline-capable macrobody refuses midline.
+        run_line_cases(&[
+            ("Summary: %{exists:foo}\n", 0, None, None, false),
+            ("Summary: %{len:foo}\n", 0, None, None, false),
+            ("Summary: %{shescape:foo bar}\n", 0, None, None, false),
+            (
+                "%{exists:foo}\n",
+                0,
+                Some((HazardKind::Generation, "%{exists:...}")),
+                Some((HazardKind::Generation, "%{exists:...}")),
+                false,
+            ),
+            (
+                "Summary: %{exists:%changelog}\n",
+                0,
+                Some((HazardKind::Generation, "%{exists:...}")),
+                None,
+                false,
+            ),
+            (
+                "Summary: %{macrobody:foo}\n",
+                0,
+                Some((HazardKind::Generation, "%{macrobody:...}")),
+                Some((HazardKind::Generation, "%{macrobody:...}")),
+                false,
+            ),
+            ("Summary: %{getconfdir}\n", 0, None, None, false),
+        ]);
+        // A literal-space suffix on a brace option reference
+        // is a parameter form (rpm drops the suffix), not a
+        // constructed name.
+        for form in ["%{-a foo}", "%{?-a foo}"] {
+            let construct = parse_construct(form, 0);
+            assert_eq!(construct.end, form.len(), "{form}");
+            assert!(
+                matches!(construct.kind, ConstructKind::Parameter { value: None }),
+                "{form}"
+            );
+        }
+        // An unconditional brace include is no invocation in
+        // rpm: the shared model refuses its interior, so the
+        // scan reads it as the unknown form, never a pass.
+        let construct = parse_construct("%{include:file}", 0);
+        assert!(matches!(construct.kind, ConstructKind::Constructed));
+    }
+
+    #[test]
+    fn provided_macro_partition_differential() {
+        // The scan policy selections over the shared
+        // provided-macro classification, pinned exact: a
+        // model repin adding a kind fails here and is
+        // judged for this scan, never silently joining a
+        // pass set by its expansion fact alone.
+        let names = |select: fn(&str) -> bool| {
+            let mut selected: Vec<&str> = ProvidedMacroKind::iter()
+                .map(|kind| kind.name())
+                .filter(|name| select(name))
+                .collect();
+            selected.sort_unstable();
+            selected
+        };
+        assert_eq!(
+            names(non_text_provided),
+            [
+                "defined",
+                "dnl",
+                "echo",
+                "error",
+                "nil",
+                "undefined",
+                "verbose",
+                "warn",
+                "with",
+                "without"
+            ]
+        );
+        assert_eq!(
+            names(transforming_provided),
+            [
+                "basename",
+                "dirname",
+                "exists",
+                "expand",
+                "expr",
+                "getconfdir",
+                "getenv",
+                "gsub",
+                "len",
+                "lower",
+                "lua",
+                "macrobody",
+                "quote",
+                "rep",
+                "reverse",
+                "rpmversion",
+                "shescape",
+                "shrink",
+                "sub",
+                "suffix",
+                "upper",
+                "url2path"
+            ]
+        );
+        assert_eq!(
+            names(newline_provided),
+            ["expr", "getenv", "lua", "macrobody"]
+        );
+        // Every provided kind is in exactly one policy
+        // class or the unknown-form remainder (definition,
+        // load, dump, trace, getncpus, u2p, uncompress,
+        // P, S), and discard is the one local non-text name.
+        for kind in ProvidedMacroKind::iter() {
+            assert!(
+                !(non_text_provided(kind.name()) && transforming_provided(kind.name())),
+                "{}",
+                kind.name()
+            );
+            assert!(provided_macro(kind.name()), "{}", kind.name());
+        }
+        assert!(non_text_provided("discard"));
+        assert!(!transforming_provided("discard"));
+        assert!(!provided_macro("frobnicate"));
     }
 
     #[test]

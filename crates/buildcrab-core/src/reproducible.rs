@@ -327,6 +327,24 @@ pub const RPM_PROFILE_MACROS: &[(&str, &str)] = &[
     ("_buildhost", CANONICAL_HOSTNAME),
 ];
 
+/// Whether a distro, caller, or recipe value for the rpm
+/// profile macro `name` already carries the profile
+/// semantics, so judging it does not refuse a deliberate
+/// opt-out that is not one. The one equivalent spelling is
+/// `build_mtime_policy clamp_to_buildtime`, the value the
+/// openSUSE project configuration carries: under the
+/// profile's `use_source_date_epoch_as_buildtime Y` the
+/// buildtime is the declared epoch, so clamping to the
+/// buildtime clamps to the epoch. The profile still pins
+/// `clamp_to_source_date_epoch` last, so the staged macros
+/// carry one spelling either way.
+pub fn rpm_profile_macro_accepts(name: &str, value: &str) -> bool {
+    RPM_PROFILE_MACROS
+        .iter()
+        .any(|&(macro_name, profile_value)| macro_name == name && profile_value == value)
+        || (name == "build_mtime_policy" && value == "clamp_to_buildtime")
+}
+
 /// Pin an rpm payload compression value to a fixed thread
 /// count by stripping its thread flag: threaded xz/zstd
 /// output depends on the CPU count, so `w19T8.zstdio`

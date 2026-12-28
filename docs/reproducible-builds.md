@@ -182,7 +182,11 @@ seeds); identity and path variables stay executor-owned.
   clamp instead of ambient umask and wall time. Distro,
   caller, or recipe
   values that undefine a profile macro or set it to a
-  non-profile value refuse naming the macro, as do
+  non-profile value refuse naming the macro (the
+  equivalent `build_mtime_policy clamp_to_buildtime`
+  spelling the openSUSE project configuration carries
+  accepts: under `use_source_date_epoch_as_buildtime`
+  the buildtime is the declared epoch), as do
   a native-CPU flag (`-march=native`, `-mtune=native`,
   `-mcpu=native`) in the distro optflags setting or in any
   distro, caller, or recipe macro definition under any

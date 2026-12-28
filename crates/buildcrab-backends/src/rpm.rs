@@ -1572,7 +1572,10 @@ fn judge_source_date_epoch_value(
 /// set to a non-profile value by distro or caller macros
 /// refuses naming the macro: a deliberate opt-out is never
 /// silently overridden, and never silently passed as
-/// reproducible either. A continued definition, whose value
+/// reproducible either. The equivalent
+/// `build_mtime_policy clamp_to_buildtime` spelling the
+/// openSUSE project configuration carries accepts (see
+/// `rpm_profile_macro_accepts`). A continued definition, whose value
 /// no single line carries, refuses the same way rather
 /// than passing unjudged. Payload compression thread flags
 /// strip to a pinned count at the same type and level, and
@@ -1589,8 +1592,8 @@ fn apply_reproducible_profile(
     optflags: Option<&str>,
     epoch: u64,
 ) -> Result<(), BackendError> {
-    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
-    for &(name, value) in RPM_PROFILE_MACROS {
+    use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_accepts};
+    for &(name, _value) in RPM_PROFILE_MACROS {
         if config.macros().is_undefined(name) {
             return Err(BackendError::Unsupported(format!(
                 "reproducible profile macro {name} is undefined by distro or \
@@ -1605,7 +1608,7 @@ fn apply_reproducible_profile(
             )));
         }
         if let Some(existing) = config.macros().get(name)
-            && existing != value
+            && !rpm_profile_macro_accepts(name, existing)
         {
             return Err(BackendError::Unsupported(format!(
                 "reproducible profile macro {name} carries a non-profile \
@@ -1734,7 +1737,7 @@ fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)>
 /// anything more exotic is detection-gate territory, never
 /// silently claimed reproducible.
 fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), BackendError> {
-    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
+    use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_accepts};
     // Join backslash continuations only while the logical
     // line is a definition directive, so a definition split
     // across lines judges as the one definition rpm reads.
@@ -1808,9 +1811,9 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
             &value
         };
         let value = value.trim_ascii();
-        if let Some((_, profile_value)) = RPM_PROFILE_MACROS
+        if RPM_PROFILE_MACROS
             .iter()
-            .find(|(macro_name, _)| *macro_name == name)
+            .any(|(macro_name, _)| *macro_name == name)
         {
             if directive == "undefine" {
                 return Err(BackendError::Unsupported(format!(
@@ -1818,7 +1821,7 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
                      refusing to build stamped reproducible"
                 )));
             }
-            if value != *profile_value {
+            if !rpm_profile_macro_accepts(name, value) {
                 return Err(BackendError::Unsupported(format!(
                     "recipe defines reproducible profile macro {name} to a \
                      non-profile value; refusing to build stamped reproducible"
@@ -4417,11 +4420,35 @@ stray prose
                 || args.contains("_binary_payload w19.zstdio"),
             "thread flag not stripped:\n{macros}\n{args}"
         );
+        // The equivalent build_mtime_policy spelling the
+        // openSUSE project configuration carries accepts,
+        // and the staged macros pin the profile spelling.
+        let equivalent = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec!["%build_mtime_policy clamp_to_buildtime".into()],
+                )
+                .unwrap(),
+        );
+        let built = plan(&equivalent).unwrap();
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        assert!(
+            macros.contains("%build_mtime_policy clamp_to_source_date_epoch"),
+            "{macros}"
+        );
         // Overrides refuse naming the macro, at plan and init.
         for macros_setting in [
             "%want_reproducible_builds 0",
             "%_buildhost otherhost",
             "%undefine clamp_mtime_to_source_date_epoch",
+            "%build_mtime_policy clamp_to_mtime",
         ] {
             let bad = epoch.clone().with_distro(
                 DistroConfig::new("example")
@@ -4469,7 +4496,14 @@ stray prose
             assert!(backend.validate_init(&epoch).is_err(), "{spec}");
             let _ = std::fs::remove_dir_all(dir);
         }
-        // A recipe definition agreeing with the profile passes.
+        // A recipe definition agreeing with the profile passes,
+        // as does the equivalent build_mtime_policy spelling.
+        let (dir, request) = plan_fixture(
+            "%global build_mtime_policy clamp_to_buildtime\nName: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
         let (dir, request) =
             plan_fixture("%global _buildhost reproducible\nName: demo\nVersion: 1\nRelease: 1\n");
         let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();

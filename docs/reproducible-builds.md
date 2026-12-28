@@ -3,8 +3,8 @@
 Reproducibility is a claim axis beside parity, and conjunctive
 with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
-`buildcrab-core::reproducible`; the rpm, deb, arch, and apk
-backends consume it as a profile (below), and no tuple carries a
+`buildcrab-core::reproducible`; the rpm, deb, arch, apk, and
+flatpak backends consume it as a profile (below), and no tuple carries a
 reproducibility claim yet: hash-exactness is not proven by a
 perturbed-environment rerun or a matched-profile dual-run, so
 claimed entries and their comparator waivers are the README
@@ -128,11 +128,12 @@ are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
 
-The rpm, deb, arch, and apk profiles arm on a declared
-`source_date_epoch` (the adapter derives it from the latest
-changelog entry; the backend invents no epoch, and an
-epoch-less build carries no reproducibility claim). Build
-steps then carry the canonical build environment (epoch,
+The rpm, deb, arch, apk, and flatpak profiles arm on a
+declared `source_date_epoch` (the adapter derives it
+from the latest changelog entry; the backend invents no
+epoch, and an epoch-less build carries no
+reproducibility claim). Build steps then carry the
+canonical build environment (epoch,
 `TZ=UTC`, `LC_ALL=C.UTF-8`, hostname `reproducible`, hash
 seeds); identity and path variables stay executor-owned.
 
@@ -213,11 +214,55 @@ seeds); identity and path variables stay executor-owned.
   is modelled; the perturbed-rerun gate is what detects
   it, and no claim covers it.
 
+- flatpak: the builder argv carries
+  `--override-source-date-epoch=<declared epoch>`,
+  replacing the builder default epoch (the manifest
+  file's modification time before flatpak-builder 1.5,
+  the fixed epoch 1321009871 since; an override of 0
+  disables the epoch in the build environment, a shape
+  the request contract already refuses), an undeclared
+  job count pins to `--jobs=1` instead of following the
+  CPU count, and the builder and bundle steps carry the
+  canonical build environment in both execution modes.
+  A manifest `build-options` env entry naming a
+  canonical profile key with a non-profile value
+  refuses naming the key, at top level and in every
+  module active for the arch, in the flat mapping and
+  in the per-arch `arch` entry for the request arch, as
+  does a canonical `secret-env` host transfer (in
+  `build-options` or directly on a module; the value is
+  host-side and unjudged) and a canonical `--env=` /
+  `--unset-env=` carrier in `build-args` (an unparsable
+  carrier fails closed, as does `--env-fd=`, whose
+  contents cannot be judged); a consistent value
+  passes, and other-arch or inactive entries never
+  reach the build. `test-args` affect tests only, and
+  `config-opts`, `secret-opts`, and `build-commands`
+  are the recipe's own configure/build arguments, not
+  judged env carriers. Bounds not pinned (#268): the
+  step environment fixes the builder and bundle
+  processes, but only the epoch is carried into the
+  module sandbox, so sandbox defaults such as
+  `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
+  canonical `C.UTF-8`, and step-environment inheritance
+  into the sandbox (timezone, hash seeds) is unproven;
+  the OSTree repository under the build directory is
+  not recreated per build, so a
+  reused root can carry a parent commit into the
+  export; the builder state-directory cache and
+  appstream composition are flatpak-builder's, judged
+  only by the perturbed-rerun gate. No claim covers
+  those shapes until that evidence exists.
+
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are not wired yet (#244); until that evidence
 exists the rpm buildhost/buildtime and payload-mtime waivers
 stay, and no tuple is reproducibility-claimed. The remaining
-writer-owned shapes are likewise unclaimed: modulemd has no
-backend yet (#119), and containerinfo (#153) and the
-preinstall tar (#154) carry no reproducible profile.
+writer-owned shapes are likewise unclaimed: the modulemd
+sidecar writer stamps canonical bytes (bytewise-sorted
+licenses, template key order, source version and context
+as declared inputs) but its stamp step carries no epoch
+profile yet, module-stream builds remain #119, and
+containerinfo (#153) and the preinstall tar (#154) carry
+no reproducible profile.

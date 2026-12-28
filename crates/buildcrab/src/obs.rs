@@ -1265,8 +1265,12 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
         for entry in entries {
             let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
             // Stock directory expansion globs "$f"/*$t with
-            // dotglob off, so a leading-dot name is never a
-            // recipe candidate for any type.
+            // dotglob off, so a raw leading-dot name is never
+            // a recipe candidate for any type. The raw entry
+            // name is judged, not the `_service:`-stripped
+            // name: `_service:x:.hidden.dsc` matches stock
+            // `*.dsc`. An explicit recipe path is not a
+            // directory scan and is unaffected.
             if entry.path().is_file()
                 && !entry.file_name().to_string_lossy().starts_with('.')
                 && build_type_of_os(&entry.file_name()).is_some()
@@ -8609,6 +8613,46 @@ mod tests {
             let error = pick(&files).unwrap_err();
             assert!(error.contains("no recipe"), "{files:?}: {error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scan_judges_raw_name_for_leading_dot() {
+        // The leading-dot judgement is on the raw entry
+        // name, not the `_service:`-stripped name: a
+        // `_service:`-prefixed hidden `.dsc` does not start
+        // with a dot, matches stock `*.dsc`, and wins over
+        // the overlay and tree. A hidden name beside a
+        // visible recipe of another type does not make the
+        // directory ambiguous, and an explicit hidden
+        // recipe path is not a directory scan.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("debian")).unwrap();
+        fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+        fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+        fs::write(
+            dir.path().join("_service:obs_scm:.hidden.dsc"),
+            "Source: hidden\n",
+        )
+        .unwrap();
+        let args = parse_ok(&[]);
+        let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+        assert_eq!(recipe.relative, PathBuf::from(".hidden.dsc"));
+
+        for hidden in [".hidden.spec", ".hidden.kiwi", ".hidden.dsc"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("demo.spec"), "Name: demo\n").unwrap();
+            fs::write(dir.path().join(hidden), "hidden\n").unwrap();
+            let args = parse_ok(&[]);
+            let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+            assert_eq!(recipe.relative, PathBuf::from("demo.spec"), "{hidden}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".hidden.dsc"), "Source: hidden\n").unwrap();
+        let args = parse_ok(&[".hidden.dsc"]);
+        let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+        assert_eq!(recipe.relative, PathBuf::from(".hidden.dsc"));
     }
 
     #[test]

@@ -5383,18 +5383,21 @@ impl RecipeBackend for DebBackend {
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
         // The claimed entry's evidence covers the plain
-        // control/native shapes and the full-tier corpus
-        // shapes: quilt (component orig included), 1.0,
-        // clearsigned, build.script, and debtransform
-        // (diff, quilt, debian-in-archive, and zstd debian
-        // archive forms). Engine claim matching judges the
-        // tuple only, so every other modelled shape is
-        // enforced here, at the claim boundary validate_init
-        // runs on before that match: a request matching the
+        // control/native shapes, the control-form
+        // debian.control/debian.changelog overlay (proven
+        // by the local dual-run route, as the flat OBS
+        // corpus upload cannot carry a source tree), and
+        // the full-tier corpus shapes: quilt (component
+        // orig included), 1.0, clearsigned, build.script,
+        // and debtransform (diff, quilt,
+        // debian-in-archive, and zstd debian archive
+        // forms). Engine claim matching judges the tuple
+        // only, so every other modelled shape is enforced
+        // here, at the claim boundary validate_init runs
+        // on before that match: a request matching the
         // claimed tuple in the 3.0 (git) source format, or
         // carrying an include-binaries source rebuild, a
         // debian.obscpio overlay, a release stamp, a
-        // debian.control/debian.changelog overlay, a
         // build.origtar export, or baselibs generation,
         // refuses by name instead of executing unproven.
         // The shapes are judged by the same declaration
@@ -5406,10 +5409,7 @@ impl RecipeBackend for DebBackend {
             let mut shapes: Vec<String> = Vec::new();
             match recipe_form(request)? {
                 RecipeForm::Control => {
-                    let (_declaration, overlays, origtar, baselibs) = declare_control(request)?;
-                    for overlay in &overlays {
-                        shapes.push(format!("{overlay} overlay"));
-                    }
+                    let (_declaration, _overlays, origtar, baselibs) = declare_control(request)?;
                     if !origtar.is_empty() {
                         shapes.push("build.origtar export".into());
                     }
@@ -5441,7 +5441,7 @@ impl RecipeBackend for DebBackend {
                 return Err(unproven_claimed_shape(
                     "deb",
                     request,
-                    "the plain control/native and full-tier corpus shapes",
+                    "the plain control/native, control-form overlay, and full-tier corpus shapes",
                     &shapes,
                 ));
             }
@@ -5480,26 +5480,30 @@ impl RecipeBackend for DebBackend {
 
     fn claimed(&self) -> &'static [Claimed] {
         // Claimed entry: deb on Debian 13 x86_64, proven by
-        // the full dual-run corpus against stock obs-build.
-        // The evidence tuple is the entry tuple; a corpus
-        // difference or contract change unclaims it until
-        // re-proven. The evidence scope is the plain
-        // control/native shapes and the full-tier corpus
-        // shapes named in the package list: quilt
-        // (component orig included), 1.0, clearsigned,
-        // build.script, and debtransform (diff, quilt,
-        // debian-in-archive, and zstd debian archive
-        // forms). The 3.0 (git) source format,
+        // the full dual-run corpus against stock obs-build,
+        // plus the local overlay dual-run for the
+        // control-form shape the flat OBS corpus upload
+        // cannot carry (a source tree with a
+        // debian.control/debian.changelog overlay; stock
+        // builds it from a scmsync tree). The evidence
+        // tuple is the entry tuple; a corpus difference or
+        // contract change unclaims it until re-proven. The
+        // evidence scope is the plain control/native
+        // shapes, the control-form overlay, and the
+        // full-tier corpus shapes named in the package
+        // list: quilt (component orig included), 1.0,
+        // clearsigned, build.script, and debtransform
+        // (diff, quilt, debian-in-archive, and zstd debian
+        // archive forms). The 3.0 (git) source format,
         // include-binaries, the debian.obscpio overlay, the
-        // release stamp, the debian.control/
-        // debian.changelog overlay, the build.origtar
-        // export, and baselibs generation are a scope
-        // limitation of this claim, not a comparator
-        // normalization, so they stay out of
-        // `waived_differences` and refuse on the claimed
-        // tuple at init until a clean dual-run covers them.
+        // release stamp, the build.origtar export, and
+        // baselibs generation are a scope limitation of
+        // this claim, not a comparator normalization, so
+        // they stay out of `waived_differences` and refuse
+        // on the claimed tuple at init until a clean
+        // dual-run covers them.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28",
+            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -5516,6 +5520,7 @@ impl RecipeBackend for DebBackend {
                 "buildcrab-transform-zst",
                 "buildcrab-failing",
                 "buildcrab-unresolvable",
+                "buildcrab-e2e-overlay",
             ],
             date: "2026-12-28",
             contract_version: 1,
@@ -6990,9 +6995,9 @@ mod tests {
         // Stock accepts debian.control as the dsc recipe
         // name and builds the same control form, moving the
         // overlay over debian/; declaration reads the
-        // overlay, the claimed tuple still refuses the
-        // overlay shape, and provider-owns-root refuses it
-        // as sbuild honours no overlay.
+        // overlay, the claimed tuple covers the overlay
+        // shape, and provider-owns-root refuses it as
+        // sbuild honours no overlay.
         assert!(
             DebBackend::new()
                 .recipe_patterns()
@@ -7046,9 +7051,8 @@ mod tests {
             "/usr/src/packages/SOURCES"
         );
         assert_eq!(plan.artifact_specs()[0].kind(), "deb");
-        // The overlay shape is not claim evidence: the
-        // claimed tuple refuses it by name, the unclaimed
-        // tuple stays plannable.
+        // The overlay shape is claim evidence: the claimed
+        // tuple accepts it in either recipe spelling.
         assert!(backend.validate_init(&request).is_ok());
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
             buildcrab_core::contract::DistroConfig::new("debian")
@@ -7056,12 +7060,7 @@ mod tests {
                 .with_release("13")
                 .unwrap(),
         );
-        let error = backend.validate_init(&claimed).unwrap_err();
-        assert!(
-            error.to_string().contains("debian.control overlay")
-                && error.to_string().contains("not claimed"),
-            "{error}"
-        );
+        assert!(backend.validate_init(&claimed).is_ok());
         let error = backend
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
             .unwrap_err();
@@ -8943,9 +8942,10 @@ mod tests {
     #[test]
     fn claimed_tuple_refuses_unproven_shapes() {
         // The claimed entry's evidence covers the plain
-        // control/native shapes and the full-tier corpus
-        // shapes (quilt, 1.0, clearsigned, build.script,
-        // debtransform): every other modelled shape
+        // control/native shapes, the control-form overlay,
+        // and the full-tier corpus shapes (quilt, 1.0,
+        // clearsigned, build.script, debtransform): every
+        // other modelled shape
         // matching the claimed tuple refuses at init naming
         // the shape, instead of executing unproven. The
         // same shapes on an unclaimed tuple stay plannable
@@ -8965,7 +8965,9 @@ mod tests {
             let error = backend.validate_init(&claimed(request)).unwrap_err();
             assert!(
                 matches!(&error, BackendError::Unsupported(message)
-                    if message.contains(shape) && message.contains("not claimed")),
+                    if message.contains(shape)
+                        && message.contains("not claimed")
+                        && message.contains("control-form overlay")),
                 "{shape}: {error}"
             );
             assert!(backend.validate_init(request).is_ok(), "{shape} unclaimed");
@@ -9033,7 +9035,10 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // The control-form overlay siblings refuse by name.
+        // The control-form overlay siblings are claim
+        // evidence: the local dual-run proof covers the
+        // shape stock builds from a source tree, which the
+        // flat OBS corpus upload cannot carry.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         std::fs::write(
@@ -9046,9 +9051,41 @@ mod tests {
             "hello (1.0) trixie; urgency=low\n",
         )
         .unwrap();
-        assert_refuses(&request, "debian.control overlay");
-        assert_refuses(&request, "debian.changelog overlay");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
+
+        // Each single-overlay subset is claim evidence on
+        // the same route: the dual-run fixture carries both
+        // overlays, and each subset declares exactly its own
+        // overlay input and passes the claimed tuple, as
+        // stock moves each present file independently.
+        for (overlay, content) in [
+            (
+                "debian.control",
+                "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+            ),
+            ("debian.changelog", "hello (1.0) trixie; urgency=low\n"),
+        ] {
+            let (dir, request) =
+                fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+            std::fs::write(dir.join(overlay), content).unwrap();
+            assert!(
+                backend.validate_init(&claimed(&request)).is_ok(),
+                "{overlay} subset on the claimed tuple"
+            );
+            let declaration = backend.declare(&request).unwrap();
+            let inputs: Vec<&str> = declaration
+                .inputs
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect();
+            assert_eq!(
+                inputs,
+                ["recipe", &format!("overlay:{overlay}")],
+                "{overlay}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         // The control-form build.origtar export refuses.
         let (dir, request) =

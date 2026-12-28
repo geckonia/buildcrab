@@ -497,11 +497,25 @@ config, and debtransform diff, quilt,
 debian-in-archive, and zstd debian archive forms)
 compared clean against stock obs-build on a local
 stack, and those shapes are claim evidence. The
-control-form overlay and `build.origtar` export stay
-fixture-proven: OBS package sources are flat files
-(a nested `debian/control` upload has no route), so
-no control-form package dual-runs and neither is
-claim evidence; both refuse on the claimed tuple.
+control-form overlay is claim evidence by the local
+dual-run route (`scripts/deb-overlay-dualrun.sh`):
+OBS package sources upload as flat files (a nested
+`debian/control` upload has no route), so no
+control-form package dual-runs in the corpus, and
+the stock arm instead runs the stock control-form
+prepare and build over the same source tree the
+engine arm builds on the claimed tuple, comparing
+artifact names, `.deb` identity fields and payload,
+`.dsc` identity, the source tarball payload listing,
+and `.changes`/`.buildinfo` Source/Version identity;
+build-date-bearing checksums and Installed-Size are
+waived differences. The fixture is the
+`debian/control` spelling carrying both overlays; the
+`debian.control` spelling and each single-overlay
+subset are asserted directly at the
+declare/validate/plan level in unit tests, not
+dual-run. The `build.origtar` export stays
+fixture-proven and refuses on the claimed tuple.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

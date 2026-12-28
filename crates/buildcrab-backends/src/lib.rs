@@ -230,10 +230,11 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
 /// artifact name the declaration carries), plus the
 /// variant where the format names one. The SBOM
 /// generation inputs ride the same list so the docker
-/// backend can honour them; [`validate_image_init`]
-/// refuses that dist/configdir field for every other
-/// image backend (kiwi models SBOM generation from
-/// the buildflags alone, as stock passes it no
+/// and kiwi backends can honour them;
+/// [`validate_image_init`] refuses that dist/configdir
+/// field for every other image backend, and each
+/// consuming backend judges it whole (kiwi only for a
+/// container type, the one stock generation passing
 /// dist/configdir). A field outside
 /// this list refuses at init through the shared field
 /// validation, never dropped.
@@ -242,16 +243,20 @@ pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "varia
 /// Request fields the container image backends (docker,
 /// kiwi) honour: the image fields plus the typed
 /// `source_date_epoch` the `container-timestamp:
-/// source_date_epoch` buildflag resolves through and
-/// the package summaries enablement stock carries as
-/// the `repos/.pkgsummaries` marker. The other image
-/// backends keep [`IMAGE_REQUEST_FIELDS`], so either
-/// field travelling to them refuses instead of
-/// dropping; no other stock recipe writes the sidecar.
+/// source_date_epoch` buildflag resolves through, the
+/// package summaries enablement stock carries as the
+/// `repos/.pkgsummaries` marker, and the SBOM
+/// generation dist/configdir stock passes to the
+/// docker generation and the kiwi container generation
+/// (each backend judges that leg whole). The other
+/// image backends keep [`IMAGE_REQUEST_FIELDS`], so
+/// any of those fields travelling to them
+/// refuses instead of dropping; no other stock recipe writes the sidecar.
 pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
     "variant",
+    "sbom",
     "source_date_epoch",
     "package_summaries",
 ];
@@ -281,24 +286,6 @@ pub(crate) fn package_summaries_enabled(
     Ok(request.package_summaries() || staged)
 }
 
-/// Request fields the docker backend honours: the
-/// container fields (package-summaries enablement
-/// among them, which its plan generates) plus the
-/// SBOM generation dist/configdir only its plan
-/// models. Kiwi keeps
-/// [`CONTAINER_REQUEST_FIELDS`], so an SBOM config
-/// travelling to it refuses instead of dropping
-/// (and [`validate_image_init`] refuses it by name
-/// for every non-docker image backend regardless).
-pub(crate) const DOCKER_REQUEST_FIELDS: &[&str] = &[
-    "metadata",
-    "release",
-    "variant",
-    "sbom",
-    "source_date_epoch",
-    "package_summaries",
-];
-
 /// Dependency flags the rpm-closure image backends
 /// honour, shared with the rpm backend's closure shape.
 pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
@@ -313,7 +300,7 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
 /// claimed-entry check still refuses every image target
 /// until a dual-run corpus leg claims it.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
-    if label != "docker" && request.sbom().is_some() {
+    if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(
             "request field sbom is not supported by the {label} backend; \
              refusing instead of dropping it"
@@ -1790,27 +1777,27 @@ mod tests {
     }
 
     #[test]
-    fn sbom_request_field_honoured_by_docker_only() {
+    fn sbom_request_field_honoured_by_docker_and_kiwi_only() {
         use buildcrab_core::backend::RecipeBackend;
         // The sbom dist/configdir field rides the image
-        // field list for docker; every other image backend
-        // refuses it by name at init/plan, and no other
-        // backend declares the field, so the shared field
-        // validation refuses it there instead of dropping.
+        // field list for docker and kiwi (the kiwi
+        // container generation stock passes it to; the
+        // kiwi backend judges consumption whole); every
+        // other image backend refuses it by name at
+        // init/plan, and no other backend declares the
+        // field, so the shared field validation refuses
+        // it there instead of dropping.
         let request = request("x86_64", "openSUSE:Factory").with_sbom(
             buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
                 .unwrap(),
         );
         assert!(validate_image_init(&request, "docker").is_ok());
-        for label in ["kiwi", "preinstallimage", "productcompose"] {
+        assert!(validate_image_init(&request, "kiwi").is_ok());
+        for label in ["preinstallimage", "productcompose"] {
             let error = validate_image_init(&request, label).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{label}: {error}");
-            let fields = if label == "kiwi" {
-                CONTAINER_REQUEST_FIELDS
-            } else {
-                IMAGE_REQUEST_FIELDS
-            };
-            let error = validate_image_plan(&request, label, &[], fields).unwrap_err();
+            let error =
+                validate_image_plan(&request, label, &[], IMAGE_REQUEST_FIELDS).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{label}: {error}");
         }
         for fields in [
@@ -1824,6 +1811,11 @@ mod tests {
         }
         assert!(
             DockerBackend::new()
+                .supported_request_fields()
+                .contains(&"sbom")
+        );
+        assert!(
+            KiwiBackend::new()
                 .supported_request_fields()
                 .contains(&"sbom")
         );

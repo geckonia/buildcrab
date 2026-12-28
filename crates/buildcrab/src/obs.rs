@@ -2469,8 +2469,10 @@ fn resolve_distro(
         // of dropping as stock drops it) and generates
         // against the resolved dist/configdir
         // (`sbom_config`); stock kiwi generation passes
-        // no dist/configdir for the modelled
-        // non-container types, so none travels. Docker
+        // dist/configdir only for the container types
+        // (`postprocess_kiwi_containers`), so the config
+        // travels exactly there and none travels for a
+        // non-container type. Docker
         // also models the container format buildflags,
         // judged whole. Docker and kiwi model the judged
         // `container-timestamp` buildflag. The whole
@@ -2579,8 +2581,42 @@ fn resolve_distro(
     Ok((distro, warnings))
 }
 
-/// The SBOM generation inputs a docker buildconfig
-/// carrying `sbom:<format>` travels with: the resolved
+/// Whether the SBOM dist/configdir travels with this
+/// build: stock passes it to the docker generation and
+/// to the kiwi container generation in
+/// `postprocess_kiwi_containers`, never to the kiwi
+/// non-container generation. The kiwi type judges
+/// through the backend parse of the staged recipe; an
+/// unreadable or unparsable recipe carries no config
+/// and refuses whole at the backend, where the recipe
+/// is read again.
+fn sbom_config_travels(
+    backend: &str,
+    distro: &DistroConfig,
+    view: &SourceView,
+    recipe: &Recipe,
+    arch: &str,
+) -> bool {
+    let requested = distro
+        .settings()
+        .get("buildflags")
+        .is_some_and(|flags| flags.iter().any(|flag| flag.starts_with("sbom:")));
+    if !requested {
+        return false;
+    }
+    match backend {
+        "docker" => true,
+        "kiwi" => std::fs::read_to_string(view.path.join(&recipe.relative))
+            .ok()
+            .and_then(|text| buildcrab_backends::kiwi::kiwi_container_type(&text, arch).ok())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// The SBOM generation inputs a docker or kiwi
+/// container buildconfig carrying `sbom:<format>`
+/// travels with: the resolved
 /// dist identity stock `generate_sbom --dist` is pointed
 /// at (an existing buildconfig file as its absolute
 /// path, a bare name as the name, from
@@ -2613,7 +2649,7 @@ fn sbom_config(
                 .map(str::to_owned)
         })
         .ok_or_else(|| {
-            "docker sbom generation requires a dist identity from --dist/BUILD_DIST \
+            "sbom generation requires a dist identity from --dist/BUILD_DIST \
              or the rpmlist; refusing instead of generating against a guessed config"
                 .to_owned()
         })?;
@@ -6655,14 +6691,11 @@ fn build_request(
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let backend = recipe.build_type.backend().expect("checked by caller");
     let stamp_release = backend != "arch" || distro.settings().contains_key("release");
-    // A docker buildconfig carrying sbom:<format> travels
-    // with the dist/configdir generation reads; the flag
-    // itself rides the retained buildflags setting.
-    let sbom_requested = backend == "docker"
-        && distro
-            .settings()
-            .get("buildflags")
-            .is_some_and(|flags| flags.iter().any(|flag| flag.starts_with("sbom:")));
+    // A docker or kiwi container buildconfig carrying
+    // sbom:<format> travels with the dist/configdir
+    // generation reads; the flag itself rides the
+    // retained buildflags setting.
+    let sbom_requested = sbom_config_travels(backend, &distro, view, recipe, &context.arch);
     let rpmlist_dist = rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.clone());
     // Stock recipe_setup_arch renders PACKAGER from the
     // worker host into TOPDIR/makepkg.conf; the host travels
@@ -13520,8 +13553,70 @@ Source: demo
     }
 
     #[test]
+    fn sbom_config_travels_to_docker_and_kiwi_container_only() {
+        // Stock passes --dist/--configdir to the docker
+        // generation and the kiwi container generation,
+        // never the kiwi non-container generation: the
+        // config travels exactly there, judged through
+        // the backend parse of the staged recipe.
+        let dir = tempfile::tempdir().unwrap();
+        let distro = DistroConfig::new("openSUSE:Factory")
+            .unwrap()
+            .with_setting("buildflags", vec!["sbom:spdx".to_owned()])
+            .unwrap();
+        let view = SourceView {
+            path: dir.path().to_owned(),
+            _temp: None,
+        };
+        let recipe = Recipe {
+            build_type: BuildType::Kiwi,
+            relative: PathBuf::from("image.kiwi"),
+            file_name: "image.kiwi".into(),
+            sources: dir.path().to_owned(),
+        };
+        let kiwi = |image_type: &str| {
+            format!(
+                "<image name=\"demo\" schemaversion=\"7.4\">\
+                 <preferences><type image=\"{image_type}\"/></preferences>\
+                 <packages type=\"image\"><package name=\"bash\"/></packages></image>"
+            )
+        };
+        for image_type in ["docker", "oci"] {
+            fs::write(dir.path().join("image.kiwi"), kiwi(image_type)).unwrap();
+            assert!(
+                sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64"),
+                "{image_type} container generation carries the config"
+            );
+        }
+        fs::write(dir.path().join("image.kiwi"), kiwi("oem")).unwrap();
+        assert!(
+            !sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64"),
+            "non-container generation passes no dist/configdir"
+        );
+        assert!(sbom_config_travels(
+            "docker", &distro, &view, &recipe, "x86_64"
+        ));
+        assert!(!sbom_config_travels(
+            "rpm", &distro, &view, &recipe, "x86_64"
+        ));
+        // No sbom flag, no config whatever the type; an
+        // unreadable recipe carries none and refuses
+        // whole at the backend.
+        let bare = DistroConfig::new("openSUSE:Factory").unwrap();
+        fs::write(dir.path().join("image.kiwi"), kiwi("docker")).unwrap();
+        assert!(!sbom_config_travels(
+            "kiwi", &bare, &view, &recipe, "x86_64"
+        ));
+        fs::remove_file(dir.path().join("image.kiwi")).unwrap();
+        assert!(!sbom_config_travels(
+            "kiwi", &distro, &view, &recipe, "x86_64"
+        ));
+    }
+
+    #[test]
     fn sbom_config_names_resolved_dist_and_configdir() {
-        // Docker SBOM generation reads the dist config
+        // Docker and kiwi container SBOM generation read
+        // the dist config
         // stock generate_sbom is pointed at: the resolved
         // --dist/BUILD_DIST/rpmlist identity (a buildconfig
         // file as its absolute path, a bare name as the

@@ -199,7 +199,7 @@ use super::docker_containerinfo::{
     version_from_tags,
 };
 use super::{
-    BuildflagContext, BuildflagPolicy, ContainerTimestamp, DOCKER_REQUEST_FIELDS,
+    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
     IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, other_artifact_spec,
     package_identity, package_summaries_enabled, parse_dockerarg, read_recipe, scm_timestamp,
     staged_recipe_dir, validate_buildflags, validate_distro_settings, validate_image_init,
@@ -1593,7 +1593,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        DOCKER_REQUEST_FIELDS
+        CONTAINER_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -1695,7 +1695,7 @@ impl RecipeBackend for DockerBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "docker", &["buildflags"], DOCKER_REQUEST_FIELDS)?;
+        validate_image_plan(request, "docker", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
         let flags = docker_buildflags(request)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;

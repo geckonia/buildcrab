@@ -188,11 +188,19 @@ Target supported set (not yet supported):
   `writemodulemd` rendering shape — document markers,
   template key order, inline lists, folded description;
   a `.pst` sidecar, a non-regular-file sidecar,
-  unmodelled document kinds, and structural shapes stock
-  would mangle refuse naming the construct, and the
-  shape is corpus-modelled in the rpm full tier, not
-  claim evidence until a clean dual-run updates the
-  evidence tuple), cross/qemu arch
+  unmodelled document kinds, structural shapes stock
+  would mangle, and exotic stream shapes refuse naming
+  the construct or field — stock `writemodulemd` stamps
+  a missing or punctuated NSVCA identity, an implausible
+  arch, and non-mapping profiles/api/
+  filter/buildopts sections verbatim, so the engine
+  diverges fail-closed there instead of publishing a
+  module document no repository metadata can select on;
+  the shape is corpus-modelled in the rpm full tier and
+  fixture-tested at detect/declare/plan, not claim
+  evidence until a clean dual-run updates the evidence
+  tuple, and it refuses on claimed tuples until then),
+  cross/qemu arch
 - flatpak — manifest parse
   (app-id/runtime/sdk), archive-source URL rewrite to local files
   for offline build, runtime/SDK tarball unpack, flatpak-builder +

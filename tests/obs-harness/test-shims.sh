@@ -1569,6 +1569,42 @@ for env_pair in "WAIT_TIMEOUT_SECONDS=0" "WAIT_POLL_SECONDS=0" \
         || fail_test "run-harness $env_pair refusal lacks the contract: $(cat "$tmp/budget-refusal.out")"
 done
 
+# Repro mode refusals judge before any stand-up: an
+# unmodelled tier/backend, a missing or implausible
+# declared epoch, and a dual-mode declaration on a backend
+# with no waiver to shrink all refuse by name.
+for repro_case in \
+    "FIXTURE_REPRO_EPOCH=1765972800|real rpm repro|smoke/full tiers only" \
+    "FIXTURE_REPRO_EPOCH=1765972800|smoke arch repro|rpm/deb profiles only" \
+    "FIXTURE_REPRO_EPOCH=|smoke rpm repro|requires FIXTURE_REPRO_EPOCH" \
+    "FIXTURE_REPRO_EPOCH=0123|smoke rpm repro|not a modelled epoch" \
+    "FIXTURE_REPRO_EPOCH=1765972800|smoke deb dual|rpm only in dual mode" \
+    "FIXTURE_REPRO_EPOCH=1765972800|smoke rpm engine|cannot be honoured in engine mode"; do
+    repro_env="${repro_case%%|*}"
+    repro_rest="${repro_case#*|}"
+    repro_args="${repro_rest%%|*}"
+    repro_want="${repro_rest#*|}"
+    # shellcheck disable=SC2086 # repro_args is the argument list
+    if env "$repro_env" bash "$HARNESS_DIR/run-harness.sh" \
+        $repro_args > "$tmp/repro-refusal.out" 2>&1; then
+        fail_test "run-harness accepted repro case $repro_case"
+    fi
+    grep -q "$repro_want" "$tmp/repro-refusal.out" \
+        || fail_test "run-harness repro refusal unnamed ($repro_case): $(cat "$tmp/repro-refusal.out")"
+done
+# The repro wiring is present end to end: snapshot captures
+# BUILDHOST/BUILDTIME, the driver gates on repro-gate.py,
+# and the worker outer environment carries the
+# perturbation with canonical defaults.
+grep -q 'BUILDHOST %{BUILDHOST}' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness snapshot lacks BUILDHOST capture"
+grep -q 'repro-gate.py' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness repro mode lacks the gate"
+grep -q 'REPRO_TZ' "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose lacks repro perturbation env"
+grep -q 'REPRO_UMASK' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry lacks repro umask"
+
 # Canonical bounded integers: leading zeros are octal in
 # arithmetic and decimal in sleep/test, and an unbounded
 # magnitude wraps int64; both unbound the wait they cap.
@@ -2029,9 +2065,13 @@ grep -q 'FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT=' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the backend"
 # shellcheck disable=SC2016 # literal driver text under test
-grep -q 'FIXTURE_ARCH="$ARCH" python3' \
+grep -q 'FIXTURE_ARCH="$ARCH"' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the arch"
+# shellcheck disable=SC2016 # literal driver text under test
+grep -q 'FIXTURE_REPRO_EPOCH="$FIXTURE_REPRO_EPOCH" python3' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "final comparator does not thread the repro epoch"
 
 # Unresolvable buildinfo proof is the exact scheduler
 # diagnostic: prefixed, exact dependency, needed-by tail
@@ -10988,19 +11028,19 @@ grep -q "WORKER_STATEDIR must be under /srv/obs/run" \
     "$tmp/identity.out" \
     || fail_test "worker-entry statedir root refusal unnamed"
 # Report headers stay the stable backend/tier lines;
-# variant and arch ride their own lines in both the
-# dual-run and the engine-only report.
+# variant and arch ride their own lines in the dual-run,
+# engine-only, and repro reports.
 # shellcheck disable=SC2016 # literal driver text under test
 grep -q 'echo "dual-run report: $BACKEND $TIER tier"' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "dual-run report header is not the stable form"
 # shellcheck disable=SC2016 # literal driver text under test
 [ "$(grep -c 'echo "variant: $FIXTURE_VARIANT"' \
-    "$HARNESS_DIR/run-harness.sh")" -eq 2 ] \
+    "$HARNESS_DIR/run-harness.sh")" -eq 3 ] \
     || fail_test "a report carries no variant line"
 # shellcheck disable=SC2016 # literal driver text under test
 [ "$(grep -c 'echo "arch: $ARCH"' \
-    "$HARNESS_DIR/run-harness.sh")" -eq 2 ] \
+    "$HARNESS_DIR/run-harness.sh")" -eq 3 ] \
     || fail_test "a report carries no arch line"
 # Effective config/repository identity at provision:
 # another backend's config and another distro's
@@ -11491,12 +11531,37 @@ for out in sys.argv[2:]:
 EXTRACT_EOF
 python3 - "$HARNESS_DIR/run-harness.sh" \
     "$tmp/snap-dispatch/snapshot-package.sh" <<'SNAP_PY_EOF'
+import re
 import sys
-source = open(sys.argv[1]).read()
-start = source.index("snapshot_package() {")
-closer = source.index("\nPYEOF\n", start)
-end = source.index("\n}\n", closer) + 3
-open(sys.argv[2], "w").write(source[start:end])
+
+# Extract the whole function: a column-0 "}" inside a
+# heredoc (a Python dict in the repro-env record) is not
+# the function end, so track heredoc delimiters and stop
+# at the first bare "}" outside one. No end is a failure,
+# never a truncated extraction.
+lines = open(sys.argv[1]).read().splitlines(keepends=True)
+start = next(
+    i for i, line in enumerate(lines)
+    if line.startswith("snapshot_package() {"))
+out = []
+delimiter = None
+for line in lines[start:]:
+    out.append(line)
+    if delimiter is not None:
+        if line.rstrip("\n") == delimiter:
+            delimiter = None
+        continue
+    match = re.search(r"(?<!<)<<-?['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+    if match:
+        delimiter = match.group(1)
+        continue
+    if line.rstrip("\n") == "}":
+        break
+else:
+    raise SystemExit("snapshot_package end not found")
+if delimiter is not None:
+    raise SystemExit("snapshot_package heredoc not closed")
+open(sys.argv[2], "w").write("".join(out))
 SNAP_PY_EOF
 [ -s "$tmp/snap-dispatch/snapshot-package.sh" ] \
     || fail_test "snapshot_package extraction empty"
@@ -11509,8 +11574,9 @@ SNAP_PY_EOF
     REPO="standard"
     ARCH="x86_64"
     RPM_QUERYFORMAT="unused"
+    MODE=dual
     export SNAP_EXTRACT_LOG BASE_URL PROJECT REPO ARCH \
-        RPM_QUERYFORMAT
+        RPM_QUERYFORMAT MODE
     # Stubs consumed by the sourced snapshot_package.
     # shellcheck disable=SC2034
     auth=()

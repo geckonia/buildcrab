@@ -113,6 +113,25 @@ tests and one tiny synthetic fixture per backend run in the
 dev loop; the corpus tiers carry full dual-run parity and
 perturbed rerun per case on demand.
 
+The corpus repro gate is `run-harness.sh <smoke|full>
+<rpm|deb> repro` with a declared `FIXTURE_REPRO_EPOCH`:
+the engine arm reruns under a perturbed outer environment
+(timezone, locale, `TMPDIR`, umask, junk environment,
+later wall time) and `repro-gate.py` requires the
+byte-identical artifact manifest, naming the first
+differing artifact; an unperturbed rerun, a differing
+declared epoch/profile, or malformed evidence refuses.
+Hostname, uid/gid, build path, CPU count, directory
+order, and `HOME` are not perturbed by the harness and
+are not claimed by its gate. The dual-run comparator
+shrinks its rpm buildhost/buildtime and payload-mtime
+waivers only under the same declaration in dual mode:
+`BUILDHOST` must be `reproducible`, `BUILDTIME` the
+declared epoch, binary payload mtimes no later than
+epoch+1, all exact across arms. Without the declaration
+the waivers stay, and until a clean gate run is recorded
+as evidence no tuple is reproducibility-claimed.
+
 ## Backend profiles
 
 Each backend profile records its macros, epoch derivation,
@@ -264,13 +283,14 @@ seeds); identity and path variables stay executor-owned.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
-matched profiles are not wired yet (#244); until that evidence
-exists the rpm buildhost/buildtime and payload-mtime waivers
-stay, and no tuple is reproducibility-claimed. The remaining
-writer-owned shapes are likewise unclaimed: the modulemd
-sidecar writer stamps canonical bytes (bytewise-sorted
-licenses, template key order, source version and context
-as declared inputs) but its stamp step carries no epoch
-profile yet, module-stream builds remain #119, and
-containerinfo (#153) and the preinstall tar (#154) carry
-no reproducible profile.
+matched profiles are wired as described above; until a
+clean gate run is recorded as evidence the rpm
+buildhost/buildtime and payload-mtime waivers stay without
+the declaration, and no tuple is reproducibility-claimed.
+The remaining writer-owned shapes are likewise unclaimed:
+the modulemd sidecar writer stamps canonical bytes
+(bytewise-sorted licenses, template key order, source
+version and context as declared inputs) but its stamp
+step carries no epoch profile yet, module-stream builds
+remain #119, and containerinfo (#153) and the preinstall
+tar (#154) carry no reproducible profile.

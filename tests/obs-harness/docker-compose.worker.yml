@@ -40,6 +40,15 @@ services:
       # default that could disagree with it.
       FIXTURE_VARIANT: ${FIXTURE_VARIANT:-tumbleweed}
       FIXTURE_ARCH: ${FIXTURE_ARCH:-}
+      # Repro outer-environment perturbation (run-harness.sh
+      # repro mode): the rerun arm carries perturbed values,
+      # every other arm the canonical defaults, so a parity
+      # arm never runs perturbed by inherited state.
+      TZ: ${REPRO_TZ:-UTC}
+      LC_ALL: ${REPRO_LC_ALL:-C.UTF-8}
+      TMPDIR: ${REPRO_TMPDIR:-/tmp}
+      REPRO_UMASK: ${REPRO_UMASK:-0022}
+      BUILDCRAB_REPRO_JUNK: ${REPRO_JUNK:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

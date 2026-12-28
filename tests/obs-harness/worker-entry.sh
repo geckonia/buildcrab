@@ -32,6 +32,19 @@ set -euo pipefail
 # corpus.sh's, shared with run-harness, stand-up, and
 # provision-fixture; an unset arch resolves from the
 # variant.
+# The repro outer umask (run-harness.sh repro mode; the
+# canonical 0022 elsewhere): judged before any setup, so
+# an unmodelled mask refuses instead of perturbing by
+# accident. The perturbed TMPDIR must exist for the
+# worker's own temp files.
+case "${REPRO_UMASK:-0022}" in
+    0[0-7][0-7][0-7]) umask "${REPRO_UMASK:-0022}" ;;
+    *)
+        echo "worker-entry: REPRO_UMASK is not an octal mask: ${REPRO_UMASK:-}" >&2
+        exit 1
+        ;;
+esac
+mkdir -p "${TMPDIR:-/tmp}"
 worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$worker_dir/corpus.sh"

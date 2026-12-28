@@ -9,6 +9,24 @@
 #   bash run-harness.sh full arch    # local promotion tier
 #   bash run-harness.sh smoke rpm engine
 #                                    # CI gate: engine arm only
+#   FIXTURE_REPRO_EPOCH=<epoch> \
+#     bash run-harness.sh smoke rpm repro
+#                                    # perturbed-rerun gate
+#
+# Repro mode (smoke/full, rpm/deb only) runs the engine arm
+# twice, the second under a perturbed outer environment
+# (timezone, locale, TMPDIR, umask, junk environment, later
+# wall time), and gates each package on repro-gate.py:
+# byte-identical artifact manifest, zero normalization, no
+# parity waivers. FIXTURE_REPRO_EPOCH declares the matched
+# profile epoch; without it the mode refuses instead of
+# inventing one. In dual mode the same declaration (rpm
+# only) shrinks the comparator buildhost/buildtime and
+# payload-mtime waivers to exact. Neither mode claims
+# reproducibility by itself: the claim needs a clean gate
+# run recorded as evidence, and dimensions this harness
+# cannot perturb (hostname, uid/gid, build path, CPU count,
+# directory order, HOME) stay unproven by it.
 #
 # The mode defaults to dual: the local proof, and the only
 # mode that claims an entry. Engine mode runs the buildcrab
@@ -104,16 +122,16 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
 BACKEND="${2:-rpm}"
 MODE="${3:-dual}"
 case "$MODE" in
-    dual|engine) ;;
+    dual|engine|repro) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
+        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
         exit 1
         ;;
 esac
@@ -126,10 +144,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" \
+    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -144,6 +162,56 @@ PROJECT="$(fixture_project "$BACKEND" "$FIXTURE_VARIANT")"
 # instead of re-defaulting variant or arch on their own.
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 REPO="standard"
+# The matched reproducible profile declaration, judged
+# before any stand-up: a canonical epoch in the modelled
+# window, required in repro mode, rpm-only in dual mode
+# (the comparator refuses a declaration it cannot shrink
+# waivers for). An invalid declaration refuses here rather
+# than comparing waived after both arms ran.
+FIXTURE_REPRO_EPOCH="${FIXTURE_REPRO_EPOCH:-}"
+if [ "$MODE" = repro ]; then
+    case "$TIER" in
+        smoke|full) ;;
+        *)
+            echo "run-harness: repro mode is modelled on smoke/full tiers only, not $TIER; refusing" >&2
+            exit 1
+            ;;
+    esac
+    case "$BACKEND" in
+        rpm|deb) ;;
+        *)
+            echo "run-harness: repro mode is modelled for rpm/deb profiles only, not $BACKEND; refusing" >&2
+            exit 1
+            ;;
+    esac
+    if [ -z "$FIXTURE_REPRO_EPOCH" ]; then
+        echo "run-harness: repro mode requires FIXTURE_REPRO_EPOCH (declared matched profile epoch); refusing" >&2
+        exit 1
+    fi
+fi
+if [ -n "$FIXTURE_REPRO_EPOCH" ]; then
+    case "$FIXTURE_REPRO_EPOCH" in
+        ''|*[!0-9]*|0*)
+            echo "run-harness: FIXTURE_REPRO_EPOCH is not a modelled epoch: $FIXTURE_REPRO_EPOCH; refusing" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#FIXTURE_REPRO_EPOCH}" -gt 10 ] \
+        || [ "$FIXTURE_REPRO_EPOCH" -lt 1577836800 ] \
+        || [ "$FIXTURE_REPRO_EPOCH" -gt 4102444800 ]; then
+        echo "run-harness: FIXTURE_REPRO_EPOCH is not a modelled epoch: $FIXTURE_REPRO_EPOCH; refusing" >&2
+        exit 1
+    fi
+    if [ "$MODE" = dual ] && [ "$BACKEND" != rpm ]; then
+        echo "run-harness: matched repro profile declaration is modelled for rpm only in dual mode, not $BACKEND; refusing" >&2
+        exit 1
+    fi
+    if [ "$MODE" = engine ]; then
+        echo "run-harness: FIXTURE_REPRO_EPOCH declaration cannot be honoured in engine mode (no comparator, no rerun gate); refusing" >&2
+        exit 1
+    fi
+fi
+export FIXTURE_REPRO_EPOCH
 # Smoke is the quick CI tier: each wait is bounded in minutes,
 # so a stuck scheduler proof fails fast with diagnostics
 # instead of eating the job timeout. The full local tier keeps
@@ -1258,11 +1326,13 @@ $quoted
 }
 
 # rpm metadata compared between arms: every identity, dependency,
-# scriptlet, and changelog field, with buildhost/buildtime (and
-# the payload digest, which embeds build-time file mtimes)
-# excluded by construction. Payload paths, sizes, modes, and
-# per-file digests compare through --dump in the comparator.
-RPM_QUERYFORMAT='NAME %{NAME}\nVERSION %{VERSION}\nRELEASE %{RELEASE}\nEPOCH %{EPOCH}\nARCH %{ARCH}\nSOURCERPM %{SOURCERPM}\nSUMMARY %{SUMMARY}\nDESCRIPTION\n%{DESCRIPTION}\nLICENSE %{LICENSE}\nGROUP %{GROUP}\nURL %{URL}\nVENDOR %{VENDOR}\nDISTRIBUTION %{DISTRIBUTION}\nPACKAGER %{PACKAGER}\nPAYLOADFORMAT %{PAYLOADFORMAT}\nPAYLOADCOMPRESSOR %{PAYLOADCOMPRESSOR}\nPAYLOADFLAGS %{PAYLOADFLAGS}\n[REQUIRES %{REQUIRENAME} %{REQUIREFLAGS} %{REQUIREVERSION}\n][PROVIDES %{PROVIDENAME} %{PROVIDEFLAGS} %{PROVIDEVERSION}\n][CONFLICTS %{CONFLICTNAME} %{CONFLICTFLAGS} %{CONFLICTVERSION}\n][OBSOLETES %{OBSOLETENAME} %{OBSOLETEFLAGS} %{OBSOLETEVERSION}\n][RECOMMENDS %{RECOMMENDNAME} %{RECOMMENDFLAGS} %{RECOMMENDVERSION}\n][SUGGESTS %{SUGGESTNAME} %{SUGGESTFLAGS} %{SUGGESTVERSION}\n][SUPPLEMENTS %{SUPPLEMENTNAME} %{SUPPLEMENTFLAGS} %{SUPPLEMENTVERSION}\n][ENHANCES %{ENHANCENAME} %{ENHANCEFLAGS} %{ENHANCEVERSION}\n][ORDER %{ORDERNAME} %{ORDERFLAGS} %{ORDERVERSION}\n][FILETRIGGER %{FILETRIGGERNAME} %{FILETRIGGERFLAGS} %{FILETRIGGERVERSION}\n][TRANSFILETRIGGER %{TRANSFILETRIGGERNAME} %{TRANSFILETRIGGERFLAGS} %{TRANSFILETRIGGERVERSION}\n][CHANGELOG %{CHANGELOGTIME} %{CHANGELOGNAME}\n%{CHANGELOGTEXT}\n]'
+# scriptlet, and changelog field, plus BUILDHOST/BUILDTIME
+# (dropped by the comparator unmatched, judged exact under a
+# declared matched repro profile; the payload digest, which
+# embeds build-time file mtimes, stays excluded). Payload
+# paths, sizes, modes, and per-file digests compare through
+# --dump in the comparator.
+RPM_QUERYFORMAT='NAME %{NAME}\nVERSION %{VERSION}\nRELEASE %{RELEASE}\nEPOCH %{EPOCH}\nARCH %{ARCH}\nSOURCERPM %{SOURCERPM}\nSUMMARY %{SUMMARY}\nDESCRIPTION\n%{DESCRIPTION}\nLICENSE %{LICENSE}\nGROUP %{GROUP}\nURL %{URL}\nVENDOR %{VENDOR}\nDISTRIBUTION %{DISTRIBUTION}\nPACKAGER %{PACKAGER}\nPAYLOADFORMAT %{PAYLOADFORMAT}\nPAYLOADCOMPRESSOR %{PAYLOADCOMPRESSOR}\nPAYLOADFLAGS %{PAYLOADFLAGS}\nBUILDHOST %{BUILDHOST}\nBUILDTIME %{BUILDTIME}\n[REQUIRES %{REQUIRENAME} %{REQUIREFLAGS} %{REQUIREVERSION}\n][PROVIDES %{PROVIDENAME} %{PROVIDEFLAGS} %{PROVIDEVERSION}\n][CONFLICTS %{CONFLICTNAME} %{CONFLICTFLAGS} %{CONFLICTVERSION}\n][OBSOLETES %{OBSOLETENAME} %{OBSOLETEFLAGS} %{OBSOLETEVERSION}\n][RECOMMENDS %{RECOMMENDNAME} %{RECOMMENDFLAGS} %{RECOMMENDVERSION}\n][SUGGESTS %{SUGGESTNAME} %{SUGGESTFLAGS} %{SUGGESTVERSION}\n][SUPPLEMENTS %{SUPPLEMENTNAME} %{SUPPLEMENTFLAGS} %{SUPPLEMENTVERSION}\n][ENHANCES %{ENHANCENAME} %{ENHANCEFLAGS} %{ENHANCEVERSION}\n][ORDER %{ORDERNAME} %{ORDERFLAGS} %{ORDERVERSION}\n][FILETRIGGER %{FILETRIGGERNAME} %{FILETRIGGERFLAGS} %{FILETRIGGERVERSION}\n][TRANSFILETRIGGER %{TRANSFILETRIGGERNAME} %{TRANSFILETRIGGERFLAGS} %{TRANSFILETRIGGERVERSION}\n][CHANGELOG %{CHANGELOGTIME} %{CHANGELOGNAME}\n%{CHANGELOGTEXT}\n]'
 
 snapshot_package() {
     # $1 = arm, $2 = package, $3 = result code, $4 = job code
@@ -1432,6 +1502,58 @@ with open(os.path.join(os.environ["SNAP_DIR"], "result.json"), "w") as handle:
     json.dump(result, handle, indent=2, sort_keys=True)
     handle.write("\n")
 PYEOF
+    if [ "$MODE" = repro ]; then
+        # The declared-input and outer-environment record
+        # repro-gate.py judges: identical declaration in
+        # both arms, every modelled outer dimension
+        # perturbed on the rerun. Written from the arm's
+        # perturbation values, never from ambient shell
+        # state the other arm could share by accident.
+        SNAP_PKG="$pkg" SNAP_BACKEND="$BACKEND" \
+        SNAP_EPOCH="$FIXTURE_REPRO_EPOCH" SNAP_DIR="$dir" \
+        SNAP_WALL="${REQUESTED_AT:-$(date +%s)}" \
+        REPRO_TZ="${REPRO_TZ:-}" REPRO_LC_ALL="${REPRO_LC_ALL:-}" \
+        REPRO_TMPDIR="${REPRO_TMPDIR:-}" \
+        REPRO_UMASK="${REPRO_UMASK:-}" REPRO_JUNK="${REPRO_JUNK:-}" \
+        budget_run_bounded 30 python3 - <<'PYEOF' || return 1
+import json
+import os
+
+backend = os.environ["SNAP_BACKEND"]
+epoch = os.environ["SNAP_EPOCH"]
+if backend == "rpm":
+    profile = {
+        "buildhost": "reproducible",
+        "source_date_epoch": epoch,
+    }
+else:
+    profile = {
+        "deb_build_maint_options":
+            "reproducible=+timeless,+fixfilepath,+fixdebugpath",
+        "dpkg_deb_threads_max": "1",
+        "source_date_epoch": epoch,
+    }
+record = {
+    "package": os.environ["SNAP_PKG"],
+    "backend": backend,
+    "epoch": int(epoch),
+    "profile": profile,
+    "outer": {
+        "wall_time": int(os.environ["SNAP_WALL"]),
+        "timezone": os.environ["REPRO_TZ"],
+        "locale": os.environ["REPRO_LC_ALL"],
+        "tmpdir": os.environ["REPRO_TMPDIR"],
+        "umask": os.environ["REPRO_UMASK"],
+        "junk_env": os.environ["REPRO_JUNK"],
+    },
+}
+with open(
+    os.path.join(os.environ["SNAP_DIR"], "repro-env.json"), "w"
+) as handle:
+    json.dump(record, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+PYEOF
+    fi
     echo "$arm/$pkg: snapshot recorded (result $result, job ${job:-none}, exit ${exit_code:-none})"
 }
 
@@ -1692,8 +1814,31 @@ PYEOF
 }
 
 run_arm() {
-    # $1 = arm name, $2 = engine target inside the worker.
+    # $1 = arm name, $2 = engine target inside the worker,
+    # $3 = repro perturbation (baseline|perturbed, repro
+    # mode only; empty clears any inherited perturbation so
+    # a parity arm never runs perturbed by accident).
     local arm="$1" target="$2" pkg exit_code exit_code_rc before
+    case "${3:-}" in
+        baseline)
+            REPRO_TZ=UTC REPRO_LC_ALL=C.UTF-8 REPRO_TMPDIR=/tmp
+            REPRO_UMASK=0022 REPRO_JUNK=baseline
+            ;;
+        perturbed)
+            REPRO_TZ=Pacific/Kiritimati REPRO_LC_ALL=C
+            REPRO_TMPDIR=/tmp/repro-perturbed
+            REPRO_UMASK=0027 REPRO_JUNK=perturbed
+            ;;
+        '')
+            REPRO_TZ='' REPRO_LC_ALL='' REPRO_TMPDIR=''
+            REPRO_UMASK='' REPRO_JUNK=''
+            ;;
+        *)
+            package_fail "$arm arm perturbation is not modelled: ${3:-}"
+            return 0
+            ;;
+    esac
+    export REPRO_TZ REPRO_LC_ALL REPRO_TMPDIR REPRO_UMASK REPRO_JUNK
     local arm_captures_before
     echo "=== $arm arm ($BACKEND $TIER tier, engine $target) ==="
     # Arm-start capture baseline, before stand-up: the
@@ -1711,6 +1856,9 @@ run_arm() {
         BUILD_ENGINE=/harness/capture-shim.sh ENGINE_TARGET="$target" \
         FIXTURE_BACKEND="$BACKEND" FIXTURE_TIER="$TIER" \
         FIXTURE_VARIANT="$FIXTURE_VARIANT" FIXTURE_ARCH="$ARCH" \
+        REPRO_TZ="$REPRO_TZ" REPRO_LC_ALL="$REPRO_LC_ALL" \
+        REPRO_TMPDIR="$REPRO_TMPDIR" REPRO_UMASK="$REPRO_UMASK" \
+        REPRO_JUNK="$REPRO_JUNK" \
         bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
@@ -1738,7 +1886,7 @@ run_arm() {
             fi
             if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "" ""; then
                 package_fail "$arm/$pkg: snapshot failed"
-            elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
+            elif [ "$arm" = stock ] || [ "$MODE" != dual ]; then
                 assert_stock_shape "$pkg" "$arm" "" ""
             fi
             continue
@@ -1838,7 +1986,7 @@ run_arm() {
         fi
         if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "${TERM_JOB:-}" "$exit_code"; then
             package_fail "$arm/$pkg: snapshot failed"
-        elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
+        elif [ "$arm" = stock ] || [ "$MODE" != dual ]; then
             assert_stock_shape "$pkg" "$arm" "$exit_code" "${TERM_JOB:-}"
         fi
     done
@@ -1961,6 +2109,48 @@ if [ "$MODE" = engine ]; then
     exit 0
 fi
 
+if [ "$MODE" = repro ]; then
+    run_arm engine /harness/buildcrab baseline
+    run_arm repro /harness/buildcrab perturbed
+    REPORT="$HARNESS_DIR/dualrun/repro-report.txt"
+    {
+        echo "repro report: $BACKEND $TIER tier"
+        echo "packages: ${PACKAGES[*]}"
+        echo "engine info: dualrun/buildcrab-info.json"
+        echo "variant: $FIXTURE_VARIANT"
+        echo "arch: $ARCH"
+        echo "declared repro epoch: $FIXTURE_REPRO_EPOCH"
+    } > "$REPORT"
+    gate_failures=0
+    for pkg in "${PACKAGES[@]}"; do
+        echo "--- $pkg" >> "$REPORT"
+        if budget_run_bounded "$BUDGET_MAX_SECONDS" python3 \
+            "$HARNESS_DIR/repro-gate.py" \
+            "$HARNESS_DIR/dualrun/engine/$pkg" \
+            "$HARNESS_DIR/dualrun/repro/$pkg" >> "$REPORT" 2>&1; then
+            budget_run_bounded 10 tail -n 1 "$REPORT" || true
+        else
+            gate_failures=$((gate_failures + 1))
+            budget_run_bounded 10 grep "^repro: $pkg:" "$REPORT" || true
+        fi
+    done
+    {
+        echo "corpus shape failures: $STOCK_SHAPE_FAILURES"
+        echo "package step failures: $PACKAGE_FAILURES"
+        echo "packages with repro differences: $gate_failures"
+    } >> "$REPORT"
+    echo "repro report: $REPORT"
+    if [ "$gate_failures" -ne 0 ] \
+        || [ "$STOCK_SHAPE_FAILURES" -ne 0 ] \
+        || [ "$PACKAGE_FAILURES" -ne 0 ]; then
+        echo "run-harness: repro gate differences in $gate_failures package(s); snapshots under $HARNESS_DIR/dualrun" >&2
+        diagnostics
+        exit 1
+    fi
+    echo "run-harness: $BACKEND $TIER tier passed (repro gate clean)"
+    exit 0
+fi
+
 run_arm stock /usr/lib/build/build
 run_arm engine /harness/buildcrab
 
@@ -1986,7 +2176,8 @@ for pkg in "${PACKAGES[@]}"; do
     # read a fresh allowance past the tier.
     if budget_run_bounded "$BUDGET_MAX_SECONDS" env \
         FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT="$FIXTURE_VARIANT" \
-        FIXTURE_ARCH="$ARCH" python3 \
+        FIXTURE_ARCH="$ARCH" \
+        FIXTURE_REPRO_EPOCH="$FIXTURE_REPRO_EPOCH" python3 \
         "$HARNESS_DIR/dualrun-compare.py" \
         "$HARNESS_DIR/dualrun/stock/$pkg" \
         "$HARNESS_DIR/dualrun/engine/$pkg" >> "$REPORT" 2>&1; then

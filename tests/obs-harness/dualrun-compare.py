@@ -14,9 +14,9 @@ A snapshot directory (written by run-harness.sh) holds:
     <fmt>/<name>.meta     package metadata for the binary's
     <fmt>/<name>.payload  format (rpm/deb/arch/flatpak/apk, by
                         filename suffix; snapshot-extract.py
-                        writes the non-rpm evidence, the rpm
-                        query format excludes buildhost/
-                        buildtime). Deb/arch/apk meta is framed:
+                        writes the non-rpm evidence; the rpm
+                        query format carries BUILDHOST/
+                        BUILDTIME). Deb/arch/apk meta is framed:
                         a header line carries the primary
                         metadata byte length, mode, and
                         digest, then the exact primary bytes,
@@ -40,7 +40,8 @@ A snapshot directory (written by run-harness.sh) holds:
 
 The comparison is exact after the normalizations the dual-run
 contract allows: payload dump
-mtimes are dropped, `_statistics` compares by key shape (values
+mtimes and rpm BUILDHOST/BUILDTIME are dropped, `_statistics`
+compares by key shape (values
 are timings; the modelled element tree is the worker's
 buildstatistics schema, in schema order, with the units the
 worker writes; the download subtree is worker cache state
@@ -193,7 +194,18 @@ any other terminal result is a difference, never parity.
 
 The backend is FIXTURE_BACKEND (rpm default; deb/arch/
 flatpak/apk/kiwi/preinstallimage select the corpus
-project and format evidence).
+project and format evidence). FIXTURE_REPRO_EPOCH
+declares a matched
+reproducible profile for the rpm backend at that epoch:
+the buildhost/buildtime and payload-mtime waivers shrink
+away -- BUILDHOST must be `reproducible`, BUILDTIME the
+epoch, binary payload mtimes no later than epoch+1, and
+all three compare exact across arms. Without the
+declaration the waivers stay and no reproducibility is
+claimed; declaring it for a non-rpm backend refuses,
+because no comparator waiver there is modelled to shrink
+(deb payload mtimes are not comparator evidence; the
+perturbed-rerun gate judges the artifact bytes).
 FIXTURE_VARIANT (tumbleweed default) and FIXTURE_ARCH
 select the fixture identity, validated against the
 corpus.sh fixture-variant table mirror below: an unknown
@@ -3271,7 +3283,8 @@ def path_components_ok(components):
     )
 
 
-def meta_problems(text, filename, package, main_name=None):
+def meta_problems(text, filename, package, main_name=None,
+                  repro_epoch=None):
     """Shape errors in one rpm meta evidence text.
 
     The head fields must appear exactly once, in query-format
@@ -3413,6 +3426,47 @@ def meta_problems(text, filename, package, main_name=None):
             return False
 
         field("PAYLOADFLAGS", payloadflags_ok)
+
+        # BUILDHOST/BUILDTIME ride the query format so the
+        # matched-profile comparison can judge them exact;
+        # unmatched, they are domain-checked here and dropped
+        # in normalized_meta (the waiver). The pair is
+        # optional only unmatched (snapshots taken before it
+        # was captured); half a pair is unmodelled, and under
+        # a declared matched profile both must carry the
+        # profile values, not merely agree across arms.
+        if pos < len(lines) and lines[pos].startswith("BUILDHOST "):
+            field(
+                "BUILDHOST",
+                lambda v: len(v) <= 253
+                and bool(re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]*", v)),
+            )
+            field(
+                "BUILDTIME",
+                lambda v: canonical_int(v, 1, EPOCH_MAX) is not None,
+            )
+            if repro_epoch is not None:
+                if values.get("BUILDHOST") != "reproducible":
+                    problems.append(
+                        "meta BUILDHOST is not the matched profile "
+                        f"value 'reproducible': "
+                        f"{values.get('BUILDHOST')!r}"
+                    )
+                if values.get("BUILDTIME") != str(repro_epoch):
+                    problems.append(
+                        "meta BUILDTIME is not the declared repro "
+                        f"epoch {repro_epoch}: "
+                        f"{values.get('BUILDTIME')!r}"
+                    )
+        elif pos < len(lines) and lines[pos].startswith("BUILDTIME "):
+            problems.append("meta BUILDTIME without BUILDHOST in order")
+            raise ShapeAbort
+        elif repro_epoch is not None:
+            problems.append(
+                "meta lacks BUILDHOST/BUILDTIME under the declared "
+                "matched repro profile"
+            )
 
         deps = []
         seen_deps = set()
@@ -3742,7 +3796,8 @@ def scriptlet_problems(section, body):
     return problems
 
 
-def payload_problems_and_rows(text, filename, package):
+def payload_problems_and_rows(text, filename, package,
+                              repro_epoch=None):
     """(shape errors, normalized rows) for one --dump evidence.
 
     A row is exactly the eleven --dump fields, each in its
@@ -3922,10 +3977,29 @@ def payload_problems_and_rows(text, filename, package):
         previous_path = path
         if file_type == 0o100000:
             regular_rows += 1
-        # Drop the mtime column: build-time file mtimes are not
-        # parity evidence.
-        rows.append(" ".join([path, size, digest, mode, owner, group,
-                              isconfig, isdoc, rdev, symlink]))
+        row = [path, size, digest, mode, owner, group,
+               isconfig, isdoc, rdev, symlink]
+        if repro_epoch is None:
+            # Drop the mtime column: build-time file mtimes
+            # are not parity evidence unmatched.
+            pass
+        else:
+            # Matched profile: the mtime compares exact
+            # (appended, so the modelled row fields keep
+            # their positions), and a binary payload mtime
+            # past epoch+1 is unclamped build time, a shape
+            # error in its arm however the other arm stamps.
+            # Source rows carry source-file mtimes, exact
+            # across arms but not epoch-clamped.
+            if not parsed_file["src"] \
+                    and mtime_value > repro_epoch + 1:
+                problems.append(
+                    f"payload mtime {mtime_value} for {path!r} is "
+                    f"past the declared repro epoch+1 "
+                    f"{repro_epoch + 1} (unclamped)"
+                )
+            row.append(mtime)
+        rows.append(" ".join(row))
     if not rows and not problems:
         problems.append("payload is empty")
     if rows and not regular_rows:
@@ -4039,7 +4113,7 @@ def _normalized_baselibs_meta(text, parsed):
 
 
 def normalized_meta(text, filename, package, stamp=None,
-                    own_names=None):
+                    own_names=None, repro_epoch=None):
     """Meta text with the scheduler incarnation dropped.
 
     Only the modelled fields that carry the arm release
@@ -4049,6 +4123,29 @@ def normalized_meta(text, filename, package, stamp=None,
     an external dependency at a coincidental EVR, or any
     other meta difference, still diffs.
     """
+    if repro_epoch is None:
+        # The unmatched waiver: the modelled head pair
+        # drops, in position after PAYLOADFLAGS exactly as
+        # meta_problems parses it. A BUILDHOST/BUILDTIME
+        # line anywhere else (description, changelog,
+        # scriptlet) is evidence and compares verbatim.
+        # Under a declared matched profile the pair stays
+        # and compares exact (meta_problems already pinned
+        # it to the profile values).
+        lines = text.splitlines()
+        for index in range(len(lines) - 4):
+            if (
+                lines[index].startswith("PAYLOADFORMAT ")
+                and lines[index + 1].startswith(
+                    "PAYLOADCOMPRESSOR ")
+                and lines[index + 2].startswith("PAYLOADFLAGS ")
+                and lines[index + 3].startswith("BUILDHOST ")
+                and lines[index + 4].startswith("BUILDTIME ")
+            ):
+                del lines[index + 3:index + 5]
+                break
+        text = "\n".join(lines) + (
+            "\n" if text.endswith("\n") else "")
     parsed = parse_rpm_filename(filename)
     if parsed is None:
         return text
@@ -5087,14 +5184,18 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
 # Name variant as context, so a new kind cannot compare
 # verbatim without a declared shape.
 EVIDENCE_VALIDATORS = {
-    "meta": lambda text, filename, package, main_name=None: (
-        meta_problems(text, filename, package, main_name),
+    "meta": lambda text, filename, package, main_name=None,
+    repro_epoch=None: (
+        meta_problems(text, filename, package, main_name,
+                      repro_epoch),
         text,
     ),
     # Payload shape does not read the selected main
     # variant; adapt the shared callback signature here.
-    "payload": lambda text, filename, package, main_name=None: (
-        payload_problems_and_rows(text, filename, package)
+    "payload": lambda text, filename, package, main_name=None,
+    repro_epoch=None: (
+        payload_problems_and_rows(text, filename, package,
+                                  repro_epoch)
     ),
 }
 
@@ -8276,6 +8377,7 @@ def compare(
     arch=EXPECTED_ARCH,
     backend="rpm",
     aux_project=None,
+    repro_epoch=None,
 ):
     """Return (package, differences); empty differences is clean.
 
@@ -8288,6 +8390,25 @@ def compare(
     """
     if backend not in BACKEND_DESCRIPTORS:
         return "?", [f"backend is not modelled: {backend!r}"]
+    if repro_epoch is not None:
+        # The matched-profile declaration is judged before
+        # any evidence: an implausible epoch, or a backend
+        # with no modelled waiver to shrink, refuses instead
+        # of silently comparing under the waivers.
+        if backend != "rpm":
+            return "?", [
+                f"matched repro profile is not modelled for "
+                f"backend {backend!r}; refusing"
+            ]
+        if (
+            not isinstance(repro_epoch, int)
+            or isinstance(repro_epoch, bool)
+            or not EPOCH_MIN <= repro_epoch <= EPOCH_MAX
+        ):
+            return "?", [
+                f"declared repro epoch is implausible: "
+                f"{repro_epoch!r}"
+            ]
     if project is None:
         project = BACKEND_PROJECTS[backend]
     stock, stock_problems = load_snapshot(stock_dir)
@@ -8817,6 +8938,7 @@ def compare(
                     problems, value = EVIDENCE_VALIDATORS[kind](
                         texts[label], raw, package,
                         selected_main[label],
+                        repro_epoch=repro_epoch,
                     )
                     for problem in problems:
                         diffs.append(
@@ -8832,7 +8954,8 @@ def compare(
                                 for name in snap["binaries"]
                                 if parse_rpm_filename(name)
                                 is not None
-                            })
+                            },
+                            repro_epoch=repro_epoch)
                         if kind == "meta"
                         else normalized_payload_rows(
                             value, raw, package, stamp
@@ -9676,6 +9799,21 @@ def main(argv):
     # mirror, fail-closed on an unknown variant or an
     # arch outside the modelled set, never defaulting to
     # the tumbleweed identity on a typo.
+    repro_raw = os.environ.get("FIXTURE_REPRO_EPOCH") or ""
+    repro_epoch = None
+    if repro_raw:
+        # Canonical decimal in the modelled epoch window,
+        # the same domain compare() judges; anything else
+        # refuses by name instead of comparing waived.
+        if not re.fullmatch(r"[0-9]+", repro_raw) or not (
+            EPOCH_MIN <= int(repro_raw) <= EPOCH_MAX
+        ) or str(int(repro_raw)) != repro_raw:
+            print(
+                "dualrun: ?: FIXTURE_REPRO_EPOCH is not a "
+                f"modelled epoch: {repro_raw!r}"
+            )
+            return 1
+        repro_epoch = int(repro_raw)
     variant = os.environ.get("FIXTURE_VARIANT") or "tumbleweed"
     arch, refusal = resolve_fixture_arch(
         backend, variant, os.environ.get("FIXTURE_ARCH") or "")
@@ -9691,6 +9829,7 @@ def main(argv):
             backend=backend,
             aux_project=FIXTURE_AUX_PROJECTS.get(
                 (backend, variant)),
+            repro_epoch=repro_epoch,
         )
     except Exception as error:  # noqa: BLE001 - verdict, never a crash
         # Total validation should make this unreachable; if an

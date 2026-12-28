@@ -66,7 +66,7 @@
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
-//! the tar, info, and compression steps, tar member
+//! the records, tar, info, and compression steps, tar member
 //! mtimes clamp to the epoch (older intentional mtimes
 //! preserved) with numeric owners, compression pins to
 //! one zstd thread instead of every core, and the

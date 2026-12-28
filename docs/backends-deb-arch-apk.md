@@ -402,11 +402,23 @@ sibling `debian.control` / `debian.changelog` is the stock
 overlay: declaration reads the overlay control and the plan
 moves both over `debian/` before building, refusing a
 destination that is a symlink or an existing non-regular
-file; every other `debian.*` sibling refuses. The overlay
-is also a stock recipe name: a `debian.control` recipe
-beside the `debian/` tree builds the same control form,
-and without the tree it refuses naming the missing tree
-instead of building the flat files stock leaves unbuilt.
+file; every other `debian.*` sibling refuses except a
+judged `debian.obscpio`, which stock unpacks over the
+source root before recipe preparation: its `debian/`
+entries merge over the staged tree file by file (creating
+the tree where none is staged), declaration reads the
+control that order leaves with the `debian.control`
+overlay still winning over the merged copy, and the plan
+unpacks it before the overlay move and the build, under
+the same listing judgement and destination guards as the
+`.dsc` overlay. The overlay is also a stock recipe name:
+a `debian.control` recipe beside the `debian/` tree (or a
+`debian.obscpio` creating it) builds the same control
+form, and without either it refuses naming the missing
+tree instead of building the flat files stock leaves
+unbuilt. The shape is modelled, not claimed: on the
+claimed Debian 13 tuple a `debian.obscpio` overlay in
+either form refuses by name until a dual-run covers it.
 A recipe directory expands with stock precedence at the
 dsc slot: a single `.dsc` wins over the overlay and the
 tree, else the `debian.control` overlay (a lone

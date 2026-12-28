@@ -46,11 +46,18 @@
 //! `debian/control` a sibling
 //! `debian.control` / `debian.changelog` is the stock overlay
 //! moved over `debian/` before the build, and every other
-//! `debian.*` sibling refuses. The overlay itself is also a
-//! stock recipe name: a `debian.control` recipe beside the
-//! `debian/` tree builds the same control form, and without
-//! the tree it refuses naming the missing tree instead of
-//! building the flat files stock leaves unbuilt.
+//! `debian.*` sibling refuses except a judged
+//! `debian.obscpio`, which stock unpacks over the source
+//! root before recipe preparation: its `debian/` entries
+//! merge over the staged tree file by file, creating the
+//! tree where none is staged, and declaration reads the
+//! control that order leaves (the `debian.control` overlay
+//! still moves over the merged copy). The overlay itself is
+//! also a stock recipe name: a `debian.control` recipe
+//! beside the `debian/` tree builds the same control form,
+//! and without the tree or a `debian.obscpio` creating it
+//! refuses naming the missing tree instead of building the
+//! flat files stock leaves unbuilt.
 //!
 //! A scheduler `release` stamps only a `.dsc` carrying
 //! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
@@ -1243,14 +1250,15 @@ fn unsigned_dsc_text(text: &str) -> Result<String, BackendError> {
 }
 
 /// Stock source siblings beside a recipe that the plan
-/// models: a `build.script` and a `debian.obscpio` overlay
-/// beside a `.dsc`, and the `debian.control` /
-/// `debian.changelog` overlay beside `debian/control`.
+/// models: a `build.script` beside a `.dsc`, a
+/// `debian.obscpio` overlay beside either form, and the
+/// `debian.control` / `debian.changelog` overlay beside
+/// `debian/control`.
 #[derive(Debug, Default)]
 struct SourceSiblings {
     build_script: bool,
     overlays: Vec<String>,
-    obscpio: Option<Vec<ObscpioEntry>>,
+    obscpio: Option<ObscpioJudged>,
     origtar: Vec<OrigtarEntry>,
     baselibs: Option<BaselibsConfig>,
 }
@@ -1275,7 +1283,23 @@ struct ObscpioEntry {
     directory: bool,
 }
 
-/// Judge a `debian.obscpio` overlay archive beside a `.dsc`:
+/// A judged `debian.obscpio`: its entries, plus the
+/// `debian/control` content when the archive carries one
+/// within the capture bound. The control form declares
+/// from that content where no `debian.control` overlay
+/// moves over it, as stock unpacks the archive over the
+/// staged tree before the overlay move; an oversized
+/// control is flagged instead of captured, and the control
+/// form refuses it rather than declaring from a copy stock
+/// would not build.
+#[derive(Debug, Clone)]
+struct ObscpioJudged {
+    entries: Vec<ObscpioEntry>,
+    control: Option<Vec<u8>>,
+    control_oversized: bool,
+}
+
+/// Judge a `debian.obscpio` overlay archive beside a recipe:
 /// a newc/crc cpio (the stock obscpio spelling) whose every
 /// entry is a regular file or directory under `debian/`,
 /// with usable modes, no duplicate or conflicting names, and
@@ -1291,7 +1315,7 @@ struct ObscpioEntry {
 /// `cpio` crate, never a hand-rolled listing scrape. An
 /// archive carrying no regular file overlays nothing and
 /// refuses instead of passing silently.
-fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
+fn judge_obscpio(path: &Path) -> Result<ObscpioJudged, BackendError> {
     use std::io::{BufRead as _, Read as _};
     const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -1306,6 +1330,7 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
     // also keeps distinct components far under the shared
     // archive-name bound the index enforces.
     const MAX_TOTAL_NAME_BYTES: usize = 128 * 1024;
+    const MAX_CONTROL_BYTES: usize = 1024 * 1024;
     let malformed =
         |detail: String| BackendError::InvalidRecipe(format!("debian.obscpio: {detail}"));
     let metadata = std::fs::symlink_metadata(path)
@@ -1326,6 +1351,8 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
     // state bounded however deep or numerous the names run.
     let mut seen = ArchiveNameIndex::new();
     let mut entries = Vec::new();
+    let mut control: Option<Vec<u8>> = None;
+    let mut control_oversized = false;
     let mut total_size: u64 = 0;
     let mut total_name_bytes: usize = 0;
     let mut files = 0usize;
@@ -1490,6 +1517,11 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
         let mut remaining = u64::from(entry.file_size());
         let mut checksum: u32 = 0;
         let mut buffer = [0u8; 8192];
+        // The control content is captured for the control
+        // form's declaration, bounded; every other entry's
+        // data is judged and dropped.
+        let capture = !directory && name == "debian/control";
+        let mut captured: Vec<u8> = Vec::new();
         while remaining > 0 {
             let want = buffer.len().min(remaining as usize);
             let read = reader
@@ -1501,7 +1533,17 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
             checksum = buffer[..read]
                 .iter()
                 .fold(checksum, |sum, byte| sum.wrapping_add(u32::from(*byte)));
+            if capture && captured.len() <= MAX_CONTROL_BYTES {
+                captured.extend_from_slice(&buffer[..read]);
+            }
             remaining -= read as u64;
+        }
+        if capture {
+            if captured.len() > MAX_CONTROL_BYTES {
+                control_oversized = true;
+            } else {
+                control = Some(captured);
+            }
         }
         if let Some(expected) = entry.checksum()
             && checksum != expected
@@ -1523,7 +1565,11 @@ fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
             "carries no regular file; an overlay that changes nothing is not modelled".into(),
         ));
     }
-    Ok(entries)
+    Ok(ObscpioJudged {
+        entries,
+        control,
+        control_oversized,
+    })
 }
 
 /// A parsed `baselibs-deb.conf`: the packages it names, the
@@ -1950,11 +1996,12 @@ fn judge_origtar(dir: &Path, what: &str) -> Result<Vec<OrigtarEntry>, BackendErr
 /// stages its `.dsc` recipe and tarballs as `debian.*`
 /// files), beside `debian/control` the modelled
 /// `debian.control` / `debian.changelog` overlay stock moves
-/// over the `debian/` copies before building, and beside a
-/// `.dsc` the `debian.obscpio` overlay archive, judged by
-/// `judge_obscpio` here and unpacked by the plan (stock
-/// form) or the transform step (template form). Ignoring
-/// any other sibling would build a different source than
+/// over the `debian/` copies before building, and beside
+/// either form the `debian.obscpio` overlay archive, judged
+/// by `judge_obscpio` here and unpacked by the plan (stock
+/// and control forms) or the transform step (template
+/// form). Ignoring any other sibling would build a
+/// different source than
 /// the caller staged.
 ///
 /// The same check covers the other stock siblings that
@@ -2009,11 +2056,11 @@ fn check_source_siblings(
                 )))
             }
         };
-        // The obscpio overlay is judged in both `.dsc`
-        // forms: the stock plan unpacks it over the
-        // extracted tree, the transform step into staging.
-        if !control_form
-            && bytes.as_slice() == b"debian.obscpio"
+        // The obscpio overlay is judged in every form:
+        // the stock plan unpacks it over the extracted
+        // tree, the control plan over the staged source
+        // root, the transform step into staging.
+        if bytes.as_slice() == b"debian.obscpio"
             && !staged
                 .iter()
                 .any(|name| name.as_bytes() == bytes.as_slice())
@@ -3273,9 +3320,9 @@ fn declare_transform(
     for (name, file) in &debtar_converted {
         line("debtar-converted", &format!("{name}\t{file}"));
     }
-    if let Some(entries) = &stock_siblings.obscpio {
+    if let Some(judged) = &stock_siblings.obscpio {
         line("obscpio", "debian.obscpio");
-        for entry in entries.iter().filter(|entry| !entry.directory) {
+        for entry in judged.entries.iter().filter(|entry| !entry.directory) {
             line("obscpio-file", &entry.name);
         }
     }
@@ -4361,7 +4408,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         stamp,
         build_script: siblings.build_script,
         include_binaries,
-        obscpio: siblings.obscpio,
+        obscpio: siblings.obscpio.map(|judged| judged.entries),
         transform: None,
         source_files,
         baselibs,
@@ -4369,12 +4416,14 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
 }
 
 /// The control-form declaration with its judged siblings:
-/// overlay names, origtar exports, baselibs generations.
+/// overlay names, origtar exports, baselibs generations,
+/// and the judged `debian.obscpio` overlay entries.
 type ControlDeclaration = (
     Declaration,
     Vec<String>,
     Vec<OrigtarEntry>,
     Vec<BaselibsPair>,
+    Option<Vec<ObscpioEntry>>,
 );
 
 fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, BackendError> {
@@ -4432,30 +4481,11 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
     // The debian/control recipe sits in the tree it names,
     // so the source root is its grandparent; the
     // debian.control recipe sits in the source root beside
-    // the tree. Without a debian/ tree beside it stock
-    // leaves the flat files unbuilt and the build fails in
-    // the root, so declaration refuses naming the tree.
+    // the tree.
     let source_root = if overlay_spelling {
-        let root = recipe_path.parent().ok_or_else(|| {
+        recipe_path.parent().ok_or_else(|| {
             BackendError::InvalidRecipe("debian.control recipe has no source root".into())
-        })?;
-        let tree = root.join("debian");
-        let metadata = tree.symlink_metadata().map_err(|_| {
-            BackendError::InvalidRecipe(
-                "debian.control recipe has no debian/ tree beside it".into(),
-            )
-        })?;
-        if metadata.file_type().is_symlink() {
-            return Err(BackendError::InvalidRecipe(
-                "debian/ tree beside debian.control recipe is a symlink".into(),
-            ));
-        }
-        if !metadata.is_dir() {
-            return Err(BackendError::InvalidRecipe(
-                "debian/ tree beside debian.control recipe is not a directory".into(),
-            ));
-        }
-        root
+        })?
     } else {
         recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
             BackendError::InvalidRecipe("debian/control recipe has no source root".into())
@@ -4467,9 +4497,41 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
         "debian/control"
     };
     let siblings = check_source_siblings(source_root, what, &[], true, true)?;
-    // A sibling debian.control is the control stock builds
-    // with: declaration reads the overlay, not the debian/
-    // copy it replaces.
+    // Without a debian/ tree beside the overlay spelling
+    // stock leaves the flat files unbuilt and the build
+    // fails in the root, so declaration refuses naming the
+    // tree -- unless a judged debian.obscpio creates it,
+    // as stock unpacks the archive over the source root
+    // before recipe preparation. A symlinked or
+    // non-directory tree refuses either way: the overlay
+    // unpack must never write through it.
+    if overlay_spelling {
+        let tree = source_root.join("debian");
+        match tree.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(BackendError::InvalidRecipe(
+                    "debian/ tree beside debian.control recipe is a symlink".into(),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(BackendError::InvalidRecipe(
+                    "debian/ tree beside debian.control recipe is not a directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) if siblings.obscpio.is_some() => {}
+            Err(_) => {
+                return Err(BackendError::InvalidRecipe(
+                    "debian.control recipe has no debian/ tree beside it".into(),
+                ));
+            }
+        }
+    }
+    // Declaration reads the control stock builds with, in
+    // stock's order: the debian.obscpio unpack merges over
+    // the staged tree, then a sibling debian.control moves
+    // over the merged copy. The overlay wins; else the
+    // obscpio control; else the staged debian/control.
     let (control_text, control_what) = if siblings
         .overlays
         .iter()
@@ -4480,6 +4542,23 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
                 BackendError::InvalidRecipe(format!("cannot read debian.control overlay: {error}"))
             })?,
             "debian.control",
+        )
+    } else if let Some(judged) = &siblings.obscpio
+        && (judged.control.is_some() || judged.control_oversized)
+    {
+        if judged.control_oversized {
+            return Err(BackendError::Unsupported(
+                "debian.obscpio: debian/control is over the capture bound; \
+                 declaration cannot read the control stock builds with"
+                    .into(),
+            ));
+        }
+        let bytes = judged.control.as_deref().unwrap_or_default();
+        (
+            String::from_utf8(bytes.to_owned()).map_err(|_| {
+                BackendError::InvalidRecipe("debian.obscpio: debian/control is not UTF-8".into())
+            })?,
+            "debian/control",
         )
     } else {
         (read_recipe(request)?, "debian/control")
@@ -4502,6 +4581,12 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
         inputs.push(Input {
             name: format!("overlay:{overlay}"),
             source: InputSource::File(root.join(overlay)),
+        });
+    }
+    if siblings.obscpio.is_some() {
+        inputs.push(Input {
+            name: "overlay:debian.obscpio".into(),
+            source: InputSource::File(root.join("debian.obscpio")),
         });
     }
     for entry in &siblings.origtar {
@@ -4541,6 +4626,7 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
         siblings.overlays,
         siblings.origtar,
         baselibs,
+        siblings.obscpio.map(|judged| judged.entries),
     ))
 }
 
@@ -4686,9 +4772,10 @@ fn linked_sources_step(
     ))
 }
 
-/// The `debian.obscpio` overlay step for the `.dsc` form:
-/// unpack the staged archive over the extracted tree, as
-/// stock unpacks it before recipe preparation, so its
+/// The `debian.obscpio` overlay step: unpack the staged
+/// archive over the extracted tree (`.dsc` form) or the
+/// staged source root (control form), as stock unpacks it
+/// before recipe preparation, so its
 /// `debian/` contents replace the debian-in-archive copies
 /// file by file and create the ones the base lacks. The
 /// listing was judged at declaration; the step still guards
@@ -4713,8 +4800,8 @@ fn linked_sources_step(
 /// name-byte bound keeps the token argv far under ARG_MAX
 /// however deep or numerous the entries run.
 fn obscpio_step(
-    request: &BuildRequest,
     entries: &[ObscpioEntry],
+    archive_dir: &Path,
     extracted: &Path,
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; umask 0022; \
@@ -4762,7 +4849,7 @@ fn obscpio_step(
         --preserve-modification-time --no-absolute-filenames --quiet \
         < \"$archive\" || fail 'cpio extraction failed'; \
         walk verify \"$@\"";
-    let archive_path = staged_recipe_dir(request).join("debian.obscpio");
+    let archive_path = archive_dir.join("debian.obscpio");
     let mut args = vec![
         StepText::literal("-c"),
         StepText::literal(SCRIPT),
@@ -5406,13 +5493,13 @@ fn provider_sbuild_plan(
     let (declaration, stamp, build_script, overlays, obscpio, transform, origtar, baselibs) =
         match form {
             RecipeForm::Control => {
-                let (declaration, overlays, origtar, baselibs) = declare_control(request)?;
+                let (declaration, overlays, origtar, baselibs, obscpio) = declare_control(request)?;
                 (
                     declaration,
                     None,
                     false,
                     overlays,
-                    false,
+                    obscpio.is_some(),
                     false,
                     origtar,
                     baselibs,
@@ -5635,7 +5722,11 @@ impl RecipeBackend for DebBackend {
             let mut shapes: Vec<String> = Vec::new();
             match recipe_form(request)? {
                 RecipeForm::Control => {
-                    let (_declaration, _overlays, _origtar, baselibs) = declare_control(request)?;
+                    let (_declaration, _overlays, _origtar, baselibs, obscpio) =
+                        declare_control(request)?;
+                    if obscpio.is_some() {
+                        shapes.push("debian.obscpio overlay".into());
+                    }
                     if !baselibs.is_empty() {
                         shapes.push("baselibs generation".into());
                     }
@@ -5677,7 +5768,7 @@ impl RecipeBackend for DebBackend {
         super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
             RecipeForm::Control => {
-                declare_control(request).map(|(declaration, _, _, _)| declaration)
+                declare_control(request).map(|(declaration, _, _, _, _)| declaration)
             }
             RecipeForm::Dsc => declare_dsc(request).map(|declared| declared.declaration),
         }?;
@@ -5809,14 +5900,14 @@ impl RecipeBackend for DebBackend {
             source_files,
         ) = match form {
             RecipeForm::Control => {
-                let (declaration, overlays, origtar, baselibs) = declare_control(request)?;
+                let (declaration, overlays, origtar, baselibs, obscpio) = declare_control(request)?;
                 (
                     declaration,
                     None,
                     false,
                     false,
                     overlays,
-                    None,
+                    obscpio,
                     None,
                     origtar,
                     baselibs,
@@ -6018,6 +6109,14 @@ impl RecipeBackend for DebBackend {
                 let source_dir = staged_control_dir(request)?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
                 let mut steps = Vec::new();
+                if let Some(entries) = &obscpio {
+                    // Stock unpacks the archive over the
+                    // source root before recipe preparation:
+                    // before the origtar export and the
+                    // overlay move, so the overlay still wins
+                    // over the merged tree.
+                    steps.push(obscpio_step(entries, &source_dir, &source_dir)?);
+                }
                 if !origtar.is_empty() {
                     steps.push(origtar_step(&origtar, &source_dir)?);
                 }
@@ -6131,7 +6230,11 @@ impl RecipeBackend for DebBackend {
                     // preparation. A template carries its
                     // obscpio inside the transform instead, so
                     // this is the stock form only.
-                    steps.push(obscpio_step(request, entries, &extracted)?);
+                    steps.push(obscpio_step(
+                        entries,
+                        &staged_recipe_dir(request),
+                        &extracted,
+                    )?);
                 }
                 if let Some(stamp) = &stamp {
                     steps.push(stamp_step(stamp, &extracted)?);
@@ -9926,7 +10029,7 @@ mod tests {
         assert_eq!(steps[1].command.program(), "/bin/sh");
         let _ = std::fs::remove_dir_all(dir);
 
-        for sibling in ["debian.obscpio", "debian.tar.xz", "debian.rules"] {
+        for sibling in ["debian.tar.xz", "debian.rules"] {
             let (dir, request) =
                 fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
             std::fs::write(dir.join(sibling), "opaque").unwrap();
@@ -9944,6 +10047,152 @@ mod tests {
         std::fs::create_dir(dir.join("debian.control")).unwrap();
         assert!(DebBackend::new().declare(&request).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn control_obscpio_overlay_modelled() {
+        // Stock unpacks a sibling `debian.obscpio` over the
+        // source root before recipe preparation, so in the
+        // control form its `debian/` entries merge over the
+        // staged tree file by file (creating the tree where
+        // none is staged) and the `debian.control` overlay
+        // then moves over the merged copy. Declaration reads
+        // the control that order leaves, the archive is a
+        // declared input, and the plan unpacks it before the
+        // overlay move and the build. The claimed tuple
+        // still refuses the shape until a dual-run covers
+        // it, and provider-owns-root refuses it as sbuild
+        // honours no overlay.
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
+        let obscpio_control = "Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n\nPackage: hello-data\nArchitecture: all\n";
+        let bytes = obscpio_bytes(&[
+            ("debian", 0o040755, 2, b""),
+            ("debian/control", 0o100644, 1, obscpio_control.as_bytes()),
+            ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
+            ("debian/changelog", 0o100644, 1, b"hello (1.0) trixie\n"),
+        ]);
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.obscpio"), &bytes).unwrap();
+        let backend = DebBackend::new();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 2);
+        assert!(
+            declaration
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "cmake")
+        );
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(input_names, ["recipe", "overlay:debian.obscpio"]);
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<_> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "deb-obscpio-overlay",
+                "dpkg-buildpackage",
+                "deb-build-date-pin",
+                "lintian"
+            ]
+        );
+        assert_eq!(
+            plan.build_steps()[0].effective_workdir().as_str(),
+            "/usr/src/packages/SOURCES"
+        );
+        let args = plan.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(
+            args.contains(&"/buildroot/usr/src/packages/SOURCES/debian.obscpio".to_owned()),
+            "{args:?}"
+        );
+        // The claimed tuple refuses the shape by name; the
+        // unclaimed tuple stays plannable.
+        let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
+            buildcrab_core::contract::DistroConfig::new("debian")
+                .unwrap()
+                .with_release("13")
+                .unwrap(),
+        );
+        let error = backend.validate_init(&claimed).unwrap_err();
+        assert!(
+            error.to_string().contains("debian.obscpio")
+                && error.to_string().contains("not claimed"),
+            "{error}"
+        );
+        assert!(backend.validate_init(&request).is_ok());
+        // Provider-owns-root refuses it.
+        let error = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("debian.obscpio"), "{error}");
+        assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        // The debian.control overlay moves over the merged
+        // tree, so it wins over the obscpio control.
+        std::fs::write(
+            dir.join("debian.control"),
+            "Source: hello\n\nPackage: hello-overlay\nArchitecture: amd64\nDescription: hi\n",
+        )
+        .unwrap();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 1);
+        assert_eq!(declaration.outputs[0].name, "hello-overlay");
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<_> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(ids[0], "deb-obscpio-overlay");
+        assert_eq!(ids[1], "deb-overlay");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Without a staged tree, the obscpio creates it:
+        // the debian.control recipe beside the archive is
+        // the scmsync spelling of the control form.
+        let (dir, request) = fixture(control);
+        std::fs::remove_dir_all(dir.join("debian")).unwrap();
+        std::fs::write(dir.join("debian.control"), control).unwrap();
+        std::fs::write(dir.join("debian.obscpio"), &bytes).unwrap();
+        let request = request.with_recipe("debian.control").unwrap();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 1);
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].id, "deb-obscpio-overlay");
+        assert_eq!(plan.build_steps()[1].id, "deb-overlay");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An archive that is not a cpio refuses naming it,
+        // and an obscpio control that is not UTF-8 refuses
+        // instead of declaring from the staged copy stock
+        // would not build.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.obscpio"), "opaque").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("debian.obscpio"), "{error}");
+        std::fs::write(
+            dir.join("debian.obscpio"),
+            obscpio_bytes(&[("debian/control", 0o100644, 1, b"\xff\xfe")]),
+        )
+        .unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("debian.obscpio"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

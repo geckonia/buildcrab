@@ -249,8 +249,35 @@ Target supported set (not yet supported):
   none for the non-container types modelled here.
   A container type (docker/oci) refuses an SBOM request
   by name: stock generates theirs from the saved
-  container archive, which the modelled plan does not
-  name. Unclaimed
+  container archive in the container postprocess,
+  which the modelled postprocess does not generate
+  (#234). Container postprocess is modelled for the
+  docker/oci types in stock
+  `postprocess_kiwi_containers` shape: a step after
+  kiwi-ng uncompresses each bundle container archive
+  (`.docker.tar.xz`/`.oci.tar.xz` to `.docker.tar`/
+  `.oci.tar`, regenerating the `.sha256` beside the
+  uncompressed name when the compressed sidecar
+  exists, removing the compressed pair) and writes
+  `<stem>.docker.containerinfo`/
+  `<stem>.oci.containerinfo` in stock
+  `Build::Kiwi::showcontainerinfo` shape (image name,
+  first-preferences version, scheduler release,
+  `OBS-Milestone`/`OBS-Imagerepo` comment fields,
+  disturl/buildtime stamps, archive file name; tags
+  ride only from containerconfig and the profile
+  append only from profiles, both refused, and an
+  `OBS-Profiles` comment on a container type refuses
+  by name), before the summaries introspection pairs
+  the uncompressed archive. Deliberate divergences,
+  stock fail-open: stock silently removes an
+  empty/failed containerinfo and succeeds, and
+  succeeds with no container archive at all; the
+  modelled step fails closed on a missing, empty,
+  duplicated, or unmodelled-name archive, a
+  pre-existing containerinfo, and any
+  uncompress/sha256/containerinfo write failure.
+  Unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one

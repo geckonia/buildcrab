@@ -8,7 +8,9 @@
 # can never disagree on whether a recording is a build.
 # Mirrors obs.rs parse(): --flag=value and -flag forms,
 # value flags consume the next token unless it starts with
-# -, recipes are positionals, a lifecycle verb beside a
+# - (except --kiwi-parameter, whose value is one kiwi-ng
+# parameter taken verbatim, dash-prefixed included),
+# recipes are positionals, a lifecycle verb beside a
 # recipe or any build flag is contradictory (bad), inert
 # VM plumbing stays lifecycle.
 #
@@ -91,6 +93,23 @@ engine_grammar_parse() {
             vm-disk-clean|vmdisk-clean|vm-use-mkfs-copyin|vm-watchdog)
                 [ "$has_inline" -eq 1 ] && EG_BAD=1
                 continue
+                ;;
+            kiwi-parameter)
+                # The value is one kiwi-ng parameter and
+                # most spellings start with - (--ignore-repos,
+                # --add-repo, ...), so obs.rs takes the next
+                # token verbatim for this flag alone; a
+                # missing or empty value is bad. Falls
+                # through to the build-flag arm below, so a
+                # lifecycle verb beside it is contradictory.
+                if [ "$has_inline" -eq 0 ]; then
+                    if [ "$i" -lt "$n" ] && [ -n "${args[$i]}" ]; then
+                        value="${args[$i]}"
+                        i=$((i + 1))
+                    else
+                        EG_BAD=1
+                    fi
+                fi
                 ;;
             sysrq|root|rpmlist|dist|configdir|arch|hostarch|host-arch|\
             logfile|uid|release|buildflavor|build-flavor|obs-multibuild|obsmultibuild|obs-package|\

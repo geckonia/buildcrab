@@ -4483,6 +4483,44 @@ classify_argv "$tmp/argv-pkgccache" \
     || fail_test "classify_argv refused a pkg-ccache argv"
 [ "$CLASS" = "build" ] && [ "$RECIPE" = "demo.spec" ] \
     || fail_test "classify_argv pkg-ccache: CLASS=$CLASS RECIPE=$RECIPE"
+# --kiwi-parameter mirrors obs.rs: the separate value is
+# taken verbatim, dash-prefixed kiwi parameters included
+# (--ignore-repos is the value, never a flag or recipe),
+# and the inline spelling classifies the same. A missing
+# or empty value and a lifecycle verb beside it are bad.
+printf '%s\n' --root /root --kiwi-parameter --ignore-repos \
+    --kiwi-parameter --add-repo \
+    --kiwi-parameter dir:///./repos/proj/repo image.kiwi \
+    > "$tmp/argv-kiwi-parameter"
+classify_argv "$tmp/argv-kiwi-parameter" \
+    || fail_test "classify_argv refused a kiwi-parameter argv"
+[ "$CLASS" = build ] && [ "$RECIPE" = image.kiwi ] \
+    || fail_test "classify_argv kiwi-parameter: CLASS=$CLASS RECIPE=$RECIPE"
+printf '%s\n' --root /root --kiwi-parameter=--ignore-repos \
+    --kiwi-parameter=--add-repo image.kiwi \
+    > "$tmp/argv-kiwi-parameter-inline"
+classify_argv "$tmp/argv-kiwi-parameter-inline" \
+    || fail_test "classify_argv refused an inline kiwi-parameter argv"
+[ "$CLASS" = build ] && [ "$RECIPE" = image.kiwi ] \
+    || fail_test "classify_argv kiwi-parameter inline: CLASS=$CLASS RECIPE=$RECIPE"
+printf '%s\n' --root /root image.kiwi --kiwi-parameter \
+    > "$tmp/argv-kiwi-parameter-missing"
+classify_argv "$tmp/argv-kiwi-parameter-missing" \
+    || fail_test "classify_argv refused a missing-value kiwi-parameter argv"
+[ "$CLASS" = bad ] \
+    || fail_test "classify_argv kiwi-parameter missing value: CLASS=$CLASS, want bad"
+printf '%s\n' --root /root --kiwi-parameter= image.kiwi \
+    > "$tmp/argv-kiwi-parameter-empty"
+classify_argv "$tmp/argv-kiwi-parameter-empty" \
+    || fail_test "classify_argv refused an empty kiwi-parameter argv"
+[ "$CLASS" = bad ] \
+    || fail_test "classify_argv kiwi-parameter empty value: CLASS=$CLASS, want bad"
+printf '%s\n' --root /root --wipe --kiwi-parameter --ignore-repos \
+    > "$tmp/argv-kiwi-parameter-lifecycle"
+classify_argv "$tmp/argv-kiwi-parameter-lifecycle" \
+    || fail_test "classify_argv refused a lifecycle kiwi-parameter argv"
+[ "$CLASS" = bad ] \
+    || fail_test "classify_argv kiwi-parameter lifecycle: CLASS=$CLASS, want bad"
 printf '%s\n' --kill > "$tmp/argv-lifecycle"
 classify_argv "$tmp/argv-lifecycle" \
     || fail_test "classify_argv refused a lifecycle argv"
@@ -4701,6 +4739,9 @@ parity_vectors=(
     "--root /r --ccache --ccache-type=sccache demo.spec"
     "--root /r --ccache-type=banana demo.spec"
     "--root /r --ccache-type sccache demo.spec"
+    "--root /r --kiwi-parameter --ignore-repos image.kiwi"
+    "--root /r --kiwi-parameter=--ignore-repos image.kiwi"
+    "--root /r --wipe --kiwi-parameter --ignore-repos"
 )
 for vector in "${parity_vectors[@]}"; do
     # shellcheck disable=SC2086 # vector is a word list by design

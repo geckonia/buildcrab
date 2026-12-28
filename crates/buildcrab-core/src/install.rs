@@ -80,10 +80,15 @@ pub struct Step {
     /// initdb/install transactions, arch's pacman install,
     /// deb's dpkg --root install/configure transactions,
     /// rpm's --root transactions; the stock obs-build
-    /// shape). The container executor adds CAP_SYS_CHROOT
-    /// for that root invocation alone -- every other step
-    /// keeps cap-drop=ALL; other executors' caller owns the
-    /// equivalent privilege. Undeclared steps never get it.
+    /// shape; docker's packages introspection chroots
+    /// into the image rootfs inside its nested user
+    /// namespace as the build user). The container
+    /// executor adds CAP_SYS_CHROOT for that invocation
+    /// alone -- every other step keeps cap-drop=ALL;
+    /// other executors' caller owns the equivalent
+    /// privilege. A build-user step declaring it
+    /// without `nested_userns` refuses there.
+    /// Undeclared steps never get it.
     pub sys_chroot: bool,
     /// The step runs even after an earlier step failed without
     /// `allow_failure` (wrapup semantics: stock obs-build still

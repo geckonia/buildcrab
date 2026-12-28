@@ -1905,12 +1905,15 @@ pub struct ContainerSpec {
     /// both. Docker cannot scope the unmask to /proc, so a
     /// nested step on docker refuses.
     pub nested_userns: bool,
-    /// The step chroots into the prepared root. Adds
-    /// CAP_SYS_CHROOT to this root invocation alone; every
+    /// The step chroots into the prepared root (or, for
+    /// a build-user step declaring `nested_userns`, into
+    /// a subtree inside its own user namespace). Adds
+    /// CAP_SYS_CHROOT to this invocation alone; every
     /// other invocation keeps cap-drop=ALL unamended. A
-    /// non-root spec declaring it refuses: the capability
-    /// is meaningless unprivileged and must not be granted
-    /// silently.
+    /// non-root spec declaring it without
+    /// `nested_userns` refuses: the capability is
+    /// meaningless unprivileged outside a nested
+    /// namespace and must not be granted silently.
     pub sys_chroot: bool,
     /// Image-declared `VOLUME` paths are unbounded writable
     /// scratch outside the prepared root. Podman ignores
@@ -2547,13 +2550,26 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         "--security-opt=no-new-privileges".to_owned(),
     ];
     if spec.sys_chroot {
-        if spec.run_as != RunAs::Root {
+        if spec.run_as != RunAs::Root && !spec.nested_userns {
             return Err(RunnerError::Unsupported(
-                "sys_chroot requires a root invocation; CAP_SYS_CHROOT \
-                 is not granted to build-user steps"
+                "sys_chroot requires a root invocation or a nested \
+                 user namespace; CAP_SYS_CHROOT is not granted to \
+                 plain build-user steps"
                     .to_owned(),
             ));
         }
+        // Root steps chroot directly. A build-user step
+        // declaring nested_userns chroots inside its own
+        // user namespace (docker packages
+        // introspection): cap-drop=ALL's seccomp profile
+        // still gates the chroot syscall there, so
+        // SYS_CHROOT must ride this invocation. Podman
+        // grants it ambient/effective to the build user
+        // (probed CapEff=0x40000, plain chroot also
+        // succeeds), so the judgement is a scoped chroot
+        // capability in this disposable
+        // no-new-privileges, network-none invocation,
+        // declared on the step, never a default.
         args.push("--cap-add=SYS_CHROOT".to_owned());
     }
     if spec.engine == ContainerEngine::Podman {
@@ -4132,6 +4148,13 @@ mod tests {
                 .args
                 .contains(&"--security-opt=unmask=/proc/*".to_owned())
         );
+        // Nested alone never grants the chroot capability:
+        // only a sys_chroot declaration adds it.
+        assert!(
+            !invocation.args.iter().any(|arg| arg.contains("SYS_CHROOT")),
+            "{:?}",
+            invocation.args
+        );
         for forbidden in ["unmask=ALL", "systempaths=unconfined", "/sys"] {
             assert!(
                 !invocation.args.iter().any(|arg| arg.contains(forbidden)),
@@ -4168,6 +4191,40 @@ mod tests {
                 .args
                 .iter()
                 .any(|arg| arg.contains("SYS_CHROOT"))
+        );
+    }
+
+    #[test]
+    fn sys_chroot_nested_build_user_adds_capability() {
+        // Docker packages introspection: build-user step
+        // chrooting inside its nested user namespace.
+        // cap-drop=ALL's seccomp profile gates the chroot
+        // syscall even there, so SYS_CHROOT rides this
+        // invocation alone (podman grants it
+        // ambient/effective to the build user; scoped to
+        // this disposable invocation by declaration).
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser)
+        .with_nested_userns(true)
+        .with_sys_chroot(true);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(invocation.args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(invocation.args.contains(&"--cap-add=SYS_CHROOT".to_owned()));
+        assert!(
+            invocation
+                .args
+                .contains(&"--security-opt=label=disable".to_owned())
+        );
+        assert!(
+            invocation
+                .args
+                .contains(&"--security-opt=unmask=/proc/*".to_owned())
         );
     }
 

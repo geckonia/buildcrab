@@ -1842,6 +1842,138 @@ impl BuildMetadata {
     }
 }
 
+/// Stock SBOM generation inputs: the dist identity and
+/// config directory the stock `generate_sbom` tool reads
+/// its config-driven defaults from (`--dist`/`--configdir`
+/// in `build-recipe-docker`). The dist is a bare config
+/// name resolved under the config directory, or an
+/// absolute buildconfig file path, the two shapes stock
+/// `BUILD_DIST` carries; the config directory is an
+/// absolute path. Both resolve where generation runs:
+/// the docker backend generates in the prepared root, so
+/// the tool and the named config must be present there.
+/// A backend that does not model SBOM generation refuses
+/// the request field naming it, never dropping it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawSbomConfig")]
+pub struct SbomConfig {
+    dist: String,
+    configdir: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSbomConfig {
+    dist: String,
+    configdir: PathBuf,
+}
+
+impl TryFrom<RawSbomConfig> for SbomConfig {
+    type Error = ContractError;
+
+    fn try_from(raw: RawSbomConfig) -> Result<Self, ContractError> {
+        SbomConfig::new(raw.dist, raw.configdir)
+    }
+}
+
+/// One absolute POSIX path judged textually, so the
+/// in-root spelling validates the same on every host:
+/// absolute, normal segments only, no control, no
+/// trailing slash, never the filesystem root itself.
+fn validate_sbom_absolute_path(field: &'static str, text: &str) -> Result<(), ContractError> {
+    let valid = text.len() > 1
+        && text.len() <= 512
+        && text.starts_with('/')
+        && !text.ends_with('/')
+        && !text.contains('\\')
+        && text
+            .split('/')
+            .skip(1)
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && !text.chars().any(|c| c.is_control());
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be an absolute path with normal segments only",
+        })
+    }
+}
+
+impl SbomConfig {
+    /// SBOM generation inputs from a dist identity (bare
+    /// config name or absolute buildconfig path) and the
+    /// absolute config directory bare names resolve under.
+    pub fn new(
+        dist: impl Into<String>,
+        configdir: impl Into<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        // Stock accepts a trailing slash on the dist
+        // path and config directory; normalize it away
+        // (the root itself still refuses below).
+        let dist = dist.into();
+        let dist = if dist.starts_with('/') {
+            dist.trim_end_matches('/').to_owned()
+        } else {
+            dist
+        };
+        if dist.starts_with('/') {
+            validate_sbom_absolute_path("sbom.dist", &dist)?;
+        } else {
+            // A bare config name: one component of name
+            // characters, never a separator, `.`/`..`, a
+            // leading dash (an option shape), or a colon
+            // (a distro id, which names no config file and
+            // would fall back to the stock default config).
+            let valid = !dist.is_empty()
+                && dist.len() <= 128
+                && dist != "."
+                && dist != ".."
+                && !dist.contains("..")
+                && dist
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && dist
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+            if !valid {
+                return Err(ContractError::InvalidField {
+                    field: "sbom.dist",
+                    reason: "must be a bare config name or an absolute buildconfig path",
+                });
+            }
+        }
+        let configdir = configdir.into();
+        let Some(text) = configdir.to_str() else {
+            return Err(ContractError::InvalidPath {
+                field: "sbom.configdir",
+                path: configdir,
+                reason: "must be valid UTF-8",
+            });
+        };
+        let text = text.trim_end_matches('/');
+        validate_sbom_absolute_path("sbom.configdir", text)?;
+        Ok(SbomConfig {
+            dist,
+            configdir: PathBuf::from(text),
+        })
+    }
+
+    /// Dist identity: bare config name or absolute
+    /// buildconfig path, as stock `--dist` carries it.
+    pub fn dist(&self) -> &str {
+        &self.dist
+    }
+
+    /// Absolute config directory bare dist names resolve
+    /// under, as stock `--configdir` carries it.
+    pub fn configdir(&self) -> &Path {
+        &self.configdir
+    }
+}
+
 /// Render the stock `.buildenv` form: one `BUILD_*` line per
 /// set stamp, in stock order, string values shell-quoted. An
 /// incarnation is recorded only when the caller gave one; a
@@ -3141,6 +3273,11 @@ pub struct BuildRequest {
     /// Caller-side directory collected artifacts are copied to.
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact_dir: Option<PathBuf>,
+    /// Stock SBOM generation inputs (dist identity and
+    /// config directory) for a backend modelling SBOM
+    /// generation; refused by name elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sbom: Option<SbomConfig>,
 }
 
 #[derive(Deserialize)]
@@ -3214,6 +3351,8 @@ struct RawBuildRequest {
     log_path: Option<PathBuf>,
     #[serde(default)]
     artifact_dir: Option<PathBuf>,
+    #[serde(default)]
+    sbom: Option<SbomConfig>,
 }
 
 impl TryFrom<RawBuildRequest> for BuildRequest {
@@ -3284,6 +3423,7 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
         if let Some(artifact_dir) = raw.artifact_dir {
             request = request.with_artifact_dir(artifact_dir)?;
         }
+        request.sbom = raw.sbom;
         Ok(request)
     }
 }
@@ -3353,6 +3493,7 @@ impl BuildRequest {
             preinstall_image: None,
             log_path: None,
             artifact_dir: None,
+            sbom: None,
         })
     }
 
@@ -3653,6 +3794,12 @@ impl BuildRequest {
         Ok(self)
     }
 
+    /// Set the stock SBOM generation inputs.
+    pub fn with_sbom(mut self, sbom: SbomConfig) -> Self {
+        self.sbom = Some(sbom);
+        self
+    }
+
     /// Serialized contract version.
     pub fn contract_version(&self) -> u32 {
         self.contract_version
@@ -3836,6 +3983,11 @@ impl BuildRequest {
     /// Caller-side artifact directory, when declared.
     pub fn artifact_dir(&self) -> Option<&Path> {
         self.artifact_dir.as_deref()
+    }
+
+    /// Stock SBOM generation inputs, when declared.
+    pub fn sbom(&self) -> Option<&SbomConfig> {
+        self.sbom.as_ref()
     }
 }
 
@@ -7596,6 +7748,81 @@ mod tests {
         assert!(record(vec!["demo:extra:more".into()]).is_err());
         assert!(record(vec!["demo:".into()]).is_err());
         assert!(record(vec![":extra".into()]).is_err());
+    }
+
+    #[test]
+    fn sbom_config_judges_dist_and_configdir_shapes() {
+        // Stock --dist is a bare config name resolved
+        // under --configdir, or an absolute buildconfig
+        // file path (BUILD_DIST); --configdir is an
+        // absolute directory. Every other shape refuses
+        // instead of reaching generate_sbom guessed.
+        let bare = SbomConfig::new("tumbleweed", "/usr/lib/build/configs").unwrap();
+        assert_eq!(bare.dist(), "tumbleweed");
+        assert_eq!(bare.configdir(), Path::new("/usr/lib/build/configs"));
+        assert!(SbomConfig::new("leap-16.0", "/usr/lib/build/configs").is_ok());
+        // Stock accepts a trailing slash; it normalizes.
+        let slashed = SbomConfig::new(
+            "/etc/build/configs/tumbleweed.conf/",
+            "/usr/lib/build/configs/",
+        )
+        .unwrap();
+        assert_eq!(slashed.dist(), "/etc/build/configs/tumbleweed.conf");
+        assert_eq!(slashed.configdir(), Path::new("/usr/lib/build/configs"));
+        assert!(
+            SbomConfig::new(
+                "/etc/build/configs/tumbleweed.conf",
+                "/usr/lib/build/configs"
+            )
+            .is_ok()
+        );
+        for dist in [
+            "",
+            ".",
+            "..",
+            ".build",
+            "-tumbleweed",
+            "openSUSE:Factory",
+            "configs/tumbleweed.conf",
+            "../tumbleweed",
+            "tumble weed",
+            "tumbleweed\n",
+            "/",
+            "/usr/../etc/tumbleweed.conf",
+        ] {
+            assert!(
+                SbomConfig::new(dist, "/usr/lib/build/configs").is_err(),
+                "dist {dist:?} must refuse"
+            );
+        }
+        for configdir in [
+            "",
+            "configs",
+            ".",
+            "/",
+            "/usr/../etc",
+            "/usr/lib/build\nconfigs",
+        ] {
+            assert!(
+                SbomConfig::new("tumbleweed", configdir).is_err(),
+                "configdir {configdir:?} must refuse"
+            );
+        }
+        // The request field round-trips and defaults absent.
+        assert_eq!(request().sbom(), None);
+        let request = request().with_sbom(bare.clone());
+        assert_eq!(request.sbom(), Some(&bare));
+        let json = serde_json::to_string(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["sbom"]["dist"], "tumbleweed");
+        assert_eq!(
+            serde_json::from_str::<BuildRequest>(&json).unwrap(),
+            request
+        );
+        // A malformed shape on the wire refuses the same way.
+        let mut value = value;
+        value["sbom"]["configdir"] = serde_json::json!("relative/configs");
+        assert!(serde_json::from_value::<BuildRequest>(value).is_err());
     }
 
     #[test]

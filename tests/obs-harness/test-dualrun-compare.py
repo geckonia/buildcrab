@@ -4592,6 +4592,42 @@ assert compare_mod.normalized_meta(
     _other_script, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
 ) != compare_mod.normalized_meta(
     _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# Carried file language and postun placement canonicalize
+# for a generated baselibs package: stock drops FILELANGS
+# and misplaces postun onto the preun list, the engine
+# carries both exactly. A non-generated package keeps
+# both verbatim.
+_stock_lang_postun = (
+    "FILELANG\t/usr/lib/libdemo.so\t\n"
+    "SCRIPTS\n"
+    "preuninstall scriptlet (using /bin/sh):\n"
+    "echo preun-marker\n"
+    "echo postun-marker\n"
+    "TRIGGERS\nFILETRIGGERS\n"
+)
+_engine_lang_postun = (
+    "FILELANG\t/usr/lib/libdemo.so\tde\n"
+    "SCRIPTS\n"
+    "preuninstall scriptlet (using /bin/sh):\n"
+    "echo preun-marker\n"
+    "postuninstall scriptlet (using /bin/sh):\n"
+    "echo postun-marker\n"
+    "TRIGGERS\nFILETRIGGERS\n"
+)
+assert compare_mod.normalized_meta(
+    _stock_lang_postun, "demo-32bit-1-1.x86_64.rpm", "demo",
+) == compare_mod.normalized_meta(
+    _engine_lang_postun, "demo-32bit-1-1.x86_64.rpm", "demo")
+assert compare_mod.normalized_meta(
+    _stock_lang_postun, "demo-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _engine_lang_postun, "demo-1-1.x86_64.rpm", "demo")
+# A different postun body still diffs.
+assert compare_mod.normalized_meta(
+    _stock_lang_postun, "demo-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_meta(
+    _engine_lang_postun.replace("postun-marker", "other-marker"),
+    "demo-32bit-1-1.x86_64.rpm", "demo")
 # The exact-EVR form is bound to the package's own EPOCH
 # head field: a wrong epoch, or an epochless EVR under a
 # present epoch, is wrong metadata and still diffs; under

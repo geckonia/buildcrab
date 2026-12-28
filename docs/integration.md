@@ -64,13 +64,17 @@ One engine, two caller surfaces:
   payload as stock's global filter carries it (`.so`,
   `.so.*`, `.o`, `.a`, `.la`, `.pc` under any
   lib/lib64/libilp32 directory, minus the target type's
-  exclusion) at the same paths, `*bin*-config` scripts
-  relocated to `/usr/lib/baselibs-<targettype>/bin`
-  (kde-config and ghosts excluded, a relocated-name collision
-  refusing instead of stock's silent overwrite), parent
-  directories `%dir` 0755 root except filesystem-owned
-  ones (without a filesystem package, parents stay owned
-  where stock refuses to generate at all), a `%ghost`
+  exclusion) at the same paths (under the `prefix` when
+  one is set, with local `baselib`/`config` filter rules
+  adding, removing, moving, and symlinking payload in
+  stock phase order), `*bin*-config` scripts relocated to
+  the configdir (`/usr/lib/baselibs-<targettype>/bin` by
+  default; kde-config and ghosts excluded, a
+  generated-path collision refusing instead of stock's
+  silent overwrite), parent directories `%dir` 0755 root
+  except filesystem-owned ones and the prefix with its
+  ancestors (without a filesystem package, parents stay
+  owned where stock refuses to generate at all), a `%ghost`
   symlink kept as a ghost symlink with its recorded
   target, carried payload keeping its file-flag and
   verify metadata exactly (`%config` variants, `%doc`,
@@ -132,29 +136,32 @@ One engine, two caller surfaces:
   accumulated list), scriptlet directives
   (`pre`/`post`/`preun`/`postun`, quoted, merged with the
   ldconfig pair), and `autoreqprov` in the package's
-  section shape the generated package as stock shapes it,
-  with `<name>`/`<targettype>`/`<targetarch>` substituted
-  at planning and `<version>`/`<release>`/`<evr>` from
-  the built package; `suggests` carries where stock
-  collects it and never prints it, and `postun` lands in
-  `%postun` where stock pushes it onto the preun list,
-  both deliberate divergences from silent drops recorded
-  here; a dependency, scriptlet, or `autoreqprov`
-  directive before any package section likewise carries
-  to every generated package where stock resets package
-  matching after the global config and silently drops a
-  local pre-section directive, a third deliberate
-  divergence recorded here. Placement directives
-  (`prefix`/`extension`/`configdir`/`legacyversion`)
-  refuse whenever their own prefixes match the
-  generation target, in whatever section they sit, as
-  stock sets them unconditionally; `targetname` and
-  filter rules keep their section scoping. A directive
-  in a regex section, a
-  `<prefix>`/`<extension>`/`<configdir>`/`<match1>`
-  substitution, and a program-form `post`/`postun` that
-  cannot combine with the ldconfig pair refuse naming
-  the line. Explicit source-package
+  section shape the generated package as stock shapes it
+  after the global config, as do filter rules in the
+  section and the
+  placement directives `prefix`/`extension`/`configdir`/
+  `legacyversion` wherever they sit and `targetname`
+  before any section or in the matching section, with
+  `<name>`/`<targettype>`/`<targetarch>` and the
+  placement placeholders substituted at planning in file
+  order and `<version>`/`<release>`/`<evr>` from the
+  built package; a legacy version stamps the release
+  from the source build time under UTC where stock's
+  localtime rendering shifts it east of UTC. `suggests`
+  carries where stock collects it and never prints it,
+  and `postun` lands in `%postun` where stock pushes it
+  onto the preun list, and a dependency, scriptlet, or
+  `autoreqprov` directive before any package section
+  carries to every generated package where stock resets
+  package matching after the global config and silently
+  drops it, deliberate divergences from silent drops
+  recorded here and by the comparator, like the carried
+  file language. A shaping line in a
+  regex section that could apply, a `<match1>`
+  substitution after a regex section, a filter regex
+  outside the fail-closed bound, and a program-form
+  `post`/`postun` that cannot combine with the ldconfig
+  pair refuse naming the line. Explicit source-package
   Requires/Obsoletes/Conflicts/Recommends and triggers
   are not carried, and a named package with no library
   or relocated-config payload fails the generation step.
@@ -162,8 +169,8 @@ One engine, two caller surfaces:
   matching several targets, debuginfo/debugsource
   variants or debuginfo generation, noarch or conditional
   architectures or subpackages, other target types,
-  generated-name collisions, and filter rules or
-  placement directives) refuses
+  generated-name collisions, and shaping lines outside
+  the modelled bound) refuses
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability. Baselibs targets are not
   claimed: the factory-i586 variant is the baselibs

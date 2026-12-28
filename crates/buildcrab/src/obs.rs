@@ -11026,8 +11026,8 @@ Source: demo
     #[test]
     fn baselibs_internal_unmodelled_naming_refuses_before_adoption() {
         // A baselibs.conf naming the built package with a
-        // generation-shaping directive is outside the modelled
-        // generation core, so init refuses naming it and
+        // generation-shaping directive outside the modelled
+        // bound refuses at init naming it and
         // --clean deletes nothing. Modelled naming is covered
         // by the generation plan tests in the rpm backend.
         let dir = tempfile::tempdir().unwrap();
@@ -11037,7 +11037,7 @@ Source: demo
         let recipe = write_recipe(dir.path());
         fs::write(
             recipe.with_file_name("baselibs.conf"),
-            "package demo\nextension 32\n",
+            "targettype 32bit package demo\nprefix relative/path\n",
         )
         .unwrap();
         let code = run_args(

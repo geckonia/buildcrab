@@ -1188,6 +1188,13 @@ impl RpmBackend {
                 for scriptlet in &package.scriptlets {
                     args.push(StepText::literal(scriptlet.clone()));
                 }
+                args.push(StepText::literal(package.prefix.clone()));
+                args.push(StepText::literal(package.configdir.clone()));
+                args.push(StepText::literal(package.legacy_version.clone()));
+                args.push(StepText::literal(package.rules.len().to_string()));
+                for rule in &package.rules {
+                    args.push(StepText::literal(rule.clone()));
+                }
             }
             let mut baselibs_step =
                 Step::build("baselibs", BuildCommand::new_typed("/bin/sh", args)?);

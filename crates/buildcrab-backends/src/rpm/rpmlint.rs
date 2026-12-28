@@ -48,6 +48,19 @@ fi
 rpmlint=/opt/testing/bin/rpmlint
 [ -x "$rpmlint" ] || rpmlint=/usr/bin/rpmlint
 mkdir -p "$dir" || exit 1
+# A legacyversion baselibs artifact reaches the step as
+# its dated-release glob pattern; expand pattern
+# arguments in-root, leaving an unmatched pattern literal
+# so rpmlint fails naming it.
+n=$#; i=0
+while [ "$i" -lt "$n" ]; do
+  arg=$1; shift
+  case "$arg" in
+    *'*'*) set -- "$@" $arg ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+  i=$((i + 1))
+done
 linted=
 if [ $# -eq 0 ]; then
   echo 'no binary packages to lint' > "$log" || exit 1
@@ -172,6 +185,35 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn glob_package_arguments_expand_in_root() {
+        // A legacyversion baselibs artifact pattern expands
+        // to the dated-release file present; an unmatched
+        // pattern stays literal for rpmlint to fail naming.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpmlint-glob-{}", std::process::id()));
+        let pattern = dir
+            .join("OTHER/demo-32bit-0.9-*.x86_64.rpm")
+            .to_string_lossy()
+            .into_owned();
+        let run = run_script("glob", Some(0), &[&pattern], "", "", |log| {
+            std::fs::write(
+                log.parent()
+                    .unwrap()
+                    .join("demo-32bit-0.9-202612280506.x86_64.rpm"),
+                "rpm",
+            )
+            .unwrap();
+        });
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let log = run.log.expect("log written");
+        assert!(
+            log.contains("demo-32bit-0.9-202612280506.x86_64.rpm"),
+            "{log}"
+        );
+        assert!(!log.contains('*'), "{log}");
     }
 
     #[test]

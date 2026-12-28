@@ -14,6 +14,10 @@ services:
       - ${OBS_SOURCE_DIR:-./obs}:/obs:z
       - ${HARNESS_DIR:?set HARNESS_DIR to the tests/obs-harness directory}:/harness:z
     privileged: true
+    # Repro hostname perturbation: the container hostname
+    # differs per repro arm while worker-entry holds the
+    # worker id stable, so no stale registration remains.
+    hostname: ${REPRO_HOSTNAME:-buildcrab-worker}
     # flatpak-builder sandboxes module builds with bubblewrap,
     # which needs unprivileged user namespaces inside the
     # build root; the default seccomp/AppArmor profiles deny
@@ -53,6 +57,7 @@ services:
       REPRO_CPU_AFFINITY: ${REPRO_CPU_AFFINITY:-}
       REPRO_BUILD_PATH: ${REPRO_BUILD_PATH:-}
       REPRO_DIR_ORDER: ${REPRO_DIR_ORDER:-}
+      REPRO_HOSTNAME: ${REPRO_HOSTNAME:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

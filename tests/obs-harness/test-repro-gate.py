@@ -76,6 +76,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "cpu_affinity": "0",
             "build_path": "/var/cache/obs/worker/root_1",
             "dir_order": "sorted",
+            "hostname": "repro-baseline",
         }
         if arm == "baseline"
         else {
@@ -89,6 +90,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "cpu_affinity": "0,1",
             "build_path": "/var/cache/obs/worker-perturbed/root_1",
             "dir_order": "reverse",
+            "hostname": "repro-perturbed",
         }
     )
     record = {
@@ -557,4 +559,33 @@ finally:
 if FAILURES:
     print(f"{len(FAILURES)} failures: {FAILURES}")
     sys.exit(1)
+
+def unperturbed_hostname(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["hostname"] = "repro-baseline"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(unperturbed_hostname)
+check(
+    "unperturbed hostname refuses",
+    any("hostname is not perturbed" in p for p in problems),
+    problems,
+)
+
+
+def unmodelled_hostname(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["hostname"] = "Bad_Host!"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(unmodelled_hostname)
+check(
+    "unmodelled hostname refuses",
+    any("hostname is not a modelled" in p for p in problems),
+    problems,
+)
+
+
 print("all repro-gate tests passed")

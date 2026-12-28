@@ -1444,6 +1444,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "kiwi")?;
         let formats = kiwi_sbom_formats(request)?;
         validate_image_init(request, "kiwi")?;
         // The scheduler repository wiring judges whole at
@@ -1507,6 +1508,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "kiwi")?;
         kiwi_repositories(request)?;
         let formats = kiwi_sbom_formats(request)?;
         recipe_inside_sources(request)?;
@@ -1518,6 +1520,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "kiwi")?;
         let request = context.request();
         if context.mode() != ExecutionMode::EngineRoot {
             return Err(unsupported(format!(

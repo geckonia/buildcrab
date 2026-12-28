@@ -126,29 +126,18 @@ pub(crate) fn modulemd_for_request(
     // no sidecar there is no module artifact to declare.
     // A sidecar that does stand there is read through
     // containment below and refuses on escape.
-    let dir = match request.recipe().parent() {
-        Some(parent) if request.recipe().is_absolute() => parent.to_owned(),
-        Some(parent) => request.sources().join(parent),
-        None => request.sources().to_owned(),
-    };
-    let mut chosen: Option<PathBuf> = None;
-    for name in ["_modulemd.yml", "_modulemd.yaml", "_modulemd.pst"] {
-        let candidate = dir.join(name);
-        // Stock `test -s`: a non-empty entry wins by name
-        // order, whatever its type. A directory standing
-        // there is present to stock and fails its reader,
-        // so it is chosen here and refused below instead
-        // of being silently ignored.
-        if candidate
-            .metadata()
-            .is_ok_and(|meta| meta.len() > 0 || meta.is_dir())
-        {
-            chosen = Some(candidate);
-        }
-    }
-    let Some(path) = chosen else {
+    // Stock `test -s` precedence, shared with the
+    // non-rpm backends' refusal so the two cannot drift:
+    // a non-empty entry wins by name order, whatever its
+    // type. A directory standing there is present to
+    // stock and fails its reader, so it is chosen here
+    // and refused below instead of being silently
+    // ignored.
+    let dir = crate::host_recipe_dir(request);
+    let Some(name) = crate::chosen_modulemd_sidecar(&dir) else {
         return Ok(None);
     };
+    let path = dir.join(name);
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

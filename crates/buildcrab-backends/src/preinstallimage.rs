@@ -788,6 +788,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "preinstallimage")?;
         validate_image_init(request, "preinstallimage")?;
         if request.variant().is_some() {
             return Err(unsupported(
@@ -798,6 +799,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "preinstallimage")?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;
         let recipe = parse_preinstallimage(&read_recipe(request)?)?;
@@ -805,6 +807,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "preinstallimage")?;
         let request = context.request();
         if context.mode() != ExecutionMode::EngineRoot {
             return Err(unsupported(format!(

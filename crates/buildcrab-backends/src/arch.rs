@@ -9986,6 +9986,7 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "arch")?;
         // `release` is advertised as supported, so a stamp
         // shape the plan cannot apply refuses at init, before
         // a root is touched, not after staging.
@@ -10010,6 +10011,7 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "arch")?;
         self.declaration(request)
             .map(|(declaration, _, _)| declaration)
     }
@@ -10069,6 +10071,7 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "arch")?;
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
             return provider_makechrootpkg_plan(self, request);

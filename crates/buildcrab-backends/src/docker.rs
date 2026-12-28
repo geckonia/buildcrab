@@ -1608,6 +1608,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "docker")?;
         validate_image_init(request, "docker")?;
         let flags = docker_buildflags(request)?;
         platform(request.arch())?;
@@ -1668,6 +1669,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "docker")?;
         let flags = docker_buildflags(request)?;
         docker_timestamp(request)?;
         container_formats(request)?;
@@ -1689,6 +1691,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "docker")?;
         let request = context.request();
         if context.mode() != ExecutionMode::EngineRoot {
             return Err(unsupported(format!(

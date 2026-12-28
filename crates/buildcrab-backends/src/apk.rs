@@ -151,6 +151,7 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "apk")?;
         // `checks` is advertised as supported, so the one
         // value that cannot be honoured refuses at init, before
         // an adapter touches the build root: `--clean
@@ -180,6 +181,7 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "apk")?;
         validate_recipe_name(request, "APKBUILD")?;
         recipe_inside_sources(request)?;
         Err(BackendError::Unsupported(
@@ -191,6 +193,7 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "apk")?;
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
             return provider_rootbld_plan(self, request);

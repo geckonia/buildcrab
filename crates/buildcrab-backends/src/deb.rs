@@ -373,6 +373,26 @@ fn overlay_recipe(request: &BuildRequest) -> bool {
     validate_recipe_name(request, "debian.control").is_ok()
 }
 
+/// Refuse a modulemd sidecar at the deb source root:
+/// stock stamps `OTHER/_modulemd.yaml` beside any recipe
+/// and the deb backend does not model the module
+/// artifact. The sidecar sits at the source root -- the
+/// grandparent of `debian/control`, the parent of the
+/// `debian.control` overlay and `.dsc` forms -- never
+/// inside `debian/`, whose `_modulemd.yaml` is tree
+/// content, not the stock sidecar. Lexical only, so a
+/// bad recipe name still refuses where it always did,
+/// not newly at init.
+fn refuse_modulemd_sidecar(request: &BuildRequest) -> Result<(), BackendError> {
+    let dir = super::host_recipe_dir(request);
+    let root = if validate_recipe_name(request, "debian/control").is_ok() {
+        dir.parent().map_or(dir.clone(), Path::to_owned)
+    } else {
+        dir
+    };
+    super::refuse_modulemd_sidecar_in(&root, "deb")
+}
+
 fn recipe_form(request: &BuildRequest) -> Result<RecipeForm, BackendError> {
     if validate_recipe_name(request, "debian/control").is_ok() || overlay_recipe(request) {
         return Ok(RecipeForm::Control);
@@ -5573,6 +5593,7 @@ impl RecipeBackend for DebBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        refuse_modulemd_sidecar(request)?;
         // `release` is advertised as supported, so an
         // unmodelled stamp shape refuses at init, before an
         // adapter touches the build root. Declare and plan
@@ -5651,6 +5672,7 @@ impl RecipeBackend for DebBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        refuse_modulemd_sidecar(request)?;
         validate_request(request)?;
         super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
@@ -5758,6 +5780,7 @@ impl RecipeBackend for DebBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        refuse_modulemd_sidecar(context.request())?;
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
             return provider_sbuild_plan(self, request);

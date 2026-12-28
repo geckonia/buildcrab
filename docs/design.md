@@ -199,7 +199,12 @@ Target supported set (not yet supported):
   the shape is corpus-modelled in the rpm full tier and
   fixture-tested at detect/declare/plan, not claim
   evidence until a clean dual-run updates the evidence
-  tuple, and it refuses on claimed tuples until then),
+  tuple, and it refuses on claimed tuples until then;
+  the stream arch must name the request arch or a
+  modelled baselibs target the request generates, and
+  every non-rpm backend refuses a non-empty sidecar by
+  name at init/declare/plan instead of dropping the
+  artifact stock stamps beside any recipe),
   cross/qemu arch
 - flatpak — manifest parse
   (app-id/runtime/sdk), archive-source URL rewrite to local files

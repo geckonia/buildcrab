@@ -412,6 +412,68 @@ pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {
     }
 }
 
+/// Host directory beside the recipe: where stock looks
+/// for recipe-side files such as the modulemd sidecar.
+/// Lexical only -- no containment resolution -- so a
+/// declaration from a parsed summary alone, carrying no
+/// readable source tree, judges absent there.
+pub(crate) fn host_recipe_dir(request: &BuildRequest) -> PathBuf {
+    let recipe = recipe_path(request);
+    match recipe.parent() {
+        Some(parent) => parent.to_owned(),
+        None => request.sources().to_owned(),
+    }
+}
+
+/// The modulemd sidecar stock would stamp from `dir`, by
+/// name: non-empty `_modulemd.yml`, `_modulemd.yaml`, or
+/// `_modulemd.pst`, later names winning (stock `test -s`
+/// order, a directory counting as present). An empty or
+/// dangling entry is absent to stock and never shadows a
+/// non-empty sibling.
+pub(crate) fn chosen_modulemd_sidecar(dir: &Path) -> Option<&'static str> {
+    let mut chosen = None;
+    for name in ["_modulemd.yml", "_modulemd.yaml", "_modulemd.pst"] {
+        let candidate = dir.join(name);
+        if candidate
+            .metadata()
+            .is_ok_and(|meta| meta.len() > 0 || meta.is_dir())
+        {
+            chosen = Some(name);
+        }
+    }
+    chosen
+}
+
+/// Refuse a modulemd sidecar beside the recipe in a
+/// backend that does not model the module artifact:
+/// stock stamps `OTHER/_modulemd.yaml` beside any recipe
+/// whatever the format, so building without it would
+/// silently drop the artifact stock writes. Name-only:
+/// nothing is read, so the refusal holds at init before
+/// any root is touched and leaks no sidecar content.
+pub(crate) fn refuse_modulemd_sidecar(
+    request: &BuildRequest,
+    label: &str,
+) -> Result<(), BackendError> {
+    refuse_modulemd_sidecar_in(&host_recipe_dir(request), label)
+}
+
+/// [`refuse_modulemd_sidecar`] for a backend whose stock
+/// sidecar directory is not the recipe parent (deb: the
+/// source root above `debian/control`).
+pub(crate) fn refuse_modulemd_sidecar_in(dir: &Path, label: &str) -> Result<(), BackendError> {
+    match chosen_modulemd_sidecar(dir) {
+        Some(name) => Err(BackendError::Unsupported(format!(
+            "{label} recipe carries non-empty {name} modulemd sidecar; \
+             stock stamps OTHER/_modulemd.yaml beside any recipe and the \
+             {label} backend does not model the module artifact; refusing \
+             instead of dropping it"
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError> {
     let path = recipe_inside_sources(request)?;
     std::fs::read_to_string(&path)
@@ -2210,6 +2272,103 @@ mod tests {
         assert!(validate_scheduler_release(Some("1.2"), "deb").is_ok());
         let error = validate_scheduler_release(Some("1-2"), "deb").unwrap_err();
         assert!(error.to_string().contains("deb release stamp"), "{error}");
+    }
+
+    #[test]
+    fn modulemd_sidecar_choice_follows_stock_precedence() {
+        // Stock `test -s` order shared by the rpm reader
+        // and the non-rpm refusal: later non-empty names
+        // win, empty and dangling entries are absent and
+        // never shadow, a directory counts as present.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-modulemd-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), None);
+        std::fs::write(dir.join("_modulemd.yml"), "x").unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.yml"));
+        std::fs::write(dir.join("_modulemd.yaml"), "x").unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.yaml"));
+        std::fs::write(dir.join("_modulemd.pst"), "").unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.yaml"));
+        std::fs::write(dir.join("_modulemd.pst"), "x").unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.pst"));
+        std::fs::remove_file(dir.join("_modulemd.pst")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing"), dir.join("_modulemd.pst")).unwrap();
+            assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.yaml"));
+            std::fs::remove_file(dir.join("_modulemd.pst")).unwrap();
+        }
+        std::fs::create_dir(dir.join("_modulemd.pst")).unwrap();
+        assert_eq!(chosen_modulemd_sidecar(&dir), Some("_modulemd.pst"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modulemd_sidecar_refuses_on_every_non_rpm_backend() {
+        // Stock stamps OTHER/_modulemd.yaml beside any
+        // recipe; only rpm models it. Every other backend
+        // refuses by name at init, declare, and plan
+        // instead of silently dropping the artifact --
+        // claimed tuple or not, provider mode or not: the
+        // refusal is the first judgement each surface
+        // makes.
+        use buildcrab_core::backend::{PlanContext, RecipeBackend};
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-modulemd-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("debian")).unwrap();
+        std::fs::write(dir.join("_modulemd.yaml"), "document: modulemd\n").unwrap();
+        let backends: Vec<(&str, &str, Box<dyn RecipeBackend>)> = vec![
+            ("apk", "APKBUILD", Box::new(ApkBackend::new())),
+            ("arch", "PKGBUILD", Box::new(ArchBackend::new())),
+            ("deb", "debian/control", Box::new(DebBackend::new())),
+            ("docker", "Dockerfile", Box::new(DockerBackend::new())),
+            ("flatpak", "demo.yaml", Box::new(FlatpakBackend::default())),
+            ("kiwi", "demo.kiwi", Box::new(KiwiBackend::new())),
+            (
+                "preinstallimage",
+                "_preinstallimage",
+                Box::new(PreinstallImageBackend::new()),
+            ),
+            (
+                "productcompose",
+                "demo.productcompose",
+                Box::new(ProductComposeBackend::new()),
+            ),
+        ];
+        for (label, recipe, backend) in &backends {
+            let request = test_request(recipe, dir.clone(), "x86_64", "example");
+            for error in [
+                backend.validate_init(&request).unwrap_err(),
+                backend.declare(&request).unwrap_err(),
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("_modulemd.yaml")
+                        && error.to_string().contains(label),
+                    "{label}: {error}"
+                );
+            }
+        }
+        // An empty sidecar is absent to stock: no refusal.
+        std::fs::write(dir.join("_modulemd.yaml"), "").unwrap();
+        let request = test_request("APKBUILD", dir.clone(), "x86_64", "example");
+        assert!(refuse_modulemd_sidecar(&request, "apk").is_ok());
+        // Deb: a sidecar inside debian/ is tree content,
+        // not the stock sidecar at the source root.
+        std::fs::write(dir.join("debian/_modulemd.yaml"), "document: modulemd\n").unwrap();
+        let request = test_request("debian/control", dir.clone(), "x86_64", "example");
+        if let Err(error) = DebBackend::new().validate_init(&request) {
+            assert!(
+                !error.to_string().contains("modulemd sidecar"),
+                "debian/ sidecar must not refuse as stock sidecar: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1443,6 +1443,7 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "flatpak")?;
         // `release` is advertised as supported, so a suffix
         // the bundle name cannot carry refuses at init, before
         // an adapter touches the build root: `--clean
@@ -1553,6 +1554,7 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "flatpak")?;
         if let Err(error) = super::validate_metadata(request) {
             self.metrics.increment("builds.flatpak.declare.error");
             return Err(error);
@@ -1574,6 +1576,7 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "flatpak")?;
         let request = context.request();
         let result = self.plan_inner(context);
         self.metrics.increment(match &result {

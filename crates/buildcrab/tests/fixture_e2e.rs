@@ -424,10 +424,15 @@ fn fixture_cases_detect_declare_and_plan() {
             let plan = backend
                 .plan(&PlanContext::new(&request, backend.default_mode()))
                 .expect("plan");
+            // The builder runs as a step program or, for
+            // the deb profile wrap, named by the step and
+            // exec'd from its script.
             assert!(
-                plan.build_steps()
-                    .iter()
-                    .any(|s| s.command.program().rsplit('/').next() == Some(case.builder)),
+                plan.build_steps().iter().any(|s| {
+                    s.command.program().rsplit('/').next() == Some(case.builder)
+                        || (s.id == case.builder
+                            && format!("{:?}", s.command.args()).contains(case.builder))
+                }),
                 "{} plan: {:?}",
                 case.backend,
                 plan.build_steps()

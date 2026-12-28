@@ -147,14 +147,17 @@ are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
 
-The rpm, deb, arch, apk, and flatpak profiles arm on a
+The rpm, arch, apk, and flatpak profiles arm on a
 declared `source_date_epoch` (the adapter derives it
 from the latest changelog entry; the backend invents no
 epoch, and an epoch-less build carries no
-reproducibility claim). Build steps then carry the
-canonical build environment (epoch,
-`TZ=UTC`, `LC_ALL=C.UTF-8`, hostname `reproducible`, hash
-seeds); identity and path variables stay executor-owned.
+reproducibility claim). The deb profile arms on every
+engine-root build: a deb source always carries a
+`debian/changelog`, and its latest entry is the epoch.
+Build steps then carry the canonical build environment
+(epoch, `TZ=UTC`, `LC_ALL=C.UTF-8`, hostname
+`reproducible`, hash seeds); identity and path variables
+stay executor-owned.
 
 - rpm: the engine defines `want_reproducible_builds`,
   `source_date_epoch_from_changelog`,
@@ -201,10 +204,35 @@ seeds); identity and path variables stay executor-owned.
 - deb: build steps assert the dpkg-buildflags reproducible
   area (`timeless`, `fixfilepath`, `fixdebugpath`) through
   `DEB_BUILD_MAINT_OPTIONS` and pin `DPKG_DEB_THREADS_MAX`
-  to one. The epoch travels on the `dpkg-buildpackage`,
-  debtransform, build-script, and baselibs steps alike;
-  provider-owns-root mode refuses a declared epoch, since
-  sbuild derives its own and would drop it.
+  to one. The epoch is the final `debian/changelog`
+  latest-entry timestamp, derived in the root with
+  dpkg's own parser on the `dpkg-buildpackage`,
+  debtransform, build-script, and baselibs steps alike,
+  so the control tree, `debian.changelog` overlay,
+  generated `.changes`, and archive-carried forms (`.dsc`
+  tarballs, diff, bundle, obscpio overlay, transform
+  archive) all derive from the changelog the build
+  actually uses; a declared epoch disagreeing with it
+  refuses instead of picking a winner, and the
+  debtransform fake entry dates at the epoch. The
+  canonical umask pins on the extraction, transform,
+  obscpio overlay, stamp, origtar, build, and baselibs
+  steps, so the
+  regenerated source tarball member modes follow the
+  profile, not the ambient umask. dpkg-genbuildinfo
+  stamps wall-clock `Build-Date` regardless of
+  `SOURCE_DATE_EPOCH`, so a pin step after the build
+  rewrites it to the epoch and recomputes the `.changes`
+  checksum rows naming the `.buildinfo`; exactly one
+  pair, one RFC 2822 `Build-Date`, and one checksum row
+  per checksum field are the modelled shape, anything
+  else refuses naming it. Provider-owns-root mode
+  refuses a declared epoch, since sbuild derives its own
+  and would drop it. The claimed-entry waivers naming
+  the wall-clock `Build-Date` and tarball modes stay
+  until a clean dual-run and perturbed-rerun gate run
+  re-proves the tuple; no waiver shrinks on this wiring
+  alone.
 - arch: the canonical environment travels on every makepkg
   step (prepare, build, allsource), so makepkg unifies
   source and package file times and `.PKGINFO` builddate

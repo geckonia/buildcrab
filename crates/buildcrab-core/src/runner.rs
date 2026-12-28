@@ -6900,4 +6900,129 @@ mod tests {
             assert!(error.message.contains("--cidfile"), "{args:?}: {error}");
         }
     }
+
+    #[test]
+    fn runner_validation_boundaries_are_exact() {
+        // PosixPath::join refuses each invalid component shape
+        // on its own, not only in combination.
+        let root = PosixPath::root();
+        for component in ["", "a/b", ".", "..", "a:b", "a\u{7}b"] {
+            assert!(root.join(component).is_err(), "{component:?}");
+        }
+        assert_eq!(root.join("etc").unwrap().as_str(), "/etc");
+        // Colon/control components refuse at the join boundary
+        // with the component named, not as a joined path.
+        for component in ["a:b", "a\u{7}b"] {
+            assert_eq!(
+                root.join(component).unwrap_err(),
+                RunnerError::InvalidPosixPath {
+                    path: component.to_owned(),
+                    reason: "join component must be a single name".to_owned(),
+                },
+                "{component:?}"
+            );
+        }
+
+        // StepText root-path presence and string equality.
+        assert!(!StepText::literal("plain").has_root_path());
+        assert!(StepText::root_path(PosixPath::root()).has_root_path());
+        assert!(StepText::literal("plain") == *"plain");
+        assert!(StepText::literal("plain") != *"other");
+
+        // User-name and hostname validators refuse each bad
+        // shape alone.
+        assert!(valid_user_name("_abuild-1"));
+        for name in ["", "1abuild", "Abuild", "a build", "a.b"] {
+            assert!(!valid_user_name(name), "{name:?}");
+        }
+        assert!(!valid_user_name(&"a".repeat(33)));
+        assert!(valid_hostname("build-host.example"));
+        assert!(!valid_hostname(""));
+        assert!(!valid_hostname("-build.example"));
+        assert!(!valid_hostname("build-.example"));
+        assert!(!valid_hostname("build_host.example"));
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(long.len(), 254);
+        assert!(!valid_hostname(&long));
+
+        // Bind sources refuse relative, UNC-form, comma-,
+        // and control-carrying shapes each on their own.
+        let target = PosixPath::new("/mnt").unwrap();
+        for source in [
+            "relative/path",
+            "//host/path",
+            "/host,path",
+            "/host/\u{7}path",
+        ] {
+            assert!(
+                BindMount::new(source, target.clone(), false).is_err(),
+                "{source:?}"
+            );
+        }
+        assert!(BindMount::new("/host/path", target, false).is_ok());
+
+        // Image names refuse empty, option-like, and
+        // whitespace-carrying shapes each on their own.
+        for image in ["", "-image", "im age"] {
+            assert!(validate_image(image).is_err(), "{image:?}");
+        }
+        assert!(validate_image("example.invalid/build:latest").is_ok());
+
+        // ProcessError rendering names kind and message.
+        let error = ProcessError {
+            kind: std::io::ErrorKind::NotFound,
+            message: "no such program".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "process error (NotFound): no such program"
+        );
+    }
+
+    #[test]
+    fn extra_tmpfs_mount_defaults_to_64_mib_bound() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![BindMount::tmpfs(PosixPath::new("/scratch").unwrap())]);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation.args.iter().any(|arg| arg
+                == "--mount=type=tmpfs,target=/scratch,tmpfs-mode=1777,tmpfs-size=67108864,nosuid,noexec,nodev"),
+            "{:?}",
+            invocation.args
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_mode_reads_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mode");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        assert_eq!(file_mode(&metadata), Some(0o640));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn file_mode_is_none_without_unix_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mode");
+        std::fs::write(&file, "x").unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        assert_eq!(file_mode(&metadata), None);
+    }
 }

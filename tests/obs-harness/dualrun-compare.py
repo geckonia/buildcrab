@@ -1117,8 +1117,17 @@ KIWI_IMAGE_TYPES = ("oem", "iso", "kis", "pxe", "docker", "oci")
 KIWI_PRIMARY_SUFFIXES = (
     ".install.iso", ".raw.install.raw.xz",
     ".raw.install.raw.bz2", ".raw.install.raw",
+    # The kiwi-ng bundle container archive, compressed;
+    # stock postprocess uncompresses it to .docker.tar /
+    # .oci.tar, the engine collects it as built, so the
+    # two names diff instead of normalizing.
+    ".docker.tar.xz", ".oci.tar.xz",
     ".docker.tar", ".oci.tar", ".raw.xz", ".raw.bz2",
     ".qcow2.xz",
+    # Stock vmx postprocess compresses vhd/vhdfixed
+    # with xz or bzip2 and sidecars the compressed name.
+    ".vhdfixed.xz", ".vhdfixed.bz2",
+    ".vhd.xz", ".vhd.bz2",
     ".iso", ".qcow2", ".raw", ".ovf", ".ova", ".tar",
     ".vhdfixed", ".vhd", ".vmdk", ".tbz",
 )

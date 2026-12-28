@@ -542,7 +542,7 @@ fn fixture_cases_detect_declare_and_plan() {
             );
             if case.backend == "preinstallimage" {
                 // The builder assertion above only pins the
-                // shell the tar/info/compress steps run
+                // shell the records/tar/info/compress steps run
                 // under; the step ids pin the plan shape
                 // itself, so a dropped or reordered step
                 // cannot pass on the shell alone.
@@ -554,6 +554,7 @@ fn fixture_cases_detect_declare_and_plan() {
                 assert_eq!(
                     step_ids,
                     [
+                        "preinstallimage-records",
                         "preinstallimage-tar",
                         "preinstallimage-info",
                         "preinstallimage-compress"

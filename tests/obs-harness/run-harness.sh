@@ -905,14 +905,15 @@ recorded_recipe_identity() {
     esac
     # Not naming this package is another package only when
     # the recorded recipe positively carries a name field
-    # (pkgname= arch/apk, id: flatpak, Name: preinstallimage,
-    # judged case-insensitively as stock reads the tag);
-    # a partial copy with no name field proves nothing.
+    # (pkgname= arch/apk, id: flatpak, Name: preinstallimage
+    # anchored at the line start and read case-insensitively
+    # as stock reads the tag); a partial copy with no name
+    # field proves nothing.
     grep_rc=0
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
-        'grep -qiE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-        _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]]|Name:[[:space:]]*[^[:space:]])' \
+        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]])|^[Nn][Aa][Mm][Ee][[:space:]]*:[[:space:]]*[^[:space:]]' \
         "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?
     case "$grep_rc" in
@@ -927,11 +928,24 @@ recorded_recipe_identity() {
     # no dependency declaration, and a nameless recipe
     # beside a named package, prove nothing.
     recipe_nameless "$BACKEND" "$pkg" || return 1
+    # An empty Name: tag is a malformed named recipe, not
+    # the nameless shape: unreadable, never identity.
+    grep_rc=0
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    budget_run_bounded 10 sh -c \
+        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ '^[Nn][Aa][Mm][Ee][[:space:]]*:' \
+        "$d/inputs/$want_recipe" \
+        2>/dev/null || grep_rc=$?
+    case "$grep_rc" in
+        3) ;;
+        *) return 1 ;;
+    esac
     grep_rc=0
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
         'grep -qiE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-        _ '^(BuildRequires|BuildPrereq|#!BuildRequires)[[:space:]]*:' \
+        _ '^(buildrequires|buildprereq|#!buildrequires)[[:space:]]*:[[:space:]]*[^[:space:]]' \
         "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?
     case "$grep_rc" in
@@ -1086,7 +1100,9 @@ $quoted
             # Arch, flatpak, apk, and preinstallimage recipes
             # share one name across
             # packages, so the recorded recipe content must
-            # also name this package. Only a recorded recipe
+            # also name this package, or carry the complete
+            # nameless shape for a corpus-declared nameless
+            # package. Only a recorded recipe
             # naming another package is another package's
             # dispatch: a missing, symlinked, non-regular,
             # unreadable, or empty recorded recipe (the

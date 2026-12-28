@@ -273,8 +273,9 @@ fixture_aux_project() {
 # bs_worker passes as the final engine argument. Arch,
 # flatpak, apk, and preinstallimage recipes share one name
 # across packages, so capture correlation also checks the
-# recorded recipe content names the package (see
-# run-harness.sh find_capture).
+# recorded recipe content names the package, or carries
+# the complete nameless shape for a recipe_nameless
+# package (see run-harness.sh find_capture).
 backend_recipe() {
     # A flavor identity builds from the source package's
     # spec (package:flavor -> package.spec). Arch, flatpak,

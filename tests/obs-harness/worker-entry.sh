@@ -56,7 +56,9 @@ mkdir -p "${TMPDIR:-/tmp}"
 # reverse (readdir order of that directory). Anything
 # unmodelled refuses before setup instead of perturbing
 # by accident or silently not perturbing.
-case "${HOME:-/root}" in
+HOME="${HOME:-/root}"
+export HOME
+case "$HOME" in
     /*) mkdir -p "$HOME" ;;
     *)
         echo "worker-entry: HOME is not absolute: ${HOME:-}" >&2

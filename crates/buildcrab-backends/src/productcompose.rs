@@ -101,7 +101,30 @@
 //! schema dies on it; the schema-0.0 top-level
 //! `packages`/`unpack_packages` shape refuses the
 //! same way instead of declaring a set the
-//! composer never builds. Source, debug, and
+//! composer never builds. A missing schema or
+//! vendor refuses the same way, as the schema
+//! requires both, and an empty vendor refuses
+//! instead of stamping an empty product vendor.
+//! The support-status override file and the
+//! updateinfo keys model as composer-delegated:
+//! the scheduler parser ignores them,
+//! product-composer reads the override file beside
+//! the recipe (a selected-flavor value replaces
+//! the global one unless it is the default marker,
+//! so a flavor null disables a global file) and
+//! stamps the updateinfo from and id prefix on
+//! the tree, with truthy-only flavor overrides. A
+//! non-string value in the global value or any
+//! flavor refuses by name, as the schema dies on
+//! it; an override path escaping the recipe
+//! directory, a null or regex-shaped id prefix
+//! its stamping crashes on, and an empty
+//! updateinfo from refuse by name. A stated
+//! top-level `block_updates_under_embargo`
+//! refuses by name: product-composer never reads
+//! that key, only the build-options entry blocks
+//! embargoed updates, so the stated intent would
+//! silently drop. Source, debug, and
 //! every other top-level or flavor key refuse by
 //! name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
@@ -159,6 +182,18 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A stated key's raw value, null included: absent
+/// and null merge differently in product-composer
+/// for the override file and the id prefix, so the
+/// two shapes stay distinct instead of collapsing
+/// into one `None`.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<yaml_serde::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(yaml_serde::Value::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProductCompose {
@@ -204,6 +239,18 @@ struct ProductCompose {
     // product metadata neither parser builds from.
     #[serde(default)]
     scc: Option<yaml_serde::Value>,
+    // Judged against product-composer's schema and
+    // merge rules in the pre-scan and
+    // `parse_productcompose`; the values themselves
+    // are composer-delegated.
+    #[serde(default, deserialize_with = "present_value")]
+    supportstatus_override_from: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    set_updateinfo_from: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    set_updateinfo_id_prefix: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    block_updates_under_embargo: Option<yaml_serde::Value>,
     #[serde(default)]
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
@@ -258,6 +305,14 @@ struct Flavor {
     build_options: Option<Vec<String>>,
     #[serde(default)]
     remove_build_options: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_value")]
+    supportstatus_override_from: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    set_updateinfo_from: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    set_updateinfo_id_prefix: Option<yaml_serde::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    block_updates_under_embargo: Option<yaml_serde::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -342,16 +397,21 @@ fn check_keys(
     Ok(())
 }
 
-/// Keys product-composer overrides from the selected
-/// flavor only when truthy: a null flavor value
-/// inherits the global one instead of refusing.
-const TRUTHY_OVERRIDE_KEYS: &[&str] = &[
+/// Keys whose null selected-flavor value
+/// product-composer merges instead of refusing:
+/// most inherit the global value, while a null
+/// support-status override disables a global file.
+const NULL_FLAVOR_VALUE_KEYS: &[&str] = &[
     "edition",
     "update",
     "product_directory_name",
     "version_from_package",
     "repodata",
     "installcheck",
+    "supportstatus_override_from",
+    "set_updateinfo_from",
+    "set_updateinfo_id_prefix",
+    "block_updates_under_embargo",
 ];
 
 const ISO_KEYS: &[&str] = &[
@@ -467,7 +527,11 @@ fn check_build_option_list(mapping: &yaml_serde::Mapping, key: &str) -> Result<(
 /// declares a set the composer builds.
 fn check_schema(mapping: &yaml_serde::Mapping) -> Result<(), BackendError> {
     let Some(value) = mapping.get("product_compose_schema") else {
-        return Ok(());
+        return Err(unsupported(
+            "productcompose product_compose_schema is required; \
+             refusing"
+                .into(),
+        ));
     };
     let valid = matches!(value.as_str(), Some("0.1" | "0.2"))
         || value
@@ -482,6 +546,61 @@ fn check_schema(mapping: &yaml_serde::Mapping) -> Result<(), BackendError> {
                 .into(),
         ))
     }
+}
+
+/// The vendor product-composer's schema requires:
+/// a missing or null vendor dies there, and an
+/// empty one stamps an empty product vendor and
+/// cpe, so both refuse by name instead.
+fn check_vendor(mapping: &yaml_serde::Mapping) -> Result<(), BackendError> {
+    let Some(value) = mapping.get("vendor") else {
+        return Err(unsupported(
+            "productcompose vendor is required; refusing".into(),
+        ));
+    };
+    let valid = value.as_str().is_some_and(|vendor| {
+        !vendor.trim().is_empty()
+            && vendor.trim() == vendor
+            && vendor.chars().all(|c| !c.is_control())
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(unsupported(
+            "productcompose vendor is not modelled; refusing".into(),
+        ))
+    }
+}
+
+/// Composer string keys whose stated type the
+/// schema judges in the whole document: a
+/// non-string, non-null value in the global value
+/// or any flavor dies there and refuses by name.
+/// The effective value's shape is judged in
+/// `parse_productcompose`, where the flavor merge
+/// is known.
+const COMPOSER_STRING_KEYS: &[&str] = &[
+    "supportstatus_override_from",
+    "set_updateinfo_from",
+    "set_updateinfo_id_prefix",
+    "block_updates_under_embargo",
+];
+
+fn check_composer_string_keys(
+    mapping: &yaml_serde::Mapping,
+    what: &str,
+) -> Result<(), BackendError> {
+    for key in COMPOSER_STRING_KEYS {
+        if let Some(value) = mapping.get(key)
+            && !value.is_null()
+            && value.as_str().is_none()
+        {
+            return Err(unsupported(format!(
+                "productcompose {what}{key} is not modelled; refusing"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The `scc` product metadata against
@@ -663,6 +782,10 @@ fn check_nested_keys(
             "build_options",
             "remove_build_options",
             "scc",
+            "supportstatus_override_from",
+            "set_updateinfo_from",
+            "set_updateinfo_id_prefix",
+            "block_updates_under_embargo",
             "iso",
             "flavors",
             "packagesets",
@@ -670,6 +793,8 @@ fn check_nested_keys(
         "",
     )?;
     check_schema(mapping)?;
+    check_vendor(mapping)?;
+    check_composer_string_keys(mapping, "")?;
     check_scc(mapping.get("scc"), "scc")?;
     if mapping
         .get("flavors")
@@ -703,6 +828,7 @@ fn check_nested_keys(
                 check_flavor_tree_keys(flavor)?;
                 check_build_option_list(flavor, "build_options")?;
                 check_build_option_list(flavor, "remove_build_options")?;
+                check_composer_string_keys(flavor, "flavor ")?;
                 check_scc(flavor.get("scc"), "flavor scc")?;
             }
         }
@@ -751,15 +877,19 @@ fn check_nested_keys(
                 "installcheck",
                 "build_options",
                 "remove_build_options",
+                "supportstatus_override_from",
+                "set_updateinfo_from",
+                "set_updateinfo_id_prefix",
+                "block_updates_under_embargo",
             ],
             "flavor ",
         )?;
         for (key, value) in flavor {
-            // Truthy-override keys inherit the global
-            // value on a null flavor value in
-            // product-composer; other flavor keys refuse.
+            // Null flavor values merge in
+            // product-composer for these keys; other
+            // flavor keys refuse.
             let key = key.as_str().unwrap_or_default();
-            if value.is_null() && !TRUTHY_OVERRIDE_KEYS.contains(&key) {
+            if value.is_null() && !NULL_FLAVOR_VALUE_KEYS.contains(&key) {
                 return Err(unsupported(format!(
                     "productcompose flavor {key} is empty; refusing"
                 )));
@@ -1279,6 +1409,19 @@ fn validate_iso(iso: &Iso) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// A composer key the selected flavor overrides
+/// only when truthy: a null or empty flavor value
+/// inherits the global one.
+fn effective_truthy<'a>(
+    global: Option<&'a yaml_serde::Value>,
+    flavor: Option<&'a yaml_serde::Value>,
+) -> Option<&'a yaml_serde::Value> {
+    match flavor {
+        Some(value) if value.as_str().is_some_and(|value| !value.is_empty()) => Some(value),
+        _ => global,
+    }
+}
+
 fn parse_productcompose(
     text: &str,
     arch: &str,
@@ -1550,6 +1693,107 @@ fn parse_productcompose(
         }
     }
     let _ = &build_options;
+    // The override file and updateinfo keys are
+    // composer-delegated: the scheduler parser
+    // ignores them and product-composer applies
+    // them to the tree it creates, so the declared
+    // set does not change. The updateinfo keys and
+    // the embargo key merge truthy-only from the
+    // selected flavor; the override file merges on
+    // any non-default flavor value, so a flavor
+    // null disables a global file while the default
+    // marker inherits it. Only the effective value
+    // is judged, as with the identity keys; every
+    // stated type was already judged against the
+    // composer schema in the pre-scan, unselected
+    // flavors included.
+    let override_from = match flavor
+        .as_ref()
+        .and_then(|flavor| flavor.supportstatus_override_from.as_ref())
+    {
+        Some(value) if value.as_str() != Some("___DEFAULT___") => Some(value),
+        _ => parsed.supportstatus_override_from.as_ref(),
+    };
+    if let Some(path) = override_from.and_then(|value| value.as_str())
+        && !path.is_empty()
+        && path != "___DEFAULT___"
+        && !path.split('/').all(|component| {
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && component
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        })
+    {
+        return Err(unsupported(format!(
+            "productcompose supportstatus_override_from {path:?} is not \
+             modelled; refusing"
+        )));
+    }
+    let updateinfo_from = effective_truthy(
+        parsed.set_updateinfo_from.as_ref(),
+        flavor
+            .as_ref()
+            .and_then(|flavor| flavor.set_updateinfo_from.as_ref()),
+    );
+    if let Some(from) = updateinfo_from.and_then(|value| value.as_str())
+        && (from.trim().is_empty() || from.trim() != from || from.chars().any(|c| c.is_control()))
+    {
+        return Err(unsupported(
+            "productcompose set_updateinfo_from is not modelled; \
+             refusing"
+                .into(),
+        ));
+    }
+    let updateinfo_prefix = effective_truthy(
+        parsed.set_updateinfo_id_prefix.as_ref(),
+        flavor
+            .as_ref()
+            .and_then(|flavor| flavor.set_updateinfo_id_prefix.as_ref()),
+    );
+    // A null prefix crashes the composer's
+    // updateinfo stamping, which measures its
+    // length, and a regex-shaped prefix is applied
+    // as a pattern there instead of as the literal
+    // prefix it names; both refuse by name. An
+    // absent or empty prefix is the no-op shape.
+    if updateinfo_prefix.is_some_and(|value| value.is_null())
+        || updateinfo_prefix
+            .and_then(|value| value.as_str())
+            .is_some_and(|prefix| {
+                !prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            })
+    {
+        return Err(unsupported(
+            "productcompose set_updateinfo_id_prefix is not modelled; \
+             refusing"
+                .into(),
+        ));
+    }
+    // The top-level embargo key is never read: only
+    // the build_options entry blocks embargoed
+    // updates, so a stated value would silently
+    // drop the embargo intent and refuses by name.
+    // A null or empty value is the no-op shape.
+    let embargo = effective_truthy(
+        parsed.block_updates_under_embargo.as_ref(),
+        flavor
+            .as_ref()
+            .and_then(|flavor| flavor.block_updates_under_embargo.as_ref()),
+    );
+    if embargo
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(unsupported(
+            "productcompose block_updates_under_embargo is modelled \
+             only as a build_options entry; refusing"
+                .into(),
+        ));
+    }
     let iso = merged_iso(
         parsed.iso.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
@@ -1819,6 +2063,7 @@ mod tests {
 
     const RECIPE: &str = "\
 product_compose_schema: 0.2
+vendor: example
 name: example
 version: 1.0
 architectures: [x86_64]
@@ -1834,6 +2079,7 @@ packagesets:
 
     const FLAVORED: &str = "\
 product_compose_schema: 0.2
+vendor: example
 name: example
 version: 1.0
 architectures: [x86_64]
@@ -2066,6 +2312,8 @@ packagesets:
         // entry contributes, and the inapplicable set's
         // __all__ is never evaluated.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 flavors:
@@ -2097,6 +2345,8 @@ packagesets:
     #[test]
     fn packageset_intersect_cycles_and_qualified_references() {
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 content: [main]
@@ -2135,6 +2385,8 @@ packagesets:
     #[test]
     fn multi_architectures_union_filtered_sets() {
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64, aarch64]
 content: [main]
@@ -2160,6 +2412,8 @@ packagesets:
         // qualifier order resolves, and the override
         // propagates into nested references.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 content: [main]
@@ -2208,6 +2462,8 @@ packagesets:
         // architecture is a different stock cache key,
         // not a cycle; the plain self-reference is.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 content: [main]
@@ -2247,7 +2503,7 @@ packagesets:
             ("__all__ architecture=aarch64", "__all__"),
         ] {
             let text = format!(
-                "name: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: ['{reference}']\n- name: archset\n  architectures: [aarch64]\n  packages: [arm-package]\n- name: flavorset\n  flavors: [extra]\n  packages: [extra-package]\n"
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: ['{reference}']\n- name: archset\n  architectures: [aarch64]\n  packages: [arm-package]\n- name: flavorset\n  flavors: [extra]\n  packages: [extra-package]\n"
             );
             let error = declare_error(&text, None);
             assert!(error.contains(needle), "{reference}: {error}");
@@ -2303,6 +2559,8 @@ packagesets:
         // first architecture's set is likewise refused:
         // the composer lookup is first-architecture only.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64, aarch64]
 content: [main]
@@ -2332,7 +2590,7 @@ packagesets:
             "content: [main]",
         ] {
             let text = format!(
-                "name: example\narchitectures: [x86_64, aarch64]\n\
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64, aarch64]\n\
                  {content}\nversion_from_package: arm-package\n\
                  packagesets:\n- name: main\n  \
                  add: ['arm-set architecture=aarch64']\n\
@@ -2376,7 +2634,7 @@ packagesets:
             ),
         ] {
             let text = format!(
-                "name: example\narchitectures: [x86_64, aarch64]\n\
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64, aarch64]\n\
                  {content}\nversion_from_package: {package}\n\
                  packagesets:\n{sets}"
             );
@@ -2884,7 +3142,7 @@ cpe: cpe:/o:example:product:1\n    online: true\n  base_products:\n  \
         // parsers; a bare or byte-identical intersect
         // entry keeps it unchanged in both.
         let constrained = "\
-product_compose_schema: 0.1\nname: example\nversion: 1.0\n\
+product_compose_schema: 0.1\nvendor: example\nname: example\nversion: 1.0\n\
 architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
 - name: main\n  packages: ['foo >= 1.0', 'bar<2', baz]\n";
         let (_dir, request) = request_with(constrained);
@@ -2908,7 +3166,7 @@ architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
         // either spelling resolves instead of
         // refusing on the spelling dedup dropped.
         let spelled = "\
-product_compose_schema: 0.1\nname: example\nversion: 1.0\n\
+product_compose_schema: 0.1\nvendor: example\nname: example\nversion: 1.0\n\
 architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
 - name: main\n  packages: ['foo>=1.0', 'foo >= 1.0', 'bar<2']\n";
         for (setop, entry, expected) in [
@@ -3007,7 +3265,7 @@ architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
                 "product_compose_schema",
             ),
             (
-                "name: example\narchitectures: [x86_64]\npackages: [foo]\n\
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64]\npackages: [foo]\n\
                  unpack_packages: [bar]\n"
                     .to_owned(),
                 None,
@@ -3065,6 +3323,251 @@ architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
     }
 
     #[test]
+    fn updateinfo_override_and_required_keys_model_as_delegated() {
+        // The scheduler parser ignores
+        // supportstatus_override_from, the updateinfo
+        // keys, and the top-level embargo key, and
+        // needs neither schema nor vendor;
+        // product-composer requires schema and vendor,
+        // reads the support-status override file beside
+        // the recipe, stamps the updateinfo from/prefix
+        // on the tree it creates, and merges the
+        // selected flavor's values (truthy-only for the
+        // updateinfo keys, any non-default value for
+        // the override file, so a flavor null disables
+        // a global file), so the declared set does not
+        // change.
+        let text = format!(
+            "{RECIPE}supportstatus_override_from: mystatus.txt\n\
+             set_updateinfo_from: maint@example.com\n\
+             set_updateinfo_id_prefix: SUSE-\n\
+             block_updates_under_embargo:\n"
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        for extra in [
+            "supportstatus_override_from:\n",
+            "supportstatus_override_from: ''\n",
+            "supportstatus_override_from: ___DEFAULT___\n",
+            "supportstatus_override_from: sub/dir.txt\n",
+            "set_updateinfo_from:\n",
+            "set_updateinfo_id_prefix: ''\n",
+            "block_updates_under_embargo: ''\n",
+            "build_options: [block_updates_under_embargo]\n",
+        ] {
+            let (_dir, request) = request_with(&format!("{RECIPE}{extra}"));
+            assert_eq!(deps(&request), ["skelcd-example"], "{extra}");
+        }
+        // A selected flavor overrides the override file
+        // and the updateinfo keys; a flavor null or
+        // empty updateinfo value inherits the global
+        // one, a flavor null override disables the
+        // global file, and a flavor default marker
+        // inherits it. Schema-valid values in an
+        // unselected flavor do not refuse the selected
+        // job, the embargo key included.
+        let text = FLAVORED.replace(
+            "    content: [extraset]\n    iso:",
+            "    content: [extraset]\n    \
+             supportstatus_override_from: extra.txt\n    \
+             set_updateinfo_from: extra@example.com\n    \
+             set_updateinfo_id_prefix: EXTRA-\n    iso:",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let text = format!(
+            "{}supportstatus_override_from: ../escape.txt\n\
+             set_updateinfo_from: maint@example.com\n\
+             set_updateinfo_id_prefix: SUSE-\n",
+            FLAVORED.replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    \
+                 supportstatus_override_from:\n    \
+                 set_updateinfo_from:\n    \
+                 set_updateinfo_id_prefix: ''\n    iso:",
+            )
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let text = format!(
+            "{}supportstatus_override_from: mystatus.txt\n",
+            FLAVORED.replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    \
+                 supportstatus_override_from: ___DEFAULT___\n    iso:",
+            )
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        // A global shape the selected flavor
+        // overrides never reaches the composer: an
+        // empty global from and a null global prefix
+        // pass under valid flavor values.
+        let text = format!(
+            "{}set_updateinfo_from: ''\nset_updateinfo_id_prefix:\n",
+            FLAVORED.replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    \
+                 set_updateinfo_from: extra@example.com\n    \
+                 set_updateinfo_id_prefix: EXTRA-\n    iso:",
+            )
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let text = FLAVORED.replace(
+            "  arm:\n    architectures: [aarch64]",
+            "  arm:\n    supportstatus_override_from: ../escape.txt\n    \
+             block_updates_under_embargo: 'yes'\n    \
+             architectures: [aarch64]",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+
+        // Shapes product-composer's schema dies on, its
+        // updateinfo stamping crashes on or silently
+        // drops, or that read outside the recipe
+        // directory refuse by name: a missing schema or
+        // vendor, a non-string value in the global
+        // value or any flavor, an override path
+        // escaping the recipe directory, a null or
+        // regex-shaped id prefix, an empty updateinfo
+        // from, and a stated top-level embargo key,
+        // which product-composer never reads (only the
+        // build_options entry blocks embargoed
+        // updates).
+        for (text, variant, needle) in [
+            (
+                RECIPE.replace("product_compose_schema: 0.2\n", ""),
+                None,
+                "product_compose_schema",
+            ),
+            (
+                RECIPE.replace("product_compose_schema: 0.2", "product_compose_schema:"),
+                None,
+                "product_compose_schema",
+            ),
+            (RECIPE.replace("vendor: example\n", ""), None, "vendor"),
+            (RECIPE.replace("vendor: example", "vendor:"), None, "vendor"),
+            (
+                RECIPE.replace("vendor: example", "vendor: ''"),
+                None,
+                "vendor",
+            ),
+            (
+                RECIPE.replace("vendor: example", "vendor: 42"),
+                None,
+                "vendor",
+            ),
+            (
+                format!("{RECIPE}supportstatus_override_from: 42\n"),
+                None,
+                "supportstatus_override_from",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_from: [maint]\n"),
+                None,
+                "set_updateinfo_from",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_id_prefix: 42\n"),
+                None,
+                "set_updateinfo_id_prefix",
+            ),
+            (
+                format!("{RECIPE}block_updates_under_embargo: true\n"),
+                None,
+                "block_updates_under_embargo",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    set_updateinfo_from: 42\n    \
+                     architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "set_updateinfo_from",
+            ),
+            (
+                format!("{RECIPE}supportstatus_override_from: ../escape.txt\n"),
+                None,
+                "supportstatus_override_from",
+            ),
+            (
+                format!("{RECIPE}supportstatus_override_from: /abs.txt\n"),
+                None,
+                "supportstatus_override_from",
+            ),
+            (
+                format!("{RECIPE}supportstatus_override_from: 'a//b.txt'\n"),
+                None,
+                "supportstatus_override_from",
+            ),
+            (
+                format!(
+                    "{}supportstatus_override_from: ../escape.txt\n",
+                    FLAVORED.replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    \
+                         supportstatus_override_from: ___DEFAULT___\n    iso:",
+                    )
+                ),
+                Some("extra"),
+                "supportstatus_override_from",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_id_prefix:\n"),
+                None,
+                "set_updateinfo_id_prefix",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_id_prefix: '['\n"),
+                None,
+                "set_updateinfo_id_prefix",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_id_prefix: 'a+b'\n"),
+                None,
+                "set_updateinfo_id_prefix",
+            ),
+            (
+                format!("{RECIPE}set_updateinfo_from: ''\n"),
+                None,
+                "set_updateinfo_from",
+            ),
+            (
+                format!("{RECIPE}block_updates_under_embargo: 'yes'\n"),
+                None,
+                "block_updates_under_embargo",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    \
+                     block_updates_under_embargo: 'yes'\n    iso:",
+                ),
+                Some("extra"),
+                "block_updates_under_embargo",
+            ),
+            (
+                format!(
+                    "{}block_updates_under_embargo: 'yes'\n",
+                    FLAVORED.replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    \
+                         block_updates_under_embargo:\n    iso:",
+                    )
+                ),
+                Some("extra"),
+                "block_updates_under_embargo",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (format!("{RECIPE}source: split\n"), "source"),
@@ -3091,6 +3594,8 @@ architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
     fn null_lists_and_duplicate_set_names() {
         // Stock recipes write empty lists as a bare key.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 content: [main]
@@ -3112,6 +3617,8 @@ packagesets:
         // The same name under disjoint arch filters
         // resolves per architecture.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64, aarch64]
 content: [main]
@@ -3240,6 +3747,8 @@ packagesets:
         // own. The unflavored job then has no exclarch
         // and refuses, as stock reports it excluded.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 flavors:
   extra:
@@ -3256,6 +3765,8 @@ packagesets:
         assert!(error.contains("architectures"), "{error}");
 
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 flavors:
@@ -3272,6 +3783,8 @@ packagesets:
         // flavor: declaring one flavor and building
         // another is refused instead of replicated.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 flavors:
@@ -3301,6 +3814,8 @@ packagesets:
         // it beside the valid architectures; refuse it
         // by name instead of unioning its sets.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64, x86-64]
 content: [main, bogusset]
@@ -3330,6 +3845,8 @@ packagesets:
         // the effective exclarch for the flavor job; the
         // unflavored job refuses it.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86-64]
 flavors:
@@ -3346,6 +3863,8 @@ packagesets:
         // or no selectable flavor would silently drop
         // the set in stock and product-composer alike.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 content: [main]
@@ -3361,7 +3880,7 @@ packagesets:
         assert!(error.contains("x86-64"), "{error}");
         for filter in ["extra.foo", "extra foo", ""] {
             let text = format!(
-                "name: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: [extraset]\n- name: extraset\n  flavors: [{filter:?}]\n  packages: [extra-package]\n"
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64]\ncontent: [main]\npackagesets:\n- name: main\n  packages: [main-package]\n  add: [extraset]\n- name: extraset\n  flavors: [{filter:?}]\n  packages: [extra-package]\n"
             );
             let error = declare_error(&text, None);
             assert!(error.contains("flavor filter"), "{filter:?}: {error}");
@@ -3372,7 +3891,7 @@ packagesets:
         // the flavor not found for a bare flavor key.
         for flavor in ["extra:", "extra: hello", "extra: [x86_64]"] {
             let text = format!(
-                "name: example\narchitectures: [x86_64]\nflavors:\n  {flavor}\npackagesets:\n- packages: [main-package]\n"
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64]\nflavors:\n  {flavor}\npackagesets:\n- packages: [main-package]\n"
             );
             let error = declare_error(&text, Some("extra"));
             assert!(error.contains("flavor \"extra\""), "{flavor}: {error}");
@@ -3385,7 +3904,7 @@ packagesets:
         // flavor, so the shape fails closed here.
         for flavors in ["", "flavors:\n", "flavors: {}\n"] {
             let text = format!(
-                "name: example\narchitectures: [x86_64]\n{flavors}packagesets:\n- packages: [main-package]\n"
+                "product_compose_schema: 0.2\nvendor: example\nname: example\narchitectures: [x86_64]\n{flavors}packagesets:\n- packages: [main-package]\n"
             );
             let error = declare_error(&text, Some("extra"));
             assert!(error.contains("flavor"), "{flavors:?}: {error}");
@@ -3395,6 +3914,8 @@ packagesets:
         // with or without a variant, as the
         // product-composer schema rejects the shape.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [x86_64]
 flavors: hello
@@ -3418,6 +3939,8 @@ packagesets:
         // listed architecture, local included, and a
         // repeated architecture declares its sets once.
         let text = "\
+product_compose_schema: 0.2
+vendor: example
 name: example
 architectures: [local, x86_64, x86_64]
 content: [main, localset]

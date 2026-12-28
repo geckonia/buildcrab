@@ -5313,6 +5313,65 @@ try:
         _package, diffs = compare_mod.compare(
             kiwi_stock2, bad_arm, backend="kiwi")
         assert any("not modelled" in d for d in diffs), (label, diffs)
+    # Compressed primaries align with the stock-shape
+    # check: every modelled compressed suffix parses as
+    # a primary, equal digests compare clean, and a
+    # differing digest diffs instead of comparing clean
+    # or falling out as unmodelled.
+    for suffix in (
+            ".docker.tar.xz", ".oci.tar.xz",
+            ".vhd.xz", ".vhd.bz2",
+            ".vhdfixed.xz", ".vhdfixed.bz2"):
+        compressed = (
+            "buildcrab-hello.x86_64-1.0.0-Build1.1"
+            + suffix)
+        label = suffix.strip(".").replace(".", "-")
+        # The .sha256 sidecar pairs with the compressed
+        # primary name, as stock writes it.
+        comp_names = [compressed, compressed + ".sha256"]
+        comp_contents = {
+            compressed: image_bytes,
+            compressed + ".sha256":
+                f"{digest}  {compressed}\n".encode(),
+        }
+        comp_stock = kiwi_arm(
+            kiwi_tmp / f"comp-{label}", "1.1",
+            comp_names, comp_contents)
+        comp_same = kiwi_arm(
+            kiwi_tmp / f"comp-{label}-same", "1.1",
+            comp_names, comp_contents)
+        _package, diffs = compare_mod.compare(
+            comp_stock, comp_same, backend="kiwi")
+        assert not diffs, (suffix, diffs)
+        other_bytes = b"other-bytes\n"
+        comp_other = kiwi_arm(
+            kiwi_tmp / f"comp-{label}-other", "1.1",
+            comp_names,
+            {compressed: other_bytes,
+             compressed + ".sha256": (
+                 f"{hashlib.sha256(other_bytes).hexdigest()}"
+                 f"  {compressed}\n").encode()})
+        _package, diffs = compare_mod.compare(
+            comp_stock, comp_other, backend="kiwi")
+        assert diffs, (
+            f"kiwi {suffix} digest difference "
+            "compared clean")
+    # Unmodelled compression stays unmodelled beside a
+    # modelled primary, matching the stock-shape check.
+    for label, bad in (
+            ("docker-bz2",
+             "buildcrab-hello.x86_64-1.0.0-Build1.1"
+             ".docker.tar.bz2"),
+            ("vhd-gz",
+             "buildcrab-hello.x86_64-1.0.0-Build1.1"
+             ".vhd.gz")):
+        bad_arm = kiwi_arm(
+            kiwi_tmp / label, "1.1", stock_names + [bad],
+            {**kiwi_contents("1.1"), bad: b"bad\n"})
+        _package, diffs = compare_mod.compare(
+            kiwi_stock2, bad_arm, backend="kiwi")
+        assert any("not modelled" in d for d in diffs), (
+            label, diffs)
     # Orphan/mismatched sidecar and sidecar-only success.
     primary = stock_names[0]
     orphan = kiwi_arm(

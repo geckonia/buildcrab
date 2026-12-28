@@ -5302,6 +5302,7 @@ run_stock_shape() {
     bash -c '
         set -euo pipefail
         HARNESS_DIR="$1"; BACKEND=deb; TERM_RESULT=succeeded
+        ARCH=x86_64
         STOCK_SHAPE_FAILURES=0; count_mode="$3"
         expected_result() { echo succeeded; }
         budget_run_bounded() {
@@ -5357,11 +5358,13 @@ echo 'buildcrab harness deliberate failure' \
     > "$tmp/stockshape/dualrun/engine/buildcrab-failing/log.txt"
 run_engine_shape() {
     # $1 = package, $2 = result, $3 = exit code, $4 = job,
-    # $5 = backend (deb default).
-    # shellcheck disable=SC2016 # $1..$7 are the inner script parameters
+    # $5 = backend (deb default), $6 = fixture arch
+    # (x86_64 default).
+    # shellcheck disable=SC2016 # $1..$8 are the inner script parameters
     bash -c '
         set -euo pipefail
         HARNESS_DIR="$1"; BACKEND="$7"; MODE=engine
+        ARCH="$8"
         TERM_RESULT="$3"; STOCK_SHAPE_FAILURES=0
         expected_result() { echo "$TERM_RESULT"; }
         budget_run_bounded() { shift; "$@"; }
@@ -5369,7 +5372,7 @@ run_engine_shape() {
         assert_stock_shape "$6" engine "$4" "$5"
         echo "continued failures=$STOCK_SHAPE_FAILURES"
     ' _ "$tmp/stockshape" "$tmp/stock-shape.sh" "$2" "$3" "$4" "$1" \
-        "${5:-deb}" 2>&1
+        "${5:-deb}" "${6:-x86_64}" 2>&1
 }
 for shape_case in \
     'buildcrab-extra succeeded 0 succeeded 0' \
@@ -5450,6 +5453,28 @@ for kiwi_nonprimary in \
     case "$stock_out" in
         *"binaries lack a kiwi image artifact"*"continued failures=1"*) ;;
         *) fail_test "engine shape kiwi $kiwi_nonprimary not refused: $stock_out" ;;
+    esac
+done
+# The kiwi primary carries the fixture arch: the
+# aarch64 leg accepts its own primary, and a
+# wrong-arch-only listing fails in both directions
+# (engine mode has no comparator to diff it), as does
+# a primary with no arch segment at all.
+for kiwi_arch_case in \
+    'aarch64 buildcrab-hello.aarch64-1.0.vhdfixed.xz 0' \
+    'aarch64 buildcrab-hello.aarch64-1.0.0-Build1.1.raw.xz 0' \
+    'x86_64 buildcrab-hello.aarch64-1.0.vhdfixed.xz 1' \
+    'aarch64 buildcrab-hello.x86_64-1.0.vhdfixed.xz 1' \
+    'x86_64 buildcrab-hello-1.0.raw.xz 1' \
+    ; do
+    read -r kiwi_arch kiwi_primary kiwi_want <<<"$kiwi_arch_case"
+    printf '_buildenv\n_statistics\n%s\n' "$kiwi_primary" \
+        > "$tmp/stockshape/dualrun/engine/buildcrab-hello/binaries.txt"
+    stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded kiwi "$kiwi_arch")" \
+        || fail_test "engine shape kiwi $kiwi_arch_case exited: $stock_out"
+    case "$stock_out" in
+        *"continued failures=$kiwi_want"*) ;;
+        *) fail_test "engine shape kiwi $kiwi_arch_case: $stock_out" ;;
     esac
 done
 sed -n '/^wait_backend_restart() {/,/^}/p' "$HARNESS_DIR/stand-up.sh" \

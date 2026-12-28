@@ -1705,9 +1705,15 @@ PYEOF
                     # (.docker.tar.xz/.oci.tar.xz) and
                     # vmx-compressed vhd/vhdfixed
                     # (.xz/.bz2) are primaries too; other
-                    # compression stays unmodelled.
+                    # compression stays unmodelled. The
+                    # primary carries the fixture arch
+                    # (<image>.<arch>-<version>[-Build..]):
+                    # a wrong-arch-only listing is not
+                    # this leg's shape, and engine mode
+                    # has no comparator to diff it. ARCH
+                    # is the validated fixture arch token.
                     budget_run_bounded 30 grep -qE \
-                        '\.(install\.iso|raw(\.install\.raw)?(\.xz|\.bz2)?|iso|qcow2(\.xz)?|ovf|ova|(docker|oci)\.tar\.xz|tar|(vhdfixed|vhd)(\.(xz|bz2))?|vmdk|tbz)$' \
+                        "^.+\.$ARCH-[^-]+(-Build[^-]+)?\.(install\.iso|raw(\.install\.raw)?(\.xz|\.bz2)?|iso|qcow2(\.xz)?|ovf|ova|(docker|oci)\.tar\.xz|tar|(vhdfixed|vhd)(\.(xz|bz2))?|vmdk|tbz)$" \
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
                     ;;

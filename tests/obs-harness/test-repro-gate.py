@@ -556,10 +556,6 @@ try:
 finally:
     shutil.rmtree(root, ignore_errors=True)
 
-if FAILURES:
-    print(f"{len(FAILURES)} failures: {FAILURES}")
-    sys.exit(1)
-
 def unperturbed_hostname(_baseline, perturbed):
     record = json.loads((perturbed / "repro-env.json").read_text())
     record["outer"]["hostname"] = "repro-baseline"
@@ -587,5 +583,9 @@ check(
     problems,
 )
 
+
+if FAILURES:
+    print(f"{len(FAILURES)} failures: {FAILURES}")
+    sys.exit(1)
 
 print("all repro-gate tests passed")

@@ -7025,4 +7025,179 @@ mod tests {
         let metadata = std::fs::metadata(&file).unwrap();
         assert_eq!(file_mode(&metadata), None);
     }
+
+    #[test]
+    fn join_dot_components_refuse_at_join_boundary() {
+        // Dot components refuse at the join boundary itself,
+        // with the component named, not via the joined-path
+        // validation behind it.
+        let root = PosixPath::root();
+        for component in [".", ".."] {
+            assert_eq!(
+                root.join(component).unwrap_err(),
+                RunnerError::InvalidPosixPath {
+                    path: component.to_owned(),
+                    reason: "join component must be a single name".to_owned(),
+                },
+                "{component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_text_contains_and_str_equality_read_rendering() {
+        assert!(StepText::literal("plain text").contains("text"));
+        assert!(!StepText::literal("plain text").contains("other"));
+        assert!(StepText::root_path(PosixPath::new("/etc").unwrap()).contains("/etc"));
+        assert!(<StepText as PartialEq<&str>>::eq(
+            &StepText::literal("plain"),
+            &"plain"
+        ));
+        assert!(!<StepText as PartialEq<&str>>::eq(
+            &StepText::literal("plain"),
+            &"other"
+        ));
+    }
+
+    #[test]
+    fn process_outcome_success_is_exit_zero_without_timeout() {
+        assert!(ProcessOutcome::exited(0).success());
+        assert!(!ProcessOutcome::exited(1).success());
+        assert!(!ProcessOutcome::default().success());
+        let timed_out = ProcessOutcome {
+            exit_code: Some(0),
+            timed_out: true,
+            ..Default::default()
+        };
+        assert!(!timed_out.success());
+    }
+
+    #[test]
+    fn prepare_root_counts_written_files_and_refuses_file_root() {
+        let temp = TempRoot::new("prep-count");
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let planned = RootLayoutPlan::new(&root).unwrap().files.len();
+        assert!(planned > 0);
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.written_files, planned);
+
+        // A regular file as host root refuses NotDirectory.
+        let file_root = temp.0.join("file-root");
+        std::fs::write(&file_root, "x").unwrap();
+        let root = RootSpec::new(
+            file_root.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::NotDirectory { path }) if path == file_root
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_tree_match_alone_is_sensitive() {
+        // Protected tree spelled through a symlinked working
+        // directory: the named stack touches it while the
+        // resolved stack diverges, and the absent tree has no
+        // target spelling covering the resolved side. The
+        // named match alone must refuse.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let protected = vec![link.join("child")];
+        assert!(resolved_sensitive_against(Path::new("child"), &link, &protected, false).unwrap());
+        assert!(!resolved_sensitive_against(Path::new("other"), &link, &protected, false).unwrap());
+    }
+
+    #[test]
+    fn walk_resolved_depth_bound_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut resolved = dir.path().to_path_buf();
+        let mut failure = None;
+        let mut budget = WALK_BUDGET;
+        walk_resolved(
+            &mut resolved,
+            Path::new("child"),
+            &mut failure,
+            40,
+            &mut budget,
+        );
+        assert!(failure.is_none());
+        assert_eq!(resolved, dir.path().join("child"));
+
+        let mut resolved = dir.path().to_path_buf();
+        let mut failure = None;
+        let mut budget = WALK_BUDGET;
+        walk_resolved(
+            &mut resolved,
+            Path::new("child"),
+            &mut failure,
+            41,
+            &mut budget,
+        );
+        assert_eq!(failure.unwrap().kind, std::io::ErrorKind::InvalidInput);
+        assert_eq!(resolved, dir.path());
+    }
+
+    #[test]
+    fn container_run_drop_removes_only_owned_cidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join("owned-cidfile");
+        std::fs::write(&owned, "id").unwrap();
+        drop(ContainerRun {
+            program: "podman".to_owned(),
+            cidfile: owned.display().to_string(),
+            owned_cidfile: true,
+            fallback_name: None,
+        });
+        assert!(!owned.exists());
+
+        let caller = dir.path().join("caller-cidfile");
+        std::fs::write(&caller, "id").unwrap();
+        drop(ContainerRun {
+            program: "podman".to_owned(),
+            cidfile: caller.display().to_string(),
+            owned_cidfile: false,
+            fallback_name: None,
+        });
+        assert!(caller.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_remove_waits_for_slow_rm_child() {
+        // An rm child slower than one drain grace but well
+        // inside the bounded wait must finish, not be killed
+        // at the first grace expiry.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("rm-done");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 0.6\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cidfile = dir.path().join("cidfile");
+        std::fs::write(&cidfile, "real-id").unwrap();
+        let run = ContainerRun {
+            program: script.display().to_string(),
+            cidfile: cidfile.display().to_string(),
+            owned_cidfile: false,
+            fallback_name: None,
+        };
+        run.remove(false);
+        assert!(marker.exists(), "rm child killed before finishing");
+    }
 }

@@ -507,10 +507,12 @@ the stock-shape upload sets by `corpus/deb/make-stock.py`,
 the transform tarballs by `corpus/deb/make-transform.py`,
 and `--check` in CI catches a stale set; the control-form
 overlay and `build.origtar` export are not in the corpus,
-whose upload shape is flat files — the overlay is claim
+whose upload shape is flat files — both are claim
 evidence by the local dual-run route
-(`scripts/deb-overlay-dualrun.sh`), the origtar export
-stays fixture-tested); arch `PKGBUILD`
+(`scripts/deb-overlay-dualrun.sh`,
+`scripts/deb-origtar-dualrun.sh`); the origtar
+pristine-tar delta form stays fixture-tested and
+refuses on the claimed tuple); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with

@@ -1,0 +1,4 @@
+Name: buildcrab-e2e-hello
+# Deliberately broken: no pool carries this package,
+# so building against a real pool must fail.
+BuildRequires: buildcrab-e2e-missing

@@ -72,8 +72,11 @@ podman run --rm --network=none \
         dpkg-source -x /tmp/SOURCES/buildcrab-e2e-stampinc_1.2.3-1.dsc \
             /tmp/BUILD >/dev/null 2>&1
         cd /tmp/BUILD
-        package=$(dpkg-parsechangelog | grep -E "^Source:" | awk "{print \$NF}")
-        version=$(dpkg-parsechangelog | grep -E "^Version:" | awk "{print \$NF}")
+        dpkg-parsechangelog > /tmp/changelog-fields
+        grep -E "^Source:" /tmp/changelog-fields > /tmp/changelog-source
+        package=$(awk "{print \$NF}" /tmp/changelog-source)
+        grep -E "^Version:" /tmp/changelog-fields > /tmp/changelog-version
+        version=$(awk "{print \$NF}" /tmp/changelog-version)
         sed -i "s/${package} (${version})/${package} (${version}+6.1)/" \
             debian/changelog
         dpkg-buildpackage -us -uc --source-option=--include-binaries \
@@ -106,14 +109,16 @@ run_engine() {
         cat "$work/engine-$case_name.log" >&2
         exit 1
     }
-    kept=$(sed -n 's/^keeping case root //p' \
-        "$work/engine-$case_name.log" | tail -n 1)
+    sed -n 's/^keeping case root //p' \
+        "$work/engine-$case_name.log" >"$work/kept-$case_name"
+    kept=$(tail -n 1 "$work/kept-$case_name")
     if [ -z "$kept" ] || [ ! -d "$kept/root" ]; then
         echo "deb-dsc-shapes-dualrun: engine case root not kept for $case_name" >&2
         cat "$work/engine-$case_name.log" >&2
         exit 1
     fi
-    engine_deb=$(find "$kept/root" -name "$deb_name" 2>/dev/null | head -n 1)
+    find "$kept/root" -name "$deb_name" >"$work/engine-debs-$case_name" 2>/dev/null || true
+    engine_deb=$(head -n 1 "$work/engine-debs-$case_name")
     if [ -z "$engine_deb" ]; then
         echo "deb-dsc-shapes-dualrun: engine .deb not found under $kept/root" >&2
         exit 1
@@ -140,6 +145,44 @@ podman run --rm --network=none \
     -v "$work/engine-git:/engine-git:ro,z" \
     "$image" sh -c '
         set -eu
+        # Producer status is judged before any sort or
+        # transform: a pipeline reports only its last
+        # command, so two truncated archives emitting
+        # identical partial listings would compare clean.
+        # Every producer captures to a temp file first.
+        tmp=$(mktemp -d)
+        capture() {
+            label=$1; out=$2; shift 2
+            if ! "$@" >"$out"; then
+                echo "producer failed: $label" >&2
+                exit 1
+            fi
+        }
+        sorted_listing() {
+            label=$1; out=$2; shift 2
+            capture "$label" "$out.raw" "$@"
+            sort "$out.raw" >"$out"
+        }
+        same_listing() {
+            label=$1; stock=$2; engine=$3
+            if ! cmp -s "$stock" "$engine"; then
+                echo "$label differs:" >&2
+                echo "stock:" >&2; cat "$stock" >&2
+                echo "engine:" >&2; cat "$engine" >&2
+                exit 1
+            fi
+        }
+        payload_listing() {
+            label=$1; out=$2; deb=$3
+            capture "$label" "$out.raw" dpkg-deb --contents "$deb"
+            awk "{print \$6}" "$out.raw" >"$out.mid"
+            sort "$out.mid" >"$out"
+        }
+        payload_content() {
+            label=$1; out=$2; deb=$3; payload=$4
+            capture "$label" "$out.tar" dpkg-deb --fsys-tarfile "$deb"
+            capture "$label" "$out" tar -xOf "$out.tar" "$payload"
+        }
         compare_shape() {
             stock_dir=$1
             engine_dir=$2
@@ -148,14 +191,9 @@ podman run --rm --network=none \
             changes=$5
             buildinfo=$6
             payload=$7
-            stock_names=$(cd "$stock_dir" && ls | sort)
-            engine_names=$(cd "$engine_dir" && ls | sort)
-            if [ "$stock_names" != "$engine_names" ]; then
-                echo "artifact names differ in $stock_dir:" >&2
-                echo "stock: $stock_names" >&2
-                echo "engine: $engine_names" >&2
-                exit 1
-            fi
+            sorted_listing "stock artifact names" "$tmp/stock-names" ls "$stock_dir"
+            sorted_listing "engine artifact names" "$tmp/engine-names" ls "$engine_dir"
+            same_listing "artifact names in $stock_dir" "$tmp/stock-names" "$tmp/engine-names"
             for field in Package Version Architecture Maintainer Section Priority Description; do
                 stock_field=$(dpkg-deb --field "$stock_dir/$deb" "$field")
                 engine_field=$(dpkg-deb --field "$engine_dir/$deb" "$field")
@@ -164,20 +202,12 @@ podman run --rm --network=none \
                     exit 1
                 fi
             done
-            stock_payload=$(dpkg-deb --contents "$stock_dir/$deb" | awk "{print \$6}" | sort)
-            engine_payload=$(dpkg-deb --contents "$engine_dir/$deb" | awk "{print \$6}" | sort)
-            if [ "$stock_payload" != "$engine_payload" ]; then
-                echo ".deb payload differs:" >&2
-                echo "stock: $stock_payload" >&2
-                echo "engine: $engine_payload" >&2
-                exit 1
-            fi
-            stock_hello=$(dpkg-deb --fsys-tarfile "$stock_dir/$deb" | tar -xO "$payload")
-            engine_hello=$(dpkg-deb --fsys-tarfile "$engine_dir/$deb" | tar -xO "$payload")
-            if [ "$stock_hello" != "$engine_hello" ]; then
-                echo "payload content differs" >&2
-                exit 1
-            fi
+            payload_listing "stock .deb payload" "$tmp/stock-payload" "$stock_dir/$deb"
+            payload_listing "engine .deb payload" "$tmp/engine-payload" "$engine_dir/$deb"
+            same_listing ".deb payload" "$tmp/stock-payload" "$tmp/engine-payload"
+            payload_content "stock payload content" "$tmp/stock-hello" "$stock_dir/$deb" "$payload"
+            payload_content "engine payload content" "$tmp/engine-hello" "$engine_dir/$deb" "$payload"
+            same_listing "payload content" "$tmp/stock-hello" "$tmp/engine-hello"
             for field in Format Source Version Binary Architecture Maintainer Build-Depends; do
                 stock_field=$(grep "^$field:" "$stock_dir/$dsc")
                 engine_field=$(grep "^$field:" "$engine_dir/$dsc")
@@ -196,8 +226,8 @@ podman run --rm --network=none \
                     fi
                 done
             done
-            echo "deb dsc dual-run clean: $stock_names" | tr "\n" " "
-            echo
+            tr "\n" " " <"$tmp/stock-names" >"$tmp/clean-names"
+            echo "deb dsc dual-run clean: $(cat "$tmp/clean-names")"
         }
         compare_shape /stock-stampinc /engine-stampinc \
             buildcrab-e2e-stampinc_1.2.3-1+6.1_all.deb \
@@ -206,41 +236,25 @@ podman run --rm --network=none \
             buildcrab-e2e-stampinc_1.2.3-1+6.1_amd64.buildinfo \
             ./usr/share/buildcrab-e2e-stampinc/hello.txt
         debian_tar=buildcrab-e2e-stampinc_1.2.3-1+6.1.debian.tar.xz
-        stock_debian=$(tar -tf "/stock-stampinc/$debian_tar" | sort)
-        engine_debian=$(tar -tf "/engine-stampinc/$debian_tar" | sort)
-        if [ "$stock_debian" != "$engine_debian" ]; then
-            echo "rebuilt debian tarball listing differs:" >&2
-            echo "stock: $stock_debian" >&2
-            echo "engine: $engine_debian" >&2
-            exit 1
-        fi
+        sorted_listing "stock debian tarball" "$tmp/stock-debian" tar -tf "/stock-stampinc/$debian_tar"
+        sorted_listing "engine debian tarball" "$tmp/engine-debian" tar -tf "/engine-stampinc/$debian_tar"
+        same_listing "rebuilt debian tarball listing" "$tmp/stock-debian" "$tmp/engine-debian"
         for entry in debian/blob.bin debian/source/include-binaries debian/changelog; do
-            stock_sum=$(tar -xOf "/stock-stampinc/$debian_tar" "$entry" | sha256sum | awk "{print \$1}")
-            engine_sum=$(tar -xOf "/engine-stampinc/$debian_tar" "$entry" | sha256sum | awk "{print \$1}")
-            if [ "$stock_sum" != "$engine_sum" ]; then
-                echo "rebuilt debian tarball $entry differs" >&2
-                exit 1
-            fi
+            capture "stock debian entry" "$tmp/stock-entry" tar -xOf "/stock-stampinc/$debian_tar" "$entry"
+            capture "engine debian entry" "$tmp/engine-entry" tar -xOf "/engine-stampinc/$debian_tar" "$entry"
+            same_listing "rebuilt debian tarball $entry" "$tmp/stock-entry" "$tmp/engine-entry"
         done
         orig_tar=buildcrab-e2e-stampinc_1.2.3.orig.tar.gz
-        stock_orig=$(tar -tzf "/stock-stampinc/$orig_tar" | sort)
-        engine_orig=$(tar -tzf "/engine-stampinc/$orig_tar" | sort)
-        if [ "$stock_orig" != "$engine_orig" ]; then
-            echo "orig tarball listing differs" >&2
-            exit 1
-        fi
+        sorted_listing "stock orig tarball" "$tmp/stock-orig" tar -tzf "/stock-stampinc/$orig_tar"
+        sorted_listing "engine orig tarball" "$tmp/engine-orig" tar -tzf "/engine-stampinc/$orig_tar"
+        same_listing "orig tarball listing" "$tmp/stock-orig" "$tmp/engine-orig"
         compare_shape /stock-git /engine-git \
             buildcrab-e2e-git_1.2.3_all.deb \
             buildcrab-e2e-git_1.2.3.dsc \
             buildcrab-e2e-git_1.2.3_amd64.changes \
             buildcrab-e2e-git_1.2.3_amd64.buildinfo \
             ./usr/share/buildcrab-e2e-git/hello.txt
-        stock_heads=$(git bundle list-heads /stock-git/buildcrab-e2e-git_1.2.3.git | sort)
-        engine_heads=$(git bundle list-heads /engine-git/buildcrab-e2e-git_1.2.3.git | sort)
-        if [ "$stock_heads" != "$engine_heads" ]; then
-            echo "git bundle heads differ:" >&2
-            echo "stock: $stock_heads" >&2
-            echo "engine: $engine_heads" >&2
-            exit 1
-        fi
+        sorted_listing "stock git bundle heads" "$tmp/stock-heads" git bundle list-heads /stock-git/buildcrab-e2e-git_1.2.3.git
+        sorted_listing "engine git bundle heads" "$tmp/engine-heads" git bundle list-heads /engine-git/buildcrab-e2e-git_1.2.3.git
+        same_listing "git bundle heads" "$tmp/stock-heads" "$tmp/engine-heads"
     '

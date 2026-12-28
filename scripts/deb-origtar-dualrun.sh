@@ -106,13 +106,15 @@ BUILDCRAB_E2E_KEEP=1 scripts/e2e-live.sh deb_origtar_builds \
     cat "$work/engine.log" >&2
     exit 1
 }
-kept=$(sed -n 's/^keeping case root //p' "$work/engine.log" | tail -n 1)
+sed -n 's/^keeping case root //p' "$work/engine.log" >"$work/kept-roots"
+kept=$(tail -n 1 "$work/kept-roots")
 if [ -z "$kept" ] || [ ! -d "$kept/root" ]; then
     echo "deb-origtar-dualrun: engine case root not kept" >&2
     cat "$work/engine.log" >&2
     exit 1
 fi
-engine_deb=$(find "$kept/root" -name 'buildcrab-e2e-origtar_1.2.3_all.deb' 2>/dev/null | head -n 1)
+find "$kept/root" -name 'buildcrab-e2e-origtar_1.2.3_all.deb' >"$work/engine-debs" 2>/dev/null || true
+engine_deb=$(head -n 1 "$work/engine-debs")
 if [ -z "$engine_deb" ]; then
     echo "deb-origtar-dualrun: engine .deb not found under $kept/root" >&2
     exit 1
@@ -137,14 +139,47 @@ podman run --rm --network=none \
     -v "$work/engine:/engine:ro,z" \
     "$image" sh -c '
         set -eu
-        stock_names=$(cd /stock && ls | sort)
-        engine_names=$(cd /engine && ls | sort)
-        if [ "$stock_names" != "$engine_names" ]; then
-            echo "artifact names differ:" >&2
-            echo "stock: $stock_names" >&2
-            echo "engine: $engine_names" >&2
-            exit 1
-        fi
+        # Producer status is judged before any sort or
+        # transform: a pipeline reports only its last
+        # command, so two truncated archives emitting
+        # identical partial listings would compare clean.
+        # Every producer captures to a temp file first.
+        tmp=$(mktemp -d)
+        capture() {
+            label=$1; out=$2; shift 2
+            if ! "$@" >"$out"; then
+                echo "producer failed: $label" >&2
+                exit 1
+            fi
+        }
+        sorted_listing() {
+            label=$1; out=$2; shift 2
+            capture "$label" "$out.raw" "$@"
+            sort "$out.raw" >"$out"
+        }
+        same_listing() {
+            label=$1; stock=$2; engine=$3
+            if ! cmp -s "$stock" "$engine"; then
+                echo "$label differs:" >&2
+                echo "stock:" >&2; cat "$stock" >&2
+                echo "engine:" >&2; cat "$engine" >&2
+                exit 1
+            fi
+        }
+        payload_listing() {
+            label=$1; out=$2; deb=$3
+            capture "$label" "$out.raw" dpkg-deb --contents "$deb"
+            awk "{print \$6}" "$out.raw" >"$out.mid"
+            sort "$out.mid" >"$out"
+        }
+        payload_content() {
+            label=$1; out=$2; deb=$3; payload=$4
+            capture "$label" "$out.tar" dpkg-deb --fsys-tarfile "$deb"
+            capture "$label" "$out" tar -xOf "$out.tar" "$payload"
+        }
+        sorted_listing "stock artifact names" "$tmp/stock-names" ls /stock
+        sorted_listing "engine artifact names" "$tmp/engine-names" ls /engine
+        same_listing "artifact names" "$tmp/stock-names" "$tmp/engine-names"
         deb=buildcrab-e2e-origtar_1.2.3_all.deb
         for field in Package Version Architecture Maintainer Section Priority Description; do
             stock_field=$(dpkg-deb --field "/stock/$deb" "$field")
@@ -154,21 +189,13 @@ podman run --rm --network=none \
                 exit 1
             fi
         done
-        stock_payload=$(dpkg-deb --contents "/stock/$deb" | awk "{print \$6}" | sort)
-        engine_payload=$(dpkg-deb --contents "/engine/$deb" | awk "{print \$6}" | sort)
-        if [ "$stock_payload" != "$engine_payload" ]; then
-            echo ".deb payload differs:" >&2
-            echo "stock: $stock_payload" >&2
-            echo "engine: $engine_payload" >&2
-            exit 1
-        fi
+        payload_listing "stock .deb payload" "$tmp/stock-payload" "/stock/$deb"
+        payload_listing "engine .deb payload" "$tmp/engine-payload" "/engine/$deb"
+        same_listing ".deb payload" "$tmp/stock-payload" "$tmp/engine-payload"
         payload=./usr/share/buildcrab-e2e-origtar/hello.txt
-        stock_hello=$(dpkg-deb --fsys-tarfile "/stock/$deb" | tar -xO "$payload")
-        engine_hello=$(dpkg-deb --fsys-tarfile "/engine/$deb" | tar -xO "$payload")
-        if [ "$stock_hello" != "$engine_hello" ]; then
-            echo "payload content differs" >&2
-            exit 1
-        fi
+        payload_content "stock payload content" "$tmp/stock-hello" "/stock/$deb" "$payload"
+        payload_content "engine payload content" "$tmp/engine-hello" "/engine/$deb" "$payload"
+        same_listing "payload content" "$tmp/stock-hello" "$tmp/engine-hello"
         dsc=buildcrab-e2e-origtar_1.2.3.dsc
         for field in Source Version Binary Architecture Maintainer Build-Depends; do
             stock_field=$(grep "^$field:" "/stock/$dsc")
@@ -179,14 +206,13 @@ podman run --rm --network=none \
             fi
         done
         tarball=buildcrab-e2e-origtar_1.2.3.tar.xz
-        stock_tar=$(tar -tf "/stock/$tarball" | sed "s|^[^/]*/||" | sort)
-        engine_tar=$(tar -tf "/engine/$tarball" | sed "s|^[^/]*/||" | sort)
-        if [ "$stock_tar" != "$engine_tar" ]; then
-            echo "source tarball payload differs:" >&2
-            echo "stock: $stock_tar" >&2
-            echo "engine: $engine_tar" >&2
-            exit 1
-        fi
+        capture "stock source tarball" "$tmp/stock-tar.raw" tar -tf "/stock/$tarball"
+        sed "s|^[^/]*/||" "$tmp/stock-tar.raw" >"$tmp/stock-tar.mid"
+        sort "$tmp/stock-tar.mid" >"$tmp/stock-tar"
+        capture "engine source tarball" "$tmp/engine-tar.raw" tar -tf "/engine/$tarball"
+        sed "s|^[^/]*/||" "$tmp/engine-tar.raw" >"$tmp/engine-tar.mid"
+        sort "$tmp/engine-tar.mid" >"$tmp/engine-tar"
+        same_listing "source tarball payload" "$tmp/stock-tar" "$tmp/engine-tar"
         for file in buildcrab-e2e-origtar_1.2.3_amd64.changes buildcrab-e2e-origtar_1.2.3_amd64.buildinfo; do
             for field in Source Version; do
                 stock_field=$(grep "^$field:" "/stock/$file")
@@ -198,20 +224,12 @@ podman run --rm --network=none \
             done
         done
         for export in upstream.tar.gz pristine.tar.gz; do
-            stock_orig=$(tar -tzf "/stock/$export" | sort)
-            engine_orig=$(tar -tzf "/engine/$export" | sort)
-            if [ "$stock_orig" != "$engine_orig" ]; then
-                echo "exported $export listing differs:" >&2
-                echo "stock: $stock_orig" >&2
-                echo "engine: $engine_orig" >&2
-                exit 1
-            fi
-            stock_orig_sum=$(gzip -dc "/stock/$export" | sha256sum | awk "{print \$1}")
-            engine_orig_sum=$(gzip -dc "/engine/$export" | sha256sum | awk "{print \$1}")
-            if [ "$stock_orig_sum" != "$engine_orig_sum" ]; then
-                echo "exported $export payload bytes differ" >&2
-                exit 1
-            fi
+            sorted_listing "stock $export" "$tmp/stock-export" tar -tzf "/stock/$export"
+            sorted_listing "engine $export" "$tmp/engine-export" tar -tzf "/engine/$export"
+            same_listing "exported $export listing" "$tmp/stock-export" "$tmp/engine-export"
+            capture "stock $export bytes" "$tmp/stock-export.bytes" gzip -dc "/stock/$export"
+            capture "engine $export bytes" "$tmp/engine-export.bytes" gzip -dc "/engine/$export"
+            same_listing "exported $export payload bytes" "$tmp/stock-export.bytes" "$tmp/engine-export.bytes"
         done
         # The delta form recreates the original tarball
         # byte-identical in both arms, gzip header included.
@@ -219,6 +237,6 @@ podman run --rm --network=none \
             echo "exported pristine.tar.gz recreated bytes differ" >&2
             exit 1
         fi
-        echo "deb origtar dual-run clean: $stock_names" | tr "\n" " "
-        echo
+        tr "\n" " " <"$tmp/stock-names" >"$tmp/clean-names"
+        echo "deb origtar dual-run clean: $(cat "$tmp/clean-names")"
     '

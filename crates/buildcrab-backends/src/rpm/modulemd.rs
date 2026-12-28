@@ -30,8 +30,29 @@
 //! sentinel collisions) refuse naming the construct
 //! instead of being dropped or approximated.
 //!
-//! Fail closed: a `.pst` sidecar (Perl Storable, no typed
-//! reader), a document that is not exactly one `modulemd`
+//! The `.pst` refusal is a recorded scope decision, not
+//! an unmodelled gap: the `.pst` sidecar is the
+//! production OBS input (`bs_worker` writes it with
+//! `Storable::nstore`, highest precedence), so refusing
+//! it refuses OBS-server module-stream builds and only
+//! local YAML-sidecar module builds are modelled. That
+//! cost stands until a typed Storable reader exists
+//! that is safe on package-controlled input. The only
+//! Rust candidate, `chrysalis`, is unmaintained
+//! since publish and its Storable parser aborts the
+//! process on crafted nesting and counts (no depth
+//! limit, unclamped capacity from the stream); a
+//! hand-rolled parser and shelling to Perl
+//! `Storable::retrieve` (blessed-hook execution on
+//! package input) are both worse than refusing by
+//! name. Revisit when `chrysalis` ships fixed
+//! depth/count/trailing-byte handling or another
+//! maintained reader appears; the reader then feeds
+//! the validation and stamp pipeline here unchanged.
+//!
+//! Fail closed: a `.pst` sidecar (Perl Storable; the
+//! scope decision below), a document that is not exactly
+//! one `modulemd`
 //! v2 document plus optional `modulemd-defaults` v1
 //! documents, a sidecar that is not a regular file, and a
 //! sidecar that cannot be read refuse naming the file

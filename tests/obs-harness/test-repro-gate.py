@@ -72,6 +72,10 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "tmpdir": "/tmp",
             "umask": "0022",
             "junk_env": "baseline",
+            "home": "/root",
+            "cpu_affinity": "0",
+            "build_path": "/var/cache/obs/worker/root_1",
+            "dir_order": "sorted",
         }
         if arm == "baseline"
         else {
@@ -81,6 +85,10 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "tmpdir": "/tmp/repro-perturbed",
             "umask": "0027",
             "junk_env": "perturbed",
+            "home": "/tmp/repro-home",
+            "cpu_affinity": "0,1",
+            "build_path": "/var/cache/obs/worker-perturbed/root_1",
+            "dir_order": "reverse",
         }
     )
     record = {
@@ -193,6 +201,49 @@ check(
     "one unperturbed dimension refuses",
     problems
     == ["outer timezone is not perturbed: 'UTC' in both arms"],
+    problems,
+)
+
+
+def cpu_count_same(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["cpu_affinity"] = "1"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(cpu_count_same)
+check(
+    "same CPU count on other CPUs refuses",
+    any("cpu_affinity count is not perturbed" in p for p in problems),
+    problems,
+)
+
+
+def home_same(baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    base = json.loads((baseline / "repro-env.json").read_text())
+    record["outer"]["home"] = base["outer"]["home"]
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(home_same)
+check(
+    "unperturbed HOME refuses",
+    problems == ["outer home is not perturbed: '/root' in both arms"],
+    problems,
+)
+
+
+def dir_order_unmodelled(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["dir_order"] = "shuffled"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(dir_order_unmodelled)
+check(
+    "unmodelled dir_order refuses",
+    any("dir_order is not modelled" in p for p in problems),
     problems,
 )
 

@@ -31,7 +31,8 @@ pass, and every package is attempted so all differences
 report together. A corpus difference unclaims the entry
 until it is re-proven. Full-tier packages beyond an
 entry's evidence tuple (the deb stock/debtransform
-shapes, the rpm modulemd package) are corpus-modelled,
+shapes; the rpm modulemd package on the Leap and
+aarch64 entries) are corpus-modelled,
 not claim evidence, until a clean full dual-run updates
 the tuple; adding a package to the tier never claims it. An unclaimed entry is refused by
 the engine at init; its dual-run is local prep evidence

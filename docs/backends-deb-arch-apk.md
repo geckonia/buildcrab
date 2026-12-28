@@ -411,10 +411,15 @@ dsc slot: a single `.dsc` wins over the overlay and the
 tree, else the `debian.control` overlay (a lone
 `_service:`-prefixed spelling counts, as the source view
 strips it) wins over `debian/control`; several `.dsc`
-files, both overlay spellings, or a non-deb recipe beside
-them stays ambiguous and refuses. A leading-dot name
-is never a directory candidate, as in stock expansion
-(dotglob off).
+files, both overlay spellings with no `.dsc`, or a
+non-deb recipe beside them stays ambiguous and refuses.
+A single `.dsc` beside both overlay spellings picks the
+`.dsc`, and the source view then refuses the stripping
+collision between the spellings. A raw leading-dot name
+is never a directory candidate for any recipe type, as
+in stock expansion (dotglob off); the raw name is
+judged, so a `_service:`-prefixed hidden `.dsc` still
+counts, and an explicit recipe path is unaffected.
 
 The scheduler `release` field is a counter stamp with stock
 opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`

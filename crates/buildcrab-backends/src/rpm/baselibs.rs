@@ -2744,15 +2744,12 @@ mod tests {
             // target that does not apply suppresses nothing;
             // both still refuse below, not here.
             Some("package demo\nblock!\npackage other\n"),
-            // Prefixes alone name nothing; an unknown line in
-            // another package's section is inert, as stock dies
-            // only when the section matches. An arch prefix is
-            // one exact value: a comma list never equals the
-            // build arch, so stock skips the line.
-            Some("arch i586\ntargettype 32bit\n"),
-            Some("arch ppc,i586 package demo\n"),
+            // An unknown line in another package's section
+            // is inert, as stock dies only when the section
+            // matches. Prefixes alone are not a noop: they
+            // refuse below, in
+            // `malformed_targets_and_section_forms_are_unrecognised`.
             Some("package other\nfoo bar\npackage other extra\n"),
-            Some("arch ppc,i586 package other\n"),
         ] {
             let (dir, summary) = fixture(SPEC, conf);
             validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
@@ -3506,8 +3503,11 @@ mod tests {
         let error =
             baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
                 .unwrap_err();
+        // The shared grammar refuses a dot-component target
+        // arch as outside the modelled grammar, before any
+        // consumer target judgement.
         assert!(
-            error.to_string().contains("target architecture"),
+            error.to_string().contains("outside the modelled grammar"),
             "dot-component target arch refuses: {error}"
         );
     }
@@ -4176,8 +4176,23 @@ mod tests {
     #[test]
     fn malformed_targets_and_section_forms_are_unrecognised() {
         for conf in [
+            // Prefixes alone name and narrow nothing: the
+            // grammar records them unrecognised instead of
+            // dropping them, so generation refuses rather
+            // than applying the following naming unnarrowed.
+            "arch i586\ntargettype 32bit\n",
+            "arch i586\ndemo\n",
+            "targettype 32bit\ndemo\n",
             "arch i586 targets\n",
             "arch <arch> targets x86_64:32bit\n",
+            // Stock reads an arch prefix as one exact value,
+            // so a comma list never equals the build arch and
+            // stock skips the line. The shared grammar does
+            // not model a comma in an arch prefix, so the
+            // line refuses fail-closed instead of being
+            // skipped in silence.
+            "arch ppc,i586 package demo\n",
+            "arch ppc,i586 package other\n",
             "foo demo.foo\n",
             "package demo.foo extra\n",
             "demo.foo extra\n",

@@ -9495,10 +9495,11 @@ def compare(
             diffs.append(f"{label} succeeded but log lacks finished marker")
         if code == "failed" and "failed" not in markers:
             diffs.append(f"{label} failed but log lacks failed marker")
-    # Kiwi sidecar pairing and artifact identity
-    # coherence, per arm whatever the result (the
-    # presence checks below are success-only; broken
-    # sidecar evidence is not).
+    # Kiwi sidecar pairing, artifact identity
+    # coherence, and cell arch, per arm whatever the
+    # result (the presence checks below are
+    # success-only; broken or wrong-cell artifact
+    # evidence is not).
     if backend == "kiwi":
         for label, snap in (("stock", stock),
                             ("engine", engine)):
@@ -9524,6 +9525,23 @@ def compare(
                     f"image identities: "
                     f"{sorted(identities, key=repr)!r}"
                 )
+            # The image identity anchors to this cell
+            # whatever the result: a failed arm listing
+            # a coherent wrong-arch identity identical
+            # in both arms is wrong-cell evidence, never
+            # parity (an x86_64 image is not aarch64 leg
+            # evidence). The recipe-stem SBOM carries no
+            # arch slot and is exempt.
+            for name in snap["binaries"]:
+                parsed = parse_kiwi_artifact_name(
+                    name, arm_package)
+                if parsed is None or parsed[2] is None:
+                    continue
+                if parsed[2] != arch:
+                    diffs.append(
+                        f"{label} kiwi artifact {name!r} "
+                        f"arch is not the cell arch {arch!r}"
+                    )
             # One container type per arm, and container
             # meta/SBOM pairs with its own type's archive:
             # a .docker SBOM/containerinfo beside an .oci
@@ -9630,11 +9648,11 @@ def compare(
                     f"image artifact of {arm_package!r}: "
                     f"{snap['binaries']!r}"
                 )
-            # The primary anchors to this cell: its arch
-            # is the fixture arch and, beside an
-            # incarnation _buildenv release, it carries
-            # the -Build stamp; identical wrong-cell
-            # arms are not parity.
+            # Beside an incarnation _buildenv release
+            # the primary carries the -Build stamp;
+            # identical unstamped arms are not parity.
+            # Cell arch judges above, whatever the
+            # result.
             for name in snap["binaries"]:
                 parsed = parse_kiwi_artifact_name(
                     name, arm_package)
@@ -9642,11 +9660,6 @@ def compare(
                     # The recipe-stem SBOM carries no arch
                     # or stamp slot to anchor.
                     continue
-                if parsed[2] != arch:
-                    diffs.append(
-                        f"{label} kiwi artifact {name!r} "
-                        f"arch is not the cell arch {arch!r}"
-                    )
                 stamp = buildenv_by_label[label][1]
                 if stamp is not None and parsed[4] is None:
                     diffs.append(

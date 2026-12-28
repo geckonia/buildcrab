@@ -209,8 +209,14 @@ Target supported set (not yet supported):
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
-  staged noinstall archive dependency, podman build/save
-  `--pull=never`, stock-stem `<stem>.tar` beside a
+  staged noinstall archive dependency, podman build and
+  save/push (OCI archive)
+  `--pull=never` with the stock format/squash defaults
+  pinned (`--format docker`, `--layers=false`;
+  `container-build-format:oci`, `#!NoSquash`, and a
+  non-gzip `container-compression-format` OCI archive
+  judged whole, garbage values refusing instead of
+  stock silently ignoring them), stock-stem `<stem>.tar` beside a
   `<stem>.containerinfo` sidecar in stock shape
   (BuildName/BuildVersion/Milestone/BuildTag plus
   scheduler release and metadata buildtime/disturl,

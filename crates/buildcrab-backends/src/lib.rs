@@ -836,6 +836,8 @@ pub fn validate_buildflags(
     let mut full_timestamps: Option<&str> = None;
     let mut ccache_type: Option<&str> = None;
     let mut container_timestamp: Option<ContainerTimestamp> = None;
+    let mut container_format: Option<&str> = None;
+    let mut container_compression: Option<&str> = None;
     let mut useccache_applies = false;
     for flag in values {
         let (name, value) = match flag.split_once(':') {
@@ -927,6 +929,49 @@ pub fn validate_buildflags(
                     }
                 }
                 judged.is_some()
+            }
+            // The stock docker recipe builds --format docker
+            // unless container-build-format is exactly oci,
+            // silently ignoring every other value, and saves
+            // a docker archive unless
+            // container-compression-format names a non-gzip
+            // compression, passing any string to podman.
+            // Judged whole instead: only the modelled values
+            // pass, conflicting repeats refuse, and the
+            // docker plan stamps the choice. No other stock
+            // recipe consumes either flag, so a judged value
+            // passes elsewhere like dockerarg.
+            "container-build-format" => {
+                let judged = matches!(value, Some("docker" | "oci"));
+                if judged {
+                    match container_format {
+                        Some(existing) if Some(existing) != value => {
+                            return Err(BackendError::Unsupported(
+                                "buildflag container-build-format is not supported by this backend; \
+                                 refusing instead of dropping it"
+                                    .into(),
+                            ));
+                        }
+                        _ => container_format = value,
+                    }
+                }
+                judged
+            }
+            "container-compression-format" => {
+                let judged = matches!(value, Some("gzip" | "zstd" | "zstd:chunked"));
+                if judged {
+                    match container_compression {
+                        Some(existing) if Some(existing) != value => {
+                            return Err(BackendError::Unsupported(
+                                "buildflag container-compression-format is not supported by this backend; \
+                                 refusing instead of dropping it"
+                                    .into(),
+                            ));
+                        }
+                        _ => container_compression = value,
+                    }
+                }
+                judged
             }
             "obsgendiff" => matches!(value, None | Some("0" | "1")),
             // SBOM files for a repository are generated
@@ -1778,9 +1823,9 @@ mod tests {
         // value included), every silently-ignored shape
         // refuses naming the flag
         // without echoing the value, instead of stock
-        // silently ignoring it. The other stock
-        // recipe-consumed container flags are unknown
-        // names and refuse the same way.
+        // silently ignoring it. The container format
+        // flags and container-timestamp are modelled
+        // below; garbage values refuse the same way.
         let docker = BuildflagPolicy::docker();
         for flag in [
             "dockerarg:TARGETARCH=amd64",
@@ -1808,8 +1853,10 @@ mod tests {
             "dockerarg:=amd64",
             "dockerarg:-DASH=amd64",
             "dockerarg:HAS SPACE=amd64",
-            "container-build-format:oci",
-            "container-compression-format:zstd",
+            "container-build-format:banana",
+            "container-build-format",
+            "container-compression-format:banana",
+            "container-compression-format",
         ] {
             let error = validate_buildflags(&flags(&[flag]), docker, known).unwrap_err();
             let name = flag.split(':').next().unwrap();
@@ -1830,6 +1877,44 @@ mod tests {
         );
         assert!(docker_build_args(&flags(&["dockerarg:banana"])).is_err());
         assert!(docker_build_args(&flags(&["dockerarg"])).is_err());
+        // Judged container format values pass under every
+        // policy (only the docker plan stamps them);
+        // conflicting repeats refuse naming the flag.
+        for flag in [
+            "container-build-format:docker",
+            "container-build-format:oci",
+            "container-compression-format:gzip",
+            "container-compression-format:zstd",
+            "container-compression-format:zstd:chunked",
+        ] {
+            for policy in [
+                docker,
+                BuildflagPolicy::kiwi(),
+                BuildflagPolicy::rpm(),
+                BuildflagPolicy::scheduler_only(),
+            ] {
+                assert!(
+                    validate_buildflags(&flags(&[flag]), policy, known).is_ok(),
+                    "{flag}"
+                );
+            }
+        }
+        for pair in [
+            [
+                "container-build-format:docker",
+                "container-build-format:oci",
+            ],
+            [
+                "container-compression-format:gzip",
+                "container-compression-format:zstd",
+            ],
+        ] {
+            let error = validate_buildflags(&flags(&pair), docker, known).unwrap_err();
+            assert!(
+                error.to_string().contains("container-"),
+                "{pair:?}: {error}"
+            );
+        }
         // Kiwi does not consume dockerarg, so its existing
         // behaviour is unchanged: a value passes, a bare
         // flag refuses. Its own stock recipe-consumed

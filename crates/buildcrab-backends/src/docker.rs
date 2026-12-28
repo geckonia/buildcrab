@@ -1,5 +1,6 @@
 //! Docker backend: container recipe delegated to
-//! `podman build`/`podman save` in the prepared root,
+//! `podman build` and `podman save`/`podman push`
+//! (OCI archive) in the prepared root,
 //! offline.
 //!
 //! Narrow core: single-stage recipes with `#!BuildTag:`
@@ -8,7 +9,12 @@
 //! one resolved dependency (name without tag, tag as the
 //! constraint) and loaded with `podman load` from the
 //! staged noinstall archive before the build; the build
-//! itself runs `--pull=never --network=none`, so a base
+//! itself runs `--pull=never --network=none` with the
+//! stock format/squash defaults pinned (`--format
+//! docker`, `--layers=false`; `container-build-format:oci`
+//! and `#!NoSquash` judged whole instead of dropped, and
+//! a non-gzip `container-compression-format` saves the
+//! stock OCI archive), so a base
 //! archive whose manifest tag is not the `FROM` reference
 //! fails the build instead of pulling or silently
 //! building on another base; the archive architecture
@@ -110,6 +116,7 @@ struct DockerRecipe {
     name: Option<String>,
     version: Option<String>,
     milestone: Option<String>,
+    nosquash: bool,
 }
 
 /// One modelled base image: the `FROM` reference split
@@ -290,6 +297,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
     let mut version = None;
     let mut release = None;
     let mut milestone = None;
+    let mut nosquash = false;
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -325,6 +333,21 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
                             "docker recipe repeats #!{key}:; refusing"
                         )));
                     }
+                }
+                // Stock squashes by default and only the
+                // exact bare `#!NoSquash` directive disables
+                // it; a value-carrying or differently cased
+                // spelling stock silently ignores (building
+                // squashed) refuses by name instead.
+                "NoSquash" if directive == "NoSquash" => {
+                    nosquash = true;
+                }
+                "NoSquash" => {
+                    return Err(unsupported(
+                        "docker #!NoSquash directive is not the exact bare form; \
+                         refusing instead of building unsquashed where stock squashes"
+                            .into(),
+                    ));
                 }
                 "UseOBSRepositories" => {
                     return Err(unsupported(
@@ -523,6 +546,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
         name,
         version,
         milestone,
+        nosquash,
     })
 }
 
@@ -830,6 +854,43 @@ fn build_arguments(request: &BuildRequest) -> Result<Vec<String>, BackendError> 
     docker_build_args(values)
 }
 
+/// The stock build/archive formats the request's
+/// `buildflags` distro setting carries, judged whole at
+/// every boundary (init, declare, plan) through the
+/// shared validator under the docker policy, so a
+/// malformed or conflicting container format flag refuses
+/// before the build instead of stock silently ignoring
+/// it. Defaults are stock's: `--format docker` and a
+/// gzip docker archive; `container-build-format:oci`
+/// and a non-gzip `container-compression-format` select
+/// the OCI forms. No setting, stock defaults.
+fn container_formats(request: &BuildRequest) -> Result<(&'static str, &'static str), BackendError> {
+    let mut build_format = "docker";
+    let mut compression = "gzip";
+    let Some(values) = request.distro().settings().get("buildflags") else {
+        return Ok((build_format, compression));
+    };
+    validate_buildflags(
+        values,
+        BuildflagPolicy::docker(),
+        BuildflagContext {
+            package: package_identity(request.metadata().package(), request.metadata().disturl()),
+            ..Default::default()
+        },
+    )?;
+    for flag in values {
+        match flag.as_str() {
+            "container-build-format:docker" => build_format = "docker",
+            "container-build-format:oci" => build_format = "oci",
+            "container-compression-format:gzip" => compression = "gzip",
+            "container-compression-format:zstd" => compression = "zstd",
+            "container-compression-format:zstd:chunked" => compression = "zstd:chunked",
+            _ => {}
+        }
+    }
+    Ok((build_format, compression))
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -869,6 +930,7 @@ impl RecipeBackend for DockerBackend {
         // a garbage flag or a missing named input refuses
         // before the root is adopted, not at plan.
         resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
+        container_formats(request)?;
         if request
             .metadata()
             .container_annotation()
@@ -911,6 +973,7 @@ impl RecipeBackend for DockerBackend {
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         build_arguments(request)?;
         resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
+        container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
@@ -935,13 +998,23 @@ impl RecipeBackend for DockerBackend {
         let staged_base = staged_base_image(request, &recipe)?;
         let other = request.root_layout().other().to_owned();
         let recipe_dir = staged_recipe_dir(request);
+        let (build_format, compression) = container_formats(request)?;
         let mut build_args = vec![
             StepText::literal("build"),
             StepText::literal("--network=none"),
             StepText::literal("--pull=never"),
             StepText::literal("--platform"),
             StepText::literal(platform(request.arch())?),
+            // Stock defaults pinned: podman alone defaults
+            // to the OCI format with intermediate layers,
+            // stock to the docker format squashed into one
+            // layer unless `#!NoSquash` says otherwise.
+            StepText::literal("--format"),
+            StepText::literal(build_format),
         ];
+        if !recipe.nosquash {
+            build_args.push(StepText::literal("--layers=false"));
+        }
         // Build arguments as stock stamps them: each
         // dockerarg in config order, then the flavour
         // stamp, so BUILD_FLAVOR carries the recipe
@@ -986,19 +1059,27 @@ impl RecipeBackend for DockerBackend {
         .with_workdir(workdir(&recipe_dir)?)
         .with_nested_userns(true);
         let archive = other.join(format!("{stem}.tar"));
-        let save_step = Step::build(
-            "podman-save",
-            BuildCommand::new_typed(
-                "podman",
-                vec![
-                    StepText::literal("save"),
-                    StepText::literal("-o"),
-                    StepText::root_path(workdir(&archive)?),
-                    StepText::literal(recipe.tags[0].clone()),
-                ],
-            )?,
-        )
-        .with_nested_userns(true);
+        // Stock archive shape: a docker archive through
+        // `podman save`, or an OCI archive carrying the
+        // judged non-gzip compression through `podman
+        // push` to the oci-archive transport.
+        let save_args = if compression == "gzip" {
+            vec![
+                StepText::literal("save"),
+                StepText::literal("-o"),
+                StepText::root_path(workdir(&archive)?),
+                StepText::literal(recipe.tags[0].clone()),
+            ]
+        } else {
+            vec![
+                StepText::literal("push"),
+                StepText::literal(format!("--compression-format={compression}")),
+                StepText::literal(recipe.tags[0].clone()),
+                StepText::literal_then_root_path("oci-archive:", workdir(&archive)?),
+            ]
+        };
+        let save_step = Step::build("podman-save", BuildCommand::new_typed("podman", save_args)?)
+            .with_nested_userns(true);
         let mut steps = Vec::new();
         if let Some(staged) = staged_base {
             // Load the caller-staged base archive offline.
@@ -1091,6 +1172,21 @@ mod tests {
         assert!(backend.validate_init(&matched).is_ok());
         let mismatched = request.with_variant("other").unwrap();
         assert!(backend.validate_init(&mismatched).is_err());
+    }
+
+    fn plan_args(request: &BuildRequest) -> (Vec<String>, Vec<String>) {
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args = |step: usize| {
+            plan.build_steps()[step]
+                .command
+                .args()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        (args(0), args(1))
     }
 
     fn with_buildflags(request: BuildRequest, flags: &[&str]) -> BuildRequest {
@@ -1216,6 +1312,146 @@ mod tests {
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert!(DockerBackend::new().declare(&request).is_err());
+    }
+
+    #[test]
+    fn plan_pins_stock_format_and_squash_defaults() {
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let (build, save) = plan_args(&request);
+        assert!(
+            build.windows(2).any(|pair| pair == ["--format", "docker"]),
+            "{build:?}"
+        );
+        assert!(build.iter().any(|arg| arg == "--layers=false"), "{build:?}");
+        assert_eq!(save[0], "save", "{save:?}");
+        let (_dir, request) = request_with("Dockerfile", &format!("#!NoSquash\n{RECIPE}"));
+        let (build, _) = plan_args(&request);
+        assert!(
+            !build.iter().any(|arg| arg == "--layers=false"),
+            "{build:?}"
+        );
+        assert!(
+            build.windows(2).any(|pair| pair == ["--format", "docker"]),
+            "{build:?}"
+        );
+    }
+
+    #[test]
+    fn plan_stamps_judged_container_format_flags() {
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(
+            request,
+            &[
+                "container-build-format:oci",
+                "container-compression-format:zstd",
+            ],
+        );
+        let (build, save) = plan_args(&request);
+        assert!(
+            build.windows(2).any(|pair| pair == ["--format", "oci"]),
+            "{build:?}"
+        );
+        assert_eq!(save[0], "push", "{save:?}");
+        assert!(
+            save.iter().any(|arg| arg == "--compression-format=zstd"),
+            "{save:?}"
+        );
+        assert!(
+            save.iter().any(|arg| arg.starts_with("oci-archive:")),
+            "{save:?}"
+        );
+        // Combined pin: format and squash precede the
+        // build-arg stamps, BUILD_FLAVOR last among them,
+        // and zstd:chunked reaches the push argv.
+        let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
+        let request = with_buildflags(
+            request.with_variant("extra").unwrap(),
+            &[
+                "container-build-format:oci",
+                "container-compression-format:zstd:chunked",
+                "dockerarg:TARGETARCH=amd64",
+            ],
+        );
+        let (build, save) = plan_args(&request);
+        let position = |needle: &str| {
+            build
+                .iter()
+                .position(|arg| arg == needle)
+                .unwrap_or_else(|| panic!("{needle} in {build:?}"))
+        };
+        assert!(
+            position("--format") < position("--layers=false"),
+            "{build:?}"
+        );
+        assert!(
+            position("--layers=false") < position("--build-arg"),
+            "{build:?}"
+        );
+        assert!(
+            position("TARGETARCH=amd64") < position("BUILD_FLAVOR=extra"),
+            "{build:?}"
+        );
+        assert_eq!(save[0], "push", "{save:?}");
+        assert!(
+            save.iter()
+                .any(|arg| arg == "--compression-format=zstd:chunked"),
+            "{save:?}"
+        );
+        // Format and timestamp flags judged together:
+        // both stamps reach the one build argv.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(
+            request,
+            &[
+                "container-build-format:oci",
+                "container-timestamp:1767225600",
+            ],
+        );
+        let (build, _) = plan_args(&request);
+        assert!(
+            build.windows(2).any(|pair| pair == ["--format", "oci"]),
+            "{build:?}"
+        );
+        assert!(
+            build.iter().any(|arg| arg == "--timestamp=1767225600"),
+            "{build:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_container_format_and_nosquash_refuse_at_every_boundary() {
+        for flag in [
+            "container-build-format:banana",
+            "container-compression-format:banana",
+            "container-build-format:oci",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", RECIPE);
+            let flags: &[&str] = if flag.ends_with(":oci") {
+                &[flag, "container-build-format:docker"]
+            } else {
+                &[flag]
+            };
+            let request = with_buildflags(request, flags);
+            let backend = DockerBackend::new();
+            assert!(backend.validate_init(&request).is_err(), "{flag}");
+            assert!(backend.declare(&request).is_err(), "{flag}");
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flag}"
+            );
+        }
+        for text in [
+            format!("#!NoSquash: yes\n{RECIPE}"),
+            format!("#!NoSquash:\n{RECIPE}"),
+            format!("#! NoSquash\n{RECIPE}"),
+            format!("#!NoSquash :\n{RECIPE}"),
+            format!("#!nosquash\n{RECIPE}"),
+        ] {
+            let (_dir, request) = request_with("Dockerfile", &text);
+            assert!(DockerBackend::new().declare(&request).is_err(), "{text}");
+        }
     }
 
     #[test]

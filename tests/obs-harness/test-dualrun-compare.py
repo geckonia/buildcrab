@@ -4622,6 +4622,46 @@ assert compare_mod.normalized_meta(
     _stock_lang_postun, "demo-1-1.x86_64.rpm", "demo",
 ) != compare_mod.normalized_meta(
     _engine_lang_postun, "demo-1-1.x86_64.rpm", "demo")
+# FILELANG rides source RPMs too, with relative source
+# names: the meta shape judges the source/binary path
+# distinction, so a relative spec name parses and an
+# absolute or escaping name in a source meta refuses.
+_src_meta = (
+    META.replace(
+        "SOURCERPM buildcrab-hello-1.0-1.src.rpm",
+        "SOURCERPM (none)")
+    .replace("PAYLOADCOMPRESSOR zstd", "PAYLOADCOMPRESSOR gzip")
+    .replace("PAYLOADFLAGS 19T0", "PAYLOADFLAGS 9")
+    .replace(
+        "REQUIRES rpmlib(PayloadFilesHavePrefix) "
+        "16777226 4.0-1\n", "")
+    .replace(
+        "REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1\n",
+        "")
+)
+_src_lang = _src_meta.replace(
+    "CHANGELOG ", "FILELANG\tbuildcrab-hello.spec\t\nCHANGELOG ")
+assert not compare_mod.meta_problems(
+    _src_lang, "buildcrab-hello-1.0-1.src.rpm",
+    "buildcrab-hello"), compare_mod.meta_problems(
+        _src_lang, "buildcrab-hello-1.0-1.src.rpm",
+        "buildcrab-hello")
+for _bad_lang in ("/buildcrab-hello.spec", "../hello.spec",
+                  "sub/hello.spec"):
+    _bad = _src_meta.replace(
+        "CHANGELOG ",
+        f"FILELANG\t{_bad_lang}\t\nCHANGELOG ")
+    assert any(
+        "FILELANG" in p for p in compare_mod.meta_problems(
+            _bad, "buildcrab-hello-1.0-1.src.rpm",
+            "buildcrab-hello")), _bad_lang
+# The binary shape still requires the absolute path.
+_bin_lang = META.replace(
+    "CHANGELOG ", "FILELANG\thello.spec\t\nCHANGELOG ")
+assert any(
+    "FILELANG" in p for p in compare_mod.meta_problems(
+        _bin_lang, "buildcrab-hello-1.0-1.noarch.rpm",
+        "buildcrab-hello"))
 # A different postun body still diffs.
 assert compare_mod.normalized_meta(
     _stock_lang_postun, "demo-32bit-1-1.x86_64.rpm", "demo",

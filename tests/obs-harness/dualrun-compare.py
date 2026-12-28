@@ -3597,9 +3597,23 @@ def meta_problems(text, filename, package, main_name=None,
         seen_filelangs = set()
         while pos < len(lines) and lines[pos].startswith("FILELANG\t"):
             parts = lines[pos].split("\t")
+            # The query emits FILELANG for source RPMs too,
+            # whose FILENAMES are relative source names;
+            # judge the same source/binary path distinction
+            # as the payload rows.
+            if len(parts) == 3 and parsed_file["src"]:
+                path_ok = (
+                    "/" not in parts[1]
+                    and path_components_ok([parts[1]])
+                )
+            elif len(parts) == 3:
+                path_ok = parts[1].startswith("/") and \
+                    path_components_ok(parts[1][1:].split("/"))
+            else:
+                path_ok = False
             if (
                 len(parts) != 3
-                or not parts[1].startswith("/")
+                or not path_ok
                 or any(ord(c) < 32 for c in parts[1])
                 or not re.fullmatch(r"[A-Za-z0-9_.@:-]*", parts[2])
                 or parts[1] in seen_filelangs

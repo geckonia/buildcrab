@@ -356,7 +356,7 @@ stay executor-owned.
   only by the perturbed-rerun gate. No claim covers
   those shapes until that evidence exists.
 
-- preinstallimage: the tar, info, and compression
+- preinstallimage: the records, tar, info, and compression
   steps carry the canonical build environment, tar
   member mtimes clamp to the declared epoch (older
   intentional mtimes preserved) with numeric owners,

@@ -582,7 +582,7 @@ pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String
 
 /// The preinstallimage reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the tar, info, and compression
+/// The backend stamps it on the records, tar, info, and compression
 /// steps, clamps tar member mtimes to the epoch (older
 /// intentional mtimes preserved), sorts members bytewise
 /// and drops owner names on the GNU tar spelling, pins

@@ -257,11 +257,14 @@ pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
 /// member order, single-threaded compression, artifact
 /// mode/mtime pins; productcompose: canonical composer
 /// and milestone-writer environment, milestone mode/mtime
-/// pins). The SBOM generation inputs ride the same list
-/// so the docker and kiwi backends can honour them;
+/// pins). Neither backend honours the SBOM generation
+/// inputs: `sbom` rides the list only so
 /// [`validate_image_init`] refuses that dist/configdir
-/// field for these backends. The container-only package
-/// summaries field refuses here instead of dropping, and
+/// field by name for these backends instead of the
+/// generic field refusal; the docker and kiwi backends
+/// honour it through [`CONTAINER_REQUEST_FIELDS`]. The
+/// container-only package summaries field refuses here
+/// instead of dropping, and
 /// a field outside this list refuses at init through the
 /// shared field validation, never dropped.
 pub(crate) const IMAGE_EPOCH_REQUEST_FIELDS: &[&str] = &[

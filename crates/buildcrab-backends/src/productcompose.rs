@@ -2194,19 +2194,24 @@ impl RecipeBackend for ProductComposeBackend {
             // mode 0644 and the epoch mtime, and a
             // pre-existing stamp is removed first so no
             // ambient mode or symlink target survives the
-            // write; any pin failure fails the step instead
-            // of publishing an unpinned stamp. GNU touch
+            // write. The stamp name derives from an output
+            // name, so a dash-leading output would read as
+            // a command option: rm and touch take the stamp
+            // after `--`, and chmod takes it `./`-prefixed
+            // (BSD chmod has no `--`). Any pin failure
+            // fails the step instead of publishing an
+            // unpinned stamp. GNU touch
             // takes @epoch; BSD touch takes the ISO form
             // BSD date derives, roundtrip-checked so a GNU
             // date cannot pin a wrong time.
             let milestone_script = match request.source_date_epoch() {
                 Some(epoch) => format!(
                     "cd \"$1\" || exit 1; \
-                     stamp() {{ rm -f \"$1\" && printf '%s\\n' \"$2\" > \"$1\" \
-                     && chmod 0644 \"$1\" && {{ touch -d @{epoch} \"$1\" 2>/dev/null || \
+                     stamp() {{ rm -f -- \"$1\" && printf '%s\\n' \"$2\" > \"$1\" \
+                     && chmod 0644 \"./$1\" && {{ touch -d @{epoch} -- \"$1\" 2>/dev/null || \
                      {{ iso=$(date -u -r {epoch} +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
                      && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
-                     = {epoch} && touch -d \"$iso\" \"$1\"; }}; }} || exit 1; }}; \
+                     = {epoch} && touch -d \"$iso\" -- \"$1\"; }}; }} || exit 1; }}; \
                      for i in *; do case \"$i\" in \
                      *.iso) stamp \"${{i%.iso}}.milestone\" \"$2\" ;; \
                      *.report) stamp \"${{i%.report}}.milestone\" \"$2\" ;; \
@@ -2524,7 +2529,13 @@ packagesets:
             }
         }
         let milestone = script(&plan);
-        for needle in ["rm -f", "chmod 0644", "touch -d @1767225600", ".milestone"] {
+        for needle in [
+            "rm -f --",
+            "chmod 0644 \"./$1\"",
+            "touch -d @1767225600 --",
+            "touch -d \"$iso\" --",
+            ".milestone",
+        ] {
             assert!(
                 milestone.contains(needle),
                 "milestone script carries {needle}: {milestone}"
@@ -2550,7 +2561,10 @@ packagesets:
         // directory, skips plain files, replaces a
         // pre-existing symlinked stamp instead of writing
         // through it, and pins mode 0644 and the epoch
-        // mtime regardless of the ambient umask.
+        // mtime regardless of the ambient umask. A
+        // dash-leading output name stamps beside itself:
+        // the stamp path is never read as a command
+        // option by the writer's rm/chmod/touch.
         let text = format!("{RECIPE}milestone: Beta1\n");
         let (dir, request) = request_with(&text);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
@@ -2569,6 +2583,8 @@ packagesets:
         std::fs::write(other.join("disc.iso"), "iso").unwrap();
         std::fs::write(other.join("summary.report"), "report").unwrap();
         std::fs::write(other.join("plain.txt"), "plain").unwrap();
+        std::fs::write(other.join("-disc.iso"), "iso").unwrap();
+        std::fs::create_dir_all(other.join("-tree")).unwrap();
         let outside = dir.join("outside");
         std::fs::write(&outside, "outside").unwrap();
         std::os::unix::fs::symlink(&outside, other.join("example.milestone")).unwrap();
@@ -2589,7 +2605,13 @@ packagesets:
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
         assert!(!other.join("plain.txt.milestone").exists());
-        for stamp in ["disc.milestone", "summary.milestone", "example.milestone"] {
+        for stamp in [
+            "disc.milestone",
+            "summary.milestone",
+            "example.milestone",
+            "-disc.milestone",
+            "-tree.milestone",
+        ] {
             let path = other.join(stamp);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
@@ -2607,6 +2629,38 @@ packagesets:
             assert_eq!(mtime, 1_767_225_600, "{stamp} mtime");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_epoch_without_milestone_and_implausible_epoch_refuse() {
+        // No milestone declared: the epoch still arms the
+        // composer step environment, and no milestone
+        // writer step is invented.
+        let (_dir, request) = request_with(RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps()[0].id, "product-composer");
+        assert_eq!(
+            plan.build_steps()[0]
+                .env
+                .get("SOURCE_DATE_EPOCH")
+                .map(|value| value.resolve("")),
+            Some("1767225600".to_owned())
+        );
+
+        // An implausible epoch refuses at the contract
+        // boundary instead of arming the profile.
+        for epoch in [0, 4_102_444_801] {
+            let (_dir, request) = request_with(RECIPE);
+            let error = request.with_source_date_epoch(epoch).unwrap_err();
+            assert!(
+                error.to_string().contains("source_date_epoch"),
+                "{epoch}: {error}"
+            );
+        }
     }
 
     #[test]

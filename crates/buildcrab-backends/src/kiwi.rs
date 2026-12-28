@@ -62,8 +62,9 @@
 //! fails on an empty or failed generation instead.
 //! Container image types (docker/oci) refuse an SBOM
 //! request by name: stock generates theirs from the
-//! saved container archive, which the modelled plan
-//! does not name. A judged
+//! saved container archive in the container
+//! postprocess, which the modelled postprocess does
+//! not generate (#234). A judged
 //! `container-timestamp` buildflag (numeric
 //! epoch, `source_date_epoch` through the typed request
 //! field, or `scm` through the sources
@@ -94,7 +95,33 @@
 //! a marker escaping the source tree refuses instead of
 //! being followed. Enablement on a non-container type
 //! writes no sidecar, as stock judges the marker by
-//! type. Deliberate
+//! type. Container postprocess is modelled for the
+//! docker/oci types in stock
+//! `postprocess_kiwi_containers` shape: a step after
+//! kiwi-ng uncompresses each bundle container archive
+//! (`.docker.tar.xz`/`.oci.tar.xz` to `.docker.tar`/
+//! `.oci.tar`, regenerating the `.sha256` beside the
+//! uncompressed name when the compressed sidecar
+//! exists, removing the compressed pair) and writes
+//! `<stem>.docker.containerinfo`/
+//! `<stem>.oci.containerinfo` in stock
+//! `Build::Kiwi::showcontainerinfo` shape (image name,
+//! first-preferences version, scheduler release,
+//! `OBS-Milestone`/`OBS-Imagerepo` comment fields,
+//! disturl/buildtime stamps, archive file name; tags
+//! ride only from containerconfig and the profile
+//! append only from profiles, both refused, and an
+//! `OBS-Profiles` comment on a container type refuses
+//! by name). Deliberate divergences, stock fail-open:
+//! stock silently removes an empty/failed containerinfo
+//! and succeeds, and succeeds with no container
+//! archive at all; the modelled step fails closed on
+//! a missing, empty, duplicated, or unmodelled-name
+//! archive, a pre-existing containerinfo, and any
+//! uncompress/sha256/containerinfo write failure, and
+//! writes no sidecar it did not generate. Container
+//! SBOM from the saved archive stays refused (#234).
+//! Deliberate
 //! divergence: stock ignores the introspection exit
 //! status and the shell redirection leaves an empty
 //! sidecar on failure; the modelled step fails closed
@@ -115,7 +142,7 @@ use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
-use super::docker_containerinfo::sbom_file_name;
+use super::docker_containerinfo::{ContainerInfo, Repo, sbom_file_name};
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
     container_timestamp_flag, other_artifact_spec, package_identity, package_summaries_enabled,
@@ -142,6 +169,38 @@ struct KiwiRecipe {
     image_type: String,
     packages: Vec<String>,
     obsrepositories: bool,
+    /// First-preferences `<version>`, the stock
+    /// containerinfo version source.
+    version: Option<String>,
+    /// `OBS-Milestone:` comment value, first match.
+    milestone: Option<String>,
+    /// `OBS-Imagerepo:` comment urls, in order.
+    imagerepos: Vec<String>,
+    /// An `OBS-Profiles:` comment is present: stock
+    /// appends the used profile to the container name
+    /// and gates sections by it, neither modelled.
+    obs_profiles: bool,
+}
+
+/// One stock `OBS-<key>:` comment value from a recipe
+/// line, in the anchored shape stock
+/// `Build::Kiwi` regexes judge
+/// (`^\s*<!--\s+OBS-Key:\s+(.*)\s+-->\s*$`).
+fn obs_comment_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("<!--")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(key)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_suffix("-->")?;
+    if !rest.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let value = rest.trim_end();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Judge a `<repository>` element: exactly the
@@ -307,6 +366,20 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             ));
         }
     }
+    let mut milestone = None;
+    let mut imagerepos = Vec::new();
+    let mut obs_profiles = false;
+    for line in text.lines() {
+        if milestone.is_none() {
+            milestone = obs_comment_value(line, "OBS-Milestone:");
+        }
+        if let Some(url) = obs_comment_value(line, "OBS-Imagerepo:") {
+            imagerepos.push(url);
+        }
+        obs_profiles |= obs_comment_value(line, "OBS-Profiles:").is_some();
+    }
+    let mut version = None;
+    let mut seen_preferences = false;
     let mut obsrepositories = false;
     let name = root
         .attribute("name")
@@ -319,6 +392,17 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
             "preferences" => {
+                // Stock containerinfo version rides from
+                // the first preferences block, arch or
+                // profile gating notwithstanding.
+                if !seen_preferences {
+                    seen_preferences = true;
+                    version = child
+                        .children()
+                        .filter(|node| node.is_element())
+                        .find(|node| node.tag_name().name() == "version")
+                        .map(|node| node.text().unwrap_or_default().trim().to_owned());
+                }
                 if !arch_applies(child.attribute("arch"), target_arch)? {
                     continue;
                 }
@@ -554,6 +638,10 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
         image_type,
         packages,
         obsrepositories,
+        version,
+        milestone,
+        imagerepos,
+        obs_profiles,
     })
 }
 
@@ -813,6 +901,171 @@ fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError>
     .with_sys_chroot(true))
 }
 
+/// The containerinfo document in stock
+/// `Build::Kiwi::showcontainerinfo` shape, split around
+/// the archive file name the step substitutes per
+/// archive found: image name, first-preferences
+/// version, scheduler release, `OBS-Milestone` and
+/// `OBS-Imagerepo` comment fields, disturl/buildtime
+/// stamps. Tags ride only from containerconfig and
+/// base-registry fields only from a derived container,
+/// both refused at parse, so neither reaches the
+/// sidecar. Every field judges through the shared
+/// containerinfo model at plan time; an unmodelled
+/// field (a credential-bearing imagerepo url, a spaced
+/// milestone) refuses by name instead of reaching the
+/// published sidecar. An `OBS-Profiles` comment
+/// refuses: stock appends the used profile to the
+/// container name and gates sections by it.
+fn containerinfo_parts(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+) -> Result<(String, String), BackendError> {
+    if recipe.obs_profiles {
+        return Err(unsupported(
+            "kiwi OBS-Profiles comment is not modelled for a container \
+             type; refusing instead of writing a containerinfo name \
+             without the stock profile append"
+                .into(),
+        ));
+    }
+    let buildtime = match request.metadata().buildtime() {
+        Some(buildtime) => buildtime,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| {
+                unsupported("kiwi buildtime clock is before the epoch; refusing".into())
+            })?,
+    };
+    let rendered = ContainerInfo {
+        name: Some(recipe.name.clone()),
+        version: recipe.version.clone(),
+        release: request.release().map(str::to_owned),
+        milestone: recipe.milestone.clone(),
+        tags: Vec::new(),
+        repos: recipe
+            .imagerepos
+            .iter()
+            .map(|url| Repo {
+                url: url.clone(),
+                priority: None,
+            })
+            .collect(),
+        file: Some("buildcrab-placeholder.tar".into()),
+        disturl: request.metadata().disturl().map(str::to_owned),
+        buildtime,
+        base_registry_refname: None,
+        base_registry_digest: None,
+        base_registry_fatdigest: None,
+    }
+    .render()
+    .map_err(|error| unsupported(error.to_string()))?;
+    // The placeholder rides only on the file line; every
+    // other field judged bare-token or URL shape, so the
+    // split point is exact.
+    let needle = "\"file\" : \"buildcrab-placeholder.tar\"";
+    let at = rendered.find(needle).ok_or_else(|| {
+        unsupported("kiwi containerinfo render lost its file field; refusing".into())
+    })?;
+    let prefix = format!("{}\"file\" : \"", &rendered[..at]);
+    let suffix = format!("\"{}", &rendered[at + needle.len()..]);
+    Ok((prefix, suffix))
+}
+
+/// Judge the container postprocess fields whole at
+/// declare/init, so an unmodelled containerinfo field
+/// refuses before the claimed-entry check, not only at
+/// plan. A non-container type writes no containerinfo,
+/// as stock postprocesses containers only.
+fn judge_container_postprocess(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+) -> Result<(), BackendError> {
+    if container_type(recipe) {
+        containerinfo_parts(request, recipe)?;
+    }
+    Ok(())
+}
+
+/// The container postprocess script, stock
+/// `postprocess_kiwi_containers` shape: uncompress
+/// each `.docker.tar.xz`/`.oci.tar.xz` beside the
+/// bundle artifacts to `.docker.tar`/`.oci.tar`,
+/// regenerating the `.sha256` beside the uncompressed
+/// name when the compressed sidecar exists and
+/// removing the compressed pair, then write
+/// `<stem>.docker.containerinfo`/
+/// `<stem>.oci.containerinfo` per archive from the
+/// judged prefix/suffix around its file name. Stock
+/// silently removes an empty/failed containerinfo and
+/// succeeds, and succeeds with no archive at all;
+/// here a missing, empty, duplicated, or
+/// unmodelled-name archive, a pre-existing
+/// containerinfo, and any uncompress, sha256, or
+/// containerinfo failure fails the step and leaves no
+/// sidecar it did not generate — a deliberate
+/// fail-closed divergence.
+const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; found=0; \
+    fail() { echo \"kiwi container postprocess: $1\" >&2; exit 1; }; \
+    test -d \"$dir\" || fail \"target directory $dir is missing\"; \
+    for xz in \"$dir\"/*.docker.tar.xz \"$dir\"/*.oci.tar.xz; do \
+    test -e \"$xz\" || test -L \"$xz\" || continue; \
+    tar=${xz%.xz}; \
+    if test -L \"$xz\"; then fail \"container archive $xz is a symlink; refusing\"; fi; \
+    case \"${tar##*/}\" in *[!A-Za-z0-9._+-]*) \
+    fail \"container archive name ${tar##*/} is not modelled\";; esac; \
+    test -s \"$xz\" || fail \"container archive $xz is empty\"; \
+    if test -e \"$tar\" || test -L \"$tar\"; then \
+    fail \"both $tar and $xz exist; refusing to overwrite\"; fi; \
+    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    if xzdec < \"$xz\" > \"$tmp\" && test -s \"$tmp\" && mv \"$tmp\" \"$tar\"; then :; \
+    else rm -f \"$tmp\"; fail \"uncompressing $xz failed\"; fi; \
+    if test -e \"$xz.sha256\"; then \
+    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    if (cd \"$dir\" && sha256sum \"${tar##*/}\") > \"$tmp\" && test -s \"$tmp\" && \
+    mv \"$tmp\" \"$tar.sha256\"; then rm -f \"$xz\" \"$xz.sha256\"; \
+    else rm -f \"$tmp\"; fail \"regenerating sha256 for $tar failed\"; fi; \
+    else rm -f \"$xz\"; fi; done; \
+    for tar in \"$dir\"/*.docker.tar \"$dir\"/*.oci.tar; do \
+    test -e \"$tar\" || test -L \"$tar\" || continue; \
+    if test -L \"$tar\"; then fail \"container archive $tar is a symlink; refusing\"; fi; \
+    test -s \"$tar\" || fail \"container archive $tar is empty\"; \
+    base=${tar##*/}; \
+    case \"$base\" in *[!A-Za-z0-9._+-]*) \
+    fail \"container archive name $base is not modelled\";; esac; \
+    info=${tar%.tar}.containerinfo; \
+    if test -e \"$info\" || test -L \"$info\"; then \
+    fail \"containerinfo $info already exists; refusing to overwrite\"; fi; \
+    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    if printf '%s%s%s' \"$prefix\" \"$base\" \"$suffix\" > \"$tmp\" && \
+    test -s \"$tmp\" && mv \"$tmp\" \"$info\"; then found=1; \
+    else rm -f \"$tmp\"; fail \"writing containerinfo for $tar failed\"; fi; \
+    done; \
+    test \"$found\" = 1 || fail \"no docker/oci container archive in $dir\"";
+
+fn container_postprocess_step(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+    target_dir: &std::path::Path,
+) -> Result<Step, BackendError> {
+    let (prefix, suffix) = containerinfo_parts(request, recipe)?;
+    Ok(Step::build(
+        "kiwi-container-postprocess",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(CONTAINER_POSTPROCESS_SCRIPT),
+                StepText::literal("sh"),
+                StepText::root_path(workdir(target_dir)?),
+                StepText::literal(prefix),
+                StepText::literal(suffix),
+            ],
+        )?,
+    ))
+}
+
 /// The kiwi-consumed buildflags judged whole from the
 /// `buildflags` distro setting: every flag validates
 /// under the kiwi policy (scheduler flags pass, unknown
@@ -854,10 +1107,12 @@ fn kiwi_sbom_formats(request: &BuildRequest) -> Result<Vec<String>, BackendError
 
 /// Stock generates a container type's SBOM from the
 /// saved container archive (`--container-<format>-archive`
-/// in `postprocess_kiwi_containers`), which the modelled
-/// plan does not name; an SBOM request for a docker/oci
-/// type refuses by name instead of generating from the
-/// image root under a different shape.
+/// in `postprocess_kiwi_containers`); the modelled
+/// container postprocess uncompresses and names that
+/// archive but does not generate its SBOM (#234), so an
+/// SBOM request for a docker/oci type refuses by name
+/// instead of generating from the image root under a
+/// different shape.
 fn judge_sbom_type(recipe: &KiwiRecipe, formats: &[String]) -> Result<(), BackendError> {
     if !formats.is_empty() && matches!(recipe.image_type.as_str(), "docker" | "oci") {
         return Err(unsupported(format!(
@@ -952,6 +1207,17 @@ fn declaration(
         kind: "kiwi-image".into(),
         name_is_placeholder: false,
     }];
+    if container_type(recipe) {
+        // The stem is kiwi-ng's bundle naming, unknown
+        // until it runs; declared under the recipe name
+        // and type like the image output, collected by
+        // spec glob.
+        outputs.push(Output {
+            name: format!("{}.{}.containerinfo", recipe.name, recipe.image_type),
+            kind: "containerinfo".into(),
+            name_is_placeholder: false,
+        });
+    }
     if summaries {
         // The stem is kiwi-ng's artifact naming, unknown
         // until it runs; declared under the recipe name
@@ -1049,6 +1315,7 @@ impl RecipeBackend for KiwiBackend {
                     container_type(&recipe),
                 )?;
                 summaries_for(request, &recipe)?;
+                judge_container_postprocess(request, &recipe)?;
             }
             Err(_) => {
                 // The type is unknown, so field consumption
@@ -1083,6 +1350,7 @@ impl RecipeBackend for KiwiBackend {
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
         resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
         judge_sbom_type(&recipe, &formats)?;
+        judge_container_postprocess(request, &recipe)?;
         declaration(request, &recipe, summaries_for(request, &recipe)?, &formats)
     }
 
@@ -1174,6 +1442,21 @@ impl RecipeBackend for KiwiBackend {
         let summaries = summaries_for(request, &recipe)?;
         let mut steps = vec![step];
         let mut specs = Vec::new();
+        if container_type(&recipe) {
+            // Stock postprocess order: uncompress and
+            // containerinfo before the summaries
+            // introspection, which then pairs the
+            // uncompressed archive.
+            steps.push(container_postprocess_step(request, &recipe, &target_dir)?);
+            // Before the kiwi/** spec: the collector takes
+            // the first matching kind, and the sidecar
+            // must record containerinfo, not kiwi-image.
+            specs.push(other_artifact_spec(
+                request,
+                "containerinfo",
+                "kiwi/*.containerinfo",
+            )?);
+        }
         if summaries {
             steps.push(pkgsummaries_step(&target_dir)?);
             // Before the kiwi/** spec: the collector takes
@@ -1438,7 +1721,10 @@ mod tests {
             .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
             .unwrap();
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["kiwi-ng", "kiwi-pkgsummaries"]);
+        assert_eq!(
+            ids,
+            ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"]
+        );
         let _ = std::fs::remove_dir_all(dir);
         // Non-container type: enablement is scheduler
         // state stock judges by type, so the field is the
@@ -2261,6 +2547,216 @@ mod tests {
     }
 
     #[test]
+    fn container_postprocess_declared_and_planned_for_container_types() {
+        for image_type in ["docker", "oci"] {
+            let text = RECIPE.replace("oem", image_type);
+            let (dir, request) = request_with(&text);
+            let backend = KiwiBackend::new();
+            let declared = backend.declare(&request).unwrap();
+            assert!(
+                declared.outputs.iter().any(|o| o.kind == "containerinfo"),
+                "{image_type} declares containerinfo: {:?}",
+                declared.outputs
+            );
+            let plan = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["kiwi-ng", "kiwi-container-postprocess"],
+                "{image_type}"
+            );
+            assert_eq!(plan.artifact_specs()[0].kind(), "containerinfo");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Non-container: no postprocess step or output.
+        let (dir, request) = request_with(RECIPE);
+        let backend = KiwiBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(!declared.outputs.iter().any(|o| o.kind == "containerinfo"));
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_postprocess_script_uncompresses_and_writes_containerinfo() {
+        use std::os::unix::fs::PermissionsExt;
+        // Stock showcontainerinfo shape, probed against
+        // the installed obs-build parser: sorted keys,
+        // three-space indent, repos without priority.
+        let text = RECIPE
+            .replace("oem", "docker")
+            .replace(
+                "<image ",
+                "<!-- OBS-Milestone: Beta1 -->\n\
+                 <!-- OBS-Imagerepo: https://example.com/repo -->\n<image ",
+            )
+            .replace("</preferences>", "<version>1.2.3</version></preferences>");
+        let (dir, request) = request_with(&text);
+        let request = request.with_release("7").unwrap().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_buildtime(1_234_567_890)
+                .with_disturl("obs://proj/repo/abc")
+                .unwrap(),
+        );
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args: Vec<String> = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        let (prefix, suffix) = (&args[4], &args[5]);
+
+        let bin = dir.join("bin");
+        let target = dir.join("kiwi");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub("xzdec", "cat");
+        let run = |target: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-c", CONTAINER_POSTPROCESS_SCRIPT, "sh"])
+                .arg(target)
+                .arg(prefix)
+                .arg(suffix)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .output()
+                .unwrap()
+        };
+        // No archive: stock succeeds silently, the
+        // modelled step fails closed.
+        let out = run(&target);
+        assert!(!out.status.success(), "missing archive must fail");
+        // Compressed docker archive with sha256 sidecar:
+        // uncompressed, sha256 regenerated beside the
+        // uncompressed name, compressed pair removed,
+        // containerinfo in exact stock shape.
+        std::fs::write(target.join("img.x86_64-1.2.3.docker.tar.xz"), "archive").unwrap();
+        std::fs::write(
+            target.join("img.x86_64-1.2.3.docker.tar.xz.sha256"),
+            "stale\n",
+        )
+        .unwrap();
+        let out = run(&target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("img.x86_64-1.2.3.docker.tar")).unwrap(),
+            "archive"
+        );
+        assert!(!target.join("img.x86_64-1.2.3.docker.tar.xz").exists());
+        assert!(
+            !target
+                .join("img.x86_64-1.2.3.docker.tar.xz.sha256")
+                .exists()
+        );
+        let sha =
+            std::fs::read_to_string(target.join("img.x86_64-1.2.3.docker.tar.sha256")).unwrap();
+        assert!(
+            sha.ends_with("  img.x86_64-1.2.3.docker.tar\n") && !sha.starts_with("stale"),
+            "regenerated sha256: {sha}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("img.x86_64-1.2.3.docker.containerinfo")).unwrap(),
+            "{\n   \"buildtime\" : 1234567890,\n   \"disturl\" : \
+             \"obs://proj/repo/abc\",\n   \"file\" : \
+             \"img.x86_64-1.2.3.docker.tar\",\n   \"milestone\" : \
+             \"Beta1\",\n   \"name\" : \"buildcrab-kiwi\",\n   \"release\" : \
+             \"7\",\n   \"repos\" : [\n      {\n         \"url\" : \
+             \"https://example.com/repo\"\n      }\n   ],\n   \
+             \"version\" : \"1.2.3\"\n}\n"
+        );
+        // A second run refuses the pre-existing
+        // containerinfo instead of overwriting it.
+        let out = run(&target);
+        assert!(!out.status.success(), "existing containerinfo must fail");
+        std::fs::remove_file(target.join("img.x86_64-1.2.3.docker.containerinfo")).unwrap();
+        std::fs::remove_file(target.join("img.x86_64-1.2.3.docker.tar")).unwrap();
+        std::fs::remove_file(target.join("img.x86_64-1.2.3.docker.tar.sha256")).unwrap();
+        // Uncompressed oci archive as built: containerinfo
+        // only, no sha256 invented.
+        std::fs::write(target.join("img.oci.tar"), "archive").unwrap();
+        let out = run(&target);
+        assert!(out.status.success());
+        assert!(target.join("img.oci.containerinfo").exists());
+        assert!(!target.join("img.oci.tar.sha256").exists());
+        std::fs::remove_file(target.join("img.oci.tar")).unwrap();
+        std::fs::remove_file(target.join("img.oci.containerinfo")).unwrap();
+        // Empty archive and tar+xz duplicate fail closed.
+        std::fs::write(target.join("img.docker.tar"), "").unwrap();
+        assert!(!run(&target).status.success(), "empty archive must fail");
+        assert!(!target.join("img.docker.containerinfo").exists());
+        std::fs::write(target.join("img.docker.tar"), "archive").unwrap();
+        std::fs::write(target.join("img.docker.tar.xz"), "archive").unwrap();
+        assert!(
+            !run(&target).status.success(),
+            "duplicate archive must fail"
+        );
+        std::fs::remove_file(target.join("img.docker.tar.xz")).unwrap();
+        // Uncompress failure leaves no tar or containerinfo.
+        std::fs::remove_file(target.join("img.docker.tar")).unwrap();
+        std::fs::write(target.join("img.docker.tar.xz"), "archive").unwrap();
+        stub("xzdec", "exit 1");
+        assert!(!run(&target).status.success(), "xzdec failure must fail");
+        assert!(!target.join("img.docker.tar").exists());
+        assert!(!target.join("img.docker.containerinfo").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn containerinfo_unmodelled_fields_refuse_for_container_types() {
+        let docker = RECIPE.replace("oem", "docker");
+        for (text, needle) in [
+            (
+                docker.replace("<image ", "<!-- OBS-Profiles: x -->\n<image "),
+                "OBS-Profiles",
+            ),
+            (
+                docker.replace(
+                    "<image ",
+                    "<!-- OBS-Imagerepo: https://user:pass@example.com/repo -->\n<image ",
+                ),
+                "containerinfo",
+            ),
+            (
+                docker.replace("<image ", "<!-- OBS-Milestone: Beta 1 -->\n<image "),
+                "containerinfo",
+            ),
+        ] {
+            let (dir, request) = request_with(&text);
+            let backend = KiwiBackend::new();
+            let error = backend.declare(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
+            assert!(backend.validate_init(&request).is_err());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A non-container type writes no containerinfo,
+        // as stock postprocesses containers only.
+        let text = RECIPE.replace("<image ", "<!-- OBS-Profiles: x -->\n<image ");
+        let (dir, request) = request_with(&text);
+        assert!(KiwiBackend::new().declare(&request).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn pkgsummaries_sidecar_only_with_stock_marker() {
         let docker = RECIPE.replace("oem", "docker");
         let (dir, request) = request_with(&docker);
@@ -2283,13 +2779,21 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["kiwi-ng", "kiwi-pkgsummaries"]);
+        assert_eq!(
+            ids,
+            ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"]
+        );
         assert_eq!(
             plan.artifact_specs()[0].kind(),
-            "pkgsummaries",
-            "sidecar spec first, kind not shadowed by kiwi/**"
+            "containerinfo",
+            "containerinfo spec first, kind not shadowed by kiwi/**"
         );
-        let args = plan.build_steps()[1]
+        assert_eq!(
+            plan.artifact_specs()[1].kind(),
+            "pkgsummaries",
+            "sidecar spec before kiwi/**, kind not shadowed"
+        );
+        let args = plan.build_steps()[2]
             .command
             .args()
             .iter()

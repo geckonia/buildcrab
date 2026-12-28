@@ -74,7 +74,24 @@ and the plan carries it to kiwi-ng in the stock
 (`--ignore-repos-used-for-build` once, one
 `--add-repo <source>,rpm-md,,<priority>` per repository
 after `--target-dir`), any other kiwi
-parameter refusing by name.
+parameter refusing by name. Container postprocess is
+modelled for the docker/oci types in stock
+`postprocess_kiwi_containers` shape: the bundle
+container archive uncompresses
+(`.docker.tar.xz`/`.oci.tar.xz` to `.docker.tar`/
+`.oci.tar`, `.sha256` regenerated beside the
+uncompressed name when the compressed sidecar
+exists) and `<stem>.docker.containerinfo`/
+`<stem>.oci.containerinfo` is written in stock
+`Build::Kiwi::showcontainerinfo` shape, probed
+against the installed obs-build parser (sorted keys,
+three-space indent; name, first-preferences version,
+release, `OBS-Milestone`/`OBS-Imagerepo` fields,
+disturl/buildtime, archive file). Stock silently
+removes an empty/failed containerinfo and succeeds
+with no archive at all; the modelled step fails
+closed instead, a deliberate divergence. Container
+SBOM from the saved archive stays refused (#234).
 
 The corpus legs are wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, projects, recipe, package

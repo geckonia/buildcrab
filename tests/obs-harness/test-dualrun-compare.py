@@ -5253,6 +5253,43 @@ try:
     rows, problem = archive_rows(gzip.compress(
         root_tar_bytes(specs, fmt=tarfile.PAX_FORMAT)))
     assert problem is None and rows != base_rows, problem
+    # libarchive strips base64 padding: a real bsdtar
+    # archive carries LIBARCHIVE.xattr values unpadded
+    # whenever the xattr length is not a multiple of
+    # three ('hello', a 20-byte capability). Unpadded
+    # beside raw SCHILY judges and equals the padded
+    # encoding of the same payload. The capability
+    # value stays UTF-8-safe here because tarfile would
+    # add hdrcharset=BINARY for high bytes, which stock
+    # bsdtar/GNU tar do not write.
+    capability = bytes([0, 1, 2]) + b"cap" \
+        + bytes(range(3, 17))
+
+    def xattr_specs(libarchive_txt, libarchive_cap):
+        return [{"name": "etc/a", "data": b"x\n", "pax": {
+            "SCHILY.xattr.user.txt": "hello",
+            "LIBARCHIVE.xattr.user.txt": libarchive_txt,
+            "SCHILY.xattr.security.capability":
+                capability.decode(
+                    "utf-8", "surrogateescape"),
+            "LIBARCHIVE.xattr.security.capability":
+                libarchive_cap}}]
+
+    unpadded_rows, problem = archive_rows(gzip.compress(
+        root_tar_bytes(xattr_specs(
+            "aGVsbG8", "AAECY2FwAwQFBgcICQoLDA0ODxA"))))
+    assert problem is None, problem
+    padded_rows, problem = archive_rows(gzip.compress(
+        root_tar_bytes(xattr_specs(
+            "aGVsbG8=", "AAECY2FwAwQFBgcICQoLDA0ODxA="))))
+    assert problem is None, problem
+    assert unpadded_rows == padded_rows
+    assert ("security.capability", 20,
+            hashlib.sha256(capability).hexdigest()) \
+        in unpadded_rows[0][5], unpadded_rows
+    assert ("user.txt", 5,
+            hashlib.sha256(b"hello").hexdigest()) \
+        in unpadded_rows[0][5], unpadded_rows
     # Malformed archives refuse by name.
     for label, data, name in (
             ("plain tar as gz", engine_tar,
@@ -5285,6 +5322,37 @@ try:
             ("unknown pax", gzip.compress(root_tar_bytes(
                 [{"name": "etc/a", "data": b"x",
                   "pax": {"SCHILY.acl.access": "user::rw-"}}])),
+             "preinstallimage.tar.gz"),
+            ("xattr base64 length",
+             gzip.compress(root_tar_bytes(
+                 [{"name": "etc/a", "data": b"x",
+                   "pax": {
+                       "LIBARCHIVE.xattr.user.a": "a",
+                   }}])),
+             "preinstallimage.tar.gz"),
+            ("xattr base64 charset",
+             gzip.compress(root_tar_bytes(
+                 [{"name": "etc/a", "data": b"x",
+                   "pax": {
+                       "LIBARCHIVE.xattr.user.a":
+                           "aGVs bG8",
+                   }}])),
+             "preinstallimage.tar.gz"),
+            ("xattr base64 excess padding",
+             gzip.compress(root_tar_bytes(
+                 [{"name": "etc/a", "data": b"x",
+                   "pax": {
+                       "LIBARCHIVE.xattr.user.a":
+                           "aGVsbG8===",
+                   }}])),
+             "preinstallimage.tar.gz"),
+            ("xattr base64 wrong padding",
+             gzip.compress(root_tar_bytes(
+                 [{"name": "etc/a", "data": b"x",
+                   "pax": {
+                       "LIBARCHIVE.xattr.user.a":
+                           "aGVsbG8==",
+                   }}])),
              "preinstallimage.tar.gz"),
             ("xattr encodings disagree",
              gzip.compress(root_tar_bytes(
@@ -5356,6 +5424,24 @@ try:
     assert problem is None and permuted == rows, problem
     modelled, problem = info_rows(engine_info)
     assert problem is None and modelled != rows, problem
+    # Caret (and tilde) are rpm version characters: both
+    # info shapes carry them instead of refusing.
+    caret, problem = info_rows(
+        b"pkg 1.0^git1-1.1 x86_64\n")
+    assert problem is None, problem
+    assert caret == [("nevra", "pkg", "1.0^git1-1.1",
+                      "x86_64")], caret
+    caret, problem = info_rows(
+        b"0123456789abcdef0123456789abcdef  "
+        b"pkg-1.0^git1-1.1.x86_64\n")
+    assert problem is None, problem
+    assert caret == [(
+        "hdrmd5", "pkg-1.0^git1-1.1.x86_64",
+        "0123456789abcdef0123456789abcdef")], caret
+    tilde, problem = info_rows(
+        b"0123456789abcdef0123456789abcdef  "
+        b"pkg-1.0~rc1-1.1.x86_64\n")
+    assert problem is None and tilde, problem
     for label, data in (
             ("short md5", b"abc  bash\n"),
             ("one space",

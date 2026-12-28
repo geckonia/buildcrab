@@ -7125,7 +7125,10 @@ def _root_xattrs(member):
 
     bsdtar --format pax writes each xattr twice, as
     SCHILY.xattr.<name> raw and LIBARCHIVE.xattr.<name>
-    base64; GNU tar --xattrs writes the SCHILY form.
+    base64 with the '=' padding stripped, so a value
+    whose length is not a multiple of three arrives
+    unpadded; GNU tar --xattrs writes the SCHILY form.
+    Padded base64 judges the same; malformed refuses.
     Both encodings must agree where both appear, and the
     row carries (name, length, digest) so a capability
     or label difference reports without retaining the
@@ -7148,9 +7151,19 @@ def _root_xattrs(member):
                     f"{member.name!r} carries a malformed "
                     f"xattr name {xname!r}")
             if encoded:
+                core = value.rstrip("=")
+                padding = len(value) - len(core)
                 try:
+                    if padding > 2 or len(core) % 4 == 1 \
+                            or (padding and (
+                                len(value) % 4
+                                or padding
+                                != -len(core) % 4)):
+                        raise ValueError(
+                            "malformed base64 padding")
                     raw = base64.b64decode(
-                        value, validate=True)
+                        core + "=" * (-len(core) % 4),
+                        validate=True)
                 except ValueError:
                     return None, (
                         "preinstallimage archive member "
@@ -7171,10 +7184,10 @@ def _root_xattrs(member):
 
 
 _PREINSTALL_INFO_STOCK_RE = re.compile(
-    r"([0-9a-f]{32})  ([A-Za-z0-9][A-Za-z0-9._+-]*)")
+    r"([0-9a-f]{32})  ([A-Za-z0-9][A-Za-z0-9._+~^-]*)")
 _PREINSTALL_INFO_MODELLED_RE = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._+-]*) "
-    r"([A-Za-z0-9][A-Za-z0-9._+~:-]*) ([A-Za-z0-9_]+)")
+    r"([A-Za-z0-9][A-Za-z0-9._+~^:-]*) ([A-Za-z0-9_]+)")
 
 
 def preinstallimage_info_rows(path):

@@ -51,7 +51,7 @@
 //! the validation and stamp pipeline here unchanged.
 //!
 //! Fail closed: a `.pst` sidecar (Perl Storable; the
-//! scope decision below), a document that is not exactly
+//! scope decision above), a document that is not exactly
 //! one `modulemd`
 //! v2 document plus optional `modulemd-defaults` v1
 //! documents, a sidecar that is not a regular file, and a
@@ -346,6 +346,76 @@ fn optional_string_list(data: &Mapping, key: &str, field: &str) -> Result<(), St
     }
 }
 
+/// A list of identities: every entry judged as
+/// [`validate_identity`], so a punctuation-only profile
+/// or package name refuses instead of stamping a name
+/// nothing can select.
+fn identity_list(value: &Value, field: &str) -> Result<(), String> {
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("modulemd {field} is not a sequence of strings"))?;
+    for item in items {
+        // Entries are names, never numbers: a numeric
+        // stream identity is stock quoting, a numeric
+        // profile or package name is not a name.
+        if item.as_str().is_none() {
+            return Err(format!("modulemd {field} is not a sequence of strings"));
+        }
+        validate_identity(Some(item), field)?;
+    }
+    Ok(())
+}
+
+fn optional_identity_list(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
+    match data.get(Value::from(key)) {
+        Some(value) => identity_list(value, field),
+        None => Ok(()),
+    }
+}
+
+/// One plausible arch name: alphanumerics with `_`, `-`,
+/// `.` inside, never leading or trailing punctuation --
+/// the judgement `data.arch` carries, shared by every
+/// arch list so a punctuation-only entry refuses there
+/// too.
+fn validate_arch(text: &str, field: &str) -> Result<(), String> {
+    let plausible = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && text
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric());
+    if plausible {
+        Ok(())
+    } else {
+        Err(format!("modulemd {field} {text:?} is not a plausible arch"))
+    }
+}
+
+fn optional_arch_list(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
+    match data.get(Value::from(key)) {
+        Some(value) => {
+            let items = value
+                .as_sequence()
+                .ok_or_else(|| format!("modulemd {field} is not a sequence of strings"))?;
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(format!("modulemd {field} is not a sequence of strings"));
+                };
+                validate_arch(text, field)?;
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 fn optional_string(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
     match data.get(Value::from(key)) {
         Some(value) if value.as_str().is_some() => Ok(()),
@@ -394,23 +464,7 @@ fn validate_stream(
         ));
     }
     let stream_arch = identity_text(data.get(Value::from("arch")), "data.arch")?;
-    if stream_arch.is_empty()
-        || !stream_arch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        || !stream_arch
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        || !stream_arch
-            .bytes()
-            .last()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-    {
-        return Err(format!(
-            "modulemd data.arch {stream_arch:?} is not a plausible arch"
-        ));
-    }
+    validate_arch(&stream_arch, "data.arch")?;
     // The stream arch names the architecture the stream
     // publishes for. It must be the request arch, or a
     // modelled baselibs target arch this request
@@ -451,7 +505,7 @@ fn validate_stream(
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.profiles.{name} is not a mapping"))?;
             optional_string(profile, "description", "data.profiles description")?;
-            optional_string_list(profile, "rpms", "data.profiles rpms")?;
+            optional_identity_list(profile, "rpms", "data.profiles rpms")?;
         }
     }
     for section in ["api", "filter"] {
@@ -459,20 +513,20 @@ fn validate_stream(
             let mapping = value
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.{section} is not a mapping"))?;
-            optional_string_list(mapping, "rpms", &format!("data.{section}.rpms"))?;
+            optional_identity_list(mapping, "rpms", &format!("data.{section}.rpms"))?;
         }
     }
     if let Some(buildopts) = data.get(Value::from("buildopts")) {
         let buildopts = buildopts
             .as_mapping()
             .ok_or("modulemd data.buildopts is not a mapping")?;
-        optional_string_list(buildopts, "arches", "data.buildopts.arches")?;
+        optional_arch_list(buildopts, "arches", "data.buildopts.arches")?;
         if let Some(rpms) = buildopts.get(Value::from("rpms")) {
             let rpms = rpms
                 .as_mapping()
                 .ok_or("modulemd data.buildopts.rpms is not a mapping")?;
             optional_string(rpms, "macros", "data.buildopts.rpms.macros")?;
-            optional_string_list(rpms, "whitelist", "data.buildopts.rpms.whitelist")?;
+            optional_identity_list(rpms, "whitelist", "data.buildopts.rpms.whitelist")?;
         }
     }
     if let Some(levels) = data.get(Value::from("servicelevels")) {
@@ -554,6 +608,10 @@ fn validate_stream(
                     continue;
                 };
                 let name = name.as_str().unwrap_or_default();
+                validate_identity(
+                    Some(&Value::from(name)),
+                    &format!("data.components.{section} name"),
+                )?;
                 for key in ["rationale", "repository", "cache", "ref", "name"] {
                     optional_string(
                         entry,
@@ -561,13 +619,18 @@ fn validate_stream(
                         &format!("data.components.{section}.{name}.{key}"),
                     )?;
                 }
-                for key in ["arches", "multilib", "buildafter"] {
-                    optional_string_list(
+                for key in ["arches", "multilib"] {
+                    optional_arch_list(
                         entry,
                         key,
                         &format!("data.components.{section}.{name}.{key}"),
                     )?;
                 }
+                optional_identity_list(
+                    entry,
+                    "buildafter",
+                    &format!("data.components.{section}.{name}.buildafter"),
+                )?;
             }
         }
     }
@@ -588,7 +651,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
         for (stream, names) in profiles {
             let stream = stream.as_str().unwrap_or_default();
             validate_identity(Some(&Value::from(stream)), "defaults data.profiles stream")?;
-            string_list(names, "defaults data.profiles")?;
+            identity_list(names, "defaults data.profiles")?;
         }
     }
     if let Some(intents) = data.get(Value::from("intents")) {
@@ -617,7 +680,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
                         Some(&Value::from(stream)),
                         "defaults data.intents profiles stream",
                     )?;
-                    string_list(names, "defaults data.intents profiles")?;
+                    identity_list(names, "defaults data.intents profiles")?;
                 }
             }
         }
@@ -2046,6 +2109,11 @@ data:
                 "data.buildopts",
             ),
             ("  buildopts:\n    arches: x86_64\n", "data.buildopts"),
+            ("  buildopts:\n    arches: ['.']\n", "data.buildopts.arches"),
+            (
+                "  profiles:\n    default:\n      rpms: ['...']\n",
+                "data.profiles rpms",
+            ),
             ("  servicelevels: [rawhide]\n", "data.servicelevels"),
             ("  references: [x]\n", "data.references"),
             ("  xmd: hello\n", "data.xmd"),
@@ -2153,6 +2221,42 @@ data:
         );
         let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("modulemd-defaults"), "{template}");
+        // A defaults profile list naming a punctuation-only
+        // profile selects a profile that can never be
+        // defined; it refuses like a punctuation-only
+        // profile key, in profiles and intents alike.
+        for defaults in [
+            "  profiles:\n    stable: ['...']\n",
+            "  intents:\n    default:\n      profiles:\n        stable: ['...']\n",
+        ] {
+            let text = format!(
+                "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n{defaults}"
+            );
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
+            assert!(error.contains("profiles"), "{error}");
+        }
+        // Component arch lists and component names carry
+        // the same judgements as data.arch and the stream
+        // identity.
+        for (text, needle) in [
+            (
+                SIDECAR.replace(
+                    "        rationale: The demo package",
+                    "        rationale: The demo package\n        arches: ['.']",
+                ),
+                "arches",
+            ),
+            (
+                SIDECAR.replace(
+                    "      demo:\n        rationale",
+                    "      '...':\n        rationale",
+                ),
+                "components.rpms name",
+            ),
+        ] {
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
+            assert!(error.contains(needle), "{error} lacks {needle}");
+        }
     }
 
     #[test]

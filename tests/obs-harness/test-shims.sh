@@ -6903,6 +6903,60 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! real_package preinstallimage buildcrab-hello || exit 1
     ! real_pins kiwi tumbleweed buildcrab-hello || exit 1
     ! real_pins preinstallimage tumbleweed buildcrab-hello || exit 1
+    # The tier/variant decision: the kiwi real tier is
+    # tumbleweed-only (only the x86_64 Tumbleweed
+    # container description is pinned), so factory-aarch64
+    # real refuses while its synthetic tiers and the
+    # tumbleweed real tier run; preinstallimage pins both
+    # legs, and the rpm factory-i586 leg has no real pins.
+    validate_tier_variant test kiwi real tumbleweed || exit 1
+    validate_tier_variant test kiwi smoke factory-aarch64 \
+        || exit 1
+    validate_tier_variant test kiwi full factory-aarch64 \
+        || exit 1
+    ! validate_tier_variant test kiwi real factory-aarch64 \
+        2>/dev/null || exit 1
+    validate_tier_variant test preinstallimage real \
+        factory-aarch64 || exit 1
+    ! validate_tier_variant test rpm real factory-i586 \
+        2>/dev/null || exit 1
+    # Exhaustive over the modelled pairs: the real tier
+    # accepts exactly where every real package carries
+    # pins for the variant, and the synthetic tiers
+    # accept every modelled variant.
+    for backend in rpm deb arch flatpak apk kiwi \
+            preinstallimage; do
+        for variant in tumbleweed leap factory-aarch64 \
+                factory-i586; do
+            [ "$(fixture_variant_status "$backend" \
+                "$variant")" = ok ] || continue
+            tier_packages "$backend" real || exit 1
+            pins_ok=1
+            for pkg in "${PACKAGES[@]}"; do
+                real_pins "$backend" "$variant" "$pkg" \
+                    >/dev/null || pins_ok=0
+            done
+            if [ "$pins_ok" = 1 ]; then
+                validate_tier_variant test "$backend" real \
+                    "$variant" || exit 1
+            else
+                ! validate_tier_variant test "$backend" \
+                    real "$variant" 2>/dev/null || exit 1
+            fi
+            validate_tier_variant test "$backend" smoke \
+                "$variant" || exit 1
+            validate_tier_variant test "$backend" full \
+                "$variant" || exit 1
+        done
+    done
+    # The decision leaves the caller's PACKAGES untouched
+    # on both the accept and the refuse path.
+    PACKAGES=(sentinel)
+    validate_tier_variant test kiwi real tumbleweed || exit 1
+    [ "${PACKAGES[*]}" = sentinel ] || exit 1
+    ! validate_tier_variant test kiwi real factory-aarch64 \
+        2>/dev/null || exit 1
+    [ "${PACKAGES[*]}" = sentinel ] || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
@@ -6929,6 +6983,34 @@ if bash "$HARNESS_DIR/fetch-real-corpus.sh" \
 fi
 grep -q "not a rpm real-tier package" "$fetch_tmp/out" \
     || fail_test "fetch-real-corpus unknown-package refusal unnamed"
+# The kiwi real tier is tumbleweed-only: factory-aarch64
+# refuses by name before the cache directory is created,
+# and tumbleweed passes the tier/variant decision and
+# reaches the pinned-digest check.
+if bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/kiwi-cache" kiwi factory-aarch64 \
+    >"$fetch_tmp/out" 2>&1; then
+    fail_test "fetch-real-corpus accepted kiwi factory-aarch64"
+fi
+grep -q "real tier is not modelled for kiwi on FIXTURE_VARIANT factory-aarch64" \
+    "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus kiwi factory-aarch64 refusal unnamed: $(cat "$fetch_tmp/out")"
+[ ! -e "$fetch_tmp/kiwi-cache" ] \
+    || fail_test "fetch-real-corpus created the cache before refusing kiwi factory-aarch64"
+mkdir -p "$fetch_tmp/kiwibase"
+printf 'not a kiwi description\n' \
+    > "$fetch_tmp/kiwibase/tumbleweed-container.kiwi"
+if REAL_CORPUS_BASE_URL="file://$fetch_tmp/kiwibase" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/kiwi-cache" kiwi tumbleweed \
+    >"$fetch_tmp/out" 2>&1; then
+    fail_test "fetch-real-corpus accepted a kiwi digest mismatch"
+fi
+grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus kiwi tumbleweed did not reach the digest check: $(cat "$fetch_tmp/out")"
+if grep -q "real tier is not modelled" "$fetch_tmp/out"; then
+    fail_test "fetch-real-corpus refused the kiwi tumbleweed real tier"
+fi
 # A cache whose marker names the pin but whose contents
 # do not verify (dummy files, an extra _multibuild the
 # provisioner would upload) is not reused: the fetch
@@ -10173,6 +10255,69 @@ run_harness_identity_case rpm leap aarch64 \
 run_harness_identity_case rpm factory-aarch64 x86_64 \
     "is not an arch of FIXTURE_VARIANT"
 run_harness_identity_case deb leap x86_64 FIXTURE_VARIANT
+# The kiwi real tier is tumbleweed-only at every entry
+# point: the driver refuses factory-aarch64 by name
+# before stand-up, stand-up and provision refuse the
+# same pair before provisioning anything, and the
+# tumbleweed real tier passes the stand-up decision
+# (refusing next on the missing GEECTL_DIR, with no
+# state created either way).
+if FIXTURE_VARIANT=factory-aarch64 \
+    bash "$HARNESS_DIR/run-harness.sh" real kiwi \
+    >"$tmp/driver-kiwi-real.out" 2>&1; then
+    fail_test "run-harness accepted kiwi real factory-aarch64"
+fi
+grep -q "run-harness: real tier is not modelled for kiwi on FIXTURE_VARIANT factory-aarch64" \
+    "$tmp/driver-kiwi-real.out" \
+    || fail_test "run-harness kiwi real factory-aarch64 refusal unnamed: $(cat "$tmp/driver-kiwi-real.out")"
+rm -rf "$tmp/standup-kiwi-state"
+if GEECTL_DIR=/nonexistent \
+    HARNESS_STATE="$tmp/standup-kiwi-state" \
+    FIXTURE_BACKEND=kiwi FIXTURE_TIER=real \
+    FIXTURE_VARIANT=factory-aarch64 \
+    bash "$HARNESS_DIR/stand-up.sh" \
+    >"$tmp/standup-kiwi.out" 2>&1; then
+    fail_test "stand-up accepted kiwi real factory-aarch64"
+fi
+grep -q "stand-up: real tier is not modelled for kiwi on FIXTURE_VARIANT factory-aarch64" \
+    "$tmp/standup-kiwi.out" \
+    || fail_test "stand-up kiwi real factory-aarch64 refusal unnamed: $(cat "$tmp/standup-kiwi.out")"
+[ ! -e "$tmp/standup-kiwi-state" ] \
+    || fail_test "stand-up provisioned state before refusing kiwi real factory-aarch64"
+if GEECTL_DIR='' HARNESS_STATE="$tmp/standup-kiwi-state" \
+    FIXTURE_BACKEND=kiwi FIXTURE_TIER=real \
+    FIXTURE_VARIANT=tumbleweed \
+    bash "$HARNESS_DIR/stand-up.sh" \
+    >"$tmp/standup-kiwi.out" 2>&1; then
+    fail_test "stand-up accepted kiwi real tumbleweed without GEECTL_DIR"
+fi
+grep -q "GEECTL_DIR must point" "$tmp/standup-kiwi.out" \
+    || fail_test "stand-up kiwi real tumbleweed did not pass the tier/variant decision: $(cat "$tmp/standup-kiwi.out")"
+if grep -q "real tier is not modelled" \
+    "$tmp/standup-kiwi.out"; then
+    fail_test "stand-up refused the kiwi tumbleweed real tier"
+fi
+[ ! -e "$tmp/standup-kiwi-state" ] \
+    || fail_test "stand-up provisioned state before the GEECTL_DIR refusal"
+if env GEECTL_LIVE_URL=http://127.0.0.1:9 \
+    BACKEND_CONTAINER=none FIXTURE_BACKEND=kiwi \
+    FIXTURE_TIER=real FIXTURE_VARIANT=factory-aarch64 \
+    FIXTURE_ARCH=aarch64 \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/provision-kiwi.out" 2>&1; then
+    fail_test "provision-fixture accepted kiwi real factory-aarch64"
+fi
+grep -q "provision-fixture: real tier is not modelled for kiwi on FIXTURE_VARIANT factory-aarch64" \
+    "$tmp/provision-kiwi.out" \
+    || fail_test "provision-fixture kiwi real factory-aarch64 refusal unnamed: $(cat "$tmp/provision-kiwi.out")"
+# Every tier/variant caller uses the corpus.sh decision,
+# so the refusals above cannot drift per script.
+for tier_script in run-harness.sh stand-up.sh \
+        provision-fixture.sh fetch-real-corpus.sh; do
+    grep -Eq 'validate_tier_variant [a-z-]+ ' \
+        "$HARNESS_DIR/$tier_script" \
+        || fail_test "$tier_script does not call the shared tier/variant decision"
+done
 # Every identity caller uses the corpus.sh decision, so
 # the refusals above cannot drift per script.
 for identity_script in run-harness.sh stand-up.sh \

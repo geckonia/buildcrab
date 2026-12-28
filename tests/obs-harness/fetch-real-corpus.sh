@@ -51,6 +51,12 @@ if [ "$(fixture_variant_status "$BACKEND" "$VARIANT")" != ok ]; then
     exit 1
 fi
 export FIXTURE_VARIANT="$VARIANT"
+# A variant with no pinned real sources (kiwi
+# factory-aarch64) refuses by name here, before the
+# cache directory is created, through the shared
+# corpus.sh decision.
+validate_tier_variant fetch-real-corpus "$BACKEND" real \
+    "$VARIANT" || exit 1
 
 for tool in curl sha256sum python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -78,7 +84,10 @@ for pkg in "${PACKAGES[@]}"; do
         echo "fetch-real-corpus: $pkg is not a $BACKEND real-tier package; refusing" >&2
         exit 1
     fi
-    pins="$(real_pins "$BACKEND" "$VARIANT" "$pkg")"
+    if ! pins="$(real_pins "$BACKEND" "$VARIANT" "$pkg")"; then
+        echo "fetch-real-corpus: no pinned real sources for $BACKEND/$pkg on variant $VARIANT; refusing" >&2
+        exit 1
+    fi
     transformed_pin="$(real_transformed "$BACKEND" "$pkg" || true)"
     FILES=()
     package_files "$BACKEND" "$pkg"

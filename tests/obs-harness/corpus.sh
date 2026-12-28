@@ -11,7 +11,11 @@
 # stock and report differences (the engine refuses the
 # unclaimed entry at init) until a clean full-tier
 # report claims them. Kiwi's real tier pins one small
-# upstream description and preinstallimage's pins the
+# upstream description (the x86_64 Tumbleweed container
+# description, so the kiwi real tier is tumbleweed-only
+# and factory-aarch64 refuses by name before stand-up;
+# validate_tier_variant below) and preinstallimage's
+# pins the
 # Factory preinstallimage-base recipe, as prep evidence
 # which claims nothing until a clean dual-run reads it.
 # Preinstallimage has no failing package: the stock
@@ -624,6 +628,48 @@ real_transformed() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# validate_tier_variant <caller> <backend> <tier>
+# <variant>: the one tier/variant decision every entry
+# point (run-harness, stand-up, provision-fixture,
+# fetch-real-corpus) validates against before stand-up,
+# provisioning, or cache creation. The synthetic tiers
+# run on every modelled variant; the real tier runs
+# only where every real package carries pins for the
+# variant (real_pins is the single source: pinning a
+# variant's real sources models its real tier). Kiwi
+# pins only the x86_64 Tumbleweed container
+# description, so its factory-aarch64 real tier
+# refuses by name here instead of standing the stack
+# up and failing unnamed at fetch; the rpm
+# factory-i586 leg has no real pins either. Returns
+# nonzero with the refusal named; callers exit. The
+# caller's PACKAGES is left untouched.
+validate_tier_variant() {
+    local caller="$1" backend="$2" tier="$3" variant="$4"
+    [ "$tier" = real ] || return 0
+    local real_packages pkg seen=0
+    if ! real_packages="$(tier_packages "$backend" real \
+            && printf '%s\n' "${PACKAGES[@]}")"; then
+        echo "$caller: real tier is not modelled for $backend on FIXTURE_VARIANT $variant; refusing" >&2
+        return 1
+    fi
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        seen=1
+        if ! real_pins "$backend" "$variant" "$pkg" \
+                >/dev/null; then
+            echo "$caller: real tier is not modelled for $backend on FIXTURE_VARIANT $variant (no pinned real sources for $pkg on that variant); refusing" >&2
+            return 1
+        fi
+    done <<<"$real_packages"
+    # An empty real tier models nothing: never accept it
+    # vacuously.
+    if [ "$seen" != 1 ]; then
+        echo "$caller: real tier is not modelled for $backend on FIXTURE_VARIANT $variant; refusing" >&2
+        return 1
+    fi
 }
 
 # The dependency no repository provides, named in every

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_backends::rpm::RpmConfig;
 use buildcrab_backends::{
-    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, ProductComposeBackend,
-    RpmBackend,
+    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, KiwiBackend,
+    ProductComposeBackend, RpmBackend,
 };
 use buildcrab_core::backend::{BackendError, PlanContext, RecipeBackend, Registry};
 use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
@@ -21,7 +21,7 @@ struct Case {
     distro_release: Option<&'static str>,
     variant: Option<&'static str>,
     declared: Option<&'static str>,
-    dependency: Option<&'static str>,
+    dependencies: Option<&'static [&'static str]>,
     builder: &'static str,
 }
 
@@ -35,7 +35,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "rpmbuild",
     },
     Case {
@@ -47,7 +47,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "rpmbuild",
     },
     Case {
@@ -59,7 +59,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -71,7 +71,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -83,7 +83,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "makepkg",
     },
     Case {
@@ -95,7 +95,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: None,
-        dependency: None,
+        dependencies: None,
         builder: "abuild",
     },
     Case {
@@ -107,7 +107,7 @@ const CASES: &[Case] = &[
         distro_release: Some("24.08"),
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
-        dependency: None,
+        dependencies: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -119,7 +119,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -131,7 +131,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: None,
+        dependencies: None,
         builder: "makepkg",
     },
     Case {
@@ -143,7 +143,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: None,
-        dependency: None,
+        dependencies: None,
         builder: "abuild",
     },
     Case {
@@ -155,7 +155,7 @@ const CASES: &[Case] = &[
         distro_release: Some("24.08"),
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
-        dependency: None,
+        dependencies: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -167,7 +167,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
-        dependency: None,
+        dependencies: None,
         builder: "podman",
     },
     Case {
@@ -179,7 +179,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
-        dependency: None,
+        dependencies: None,
         builder: "podman",
     },
     Case {
@@ -191,7 +191,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
-        dependency: None,
+        dependencies: None,
         builder: "podman",
     },
     Case {
@@ -203,7 +203,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: Some("skelcd-buildcrab-e2e-hello"),
+        dependencies: Some(&["skelcd-buildcrab-e2e-hello"]),
         builder: "product-composer",
     },
     Case {
@@ -215,7 +215,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
-        dependency: Some("buildcrab-e2e-missing"),
+        dependencies: Some(&["buildcrab-e2e-missing"]),
         builder: "product-composer",
     },
     Case {
@@ -227,8 +227,65 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: Some("extra"),
         declared: Some("buildcrab-e2e-hello-extra"),
-        dependency: Some("skelcd-buildcrab-e2e-hello-extra"),
+        dependencies: Some(&["skelcd-buildcrab-e2e-hello-extra"]),
         builder: "product-composer",
+    },
+    Case {
+        backend: "kiwi",
+        fixture: "kiwi/hello",
+        recipe: "buildcrab-e2e-hello.kiwi",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("buildcrab-e2e-hello"),
+        dependencies: Some(&[
+            "kiwi-image:oem",
+            "kiwi-filesystem:ext4",
+            "kiwi-packagemanager:zypper",
+            "filesystem",
+            "bash",
+        ]),
+        builder: "kiwi-ng",
+    },
+    Case {
+        backend: "kiwi",
+        fixture: "kiwi/broken",
+        recipe: "buildcrab-e2e-hello.kiwi",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("buildcrab-e2e-hello"),
+        dependencies: Some(&[
+            "kiwi-image:oem",
+            "kiwi-filesystem:ext4",
+            "kiwi-packagemanager:zypper",
+            "filesystem",
+            "buildcrab-e2e-missing",
+        ]),
+        builder: "kiwi-ng",
+    },
+    Case {
+        backend: "kiwi",
+        fixture: "kiwi/extra",
+        recipe: "buildcrab-e2e-hello-extra.kiwi",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("buildcrab-e2e-hello-extra"),
+        dependencies: Some(&[
+            "kiwi-image:oem",
+            "kiwi-filesystem:ext4",
+            "kiwi-packagemanager:zypper",
+            "filesystem",
+            "bash",
+            "coreutils",
+            "vim",
+            "grub2",
+        ]),
+        builder: "kiwi-ng",
     },
 ];
 
@@ -243,6 +300,7 @@ fn registry() -> Registry {
         Box::new(FlatpakBackend::default()),
         Box::new(DockerBackend::new()),
         Box::new(ProductComposeBackend::new()),
+        Box::new(KiwiBackend::new()),
     ] {
         registry.register(backend).expect("register");
     }
@@ -343,15 +401,15 @@ fn fixture_cases_detect_declare_and_plan() {
                         case.backend,
                         declaration.outputs
                     );
-                    if let Some(dependency) = case.dependency {
+                    if let Some(expected) = case.dependencies {
                         let dependencies: Vec<&str> = declaration
                             .dependencies
                             .iter()
                             .map(|d| d.name.as_str())
                             .collect();
                         assert_eq!(
-                            dependencies,
-                            [dependency],
+                            dependencies.as_slice(),
+                            expected,
                             "{} {version}: {:?}",
                             case.fixture,
                             declaration.dependencies

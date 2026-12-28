@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<image name="buildcrab-e2e-hello-extra" schemaversion="7.4">
+  <description type="system">
+    <author>buildcrab fixture</author>
+    <contact>buildcrab@example.invalid</contact>
+    <specification>buildcrab kiwi fixture extra image</specification>
+  </description>
+  <preferences>
+    <version>1.2.3</version>
+    <packagemanager>zypper</packagemanager>
+    <type image="iso" filesystem="ext4"/>
+    <type image="oem" filesystem="ext4" primary="true"/>
+  </preferences>
+  <repository type="rpm-md">
+    <source path="obsrepositories:/"/>
+  </repository>
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+  <packages type="image">
+    <package name="bash"/>
+    <package name="coreutils"/>
+    <package name="vim"/>
+  </packages>
+  <packages type="oem">
+    <package name="grub2"/>
+  </packages>
+  <packages type="iso">
+    <package name="isolinux"/>
+  </packages>
+  <packages type="delete">
+    <package name="vim"/>
+  </packages>
+</image>

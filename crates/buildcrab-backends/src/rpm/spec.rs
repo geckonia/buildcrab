@@ -29,9 +29,10 @@
 //! not declaration input; `rpmbuild` executes it at build time.
 
 use buildcrab_core::backend::{BackendError, Dependency};
-use opensuse_spec_model::document::macro_spans;
+use opensuse_spec_model::document::{macro_spans, parse_tag_line};
 use opensuse_spec_model::spec::{
-    is_macro_name, is_rpm_whitespace, is_separator_whitespace, skip_define_options,
+    TagNumber, is_macro_name, is_rpm_whitespace, is_separator_whitespace, numbered_tag_definition,
+    parse_macro_definition_argument, skip_define_options,
 };
 use rpm_spec::ast::{
     BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroDefKind, MacroKind,
@@ -1136,26 +1137,25 @@ pub(crate) fn validate_input_labels(inputs: &[SpecInput]) -> Result<(), BackendE
     Ok(())
 }
 
-/// Number of a `SourceN` / `PatchN` input label (the bare form
-/// is 0), `None` for a label of another kind. A label carrying
-/// the prefix with a non-numeric suffix is malformed summary
-/// data and fails closed, never silently unnumbered: exclusion
-/// and staging decisions key on this number.
+/// Number of a `SourceN` / `PatchN` input label (bare is 0),
+/// `None` for another kind, judged by the spec model's
+/// numbered-tag grammar. A macro number, junk suffix, or
+/// out-of-range number fails closed; the label is a token,
+/// not a line, so whitespace or a colon in it is malformed.
 pub(crate) fn input_number(label: &str, prefix: &str) -> Result<Option<u32>, BackendError> {
-    let Some(rest) = label.strip_prefix(prefix) else {
+    if !label.starts_with(prefix) {
         return Ok(None);
-    };
-    if rest.is_empty() {
-        return Ok(Some(0));
     }
-    if rest.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(number) = rest.parse()
-    {
-        return Ok(Some(number));
+    let malformed =
+        || BackendError::InvalidRecipe(format!("malformed {prefix} input label in spec summary"));
+    if label.chars().any(|c| c.is_whitespace() || c == ':') {
+        return Err(malformed());
     }
-    Err(BackendError::InvalidRecipe(format!(
-        "malformed {prefix} input label in spec summary"
-    )))
+    match numbered_tag_definition(&format!("{label}:"), prefix).map(|tag| tag.number) {
+        Some(TagNumber::Bare) => Ok(Some(0)),
+        Some(TagNumber::Numbered(digits)) => digits.parse().map(Some).map_err(|_| malformed()),
+        Some(TagNumber::Macro) | None => Err(malformed()),
+    }
 }
 
 fn path_safe_token(value: &str) -> bool {
@@ -1645,11 +1645,29 @@ fn classify_macro_body(body: &str) -> MacroClass {
     if segments.side_effect {
         return MacroClass::Other;
     }
+    // Metadata lines under the model's tag grammar; a
+    // numbered spelling never widens into a metadata tag.
     let metadata = !segments.shell
         && !segments.parametric
         && trimmed.lines().all(|line| {
             let line = line.trim().trim_end_matches('\\').trim();
-            !line.is_empty() && metadata_tag_line(line)
+            // rpm tag whitespace is space/tab (VT/FF too); the
+            // model trims Unicode whitespace, so an exotic
+            // separator before the colon fails closed here.
+            !line
+                .split(':')
+                .next()
+                .unwrap_or(line)
+                .chars()
+                .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\u{b}' | '\u{c}'))
+                && parse_tag_line(line).is_some_and(|tag| {
+                    tag.indent == 0
+                        && tag.number == TagNumber::Bare
+                        && !tag.value.is_empty()
+                        && METADATA_TAGS
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(tag.name))
+                })
         });
     if metadata {
         return MacroClass::Metadata(segments.refs);
@@ -1662,56 +1680,22 @@ fn classify_macro_body(body: &str) -> MacroClass {
     MacroClass::Other
 }
 
-/// One metadata tag line: a modelled tag, an optional
-/// qualifier, a colon, and a non-empty value.
-fn metadata_tag_line(line: &str) -> bool {
-    let end = line
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(line.len());
-    let tag = &line[..end];
-    if !METADATA_TAGS
-        .iter()
-        .any(|metadata| metadata.eq_ignore_ascii_case(tag))
-    {
-        return false;
-    }
-    let rest = line[end..].trim_start_matches([' ', '\t']);
-    let rest = if let Some(qualified) = rest.strip_prefix('(') {
-        let Some(close) = qualified.find(')') else {
-            return false;
-        };
-        qualified[close + 1..].trim_start_matches([' ', '\t'])
-    } else {
-        rest
-    };
-    rest.strip_prefix(':')
-        .is_some_and(|value| !value.trim().is_empty())
-}
-
-/// Parse a definition text after its keyword: optional
-/// define options, the name, an optional parameter list, and
-/// the body. Returns the name and body.
+/// Parse a definition text after its keyword by the spec
+/// model's definition-argument grammar; options are skipped
+/// for `%define` and `%global` alike, as before, and junk
+/// glued to the name is no body separator and refuses.
 fn parse_definition_text(text: &str) -> Option<(String, String)> {
-    let rest = skip_define_options(text.trim_start_matches([' ', '\t', ':'])).rest;
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(rest.len());
-    let name = &rest[..end];
-    if !is_macro_name(name) {
+    let argument = text.trim_start_matches([' ', '\t', ':']);
+    let definition = parse_macro_definition_argument(argument, false)?;
+    if definition.options.is_none()
+        && !definition.body.is_empty()
+        && !argument
+            .get(..argument.len() - definition.body.len())
+            .is_some_and(|before| before.ends_with([' ', '\t']))
+    {
         return None;
     }
-    let tail = &rest[end..];
-    let body = if let Some(params) = tail.strip_prefix('(') {
-        let close = params.find(')')?;
-        params[close + 1..].trim_start_matches([' ', '\t'])
-    } else if tail.is_empty() {
-        tail
-    } else if tail.starts_with([' ', '\t']) {
-        tail.trim_start_matches([' ', '\t'])
-    } else {
-        return None;
-    };
-    Some((name.to_owned(), body.to_owned()))
+    Some((definition.name.to_owned(), definition.body.to_owned()))
 }
 
 /// Definition constructs naming `name` anywhere in the
@@ -3674,6 +3658,31 @@ echo gcc
             value: "demo.tar".into(),
         }];
         validate_exclusions(&inputs, &[], &[]).unwrap();
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn spec_model_grammar_adoption_equivalence() {
+        assert_eq!(input_number("Source", "Source").unwrap(), Some(0));
+        assert_eq!(input_number("Patch12", "Patch").unwrap(), Some(12));
+        assert_eq!(input_number("source0", "Source").unwrap(), None);
+        for label in ["Sourcefoo", "Source%{n}", "Source4294967296", "Source0 ", "Source0: x"] {
+            assert!(input_number(label, "Source").is_err(), "{label:?}");
+        }
+        for line in ["Requires: foo", "Requires(post): /bin/sh", "Summary (fr) : Demo"] {
+            assert!(matches!(classify_macro_body(line), MacroClass::Metadata(_)), "{line:?}");
+        }
+        for line in ["Requires1: foo", "Requires%{n}: foo", "Requires:", "Name: demo",
+            "Requires\u{a0}: foo", "Requires\u{a0}(post): foo", "Requires(post)\u{a0}: foo"] {
+            assert!(!matches!(classify_macro_body(line), MacroClass::Metadata(_)), "{line:?}");
+        }
+        for (text, body) in [(" foo bar", "bar"), (":foo bar", "bar"), (" -e foo bar", "bar"),
+            (" foo(x)bar", "bar"), (" foo", "")] {
+            assert_eq!(parse_definition_text(text), Some(("foo".into(), body.into())), "{text:?}");
+        }
+        for text in [" foo!bar", " foo:bar", " foo-bar", " 1foo bar", " foo(x"] {
+            assert_eq!(parse_definition_text(text), None, "{text:?}");
+        }
     }
 
     #[test]

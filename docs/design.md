@@ -197,8 +197,11 @@ Target supported set (not yet supported):
   type or one primary among several, bootstrap/image and
   matching build-type package sets, delete/uninstall
   removals, arch filters on preferences and packages,
-  kiwi-ng delegation over the offline closure; product
-  type, repository, profiles, containerconfig, include,
+  kiwi-ng delegation over the offline closure, the one
+  modelled repository shape being `obsrepositories:/`
+  (the scheduler expands it to the project search path;
+  without it the image pool is empty); product
+  type, other repository shapes, profiles, containerconfig, include,
   containers, extension, and unknown top-level elements
   refuse by name; a judged `container-timestamp`
   buildflag stamps the kiwi-ng `SOURCE_DATE_EPOCH` for

@@ -10,6 +10,9 @@
     <packagemanager>zypper</packagemanager>
     <type image="oem" filesystem="ext4"/>
   </preferences>
+  <repository type="rpm-md">
+    <source path="obsrepositories:/"/>
+  </repository>
   <packages type="bootstrap">
     <package name="filesystem"/>
   </packages>

@@ -128,7 +128,13 @@ repository carries the Tumbleweed download element under
 the maintained Tumbleweed config, because stock finds a
 single-file `_preinstallimage` package in a Tumbleweed
 project and derives the build type from the recipe
-name. The arch project config carries the
+name. The corpus kiwi recipes carry a
+repository element whose source is `obsrepositories:/`:
+the scheduler builds the kiwi image pool from the recipe
+repository elements, expanding that pseudo-url to the
+project search path, so without it the pool is empty and
+every image package is unresolvable however the path and
+download-on-demand pool are provisioned. The arch project config carries the
 `Release: <CI_CNT>.<B_CNT>` template: the engine stamps
 pkgrel with the scheduler incarnation while stock leaves
 the recipe pkgrel (openSUSE/obs-build#984), a named waived

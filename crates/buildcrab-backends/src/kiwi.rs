@@ -12,7 +12,15 @@
 //! pins that arch for `kiwi-ng --target-arch`.
 //! Description, certificates, users, drivers, and strip
 //! sections delegate to kiwi-ng over the staged
-//! description. Product type, repository and instsource
+//! description. The one modelled repository shape is
+//! `obsrepositories:/`: the scheduler expands it to the
+//! project repository search path, so the caller-resolved
+//! closure is exactly what it names, and the plan passes
+//! `--ignore-repos-used-for-build` so kiwi-ng never tries
+//! to fetch the pseudo-url. Without that element the
+//! scheduler image pool is empty and every image package
+//! is unresolvable, however the project path is provisioned.
+//! Product type, every other repository shape, instsource
 //! elements, profiles anywhere, containerconfig,
 //! derived containers, include (the included description
 //! is not a declared input), and containers (registry
@@ -33,7 +41,8 @@
 //! package-set types, and unknown top-level elements
 //! refuse by name instead of building a different image
 //! than the recipe describes. The engine never fetches:
-//! a repository element would make kiwi-ng resolve
+//! a repository element naming anything but
+//! `obsrepositories:/` would make kiwi-ng resolve
 //! outside the offline closure, so it refuses. No entry
 //! is claimed: a claim requires a clean dual-run corpus
 //! leg against stock obs-build, and until then every
@@ -69,6 +78,68 @@ struct KiwiRecipe {
     name: String,
     image_type: String,
     packages: Vec<String>,
+    obsrepositories: bool,
+}
+
+/// Judge a `<repository>` element: exactly the
+/// `obsrepositories:/` shape is modelled, because the
+/// scheduler expands that pseudo-url to the project
+/// repository search path the closure was resolved
+/// against. Any other source, attribute, or child would
+/// name repositories outside that closure.
+fn judge_repository(element: roxmltree::Node<'_, '_>) -> Result<(), BackendError> {
+    let refuse = || {
+        unsupported(
+            "kiwi repository is not modelled: only one \
+             obsrepositories:/ repository is modelled, the engine builds \
+             over the offline closure and never fetches; refusing"
+                .into(),
+        )
+    };
+    let mut repository_type = None;
+    for attribute in element.attributes() {
+        match attribute.name() {
+            "type" => repository_type = Some(attribute.value()),
+            // Priority orders repositories against each
+            // other; with the single modelled repository
+            // there is nothing to order.
+            "priority"
+                if !attribute.value().is_empty()
+                    && attribute.value().bytes().all(|byte| byte.is_ascii_digit())
+                    && attribute.value().parse::<u32>().is_ok() => {}
+            _ => return Err(refuse()),
+        }
+    }
+    if repository_type != Some("rpm-md") {
+        return Err(refuse());
+    }
+    let mut sources = element.children().filter(|node| node.is_element());
+    let Some(source) = sources.next() else {
+        return Err(refuse());
+    };
+    if sources.next().is_some()
+        || source.tag_name().name() != "source"
+        || source.children().any(|node| node.is_element())
+        || element
+            .children()
+            .filter(|node| node.is_text())
+            .any(|node| !node.text().unwrap_or_default().trim().is_empty())
+        || source
+            .children()
+            .filter(|node| node.is_text())
+            .any(|node| !node.text().unwrap_or_default().trim().is_empty())
+    {
+        return Err(refuse());
+    }
+    let mut attributes = source.attributes();
+    match (attributes.next(), attributes.next()) {
+        (Some(attribute), None)
+            if attribute.name() == "path" && attribute.value() == "obsrepositories:/" =>
+        {
+            Ok(())
+        }
+        _ => Err(refuse()),
+    }
 }
 
 fn unsupported(message: String) -> BackendError {
@@ -136,6 +207,7 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             ));
         }
     }
+    let mut obsrepositories = false;
     let name = root
         .attribute("name")
         .ok_or_else(|| BackendError::InvalidRecipe("kiwi <image> carries no name".into()))?;
@@ -212,12 +284,25 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
             // description; none of these add dependencies
             // or fetch outside the offline closure.
             "description" | "certificates" | "users" | "drivers" | "strip" => {}
-            "repository" | "instsource" => {
-                return Err(unsupported(format!(
-                    "kiwi {} is not modelled: the engine builds over the offline \
-                     closure and never fetches; refusing",
-                    child.tag_name().name()
-                )));
+            "repository" => {
+                if obsrepositories {
+                    return Err(unsupported(
+                        "kiwi repository is not modelled: only one \
+                         obsrepositories:/ repository is modelled, the engine \
+                         builds over the offline closure and never fetches; \
+                         refusing"
+                            .into(),
+                    ));
+                }
+                judge_repository(child)?;
+                obsrepositories = true;
+            }
+            "instsource" => {
+                return Err(unsupported(
+                    "kiwi instsource is not modelled: the engine builds over \
+                     the offline closure and never fetches; refusing"
+                        .into(),
+                ));
             }
             "include" => {
                 return Err(unsupported(
@@ -297,6 +382,7 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
         name: name.to_owned(),
         image_type,
         packages,
+        obsrepositories,
     })
 }
 
@@ -424,28 +510,31 @@ impl RecipeBackend for KiwiBackend {
         // description over the installed closure; the
         // target directory stands under the layout other
         // directory so artifacts collect from there.
-        let step = Step::build(
-            "kiwi-ng",
-            BuildCommand::new_typed(
-                "kiwi-ng",
-                vec![
-                    StepText::literal("--type"),
-                    StepText::literal(recipe.image_type.clone()),
-                    // Without --target-arch kiwi-ng builds the
-                    // host architecture; a modelled cross
-                    // target must name its arch explicitly.
-                    StepText::literal("--target-arch"),
-                    StepText::literal(request.arch()),
-                    StepText::literal("system"),
-                    StepText::literal("build"),
-                    StepText::literal("--description"),
-                    StepText::root_path(workdir(&staged_recipe_dir(request))?),
-                    StepText::literal("--target-dir"),
-                    StepText::root_path(workdir(&target_dir)?),
-                ],
-            )?,
-        )
-        .with_workdir(workdir(&staged_recipe_dir(request))?);
+        let mut args = vec![
+            StepText::literal("--type"),
+            StepText::literal(recipe.image_type.clone()),
+            // Without --target-arch kiwi-ng builds the
+            // host architecture; a modelled cross
+            // target must name its arch explicitly.
+            StepText::literal("--target-arch"),
+            StepText::literal(request.arch()),
+            StepText::literal("system"),
+            StepText::literal("build"),
+        ];
+        if recipe.obsrepositories {
+            // The scheduler already expanded
+            // obsrepositories:/ to the project search
+            // path and the closure was resolved against
+            // it; kiwi-ng must not fetch the pseudo-url
+            // from the staged description.
+            args.push(StepText::literal("--ignore-repos-used-for-build"));
+        }
+        args.push(StepText::literal("--description"));
+        args.push(StepText::root_path(workdir(&staged_recipe_dir(request))?));
+        args.push(StepText::literal("--target-dir"));
+        args.push(StepText::root_path(workdir(&target_dir)?));
+        let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
+            .with_workdir(workdir(&staged_recipe_dir(request))?);
         // The judged container timestamp, stamped as the
         // kiwi-ng SOURCE_DATE_EPOCH stock exports for its
         // container type; no flag or a non-container
@@ -670,6 +759,48 @@ mod tests {
             ),
             (
                 RECIPE.replace(
+                    "</image>",
+                    "<repository type=\"rpm-md\"><source path=\"obs://openSUSE:Factory/standard\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<repository type=\"rpm-md\" imageonly=\"true\"><source path=\"obsrepositories:/\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<repository type=\"yast2\"><source path=\"obsrepositories:/\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<repository><source path=\"obsrepositories:/\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<repository type=\"rpm-md\" priority=\"+3\"><source path=\"obsrepositories:/\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
+                    "</image>",
+                    "<repository type=\"rpm-md\"><source path=\"obsrepositories:/\"/></repository><repository type=\"rpm-md\"><source path=\"obsrepositories:/\"/></repository></image>",
+                ),
+                "repository",
+            ),
+            (
+                RECIPE.replace(
                     "<type image=\"oem\" filesystem=\"ext4\"/>",
                     "<type image=\"oem\"/><type image=\"iso\"/>",
                 ),
@@ -882,6 +1013,44 @@ mod tests {
             let error = KiwiBackend::new().declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{needle}: {error}");
         }
+    }
+
+    #[test]
+    fn obsrepositories_repository_is_modelled_and_ignored_by_kiwi_ng() {
+        // The scheduler expands obsrepositories:/ to the
+        // project search path; without it the image pool
+        // is empty. The plan must tell kiwi-ng not to
+        // fetch the pseudo-url from the description.
+        let text = RECIPE.replace(
+            "</preferences>",
+            "</preferences><repository type=\"rpm-md\" priority=\"1\">\
+             <source path=\"obsrepositories:/\"/></repository>",
+        );
+        assert_eq!(deps_of(&text), ["filesystem", "bash"]);
+        let (_dir, request) = request_with(&text);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--ignore-repos-used-for-build"),
+            "plan must ignore the obsrepositories pseudo-url"
+        );
+        let (_dir, request) = request_with(RECIPE);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            !plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--ignore-repos-used-for-build"),
+            "no repository element, no ignore flag"
+        );
     }
 
     #[test]

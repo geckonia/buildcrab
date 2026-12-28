@@ -36,6 +36,18 @@ fixture for x86_64 and aarch64:
   smallest plausible bootable oem set; whether kiwi-ng
   completes it is likewise leg evidence, not assumed here.
 
+Every fixture carries the one modelled repository
+shape, `<repository type="rpm-md"><source
+path="obsrepositories:/"/></repository>`: the scheduler
+expands that pseudo-url to the project repository
+search path for the kiwi image pool, and without it the
+pool is empty and every image package is unresolvable
+however the project path and download-on-demand pool
+are provisioned. The engine accepts exactly that shape
+and passes `--ignore-repos-used-for-build` so kiwi-ng
+never fetches the pseudo-url; every other repository
+shape refuses by name.
+
 The corpus leg is wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, project, recipe, package
 files, variant; the real tier refuses, no pinned recipe),

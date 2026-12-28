@@ -25,9 +25,18 @@
 //! project repository search path, so the caller-resolved
 //! closure is exactly what it names, and the plan passes
 //! `--ignore-repos-used-for-build` so kiwi-ng never tries
-//! to fetch the pseudo-url. Without that element the
-//! scheduler image pool is empty and every image package
-//! is unresolvable, however the project path is provisioned.
+//! to fetch the pseudo-url. The scheduler repositories
+//! the `kiwi_repositories` request field carries (the
+//! judged `--kiwi-parameter` wiring: staged offline
+//! `dir://` repositories in priority order) travel into
+//! the plan as stock `build-recipe-kiwi` translates
+//! them: `--ignore-repos-used-for-build` beside one
+//! `--add-repo <source>,rpm-md,,<priority>` per
+//! repository, so kiwi-ng resolves image packages from
+//! the staged repositories and never fetches. Without
+//! the `obsrepositories:/` element the scheduler image
+//! pool is empty and every image package is
+//! unresolvable, however the project path is provisioned.
 //! Product type, every other repository shape, instsource
 //! elements, profiles anywhere, containerconfig,
 //! derived containers, include (the included description
@@ -101,7 +110,7 @@ use buildcrab_core::runner::StepText;
 
 use super::docker_containerinfo::sbom_file_name;
 use super::{
-    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
+    BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, KIWI_REQUEST_FIELDS,
     container_timestamp_flag, other_artifact_spec, package_identity, package_summaries_enabled,
     read_recipe, resolve_container_timestamp, rpm_install_plan, staged_recipe_dir,
     validate_bare_name, validate_buildflags, validate_distro_settings, validate_image_init,
@@ -818,7 +827,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        CONTAINER_REQUEST_FIELDS
+        KIWI_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -892,7 +901,7 @@ impl RecipeBackend for KiwiBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "kiwi", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
+        validate_image_plan(request, "kiwi", &["buildflags"], KIWI_REQUEST_FIELDS)?;
         let formats = kiwi_sbom_formats(request)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
@@ -915,18 +924,36 @@ impl RecipeBackend for KiwiBackend {
             StepText::literal("system"),
             StepText::literal("build"),
         ];
-        if recipe.obsrepositories {
+        if recipe.obsrepositories || !request.kiwi_repositories().is_empty() {
             // The scheduler already expanded
             // obsrepositories:/ to the project search
             // path and the closure was resolved against
             // it; kiwi-ng must not fetch the pseudo-url
-            // from the staged description.
+            // from the staged description. The scheduler
+            // `--ignore-repos` parameter translates to
+            // the same flag in stock build-recipe-kiwi,
+            // so judged repositories beside the element
+            // still pass it once.
             args.push(StepText::literal("--ignore-repos-used-for-build"));
         }
         args.push(StepText::literal("--description"));
         args.push(StepText::root_path(workdir(&staged_recipe_dir(request))?));
         args.push(StepText::literal("--target-dir"));
         args.push(StepText::root_path(workdir(&target_dir)?));
+        // The judged scheduler repositories, in the
+        // stock translation shape: one
+        // `--add-repo <source>,rpm-md,,<priority>` build
+        // parameter per repository (the alias field is
+        // empty; the scheduler wiring names none), in
+        // priority order.
+        for repository in request.kiwi_repositories() {
+            args.push(StepText::literal("--add-repo"));
+            args.push(StepText::literal(format!(
+                "{},rpm-md,,{}",
+                repository.source(),
+                repository.priority()
+            )));
+        }
         let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?);
         // The judged container timestamp, stamped as the
@@ -1669,6 +1696,75 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--ignore-repos-used-for-build"),
             "no repository element, no ignore flag"
+        );
+    }
+
+    #[test]
+    fn scheduler_repositories_travel_into_the_plan() {
+        // The judged scheduler wiring: staged offline
+        // repositories in priority order reach kiwi-ng
+        // in the stock build-recipe-kiwi translation
+        // shape beside --ignore-repos-used-for-build,
+        // once, whether or not the description also
+        // carries the obsrepositories:/ element.
+        use buildcrab_core::contract::KiwiRepository;
+        let repositories = vec![
+            KiwiRepository::new("dir:///./repos/buildcrab:/stage2-kiwi/standard", 1).unwrap(),
+            KiwiRepository::new("dir:///./repos/buildcrab:/stage2-kiwi-tw/standard", 2).unwrap(),
+        ];
+        for text in [
+            RECIPE.to_owned(),
+            RECIPE.replace(
+                "</preferences>",
+                "</preferences><repository type=\"rpm-md\" priority=\"1\">\
+                 <source path=\"obsrepositories:/\"/></repository>",
+            ),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let request = request
+                .with_kiwi_repositories(repositories.clone())
+                .unwrap();
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let args: Vec<&str> = plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .filter_map(|arg| arg.as_literal())
+                .collect();
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| **arg == "--ignore-repos-used-for-build")
+                    .count(),
+                1,
+                "{args:?}"
+            );
+            let add_repo: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "--add-repo")
+                .map(|pair| pair[1])
+                .collect();
+            assert_eq!(
+                add_repo,
+                [
+                    "dir:///./repos/buildcrab:/stage2-kiwi/standard,rpm-md,,1",
+                    "dir:///./repos/buildcrab:/stage2-kiwi-tw/standard,rpm-md,,2",
+                ]
+            );
+        }
+        // No repositories named, no --add-repo: the plan
+        // resolves over the closure alone.
+        let (_dir, request) = request_with(RECIPE);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            !plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--add-repo")
         );
     }
 

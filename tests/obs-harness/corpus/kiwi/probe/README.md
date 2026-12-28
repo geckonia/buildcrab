@@ -62,7 +62,15 @@ however the project path and download-on-demand pool
 are provisioned. The engine accepts exactly that shape
 and passes `--ignore-repos-used-for-build` so kiwi-ng
 never fetches the pseudo-url; every other repository
-shape refuses by name.
+shape refuses by name. The scheduler
+`--kiwi-parameter` repository wiring is modelled in
+the OBS adapter: the sequence is judged whole
+(`--ignore-repos` plus `--add-repo`/`--add-repotype`/
+`--add-repoprio` triples naming the staged offline
+repositories in priority order, every other parameter
+refusing by name) and the judged repositories reach
+the kiwi plan in the stock translation shape beside
+`--ignore-repos-used-for-build`.
 
 The corpus legs are wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, projects, recipe, package
@@ -98,8 +106,7 @@ Substitute referencing it, as the source config's
 The aarch64 leg's dual-run evidence is the same
 prep-evidence shape as x86_64: differences report, no
 entry is claimed. Left for the claiming change: a
-loop-capable venue (#271) and the scheduler
-`--kiwi-parameter` wiring (#276), then a clean
+loop-capable venue (#271), then a clean
 full-tier dual-run against stock obs-build observing
 that shape. The claimed entry, README status, and
 integration status move only with that report.

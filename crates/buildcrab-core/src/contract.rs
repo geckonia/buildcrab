@@ -2001,6 +2001,96 @@ pub fn render_buildenv(metadata: &BuildMetadata, release: Option<&str>) -> Strin
     text
 }
 
+/// One scheduler repository for a kiwi build: a staged
+/// offline `dir://` repository source and its priority.
+/// The repository type is `rpm-md`, the one type the
+/// scheduler wiring names; the kiwi backend carries the
+/// judged repositories into the kiwi-ng plan beside
+/// `--ignore-repos-used-for-build`, as stock
+/// `build-recipe-kiwi` translates the scheduler
+/// `--kiwi-parameter` sequence. A backend that does not
+/// model kiwi repositories refuses the request field
+/// naming it, never dropping it: the repositories decide
+/// where kiwi-ng resolves image packages.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawKiwiRepository")]
+pub struct KiwiRepository {
+    source: String,
+    priority: NonZeroU32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKiwiRepository {
+    source: String,
+    priority: u32,
+}
+
+impl TryFrom<RawKiwiRepository> for KiwiRepository {
+    type Error = ContractError;
+
+    fn try_from(raw: RawKiwiRepository) -> Result<Self, ContractError> {
+        KiwiRepository::new(raw.source, raw.priority)
+    }
+}
+
+impl KiwiRepository {
+    /// A staged offline repository at a priority. The
+    /// source is the scheduler shape
+    /// `dir:///./repos/<project>:/<repository>`: a `dir://`
+    /// relative path with normal segments only, so kiwi-ng
+    /// resolves it against the staged sources and never
+    /// fetches. A network source, an absolute path, a
+    /// parent segment, or a comma (the kiwi-ng
+    /// `--add-repo` field separator) refuses instead of
+    /// reaching the plan guessed.
+    pub fn new(source: impl Into<String>, priority: u32) -> Result<Self, ContractError> {
+        let source = source.into();
+        let staged = source.strip_prefix("dir://").is_some_and(|path| {
+            // The scheduler spelling is `dir:///./repos/...`:
+            // a leading `/./` is the relative staged path,
+            // any other leading slash is absolute.
+            let relative = match path.strip_prefix("/./") {
+                Some(rest) => rest,
+                None if !path.starts_with('/') => path,
+                None => "",
+            };
+            source.len() <= 512
+                && !relative.is_empty()
+                && !relative.ends_with('/')
+                && relative.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && segment != ".."
+                        && segment.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '.' | '_' | '-' | '+' | ':' | '~')
+                        })
+                })
+        });
+        if !staged {
+            return Err(ContractError::InvalidField {
+                field: "kiwi_repositories.source",
+                reason: "must be a staged dir:// relative repository path",
+            });
+        }
+        let priority = NonZeroU32::new(priority).ok_or(ContractError::InvalidField {
+            field: "kiwi_repositories.priority",
+            reason: "must be positive",
+        })?;
+        Ok(KiwiRepository { source, priority })
+    }
+
+    /// Staged repository source, verbatim.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Repository priority; lower resolves first.
+    pub fn priority(&self) -> u32 {
+        self.priority.get()
+    }
+}
+
 /// One declared URL input paired with the file the caller fetched
 /// for it. The URL is identified by its exact string; the engine
 /// never fetches, decodes, or rewrites it.
@@ -3225,6 +3315,13 @@ pub struct BuildRequest {
     /// whose staged sources do not carry it.
     #[serde(skip_serializing_if = "is_false")]
     package_summaries: bool,
+    /// Scheduler repositories for a kiwi build, in
+    /// priority order: the staged offline repositories
+    /// the scheduler `--kiwi-parameter` wiring names.
+    /// Only the kiwi backend honours the field; every
+    /// other backend refuses it by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kiwi_repositories: Vec<KiwiRepository>,
     /// Compiler-cache store archive, caller-side file path. A
     /// network store is not representable: the engine never fetches.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3322,6 +3419,8 @@ struct RawBuildRequest {
     #[serde(default)]
     package_summaries: bool,
     #[serde(default)]
+    kiwi_repositories: Vec<KiwiRepository>,
+    #[serde(default)]
     sccache_store: Option<PathBuf>,
     #[serde(default)]
     sccache_create_archive: bool,
@@ -3396,6 +3495,7 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
         }
         request.baselibs_internal = raw.baselibs_internal;
         request.package_summaries = raw.package_summaries;
+        request = request.with_kiwi_repositories(raw.kiwi_repositories)?;
         if let Some(sccache_store) = raw.sccache_store {
             request = request.with_sccache_store(sccache_store)?;
         }
@@ -3478,6 +3578,7 @@ impl BuildRequest {
             source_date_epoch: None,
             baselibs_internal: false,
             package_summaries: false,
+            kiwi_repositories: Vec::new(),
             sccache_store: None,
             sccache_create_archive: false,
             oldpackages_dir: None,
@@ -3659,6 +3760,35 @@ impl BuildRequest {
     pub fn with_package_summaries(mut self, package_summaries: bool) -> Self {
         self.package_summaries = package_summaries;
         self
+    }
+
+    /// Set the scheduler repositories for a kiwi build,
+    /// judged whole: priorities increase in order and no
+    /// source repeats, so the plan resolves image
+    /// packages in the order the scheduler named.
+    pub fn with_kiwi_repositories(
+        mut self,
+        repositories: Vec<KiwiRepository>,
+    ) -> Result<Self, ContractError> {
+        for (index, repository) in repositories.iter().enumerate() {
+            if index > 0 && repository.priority() <= repositories[index - 1].priority() {
+                return Err(ContractError::InvalidField {
+                    field: "kiwi_repositories",
+                    reason: "priorities must increase in order",
+                });
+            }
+            if repositories[..index]
+                .iter()
+                .any(|earlier| earlier.source() == repository.source())
+            {
+                return Err(ContractError::InvalidField {
+                    field: "kiwi_repositories",
+                    reason: "a repository source must not repeat",
+                });
+            }
+        }
+        self.kiwi_repositories = repositories;
+        Ok(self)
     }
 
     /// Set the compiler-cache store archive path.
@@ -3908,6 +4038,12 @@ impl BuildRequest {
     /// Whether the package-summaries sidecar was requested.
     pub fn package_summaries(&self) -> bool {
         self.package_summaries
+    }
+
+    /// Scheduler repositories for a kiwi build, in
+    /// priority order; empty when none were named.
+    pub fn kiwi_repositories(&self) -> &[KiwiRepository] {
+        &self.kiwi_repositories
     }
 
     /// Compiler-cache store archive, when declared.
@@ -7822,6 +7958,65 @@ mod tests {
         // A malformed shape on the wire refuses the same way.
         let mut value = value;
         value["sbom"]["configdir"] = serde_json::json!("relative/configs");
+        assert!(serde_json::from_value::<BuildRequest>(value).is_err());
+    }
+
+    #[test]
+    fn kiwi_repositories_judge_staged_sources_and_priority_order() {
+        // The scheduler shape: staged dir:// repositories
+        // in priority order. A network source would make
+        // kiwi-ng fetch, an absolute or parent path would
+        // resolve outside the staged sources, and a comma
+        // would split the kiwi-ng --add-repo fields.
+        let main =
+            KiwiRepository::new("dir:///./repos/buildcrab:/stage2-kiwi/standard", 1).unwrap();
+        let aux =
+            KiwiRepository::new("dir:///./repos/buildcrab:/stage2-kiwi-tw/standard", 2).unwrap();
+        assert_eq!(main.priority(), 1);
+        for source in [
+            "",
+            "https://example.invalid/repo",
+            "dir:///srv/repos/standard",
+            "dir:///../repos/standard",
+            "dir:///./repos/../standard",
+            "dir:///./repos/a,b/standard",
+            "dir:///./repos/a b/standard",
+            "dir:///./repos/standard/",
+            "dir://",
+        ] {
+            assert!(
+                KiwiRepository::new(source, 1).is_err(),
+                "source {source:?} must refuse"
+            );
+        }
+        assert!(KiwiRepository::new(main.source(), 0).is_err());
+        // The request field round-trips and defaults absent.
+        assert!(request().kiwi_repositories().is_empty());
+        let carried = request()
+            .with_kiwi_repositories(vec![main.clone(), aux.clone()])
+            .unwrap();
+        assert_eq!(carried.kiwi_repositories(), [main.clone(), aux.clone()]);
+        let json = serde_json::to_string(&carried).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["kiwi_repositories"][0]["priority"], 1);
+        assert_eq!(
+            serde_json::from_str::<BuildRequest>(&json).unwrap(),
+            carried
+        );
+        // Out-of-order priorities and a repeated source
+        // refuse whole, on the wire as in construction.
+        assert!(
+            request()
+                .with_kiwi_repositories(vec![aux.clone(), main.clone()])
+                .is_err()
+        );
+        assert!(
+            request()
+                .with_kiwi_repositories(vec![main.clone(), main.clone()])
+                .is_err()
+        );
+        let mut value = value;
+        value["kiwi_repositories"][0]["source"] = serde_json::json!("https://example.invalid/repo");
         assert!(serde_json::from_value::<BuildRequest>(value).is_err());
     }
 

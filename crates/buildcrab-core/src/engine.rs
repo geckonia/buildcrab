@@ -3600,6 +3600,18 @@ mod tests {
                 base.clone().with_package_summaries(true),
             ),
             (
+                "kiwi_repositories",
+                base.clone()
+                    .with_kiwi_repositories(vec![
+                        crate::contract::KiwiRepository::new(
+                            "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+                            1,
+                        )
+                        .unwrap(),
+                    ])
+                    .unwrap(),
+            ),
+            (
                 "sccache_store",
                 base.clone()
                     .with_sccache_store(fixture.dir.path().join("cache.tar"))

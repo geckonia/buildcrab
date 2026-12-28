@@ -239,23 +239,6 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
 /// validation, never dropped.
 pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "variant", "sbom"];
 
-/// Request fields the container image backends (docker,
-/// kiwi) honour: the image fields plus the typed
-/// `source_date_epoch` the `container-timestamp:
-/// source_date_epoch` buildflag resolves through and
-/// the package summaries enablement stock carries as
-/// the `repos/.pkgsummaries` marker. The other image
-/// backends keep [`IMAGE_REQUEST_FIELDS`], so either
-/// field travelling to them refuses instead of
-/// dropping; no other stock recipe writes the sidecar.
-pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
-    "metadata",
-    "release",
-    "variant",
-    "source_date_epoch",
-    "package_summaries",
-];
-
 /// Package-summaries enablement for a container backend:
 /// the request field, or the staged stock marker
 /// `repos/.pkgsummaries` judged as stock `test -e`
@@ -286,7 +269,7 @@ pub(crate) fn package_summaries_enabled(
 /// among them, which its plan generates) plus the
 /// SBOM generation dist/configdir only its plan
 /// models. Kiwi keeps
-/// [`CONTAINER_REQUEST_FIELDS`], so an SBOM config
+/// [`KIWI_REQUEST_FIELDS`], so an SBOM config
 /// travelling to it refuses instead of dropping
 /// (and [`validate_image_init`] refuses it by name
 /// for every non-docker image backend regardless).
@@ -297,6 +280,22 @@ pub(crate) const DOCKER_REQUEST_FIELDS: &[&str] = &[
     "sbom",
     "source_date_epoch",
     "package_summaries",
+];
+
+/// Request fields the kiwi backend honours: the
+/// container fields plus the scheduler repositories
+/// only its plan carries into kiwi-ng. Docker keeps
+/// [`DOCKER_REQUEST_FIELDS`], so kiwi repositories
+/// travelling to it refuse instead of dropping (and
+/// [`validate_image_init`] refuses them by name for
+/// every non-kiwi image backend regardless).
+pub(crate) const KIWI_REQUEST_FIELDS: &[&str] = &[
+    "metadata",
+    "release",
+    "variant",
+    "source_date_epoch",
+    "package_summaries",
+    "kiwi_repositories",
 ];
 
 /// Dependency flags the rpm-closure image backends
@@ -316,6 +315,12 @@ pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result
     if label != "docker" && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(
             "request field sbom is not supported by the {label} backend; \
+             refusing instead of dropping it"
+        )));
+    }
+    if label != "kiwi" && !request.kiwi_repositories().is_empty() {
+        return Err(BackendError::Unsupported(format!(
+            "request field kiwi_repositories is not supported by the {label} backend; \
              refusing instead of dropping it"
         )));
     }
@@ -1806,7 +1811,7 @@ mod tests {
             let error = validate_image_init(&request, label).unwrap_err();
             assert!(error.to_string().contains("sbom"), "{label}: {error}");
             let fields = if label == "kiwi" {
-                CONTAINER_REQUEST_FIELDS
+                KIWI_REQUEST_FIELDS
             } else {
                 IMAGE_REQUEST_FIELDS
             };
@@ -1826,6 +1831,58 @@ mod tests {
             DockerBackend::new()
                 .supported_request_fields()
                 .contains(&"sbom")
+        );
+    }
+
+    #[test]
+    fn kiwi_repositories_field_honoured_by_kiwi_only() {
+        use buildcrab_core::backend::RecipeBackend;
+        // The scheduler repositories ride the kiwi field
+        // list; every other image backend refuses them by
+        // name at init/plan, and no other backend declares
+        // the field, so the shared field validation
+        // refuses it there instead of dropping it.
+        let request = request("x86_64", "openSUSE:Factory")
+            .with_kiwi_repositories(vec![
+                buildcrab_core::contract::KiwiRepository::new(
+                    "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+                    1,
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        assert!(validate_image_init(&request, "kiwi").is_ok());
+        assert!(validate_image_plan(&request, "kiwi", &[], KIWI_REQUEST_FIELDS).is_ok());
+        for (label, fields) in [
+            ("docker", DOCKER_REQUEST_FIELDS),
+            ("preinstallimage", IMAGE_REQUEST_FIELDS),
+            ("productcompose", IMAGE_REQUEST_FIELDS),
+        ] {
+            let error = validate_image_init(&request, label).unwrap_err();
+            assert!(
+                error.to_string().contains("kiwi_repositories"),
+                "{label}: {error}"
+            );
+            let error = validate_image_plan(&request, label, &[], fields).unwrap_err();
+            assert!(
+                error.to_string().contains("kiwi_repositories"),
+                "{label}: {error}"
+            );
+        }
+        for fields in [
+            RpmBackend::new().supported_request_fields(),
+            DebBackend::new().supported_request_fields(),
+            ArchBackend::new().supported_request_fields(),
+            ApkBackend::new().supported_request_fields(),
+            FlatpakBackend::default().supported_request_fields(),
+            DockerBackend::new().supported_request_fields(),
+        ] {
+            assert!(!fields.contains(&"kiwi_repositories"), "{fields:?}");
+        }
+        assert!(
+            crate::kiwi::KiwiBackend::new()
+                .supported_request_fields()
+                .contains(&"kiwi_repositories")
         );
     }
 

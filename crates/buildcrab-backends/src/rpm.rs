@@ -1577,15 +1577,17 @@ fn judge_payload_value(source: &str, name: &str, value: &str) -> Result<String, 
     })
 }
 
-/// Judge one `source_date_epoch` macro value from `source`
+/// Judge one epoch-carrying macro value (`source_date_epoch`
+/// or the manual `_buildtime` override) from `source`
 /// against the declared epoch beside it in the build
 /// environment: a consistent numeric definition passes (the
 /// declared epoch pins in the staged macros), an
 /// inconsistent or non-numeric one refuses naming the
-/// macro and its source, since rpm would clamp to a
-/// different epoch than the environment declares.
-fn judge_source_date_epoch_value(
+/// macro and its source, since rpm would stamp or clamp to
+/// a different epoch than the environment declares.
+fn judge_epoch_macro_value(
     source: &str,
+    name: &str,
     value: &str,
     epoch: u64,
 ) -> Result<(), BackendError> {
@@ -1593,7 +1595,7 @@ fn judge_source_date_epoch_value(
         return Ok(());
     }
     Err(BackendError::Unsupported(format!(
-        "{source} defines reproducible profile macro source_date_epoch \
+        "{source} defines reproducible profile macro {name} \
          inconsistently with the declared epoch; refusing to build \
          stamped reproducible"
     )))
@@ -1605,25 +1607,29 @@ fn judge_source_date_epoch_value(
 /// set to a non-profile value by distro or caller macros
 /// refuses naming the macro: a deliberate opt-out is never
 /// silently overridden, and never silently passed as
-/// reproducible either. A continued definition, whose value
-/// no single line carries, refuses the same way rather
-/// than passing unjudged. Payload compression thread flags
-/// strip to a pinned count at the same type and level, and
-/// a native-CPU flag in the distro optflags setting or in
-/// any distro/caller macro definition, under any name,
-/// refuses, since the CPU baseline is ambient host state
-/// and an expansion into optflags would smuggle it. A
-/// `source_date_epoch` macro definition judges against the
-/// declared epoch: consistent
-/// passes, inconsistent or undefined refuses, and the
-/// declared epoch pins in the staged macros either way.
+/// reproducible either. A value already carrying the
+/// profile semantics passes (an rpm-true boolean spelling,
+/// or `clamp_to_buildtime`, which clamps to the build time
+/// the profile forces to the declared epoch). A continued
+/// definition, whose value no single line carries, refuses
+/// the same way rather than passing unjudged. Payload
+/// compression thread flags strip to a pinned count at the
+/// same type and level, and a native-CPU flag in the distro
+/// optflags setting or in any distro/caller macro
+/// definition, under any name, refuses, since the CPU
+/// baseline is ambient host state and an expansion into
+/// optflags would smuggle it. A `source_date_epoch` or
+/// `_buildtime` macro definition judges against the
+/// declared epoch: consistent passes, inconsistent or
+/// undefined refuses, and the declared epoch pins in the
+/// staged macros either way.
 fn apply_reproducible_profile(
     config: &mut RpmConfig,
     optflags: Option<&str>,
     epoch: u64,
 ) -> Result<(), BackendError> {
-    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
-    for &(name, value) in RPM_PROFILE_MACROS {
+    use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_value_accepted};
+    for &(name, _value) in RPM_PROFILE_MACROS {
         if config.macros().is_undefined(name) {
             return Err(BackendError::Unsupported(format!(
                 "reproducible profile macro {name} is undefined by distro or \
@@ -1638,7 +1644,7 @@ fn apply_reproducible_profile(
             )));
         }
         if let Some(existing) = config.macros().get(name)
-            && existing != value
+            && !rpm_profile_macro_value_accepted(name, existing)
         {
             return Err(BackendError::Unsupported(format!(
                 "reproducible profile macro {name} carries a non-profile \
@@ -1661,25 +1667,23 @@ fn apply_reproducible_profile(
             )));
         }
     }
-    if config.macros().is_undefined("source_date_epoch") {
-        return Err(BackendError::Unsupported(
-            "reproducible profile macro source_date_epoch is undefined by \
-             distro or caller macros; refusing to build stamped reproducible"
-                .into(),
-        ));
-    }
-    if config.macros().is_defined("source_date_epoch")
-        && config.macros().get("source_date_epoch").is_none()
-    {
-        return Err(BackendError::Unsupported(
-            "reproducible profile macro source_date_epoch carries a continued \
-             definition from distro or caller macros that cannot be judged; \
-             refusing to build stamped reproducible"
-                .into(),
-        ));
-    }
-    if let Some(existing) = config.macros().get("source_date_epoch") {
-        judge_source_date_epoch_value("distro or caller macros", existing, epoch)?;
+    for name in ["source_date_epoch", "_buildtime"] {
+        if config.macros().is_undefined(name) {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} is undefined by \
+                 distro or caller macros; refusing to build stamped reproducible"
+            )));
+        }
+        if config.macros().is_defined(name) && config.macros().get(name).is_none() {
+            return Err(BackendError::Unsupported(format!(
+                "reproducible profile macro {name} carries a continued \
+                 definition from distro or caller macros that cannot be judged; \
+                 refusing to build stamped reproducible"
+            )));
+        }
+        if let Some(existing) = config.macros().get(name) {
+            judge_epoch_macro_value("distro or caller macros", name, existing, epoch)?;
+        }
     }
     let mut payloads = Vec::new();
     for name in ["_binary_payload", "_source_payload"] {
@@ -1757,17 +1761,18 @@ fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)>
 /// `_binary_payload`/`_source_payload` definition (a spec
 /// definition wins at parse, so its thread flag cannot be
 /// stripped in rpmmacros the way a distro/caller value
-/// pins), an `optflags`/payload/`source_date_epoch`
-/// undefine, and a `source_date_epoch` definition
-/// inconsistent with the declared epoch. Consistent or
-/// unthreaded literal definitions pass. Only the plausible
+/// pins), an `optflags`/payload/`source_date_epoch`/
+/// `_buildtime` undefine, and a `source_date_epoch` or
+/// `_buildtime` definition inconsistent with the declared
+/// epoch. Consistent, equivalent-spelling, or unthreaded
+/// literal definitions pass. Only the plausible
 /// line shapes are judged (`%define`, `%global`,
 /// `%undefine`, and the `%{define:...}` spellings, with
 /// option flags and backslash continuations joined);
 /// anything more exotic is detection-gate territory, never
 /// silently claimed reproducible.
 fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), BackendError> {
-    use buildcrab_core::reproducible::RPM_PROFILE_MACROS;
+    use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_value_accepted};
     // Join backslash continuations only while the logical
     // line is a definition directive, so a definition split
     // across lines judges as the one definition rpm reads.
@@ -1841,9 +1846,9 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
             &value
         };
         let value = value.trim_ascii();
-        if let Some((_, profile_value)) = RPM_PROFILE_MACROS
+        if RPM_PROFILE_MACROS
             .iter()
-            .find(|(macro_name, _)| *macro_name == name)
+            .any(|(macro_name, _)| *macro_name == name)
         {
             if directive == "undefine" {
                 return Err(BackendError::Unsupported(format!(
@@ -1851,7 +1856,7 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
                      refusing to build stamped reproducible"
                 )));
             }
-            if value != *profile_value {
+            if !rpm_profile_macro_value_accepted(name, value) {
                 return Err(BackendError::Unsupported(format!(
                     "recipe defines reproducible profile macro {name} to a \
                      non-profile value; refusing to build stamped reproducible"
@@ -1891,16 +1896,14 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
                     )));
                 }
             }
-            "source_date_epoch" => {
+            "source_date_epoch" | "_buildtime" => {
                 if directive == "undefine" {
-                    return Err(BackendError::Unsupported(
-                        "recipe undefines reproducible profile macro \
-                         source_date_epoch; refusing to build stamped \
-                         reproducible"
-                            .into(),
-                    ));
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe undefines reproducible profile macro {name}; \
+                         refusing to build stamped reproducible"
+                    )));
                 }
-                judge_source_date_epoch_value("recipe", value, epoch)?;
+                judge_epoch_macro_value("recipe", name, value, epoch)?;
             }
             _ => {
                 if directive != "undefine"
@@ -4441,11 +4444,74 @@ stray prose
                 || args.contains("_binary_payload w19.zstdio"),
             "thread flag not stripped:\n{macros}\n{args}"
         );
+        // The stock openSUSE shape passes: Leap prjconf
+        // carries clamp_to_buildtime beside
+        // use_source_date_epoch_as_buildtime Y, which under
+        // the profile clamps to BUILDTIME = the declared
+        // epoch, the same threshold as
+        // clamp_to_source_date_epoch. Boolean profile macros
+        // in the other rpm-true spelling (1 for Y, Y for 1)
+        // pass the same way; the staged macros still carry
+        // the canonical profile values.
+        let leap = epoch.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec![
+                        "%want_reproducible_builds Y".into(),
+                        "%source_date_epoch_from_changelog 1".into(),
+                        "%clamp_mtime_to_source_date_epoch 1".into(),
+                        "%build_mtime_policy clamp_to_buildtime".into(),
+                        "%set_mtime_to_source_date_epoch Y".into(),
+                        "%use_source_date_epoch_as_buildtime 1".into(),
+                        "%_buildhost reproducible".into(),
+                        // A manual buildtime consistent with
+                        // the declared epoch passes.
+                        "%_buildtime 1765972800".into(),
+                    ],
+                )
+                .unwrap(),
+        );
+        let built = plan(&leap).unwrap();
+        assert!(backend.validate_init(&leap).is_ok());
+        let macros = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .map(|file| file.contents.clone())
+            .unwrap_or_default();
+        assert!(
+            macros.contains("%build_mtime_policy clamp_to_source_date_epoch"),
+            "canonical policy not staged:\n{macros}"
+        );
+        // A recipe clamp_to_buildtime wins at parse over the
+        // staged profile value but clamps to the same
+        // BUILDTIME = epoch threshold, so it passes; a
+        // recipe boolean in the other true spelling too.
+        let (dir2, request2) = plan_fixture(
+            "%global build_mtime_policy clamp_to_buildtime\n\
+             %global use_source_date_epoch_as_buildtime 1\n\
+             Name: demo\nVersion: 1\nRelease: 1\n",
+        );
+        let epoch2 = request2.with_source_date_epoch(1_765_972_800).unwrap();
+        assert!(plan(&epoch2).is_ok());
+        assert!(backend.validate_init(&epoch2).is_ok());
+        let _ = std::fs::remove_dir_all(dir2);
         // Overrides refuse naming the macro, at plan and init.
         for macros_setting in [
             "%want_reproducible_builds 0",
             "%_buildhost otherhost",
             "%undefine clamp_mtime_to_source_date_epoch",
+            "%build_mtime_policy none",
+            // rpm boolean grammar: true/on read as false.
+            "%use_source_date_epoch_as_buildtime true",
+            "%source_date_epoch_from_changelog N",
+            // A manual buildtime override inconsistent with
+            // the declared epoch breaks the BUILDTIME stamp
+            // and the clamp_to_buildtime equivalence.
+            "%_buildtime 1700000000",
+            "%undefine _buildtime",
         ] {
             let bad = epoch.clone().with_distro(
                 DistroConfig::new("example")
@@ -4482,6 +4548,9 @@ stray prose
             "%global _buildhost otherhost\nName: demo\nVersion: 1\nRelease: 1\n",
             "Name: demo\nVersion: 1\nRelease: 1\n%undefine want_reproducible_builds\n",
             "%{define:_buildhost otherhost}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global build_mtime_policy none\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global _buildtime 1700000000\nName: demo\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%undefine _buildtime\n",
         ] {
             let (dir, request) = plan_fixture(spec);
             let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();

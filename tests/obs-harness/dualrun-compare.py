@@ -8099,6 +8099,19 @@ def source_tarball_rows(path, name=None, stamp=None, root=False):
                             seen.add(row[0])
                         kept.append(row)
                     rows = kept
+                # An explicit directory entry whose payload
+                # rows already imply it carries no content:
+                # stock's appended debian tarball omits the
+                # debian/patches entry its files imply, the
+                # regenerated one carries it. Empty dirs
+                # (no descendant row) still compare.
+                paths = [row[0] for row in rows]
+                rows = [
+                    row for row in rows
+                    if row[1] != "dir" or not any(
+                        path.startswith(row[0] + "/")
+                        for path in paths)
+                ]
                 return sorted(rows), None
             except _SourceTarballExpandedTooLarge:
                 return None, (
@@ -8285,6 +8298,23 @@ def compare(
                     )
         for name, mtime in sorted(snap["binary_mtimes"].items()):
             if mtime < requested_at - 5:
+                # Stock dsc_move_build_result links the used
+                # sources beside the built packages with
+                # their source mtimes preserved: the recipe
+                # .dsc and the source files it lists (orig,
+                # component, debian tarball, diff, native
+                # tarball) legitimately predate the rebuild
+                # in both arms. Their identity and content
+                # still compare below; only the mtime is
+                # modelled. Built artifacts (.deb, .changes,
+                # .buildinfo) stay stale-checked.
+                if backend == "deb":
+                    bookkeeping = parse_deb_bookkeeping_name(
+                        name, package)
+                    if bookkeeping is not None and bookkeeping[0] in (
+                            "dsc", "orig", "component", "debian",
+                            "diff", "tarball"):
+                        continue
                 diffs.append(
                     f"{label} binary {name!r} predates the rebuild "
                     f"request (stale evidence)"

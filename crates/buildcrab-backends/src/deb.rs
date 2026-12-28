@@ -50,7 +50,7 @@
 //! A scheduler `release` stamps only a `.dsc` carrying
 //! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
 //! extracted changelog version gains `+<release>`, the source
-//! package is rebuilt with `-sa` so `.changes` lists the
+//! package is rebuilt so `.changes` lists the
 //! stamped `.dsc` and source tarball, and the declared
 //! artifact names carry the stamped version. An untagged
 //! `.dsc` and the `debian/control` form build at their recipe
@@ -1899,6 +1899,12 @@ struct DscDeclared {
     obscpio: Option<Vec<ObscpioEntry>>,
     transform: Option<Debtransform>,
     baselibs: Vec<BaselibsPair>,
+    /// The stock-form source files the `.dsc` lists: stock
+    /// links the recipe `.dsc` and these beside the built
+    /// packages, so the plan collects them too. Empty for
+    /// a debtransform template, whose generated source set
+    /// the transform step already places.
+    source_files: Vec<String>,
     /// The declared source format, judged at declaration;
     /// the claimed-tuple shape gate reads it. A debtransform
     /// template carries its template format here and is
@@ -2085,6 +2091,13 @@ struct Debtransform {
     /// glob rather than inventing a name.
     output_arches: Vec<Option<String>>,
     manifest: String,
+    /// Zstd archives converted host-side at declaration,
+    /// as stock debtransform runs on the worker host: the
+    /// build root carries libzstd but no `zstd` binary, so
+    /// a `.tar.zst` upstream or debian archive travels as
+    /// base64 plain tar in a config file the transform
+    /// step decodes. (config file name, base64 contents)
+    converted: Vec<(String, String)>,
     dsc_skeleton: String,
     generated_changelog: Option<String>,
     generated_series: Option<String>,
@@ -2252,6 +2265,78 @@ pub fn select_changes_file(stem: &str, candidates: &[String]) -> Option<String> 
     }
     remaining.sort_by(by_length_then_name);
     by_key.get(remaining[0]).map(|name| (*name).clone())
+}
+
+/// Convert one `.tar.zst` transform archive to base64
+/// plain tar with the host `zstd`, bounded on both sides:
+/// stock debtransform decompresses on the worker host,
+/// and the build root has no `zstd` binary to do it
+/// in-root. A missing host tool, an over-bound archive,
+/// or a corrupt stream refuses naming the file.
+fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 256 * 1024 * 1024;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
+    if metadata.len() > MAX_BYTES {
+        return Err(BackendError::Unsupported(format!(
+            ".dsc: {name} is {} bytes, over the {MAX_BYTES} byte zstd conversion bound",
+            metadata.len()
+        )));
+    }
+    let mut child = std::process::Command::new("zstd")
+        .args(["-dc", "--"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            BackendError::Unsupported(format!(
+                ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
+            ))
+        })?;
+    let mut plain = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut plain);
+    if read.is_err() || plain.len() as u64 > MAX_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BackendError::Unsupported(format!(
+            ".dsc: {name} decompresses over the {MAX_BYTES} byte zstd conversion bound"
+        )));
+    }
+    let status = child.wait().map_err(|error| {
+        BackendError::Unsupported(format!(
+            ".dsc: host zstd conversion of {name} failed: {error}"
+        ))
+    })?;
+    if !status.success() {
+        return Err(BackendError::InvalidRecipe(format!(
+            ".dsc: {name} is not a readable zstd archive"
+        )));
+    }
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(plain.len().div_ceil(3) * 4);
+    for chunk in plain.chunks(3) {
+        let bytes = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let value = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if index <= chunk.len() {
+                encoded.push(ALPHABET[((value >> shift) & 63) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    Ok(encoded)
 }
 
 /// The debtransform declaration. Stock runs the transformer
@@ -2888,6 +2973,32 @@ fn declare_transform(
         None
     };
 
+    // Zstd archives convert host-side at declaration (see
+    // `converted`): the manifest names the config file
+    // carrying each plain tar beside the archive it
+    // replaces.
+    let mut converted: Vec<(String, String)> = Vec::new();
+    let mut tar_converted: Option<String> = None;
+    if tarball.ends_with(".tar.zst") {
+        let file = format!("converted-{}.b64", converted.len());
+        converted.push((
+            file.clone(),
+            convert_zst_archive(&recipe_dir.join(&tarball), &tarball)?,
+        ));
+        tar_converted = Some(file);
+    }
+    let mut debtar_converted: Vec<(String, String)> = Vec::new();
+    for name in &debtars {
+        if name.ends_with(".tar.zst") {
+            let file = format!("converted-{}.b64", converted.len());
+            converted.push((
+                file.clone(),
+                convert_zst_archive(&recipe_dir.join(name), name)?,
+            ));
+            debtar_converted.push((name.clone(), file));
+        }
+    }
+
     let mut manifest = String::new();
     let mut line = |key: &str, value: &str| {
         manifest.push_str(key);
@@ -2903,8 +3014,14 @@ fn declare_transform(
     line("orig", &orig_name);
     line("artifact", &source_artifact_name);
     line("dsc", &dsc_name);
+    if let Some(file) = &tar_converted {
+        line("tar-converted", file);
+    }
     for name in &debtars {
         line("debtar", name);
+    }
+    for (name, file) in &debtar_converted {
+        line("debtar-converted", &format!("{name}\t{file}"));
     }
     if let Some(entries) = &stock_siblings.obscpio {
         line("obscpio", "debian.obscpio");
@@ -3044,6 +3161,7 @@ fn declare_transform(
         obscpio: None,
         format,
         clearsigned: false,
+        source_files: Vec::new(),
         transform: Some(Debtransform {
             source: source.to_owned(),
             version_without_epoch: final_without_epoch,
@@ -3052,6 +3170,7 @@ fn declare_transform(
             dsc_name,
             output_arches,
             manifest,
+            converted,
             dsc_skeleton: skeleton,
             generated_changelog,
             generated_series,
@@ -3173,17 +3292,26 @@ rm -rf "$staging" "$origtree" "$extracted" "$build/deb-debtar-tmp" "$build/deb-z
 mkdir -p "$out" "$staging/debian" "$origtree"
 rm -f "$out/$orig" "$out/$artifact" "$out/debian.tar" "$build/$orig" \
   "$build/$artifact" "$build/$dsc"
+# A zstd archive was converted host-side at declaration
+# (the root carries no zstd binary); decode its plain tar.
+tarpath=$src/$tarfile
+tarconverted=$(get tar-converted)
+if [ -n "$tarconverted" ]; then
+  base64 -d "$out/$tarconverted" > "$out/.tar-plain" \
+    || fail "cannot decode converted $tarfile"
+  tarpath=$out/.tar-plain
+fi
 # The orig tarball, converted to gzip as stock converts it.
 case $tarfile in
-  *.tar.gz|*.tgz) cp "$src/$tarfile" "$out/$orig" ;;
-  *.tar) gzip -n -c "$src/$tarfile" > "$out/$orig" ;;
-  *.tar.bz2) bzip2 -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
-  *.tar.xz) xz -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
-  *.tar.zst) zstd -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
+  *.tar.gz|*.tgz) cp "$tarpath" "$out/$orig" ;;
+  *.tar) gzip -n -c "$tarpath" > "$out/$orig" ;;
+  *.tar.bz2) bzip2 -dc "$tarpath" | gzip -n > "$out/$orig" ;;
+  *.tar.xz) xz -dc "$tarpath" | gzip -n > "$out/$orig" ;;
+  *.tar.zst) gzip -n -c "$tarpath" > "$out/$orig" ;;
   *.zip)
     command -v unzip >/dev/null 2>&1 || fail "unzip not in build root; cannot convert $tarfile"
     mkdir -p "$build/deb-zip-tmp"
-    unzip -q -d "$build/deb-zip-tmp" -- "$src/$tarfile" \
+    unzip -q -d "$build/deb-zip-tmp" -- "$tarpath" \
       || fail "cannot extract $tarfile"
     (cd "$build/deb-zip-tmp" && tar -czf "$out/$orig" .) \
       || fail "cannot convert $tarfile"
@@ -3233,12 +3361,20 @@ fi
 # winning over earlier ones as stock's origin map does.
 while IFS= read -r line <&3 || [ -n "$line" ]; do
   case $line in "debtar$tab"*) name=${line#*"$tab"} ;; *) continue ;; esac
-  tar -tf "$src/$name" > "$out/.debtar-list" || fail "cannot list $name"
+  archive=$src/$name
+  converted=$(awk -F '\t' -v n="$name" \
+    '$1 == "debtar-converted" && $2 == n { print $3; exit }' "$manifest")
+  if [ -n "$converted" ]; then
+    base64 -d "$out/$converted" > "$out/.debtar-plain" \
+      || fail "cannot decode converted $name"
+    archive=$out/.debtar-plain
+  fi
+  tar -tf "$archive" > "$out/.debtar-list" || fail "cannot list $name"
   awk '{ name = $0; sub(/^\.\//, "", name); if (name == "") next;
          if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) exit 1 }' \
     "$out/.debtar-list" || fail "debian archive $name carries a traversal entry"
   tmp=$build/deb-debtar-tmp; rm -rf "$tmp"; mkdir -p "$tmp"
-  tar -xf "$src/$name" -C "$tmp" --no-same-owner \
+  tar -xf "$archive" -C "$tmp" --no-same-owner \
     || fail "cannot extract debian archive $name"
   bad=$(find "$tmp" \( -type l -o -type p -o -type s -o -type b -o -type c \) -print -quit) \
     || fail "cannot judge debian archive $name"
@@ -3916,6 +4052,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         include_binaries,
         obscpio: siblings.obscpio,
         transform: None,
+        source_files,
         baselibs,
         format,
         clearsigned,
@@ -4110,6 +4247,53 @@ fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, Bac
         Step::build("deb-origtar", BuildCommand::new("/bin/sh", args)?)
             .with_workdir(workdir(source_dir)?),
     )
+}
+
+/// The linked-source step for the stock `.dsc` form: stock
+/// `dsc_move_build_result` links the recipe `.dsc` and the
+/// source files it lists beside the built packages (the
+/// template `.dsc` and input debian tarball a quilt build
+/// does not regenerate under those names included), unless
+/// a release stamp rebuilt the source set. A name the
+/// build already produced beside the source root keeps
+/// the built copy, as stock's link onto an existing name
+/// leaves it. Copies preserve mtime, as the hard link
+/// does. Values travel as positional parameters: the
+/// staged recipe directory, the artifact directory, then
+/// the bare source names.
+fn linked_sources_step(
+    request: &BuildRequest,
+    source_files: &[String],
+    artifact_dir: &Path,
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"deb linked sources: $1\" >&2; exit 1; }; \
+        src=$1; dest=$2; shift 2; \
+        for f in \"$@\"; do \
+        test -f \"$src/$f\" || fail \"$f is not a regular file beside the .dsc\"; \
+        test ! -L \"$src/$f\" || fail \"$f beside the .dsc is a symlink\"; \
+        if [ -e \"$dest/$f\" ] || [ -L \"$dest/$f\" ]; then continue; fi; \
+        cp -p \"$src/$f\" \"$dest/$f\" || fail \"cannot link $f beside the built packages\"; \
+        done";
+    let recipe_name = request
+        .recipe()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(SCRIPT),
+        StepText::literal("deb-linked-sources"),
+        StepText::root_path(workdir(&staged_recipe_dir(request))?),
+        StepText::root_path(workdir(artifact_dir)?),
+        StepText::literal(recipe_name),
+    ];
+    args.extend(source_files.iter().cloned().map(StepText::literal));
+    Ok(Step::build(
+        "deb-linked-sources",
+        BuildCommand::new_typed("/bin/sh", args)?,
+    ))
 }
 
 /// The `debian.obscpio` overlay step for the `.dsc` form:
@@ -4849,9 +5033,7 @@ impl RecipeBackend for DebBackend {
                 }
                 RecipeForm::Dsc => {
                     let declared = declare_dsc(request)?;
-                    if declared.transform.is_none()
-                        && declared.format == DscFormat::Git
-                    {
+                    if declared.transform.is_none() && declared.format == DscFormat::Git {
                         shapes.push("3.0 (git)".into());
                     }
                     if declared.include_binaries {
@@ -4995,6 +5177,7 @@ impl RecipeBackend for DebBackend {
             transform,
             origtar,
             baselibs,
+            source_files,
         ) = match form {
             RecipeForm::Control => {
                 let (declaration, overlays, origtar, baselibs) = declare_control(request)?;
@@ -5008,6 +5191,7 @@ impl RecipeBackend for DebBackend {
                     None,
                     origtar,
                     baselibs,
+                    Vec::new(),
                 )
             }
             RecipeForm::Dsc => {
@@ -5022,6 +5206,7 @@ impl RecipeBackend for DebBackend {
                     declared.transform,
                     Vec::new(),
                     declared.baselibs,
+                    declared.source_files,
                 )
             }
         };
@@ -5140,17 +5325,15 @@ impl RecipeBackend for DebBackend {
 
         // Both forms build source-inclusive, as stock
         // build-recipe-dsc does: no binary-only --build
-        // restriction, and -sa forces the source tarball
-        // into .changes even when the previous changelog
-        // entry shares the upstream version. The control
+        // restriction and no -sa/-sd override, so
+        // dpkg-buildpackage's own source-inclusion default
+        // decides whether .changes lists the orig tarball
+        // (full upload at a -1 revision, excluded after).
+        // The control
         // form's source build reads the exported
         // build.origtar tarball beside the source root when
         // the format needs an orig.
-        let mut args = vec![
-            "--unsigned-source".into(),
-            "--unsigned-changes".into(),
-            "-sa".into(),
-        ];
+        let mut args = vec!["--unsigned-source".into(), "--unsigned-changes".into()];
         if include_binaries || transform.as_ref().is_some_and(|transform| transform.quilt) {
             // A stock quilt DEBTRANSFORM-FILES, and binary
             // files in a generated quilt debian tarball (a
@@ -5247,6 +5430,13 @@ impl RecipeBackend for DebBackend {
                         contents: transform.dsc_skeleton.clone(),
                         mode: 0o644,
                     });
+                    for (name, contents) in &transform.converted {
+                        config_files.push(ConfigFile {
+                            path: transform_dir.join(name),
+                            contents: contents.clone(),
+                            mode: 0o644,
+                        });
+                    }
                     if let Some(changelog) = &transform.generated_changelog {
                         config_files.push(ConfigFile {
                             path: transform_dir.join("generated-changelog"),
@@ -5310,6 +5500,14 @@ impl RecipeBackend for DebBackend {
                     steps.push(buildpackage(&extracted)?);
                 }
                 let artifact_dir = extracted.parent().map(PathBuf::from).unwrap_or_default();
+                if transform.is_none() && stamp.is_none() && !source_files.is_empty() {
+                    // Stock links the used sources beside
+                    // the built packages; a stamped build
+                    // rebuilt the source set and links
+                    // nothing, and a transform's generated
+                    // set is already placed.
+                    steps.push(linked_sources_step(request, &source_files, &artifact_dir)?);
+                }
                 let mut directories = vec![layout.build().to_owned()];
                 if transform.is_some() {
                     directories.push(layout.build().join("deb-transform"));
@@ -5379,7 +5577,7 @@ impl RecipeBackend for DebBackend {
         }
         // A stamped build declares its artifact names
         // exactly, stamped version and all, and requires the
-        // rebuilt .dsc, .changes, and source tarball -sa
+        // rebuilt .dsc, .changes, and source tarball
         // listed; a build that produces other names fails
         // collection instead of misfiling. The tarball
         // compression is dpkg-source's choice, so its name
@@ -6421,7 +6619,7 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.len(), 4);
         assert_eq!(steps[0].command.program(), "dpkg-source");
         assert_eq!(
             steps[0].command.resolved_args("/buildroot").unwrap(),
@@ -6894,6 +7092,7 @@ mod tests {
                 "dpkg-source",
                 "deb-obscpio-overlay",
                 "dpkg-buildpackage",
+                "deb-linked-sources",
                 "lintian"
             ]
         );
@@ -7571,7 +7770,7 @@ mod tests {
         // OBS-DCH-RELEASE: 1 with a scheduler release stamps
         // the extracted changelog version with +<release>, as
         // stock build-recipe-dsc does, and the stamped source
-        // package is rebuilt and listed: -sa forces the source
+        // package is rebuilt and listed: the source
         // tarball into .changes, and the declared artifact
         // names carry the stamped version exactly.
         let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
@@ -7594,7 +7793,7 @@ mod tests {
         }
         assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
         let build_args = format!("{:?}", steps[2].command.args());
-        assert!(build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         // No step enters a login shell: stock dsc builds via
         // `su -c ... - user`, which sources the profile; the
@@ -7746,11 +7945,11 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 3);
-        assert_eq!(plan.build_steps()[2].id, "lintian");
+        assert_eq!(plan.build_steps().len(), 4);
+        assert_eq!(plan.build_steps()[3].id, "lintian");
         let build_args = format!("{:?}", plan.build_steps()[1].command.args());
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
-        assert!(build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("-sa"), "{build_args}");
         assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
         let _ = std::fs::remove_dir_all(dir);
 
@@ -8440,8 +8639,8 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps[2].id, "lintian");
-        assert_eq!(steps[2].effective_workdir().as_str(), "/BUILD");
+        assert_eq!(steps[3].id, "lintian");
+        assert_eq!(steps[3].effective_workdir().as_str(), "/BUILD");
         let _ = std::fs::remove_dir_all(dir);
 
         // The stamped form lints its exact .changes name.
@@ -8481,6 +8680,20 @@ mod tests {
             std::fs::write(path, content).unwrap();
         }
         (dir, request)
+    }
+
+    fn write_zstd(path: &Path, payload: &[u8]) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("zstd")
+            .args(["-q", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("host zstd for the fixture");
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        std::fs::write(path, output.stdout).unwrap();
     }
 
     #[test]
@@ -8823,6 +9036,7 @@ mod tests {
                 ("debian.changelog", TRANSFORM_CHANGELOG),
             ],
         );
+        write_zstd(&dir.join("debian.tar.zst"), b"plain tar payload");
         let declaration = DebBackend::new().declare(&request).unwrap();
         let input_names: Vec<_> = declaration
             .inputs
@@ -8852,6 +9066,22 @@ mod tests {
             "{}",
             manifest.contents
         );
+        // The zstd archive converts host-side: the manifest
+        // names its converted config file, whose base64 is
+        // the plain payload.
+        assert!(
+            manifest
+                .contents
+                .contains("debtar-converted\tdebian.tar.zst\tconverted-0.b64\n"),
+            "{}",
+            manifest.contents
+        );
+        let converted = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("converted-0.b64"))
+            .expect("converted zstd archive");
+        assert_eq!(converted.contents, "cGxhaW4gdGFyIHBheWxvYWQ=");
         let _ = std::fs::remove_dir_all(dir);
 
         // Named by DEBTRANSFORM-FILES-TAR under a path.
@@ -8867,6 +9097,7 @@ mod tests {
                 ("debian.changelog", TRANSFORM_CHANGELOG),
             ],
         );
+        write_zstd(&dir.join("archives/debian.tar.zst"), b"plain tar payload");
         let declaration = DebBackend::new().declare(&request).unwrap();
         assert!(
             declaration
@@ -9914,7 +10145,7 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.len(), 4);
         assert_eq!(steps[0].command.program(), "dpkg-source");
         assert_eq!(steps[1].id, "build-script");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
@@ -9933,7 +10164,7 @@ mod tests {
                 "/buildroot/SOURCES/build.script"
             ]
         );
-        assert_eq!(steps[2].id, "lintian");
+        assert_eq!(steps[3].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
         // A build.script that is not a regular file refuses.
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
@@ -10065,7 +10296,7 @@ mod tests {
         // gzips beside the source root, the delta tarball
         // recreates through pristine-tar, both are declared
         // inputs and required artifacts, and the control
-        // build is source-inclusive with -sa, as stock.
+        // build is source-inclusive, as stock.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         let origtar = dir.join("build.origtar");
@@ -10096,7 +10327,7 @@ mod tests {
         assert_eq!(steps[0].id, "deb-origtar");
         assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
         let build_args = format!("{:?}", steps[1].command.args());
-        assert!(build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         let patterns: Vec<_> = plan
             .artifact_specs()

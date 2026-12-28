@@ -355,6 +355,14 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
         || !context
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !context
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !context
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
     {
         return Err(format!(
             "modulemd data.context {context:?} is not a plausible context"
@@ -365,6 +373,14 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
         || !stream_arch
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || !stream_arch
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !stream_arch
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
     {
         return Err(format!(
             "modulemd data.arch {stream_arch:?} is not a plausible arch"
@@ -384,6 +400,7 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
             .ok_or("modulemd data.profiles is not a mapping")?;
         for (name, profile) in profiles {
             let name = name.as_str().unwrap_or_default();
+            validate_identity(Some(&Value::from(name)), "data.profiles name")?;
             let profile = profile
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.profiles.{name} is not a mapping"))?;
@@ -418,6 +435,7 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
             .ok_or("modulemd data.servicelevels is not a mapping")?;
         for (name, level) in levels {
             let name = name.as_str().unwrap_or_default();
+            validate_identity(Some(&Value::from(name)), "data.servicelevels name")?;
             let level = level
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.servicelevels.{name} is not a mapping"))?;
@@ -533,6 +551,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
             .ok_or("modulemd defaults data.intents is not a mapping")?;
         for (name, intent) in intents {
             let name = name.as_str().unwrap_or_default();
+            validate_identity(Some(&Value::from(name)), "defaults data.intents name")?;
             let intent = intent
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd defaults data.intents.{name} is not a mapping"))?;
@@ -1884,6 +1903,11 @@ data:
                 SIDECAR.replace("arch: x86_64", "arch: 'x86 64'"),
                 "data.arch",
             ),
+            (SIDECAR.replace("arch: x86_64", "arch: '.'"), "data.arch"),
+            (
+                SIDECAR.replace("context: abc123", "context: '___'"),
+                "data.context",
+            ),
             (
                 SIDECAR.replace("  summary: Demo module\n", ""),
                 "data.summary",
@@ -1918,6 +1942,10 @@ data:
         // published document.
         for (insert, needle) in [
             ("  profiles: [default]\n", "data.profiles"),
+            (
+                "  profiles:\n    'a:b':\n      rpms: [demo]\n",
+                "data.profiles",
+            ),
             (
                 "  profiles:\n    default:\n      rpms: demo\n",
                 "data.profiles",

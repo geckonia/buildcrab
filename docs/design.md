@@ -205,7 +205,17 @@ Target supported set (not yet supported):
   build; the one modelled repository shape is
   `obsrepositories:/` (the scheduler expands it to the
   project search path; without it the image pool is
-  empty); product type, other repository shapes,
+  empty); the scheduler `--kiwi-parameter` repository
+  wiring (`--ignore-repos` plus staged
+  `dir:///./repos/...` rpm-md triples in priority
+  order) judges whole in the OBS adapter and the
+  backend and carries into the kiwi-ng plan in the
+  stock `build-recipe-kiwi` translation shape
+  (`--ignore-repos-used-for-build` once, one
+  `--add-repo <source>,rpm-md,,<priority>` per
+  repository after `--target-dir`), any other kiwi
+  parameter refusing by name; product type, other
+  repository shapes,
   profiles, containerconfig, include, containers,
   extension, type boot, an optional chosen type, and
   unknown top-level elements refuse by name; a judged

@@ -16,7 +16,7 @@
 
 use buildcrab_core::backend::BackendError;
 use opensuse_spec_model::prjconf::{
-    classify_line, ConditionError, ConditionalKind, PrjconfLine, PrjconfMacros,
+    ConditionError, ConditionalKind, PrjconfLine, PrjconfMacros, classify_line,
 };
 use opensuse_spec_model::spec::is_rpm_whitespace;
 
@@ -201,7 +201,11 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
         if matches!(classified, PrjconfLine::IgnoredConditional { .. }) {
             continue;
         }
-        if let PrjconfLine::Conditional { kind, argument: rest } = classified {
+        if let PrjconfLine::Conditional {
+            kind,
+            argument: rest,
+        } = classified
+        {
             let name = kind.name();
             let arch_conditional = matches!(
                 kind,
@@ -224,11 +228,9 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                 condition_macros(macros, arch)
                     .eval_conditional(kind, rest, arch)
                     .map_err(|error| match error {
-                        ConditionError::MissingArgument => {
-                            BackendError::InvalidRecipe(format!(
-                                "buildconfig line {line_number}: %{name} needs an argument"
-                            ))
-                        }
+                        ConditionError::MissingArgument => BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: %{name} needs an argument"
+                        )),
                         ConditionError::Unevaluatable(_) => BackendError::Unsupported(format!(
                             "buildconfig line {line_number}: unmodelled %{name} condition; refusing"
                         )),
@@ -289,7 +291,6 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                         )));
                     }
                 }
-                _ => unreachable!("conditional kinds are matched above"),
             }
             continue;
         }
@@ -980,10 +981,12 @@ RegistryURL: https://registry.opensuse.org\n\
         // enclosing branch state carries on, so a dead %if
         // stays dead and a live one stays live.
         let dead = "%if 0\nPrefer: a\n%elifnarch x86_64\nPrefer: b\n%endif\n";
-        assert!(parse_buildconfig_for_arch(dead, "x86_64")
-            .unwrap()
-            .prefer
-            .is_empty());
+        assert!(
+            parse_buildconfig_for_arch(dead, "x86_64")
+                .unwrap()
+                .prefer
+                .is_empty()
+        );
         let live = "%if 1\nPrefer: a\n%elifnos darwin\nPrefer: b\n%endif\n";
         assert_eq!(
             parse_buildconfig_for_arch(live, "x86_64").unwrap().prefer,

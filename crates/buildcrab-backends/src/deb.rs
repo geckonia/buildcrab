@@ -2271,11 +2271,17 @@ pub fn select_changes_file(stem: &str, candidates: &[String]) -> Option<String> 
 /// plain tar with the host `zstd`, bounded on both sides:
 /// stock debtransform decompresses on the worker host,
 /// and the build root has no `zstd` binary to do it
-/// in-root. A missing host tool, an over-bound archive,
-/// or a corrupt stream refuses naming the file.
+/// in-root. The archive travels on the tool's stdin,
+/// never as a path argument, so no host path spelling
+/// (spaces, a leading dash, a Windows drive path) is the
+/// tool's to parse; the harness readers feed stdin the
+/// same way. A missing host tool, an over-bound archive,
+/// or a corrupt stream refuses naming the file, with the
+/// tool's bounded stderr in the refusal when it fails.
 fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> {
     use std::io::Read;
     const MAX_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_STDERR_BYTES: usize = 4096;
     let metadata = std::fs::metadata(path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
     if metadata.len() > MAX_BYTES {
@@ -2284,17 +2290,47 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
             metadata.len()
         )));
     }
+    let input = std::fs::File::open(path)
+        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
     let mut child = std::process::Command::new("zstd")
-        .args(["-dc", "--"])
-        .arg(path)
+        .args(["-dc", "-q"])
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| {
             BackendError::Unsupported(format!(
                 ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
             ))
         })?;
+    // Feed stdin and drain stderr on their own threads
+    // while this thread drains stdout: an archive past a
+    // pipe buffer on any side must not deadlock the rest.
+    // Stderr keeps only a bounded diagnostic prefix and
+    // drains past it, so a flooding tool cannot grow
+    // memory through the error path either.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = std::thread::spawn(move || {
+        let copied = std::io::copy(&mut input.take(MAX_BYTES + 1), &mut stdin);
+        drop(stdin);
+        copied
+    });
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+                Err(_) => break,
+            }
+        }
+        kept
+    });
     let mut plain = Vec::new();
     let read = child
         .stdout
@@ -2305,19 +2341,65 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
     if read.is_err() || plain.len() as u64 > MAX_BYTES {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(BackendError::Unsupported(format!(
-            ".dsc: {name} decompresses over the {MAX_BYTES} byte zstd conversion bound"
-        )));
+        let _ = writer.join();
+        let _ = stderr_reader.join();
+        return Err(BackendError::Unsupported(match read {
+            Err(error) => {
+                format!(".dsc: host zstd conversion of {name} failed reading stdout: {error}")
+            }
+            Ok(_) => {
+                format!(".dsc: {name} decompresses over the {MAX_BYTES} byte zstd conversion bound")
+            }
+        }));
     }
-    let status = child.wait().map_err(|error| {
-        BackendError::Unsupported(format!(
-            ".dsc: host zstd conversion of {name} failed: {error}"
-        ))
-    })?;
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = writer.join();
+            let _ = stderr_reader.join();
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: host zstd conversion of {name} failed: {error}"
+            )));
+        }
+    };
+    let fed = writer
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("zstd stdin writer panicked")));
+    let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
-        return Err(BackendError::InvalidRecipe(format!(
-            ".dsc: {name} is not a readable zstd archive"
-        )));
+        let detail = String::from_utf8_lossy(&stderr);
+        let detail = detail
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>();
+        let detail = detail.trim();
+        return Err(BackendError::InvalidRecipe(if detail.is_empty() {
+            format!(
+                ".dsc: {name} is not a readable zstd archive: host zstd exited with {status} and no stderr"
+            )
+        } else {
+            format!(
+                ".dsc: {name} is not a readable zstd archive: host zstd exited with {status}: {detail}"
+            )
+        }));
+    }
+    // The tool succeeded, so the feed must have delivered
+    // the whole archive inside the bound: a short or
+    // over-bound feed (the file grew past the metadata
+    // check) fails closed instead of converting a prefix.
+    match fed {
+        Ok(copied) if copied <= MAX_BYTES => {}
+        Ok(_) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: {name} is over the {MAX_BYTES} byte zstd conversion bound"
+            )));
+        }
+        Err(error) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: host zstd conversion of {name} failed feeding stdin: {error}"
+            )));
+        }
     }
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(plain.len().div_ceil(3) * 4);
@@ -8694,16 +8776,80 @@ mod tests {
 
     fn write_zstd(path: &Path, payload: &[u8]) {
         use std::io::Write;
+        // Stdin-fed like the production conversion, with
+        // stderr captured into the assert: a failing host
+        // tool names itself instead of inheriting the
+        // test's stderr or vanishing. The writer runs on
+        // its own thread so a payload past a pipe buffer
+        // cannot deadlock against the undrained stdout.
         let mut child = std::process::Command::new("zstd")
             .args(["-q", "-c"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("host zstd for the fixture");
-        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let payload = payload.to_vec();
+        let writer = std::thread::spawn(move || {
+            let written = stdin.write_all(&payload);
+            drop(stdin);
+            written
+        });
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
+        writer.join().unwrap().unwrap();
+        assert!(
+            output.status.success(),
+            "host zstd fixture failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         std::fs::write(path, output.stdout).unwrap();
+    }
+
+    #[test]
+    fn convert_zst_archive_feeds_stdin_and_names_tool_stderr() {
+        // The archive travels on stdin, never as a path
+        // argument: a host path spelling (spaces, a leading
+        // dash component, a Windows drive path) is then not
+        // the tool's to parse. A corrupt archive refuses
+        // with the tool's own stderr in the error, never a
+        // bare not-readable claim with the diagnostic nulled.
+        let (dir, _request) = transform_fixture(TRANSFORM_DSC, &[]);
+        let odd = dir.join("-odd name").join("debian.tar.zst");
+        std::fs::create_dir_all(odd.parent().unwrap()).unwrap();
+        write_zstd(&odd, b"plain tar payload");
+        assert_eq!(
+            convert_zst_archive(&odd, "debian.tar.zst").unwrap(),
+            "cGxhaW4gdGFyIHBheWxvYWQ="
+        );
+        // An incompressible payload past every pipe
+        // buffer converts whole: feeding stdin and
+        // draining stdout/stderr run concurrently.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let large: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let large_path = dir.join("large.tar.zst");
+        write_zstd(&large_path, &large);
+        let converted = convert_zst_archive(&large_path, "large.tar.zst").unwrap();
+        assert_eq!(converted.len(), large.len().div_ceil(3) * 4);
+        let corrupt = dir.join("debian.tar.zst");
+        std::fs::write(&corrupt, b"not a zstd archive").unwrap();
+        let error = convert_zst_archive(&corrupt, "debian.tar.zst").unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message)
+                if message.contains("debian.tar.zst")
+                    && message.contains("zstd")
+                    && message.contains("unsupported format")),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

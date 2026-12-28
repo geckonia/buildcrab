@@ -1,4 +1,5 @@
-//! Debian backend: `debian/control` and `.dsc` declaration via
+//! Debian backend: `debian/control`, `debian.control`, and
+//! `.dsc` declaration via
 //! the `deb822-lossless` parser, build delegated to
 //! `dpkg-source`/`dpkg-buildpackage` in the prepared root.
 //!
@@ -45,7 +46,11 @@
 //! `debian/control` a sibling
 //! `debian.control` / `debian.changelog` is the stock overlay
 //! moved over `debian/` before the build, and every other
-//! `debian.*` sibling refuses.
+//! `debian.*` sibling refuses. The overlay itself is also a
+//! stock recipe name: a `debian.control` recipe beside the
+//! `debian/` tree builds the same control form, and without
+//! the tree it refuses naming the missing tree instead of
+//! building the flat files stock leaves unbuilt.
 //!
 //! A scheduler `release` stamps only a `.dsc` carrying
 //! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
@@ -345,15 +350,25 @@ fn finish_dependencies(mut deps: Vec<Dependency>) -> Vec<Dependency> {
 }
 
 /// The two recipe forms: a source tree carrying
-/// `debian/control`, or a `.dsc` file beside its tarball.
+/// `debian/control` (or its stock `debian.control` overlay
+/// spelling as the recipe name), or a `.dsc` file beside
+/// its tarball.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecipeForm {
     Control,
     Dsc,
 }
 
+/// Whether the control-form recipe carries the stock
+/// `debian.control` overlay spelling instead of
+/// `debian/control`: the recipe then sits in the source
+/// root beside the `debian/` tree it overlays.
+fn overlay_recipe(request: &BuildRequest) -> bool {
+    validate_recipe_name(request, "debian.control").is_ok()
+}
+
 fn recipe_form(request: &BuildRequest) -> Result<RecipeForm, BackendError> {
-    if validate_recipe_name(request, "debian/control").is_ok() {
+    if validate_recipe_name(request, "debian/control").is_ok() || overlay_recipe(request) {
         return Ok(RecipeForm::Control);
     }
     let name = request
@@ -366,7 +381,7 @@ fn recipe_form(request: &BuildRequest) -> Result<RecipeForm, BackendError> {
         return Ok(RecipeForm::Dsc);
     }
     Err(BackendError::InvalidRecipe(
-        "recipe is neither debian/control nor a .dsc file".into(),
+        "recipe is neither debian/control, debian.control, nor a .dsc file".into(),
     ))
 }
 
@@ -3929,6 +3944,23 @@ if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
 
 fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     validate_request(request)?;
+    // A symlinked recipe file refuses: declaration scans
+    // the physical target directory while inputs and the
+    // staged plan name the lexical tree, which would hide
+    // an overlay from the claimed and provider gates.
+    let lexical_recipe = if request.recipe().is_absolute() {
+        request.recipe().to_owned()
+    } else {
+        request.sources().join(request.recipe())
+    };
+    if lexical_recipe
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(BackendError::InvalidRecipe(
+            ".dsc recipe is a symlink".into(),
+        ));
+    }
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
@@ -4335,32 +4367,117 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
     // release counter is accepted and the recipe version
     // builds, as stock. The stamp shape still validates.
     validate_scheduler_release(request.release(), "deb")?;
-    validate_recipe_name(request, "debian/control")?;
+    let overlay_spelling = overlay_recipe(request);
+    if !overlay_spelling {
+        validate_recipe_name(request, "debian/control")?;
+    }
+    // A symlinked recipe file refuses: declaration scans
+    // the physical target directory while inputs and the
+    // staged plan name the lexical tree, which would hide
+    // an overlay from the claimed and provider gates. A
+    // symlinked debian/ component in the debian/control
+    // spelling refuses the same way, mirroring the tree
+    // guard beside the debian.control spelling below: the
+    // physical source root is then the target's parent,
+    // not the lexical root, so the sibling scan misses the
+    // lexical root's overlay, baselibs config, origtar and
+    // build.script. A symlinked ancestor above debian/
+    // shifts nothing, as the lexical and scanned roots
+    // then name the same files.
+    let lexical_recipe = if request.recipe().is_absolute() {
+        request.recipe().to_owned()
+    } else {
+        request.sources().join(request.recipe())
+    };
+    if lexical_recipe
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(BackendError::InvalidRecipe(format!(
+            "{} recipe is a symlink",
+            if overlay_spelling {
+                "debian.control"
+            } else {
+                "debian/control"
+            }
+        )));
+    }
+    if !overlay_spelling
+        && lexical_recipe.parent().is_some_and(|tree| {
+            tree.symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        })
+    {
+        return Err(BackendError::InvalidRecipe(
+            "debian/ tree named by debian/control recipe is a symlink".into(),
+        ));
+    }
     let recipe_path = recipe_inside_sources(request)?;
-    let source_root = recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
-        BackendError::InvalidRecipe("debian/control recipe has no source root".into())
-    })?;
-    let siblings = check_source_siblings(source_root, "debian/control", &[], true, true)?;
+    // The debian/control recipe sits in the tree it names,
+    // so the source root is its grandparent; the
+    // debian.control recipe sits in the source root beside
+    // the tree. Without a debian/ tree beside it stock
+    // leaves the flat files unbuilt and the build fails in
+    // the root, so declaration refuses naming the tree.
+    let source_root = if overlay_spelling {
+        let root = recipe_path.parent().ok_or_else(|| {
+            BackendError::InvalidRecipe("debian.control recipe has no source root".into())
+        })?;
+        let tree = root.join("debian");
+        let metadata = tree.symlink_metadata().map_err(|_| {
+            BackendError::InvalidRecipe(
+                "debian.control recipe has no debian/ tree beside it".into(),
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(BackendError::InvalidRecipe(
+                "debian/ tree beside debian.control recipe is a symlink".into(),
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(BackendError::InvalidRecipe(
+                "debian/ tree beside debian.control recipe is not a directory".into(),
+            ));
+        }
+        root
+    } else {
+        recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
+            BackendError::InvalidRecipe("debian/control recipe has no source root".into())
+        })?
+    };
+    let what = if overlay_spelling {
+        "debian.control"
+    } else {
+        "debian/control"
+    };
+    let siblings = check_source_siblings(source_root, what, &[], true, true)?;
     // A sibling debian.control is the control stock builds
     // with: declaration reads the overlay, not the debian/
     // copy it replaces.
-    let control_text = if siblings
+    let (control_text, control_what) = if siblings
         .overlays
         .iter()
         .any(|name| name == "debian.control")
     {
-        std::fs::read_to_string(source_root.join("debian.control")).map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read debian.control overlay: {error}"))
-        })?
+        (
+            std::fs::read_to_string(source_root.join("debian.control")).map_err(|error| {
+                BackendError::InvalidRecipe(format!("cannot read debian.control overlay: {error}"))
+            })?,
+            "debian.control",
+        )
     } else {
-        read_recipe(request)?
+        (read_recipe(request)?, "debian/control")
     };
-    let control = parse_control(&control_text, "debian/control", dpkg_arch(request.arch()))?;
-    let root = request
-        .recipe()
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new(""));
+    let control = parse_control(&control_text, control_what, dpkg_arch(request.arch()))?;
+    let root = if overlay_spelling {
+        request.recipe().parent().unwrap_or_else(|| Path::new(""))
+    } else {
+        request
+            .recipe()
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(""))
+    };
     let mut inputs = vec![Input {
         name: "recipe".into(),
         source: InputSource::File(request.recipe().to_owned()),
@@ -4394,12 +4511,7 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
             .map(|output| output.name.clone())
             .zip(control.output_arches.iter().cloned())
             .collect();
-        baselibs_outputs(
-            siblings.baselibs.as_ref(),
-            &mut outputs,
-            &arches,
-            "debian/control",
-        )?
+        baselibs_outputs(siblings.baselibs.as_ref(), &mut outputs, &arches, what)?
     } else {
         Vec::new()
     };
@@ -5020,6 +5132,21 @@ fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
     })
 }
 
+/// The staged control-form source directory: the recipe
+/// directory's parent for `debian/control`, the recipe
+/// directory itself for the `debian.control` spelling,
+/// whose recipe sits in the source root.
+fn staged_control_dir(request: &BuildRequest) -> Result<PathBuf, BackendError> {
+    let recipe_dir = staged_recipe_dir(request);
+    if overlay_recipe(request) {
+        Ok(recipe_dir)
+    } else {
+        recipe_dir.parent().map(PathBuf::from).ok_or_else(|| {
+            BackendError::Unsupported("staged debian directory has no parent".into())
+        })
+    }
+}
+
 /// Provider-owns-root plan: `sbuild --chroot-mode=unshare`
 /// owns the chroot (its mmdebstrap tarball), build-dependency
 /// resolution from the distribution archive, and the build.
@@ -5156,12 +5283,7 @@ fn provider_sbuild_plan(
     provider_declaration_check(&declaration, "deb")?;
     let other = request.root_layout().other().to_owned();
     let source = match form {
-        RecipeForm::Control => {
-            let debian_dir = staged_recipe_dir(request);
-            debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
-                BackendError::Unsupported("staged debian directory has no parent".into())
-            })?
-        }
+        RecipeForm::Control => staged_control_dir(request)?,
         RecipeForm::Dsc => {
             let recipe_name = request
                 .recipe()
@@ -5224,7 +5346,7 @@ impl RecipeBackend for DebBackend {
     }
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
-        &["debian/control", "*.dsc"]
+        &["debian/control", "debian.control", "*.dsc"]
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
@@ -5647,10 +5769,7 @@ impl RecipeBackend for DebBackend {
         let mut config_files: Vec<ConfigFile> = Vec::new();
         let (mut build_steps, artifact_dir, mut directories) = match form {
             RecipeForm::Control => {
-                let debian_dir = staged_recipe_dir(request);
-                let source_dir = debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
-                    BackendError::Unsupported("staged debian directory has no parent".into())
-                })?;
+                let source_dir = staged_control_dir(request)?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
                 let mut steps = Vec::new();
                 if !origtar.is_empty() {
@@ -6673,20 +6792,13 @@ mod tests {
     }
 
     #[test]
-    fn recipe_name_must_be_control_or_dsc() {
+    fn recipe_name_must_be_control_spelling_or_dsc() {
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\n";
         let (dir, mut request) = fixture(control);
         std::fs::write(dir.join("custom"), control).unwrap();
         std::fs::write(dir.join("debian/custom"), control).unwrap();
         std::fs::write(dir.join("control"), control).unwrap();
-        for recipe in [
-            "custom",
-            "debian/custom",
-            "control",
-            "debian.control",
-            "hello.DSC",
-            ".dsc",
-        ] {
+        for recipe in ["custom", "debian/custom", "control", "hello.DSC", ".dsc"] {
             request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(DebBackend::new().declare(&request).is_err(), "{recipe}");
             assert!(
@@ -6698,7 +6810,14 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("sub/debian")).unwrap();
         std::fs::write(dir.join("sub/debian/control"), control).unwrap();
-        for recipe in ["debian/control", "sub/debian/control"] {
+        std::fs::write(dir.join("debian.control"), control).unwrap();
+        std::fs::write(dir.join("sub/debian.control"), control).unwrap();
+        for recipe in [
+            "debian/control",
+            "sub/debian/control",
+            "debian.control",
+            "sub/debian.control",
+        ] {
             request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(DebBackend::new().declare(&request).is_ok(), "{recipe}");
             assert!(
@@ -6716,13 +6835,15 @@ mod tests {
         // Multi-form backend: init must not refuse the .dsc
         // form before declare/plan can classify it. Other
         // names stay refused by declare/plan (covered by
-        // recipe_name_must_be_control_or_dsc).
+        // recipe_name_must_be_control_spelling_or_dsc).
         use buildcrab_core::backend::{Registry, validate_backend_init};
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\n";
         let (dir, mut request) = fixture(control);
         for recipe in [
             "debian/control",
             "sub/debian/control",
+            "debian.control",
+            "sub/debian.control",
             "hello_1.0.dsc",
             "sub/hello_1.0.dsc",
         ] {
@@ -6859,6 +6980,287 @@ mod tests {
                 "{bad} must refuse naming essential: {error}"
             );
         }
+    }
+
+    #[test]
+    fn debian_control_recipe_spelling_builds_overlay() {
+        // Stock accepts debian.control as the dsc recipe
+        // name and builds the same control form, moving the
+        // overlay over debian/; declaration reads the
+        // overlay, the claimed tuple still refuses the
+        // overlay shape, and provider-owns-root refuses it
+        // as sbuild honours no overlay.
+        assert!(
+            DebBackend::new()
+                .recipe_patterns()
+                .contains(&"debian.control")
+        );
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::write(
+            dir.join("debian.control"),
+            "Source: hello\n\nPackage: hello-overlay\nArchitecture: amd64\nDescription: hi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("debian.changelog"),
+            "hello (1.0) trixie; urgency=low\n",
+        )
+        .unwrap();
+        let request = request.with_recipe("debian.control").unwrap();
+        let backend = DebBackend::new();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(
+            declaration
+                .outputs
+                .iter()
+                .map(|output| output.name.as_str())
+                .collect::<Vec<_>>(),
+            ["hello-overlay"]
+        );
+        let inputs: Vec<&str> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert!(inputs.contains(&"overlay:debian.control"), "{inputs:?}");
+        assert!(inputs.contains(&"overlay:debian.changelog"), "{inputs:?}");
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].id, "deb-overlay");
+        assert_eq!(
+            plan.build_steps()[0].effective_workdir().as_str(),
+            "/usr/src/packages/SOURCES"
+        );
+        let build = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "dpkg-buildpackage")
+            .unwrap();
+        assert_eq!(
+            build.effective_workdir().as_str(),
+            "/usr/src/packages/SOURCES"
+        );
+        assert_eq!(plan.artifact_specs()[0].kind(), "deb");
+        // The overlay shape is not claim evidence: the
+        // claimed tuple refuses it by name, the unclaimed
+        // tuple stays plannable.
+        assert!(backend.validate_init(&request).is_ok());
+        let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
+            buildcrab_core::contract::DistroConfig::new("debian")
+                .unwrap()
+                .with_release("13")
+                .unwrap(),
+        );
+        let error = backend.validate_init(&claimed).unwrap_err();
+        assert!(
+            error.to_string().contains("debian.control overlay")
+                && error.to_string().contains("not claimed"),
+            "{error}"
+        );
+        let error = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("overlay cannot be honoured"),
+            "{error}"
+        );
+        // The overlay creates debian/control where the tree
+        // carries none, as stock moves it in.
+        std::fs::remove_file(dir.join("debian/control")).unwrap();
+        assert!(backend.declare(&request).is_ok());
+        // A subdir overlay recipe derives its inputs and
+        // staged workdir from the subdir root, and a
+        // baselibs config beside the spelling is judged
+        // like beside debian/control.
+        std::fs::create_dir_all(dir.join("sub/debian")).unwrap();
+        std::fs::write(
+            dir.join("sub/debian/control"),
+            "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/debian.control"),
+            "Source: hello\n\nPackage: hello-sub\nArchitecture: amd64\nDescription: hi\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("sub/baselibs-deb.conf"), "hello-sub\n").unwrap();
+        let sub = request.clone().with_recipe("sub/debian.control").unwrap();
+        let declaration = backend.declare(&sub).unwrap();
+        assert_eq!(declaration.outputs[0].name, "hello-sub");
+        assert!(
+            declaration.inputs.iter().any(|input| {
+                input.name == "overlay:debian.control"
+                    && matches!(&input.source, InputSource::File(path) if path == &PathBuf::from("sub/debian.control"))
+            }),
+            "{:?}",
+            declaration.inputs
+        );
+        assert!(
+            declaration.inputs.iter().any(|input| {
+                input.name == "baselibs-deb.conf"
+                    && matches!(&input.source, InputSource::File(path) if path == &PathBuf::from("sub/baselibs-deb.conf"))
+            }),
+            "{:?}",
+            declaration.inputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&sub, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(
+            plan.build_steps()[0].effective_workdir().as_str(),
+            "/usr/src/packages/SOURCES/sub"
+        );
+        // A symlinked recipe file refuses: declaration
+        // would scan the physical target directory while
+        // inputs and the staged plan name the lexical
+        // tree, hiding the overlay from the claimed and
+        // provider gates.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(dir.join("sub/debian")).unwrap();
+            std::fs::write(
+                dir.join("sub/realfile"),
+                "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.join("debian")).unwrap();
+            std::fs::remove_file(dir.join("debian.control")).unwrap();
+            std::os::unix::fs::symlink("sub/realfile", dir.join("debian.control")).unwrap();
+            let error = backend.declare(&request).unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{error}");
+            std::fs::remove_file(dir.join("debian.control")).unwrap();
+            std::fs::write(
+                dir.join("debian.control"),
+                "Source: hello\n\nPackage: hello-overlay\nArchitecture: amd64\nDescription: hi\n",
+            )
+            .unwrap();
+            // A symlinked debian/ tree refuses naming the
+            // symlink, not a missing tree.
+            std::fs::remove_dir_all(dir.join("debian")).unwrap();
+            std::os::unix::fs::symlink("sub/debian", dir.join("debian")).unwrap();
+            let error = backend.declare(&request).unwrap_err();
+            assert!(
+                error.to_string().contains("debian/ tree") && error.to_string().contains("symlink"),
+                "{error}"
+            );
+            std::fs::remove_file(dir.join("debian")).unwrap();
+            // The debian/control and .dsc recipe spellings
+            // refuse a symlinked recipe the same way.
+            std::fs::create_dir_all(dir.join("debian")).unwrap();
+            let _ = std::fs::remove_file(dir.join("debian/control"));
+            std::os::unix::fs::symlink("../sub/realfile", dir.join("debian/control")).unwrap();
+            let control_request = request.clone().with_recipe("debian/control").unwrap();
+            let error = backend.declare(&control_request).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("debian/control recipe is a symlink"),
+                "{error}"
+            );
+            std::fs::remove_file(dir.join("debian/control")).unwrap();
+            std::os::unix::fs::symlink("sub/realfile", dir.join("hello_1.0.dsc")).unwrap();
+            let dsc_request = request.clone().with_recipe("hello_1.0.dsc").unwrap();
+            let error = backend.declare(&dsc_request).unwrap_err();
+            assert!(
+                error.to_string().contains(".dsc recipe is a symlink"),
+                "{error}"
+            );
+            std::fs::remove_file(dir.join("hello_1.0.dsc")).unwrap();
+            std::fs::remove_dir_all(dir.join("debian")).unwrap();
+        }
+        // No debian/ tree beside the recipe: stock leaves
+        // the flat files unbuilt, declaration refuses
+        // naming the missing tree instead.
+        let _ = std::fs::remove_dir_all(dir.join("debian"));
+        let error = backend.declare(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("has no debian/ tree beside it"),
+            "{error}"
+        );
+        std::fs::write(dir.join("debian"), "file\n").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_debian_tree_in_control_recipe_refuses() {
+        // A symlinked debian/ component shifts the physical
+        // source root away from the lexical root the inputs
+        // and staged plan name, hiding root siblings (the
+        // debian.control/debian.changelog overlay,
+        // baselibs-deb.conf, build.origtar, build.script)
+        // from declaration and from the claimed/provider
+        // gates that judge by declaration. It refuses like
+        // the symlinked tree beside the debian.control
+        // spelling, at the root and in a subdir.
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
+        let overlay =
+            "Source: hello\n\nPackage: hello-overlay\nArchitecture: amd64\nDescription: hi\n";
+        let backend = DebBackend::new();
+        let claimed = |request: &BuildRequest| {
+            request.clone().with_arch("x86_64").unwrap().with_distro(
+                buildcrab_core::contract::DistroConfig::new("debian")
+                    .unwrap()
+                    .with_release("13")
+                    .unwrap(),
+            )
+        };
+        let assert_refuses = |request: &BuildRequest| {
+            let error = backend.declare(request).unwrap_err();
+            assert!(
+                error.to_string().contains("debian/ tree") && error.to_string().contains("symlink"),
+                "{error}"
+            );
+            let error = backend.validate_init(&claimed(request)).unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{error}");
+            let error = backend
+                .plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{error}");
+            let error = backend
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{error}");
+        };
+        // debian -> sub/realdebian, overlay at the lexical root.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.control"), overlay).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::rename(dir.join("debian"), dir.join("sub/realdebian")).unwrap();
+        std::os::unix::fs::symlink("sub/realdebian", dir.join("debian")).unwrap();
+        assert_refuses(&request);
+        // Without the overlay a root build.script is the
+        // hidden sibling; the refusal names the symlink, not
+        // the sibling shape.
+        std::fs::remove_file(dir.join("debian.control")).unwrap();
+        std::fs::write(dir.join("build.script"), "true\n").unwrap();
+        assert_refuses(&request);
+        let _ = std::fs::remove_dir_all(&dir);
+        // sub/debian -> sub/inner/realdebian, overlay in sub/.
+        let (dir, request) = fixture(control);
+        std::fs::create_dir_all(dir.join("sub/inner/realdebian")).unwrap();
+        std::fs::write(dir.join("sub/inner/realdebian/control"), control).unwrap();
+        std::fs::write(dir.join("sub/debian.control"), overlay).unwrap();
+        std::os::unix::fs::symlink("inner/realdebian", dir.join("sub/debian")).unwrap();
+        let sub = request.clone().with_recipe("sub/debian/control").unwrap();
+        assert_refuses(&sub);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A symlinked ancestor above debian/ shifts nothing:
+        // the lexical root and the scanned root name the same
+        // files, so the overlay is read, not hidden.
+        let (dir, request) = fixture(control);
+        std::fs::create_dir_all(dir.join("elsewhere/debian")).unwrap();
+        std::fs::write(dir.join("elsewhere/debian/control"), control).unwrap();
+        std::fs::write(dir.join("elsewhere/debian.control"), overlay).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("sub")).unwrap();
+        let sub = request.with_recipe("sub/debian/control").unwrap();
+        let declaration = backend.declare(&sub).unwrap();
+        assert_eq!(declaration.outputs[0].name, "hello-overlay");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const QUILT: &str = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n";

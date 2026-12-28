@@ -28,7 +28,7 @@ top level and package bodies, naming the variable.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
+| deb | `debian/control`, `debian.control`, or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
 | arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with host tar (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
@@ -401,7 +401,11 @@ sibling `debian.control` / `debian.changelog` is the stock
 overlay: declaration reads the overlay control and the plan
 moves both over `debian/` before building, refusing a
 destination that is a symlink or an existing non-regular
-file; every other `debian.*` sibling refuses.
+file; every other `debian.*` sibling refuses. The overlay
+is also a stock recipe name: a `debian.control` recipe
+beside the `debian/` tree builds the same control form,
+and without the tree it refuses naming the missing tree
+instead of building the flat files stock leaves unbuilt.
 
 The scheduler `release` field is a counter stamp with stock
 opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`

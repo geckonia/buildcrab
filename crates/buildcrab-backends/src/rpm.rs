@@ -2666,7 +2666,11 @@ impl RecipeBackend for RpmBackend {
                 return Err(unproven_claimed_shape(
                     "rpm",
                     request,
-                    "the plain spec shape",
+                    if modulemd_proven {
+                        "the plain spec and modulemd stamp shapes"
+                    } else {
+                        "the plain spec shape"
+                    },
                     &shapes,
                 ));
             }

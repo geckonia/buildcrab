@@ -140,8 +140,10 @@ impl RecipeBackend for ApkBackend {
         // differing from the target refuses in
         // validate_metadata, never silently native. The
         // release counter is accepted unstamped (stock does
-        // not stamp it into pkgrel).
-        &["checks", "metadata", "release"]
+        // not stamp it into pkgrel). A declared
+        // source_date_epoch arms the reproducible profile on
+        // the abuild step; provider-owns-root refuses it.
+        &["checks", "metadata", "release", "source_date_epoch"]
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -172,6 +174,7 @@ impl RecipeBackend for ApkBackend {
         if provider_mode_requested(request) {
             provider_apk_target(request)?;
             provider_local_packages(request, "apk", None)?;
+            refuse_provider_epoch(request)?;
         }
         Ok(())
     }
@@ -366,6 +369,20 @@ impl RecipeBackend for ApkBackend {
         if let Some(jobs) = request.jobs() {
             env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
         }
+        // A declared epoch arms the reproducible profile:
+        // canonical build environment and the fixed packager
+        // identity on the abuild step, so builddate and
+        // payload timestamps derive from the declared epoch
+        // on a stock root. A root or user `abuild.conf`
+        // assignment is read after the step environment and
+        // can override either value; that bound is stated in
+        // the reproducible-builds documentation. Without a
+        // declared epoch no profile is invented and the plan
+        // is the stock shape exactly; that shape carries no
+        // reproducibility claim.
+        for (key, value) in reproducible_step_env(request)? {
+            env.insert(key, value);
+        }
         let build_step = Step::build("abuild", BuildCommand::new("abuild", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(env);
@@ -414,6 +431,41 @@ fn placeholder_declaration() -> Declaration {
     }
 }
 
+/// The apk reproducible profile environment for the abuild
+/// step, when an epoch is declared. Without a declared epoch
+/// the map is empty and no profile is invented.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(buildcrab_core::reproducible::apk_profile_environment(epoch)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?
+            .into_iter()
+            .map(|(key, value)| (key, value.into()))
+            .collect()),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Provider-owns-root refuses a declared epoch: `abuild
+/// rootbld` builds inside its bubblewrap chroot with an
+/// environment it constructs itself, so the canonical
+/// profile cannot be stamped on the build inside and the
+/// epoch would travel unproven. Refuse naming the field,
+/// at init and at plan, rather than dropping it silently.
+fn refuse_provider_epoch(request: &BuildRequest) -> Result<(), BackendError> {
+    if request.source_date_epoch().is_some() {
+        return Err(BackendError::Unsupported(
+            "apk source_date_epoch cannot be honoured in \
+             provider-owns-root mode: abuild rootbld constructs \
+             the chroot environment itself, so the reproducible \
+             profile cannot be stamped on the build inside"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The provider target judgement: `abuild rootbld` resolves
 /// from the host Alpine repositories, with no release
 /// selection, so a non-Alpine distro id or a distro release
@@ -460,6 +512,7 @@ fn provider_rootbld_plan(
     backend.validate_init(request)?;
     provider_apk_target(request)?;
     provider_local_packages(request, "apk", None)?;
+    refuse_provider_epoch(request)?;
     let layout = request.root_layout();
     let other = layout.other().to_owned();
     let other_posix = buildcrab_core::backend::posix_path(&other)?;
@@ -621,6 +674,44 @@ mod tests {
                 .unwrap(),
         );
         assert!(plan(&canonical).is_ok());
+    }
+
+    #[test]
+    fn reproducible_profile_arms_on_declared_epoch() {
+        // Epoch-less: stock shape, no profile keys invented.
+        let built = plan(&request()).unwrap();
+        let env = &built.build_steps()[1].env;
+        for key in ["SOURCE_DATE_EPOCH", "PACKAGER", "TZ", "HOSTNAME"] {
+            assert!(!env.contains_key(key), "{key}");
+        }
+        // Declared epoch: canonical environment and the fixed
+        // packager identity on the abuild step.
+        let request = request().with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&request).unwrap();
+        let env = &built.build_steps()[1].env;
+        for (key, expected) in [
+            ("SOURCE_DATE_EPOCH", "1767225600"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            ("PACKAGER", "buildcrab <abuild@buildcrab>"),
+            ("PYTHONHASHSEED", "0"),
+        ] {
+            assert_eq!(
+                env.get(key).map(|value| value.resolve("")),
+                Some(expected.to_owned()),
+                "{key}"
+            );
+        }
+        // Provider-owns-root refuses the epoch at plan and
+        // at init, naming the field.
+        let error = ApkBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
+        let request = request.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let error = ApkBackend::new().validate_init(&request).unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
     }
 
     #[test]

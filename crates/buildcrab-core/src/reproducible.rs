@@ -401,6 +401,60 @@ pub fn deb_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, R
     Ok(env)
 }
 
+/// The canonical packager identity stamped by the writer-owned
+/// profiles (arch `PACKAGER`, apk `PACKAGER`): a declared
+/// identity, never the worker hostname or the ambient user.
+pub const CANONICAL_PACKAGER: &str = "buildcrab <abuild@buildcrab>";
+
+/// The apk reproducible profile environment for a declared
+/// epoch: the canonical build environment plus the fixed
+/// packager identity. `abuild` derives `.PKGINFO` builddate
+/// and payload timestamps from `SOURCE_DATE_EPOCH` when it is
+/// set (a declared epoch wins over its git-commit and
+/// `APKBUILD`-mtime derivations) and stamps `packager` from
+/// `PACKAGER`, defaulting to `Unknown` only when neither the
+/// environment nor `abuild.conf` carries one. The bound is
+/// the root configuration: `abuild` reads `abuild.conf`
+/// after the step environment, so a root or user assignment
+/// of `PACKAGER` or `SOURCE_DATE_EPOCH` there wins over the
+/// stamped values (the stock file ships both commented, so
+/// stock roots use the declared epoch and fixed packager).
+/// The ephemeral signing key stays outside the unsigned
+/// boundary.
+pub fn apk_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    let mut env = canonical_build_environment(epoch)?;
+    env.insert("PACKAGER".to_owned(), CANONICAL_PACKAGER.to_owned());
+    Ok(env)
+}
+
+/// The arch reproducible profile environment for a declared
+/// epoch: the canonical build environment. `makepkg` exports
+/// `SOURCE_DATE_EPOCH` to subprocesses and unifies source and
+/// package file modification times and package metadata
+/// (`.PKGINFO` builddate) on it; without it, it stamps its
+/// own start date. The generated `makepkg.conf` carries
+/// the packager identity, re-asserts the declared epoch
+/// after sourcing the root configuration, and pins
+/// compressor thread counts with
+/// [`ARCH_PROFILE_COMPRESSORS`] beside it.
+pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    canonical_build_environment(epoch)
+}
+
+/// Compressor lines the arch profile appends to the generated
+/// `makepkg.conf` after it sources the root configuration, so
+/// package compression cannot depend on the CPU count: stock
+/// `COMPRESSZST` carries `-T0` (every physical core) and a
+/// root configuration may thread xz the same way. Type and
+/// level are the stock Arch values (`zstd --ultra -20`, gzip
+/// and xz defaults) with the thread count pinned to one and
+/// the gzip header name/timestamp suppressed.
+pub const ARCH_PROFILE_COMPRESSORS: &[&str] = &[
+    "COMPRESSGZ=(gzip -c -f -n)",
+    "COMPRESSXZ=(xz -c -z --threads=1 -)",
+    "COMPRESSZST=(zstd -c -T1 --ultra -20 -)",
+];
+
 /// Scrub an outer environment down to the canonical one. The
 /// outer map is ambient by definition: nothing in it survives,
 /// including values that happen to name canonical keys with
@@ -1175,6 +1229,27 @@ mod tests {
         );
         assert_eq!(deb["DPKG_DEB_THREADS_MAX"], "1");
         assert_eq!(deb["SOURCE_DATE_EPOCH"], "1700000000");
+
+        let apk = apk_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(apk["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(apk["PACKAGER"], CANONICAL_PACKAGER);
+        assert_eq!(apk["TZ"], "UTC");
+        assert!(apk_profile_environment(0).is_err());
+
+        let arch = arch_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(arch["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(arch["HOSTNAME"], CANONICAL_HOSTNAME);
+        // The packager travels in makepkg.conf, not the env.
+        assert!(!arch.contains_key("PACKAGER"));
+        assert!(arch_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
+        // Every pinned compressor is single-threaded; the
+        // stock zstd line's -T0 never survives the profile.
+        for line in ARCH_PROFILE_COMPRESSORS {
+            assert!(!line.contains("-T0"), "{line}");
+            assert!(!line.contains("--threads=0"), "{line}");
+        }
+        assert!(ARCH_PROFILE_COMPRESSORS.contains(&"COMPRESSZST=(zstd -c -T1 --ultra -20 -)"));
+        assert!(ARCH_PROFILE_COMPRESSORS.contains(&"COMPRESSGZ=(gzip -c -f -n)"));
 
         assert!(RPM_PROFILE_MACROS.contains(&("_buildhost", CANONICAL_HOSTNAME)));
         assert!(RPM_PROFILE_MACROS.contains(&("want_reproducible_builds", "1")));

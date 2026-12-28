@@ -49,6 +49,10 @@ services:
       TMPDIR: ${REPRO_TMPDIR:-/tmp}
       REPRO_UMASK: ${REPRO_UMASK:-0022}
       BUILDCRAB_REPRO_JUNK: ${REPRO_JUNK:-}
+      HOME: ${REPRO_HOME:-/root}
+      REPRO_CPU_AFFINITY: ${REPRO_CPU_AFFINITY:-}
+      REPRO_BUILD_PATH: ${REPRO_BUILD_PATH:-}
+      REPRO_DIR_ORDER: ${REPRO_DIR_ORDER:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

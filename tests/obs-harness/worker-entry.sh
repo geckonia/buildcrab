@@ -45,6 +45,58 @@ case "${REPRO_UMASK:-0022}" in
         ;;
 esac
 mkdir -p "${TMPDIR:-/tmp}"
+# Repro outer dimensions beyond the environment values
+# compose carries (run-harness.sh repro mode; canonical
+# defaults elsewhere): HOME must exist, the build-root
+# path stays under the worker cache tree this entry
+# creates, the CPU affinity is a modelled CPU list the
+# worker is pinned to with taskset (nproc inside the
+# build then reports the pinned count), and the
+# statedir/build symlink creation order is sorted or
+# reverse (readdir order of that directory). Anything
+# unmodelled refuses before setup instead of perturbing
+# by accident or silently not perturbing.
+case "${HOME:-/root}" in
+    /*) mkdir -p "$HOME" ;;
+    *)
+        echo "worker-entry: HOME is not absolute: ${HOME:-}" >&2
+        exit 1
+        ;;
+esac
+build_root="${REPRO_BUILD_PATH:-/var/cache/obs/worker/root_1}"
+case "$build_root" in
+    /var/cache/obs/*) ;;
+    *)
+        echo "worker-entry: REPRO_BUILD_PATH must be under /var/cache/obs: $build_root" >&2
+        exit 1
+        ;;
+esac
+case "/$build_root/" in
+    */../*|*/./*)
+        echo "worker-entry: REPRO_BUILD_PATH must not contain dot segments: $build_root" >&2
+        exit 1
+        ;;
+esac
+case "${REPRO_CPU_AFFINITY:-}" in
+    '') ;;
+    *[!0-9,]*|,*|*,|*,,*)
+        echo "worker-entry: REPRO_CPU_AFFINITY is not a CPU list: $REPRO_CPU_AFFINITY" >&2
+        exit 1
+        ;;
+    *)
+        if ! command -v taskset >/dev/null 2>&1; then
+            echo "worker-entry: REPRO_CPU_AFFINITY set but taskset is unavailable; refusing unpinned" >&2
+            exit 1
+        fi
+        ;;
+esac
+case "${REPRO_DIR_ORDER:-sorted}" in
+    sorted|reverse) ;;
+    *)
+        echo "worker-entry: REPRO_DIR_ORDER is not modelled: $REPRO_DIR_ORDER" >&2
+        exit 1
+        ;;
+esac
 worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$worker_dir/corpus.sh"
@@ -112,9 +164,17 @@ setup_build_dir() {
     local statedir="$1" stock_dir="$2" harness_dir="$3" f
     rm -rf "$statedir/build"
     mkdir -p "$statedir/build"
-    for f in "$stock_dir"/*; do
-        ln -sfn "$f" "$statedir/build/$(basename "$f")"
-    done
+    local stock_files=("$stock_dir"/*) i
+    if [ "${REPRO_DIR_ORDER:-sorted}" = reverse ]; then
+        for ((i = ${#stock_files[@]} - 1; i >= 0; i--)); do
+            f="${stock_files[i]}"
+            ln -sfn "$f" "$statedir/build/$(basename "$f")"
+        done
+    else
+        for f in "${stock_files[@]}"; do
+            ln -sfn "$f" "$statedir/build/$(basename "$f")"
+        done
+    fi
     if [ -n "${BUILD_ENGINE:-}" ]; then
         ln -sfn "$BUILD_ENGINE" "$statedir/build/build"
     fi
@@ -128,7 +188,8 @@ setup_build_dir() {
         "$statedir/build/init_buildsystem"
 }
 
-mkdir -p /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache
+mkdir -p "$build_root" /var/cache/obs/worker/cache
+echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted}"
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"
@@ -228,14 +289,18 @@ if [ "$FIXTURE_ARCH" = aarch64 ]; then
 fi
 
 chown -R obsrun:obsrun /srv/obs/run/
-exec /obs/src/backend/bs_worker --hardstatus \
-    "${worker_arch_args[@]}" \
-    --root /var/cache/obs/worker/root_1 \
+worker_cmd=(/obs/src/backend/bs_worker --hardstatus
+    "${worker_arch_args[@]}"
+    --root "$build_root"
     --statedir "$statedir" \
     --id "$HOSTNAME:1" \
     --reposerver http://backend:5252 \
     --hostlabel OBS_WORKER_SECURITY_LEVEL_ \
     --jobs 1 \
     --cachedir /var/cache/obs/worker/cache \
-    --cachesize 3967 \
-    --nocodeupdate
+    --cachesize 3967
+    --nocodeupdate)
+if [ -n "${REPRO_CPU_AFFINITY:-}" ]; then
+    exec taskset -c "$REPRO_CPU_AFFINITY" "${worker_cmd[@]}"
+fi
+exec "${worker_cmd[@]}"

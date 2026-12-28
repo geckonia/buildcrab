@@ -346,11 +346,51 @@ fn optional_string_list(data: &Mapping, key: &str, field: &str) -> Result<(), St
     }
 }
 
+/// A package name identity: [`validate_identity`] plus a
+/// trailing `+`, which package names carry (`gcc-c++`,
+/// `libstdc++`) and module/stream/profile names do not.
+fn validate_package_name(value: Option<&Value>, field: &str) -> Result<String, String> {
+    let text = identity_text(value, field)?;
+    let plausible = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && text
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'+');
+    if plausible {
+        Ok(text)
+    } else {
+        Err(format!(
+            "modulemd {field} {text:?} is not a plausible identity"
+        ))
+    }
+}
+
 /// A list of identities: every entry judged as
 /// [`validate_identity`], so a punctuation-only profile
 /// or package name refuses instead of stamping a name
 /// nothing can select.
 fn identity_list(value: &Value, field: &str) -> Result<(), String> {
+    identity_list_judged(value, field, validate_identity)
+}
+
+/// A list of package names: [`identity_list`] with the
+/// trailing-`+` package-name judgement.
+fn package_list(value: &Value, field: &str) -> Result<(), String> {
+    identity_list_judged(value, field, validate_package_name)
+}
+
+fn identity_list_judged(
+    value: &Value,
+    field: &str,
+    judge: fn(Option<&Value>, &str) -> Result<String, String>,
+) -> Result<(), String> {
     let items = value
         .as_sequence()
         .ok_or_else(|| format!("modulemd {field} is not a sequence of strings"))?;
@@ -361,14 +401,14 @@ fn identity_list(value: &Value, field: &str) -> Result<(), String> {
         if item.as_str().is_none() {
             return Err(format!("modulemd {field} is not a sequence of strings"));
         }
-        validate_identity(Some(item), field)?;
+        judge(Some(item), field)?;
     }
     Ok(())
 }
 
-fn optional_identity_list(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
+fn optional_package_list(data: &Mapping, key: &str, field: &str) -> Result<(), String> {
     match data.get(Value::from(key)) {
-        Some(value) => identity_list(value, field),
+        Some(value) => package_list(value, field),
         None => Ok(()),
     }
 }
@@ -492,7 +532,7 @@ fn validate_stream(
     }
     optional_string(data, "description", "data.description")?;
     if let Some(license) = data.get(Value::from("license")).and_then(Value::as_mapping) {
-        optional_string_list(license, "module", "data.license.module")?;
+        optional_package_list(license, "module", "data.license.module")?;
     }
     if let Some(profiles) = data.get(Value::from("profiles")) {
         let profiles = profiles
@@ -505,7 +545,7 @@ fn validate_stream(
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.profiles.{name} is not a mapping"))?;
             optional_string(profile, "description", "data.profiles description")?;
-            optional_identity_list(profile, "rpms", "data.profiles rpms")?;
+            optional_package_list(profile, "rpms", "data.profiles rpms")?;
         }
     }
     for section in ["api", "filter"] {
@@ -513,7 +553,7 @@ fn validate_stream(
             let mapping = value
                 .as_mapping()
                 .ok_or_else(|| format!("modulemd data.{section} is not a mapping"))?;
-            optional_identity_list(mapping, "rpms", &format!("data.{section}.rpms"))?;
+            optional_package_list(mapping, "rpms", &format!("data.{section}.rpms"))?;
         }
     }
     if let Some(buildopts) = data.get(Value::from("buildopts")) {
@@ -526,7 +566,7 @@ fn validate_stream(
                 .as_mapping()
                 .ok_or("modulemd data.buildopts.rpms is not a mapping")?;
             optional_string(rpms, "macros", "data.buildopts.rpms.macros")?;
-            optional_identity_list(rpms, "whitelist", "data.buildopts.rpms.whitelist")?;
+            optional_package_list(rpms, "whitelist", "data.buildopts.rpms.whitelist")?;
         }
     }
     if let Some(levels) = data.get(Value::from("servicelevels")) {
@@ -608,11 +648,17 @@ fn validate_stream(
                     continue;
                 };
                 let name = name.as_str().unwrap_or_default();
-                validate_identity(
+                validate_package_name(
                     Some(&Value::from(name)),
                     &format!("data.components.{section} name"),
                 )?;
-                for key in ["rationale", "repository", "cache", "ref", "name"] {
+                if entry.get(Value::from("name")).is_some() {
+                    validate_package_name(
+                        entry.get(Value::from("name")),
+                        &format!("data.components.{section}.{name}.name"),
+                    )?;
+                }
+                for key in ["rationale", "repository", "cache", "ref"] {
                     optional_string(
                         entry,
                         key,
@@ -626,7 +672,7 @@ fn validate_stream(
                         &format!("data.components.{section}.{name}.{key}"),
                     )?;
                 }
-                optional_identity_list(
+                optional_package_list(
                     entry,
                     "buildafter",
                     &format!("data.components.{section}.{name}.buildafter"),
@@ -2235,6 +2281,13 @@ data:
             let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains("profiles"), "{error}");
         }
+        // Package names carry a trailing plus: gcc-c++
+        // stamps as a profile package and a component.
+        let text = SIDECAR.replace(
+            "  components:",
+            "  profiles:\n    default:\n      rpms: [gcc-c++, libstdc++]\n  components:",
+        );
+        assert!(render_template(&text, "demo", None, "x86_64", &[]).is_ok());
         // Component arch lists and component names carry
         // the same judgements as data.arch and the stream
         // identity.

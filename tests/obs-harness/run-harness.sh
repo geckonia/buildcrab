@@ -1701,8 +1701,13 @@ PYEOF
                     # baseline publishes a primary, not
                     # only bundle meta or sidecars; exact
                     # names and digests compare cross-arm.
+                    # The compressed container archives
+                    # (.docker.tar.xz/.oci.tar.xz) and
+                    # vmx-compressed vhd/vhdfixed
+                    # (.xz/.bz2) are primaries too; other
+                    # compression stays unmodelled.
                     budget_run_bounded 30 grep -qE \
-                        '\.(install\.iso|raw(\.install\.raw)?(\.xz|\.bz2)?|iso|qcow2(\.xz)?|ovf|ova|tar|vhdfixed|vhd|vmdk|tbz)$' \
+                        '\.(install\.iso|raw(\.install\.raw)?(\.xz|\.bz2)?|iso|qcow2(\.xz)?|ovf|ova|(docker|oci)\.tar\.xz|tar|(vhdfixed|vhd)(\.(xz|bz2))?|vmdk|tbz)$' \
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
                     ;;

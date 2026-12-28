@@ -1593,6 +1593,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pkgsummaries_script_pairs_archive_and_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
@@ -1724,6 +1725,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pkgsummaries_marker_escaping_sources_refuses() {
         let (dir, request) = request_with(RECIPE);

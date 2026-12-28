@@ -251,18 +251,26 @@ const DEB_BASELIBS: Case = Case {
 };
 
 // The origtar form: the control-form build.origtar tarball
-// exports gzipped beside the source root before the build.
+// exports gzipped beside the source root before the build,
+// on the claimed tuple (local dual-run proof; the flat OBS
+// corpus upload cannot carry the directory).
 const DEB_ORIGTAR: Case = Case {
     key: "deb_origtar_builds",
     fixture: "deb/origtar",
     artifact_names: &[
-        "buildcrab-e2e-hello_1.2.3_all.deb",
-        "buildcrab-e2e-hello_1.2.3_amd64.changes",
-        "buildcrab-e2e-hello_1.2.3_amd64.buildinfo",
-        "buildcrab-e2e-hello_1.2.3.dsc",
-        "buildcrab-e2e-hello_1.2.3.tar.xz",
+        "buildcrab-e2e-origtar_1.2.3_all.deb",
+        "buildcrab-e2e-origtar_1.2.3_amd64.changes",
+        "buildcrab-e2e-origtar_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-origtar_1.2.3.dsc",
+        "buildcrab-e2e-origtar_1.2.3.tar.xz",
         "upstream.tar.gz",
     ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-origtar",
+        "Version: 1.2.3",
+        "Architecture: all",
+    ],
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-origtar'",
     ..DEB_HELLO
 };
 

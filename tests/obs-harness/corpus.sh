@@ -328,7 +328,8 @@ recipe_nameless() {
 # debian.control overlay and build.origtar export are
 # modelled in the backend and fixture-tested; the corpus
 # upload shape is flat files, so no control-form package
-# dual-runs.
+# dual-runs there (both are claim evidence by the local
+# dual-run scripts instead).
 # FILES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 package_files() {

@@ -6442,11 +6442,24 @@ fn changelog_from_changes(
         return Ok(None);
     };
     let changes_path = recipe_dir.join(chosen);
+    // Legacy-encoded `.changes` bytes refuse here, never
+    // transcoded by a guessed decode: stock `changelog2spec`
+    // is byte-transparent, so legacy bytes reach the stamped
+    // `%changelog` verbatim and rpm then refuses the spec
+    // (`invalid utf-8 encoding in Changelogtext`); a UTF-16
+    // `.changes` stock refuses outright (`unknown changelog
+    // format`). Refusing at this boundary keeps the stock
+    // net outcome -- no build -- with the file named.
     let text = fs::read_to_string(&changes_path).map_err(|error| {
-        format!(
-            "cannot read .changes {} as UTF-8 text: {error}; refusing",
-            changes_path.display()
-        )
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            format!(
+                "cannot read .changes {} as UTF-8 text: {error}; \
+                 legacy-encoded .changes is refused, not transcoded; refusing",
+                changes_path.display()
+            )
+        } else {
+            format!("cannot read .changes {}: {error}", changes_path.display())
+        }
     })?;
     let email_only = email_only_headings(distro)?;
     let (converted, epoch) = crate::changes::convert_changes_with_epoch(&text, email_only)
@@ -10109,6 +10122,54 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("ambiguous"), "{log}");
         assert!(log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_refuses_legacy_encoded_changes() {
+        // Stock evidence (dual-run probe): `changelog2spec`
+        // is byte-transparent, so Latin-1/Windows-1252 bytes
+        // reach the stamped `%changelog` verbatim and rpm
+        // refuses the spec (`invalid utf-8 encoding in
+        // Changelogtext`); UTF-16 stock refuses as `unknown
+        // changelog format`. The boundary refusal keeps the
+        // stock net outcome and names the file; no guessed
+        // transcode is adopted.
+        let heading = "-------------------------------------------------------------------\n\
+                       Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n";
+        let utf16: Vec<u8> = format!("{heading}- fix th\u{e9}\n")
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let cases: Vec<Vec<u8>> = vec![
+            format!("{heading}- fix th").into_bytes(),
+            format!("{heading}- fix ").into_bytes(),
+            utf16,
+        ];
+        let tails: [&[u8]; 3] = [b"\xe9 \xfcber\n", b"\x93quoted\x94\n", b""];
+        for (mut bytes, tail) in cases.into_iter().zip(tails) {
+            bytes.extend_from_slice(tail);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            let recipe = write_recipe(dir.path());
+            fs::write(recipe.with_file_name("demo.changes"), &bytes).unwrap();
+            let code = run_args(
+                &[
+                    "--clean",
+                    "--changelog",
+                    "--root",
+                    root.to_str().unwrap(),
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path(),
+            );
+            assert_eq!(code, 1);
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains("legacy-encoded .changes is refused, not transcoded"),
+                "{log}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,3 @@
+Name: buildcrab-e2e-hello-extra
+BuildRequires: bash, coreutils, grep, vim
+#!BuildIgnore: grep

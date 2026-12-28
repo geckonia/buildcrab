@@ -4549,6 +4549,11 @@ stray prose
             "Name: demo\nVersion: 1\nRelease: 1\n%undefine want_reproducible_builds\n",
             "%{define:_buildhost otherhost}\nName: demo\nVersion: 1\nRelease: 1\n",
             "%global build_mtime_policy none\nName: demo\nVersion: 1\nRelease: 1\n",
+            // rpm reads 08 as false (base-0 octal parse
+            // leaves a trailing 8), so the recipe value
+            // would win at parse and stamp wall-clock
+            // build time under a reproducible claim.
+            "%global use_source_date_epoch_as_buildtime 08\nName: demo\nVersion: 1\nRelease: 1\n",
             "%global _buildtime 1700000000\nName: demo\nVersion: 1\nRelease: 1\n",
             "Name: demo\nVersion: 1\nRelease: 1\n%undefine _buildtime\n",
         ] {

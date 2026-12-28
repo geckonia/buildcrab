@@ -663,7 +663,14 @@ fn conf_generation(
 /// before extraction or selection can silently skip,
 /// misread, or escape with the payload. Extraction checks
 /// the archive producer and the extractor independently.
-/// Absent optional metadata (epoch, group, url) omits,
+/// The generated spec carries the source preamble stock
+/// `mkbaselibs` carries (distribution, vendor, packager,
+/// and the disturl stamp as a macro define) and disables
+/// install-post processing as stock's generated spec
+/// does, so root brp scripts do not reprocess the
+/// already-built payload. Absent optional metadata
+/// (epoch, group, url, distribution, vendor, packager,
+/// disturl) omits,
 /// absent required metadata (name, version, release,
 /// license, summary) refuses naming the tag instead of
 /// generating literal `(none)`, and an absent description
@@ -816,12 +823,14 @@ while [ $# -gt 0 ]; do
   name=$(q NAME) || exit 1; version=$(q VERSION) || exit 1; release=$(q RELEASE) || exit 1
   epoch=$(q EPOCH) || exit 1; license=$(q LICENSE) || exit 1; summary=$(q SUMMARY) || exit 1
   group=$(q GROUP) || exit 1; url=$(q URL) || exit 1; sourcerpm=$(q SOURCERPM) || exit 1
+  distribution=$(q DISTRIBUTION) || exit 1; vendor=$(q VENDOR) || exit 1
+  packager=$(q PACKAGER) || exit 1; disturl=$(q DISTURL) || exit 1
   q DESCRIPTION > "$work/description" || exit 1
   # Single-line tags are interpolated into the generated
   # spec; a newline in one would inject spec lines, and an
   # absent required tag (rpm renders it "(none)") would
   # generate literal "(none)" metadata.
-  for tag in name version release epoch license summary group url sourcerpm; do
+  for tag in name version release epoch license summary group url sourcerpm distribution vendor packager disturl; do
     eval "value=\$$tag"
     case "$value" in *"
 "*) printf '%s\n' "baselibs: $tag is not modelled: $value" >&2; exit 1 ;; esac
@@ -858,6 +867,10 @@ while [ $# -gt 0 ]; do
   license=$(esc "$license") || exit 1
   group=$(esc "$group") || exit 1
   url=$(esc "$url") || exit 1
+  distribution=$(esc "$distribution") || exit 1
+  vendor=$(esc "$vendor") || exit 1
+  packager=$(esc "$packager") || exit 1
+  disturl=$(esc "$disturl") || exit 1
   {
     printf '%s\n' "Name: $srcname"
     printf '%s\n' "Version: $srcversion"
@@ -865,6 +878,8 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "Summary: $summary"
     printf '%s\n' "License: $license"
     printf '%s\n' "BuildArch: $tarch"
+    if [ -n "$disturl" ] && [ "$disturl" != "(none)" ]; then printf '%s\n' "%define disturl $disturl"; fi
+    printf '%s\n' "%define __os_install_post %{nil}"
     printf '%s\n' "%description"
     printf '%s\n' "Unneeded main package. Ignore."
     printf '%s\n' "%package -n $gen"
@@ -873,7 +888,10 @@ while [ $# -gt 0 ]; do
     if [ -n "$epoch" ]; then printf '%s\n' "Epoch: $epoch"; fi
     printf '%s\n' "Summary: $summary"
     printf '%s\n' "License: $license"
+    if [ -n "$distribution" ] && [ "$distribution" != "(none)" ]; then printf '%s\n' "Distribution: $distribution"; fi
+    if [ -n "$vendor" ] && [ "$vendor" != "(none)" ]; then printf '%s\n' "Vendor: $vendor"; fi
     if [ -n "$group" ] && [ "$group" != "(none)" ]; then printf '%s\n' "Group: $group"; fi
+    if [ -n "$packager" ] && [ "$packager" != "(none)" ]; then printf '%s\n' "Packager: $packager"; fi
     if [ -n "$url" ] && [ "$url" != "(none)" ]; then printf '%s\n' "URL: $url"; fi
     if [ -n "$epoch" ]; then printf '%s\n' "Provides: $gen = $epoch:$version-$release"; else printf '%s\n' "Provides: $gen = $version-$release"; fi
     case "$name" in *-devel)
@@ -2414,6 +2432,9 @@ mod tests {
             std::fs::create_dir_all(topdir.join(sub)).unwrap();
         }
         let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+                    Distribution: openSUSE:Factory\n\
+                    Vendor: obs://build.opensuse.org/openSUSE:Factory\n\
+                    Packager: https://bugs.opensuse.org\n\
                     BuildArch: x86_64\n\n%description\ndemo\n\n%install\n\
                     mkdir -p %{buildroot}/usr/lib/demo %{buildroot}/usr/lib/pkgconfig\n\
                     echo payload > %{buildroot}/usr/lib/demo/libdemo.so.1.0\n\
@@ -2448,6 +2469,8 @@ mod tests {
             "x86_64",
             "--define",
             &format!("_topdir {}", topdir.display()),
+            "--define",
+            "disturl obs://build.opensuse.org/openSUSE:Factory/demo/abc123-demo-1-1",
             topdir.join("SPECS/demo.spec").to_str().unwrap(),
         ]);
         let source = topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm");
@@ -2516,6 +2539,23 @@ mod tests {
             generated.to_str().unwrap(),
         ]);
         assert_eq!(meta.trim(), "demo-1-1.src.rpm");
+        // The source preamble stock mkbaselibs carries
+        // (distribution, vendor, packager, disturl stamp)
+        // reaches the generated package, not the root
+        // macro defaults.
+        let preamble = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "%{DISTRIBUTION}|%{VENDOR}|%{PACKAGER}|%{DISTURL}\n",
+            generated.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            preamble.trim(),
+            "openSUSE:Factory|obs://build.opensuse.org/openSUSE:Factory|\
+             https://bugs.opensuse.org|\
+             obs://build.opensuse.org/openSUSE:Factory/demo/abc123-demo-1-1"
+        );
         let scripts = run(&["rpm", "-qp", "--scripts", generated.to_str().unwrap()]);
         assert!(
             scripts.contains("postinstall program: /sbin/ldconfig"),
@@ -2596,6 +2636,10 @@ mod tests {
              *'%{SUMMARY}'*) printf %s \"$STUB_SUMMARY\" ;;\n\
              *'%{GROUP}'*) printf %s \"$STUB_GROUP\" ;;\n\
              *'%{URL}'*) printf %s \"$STUB_URL\" ;;\n\
+             *'%{DISTRIBUTION}'*) printf %s \"$STUB_DISTRIBUTION\" ;;\n\
+             *'%{VENDOR}'*) printf %s \"$STUB_VENDOR\" ;;\n\
+             *'%{PACKAGER}'*) printf %s \"$STUB_PACKAGER\" ;;\n\
+             *'%{DISTURL}'*) printf %s \"$STUB_DISTURL\" ;;\n\
              *'%{SOURCERPM}'*) printf %s \"${STUB_SOURCERPM-demo-1-1.src.rpm}\" ;;\n\
              *'%{DESCRIPTION}'*) printf %s \"$STUB_DESCRIPTION\" ;;\n\
              *) exit 1 ;;\nesac\n",
@@ -2659,6 +2703,10 @@ mod tests {
             .env("STUB_SUMMARY", "demo")
             .env("STUB_GROUP", "(none)")
             .env("STUB_URL", "(none)")
+            .env("STUB_DISTRIBUTION", "(none)")
+            .env("STUB_VENDOR", "(none)")
+            .env("STUB_PACKAGER", "(none)")
+            .env("STUB_DISTURL", "(none)")
             .env("STUB_DESCRIPTION", "demo");
         for (name, value) in tags {
             command.env(name, value);
@@ -3147,6 +3195,61 @@ mod tests {
         );
         assert!(!ok, "relocated collision accepted");
         assert!(stderr.contains("demo-config"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_carries_stock_preamble() {
+        // Stock mkbaselibs carries the source preamble
+        // (Distribution, Vendor, Packager, and the Disturl
+        // stamp as a macro define) into the generated
+        // package and disables install-post processing in
+        // the generated spec, so root brp scripts do not
+        // reprocess the already-built payload. Dropping the
+        // tags silently loses the provenance the dual-run
+        // comparator compares verbatim.
+        let ghost = "/usr/lib/libdemo.so.1|41471|/etc/alternatives/libdemo.so.1|64|root|root\n";
+        let (ok, stderr, spec) = generation_stub(
+            ghost,
+            "41471\n",
+            &[
+                ("STUB_DISTRIBUTION", "openSUSE:Factory"),
+                ("STUB_VENDOR", "obs://build.opensuse.org/openSUSE:Factory"),
+                ("STUB_PACKAGER", "https://bugs.opensuse.org"),
+                (
+                    "STUB_DISTURL",
+                    "obs://build.opensuse.org/openSUSE:Factory/demo/abc123-demo-1-1",
+                ),
+            ],
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        for want in [
+            "Distribution: openSUSE:Factory\n",
+            "Vendor: obs://build.opensuse.org/openSUSE:Factory\n",
+            "Packager: https://bugs.opensuse.org\n",
+            "%define disturl obs://build.opensuse.org/openSUSE:Factory/demo/abc123-demo-1-1\n",
+            "%define __os_install_post %{nil}\n",
+        ] {
+            assert!(spec.contains(want), "missing {want:?}: {spec}");
+        }
+        // Absent optional preamble tags omit, never literal
+        // "(none)"; a newline in one refuses instead of
+        // injecting spec lines.
+        let (ok, stderr, spec) = generation_stub(ghost, "41471\n", &[]);
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        for absent in ["Distribution:", "Vendor:", "Packager:", "%define disturl"] {
+            assert!(!spec.contains(absent), "{absent:?} present: {spec}");
+        }
+        assert!(
+            spec.contains("%define __os_install_post %{nil}\n"),
+            "{spec}"
+        );
+        let (ok, stderr, _spec) =
+            generation_stub(ghost, "41471\n", &[("STUB_VENDOR", "demo\nBuildArch: ppc")]);
+        assert!(!ok, "newline vendor accepted");
+        assert!(stderr.contains("vendor is not modelled"), "{stderr}");
     }
 
     #[test]

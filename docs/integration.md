@@ -85,7 +85,13 @@ One engine, two caller surfaces:
   (`targettype 32bit demo`) generates here although stock
   `mkbaselibs` silently drops it — its package collection
   never picks that form up — a deliberate divergence from
-  a stock silent drop, not parity. Changelog,
+  a stock silent drop, not parity. The generated spec
+  carries the source package's Distribution, Vendor, and
+  Packager tags and its Disturl stamp, as stock's
+  preamble does, and disables install-post processing
+  as stock's generated spec does, so root brp scripts do
+  not reprocess the already-built payload; Icon and
+  Prefixes tags are not carried. Changelog,
   file-flag/capability metadata, explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package

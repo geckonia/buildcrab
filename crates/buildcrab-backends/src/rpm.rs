@@ -62,6 +62,27 @@ pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbui
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
 pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec};
 
+/// Read the spec source as UTF-8 text, refusing legacy
+/// bytes. Stock evidence: rpm itself refuses non-UTF-8
+/// Summary/Description/Changelog text (`invalid utf-8
+/// encoding`), so transcoding a legacy-encoded spec would
+/// accept what stock refuses; and legacy bytes rpm tolerates
+/// in comments, shell sections, or `%files` paths are byte
+/// content a transcode would rewrite. The whole-file refusal
+/// is therefore stricter than stock only where stock is
+/// byte-transparent, and no guessed decode is adopted.
+fn read_spec_source(path: &Path) -> Result<String, BackendError> {
+    std::fs::read_to_string(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            BackendError::InvalidRecipe(format!(
+                "cannot read recipe as UTF-8 text: {error}; refusing"
+            ))
+        } else {
+            BackendError::InvalidRecipe(format!("cannot read recipe: {error}"))
+        }
+    })
+}
+
 /// The rpm/spec backend.
 #[derive(Debug)]
 pub struct RpmBackend {
@@ -568,8 +589,7 @@ impl RpmBackend {
 
         build::validate_recipe_path(request.recipe())?;
         let path = recipe_inside_sources(request)?;
-        let raw_source = std::fs::read_to_string(&path)
-            .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+        let raw_source = read_spec_source(&path)?;
         let source = substitute_recipe_tokens(&raw_source, request)?;
         let summary = parse_spec(&source)?;
         // The scheduler release stamps the build, as stock
@@ -1294,8 +1314,7 @@ impl RpmBackend {
     fn declare_inner(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         build::validate_recipe_path(request.recipe())?;
         let path = recipe_inside_sources(request)?;
-        let raw_source = std::fs::read_to_string(&path)
-            .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+        let raw_source = read_spec_source(&path)?;
         let source = substitute_recipe_tokens(&raw_source, request)?;
         let summary = parse_spec(&source)?;
         self.declaration(request, &summary)
@@ -2618,9 +2637,7 @@ impl RecipeBackend for RpmBackend {
         if let Some(epoch) = request.source_date_epoch() {
             build::validate_recipe_path(request.recipe())?;
             let path = recipe_inside_sources(request)?;
-            let raw_source = std::fs::read_to_string(&path).map_err(|error| {
-                BackendError::InvalidRecipe(format!("cannot read recipe: {error}"))
-            })?;
+            let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
             validate_spec_reproducible_profile(&source, epoch)?;
         }
@@ -2641,9 +2658,7 @@ impl RecipeBackend for RpmBackend {
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
             build::validate_recipe_path(request.recipe())?;
             let path = recipe_inside_sources(request)?;
-            let raw_source = std::fs::read_to_string(&path).map_err(|error| {
-                BackendError::InvalidRecipe(format!("cannot read recipe: {error}"))
-            })?;
+            let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
             let summary = parse_spec(&source)?;
             let (_declaration, derivation, sidecar) =
@@ -2751,6 +2766,33 @@ impl RecipeBackend for RpmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_spec_source_refuses_legacy_bytes() {
+        // Stock rpm refuses non-UTF-8 Summary/Description/
+        // Changelog text; the spec boundary refuses the same
+        // bytes by name instead of transcoding a guess.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-legacy-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.spec");
+        std::fs::write(&path, b"Name: demo\nSummary: th\xe9\n").unwrap();
+        let error = read_spec_source(&path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read recipe as UTF-8 text"),
+            "{error}"
+        );
+        std::fs::write(&path, "Name: demo\nSummary: th\u{e9}\n").unwrap();
+        assert!(read_spec_source(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        let error = read_spec_source(&path).unwrap_err();
+        assert!(error.to_string().contains("cannot read recipe:"), "{error}");
+        assert!(!error.to_string().contains("refusing"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn request() -> BuildRequest {
         BuildRequest::new(

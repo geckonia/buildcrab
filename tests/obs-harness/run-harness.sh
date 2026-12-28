@@ -1296,6 +1296,7 @@ snapshot_package() {
             *.deb) fmt=deb ;;
             *.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz) fmt=arch ;;
             *.flatpak) fmt=flatpak ;;
+            *.apk) fmt=apk ;;
             *) fmt="" ;;
         esac
         mkdir -p "$dir/files/$(dirname "$name")" \
@@ -1360,7 +1361,7 @@ snapshot_package() {
                     echo "$arm/$pkg: rpm payload query or digest verification failed for $name" >&2
                 fi
                 ;;
-            *.deb|*.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz|*.flatpak)
+            *.deb|*.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz|*.flatpak|*.apk)
                 # Format evidence from snapshot-extract.py; a
                 # failed extraction (malformed binary, missing
                 # zstd/flatpak/ostree tool) leaves meta/payload
@@ -1369,6 +1370,7 @@ snapshot_package() {
                 case "$name" in
                     *.deb) fmt=deb ;;
                     *.flatpak) fmt=flatpak ;;
+                    *.apk) fmt=apk ;;
                     *) fmt=arch ;;
                 esac
                 if ! budget_run_bounded 60 python3 \

@@ -329,7 +329,7 @@ redacted whole-record, so multiline values cannot leak),
 `result.json`, `binaries.txt`, `binaries.tsv` (size and mtime
 per listed binary), `log.txt`, downloaded binaries
 under `files/`, and per-binary `<fmt>/<name>.meta` /
-`.payload` evidence (`rpm`, `deb`, `arch`, or `flatpak` by
+`.payload` evidence (`rpm`, `deb`, `arch`, `flatpak`, or `apk` by
 filename suffix; `snapshot-extract.py` writes the non-rpm
 evidence and fails closed naming a missing tool or malformed
 member). Only the directories the binary list needs are

@@ -11243,9 +11243,97 @@ grep -qx 42 "$tmp/capture-signal/fifo-content" \
 grep -qx '[0-9][0-9]*' \
     "$tmp"/capture-signal/captures/*/duration-s \
     || fail_test "capture-shim duration-s missing after evidence-write signals"
+# Snapshot format dispatch: every format the comparator
+# models (deb/arch/flatpak/apk) records meta/payload
+# evidence through snapshot-extract.py; a listed binary
+# whose suffix the driver does not dispatch downloads
+# with no evidence in either arm and the dual-run diffs
+# missing evidence instead of comparing the artifact
+# (the apk shape: extractor and comparator modelled it,
+# the driver never wrote it). Stubbed OBS responses and
+# a stub extractor: dispatch is the judgement here,
+# extractor correctness is test-snapshot-extract.py.
+mkdir -p "$tmp/snap-dispatch"
+cat > "$tmp/snap-dispatch/snapshot-extract.py" <<'EXTRACT_EOF'
+#!/usr/bin/env python3
+import os
+import sys
+with open(os.environ["SNAP_EXTRACT_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+for out in sys.argv[2:]:
+    with open(out, "w") as handle:
+        handle.write("evidence\n")
+EXTRACT_EOF
+python3 - "$HARNESS_DIR/run-harness.sh" \
+    "$tmp/snap-dispatch/snapshot-package.sh" <<'SNAP_PY_EOF'
+import sys
+source = open(sys.argv[1]).read()
+start = source.index("snapshot_package() {")
+closer = source.index("\nPYEOF\n", start)
+end = source.index("\n}\n", closer) + 3
+open(sys.argv[2], "w").write(source[start:end])
+SNAP_PY_EOF
+[ -s "$tmp/snap-dispatch/snapshot-package.sh" ] \
+    || fail_test "snapshot_package extraction empty"
+(
+    # shellcheck disable=SC2030 # subshell-local by design
+    HARNESS_DIR="$tmp/snap-dispatch"
+    SNAP_EXTRACT_LOG="$tmp/snap-dispatch/extract.log"
+    BASE_URL="http://obs.invalid"
+    PROJECT="buildcrab:stage2-apk"
+    REPO="standard"
+    ARCH="x86_64"
+    RPM_QUERYFORMAT="unused"
+    export SNAP_EXTRACT_LOG BASE_URL PROJECT REPO ARCH \
+        RPM_QUERYFORMAT
+    # Stubs consumed by the sourced snapshot_package.
+    # shellcheck disable=SC2034
+    auth=()
+    # shellcheck disable=SC2329
+    budget_run_bounded() { shift; "$@"; }
+    # shellcheck disable=SC2329
+    obs_xml() { cat; }
+    # shellcheck disable=SC2329
+    curl_bounded() {
+        shift
+        for snap_url in "$@"; do :; done
+        case "$snap_url" in
+            */x86_64/buildcrab-hello)
+                printf '%s\t5\t1766000000\n' \
+                    "_buildenv" "_statistics" \
+                    "buildcrab-hello-1.0-1-x86_64.pkg.tar.zst" \
+                    "buildcrab-hello-1.0-r0.apk" \
+                    "buildcrab-hello.flatpak" \
+                    "buildcrab-hello_1.0_amd64.deb"
+                ;;
+            *) printf 'binary-bytes' ;;
+        esac
+    }
+    # shellcheck disable=SC1091
+    . "$tmp/snap-dispatch/snapshot-package.sh"
+    snapshot_package stock buildcrab-hello succeeded succeeded 0
+) > "$tmp/snap-dispatch.out" 2>&1 \
+    || fail_test "stubbed snapshot_package failed: $(cat "$tmp/snap-dispatch.out")"
+snap_dir="$tmp/snap-dispatch/dualrun/stock/buildcrab-hello"
+for snap_evidence in \
+    "apk/buildcrab-hello-1.0-r0.apk.meta" \
+    "apk/buildcrab-hello-1.0-r0.apk.payload" \
+    "arch/buildcrab-hello-1.0-1-x86_64.pkg.tar.zst.meta" \
+    "arch/buildcrab-hello-1.0-1-x86_64.pkg.tar.zst.payload" \
+    "deb/buildcrab-hello_1.0_amd64.deb.meta" \
+    "deb/buildcrab-hello_1.0_amd64.deb.payload" \
+    "flatpak/buildcrab-hello.flatpak.meta" \
+    "flatpak/buildcrab-hello.flatpak.payload"; do
+    [ -f "$snap_dir/$snap_evidence" ] \
+        || fail_test "snapshot dispatch wrote no $snap_evidence"
+done
+snap_extracts="$(wc -l < "$tmp/snap-dispatch/extract.log")"
+[ "$snap_extracts" -eq 4 ] \
+    || fail_test "snapshot extractor ran $snap_extracts times, want 4"
 # The evidence extractor fails closed on fabricated
 # binaries: container-member validation, payload type
 # encoding, and the named-error/no-partial-pair contract.
+# shellcheck disable=SC2031 # subshell change above is local
 python3 "$HARNESS_DIR/test-snapshot-extract.py" \
     || fail_test "snapshot-extract fabricated-binary checks failed"
 

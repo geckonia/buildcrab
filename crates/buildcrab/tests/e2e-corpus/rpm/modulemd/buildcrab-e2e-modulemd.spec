@@ -1,4 +1,4 @@
-Name:           buildcrab-e2e-hello
+Name:           buildcrab-e2e-modulemd
 Version:        1.2.3
 Release:        1
 Summary:        Live e2e corpus module package
@@ -14,9 +14,10 @@ OTHER/_modulemd.yaml with the built NEVRAs.
 %prep
 
 %build
+/usr/bin/buildcrab-e2e-dep
 
 %install
-install -D -m 0644 %{SOURCE0} %{buildroot}%{_datadir}/buildcrab-e2e-hello/hello.txt
+install -D -m 0644 %{SOURCE0} %{buildroot}%{_datadir}/buildcrab-e2e-modulemd/hello.txt
 
 %files
-%{_datadir}/buildcrab-e2e-hello/hello.txt
+%{_datadir}/buildcrab-e2e-modulemd/hello.txt

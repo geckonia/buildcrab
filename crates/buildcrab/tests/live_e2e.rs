@@ -32,7 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use buildcrab_core::Stage;
 use buildcrab_core::backend::BuildCommand;
 use buildcrab_core::contract::{
-    BuildRequest, DependencyRef, DistroConfig, Outcome, RootLayout, StageOutcome, Verdict,
+    BuildMetadata, BuildRequest, DependencyRef, DistroConfig, Outcome, RootLayout, StageOutcome,
+    Verdict,
 };
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
@@ -70,6 +71,9 @@ struct Case {
     /// Scheduler release stamp for the request, when the
     /// case stamps one.
     release: Option<&'static str>,
+    /// Disturl metadata stamp for the request, when the
+    /// case stamps one (the modulemd component ref).
+    disturl: Option<&'static str>,
     /// Staged dependencies: (name, package file the prep
     /// script builds into the deps directory). The payload
     /// is absent from the prepared root before install.
@@ -119,6 +123,7 @@ const RPM_HELLO: Case = Case {
     distro: "openSUSE:Factory",
     distro_release: None,
     release: None,
+    disturl: None,
     deps: DEP,
     primary_kind: "rpm",
     artifact_names: &[
@@ -151,6 +156,28 @@ const RPM_BROKEN: Case = Case {
     ..RPM_HELLO
 };
 
+// The modulemd form: a _modulemd.yml sidecar beside the
+// spec stamps OTHER/_modulemd.yaml with the built NEVRAs,
+// the package licenses, and the disturl component ref, on
+// the claimed Factory x86_64 tuple.
+const RPM_MODULEMD: Case = Case {
+    key: "rpm_modulemd_builds",
+    fixture: "rpm/modulemd",
+    recipe: "buildcrab-e2e-modulemd.spec",
+    disturl: Some(
+        "obs://build.opensuse.org/openSUSE:Factory/buildcrab-e2e-modulemd/0123456789abcdef",
+    ),
+    artifact_names: &[
+        "buildcrab-e2e-modulemd-1.2.3-1.noarch.rpm",
+        "buildcrab-e2e-modulemd-1.2.3-1.src.rpm",
+        "rpmlint.log",
+        "_modulemd.yaml",
+    ],
+    metadata_expect: &["buildcrab-e2e-modulemd 1.2.3-1 noarch"],
+    log_marker: "buildcrab-e2e-modulemd-1.2.3-1.noarch.rpm",
+    ..RPM_HELLO
+};
+
 const DEB_HELLO: Case = Case {
     key: "deb_hello_builds",
     backend: "deb",
@@ -161,6 +188,7 @@ const DEB_HELLO: Case = Case {
     distro: "debian",
     distro_release: Some("13"),
     release: None,
+    disturl: None,
     deps: &[("buildcrab-e2e-dep", "buildcrab-e2e-dep_1.0_all.deb")],
     primary_kind: "deb",
     artifact_names: &[
@@ -287,6 +315,7 @@ const ARCH_HELLO: Case = Case {
     distro: "archlinux",
     distro_release: None,
     release: None,
+    disturl: None,
     deps: &[(
         "buildcrab-e2e-dep",
         "buildcrab-e2e-dep-1.0-1-any.pkg.tar.zst",
@@ -338,6 +367,7 @@ const APK_HELLO: Case = Case {
     distro: "alpine",
     distro_release: Some("3.20"),
     release: None,
+    disturl: None,
     deps: &[("buildcrab-e2e-dep", "buildcrab-e2e-dep-1.0-r0.apk")],
     primary_kind: "apk",
     artifact_names: &[
@@ -383,6 +413,7 @@ const FLATPAK_HELLO: Case = Case {
     distro: "org.freedesktop.Platform",
     distro_release: Some("24.08"),
     release: None,
+    disturl: None,
     deps: &[
         (
             "org.freedesktop.Platform-v24.08",
@@ -415,6 +446,7 @@ const FLATPAK_BROKEN: Case = Case {
 const ALL_CASES: &[&Case] = &[
     &RPM_HELLO,
     &RPM_BROKEN,
+    &RPM_MODULEMD,
     &DEB_HELLO,
     &DEB_DSC_HELLO,
     &DEB_DSC_STAMPED,
@@ -890,6 +922,14 @@ fn run_case_engine(case: &Case) {
         Some(release) => request.with_release(release).expect("release stamp"),
         None => request,
     };
+    let request = match case.disturl {
+        Some(disturl) => request.with_metadata(
+            BuildMetadata::default()
+                .with_disturl(disturl)
+                .expect("disturl stamp"),
+        ),
+        None => request,
+    };
     let registry = buildcrab::registry().expect("registry");
     let mut executor = buildcrab::RootExecutor::new(
         layout.root().to_owned(),
@@ -1316,6 +1356,7 @@ fn corpus_cases_are_claimed_with_staged_deps() {
     let corpus_tests: &[(&str, fn())] = &[
         ("rpm_hello_builds", rpm_hello_builds),
         ("rpm_broken_fails_closed", rpm_broken_fails_closed),
+        ("rpm_modulemd_builds", rpm_modulemd_builds),
         ("deb_hello_builds", deb_hello_builds),
         ("deb_dsc_hello_builds", deb_dsc_hello_builds),
         ("deb_dsc_stamped_builds", deb_dsc_stamped_builds),
@@ -1353,6 +1394,12 @@ fn rpm_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn rpm_broken_fails_closed() {
     run_case(&RPM_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn rpm_modulemd_builds() {
+    run_case(&RPM_MODULEMD);
 }
 
 #[test]

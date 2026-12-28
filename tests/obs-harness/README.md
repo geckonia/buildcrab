@@ -32,8 +32,12 @@ report together. A corpus difference unclaims the entry
 until it is re-proven. Full-tier packages beyond an
 entry's evidence tuple (the deb stock/debtransform
 shapes, the rpm modulemd package) are corpus-modelled,
-not claim evidence, until a clean full dual-run updates
-the tuple; adding a package to the tier never claims it. An unclaimed entry is refused by
+not claim evidence, until a clean dual-run updates the
+tuple; adding a package to the tier never claims it. The
+modulemd stamp shape is claimed on Factory x86_64 on the
+local dual-run (`scripts/modulemd-dualrun.sh`), whose
+evidence package is the e2e modulemd fixture, not the
+harness package. An unclaimed entry is refused by
 the engine at init; its dual-run is local prep evidence
 under the same assertions, never proof, and it has no CI
 leg until claimed.

@@ -41,7 +41,7 @@ const CASES: &[Case] = &[
     Case {
         backend: "rpm",
         fixture: "rpm/modulemd",
-        recipe: "buildcrab-e2e-hello.spec",
+        recipe: "buildcrab-e2e-modulemd.spec",
         arch: "x86_64",
         distro: "opensuse-tumbleweed",
         distro_release: None,
@@ -471,7 +471,7 @@ fn modulemd_fixture_declares_and_plans_stamp() {
     copy_generated(&corpus.join("rpm/modulemd"), &sources, "1.2.3");
     let request = BuildRequest::new(
         None,
-        "buildcrab-e2e-hello.spec",
+        "buildcrab-e2e-modulemd.spec",
         sources.clone(),
         "x86_64",
         DistroConfig::new("opensuse-tumbleweed").expect("distro"),
@@ -480,7 +480,7 @@ fn modulemd_fixture_declares_and_plans_stamp() {
     .expect("request");
     let registry = registry();
     let detected = registry
-        .detect("buildcrab-e2e-hello.spec")
+        .detect("buildcrab-e2e-modulemd.spec")
         .expect("detect")
         .expect("claimed");
     assert_eq!(detected.id(), "rpm");

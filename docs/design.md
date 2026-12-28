@@ -196,10 +196,12 @@ Target supported set (not yet supported):
   filter/buildopts sections verbatim, so the engine
   diverges fail-closed there instead of publishing a
   module document no repository metadata can select on;
-  the shape is corpus-modelled in the rpm full tier and
-  fixture-tested at detect/declare/plan, not claim
-  evidence until a clean dual-run updates the evidence
-  tuple, and it refuses on claimed tuples until then),
+  the shape is corpus-modelled in the rpm full tier,
+  fixture-tested at detect/declare/plan, and claimed on
+  Factory x86_64 on the local dual-run against stock
+  `writemodulemd` (`scripts/modulemd-dualrun.sh`, sidecar
+  bytes exact); it refuses on the other claimed tuples
+  until their own dual-run covers it),
   cross/qemu arch
 - flatpak — manifest parse
   (app-id/runtime/sdk), archive-source URL rewrite to local files

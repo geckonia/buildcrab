@@ -2437,9 +2437,11 @@ impl RecipeBackend for RpmBackend {
         // tuple is the entry tuple; a corpus difference or
         // a contract_version change unclaims it until
         // re-proven. The evidence scope is the plain spec
-        // shape: the modulemd stamp and baselibs generation
-        // shapes are a scope limitation of these claims, not
-        // a comparator normalization, so they stay out of
+        // shape, plus the modulemd stamp shape on Factory
+        // x86_64 only: baselibs generation on every entry
+        // and the modulemd stamp on Leap and Factory aarch64
+        // are a scope limitation of these claims, not a
+        // comparator normalization, so they stay out of
         // `waived_differences` and refuse on a claimed tuple
         // at init until a clean dual-run covers them. Hook
         // order: finalize-system before the first rpmbuild
@@ -2473,23 +2475,28 @@ impl RecipeBackend for RpmBackend {
         ];
         // Factory x86_64 additionally dual-ran the real tier
         // clean (cowsay, haveged, jq) beside the full tier on
-        // 2026-12-27; Leap and aarch64 keep their 2026-12-24
-        // full-tier evidence until their own refresh.
+        // 2026-12-27, and the modulemd stamp shape clean in
+        // the local dual-run (scripts/modulemd-dualrun.sh:
+        // stock rpmbuild + writemodulemd against the engine
+        // build of the same fixture, sidecar bytes exact);
+        // Leap and aarch64 keep their 2026-12-24 full-tier
+        // evidence until their own refresh.
         static FACTORY_X86_64_PACKAGES: &[&str] = &[
             "buildcrab-hello",
             "buildcrab-flavor:extra",
             "buildcrab-failing",
             "buildcrab-unresolvable",
             "buildcrab-genbuildreqs",
+            "buildcrab-e2e-modulemd",
             "cowsay",
             "haveged",
             "jq",
         ];
         static FACTORY_X86_64: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-real-rpm-tumbleweed-2026-12-27",
+            corpus_run: "obs-harness-full-real-rpm-tumbleweed-2026-12-27-local-modulemd-2026-12-28",
             verdict: ClaimVerdict::Clean,
             packages: FACTORY_X86_64_PACKAGES,
-            date: "2026-12-27",
+            date: "2026-12-28",
             contract_version: 1,
             format: "rpm",
             distro: "openSUSE:Factory",
@@ -2610,17 +2617,19 @@ impl RecipeBackend for RpmBackend {
             validate_spec_reproducible_profile(&source, epoch)?;
         }
         // The claimed entries' evidence covers the plain
-        // spec shape only. Engine claim matching judges the
-        // tuple only, so the modulemd stamp and baselibs
-        // generation shapes are enforced here, at the claim
-        // boundary validate_init runs on before that match:
-        // a request matching a claimed tuple in either shape
-        // refuses by name instead of executing unproven.
-        // The shapes are judged by the same declaration
-        // derivations planning uses, so a config generating
-        // nothing is the proven no-op it plans as, and the
-        // shapes stay plannable for unclaimed tuples, which
-        // the engine claim match refuses as targets.
+        // spec shape, plus the modulemd stamp shape on
+        // Factory x86_64 only. Engine claim matching judges
+        // the tuple only, so the modulemd stamp outside that
+        // tuple and baselibs generation are enforced here, at
+        // the claim boundary validate_init runs on before
+        // that match: a request matching a claimed tuple in
+        // an unproven shape refuses by name instead of
+        // executing unproven. The shapes are judged by the
+        // same declaration derivations planning uses, so a
+        // config generating nothing is the proven no-op it
+        // plans as, and the shapes stay plannable for
+        // unclaimed tuples, which the engine claim match
+        // refuses as targets.
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
             build::validate_recipe_path(request.recipe())?;
             let path = recipe_inside_sources(request)?;
@@ -2631,8 +2640,10 @@ impl RecipeBackend for RpmBackend {
             let summary = parse_spec(&source)?;
             let (_declaration, derivation, sidecar) =
                 self.declaration_with_derivations(request, &summary)?;
+            let modulemd_proven =
+                request.distro().id() == "openSUSE:Factory" && request.arch() == "x86_64";
             let mut shapes = Vec::new();
-            if sidecar.is_some() {
+            if sidecar.is_some() && !modulemd_proven {
                 shapes.push("modulemd stamp");
             }
             if !derivation.packages.is_empty() {
@@ -2642,7 +2653,11 @@ impl RecipeBackend for RpmBackend {
                 return Err(unproven_claimed_shape(
                     "rpm",
                     request,
-                    "the plain spec shape",
+                    if modulemd_proven {
+                        "the plain spec and modulemd stamp shapes"
+                    } else {
+                        "the plain spec shape"
+                    },
                     &shapes,
                 ));
             }
@@ -5141,13 +5156,15 @@ stray prose
 
     #[test]
     fn claimed_tuple_refuses_unproven_modulemd_and_baselibs_shapes() {
-        // The claimed entries' evidence covers the plain spec
-        // shape only: a modulemd sidecar stamp and baselibs
-        // generation matching a claimed tuple refuse at init
-        // naming the shape, instead of executing unproven.
-        // The same shapes on an unclaimed tuple stay plannable
-        // (the engine claim match refuses them as targets), and
-        // a claimed plain spec passes.
+        // The Factory x86_64 evidence covers the plain spec
+        // shape and the modulemd sidecar stamp; the Leap and
+        // Factory aarch64 evidence covers the plain spec shape
+        // only, and baselibs generation is unproven on every
+        // claimed entry. An unproven shape matching a claimed
+        // tuple refuses at init naming the shape, instead of
+        // executing unproven. The same shapes on an unclaimed
+        // tuple stay plannable (the engine claim match refuses
+        // them as targets), and a claimed plain spec passes.
         use buildcrab_core::contract::DistroConfig;
         let backend = RpmBackend::new();
         let claimed = DistroConfig::new("openSUSE:Factory").unwrap();
@@ -5160,15 +5177,11 @@ stray prose
             "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
         )
         .unwrap();
-        let error = backend.validate_init(&claimed_request).unwrap_err();
-        assert!(
-            matches!(&error, BackendError::Unsupported(message)
-                if message.contains("modulemd") && message.contains("not claimed")),
-            "{error}"
-        );
+        // Factory x86_64 is the proven modulemd tuple.
+        assert!(backend.validate_init(&claimed_request).is_ok());
         assert!(backend.validate_init(&base).is_ok());
-        // Every claimed entry carries the same scope
-        // limitation, Leap included.
+        // The other claimed entries carry the plain-shape
+        // scope limitation, Leap included.
         let leap = base.clone().with_distro(
             DistroConfig::new("openSUSE:Leap")
                 .unwrap()
@@ -5178,23 +5191,28 @@ stray prose
         assert!(backend.validate_init(&leap).is_err());
         // The Factory entries claim any release (release
         // None is a wildcard in engine claim matching), so
-        // a Factory request carrying a release is claimed
-        // and the modulemd shape refuses there too, on
-        // both claimed architectures.
-        for arch in ["x86_64", "aarch64"] {
-            let factory_release = base.clone().with_arch(arch).unwrap().with_distro(
-                DistroConfig::new("openSUSE:Factory")
-                    .unwrap()
-                    .with_release("20261227")
-                    .unwrap(),
-            );
-            let error = backend.validate_init(&factory_release).unwrap_err();
-            assert!(
-                matches!(&error, BackendError::Unsupported(message)
-                    if message.contains("modulemd") && message.contains("not claimed")),
-                "{arch}: {error}"
-            );
-        }
+        // a Factory x86_64 request carrying a release keeps
+        // the proven modulemd shape, while Factory aarch64
+        // refuses it there too.
+        let factory_release = base.clone().with_distro(
+            DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_release("20261227")
+                .unwrap(),
+        );
+        assert!(backend.validate_init(&factory_release).is_ok());
+        let factory_aarch64 = base.clone().with_arch("aarch64").unwrap().with_distro(
+            DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_release("20261227")
+                .unwrap(),
+        );
+        let error = backend.validate_init(&factory_aarch64).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("modulemd") && message.contains("not claimed")),
+            "{error}"
+        );
         std::fs::remove_file(dir.join("_modulemd.yaml")).unwrap();
         std::fs::write(
             dir.join("baselibs.conf"),

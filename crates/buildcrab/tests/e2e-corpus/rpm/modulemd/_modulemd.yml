@@ -1,7 +1,7 @@
 document: modulemd
 version: 2
 data:
-  name: buildcrab-e2e-hello
+  name: buildcrab-e2e-modulemd
   stream: stable
   version: 20260101000000
   context: abc123
@@ -19,11 +19,11 @@ data:
     default:
       description: Default profile
       rpms:
-        - buildcrab-e2e-hello
+        - buildcrab-e2e-modulemd
   api:
     rpms:
-      - buildcrab-e2e-hello
+      - buildcrab-e2e-modulemd
   components:
     rpms:
-      buildcrab-e2e-hello:
+      buildcrab-e2e-modulemd:
         rationale: Corpus package for the buildcrab fixture e2e.

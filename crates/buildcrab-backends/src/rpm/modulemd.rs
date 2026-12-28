@@ -1522,13 +1522,36 @@ while IFS= read -r rpm; do
   [ -n "$rpm" ] || continue
   [ -L "$rpm" ] && { echo "modulemd: built rpm is a symlink: $rpm" >&2; exit 1; }
   [ -f "$rpm" ] || { echo "modulemd: built rpm is not a regular file: $rpm" >&2; exit 1; }
-  rec=$(rpm -qp --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}' "$rpm") || exit 1
+  rec=$(rpm -qp --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SOURCERPM}|%{NOSOURCE}|%{NOPATCH}' "$rpm") || exit 1
   license=$(rpm -qp --queryformat '%{LICENSE}' "$rpm") || exit 1
   name=${rec%%|*}; rest=${rec#*|}
   epoch=${rest%%|*}; rest=${rest#*|}
   version=${rest%%|*}; rest=${rest#*|}
-  release=${rest%%|*}; arch=${rest#*|}
+  release=${rest%%|*}; rest=${rest#*|}
+  arch=${rest%%|*}; rest=${rest#*|}
+  sourcerpm=${rest%%|*}; rest=${rest#*|}
+  nosource=${rest%%|*}; nopatch=${rest#*|}
   [ "$name" = empty-modulemd-hack ] && continue
+  # A source package carries the binary arch in ARCH and
+  # no SOURCERPM: stock writemodulemd derives the src
+  # artifact arch from that absence, nosrc when a
+  # NOSOURCE/NOPATCH tag is present, never from ARCH.
+  case "$sourcerpm" in
+    '(none)')
+      arch=src
+      case "$nosource" in
+        '(none)') ;;
+        ''|*[!0-9,]*) echo "modulemd: nosource field is not modelled: $nosource" >&2; exit 1 ;;
+        *) arch=nosrc ;;
+      esac
+      case "$nopatch" in
+        '(none)') ;;
+        ''|*[!0-9,]*) echo "modulemd: nopatch field is not modelled: $nopatch" >&2; exit 1 ;;
+        *) arch=nosrc ;;
+      esac
+      ;;
+    ''|*[!A-Za-z0-9._+~^-]*) echo "modulemd: sourcerpm field is not modelled: $sourcerpm" >&2; exit 1 ;;
+  esac
   [ "$epoch" = '(none)' ] && epoch=0
   for field in "$name" "$version" "$release" "$arch"; do
     case "$field" in ''|*[!A-Za-z0-9._+~^-]*) echo "modulemd: package field is not modelled: $field" >&2; exit 1;; esac
@@ -2170,6 +2193,7 @@ data:
             "RPMS/x86_64/demo-1-1.x86_64.rpm",
             "RPMS/x86_64/demo-devel-1-1.x86_64.rpm",
             "SRPMS/demo-1-1.src.rpm",
+            "SRPMS/demo-extra-1-1.nosrc.rpm",
         ] {
             std::fs::write(topdir.join(rpm), b"rpm").unwrap();
         }
@@ -2177,11 +2201,16 @@ data:
         // queries, so a license carrying the field
         // separator still stamps. The devel version carries
         // the rpm caret, and the source license a colon
-        // space stock quoting must single-quote.
+        // space stock quoting must single-quote. Source
+        // packages carry the binary arch in ARCH and no
+        // SOURCERPM, as real rpm headers do: stock derives
+        // the src/nosrc artifact arch from that absence
+        // (nosrc when NOSOURCE/NOPATCH is present), never
+        // from ARCH.
         let stub = dir.join("bin/rpm");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) case \"$last\" in\n    *demo-devel*) echo 'MIT | Apache-2.0' ;;\n    *.src.rpm) echo 'Foo: Bar' ;;\n    *) echo 'Apache-2.0' ;;\n  esac ;;\n  *) case \"$last\" in\n    *demo-devel*) echo 'demo-devel|(none)|1^git1|1|x86_64' ;;\n    *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n    *) echo 'demo|2|1|1|x86_64' ;;\n  esac ;;\nesac\n",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) case \"$last\" in\n    *demo-devel*) echo 'MIT | Apache-2.0' ;;\n    *.src.rpm) echo 'Foo: Bar' ;;\n    *) echo 'Apache-2.0' ;;\n  esac ;;\n  *) case \"$last\" in\n    *demo-devel*) echo 'demo-devel|(none)|1^git1|1|x86_64|demo-1-1.src.rpm|(none)|(none)' ;;\n    *.nosrc.rpm) echo 'demo-extra|(none)|1|1|x86_64|(none)|0|(none)' ;;\n    *.src.rpm) echo 'demo|(none)|1|1|x86_64|(none)|(none)|(none)' ;;\n    *) echo 'demo|2|1|1|x86_64|demo-1-1.src.rpm|(none)|(none)' ;;\n  esac ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2224,6 +2253,10 @@ data:
         );
         assert!(stamped.contains("    - demo-0:1-1.src\n"), "{stamped}");
         assert!(
+            stamped.contains("    - demo-extra-0:1-1.nosrc\n"),
+            "{stamped}"
+        );
+        assert!(
             stamped.contains(
                 "    content:\n    - Apache-2.0\n    - 'Foo: Bar'\n    - MIT | Apache-2.0\n"
             ),
@@ -2243,7 +2276,7 @@ data:
             value["data"]["artifacts"]["rpms"]
                 .as_sequence()
                 .map(Vec::len),
-            Some(3)
+            Some(4)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2280,7 +2313,7 @@ data:
             let stub = dir.join("bin/rpm");
             std::fs::write(
                 &stub,
-                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *.src.rpm) echo 'demo|(none)|1|1|x86_64|(none)|(none)|(none)' ;;\n  *) echo 'demo|(none)|1|1|x86_64|demo-1-1.src.rpm|(none)|(none)' ;;\nesac\n",
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2426,7 +2459,7 @@ data:
             let stub = dir.join("bin/rpm");
             std::fs::write(
                 &stub,
-                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *empty-modulemd-hack*) echo 'empty-modulemd-hack|(none)|1|1|x86_64' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *empty-modulemd-hack*) echo 'empty-modulemd-hack|(none)|1|1|x86_64|empty-modulemd-hack-1-1.src.rpm|(none)|(none)' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|x86_64|(none)|(none)|(none)' ;;\n  *) echo 'demo|(none)|1|1|x86_64|demo-1-1.src.rpm|(none)|(none)' ;;\nesac\n",
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();

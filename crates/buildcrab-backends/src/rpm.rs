@@ -18,6 +18,7 @@ pub mod failure;
 pub mod genbuildreqs;
 pub mod modulemd;
 pub mod plan;
+pub mod rpmlint;
 pub(crate) mod scan;
 pub mod spec;
 
@@ -683,11 +684,16 @@ impl RpmBackend {
         // request. Without it rpmbuild stamps build time
         // into payload digests and build-id, and the same
         // source builds differently in each arm.
-        // The epoch environment is shared by every rpmbuild
+        // The epoch environment is shared by every writer
         // step: the baselibs generation step below runs a
         // second rpmbuild for the generated packages, and
         // their payload digests stamp build time exactly as
-        // the source package's would without it.
+        // the source package's would without it; the
+        // rpmlint log writer and the modulemd stamp write
+        // declared OTHER artifacts and pin their mode/mtime
+        // from the same environment. The genbuildreqs probe
+        // inherits it through the rpmbuild step environment
+        // below.
         let epoch_env = match request.source_date_epoch() {
             Some(epoch) => {
                 let mtime = epoch.checked_add(1).ok_or_else(|| {
@@ -885,11 +891,9 @@ impl RpmBackend {
             )
         };
         // rpmlint.log is a declared output, so the spec is
-        // required and the step always writes the log. No
-        // binary packages is noted in the log; absent rpmlint
-        // fails the step, since the claimed distro installs
-        // rpmlint-mini as a support package and its absence
-        // means the root is not the claimed one.
+        // required and the step always writes the log (see
+        // `rpmlint::RPMLINT_SCRIPT` for the write paths and
+        // the canonical mode/mtime pin).
         specs.push(
             ArtifactSpec::new("rpmlint", rpmlint_log.trim_start_matches('/').to_owned())
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
@@ -979,21 +983,9 @@ impl RpmBackend {
                 )
                 .with_run_as(buildcrab_core::runner::RunAs::Root))
             };
-        let script = "log=$1; dir=$2; shift 2; \
-            rpmlint=/opt/testing/bin/rpmlint; \
-            [ -x \"$rpmlint\" ] || rpmlint=/usr/bin/rpmlint; \
-            mkdir -p \"$dir\" || exit 1; \
-            if [ $# -eq 0 ]; then \
-            echo 'no binary packages to lint' > \"$log\"; cat \"$log\"; exit 0; fi; \
-            if [ ! -x \"$rpmlint\" ]; then \
-            echo 'rpmlint not installed in build root' > \"$log\"; \
-            cat \"$log\"; exit 1; fi; \
-            echo; echo \"RPMLINT report:\"; echo \"===============\"; \
-            \"$rpmlint\" --info \"$@\" > \"$log\" 2>&1; ret=$?; \
-            cat \"$log\"; echo; exit $ret";
         let mut rpmlint_args = vec![
             StepText::literal("-c"),
-            StepText::literal(script),
+            StepText::literal(rpmlint::RPMLINT_SCRIPT),
             StepText::literal("buildcrab-rpmlint"),
             step_path(&rpmlint_log, other.is_absolute())?,
             step_path(log_dir, other.is_absolute())?,
@@ -1001,8 +993,15 @@ impl RpmBackend {
         for (file, absolute) in &lint_files {
             rpmlint_args.push(step_path(file, *absolute)?);
         }
-        let rpmlint_step =
+        // The log writer carries the shared epoch
+        // environment like rpmbuild, baselibs, and the
+        // modulemd stamp, so a declared source_date_epoch
+        // reaches the pin instead of ambient metadata.
+        let mut rpmlint_step =
             Step::build("rpmlint", BuildCommand::new_typed("/bin/sh", rpmlint_args)?);
+        if let Some(env) = &epoch_env {
+            rpmlint_step = rpmlint_step.with_env(env.clone());
+        }
 
         // Dynamic build-requires: probe with `rpmbuild -br`
         // before the build, as stock obs-build does, and write
@@ -1167,8 +1166,8 @@ impl RpmBackend {
             }
             let mut baselibs_step =
                 Step::build("baselibs", BuildCommand::new_typed("/bin/sh", args)?);
-            if let Some(env) = epoch_env {
-                baselibs_step = baselibs_step.with_env(env);
+            if let Some(env) = &epoch_env {
+                baselibs_step = baselibs_step.with_env(env.clone());
             }
             build_steps.push(baselibs_step);
             // Stock runs post-mkbaselibs-checks after
@@ -1201,6 +1200,10 @@ impl RpmBackend {
         // license lists are the final artifact list. The
         // host-rendered template travels as a config file;
         // the stamp script fills its sentinels in the root.
+        // The stamp is a writer step: it carries the shared
+        // epoch environment like rpmbuild and baselibs, so a
+        // declared source_date_epoch reaches it and the
+        // stamped mode/mtime pin instead of staying ambient.
         if let Some(sidecar) = &modulemd_sidecar {
             let template_path = other.join(".modulemd-template.yaml");
             config_files.push(ConfigFile {
@@ -1216,7 +1219,7 @@ impl RpmBackend {
                 ArtifactSpec::new("modulemd", output_text.trim_start_matches('/').to_owned())
                     .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             );
-            build_steps.push(Step::build(
+            let mut modulemd_step = Step::build(
                 "modulemd",
                 BuildCommand::new_typed(
                     "/bin/sh",
@@ -1229,7 +1232,11 @@ impl RpmBackend {
                         step_path(&output_text, output_absolute)?,
                     ],
                 )?,
-            ));
+            );
+            if let Some(env) = &epoch_env {
+                modulemd_step = modulemd_step.with_env(env.clone());
+            }
+            build_steps.push(modulemd_step);
         }
 
         let directories = TopdirLayout::from_config(&config).directories();
@@ -2832,6 +2839,11 @@ stray prose
         )
         .unwrap();
         std::fs::write(dir.join("baselibs.conf"), "targettype 32bit package demo\n").unwrap();
+        std::fs::write(
+            dir.join("_modulemd.yaml"),
+            "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
+        )
+        .unwrap();
         let request = request()
             .with_sources(dir.clone())
             .unwrap()
@@ -2854,7 +2866,8 @@ stray prose
                 "baselibs",
                 "post-mkbaselibs-checks",
                 "post-build-checks",
-                "rpmlint"
+                "rpmlint",
+                "modulemd"
             ]
         );
         // Hook steps run only regular executable files:
@@ -2894,12 +2907,13 @@ stray prose
             format!("{:?}", mkbaselibs.command.args())
                 .contains("/usr/lib/build/post-mkbaselibs-checks")
         );
-        // No epoch declared: neither rpmbuild step invents one.
-        for step in plan
-            .build_steps()
-            .iter()
-            .filter(|step| matches!(step.id.as_str(), "rpmbuild" | "baselibs"))
-        {
+        // No epoch declared: no writer step invents one.
+        for step in plan.build_steps().iter().filter(|step| {
+            matches!(
+                step.id.as_str(),
+                "rpmbuild" | "baselibs" | "rpmlint" | "modulemd"
+            )
+        }) {
             assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
             assert!(
                 !step.env.contains_key("SOURCE_DATE_EPOCH_MTIME"),
@@ -2907,10 +2921,16 @@ stray prose
                 step.id
             );
         }
-        // The generated package is a second rpmbuild: the
-        // declared epoch and its mtime clamp travel on both
-        // steps, so generated payload digests are as
-        // reproducible as the source package's.
+        // The generated package is a second rpmbuild, the
+        // rpmlint step writes the declared log, and the
+        // modulemd stamp writes the module artifact: the
+        // declared epoch and its mtime clamp travel on
+        // every writer step, so generated payload digests,
+        // the log, and the stamped document are as
+        // reproducible as the source package's. Baselibs,
+        // rpmlint, and modulemd stand in one plan here, so
+        // no writer can consume the shared epoch
+        // environment away from the others.
         let epoch_request = request
             .clone()
             .with_source_date_epoch(1_765_972_800)
@@ -2918,11 +2938,12 @@ stray prose
         let epoch_plan = RpmBackend::new()
             .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
             .unwrap();
-        for step in epoch_plan
-            .build_steps()
-            .iter()
-            .filter(|step| matches!(step.id.as_str(), "rpmbuild" | "baselibs"))
-        {
+        for step in epoch_plan.build_steps().iter().filter(|step| {
+            matches!(
+                step.id.as_str(),
+                "rpmbuild" | "baselibs" | "rpmlint" | "modulemd"
+            )
+        }) {
             assert_eq!(
                 step.env
                     .get("SOURCE_DATE_EPOCH")

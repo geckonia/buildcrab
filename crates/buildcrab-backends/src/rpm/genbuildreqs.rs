@@ -10,7 +10,15 @@
 //! (`rpmspec --requires` in the root), the difference is exact
 //! name-plus-constraint equality, and the outcome is a typed
 //! verdict error kind; only the OBS adapter renders it as the
-//! stock exit 9 bs_worker expects.
+//! stock exit 9 bs_worker expects. The generated-buildreqs
+//! artifact carries canonical metadata like the modulemd
+//! stamp: mode 0644 regardless of ambient umask, and under
+//! a declared epoch (the probe inherits the rpmbuild step
+//! environment) the mtime clamp instead of wall time, on
+//! both the diffed and empty-set paths. The epoch
+//! environment validates (both variables when present,
+//! leading zeros decimal, never octal) before the probe
+//! runs or the output is touched.
 
 /// Probe script run in the prepared root before the build.
 /// Arguments: output path, SRPMS directory, static-command
@@ -40,8 +48,36 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     if [ -n \"$extra\" ]; then \"$@\" \"$extra\"; else \"$@\"; fi; }; \
     contract() { printf '\\n' >&2; \
     echo \"error: buildcrab genbuildreqs probe contract failure: $1\" >&2; }; \
+    pin() { chmod 644 \"$out\" \
+    || { contract 'cannot pin the generated-buildreqs output mode'; exit 1; }; \
+    if [ -n \"$epoch_mtime\" ]; then \
+    touch -d \"@$epoch_mtime\" \"$out\" \
+    || { contract 'cannot pin the generated-buildreqs output mtime'; exit 1; }; \
+    fi; }; \
+    epoch_mtime=; \
+    if [ -n \"${SOURCE_DATE_EPOCH:-}\" ]; then \
+    case \"$SOURCE_DATE_EPOCH\" in *[!0-9]*) \
+    contract 'epoch environment is not numeric'; exit 1;; esac; \
+    epoch=$SOURCE_DATE_EPOCH; \
+    while case \"$epoch\" in 0?*) true;; *) false;; esac; \
+    do epoch=${epoch#0}; done; \
+    [ \"${#epoch}\" -gt 10 ] \
+    && { contract 'epoch environment is out of range'; exit 1; }; \
+    epoch_mtime=$((epoch + 1)); fi; \
+    if [ -n \"${SOURCE_DATE_EPOCH_MTIME:-}\" ]; then \
+    case \"$SOURCE_DATE_EPOCH_MTIME\" in *[!0-9]*) \
+    contract 'epoch environment is not numeric'; exit 1;; esac; \
+    epoch_mtime=$SOURCE_DATE_EPOCH_MTIME; \
+    while case \"$epoch_mtime\" in 0?*) true;; *) false;; esac; \
+    do epoch_mtime=${epoch_mtime#0}; done; \
+    [ \"${#epoch_mtime}\" -gt 10 ] \
+    && { contract 'epoch environment is out of range'; exit 1; }; fi; \
     mkdir -p \"$(dirname \"$out\")\" \"$srpms\" \
     || { contract 'cannot create the probe output directories'; exit 1; }; \
+    [ -L \"$out\" ] \
+    && { contract 'generated-buildreqs output is a symlink'; exit 1; }; \
+    [ -e \"$out\" ] && [ ! -f \"$out\" ] \
+    && { contract 'generated-buildreqs output is not a regular file'; exit 1; }; \
     : > \"$out\" \
     || { contract 'cannot write the generated-buildreqs output'; exit 1; }; \
     rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
@@ -63,7 +99,7 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     run_slice \"$nstatic\" \"$nprobe\" --nodeps \"$@\" >\"$probelog\" 2>&1; st=$?; \
     if [ $st -eq 0 ]; then rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
     || { replay; contract 'cannot remove the probe buildreqs package'; exit 1; }; \
-    exit 0; fi; \
+    pin; exit 0; fi; \
     if [ $st -ne 11 ]; then replay; exit $st; fi; \
     reqs=; for f in \"$srpms\"/*.buildreqs.nosrc.rpm; do \
     [ -f \"$f\" ] && reqs=$f; done; \
@@ -86,7 +122,7 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     grep -vxF -f \"$static\" \"$gen\" > \"$out\"; st=$?; \
     if [ $st -gt 1 ]; then replay; \
     contract 'cannot diff the generated requirements against the static set'; \
-    exit $st; fi; exit 0";
+    exit $st; fi; pin; exit 0";
 
 /// Diagnostic prefix (after `error: `) the probe script
 /// ends a tool-contract failure with.
@@ -113,6 +149,12 @@ pub const PROBE_CONTRACT_MESSAGES: &[&str] = &[
     "cannot filter the generated requirements",
     "cannot sort the generated requirements",
     "cannot diff the generated requirements against the static set",
+    "generated-buildreqs output is a symlink",
+    "generated-buildreqs output is not a regular file",
+    "cannot pin the generated-buildreqs output mode",
+    "cannot pin the generated-buildreqs output mtime",
+    "epoch environment is not numeric",
+    "epoch environment is out of range",
 ];
 
 #[cfg(all(test, unix))]
@@ -194,7 +236,9 @@ mod tests {
                    probe_zero: bool,
                    probe_fail: bool,
                    probe_nosrc: bool,
-                   rm_fail: bool| {
+                   rm_fail: bool,
+                   epoch: &str,
+                   epoch_mtime: &str| {
             for name in ["static.argv", "probe.argv", "rpm.argv"] {
                 let _ = std::fs::remove_file(dir.join(name));
             }
@@ -225,6 +269,8 @@ mod tests {
                 .env("PROBE_FAIL", if probe_fail { "1" } else { "" })
                 .env("PROBE_NOSRC", if probe_nosrc { "1" } else { "" })
                 .env("RM_FAIL", if rm_fail { "1" } else { "" })
+                .env("SOURCE_DATE_EPOCH", epoch)
+                .env("SOURCE_DATE_EPOCH_MTIME", epoch_mtime)
                 .output()
                 .unwrap()
         };
@@ -267,7 +313,7 @@ mod tests {
                 "script lost contract message {message:?}"
             );
         }
-        let output = run(false, false, false, false, false);
+        let output = run(false, false, false, false, false, "", "");
         assert!(
             output.status.success(),
             "{}",
@@ -303,7 +349,7 @@ mod tests {
         // failure: diagnostics replay, the contract
         // diagnostic ends them, and classification gives
         // the engine-mapped kind, never the recipe's.
-        let output = run(true, false, false, false, false);
+        let output = run(true, false, false, false, false, "", "");
         assert!(!output.status.success(), "corrupt reqs must fail");
         let logged = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -318,7 +364,7 @@ mod tests {
         // The probe log ends unterminated here: the
         // contract diagnostic must still start its own
         // line or the final-error-line anchor misses it.
-        let output = run(false, false, false, true, false);
+        let output = run(false, false, false, true, false, "", "");
         assert_eq!(output.status.code(), Some(1));
         assert_contract_failure(&output);
         assert_invocations();
@@ -330,7 +376,7 @@ mod tests {
         // A failed stale-package removal is a probe-owned
         // stage: contract failure before anything runs,
         // never a stale set silently diffed.
-        let output = run(false, false, false, false, true);
+        let output = run(false, false, false, false, true, "", "");
         assert_eq!(output.status.code(), Some(1));
         assert_contract_failure(&output);
         assert!(
@@ -339,7 +385,7 @@ mod tests {
         );
         // A failing probe replays its captured output and
         // keeps its exit status.
-        let output = run(false, false, true, false, false);
+        let output = run(false, false, true, false, false, "", "");
         assert_eq!(output.status.code(), Some(3));
         let logged = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -352,7 +398,7 @@ mod tests {
         // Zero-status probe: nothing generated, so the set
         // is empty, the buildreqs package the probe wrote
         // is removed, and rpm is never queried.
-        let output = run(false, true, false, false, false);
+        let output = run(false, true, false, false, false, "", "");
         assert!(
             output.status.success(),
             "{}",
@@ -378,6 +424,95 @@ mod tests {
             !dir.join("rpm.argv").exists(),
             "zero-status probe must not query rpm"
         );
+        // Declared epoch: the generated-buildreqs artifact
+        // carries canonical mode and the epoch mtime clamp,
+        // not the ambient umask/wall time or a pre-existing
+        // file's mode, on both the diffed and the
+        // zero-status (empty set) paths. A non-numeric epoch
+        // environment refuses as a contract failure instead
+        // of stamping wall time.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for probe_zero in [false, true] {
+                std::fs::write(&out, "stale\n").unwrap();
+                std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let output = run(false, probe_zero, false, false, false, "", "1765972801");
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let metadata = std::fs::metadata(&out).unwrap();
+                assert_eq!(
+                    metadata.permissions().mode() & 0o777,
+                    0o644,
+                    "probe_zero={probe_zero}"
+                );
+                assert_eq!(
+                    metadata
+                        .modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                    1_765_972_801,
+                    "probe_zero={probe_zero}"
+                );
+            }
+            let output = run(false, false, false, false, false, "", "notanepoch");
+            assert!(!output.status.success(), "non-numeric epoch must refuse");
+            assert_contract_failure(&output);
+            // Both variables validate when present, before
+            // probing: a non-numeric epoch beside a valid
+            // mtime (and the reverse) refuses as a contract
+            // failure with the probe never run and a
+            // pre-existing output untouched.
+            for (epoch, epoch_mtime) in [("notanepoch", "1765972801"), ("1765972800", "08x")] {
+                std::fs::write(&out, "stale\n").unwrap();
+                std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let output = run(false, false, false, false, false, epoch, epoch_mtime);
+                assert!(
+                    !output.status.success(),
+                    "epoch={epoch} mtime={epoch_mtime} must refuse"
+                );
+                assert_contract_failure(&output);
+                assert!(
+                    !dir.join("static.argv").exists(),
+                    "epoch validation must precede the probe"
+                );
+                assert_eq!(std::fs::read_to_string(&out).unwrap(), "stale\n");
+                assert_eq!(
+                    std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            // Leading zeros are decimal, never octal.
+            for (epoch, mtime) in [("010", 11), ("08", 9), ("0000000008", 9)] {
+                let output = run(false, false, false, false, false, epoch, "");
+                assert!(
+                    output.status.success(),
+                    "epoch={epoch}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let metadata = std::fs::metadata(&out).unwrap();
+                assert_eq!(
+                    metadata.permissions().mode() & 0o777,
+                    0o644,
+                    "epoch={epoch}"
+                );
+                assert_eq!(
+                    metadata
+                        .modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                    mtime,
+                    "epoch={epoch}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

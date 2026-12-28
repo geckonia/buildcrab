@@ -1,0 +1,281 @@
+//! Rpmlint log writer contract.
+//!
+//! `OTHER/rpmlint.log` is a declared output, so the step
+//! always writes the log: no binary packages is noted in
+//! the log (exit 0), absent rpmlint fails the step (the
+//! claimed distro installs rpmlint-mini as a support
+//! package and its absence means the root is not the
+//! claimed one), and a lint run preserves rpmlint's exit
+//! status. The log is a writer-owned artifact like the
+//! modulemd stamp and the generated-buildreqs set: it
+//! carries canonical metadata on every write path, mode
+//! 0644 regardless of ambient umask or a pre-existing
+//! file's mode, and under a declared epoch (the step
+//! environment carries `SOURCE_DATE_EPOCH` /
+//! `SOURCE_DATE_EPOCH_MTIME` beside rpmbuild and
+//! baselibs) the mtime clamp instead of wall time. The
+//! epoch environment validates (both variables when
+//! present, leading zeros decimal, never octal) and a
+//! symlinked / non-regular pre-existing log refuses,
+//! both before anything is written; a pin failure fails
+//! the step instead of publishing ambient metadata.
+
+/// In-root rpmlint script. Arguments: log path, log
+/// directory, then the packages to lint.
+pub const RPMLINT_SCRIPT: &str = r#"log=$1; dir=$2; shift 2
+# Validate the epoch environment and the log shape
+# before writing anything: both epoch variables
+# validate when present, leading zeros are decimal
+# (strip them, never octal arithmetic), and the mtime
+# clamp is SOURCE_DATE_EPOCH_MTIME when set, else
+# epoch+1.
+epoch_mtime=
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  case "$SOURCE_DATE_EPOCH" in *[!0-9]*) echo "rpmlint: SOURCE_DATE_EPOCH is not numeric: $SOURCE_DATE_EPOCH" >&2; exit 1;; esac
+  epoch=$SOURCE_DATE_EPOCH
+  while case "$epoch" in 0?*) true;; *) false;; esac; do epoch=${epoch#0}; done
+  [ "${#epoch}" -gt 10 ] && { echo "rpmlint: SOURCE_DATE_EPOCH is out of range: $SOURCE_DATE_EPOCH" >&2; exit 1; }
+  epoch_mtime=$((epoch + 1))
+fi
+if [ -n "${SOURCE_DATE_EPOCH_MTIME:-}" ]; then
+  case "$SOURCE_DATE_EPOCH_MTIME" in *[!0-9]*) echo "rpmlint: SOURCE_DATE_EPOCH_MTIME is not numeric: $SOURCE_DATE_EPOCH_MTIME" >&2; exit 1;; esac
+  epoch_mtime=$SOURCE_DATE_EPOCH_MTIME
+  while case "$epoch_mtime" in 0?*) true;; *) false;; esac; do epoch_mtime=${epoch_mtime#0}; done
+  [ "${#epoch_mtime}" -gt 10 ] && { echo "rpmlint: SOURCE_DATE_EPOCH_MTIME is out of range: $SOURCE_DATE_EPOCH_MTIME" >&2; exit 1; }
+fi
+[ -L "$log" ] && { echo "rpmlint: log is a symlink: $log" >&2; exit 1; }
+[ -e "$log" ] && [ ! -f "$log" ] && { echo "rpmlint: log is not a regular file: $log" >&2; exit 1; }
+rpmlint=/opt/testing/bin/rpmlint
+[ -x "$rpmlint" ] || rpmlint=/usr/bin/rpmlint
+mkdir -p "$dir" || exit 1
+linted=
+if [ $# -eq 0 ]; then
+  echo 'no binary packages to lint' > "$log" || exit 1
+  ret=0
+elif [ ! -x "$rpmlint" ]; then
+  echo 'rpmlint not installed in build root' > "$log" || exit 1
+  ret=1
+else
+  echo; echo "RPMLINT report:"; echo "==============="
+  "$rpmlint" --info "$@" > "$log" 2>&1; ret=$?
+  linted=1
+fi
+# Pin canonical metadata on every write path, preserving
+# the lint verdict: a pin failure fails the step, it
+# never replaces a lint failure with success or the
+# reverse.
+pin=0
+chmod 644 "$log" || pin=1
+if [ $pin -eq 0 ] && [ -n "$epoch_mtime" ]; then
+  touch -d "@$epoch_mtime" "$log" || pin=1
+fi
+cat "$log"
+[ -n "$linted" ] && echo
+if [ $pin -ne 0 ]; then
+  echo "rpmlint: cannot pin log mode/mtime: $log" >&2
+  exit 1
+fi
+exit $ret
+"#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Run {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        log: Option<String>,
+        metadata: Option<(u32, u64)>,
+    }
+
+    // Run the script with the stock rpmlint paths replaced
+    // by a stub (or an absent path): the replacement must
+    // land, so a script that stops naming the stock paths
+    // fails here instead of silently linting with the
+    // host rpmlint.
+    fn run_script(
+        case: &str,
+        stub_ret: Option<i32>,
+        packages: &[&str],
+        epoch: &str,
+        epoch_mtime: &str,
+        setup: impl Fn(&std::path::Path),
+    ) -> Run {
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpmlint-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        let rpmlint = match stub_ret {
+            Some(ret) => {
+                let stub = dir.join("rpmlint-stub");
+                std::fs::write(
+                    &stub,
+                    format!("#!/bin/sh\necho \"stub rpmlint output: $@\"\nexit {ret}\n"),
+                )
+                .unwrap();
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+                stub
+            }
+            None => dir.join("rpmlint-absent"),
+        };
+        let script = RPMLINT_SCRIPT
+            .replace("/opt/testing/bin/rpmlint", &rpmlint.to_string_lossy())
+            .replace("/usr/bin/rpmlint", &rpmlint.to_string_lossy());
+        assert!(
+            !script.contains("/opt/testing/bin/rpmlint") && !script.contains("/usr/bin/rpmlint"),
+            "stock rpmlint paths must be replaceable: {script}"
+        );
+        let log = other.join("rpmlint.log");
+        setup(&log);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("buildcrab-rpmlint")
+            .arg(&log)
+            .arg(&other)
+            .args(packages)
+            .env("SOURCE_DATE_EPOCH", epoch)
+            .env("SOURCE_DATE_EPOCH_MTIME", epoch_mtime)
+            .output()
+            .unwrap();
+        let run = Run {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            log: std::fs::read_to_string(&log).ok(),
+            metadata: std::fs::metadata(&log).ok().map(|metadata| {
+                (
+                    metadata.permissions().mode() & 0o777,
+                    metadata
+                        .modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+            }),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        run
+    }
+
+    fn stale_0600(log: &std::path::Path) {
+        std::fs::write(log, "stale\n").unwrap();
+        std::fs::set_permissions(log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let status = std::process::Command::new("touch")
+            .args(["-d", "@1234567890"])
+            .arg(log)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn log_pins_mode_and_mtime_on_every_write_path() {
+        // No packages: noted in the log, exit 0, pinned.
+        let run = run_script(
+            "no-packages",
+            Some(0),
+            &[],
+            "1765972800",
+            "1765972801",
+            stale_0600,
+        );
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(run.log.as_deref(), Some("no binary packages to lint\n"));
+        assert!(run.stdout.contains("no binary packages"), "{}", run.stdout);
+        assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
+        // Absent rpmlint: fails the step, log still
+        // written and pinned.
+        let run = run_script(
+            "absent",
+            None,
+            &["demo.rpm"],
+            "1765972800",
+            "1765972801",
+            stale_0600,
+        );
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(
+            run.log.as_deref(),
+            Some("rpmlint not installed in build root\n")
+        );
+        assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
+        // Lint run: rpmlint's exit status and output are
+        // preserved, epoch alone derives the epoch+1 clamp.
+        let run = run_script(
+            "lint-fails",
+            Some(7),
+            &["demo.rpm"],
+            "1765972800",
+            "",
+            stale_0600,
+        );
+        assert_eq!(run.code, Some(7), "{}", run.stderr);
+        assert_eq!(
+            run.log.as_deref(),
+            Some("stub rpmlint output: --info demo.rpm\n")
+        );
+        assert!(run.stdout.contains("RPMLINT report:"), "{}", run.stdout);
+        assert!(run.stdout.contains("stub rpmlint output"), "{}", run.stdout);
+        assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
+        // Epoch-less lint success: mode still canonical.
+        let run = run_script("lint-ok", Some(0), &["demo.rpm"], "", "", stale_0600);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(run.metadata.map(|(mode, _)| mode), Some(0o644));
+        // Leading zeros are decimal, never octal.
+        for (case, epoch, mtime) in [("leading-zero", "010", 11), ("octal-digit", "08", 9)] {
+            let run = run_script(case, Some(0), &[], epoch, "", |_| {});
+            assert_eq!(run.code, Some(0), "{case}: {}", run.stderr);
+            assert_eq!(run.metadata, Some((0o644, mtime)), "{case}");
+        }
+    }
+
+    #[test]
+    fn log_refuses_bad_epoch_and_symlink_before_writing() {
+        // Both epoch variables validate when present, and
+        // refusal precedes the write: the pre-existing log
+        // keeps content, mode, and mtime.
+        for (case, epoch, epoch_mtime) in [
+            ("bad-epoch", "notanepoch", ""),
+            ("bad-epoch-valid-mtime", "notanepoch", "1765972801"),
+            ("bad-mtime", "1765972800", "08x"),
+        ] {
+            let run = run_script(case, Some(0), &[], epoch, epoch_mtime, stale_0600);
+            assert_eq!(run.code, Some(1), "{case}: {}", run.stderr);
+            assert!(
+                run.stderr.contains("SOURCE_DATE_EPOCH"),
+                "{case}: {}",
+                run.stderr
+            );
+            assert_eq!(run.log.as_deref(), Some("stale\n"), "{case}");
+            assert_eq!(run.metadata, Some((0o600, 1_234_567_890)), "{case}");
+        }
+        // A symlinked or non-regular log is never written
+        // through.
+        let run = run_script(
+            "symlinked-log",
+            Some(0),
+            &[],
+            "1765972800",
+            "1765972801",
+            |log| {
+                let target = log.parent().unwrap().join("target.log");
+                std::fs::write(&target, "stale\n").unwrap();
+                std::os::unix::fs::symlink(&target, log).unwrap();
+            },
+        );
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(run.stderr.contains("symlink"), "{}", run.stderr);
+        assert_eq!(run.log.as_deref(), Some("stale\n"));
+        let run = run_script("directory-log", Some(0), &[], "", "", |log| {
+            std::fs::create_dir_all(log).unwrap();
+        });
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(run.stderr.contains("not a regular file"), "{}", run.stderr);
+    }
+}

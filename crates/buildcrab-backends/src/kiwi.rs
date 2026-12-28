@@ -28,6 +28,22 @@
 //! to fetch the pseudo-url. Without that element the
 //! scheduler image pool is empty and every image package
 //! is unresolvable, however the project path is provisioned.
+//! The scheduler `--kiwi-parameter` repository wiring
+//! travels as the `kiwi-parameters` distro setting and is
+//! judged whole: `--ignore-repos` plus
+//! `--add-repo`/`--add-repotype rpm-md`/`--add-repoprio`
+//! triples naming staged offline repositories
+//! (`dir:///./repos/...`) in priority order. The plan
+//! emits the stock `build-recipe-kiwi` translation of
+//! that kiwi8 shape, never verbatim: the ignore flag as
+//! `--ignore-repos-used-for-build` (once, beside any
+//! `obsrepositories:/` element) and each triple as one
+//! `--add-repo <source>,rpm-md,,<priority>` after
+//! `--target-dir`. Any other kiwi
+//! parameter, a repository outside the staged tree, a
+//! non-rpm-md type, or priorities out of sequence refuse
+//! by name instead of changing where kiwi-ng resolves
+//! packages unmodelled.
 //! Product type, every other repository shape, instsource
 //! elements, profiles anywhere, containerconfig,
 //! derived containers, include (the included description
@@ -589,6 +605,184 @@ const PKGSUMMARIES_SCRIPT: &str = "dir=$1; qf=$2; found=0; \
     test \"$found\" = 1 || { \
     echo \"kiwi pkgsummaries: no .packages in $dir\" >&2; exit 1; }";
 
+/// One staged offline repository the scheduler
+/// `--kiwi-parameter` wiring names, in priority order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KiwiRepository {
+    source: String,
+    priority: u32,
+}
+
+impl KiwiRepository {
+    /// The staged `dir:///./repos/...` source.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The judged priority, sequential from 1.
+    pub fn priority(&self) -> u32 {
+        self.priority
+    }
+}
+
+/// A kiwi parameter named in a refusal: control
+/// characters blanked and the spelling bounded, so an
+/// untrusted value cannot forge log lines.
+fn parameter_name(value: &str) -> String {
+    value
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Whether a repository source is a staged offline
+/// repository: `dir:///./repos/` plus at least a project
+/// and a repository component of plain name characters
+/// (the scheduler spells a colon project as a trailing
+/// colon component, `repos/buildcrab:/stage2/standard`).
+/// Anything else names a repository outside the staged
+/// tree the closure was resolved against.
+fn staged_repository(source: &str) -> bool {
+    let Some(rest) = source.strip_prefix("dir:///./repos/") else {
+        return false;
+    };
+    let components: Vec<&str> = rest.split('/').collect();
+    components.len() >= 2
+        && components.iter().all(|component| {
+            !component.is_empty()
+                && *component != "."
+                && *component != ".."
+                && !component.starts_with('-')
+                && component
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | ':'))
+        })
+}
+
+/// Judge the scheduler `--kiwi-parameter` sequence whole:
+/// exactly `--ignore-repos` plus one or more
+/// `--add-repo <staged> --add-repotype rpm-md
+/// --add-repoprio <n>` triples with priorities sequential
+/// from 1 and no duplicate repository. Any other kiwi
+/// parameter refuses by name: parameters change where
+/// kiwi-ng resolves packages, so none is silently
+/// ignored. The OBS adapter judges argv through this
+/// same function; the backend re-judges the
+/// `kiwi-parameters` setting at init, declare, and plan,
+/// so the JSON surface cannot smuggle an unjudged
+/// sequence into the plan.
+pub fn judge_kiwi_parameters(parameters: &[String]) -> Result<Vec<KiwiRepository>, String> {
+    let mut tokens = parameters.iter().map(String::as_str);
+    match tokens.next() {
+        Some("--ignore-repos") => {}
+        Some(other) => {
+            return Err(format!(
+                "kiwi parameter {} is not supported: only the scheduler --ignore-repos repository wiring is modelled; refusing",
+                parameter_name(other)
+            ));
+        }
+        None => {
+            return Err(
+                "kiwi-parameters setting is empty; refusing instead of dropping it".to_owned(),
+            );
+        }
+    }
+    let mut repositories: Vec<KiwiRepository> = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token != "--add-repo" {
+            return Err(format!(
+                "kiwi parameter {} is not supported: only the scheduler --ignore-repos repository wiring is modelled; refusing",
+                parameter_name(token)
+            ));
+        }
+        let source = tokens.next().ok_or_else(|| {
+            "kiwi parameter --add-repo needs a repository value; refusing".to_owned()
+        })?;
+        if !staged_repository(source) {
+            return Err(format!(
+                "kiwi repository {} is not a staged offline repository (dir:///./repos/...); refusing instead of resolving outside the staged tree",
+                parameter_name(source)
+            ));
+        }
+        if repositories.iter().any(|repo| repo.source == source) {
+            return Err(format!(
+                "duplicate kiwi repository {}; refusing",
+                parameter_name(source)
+            ));
+        }
+        match tokens.next() {
+            Some("--add-repotype") => {}
+            Some(other) => {
+                return Err(format!(
+                    "kiwi parameter {} is not supported: --add-repo must be followed by --add-repotype rpm-md; refusing",
+                    parameter_name(other)
+                ));
+            }
+            None => {
+                return Err(
+                    "kiwi parameter --add-repotype is missing after --add-repo; refusing"
+                        .to_owned(),
+                );
+            }
+        }
+        let repotype = tokens
+            .next()
+            .ok_or_else(|| "kiwi parameter --add-repotype needs a value; refusing".to_owned())?;
+        if repotype != "rpm-md" {
+            return Err(format!(
+                "kiwi repository type {} is not supported: only rpm-md staged repositories are modelled; refusing",
+                parameter_name(repotype)
+            ));
+        }
+        match tokens.next() {
+            Some("--add-repoprio") => {}
+            Some(other) => {
+                return Err(format!(
+                    "kiwi parameter {} is not supported: --add-repotype must be followed by --add-repoprio; refusing",
+                    parameter_name(other)
+                ));
+            }
+            None => {
+                return Err(
+                    "kiwi parameter --add-repoprio is missing after --add-repotype; refusing"
+                        .to_owned(),
+                );
+            }
+        }
+        let priority = tokens
+            .next()
+            .ok_or_else(|| "kiwi parameter --add-repoprio needs a value; refusing".to_owned())?;
+        let expected = u32::try_from(repositories.len() + 1).unwrap_or(u32::MAX);
+        if priority.parse::<u32>().ok() != Some(expected) {
+            return Err(format!(
+                "kiwi repository priority {} is not priority {expected} in sequence; refusing instead of reordering repositories",
+                parameter_name(priority)
+            ));
+        }
+        repositories.push(KiwiRepository {
+            source: source.to_owned(),
+            priority: expected,
+        });
+    }
+    if repositories.is_empty() {
+        return Err(
+            "kiwi parameter --ignore-repos without --add-repo names no staged repository; refusing instead of dropping the description repositories unreplaced"
+                .to_owned(),
+        );
+    }
+    Ok(repositories)
+}
+
+/// The judged scheduler repositories the request carries,
+/// empty when no `kiwi-parameters` setting travels.
+fn kiwi_repositories(request: &BuildRequest) -> Result<Vec<KiwiRepository>, BackendError> {
+    match request.distro().settings().get("kiwi-parameters") {
+        Some(parameters) => judge_kiwi_parameters(parameters).map_err(BackendError::Unsupported),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Summaries only generate for container types: stock
 /// pairs `.packages` with a container archive, and a
 /// non-container type writes no sidecar even with
@@ -625,13 +819,14 @@ fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError>
 /// or unmodelled flags refuse naming the flag), then
 /// the modelled `sbom:<format>` shapes extract sorted
 /// unique as stock `sort -u`. A setting other than
-/// `buildflags` refuses naming the key. The OBS adapter
+/// `buildflags` or the judged `kiwi-parameters`
+/// repository wiring refuses naming the key. The OBS adapter
 /// retains the whole validated set (the judged
 /// container-timestamp travels in it too); a direct
 /// request carrying the whole set judges the same way
 /// here.
 fn kiwi_sbom_formats(request: &BuildRequest) -> Result<Vec<String>, BackendError> {
-    validate_distro_settings(request, &["buildflags"])?;
+    validate_distro_settings(request, &["buildflags", "kiwi-parameters"])?;
     let values: &[String] = request
         .distro()
         .settings()
@@ -827,13 +1022,19 @@ impl RecipeBackend for KiwiBackend {
 
     fn distro_setting_keys(&self) -> &'static [&'static str] {
         // The buildflags the plan judges whole (the
-        // container timestamp among them).
-        &["buildflags"]
+        // container timestamp among them) and the
+        // scheduler kiwi-parameters repository wiring.
+        &["buildflags", "kiwi-parameters"]
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         kiwi_sbom_formats(request)?;
         validate_image_init(request, "kiwi")?;
+        // The scheduler repository wiring judges whole at
+        // init, readable recipe or not: an unmodelled
+        // parameter changes where kiwi-ng resolves
+        // packages and refuses before the claimed check.
+        kiwi_repositories(request)?;
         // Judge the container timestamp whole at init
         // when the recipe is readable (the chosen type
         // decides consumption); an unreadable recipe
@@ -876,6 +1077,7 @@ impl RecipeBackend for KiwiBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        kiwi_repositories(request)?;
         let formats = kiwi_sbom_formats(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
@@ -892,7 +1094,12 @@ impl RecipeBackend for KiwiBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "kiwi", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
+        validate_image_plan(
+            request,
+            "kiwi",
+            &["buildflags", "kiwi-parameters"],
+            CONTAINER_REQUEST_FIELDS,
+        )?;
         let formats = kiwi_sbom_formats(request)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
@@ -915,18 +1122,38 @@ impl RecipeBackend for KiwiBackend {
             StepText::literal("system"),
             StepText::literal("build"),
         ];
-        if recipe.obsrepositories {
+        let repositories = kiwi_repositories(request)?;
+        if recipe.obsrepositories || !repositories.is_empty() {
             // The scheduler already expanded
             // obsrepositories:/ to the project search
             // path and the closure was resolved against
             // it; kiwi-ng must not fetch the pseudo-url
-            // from the staged description.
+            // from the staged description. The scheduler
+            // `--ignore-repos` parameter translates to
+            // the same flag in stock build-recipe-kiwi,
+            // so judged repositories beside the element
+            // still pass it once.
             args.push(StepText::literal("--ignore-repos-used-for-build"));
         }
         args.push(StepText::literal("--description"));
         args.push(StepText::root_path(workdir(&staged_recipe_dir(request))?));
         args.push(StepText::literal("--target-dir"));
         args.push(StepText::root_path(workdir(&target_dir)?));
+        // The judged scheduler repositories, in the
+        // stock build-recipe-kiwi translation shape:
+        // one `--add-repo <source>,rpm-md,,<priority>`
+        // per repository (the alias field is empty; the
+        // scheduler wiring names none), in priority
+        // order. kiwi-ng does not take the kiwi8
+        // --add-repotype/--add-repoprio triple shape.
+        for repository in &repositories {
+            args.push(StepText::literal("--add-repo"));
+            args.push(StepText::literal(format!(
+                "{},rpm-md,,{}",
+                repository.source(),
+                repository.priority()
+            )));
+        }
         let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?);
         // The judged container timestamp, stamped as the
@@ -1670,6 +1897,202 @@ mod tests {
                 .any(|arg| arg == "--ignore-repos-used-for-build"),
             "no repository element, no ignore flag"
         );
+    }
+
+    fn with_kiwi_parameters(request: BuildRequest, parameters: &[&str]) -> BuildRequest {
+        request.with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting(
+                    "kiwi-parameters",
+                    parameters.iter().map(|value| value.to_string()).collect(),
+                )
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn kiwi_parameters_carry_scheduler_repositories_into_plan() {
+        // Scheduler shape captured from the kiwi dual-run:
+        // --ignore-repos plus add-repo/add-repotype/
+        // add-repoprio triples naming the staged offline
+        // repositories in priority order. kiwi-ng does not
+        // take that kiwi8 shape: stock build-recipe-kiwi
+        // translates it to --ignore-repos-used-for-build
+        // plus one --add-repo <source>,rpm-md,,<priority>
+        // per repository after --target-dir, and the plan
+        // emits that translation, once, whether or not the
+        // description also carries obsrepositories:/.
+        let parameters = [
+            "--ignore-repos",
+            "--add-repo",
+            "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+            "--add-repotype",
+            "rpm-md",
+            "--add-repoprio",
+            "1",
+            "--add-repo",
+            "dir:///./repos/buildcrab:/stage2-kiwi-tw/standard",
+            "--add-repotype",
+            "rpm-md",
+            "--add-repoprio",
+            "2",
+        ];
+        for text in [
+            RECIPE.to_owned(),
+            RECIPE.replace(
+                "</preferences>",
+                "</preferences><repository type=\"rpm-md\" priority=\"1\">\
+                 <source path=\"obsrepositories:/\"/></repository>",
+            ),
+        ] {
+            let (_dir, request) = request_with(&text);
+            let request = with_kiwi_parameters(request, &parameters);
+            let backend = KiwiBackend::new();
+            backend.validate_init(&request).unwrap();
+            backend.declare(&request).unwrap();
+            let plan = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let args: Vec<String> = plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| *arg == "--ignore-repos-used-for-build")
+                    .count(),
+                1,
+                "{args:?}"
+            );
+            for verbatim in ["--ignore-repos", "--add-repotype", "--add-repoprio"] {
+                assert!(!args.iter().any(|arg| arg == verbatim), "{args:?}");
+            }
+            let add_repo: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "--add-repo")
+                .map(|pair| pair[1].as_str())
+                .collect();
+            assert_eq!(
+                add_repo,
+                [
+                    "dir:///./repos/buildcrab:/stage2-kiwi/standard,rpm-md,,1",
+                    "dir:///./repos/buildcrab:/stage2-kiwi-tw/standard,rpm-md,,2",
+                ],
+                "{args:?}"
+            );
+            let target_dir = args
+                .iter()
+                .position(|arg| arg == "--target-dir")
+                .expect("target dir");
+            let first_add_repo = args
+                .iter()
+                .position(|arg| arg == "--add-repo")
+                .expect("add repo");
+            assert!(first_add_repo > target_dir + 1, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn kiwi_parameters_refuse_unmodelled_shapes() {
+        let repo = "dir:///./repos/buildcrab:/stage2-kiwi/standard";
+        for (parameters, needle) in [
+            (vec![], "empty"),
+            (
+                vec![
+                    "--add-repo",
+                    repo,
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "1",
+                ],
+                "--ignore-repos",
+            ),
+            (vec!["--ignore-repos"], "--add-repo"),
+            (vec!["--ignore-repos", "--profile", "oem"], "--profile"),
+            (
+                vec![
+                    "--ignore-repos",
+                    "--add-repo",
+                    "https://example.invalid/repo",
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "1",
+                ],
+                "staged",
+            ),
+            (
+                vec![
+                    "--ignore-repos",
+                    "--add-repo",
+                    "dir:///./repos/../etc",
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "1",
+                ],
+                "staged",
+            ),
+            (
+                vec![
+                    "--ignore-repos",
+                    "--add-repo",
+                    repo,
+                    "--add-repotype",
+                    "yast2",
+                    "--add-repoprio",
+                    "1",
+                ],
+                "rpm-md",
+            ),
+            (
+                vec![
+                    "--ignore-repos",
+                    "--add-repo",
+                    repo,
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "2",
+                ],
+                "priority",
+            ),
+            (
+                vec![
+                    "--ignore-repos",
+                    "--add-repo",
+                    repo,
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "1",
+                    "--add-repo",
+                    repo,
+                    "--add-repotype",
+                    "rpm-md",
+                    "--add-repoprio",
+                    "2",
+                ],
+                "duplicate",
+            ),
+            (vec!["--ignore-repos", "--add-repo"], "--add-repo"),
+        ] {
+            let (_dir, request) = request_with(RECIPE);
+            let request = with_kiwi_parameters(request, &parameters);
+            let error = KiwiBackend::new().validate_init(&request).unwrap_err();
+            assert!(
+                error.to_string().contains(needle),
+                "{parameters:?}: {error} lacks {needle}"
+            );
+            assert!(
+                KiwiBackend::new().declare(&request).is_err(),
+                "{parameters:?} must refuse at declare"
+            );
+        }
     }
 
     #[test]

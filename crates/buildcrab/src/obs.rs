@@ -7,6 +7,12 @@
 //! naming the flag; inert VM plumbing is accepted, ignored, and
 //! logged by name. `--changelog` stamps the recipe's SUSE
 //! `.changes` onto the spec through the rpm backend.
+//! `--kiwi-parameter` carries the scheduler kiwi-ng
+//! repository wiring for a kiwi recipe, judged whole
+//! (ignore-repos plus staged rpm-md repository triples
+//! in priority order) and carried into the kiwi plan;
+//! any other kiwi parameter, or the flag beside a
+//! non-kiwi recipe, refuses by name.
 //! `--baselibs-internal` is honoured through the rpm backend:
 //! modelled naming generates the baselibs package, naming
 //! outside the modelled core refuses at init, and
@@ -278,6 +284,9 @@ pub struct ObsArgs {
     sccache_create_archive: bool,
     oldpackages: Vec<String>,
     repos_directory: Option<String>,
+    /// Scheduler `--kiwi-parameter` values verbatim, in
+    /// argv order; judged whole for a kiwi recipe.
+    kiwi_parameters: Vec<String>,
     staging: StagingMode,
     wipe: bool,
     kill: bool,
@@ -399,8 +408,7 @@ fn refused_flag(name: &str) -> Option<&'static str> {
         }
         // Recipe-parser flags for formats or modes with no backend
         // slot or no request field.
-        "kiwi-parameter"
-        | "skip-bundle"
+        "skip-bundle"
         | "rpm-build-in-place"
         | "rpm-build-in-place-noprep"
         | "rpm-recipe-in-subdir"
@@ -742,6 +750,30 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             }
             "oldpackages" => out.oldpackages.push(take_value(&mut index)?),
             "repos-directory" => out.repos_directory = Some(take_value(&mut index)?),
+            "kiwi-parameter" => {
+                // Each value is one kiwi-ng parameter and
+                // most spellings start with `-`
+                // (`--ignore-repos`, `--add-repo`, ...), so
+                // the next token is taken verbatim for
+                // this flag alone; the sequence judges
+                // whole once the recipe type is known.
+                let value = match &inline {
+                    Some(value) if !value.is_empty() => value.clone(),
+                    Some(_) => {
+                        return Err(refuse("--kiwi-parameter needs an agrument".to_owned()));
+                    }
+                    None => match args.get(index) {
+                        Some(value) if !value.is_empty() => {
+                            index += 1;
+                            value.clone()
+                        }
+                        _ => {
+                            return Err(refuse("--kiwi-parameter needs an agrument".to_owned()));
+                        }
+                    },
+                };
+                out.kiwi_parameters.push(value);
+            }
             "copy-sources-asis" => {
                 no_value(&inline)?;
                 out.staging = StagingMode::CopyAsIs;
@@ -941,6 +973,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             ),
             ("--oldpackages", !out.oldpackages.is_empty()),
             ("--repos-directory", out.repos_directory.is_some()),
+            ("--kiwi-parameter", !out.kiwi_parameters.is_empty()),
             (
                 "--copy-sources-asis/--linksources",
                 out.staging != StagingMode::Copy,
@@ -5849,6 +5882,35 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("{flag} is only supported for the rpm backend; refusing"),
         );
     }
+    if !args.kiwi_parameters.is_empty() {
+        // The scheduler kiwi-ng wiring judges whole here,
+        // before adoption and before the claimed-entry
+        // check: beside a non-kiwi recipe no backend
+        // honours it, and an unmodelled parameter changes
+        // where kiwi-ng resolves packages.
+        if backend != "kiwi" {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &format!(
+                    "--kiwi-parameter is only supported for the kiwi backend, \
+                     not {backend}; refusing"
+                ),
+            );
+        }
+        if let Err(message) = buildcrab_backends::kiwi::judge_kiwi_parameters(&args.kiwi_parameters)
+        {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &message,
+            );
+        }
+    }
     // Rpmlist and buildconfig are read before adoption, so
     // their root-resident worker spellings need no staging;
     // the parsed request data is what the engine consumes.
@@ -6616,6 +6678,26 @@ fn build_request(
             .map_err(|error| error.to_string())?
     } else {
         distro
+    };
+    // The scheduler kiwi-parameter wiring travels as the
+    // kiwi-parameters distro setting the kiwi backend
+    // judges whole at init, declare, and plan and carries
+    // into the kiwi-ng plan. Judged here as well as in
+    // `build`, so no caller smuggles an unjudged sequence
+    // into the request; beside a non-kiwi recipe it
+    // refuses instead of dropping.
+    let distro = if args.kiwi_parameters.is_empty() {
+        distro
+    } else if backend == "kiwi" {
+        buildcrab_backends::kiwi::judge_kiwi_parameters(&args.kiwi_parameters)?;
+        distro
+            .with_setting("kiwi-parameters".to_owned(), args.kiwi_parameters.clone())
+            .map_err(|error| error.to_string())?
+    } else {
+        return Err(format!(
+            "--kiwi-parameter is only supported for the kiwi backend, \
+             not {backend}; refusing"
+        ));
     };
     // The rpm layout is the stock rpmbuild topdir under the
     // build user's home; every other backend keeps the
@@ -8169,6 +8251,162 @@ mod tests {
                 exit.message
             );
         }
+    }
+
+    #[test]
+    fn kiwi_parameter_scheduler_sequence_parses_verbatim() {
+        // The scheduler passes each kiwi-ng parameter as
+        // its own --kiwi-parameter value, dash-prefixed
+        // values included; the adapter takes the next
+        // token verbatim for this flag alone.
+        let parsed = parse_ok(&[
+            "image.kiwi",
+            "--kiwi-parameter",
+            "--ignore-repos",
+            "--kiwi-parameter",
+            "--add-repo",
+            "--kiwi-parameter",
+            "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+            "--kiwi-parameter",
+            "--add-repotype",
+            "--kiwi-parameter",
+            "rpm-md",
+            "--kiwi-parameter",
+            "--add-repoprio",
+            "--kiwi-parameter",
+            "1",
+        ]);
+        assert_eq!(parsed.recipes, ["image.kiwi"]);
+        assert_eq!(
+            parsed.kiwi_parameters,
+            [
+                "--ignore-repos",
+                "--add-repo",
+                "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+                "--add-repotype",
+                "rpm-md",
+                "--add-repoprio",
+                "1",
+            ]
+        );
+        // The = spelling carries the same value.
+        let parsed = parse_ok(&["--kiwi-parameter=--ignore-repos", "image.kiwi"]);
+        assert_eq!(parsed.recipes, ["image.kiwi"]);
+        assert_eq!(parsed.kiwi_parameters, ["--ignore-repos"]);
+        // A lifecycle verb beside the flag refuses naming it.
+        assert!(
+            parse_err(&["--wipe", "--kiwi-parameter", "--ignore-repos"])
+                .message
+                .contains("--kiwi-parameter")
+        );
+        // A missing value refuses naming the flag.
+        assert!(
+            parse_err(&["image.kiwi", "--kiwi-parameter"])
+                .message
+                .contains("--kiwi-parameter")
+        );
+    }
+
+    #[test]
+    fn kiwi_parameter_wiring_reaches_unclaimed_check() {
+        // The scheduler sequence beside a kiwi recipe is
+        // modelled, so the build refuses only as
+        // unclaimed (no kiwi entry is claimed), never on
+        // the flag; beside a spec recipe it refuses
+        // naming the flag before the root is adopted.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("image.kiwi"),
+            "<?xml version=\"1.0\"?>\n<image name=\"demo\" schemaversion=\"7.4\">\
+             <preferences><type image=\"oem\" filesystem=\"ext4\"/></preferences>\
+             <repository type=\"rpm-md\"><source path=\"obsrepositories:/\"/></repository>\
+             <packages type=\"image\"><package name=\"bash\"/></packages></image>\n",
+        )
+        .unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "Type: kiwi\nMacros:\n%suse_version 1699\n%is_opensuse 1\n\
+             %_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let parameters = [
+            "--kiwi-parameter",
+            "--ignore-repos",
+            "--kiwi-parameter",
+            "--add-repo",
+            "--kiwi-parameter",
+            "dir:///./repos/buildcrab:/stage2-kiwi/standard",
+            "--kiwi-parameter",
+            "--add-repotype",
+            "--kiwi-parameter",
+            "rpm-md",
+            "--kiwi-parameter",
+            "--add-repoprio",
+            "--kiwi-parameter",
+            "1",
+        ];
+        let root = dir.path().join("root");
+        let image = sources.join("image.kiwi");
+        let mut args = vec![
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            image.to_str().unwrap(),
+        ];
+        args.extend(parameters);
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("does not claim"), "{log}");
+        assert!(!log.contains("--kiwi-parameter is not supported"), "{log}");
+        assert!(!log.contains("only supported for the kiwi"), "{log}");
+
+        // An unmodelled parameter refuses by name.
+        let root = dir.path().join("root-profile");
+        let args = [
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            image.to_str().unwrap(),
+            "--kiwi-parameter",
+            "--profile",
+        ];
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("--profile"), "{log}");
+        assert!(!root.join(ENGINE_MARKER).exists(), "{log}");
+
+        // Beside a spec recipe the flag refuses naming it.
+        let root = dir.path().join("root-spec");
+        let spec = sources.join("demo.spec");
+        let mut args = vec![
+            "--root",
+            root.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            spec.to_str().unwrap(),
+        ];
+        args.extend(parameters);
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(
+            log.contains("--kiwi-parameter is only supported for the kiwi"),
+            "{log}"
+        );
+        assert!(!root.join(ENGINE_MARKER).exists(), "{log}");
     }
 
     #[test]

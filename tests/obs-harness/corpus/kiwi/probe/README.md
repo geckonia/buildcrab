@@ -62,7 +62,19 @@ however the project path and download-on-demand pool
 are provisioned. The engine accepts exactly that shape
 and passes `--ignore-repos-used-for-build` so kiwi-ng
 never fetches the pseudo-url; every other repository
-shape refuses by name.
+shape refuses by name. The scheduler dispatches the
+job with repeated `--kiwi-parameter` values carrying
+the kiwi-ng repository wiring (`--ignore-repos`, then
+`--add-repo dir:///./repos/<project>/<repository>`
+with `--add-repotype rpm-md` and `--add-repoprio`
+1, 2, ... for the project and auxiliary
+repositories); the adapter judges that sequence whole
+and the plan carries it to kiwi-ng in the stock
+`build-recipe-kiwi` translation shape
+(`--ignore-repos-used-for-build` once, one
+`--add-repo <source>,rpm-md,,<priority>` per repository
+after `--target-dir`), any other kiwi
+parameter refusing by name.
 
 The corpus legs are wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, projects, recipe, package
@@ -98,8 +110,9 @@ Substitute referencing it, as the source config's
 The aarch64 leg's dual-run evidence is the same
 prep-evidence shape as x86_64: differences report, no
 entry is claimed. Left for the claiming change: a
-loop-capable venue (#271) and the scheduler
-`--kiwi-parameter` wiring (#276), then a clean
-full-tier dual-run against stock obs-build observing
-that shape. The claimed entry, README status, and
+loop-capable venue (#271), then a clean full-tier
+dual-run against stock obs-build observing that
+shape; the scheduler `--kiwi-parameter` wiring the
+engine arm refused on is modelled, so the arms can
+compare, claimed or not. The claimed entry, README status, and
 integration status move only with that report.

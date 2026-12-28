@@ -295,10 +295,22 @@ seeds); identity and path variables stay executor-owned.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
-matched profiles are wired as described above; until a
-clean gate run is recorded as evidence the rpm
-buildhost/buildtime and payload-mtime waivers stay without
-the declaration, and no tuple is reproducibility-claimed.
+matched profiles are wired as described above. Recorded
+evidence: the smoke rpm gate is clean (byte-identical
+manifest under the full perturbed outer environment,
+hostname, `HOME`, CPU count, and build path included);
+the full rpm gate is clean for the flavor, baselibs, and
+genbuildreqs packages, with `buildcrab-hello` differing
+only by the scheduler release incarnation between arms
+and the modulemd shape refusing as unclaimed in both
+arms. The deb gate is red: no epoch reaches the deb
+steps in OBS mode, so `.buildinfo` carries wall-clock
+`Build-Date` and the regenerated source tarball carries
+the perturbed umask (#313). uid/gid and directory order
+stay unperturbed as described above. The rpm
+buildhost/buildtime and payload-mtime waivers stay
+without the declaration, the deb waivers stay, and no
+tuple is reproducibility-claimed.
 The remaining writer-owned shapes are likewise unclaimed:
 the modulemd sidecar writer stamps canonical bytes
 (bytewise-sorted licenses, template key order, source

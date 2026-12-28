@@ -327,6 +327,58 @@ pub const RPM_PROFILE_MACROS: &[(&str, &str)] = &[
     ("_buildhost", CANONICAL_HOSTNAME),
 ];
 
+/// Whether a distro, caller, or recipe value for the rpm
+/// profile macro `name` already carries the profile
+/// semantics, so it passes judgement instead of refusing as
+/// a non-profile value. The canonical value always passes.
+/// The boolean profile macros also pass in any rpm-true
+/// spelling (`Y`/`yes` in any case, or a nonzero number):
+/// openSUSE configuration spells them `Y`, Fedora-style
+/// configuration `1`, and rpm reads both as true, while
+/// `true`/`on` read as false and refuse. `build_mtime_policy`
+/// also passes as `clamp_to_buildtime`, the stock openSUSE
+/// value: it clamps file mtimes to the package build time,
+/// and the profile forces that build time to the declared
+/// epoch (`use_source_date_epoch_as_buildtime` plus the
+/// pinned `source_date_epoch`, with a manual `_buildtime`
+/// override judged against the epoch), so both policies
+/// clamp to the same threshold. `_buildhost` has no
+/// equivalent spelling and passes only exact. Anything else
+/// refuses: a deliberate opt-out is never silently
+/// overridden, and an exotic spelling is never guessed at.
+pub fn rpm_profile_macro_value_accepted(name: &str, value: &str) -> bool {
+    let Some((_, canonical)) = RPM_PROFILE_MACROS
+        .iter()
+        .find(|(macro_name, _)| *macro_name == name)
+    else {
+        return false;
+    };
+    let value = value.trim_ascii();
+    if value == *canonical {
+        return true;
+    }
+    match name {
+        "want_reproducible_builds"
+        | "source_date_epoch_from_changelog"
+        | "clamp_mtime_to_source_date_epoch"
+        | "use_source_date_epoch_as_buildtime" => rpm_boolean_true(value),
+        "build_mtime_policy" => value == "clamp_to_buildtime",
+        _ => false,
+    }
+}
+
+/// Whether `value` is an rpm-true boolean spelling: `y` or
+/// `yes` in any case, or a nonzero decimal number. The
+/// plausible spellings only; a signed, suffixed, or
+/// otherwise exotic value is not guessed at.
+fn rpm_boolean_true(value: &str) -> bool {
+    value.eq_ignore_ascii_case("y")
+        || value.eq_ignore_ascii_case("yes")
+        || (!value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && value.bytes().any(|b| b != b'0'))
+}
+
 /// Pin an rpm payload compression value to a fixed thread
 /// count by stripping its thread flag: threaded xz/zstd
 /// output depends on the CPU count, so `w19T8.zstdio`
@@ -1282,6 +1334,53 @@ mod tests {
 
         assert!(RPM_PROFILE_MACROS.contains(&("_buildhost", CANONICAL_HOSTNAME)));
         assert!(RPM_PROFILE_MACROS.contains(&("want_reproducible_builds", "1")));
+
+        // Profile-macro judgement accepts the values that
+        // already carry the profile semantics: canonical
+        // values, rpm-true boolean spellings, and the stock
+        // openSUSE clamp_to_buildtime policy. Opt-outs,
+        // rpm-false spellings, and exotics refuse.
+        for (name, value) in RPM_PROFILE_MACROS {
+            assert!(rpm_profile_macro_value_accepted(name, value), "{name}");
+        }
+        for name in [
+            "want_reproducible_builds",
+            "source_date_epoch_from_changelog",
+            "clamp_mtime_to_source_date_epoch",
+            "use_source_date_epoch_as_buildtime",
+        ] {
+            for value in ["Y", "y", "yes", "YES", "1", "01", "2"] {
+                assert!(
+                    rpm_profile_macro_value_accepted(name, value),
+                    "{name}={value}"
+                );
+            }
+            for value in [
+                "N", "n", "no", "0", "00", "true", "on", "", "-1", "1foo", "%{?x}",
+            ] {
+                assert!(
+                    !rpm_profile_macro_value_accepted(name, value),
+                    "{name}={value}"
+                );
+            }
+        }
+        assert!(rpm_profile_macro_value_accepted(
+            "build_mtime_policy",
+            "clamp_to_buildtime"
+        ));
+        for value in ["none", "clamp_to_build_time", "Y", "1", ""] {
+            assert!(
+                !rpm_profile_macro_value_accepted("build_mtime_policy", value),
+                "build_mtime_policy={value}"
+            );
+        }
+        for value in ["otherhost", "Y", "1", ""] {
+            assert!(
+                !rpm_profile_macro_value_accepted("_buildhost", value),
+                "_buildhost={value}"
+            );
+        }
+        assert!(!rpm_profile_macro_value_accepted("optflags", "1"));
 
         // Thread flags strip at the same type and level;
         // unthreaded values pass; threaded exotics refuse.

@@ -98,16 +98,26 @@ One engine, two caller surfaces:
   Packager tags and its Disturl stamp, as stock's
   preamble does, and disables install-post processing
   as stock's generated spec does, so root brp scripts do
-  not reprocess the already-built payload; Icon and
-  Prefixes tags are not carried. The source changelog
-  is carried as stock `mkbaselibs` copies it, each entry
-  dated by the UTC date of its recorded time: a noon-UTC
-  entry time (the rpmbuild shape) round-trips exactly,
-  any other time re-stores as noon UTC on the same UTC
-  date, where stock's localtime rendering shifts the
-  date a day east of UTC. An unmodelled changelog record
-  refuses instead of dropping the entry.
-  Capability metadata, explicit
+  not reprocess the already-built payload. The source
+  changelog is carried as stock `mkbaselibs` copies it,
+  each entry dated by the UTC date of its recorded
+  time: a noon-UTC entry time (the rpmbuild shape)
+  round-trips exactly, any other time re-stores as noon
+  UTC on the same UTC date, where stock's localtime
+  rendering shifts the date a day east of UTC. An
+  unmodelled changelog record refuses instead of
+  dropping the entry. Every `Prefixes` entry carries
+  exactly where stock carries the first only and
+  silently drops the rest, a GIF/XPM icon carries
+  exactly where stock queries only the legacy ICON tag
+  (emitted as spec text) and drops the GIF/XPM tags
+  rpmbuild writes — a legacy ICON tag or two icon tags
+  at once refuse — and file capabilities carry on the
+  payload file where stock never queries FILECAPS and
+  silently drops them, a deliberate divergence from
+  that silent drop recorded here; capabilities on a
+  `%ghost` payload and a relative or otherwise
+  unmodelled prefix refuse naming the shape. Explicit
   Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
   scriptlets/triggers are not carried, and a named package
   with no library or relocated-config payload fails the

@@ -682,9 +682,20 @@ fn conf_generation(
 /// and the disturl stamp as a macro define) and disables
 /// install-post processing as stock's generated spec
 /// does, so root brp scripts do not reprocess the
-/// already-built payload. Absent optional metadata
-/// (epoch, group, url, distribution, vendor, packager,
-/// disturl) omits,
+/// already-built payload. Every `Prefixes` entry carries
+/// exactly (stock carries the first only, silently
+/// dropping the rest), a GIF/XPM icon carries exactly
+/// (stock queries only the legacy ICON tag, which it
+/// emits as spec text, and drops the GIF/XPM tags
+/// rpmbuild writes; a legacy ICON tag or two icon tags
+/// at once refuse), and file capabilities carry on the
+/// payload file (stock never queries FILECAPS, silently
+/// dropping them; capabilities on a `%ghost` payload
+/// refuse). A relative, trailing-slash, or otherwise
+/// unmodelled prefix and a non-hex icon payload refuse
+/// naming the shape. Absent optional metadata (epoch,
+/// group, url, distribution, vendor, packager, disturl)
+/// omits,
 /// absent required metadata (name, version, release,
 /// license, summary) refuses naming the tag instead of
 /// generating literal `(none)`, and an absent description
@@ -726,9 +737,25 @@ while [ $# -gt 0 ]; do
         printf '%s\n' "baselibs: path is not modelled: $p" >&2; exit 1 ;;
     esac
   done
-  mkdir -p "$work/stage" "$work/buildroot" "$topdir/RPMS/$tarch" || exit 1
+  mkdir -p "$work/stage" "$work/buildroot" "$work/sources" "$topdir/RPMS/$tarch" || exit 1
   rpm -qp --queryformat '[%{FILENAMES}|%{FILEMODES}|%{FILELINKTOS}|%{FILEFLAGS}|%{FILEUSERNAME}|%{FILEGROUPNAME}|%{FILEVERIFYFLAGS}\n]' "$src" > "$work/files" || exit 1
   rpm -qp --queryformat '[%{FILEMODES}\n]' "$src" > "$work/modes" || exit 1
+  # File capabilities join to the file records by position
+  # from their own query: stock never queries FILECAPS and
+  # silently drops them, so carrying them is a deliberate
+  # divergence from that silent drop. A capability count
+  # that does not join to the file list (a newline inside
+  # a capability value forges records) refuses; the tag
+  # is absent altogether when no file carries a
+  # capability, which joins as all-empty.
+  rpm -qp --queryformat '[%{FILECAPS}\n]' "$src" > "$work/caps" || exit 1
+  caps_expected=$(awk 'END { print NR }' "$work/caps") || exit 1
+  modes_expected=$(awk 'END { print NR }' "$work/modes") || exit 1
+  if [ "$caps_expected" -ne 0 ] && [ "$caps_expected" -ne "$modes_expected" ]; then
+    printf '%s\n' "baselibs: capability list carries $caps_expected records for $modes_expected files; refusing" >&2; exit 1
+  fi
+  paste -d'|' "$work/files" "$work/caps" > "$work/files.caps" || exit 1
+  mv "$work/files.caps" "$work/files" || exit 1
   # A pipe or newline inside a path, link target, or owner
   # breaks the record shape (extra field, fragment line, or
   # more lines than files) and selection would silently skip
@@ -739,7 +766,7 @@ while [ $# -gt 0 ]; do
   # refuse naming it.
   expected=$(awk 'END { print NR }' "$work/modes") || exit 1
   awk -F'|' -v expected="$expected" '
-    NF != 7 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ || $4 > 4294967295 || $7 > 4294967295 || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) {
+    NF != 8 || $1 !~ /^\// || $2 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ || $4 > 4294967295 || $7 > 4294967295 || $1 ~ /\/\// || $1 ~ /\/\.\// || $1 ~ /\/\.\.\// || $1 ~ /\/\.$/ || $1 ~ /\/\.\.$/ || ($1 != "/" && $1 ~ /\/$/) || $8 !~ /^[A-Za-z0-9_,=+ -]*$/ || $8 ~ /^ / || $8 ~ / $/ || ($8 != "" && $8 !~ /[=+]/) {
       print "baselibs: file record is not modelled: " $0 > "/dev/stderr"; bad = 1; exit
     }
     END {
@@ -754,7 +781,7 @@ while [ $# -gt 0 ]; do
   rpm2cpio "$src" > "$work/payload.cpio" || exit 1
   (cd "$work/stage" && cpio -idm --quiet < "$work/payload.cpio") || exit 1
   : > "$work/kept"; : > "$work/configs"
-  while IFS='|' read -r path mode link flags user group verify; do
+  while IFS='|' read -r path mode link flags user group verify caps; do
     if [ "$mode" -ge 16384 ] && [ "$mode" -lt 24576 ]; then
       continue
     fi
@@ -768,7 +795,7 @@ while [ $# -gt 0 ]; do
       *bin*-config)
         if [ $((flags & 64)) -eq 0 ]; then
           dest="/usr/lib/baselibs-$ttype/bin/${path##*/}"
-          printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$dest" >> "$work/configs"
+          printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$dest" >> "$work/configs"
           continue
         fi ;;
     esac
@@ -790,7 +817,7 @@ while [ $# -gt 0 ]; do
     # (kde-config, a ghost, a non-bin config) drops under
     # the extension filter as stock drops it.
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
-    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$path" >> "$work/kept"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$verify" "$caps" "$path" >> "$work/kept"
   done < "$work/files"
   if [ ! -s "$work/kept" ] && [ ! -s "$work/configs" ]; then
     printf '%s\n' "baselibs: no library payload in $src; refusing" >&2; exit 1
@@ -799,12 +826,12 @@ while [ $# -gt 0 ]; do
   # Two payloads landing on one generated path (relocated
   # scripts sharing a basename, as stock silently
   # overwrites) refuse naming the path.
-  dup=$(awk -F'|' '{ print $8 }' "$work/all" | sort | uniq -d | head -n 1)
+  dup=$(awk -F'|' '{ print $9 }' "$work/all" | sort | uniq -d | head -n 1)
   if [ -n "$dup" ]; then
     printf '%s\n' "baselibs: generated path collision: $dup; refusing" >&2; exit 1
   fi
   : > "$work/files.list"; : > "$work/dests"
-  while IFS='|' read -r path mode link flags user group verify dest; do
+  while IFS='|' read -r path mode link flags user group verify caps dest; do
     case "$path" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $path" >&2; exit 1 ;; esac
     case "$dest" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: path is not modelled: $dest" >&2; exit 1 ;; esac
     case "$link" in *[[:space:]]*|*'%'*|*'|'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*|*'\'*) printf '%s\n' "baselibs: link target is not modelled: $path" >&2; exit 1 ;; esac
@@ -864,10 +891,14 @@ while [ $# -gt 0 ]; do
       done
       directives="${directives}%verify(not${names}) "
     fi
+    if [ -n "$caps" ]; then directives="${directives}%caps($caps) "; fi
     perm=$(printf '%o' $((mode & 4095)))
     destfile="$work/buildroot$dest"
     mkdir -p "$(dirname "$destfile")" || exit 1
     if [ $((flags & 64)) -ne 0 ]; then
+      if [ -n "$caps" ]; then
+        printf '%s\n' "baselibs: capabilities on ghost payload: $path; refusing" >&2; exit 1
+      fi
       if [ -n "$link" ]; then ln -s -- "$link" "$destfile" || exit 1; else : > "$destfile"; chmod "$perm" "$destfile" || exit 1; fi
     else
       cp -a "$work/stage$path" "$destfile" || exit 1
@@ -898,6 +929,69 @@ while [ $# -gt 0 ]; do
   distribution=$(q DISTRIBUTION) || exit 1; vendor=$(q VENDOR) || exit 1
   packager=$(q PACKAGER) || exit 1; disturl=$(q DISTURL) || exit 1
   q DESCRIPTION > "$work/description" || exit 1
+  # Every Prefixes entry carries exactly: stock carries
+  # the first only and silently drops the rest, so a
+  # relocatable source with several prefixes would lose
+  # relocatability shapes without a word. A prefix that
+  # is not an absolute, canonical, spec-safe path (a
+  # space would split into two prefixes in the generated
+  # spec, a trailing slash rpmbuild rejects) refuses
+  # naming it.
+  rpm -qp --queryformat '[%{PREFIXES}\n]' "$src" > "$work/prefixes" || exit 1
+  prefixes=
+  while IFS= read -r prefix; do
+    case "$prefix" in
+      /*) ;;
+      *) printf '%s\n' "baselibs: prefix is not modelled: $prefix" >&2; exit 1 ;;
+    esac
+    case "$prefix" in
+      /) ;;
+      */|*//*|*/./*|*/../*|*/.|*/..|*[!A-Za-z0-9/._+~%:-]*)
+        printf '%s\n' "baselibs: prefix is not modelled: $prefix" >&2; exit 1 ;;
+    esac
+    prefixes="$prefixes $prefix"
+  done < "$work/prefixes"
+  prefixes=${prefixes# }
+  # A GIF/XPM icon carries exactly: rpmbuild writes the
+  # icon bytes to the GIF or XPM tag and the query renders
+  # them hex, so decode back to the icon file the
+  # generated spec names. Stock queries only the legacy
+  # ICON tag and emits its binary value as spec text,
+  # dropping the GIF/XPM icon silently; a legacy ICON tag
+  # and two icon tags at once are unmodelled shapes and
+  # refuse naming them.
+  icon_gif=$(q GIF) || exit 1; icon_xpm=$(q XPM) || exit 1; icon_legacy=$(q ICON) || exit 1
+  if [ "$icon_legacy" != "(none)" ]; then
+    printf '%s\n' "baselibs: legacy ICON tag is not modelled; refusing" >&2; exit 1
+  fi
+  icon_hex=; icon_ext=
+  if [ "$icon_gif" != "(none)" ]; then icon_hex=$icon_gif; icon_ext=gif; fi
+  if [ "$icon_xpm" != "(none)" ]; then
+    if [ -n "$icon_ext" ]; then
+      printf '%s\n' "baselibs: multiple icon tags are not modelled; refusing" >&2; exit 1
+    fi
+    icon_hex=$icon_xpm; icon_ext=xpm
+  fi
+  if [ -n "$icon_ext" ]; then
+    case "$icon_hex" in
+      ''|*[!0-9a-fA-F]*)
+        printf '%s\n' "baselibs: icon is not modelled; refusing" >&2; exit 1 ;;
+    esac
+    if [ $(( ${#icon_hex} % 2 )) -ne 0 ] || [ "${#icon_hex}" -gt 1048576 ]; then
+      printf '%s\n' "baselibs: icon is not modelled; refusing" >&2; exit 1
+    fi
+    : > "$work/sources/baselibs-icon.$icon_ext" || exit 1
+    rest=$icon_hex
+    while [ -n "$rest" ]; do
+      pair=$(printf '%.2s' "$rest") || exit 1
+      rest=${rest#??}
+      printf "\\$(printf '%03o' "0x$pair")" >> "$work/sources/baselibs-icon.$icon_ext" || exit 1
+    done
+    icon_size=$(wc -c < "$work/sources/baselibs-icon.$icon_ext") || exit 1
+    if [ "$icon_size" -ne $(( ${#icon_hex} / 2 )) ]; then
+      printf '%s\n' "baselibs: icon is not modelled; refusing" >&2; exit 1
+    fi
+  fi
   # Single-line tags are interpolated into the generated
   # spec; a newline in one would inject spec lines, and an
   # absent required tag (rpm renders it "(none)") would
@@ -995,6 +1089,7 @@ while [ $# -gt 0 ]; do
   vendor=$(esc "$vendor") || exit 1
   packager=$(esc "$packager") || exit 1
   disturl=$(esc "$disturl") || exit 1
+  prefixes=$(esc "$prefixes") || exit 1
   {
     printf '%s\n' "Name: $srcname"
     printf '%s\n' "Version: $srcversion"
@@ -1017,6 +1112,8 @@ while [ $# -gt 0 ]; do
     if [ -n "$group" ] && [ "$group" != "(none)" ]; then printf '%s\n' "Group: $group"; fi
     if [ -n "$packager" ] && [ "$packager" != "(none)" ]; then printf '%s\n' "Packager: $packager"; fi
     if [ -n "$url" ] && [ "$url" != "(none)" ]; then printf '%s\n' "URL: $url"; fi
+    if [ -n "$icon_ext" ]; then printf '%s\n' "Icon: baselibs-icon.$icon_ext"; fi
+    if [ -n "$prefixes" ]; then printf '%s\n' "Prefixes: $prefixes"; fi
     if [ -n "$epoch" ]; then printf '%s\n' "Provides: $gen = $epoch:$version-$release"; else printf '%s\n' "Provides: $gen = $version-$release"; fi
     case "$name" in *-devel)
       if [ -n "$epoch" ]; then printf '%s\n' "Requires: $name = $epoch:$version-$release"; else printf '%s\n' "Requires: $name = $version-$release"; fi ;;
@@ -1030,7 +1127,7 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "%files -n $gen -f $work/files.list"
     cat "$work/changelog.spec"
   } > "$work/gen.spec"
-  rpmbuild -bb --target "$tarch" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" "$work/gen.spec" || exit 1
+  rpmbuild -bb --target "$tarch" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" --define "_sourcedir $work/sources" "$work/gen.spec" || exit 1
   rm -rf "$work"; trap - EXIT
 done
 "#;
@@ -2774,6 +2871,11 @@ mod tests {
              *filesystem*) printf '%s\\n' /usr /lib /lib64 /usr/lib /usr/lib64 /usr/lib/pkgconfig /usr/lib64/pkgconfig /opt ;;\n\
              *FILENAMES*) cat \"$STUB_FILES\" ;;\n\
              *FILEMODES*) cat \"$STUB_MODES\" ;;\n\
+             *FILECAPS*) printf %s \"$STUB_FILECAPS\" ;;\n\
+             *PREFIXES*) printf %s \"$STUB_PREFIXES\" ;;\n\
+             *'%{GIF}'*) printf %s \"$STUB_GIF\" ;;\n\
+             *'%{XPM}'*) printf %s \"$STUB_XPM\" ;;\n\
+             *'%{ICON}'*) printf %s \"$STUB_ICON\" ;;\n\
              *'%{NAME}'*) printf %s \"$STUB_NAME\" ;;\n\
              *'%{VERSION}'*) printf %s \"$STUB_VERSION\" ;;\n\
              *'%{RELEASE}'*) printf %s \"$STUB_RELEASE\" ;;\n\
@@ -2857,7 +2959,12 @@ mod tests {
             .env("STUB_DISTURL", "(none)")
             .env("STUB_DESCRIPTION", "demo")
             .env("STUB_CHANGELOG", "")
-            .env("STUB_CHANGELOG_TIMES", "");
+            .env("STUB_CHANGELOG_TIMES", "")
+            .env("STUB_FILECAPS", "\n".repeat(modes.lines().count()))
+            .env("STUB_PREFIXES", "")
+            .env("STUB_GIF", "(none)")
+            .env("STUB_XPM", "(none)")
+            .env("STUB_ICON", "(none)");
         for (name, value) in tags {
             command.env(name, value);
         }
@@ -3561,6 +3668,266 @@ mod tests {
                 "flags {flags} verify {verify}: {stderr}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_carries_prefixes_icon_and_caps() {
+        // Per-shape judgement for the metadata stock
+        // mkbaselibs drops or mangles: every Prefixes entry
+        // carries exactly (stock carries the first only and
+        // silently drops the rest), a GIF/XPM icon carries
+        // exactly (stock queries only the legacy ICON tag,
+        // which it emits as spec text, and drops the GIF/XPM
+        // tags rpmbuild actually writes), and file
+        // capabilities carry on the payload file (stock
+        // never queries FILECAPS, silently dropping them --
+        // a deliberate divergence from that silent drop).
+        let regular = "/usr/lib/demo/libdemo.so.1.0|33188||0|root|root|4294967295\n";
+        let (ok, stderr, spec, files_list) = generation_stub_target(
+            regular,
+            "33188\n",
+            &[
+                ("STUB_PREFIXES", "/usr\n/opt/demo\n"),
+                ("STUB_GIF", "474946383961"),
+                ("STUB_FILECAPS", "cap_net_bind_service=ep\n"),
+            ],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        for want in ["Prefixes: /usr /opt/demo\n", "Icon: baselibs-icon.gif\n"] {
+            assert!(spec.contains(want), "missing {want:?}: {spec}");
+        }
+        let files_list = files_list.expect("files list captured");
+        assert!(
+            files_list.contains(
+                "%caps(cap_net_bind_service=ep) %attr(644,root,root) \
+                 /usr/lib/demo/libdemo.so.1.0"
+            ),
+            "{files_list}"
+        );
+        // The sibling shapes carry the same way: an XPM
+        // icon, the root prefix, a percent in a prefix
+        // (escaped for macro expansion), and capabilities
+        // on a relocated *-config script.
+        let (ok, stderr, spec, files_list) = generation_stub_target(
+            "/usr/bin/demo-config|33261||0|root|root|4294967295\n",
+            "33261\n",
+            &[
+                ("STUB_PREFIXES", "/\n/opt/100%demo\n"),
+                ("STUB_XPM", "2f2a2058504d202a2f"),
+                ("STUB_FILECAPS", "cap_chown=p\n"),
+            ],
+            "topdir",
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        );
+        assert!(ok, "{stderr}");
+        let spec = spec.expect("generated spec captured");
+        for want in ["Prefixes: / /opt/100%%demo\n", "Icon: baselibs-icon.xpm\n"] {
+            assert!(spec.contains(want), "missing {want:?}: {spec}");
+        }
+        let files_list = files_list.expect("files list captured");
+        assert!(
+            files_list.contains(
+                "%caps(cap_chown=p) %attr(755,root,root) \
+                 /usr/lib/baselibs-32bit/bin/demo-config"
+            ),
+            "{files_list}"
+        );
+        // Unmodelled shapes refuse naming the shape instead
+        // of dropping or mangling it: the legacy ICON tag
+        // stock emits as spec text, two icon tags at once,
+        // a non-hex or odd-length icon payload, a relative,
+        // trailing-slash, or space-carrying prefix (a space
+        // would split into two prefixes in the spec), a
+        // capability record carrying spec syntax, a
+        // capability count that does not join to the file
+        // list, and capabilities on a %ghost payload.
+        let ghost = "/usr/lib/libdemo.so.1|41471|libdemo.so.1.0|64|root|root|4294967256\n";
+        for (files, modes, tags, want) in [
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_ICON", "474946")],
+                "legacy ICON tag is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_GIF", "474946"), ("STUB_XPM", "2f2a")],
+                "multiple icon tags are not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_GIF", "474")],
+                "icon is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_XPM", "not-hex!")],
+                "icon is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_PREFIXES", "relative\n")],
+                "prefix is not modelled: relative",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_PREFIXES", "/usr/\n")],
+                "prefix is not modelled: /usr/",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_PREFIXES", "/opt/demo extra\n")],
+                "prefix is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_PREFIXES", "/a//b\n")],
+                "prefix is not modelled: /a//b",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILECAPS", "cap_x=ep) %post\n")],
+                "file record is not modelled",
+            ),
+            (
+                regular,
+                "33188\n",
+                vec![("STUB_FILECAPS", "cap_chown=p\ncap_sys_admin=p\n")],
+                "capability list carries 2 records for 1 files",
+            ),
+            (
+                ghost,
+                "41471\n",
+                vec![("STUB_FILECAPS", "cap_net_bind_service=ep\n")],
+                "capabilities on ghost payload: /usr/lib/libdemo.so.1",
+            ),
+        ] {
+            let (ok, stderr, _spec) = generation_stub(files, modes, &tags);
+            assert!(!ok, "{tags:?}: accepted");
+            assert!(stderr.contains(want), "{tags:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn generation_script_prefixes_icon_caps_end_to_end() {
+        // End to end where the root tools exist: a source
+        // package carrying two prefixes, a GIF icon, and a
+        // capability-carrying library generates a package
+        // carrying all three exactly.
+        for tool in ["rpmbuild", "rpm", "rpm2cpio", "cpio"] {
+            if std::process::Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                return;
+            }
+        }
+        let (dir, _summary) = fixture(SPEC, None);
+        let topdir = dir.path().join("topdir");
+        for sub in ["SPECS", "RPMS", "BUILD", "BUILDROOT", "SOURCES", "SRPMS"] {
+            std::fs::create_dir_all(topdir.join(sub)).unwrap();
+        }
+        let gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\
+                           \xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\
+                           \x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        std::fs::write(topdir.join("SOURCES/demo.gif"), gif).unwrap();
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\n\
+                    License: MIT\nBuildArch: x86_64\n\
+                    Prefixes: /usr /opt/demo\nIcon: demo.gif\n\n\
+                    %description\ndemo\n\n%install\n\
+                    mkdir -p %{buildroot}/usr/lib/demo\n\
+                    echo payload > %{buildroot}/usr/lib/demo/libdemo.so.1.0\n\n\
+                    %files\n\
+                    %caps(cap_net_bind_service=+ep) \
+                    /usr/lib/demo/libdemo.so.1.0\n";
+        std::fs::write(topdir.join("SPECS/demo.spec"), spec).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        run(&[
+            "rpmbuild",
+            "-bb",
+            "--target",
+            "x86_64",
+            "--define",
+            &format!("_topdir {}", topdir.display()),
+            topdir.join("SPECS/demo.spec").to_str().unwrap(),
+        ]);
+        let source = topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm");
+        run(&[
+            "/bin/sh",
+            "-c",
+            BASELIBS_GENERATION_SCRIPT,
+            "buildcrab-baselibs",
+            topdir.to_str().unwrap(),
+            source.to_str().unwrap(),
+            "demo-32bit",
+            "x86_64",
+            "32bit",
+        ]);
+        let generated = topdir.join("RPMS/x86_64/demo-32bit-1-1.x86_64.rpm");
+        assert!(generated.is_file(), "generated rpm built");
+        let prefixes = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "[%{PREFIXES}\n]",
+            generated.to_str().unwrap(),
+        ]);
+        assert_eq!(prefixes, "/usr\n/opt/demo\n");
+        let source_gif = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "%{GIF}",
+            source.to_str().unwrap(),
+        ]);
+        let generated_gif = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "%{GIF}",
+            generated.to_str().unwrap(),
+        ]);
+        assert_ne!(source_gif.trim(), "(none)");
+        assert_eq!(generated_gif, source_gif);
+        let caps = run(&[
+            "rpm",
+            "-qp",
+            "--queryformat",
+            "[%{FILENAMES}|%{FILECAPS}\n]",
+            generated.to_str().unwrap(),
+        ]);
+        assert!(
+            caps.contains("/usr/lib/demo/libdemo.so.1.0|cap_net_bind_service=ep"),
+            "{caps}"
+        );
     }
 
     #[test]

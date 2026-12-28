@@ -374,8 +374,10 @@ tree, and the diff base in the `1.0` form, where created
 files and truncations to empty are ordinary hunks and an
 identical file emits none — and its changelog is patched
 to the final version like an overlay changelog: a version
-mismatch gains the stock fake entry, dated from
-`SOURCE_DATE_EPOCH` when the request carries one. A
+mismatch gains the stock fake entry, dated at the
+changelog latest-entry epoch the profile derives (a
+declared `SOURCE_DATE_EPOCH` disagreeing with it
+refuses). A
 Debian-format `.changes` beside the recipe generates
 `debian/changelog` when no overlay or extra file carries
 one, the file chosen among several beside the recipe by

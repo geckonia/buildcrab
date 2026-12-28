@@ -88,7 +88,13 @@
 //! `build.script`, a `debian.control` /
 //! `debian.changelog` overlay, a `debian.obscpio` overlay,
 //! a `build.origtar` export, and baselibs generation refuse
-//! in that mode, as sbuild honours none of them.
+//! in that mode, as sbuild honours none of them. The
+//! reproducible profile arms on every engine-root build:
+//! the epoch derives in the root from the final
+//! `debian/changelog` latest entry across every form, a
+//! declared epoch disagreeing with it refuses, and the
+//! `.buildinfo` `Build-Date` pins to the epoch with the
+//! `.changes` checksums recomputed.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -3514,6 +3520,7 @@ fn transform_step(
     build_dir: &Path,
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = r#"set -euo pipefail
+umask 0022
 fail() { echo "debtransform: $1" >&2; exit 1; }
 src=$1; build=$2; manifest=$3
 get() { awk -F '\t' -v k="$1" '$1 == k { print $2; exit }' "$manifest"; }
@@ -3701,11 +3708,22 @@ if [ ! -e "$staging/debian/changelog" ] && [ -f "$origroot/debian/changelog" ] \
 fi
 [ -f "$staging/debian/changelog" ] && [ ! -L "$staging/debian/changelog" ] \
   || fail "no debian/changelog from overlay, generated .changes, or $tarfile"
-if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
-  date=$(date -u -d "@$SOURCE_DATE_EPOCH" -R)
-else
-  date=$(date -R)
+# The epoch derives from the assembled changelog latest
+# entry, as on the build step: a declared epoch
+# disagreeing with it refuses, and the fake entry below
+# dates at the epoch, never wall time.
+epoch=$(dpkg-parsechangelog -l "$staging/debian/changelog" -S Timestamp) \
+  || fail "cannot parse debian/changelog latest entry timestamp"
+case $epoch in ''|*[!0-9]*|0*)
+  fail "debian/changelog latest entry timestamp is not a plausible epoch" ;;
+esac
+[ ${#epoch} -le 10 ] && [ "$epoch" -le 4102444800 ] \
+  || fail "debian/changelog latest entry timestamp is not a plausible epoch"
+if [ -n "${SOURCE_DATE_EPOCH:-}" ] && [ "$SOURCE_DATE_EPOCH" != "$epoch" ]; then
+  fail "declared SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH disagrees with debian/changelog epoch $epoch; refusing"
 fi
+SOURCE_DATE_EPOCH=$epoch; export SOURCE_DATE_EPOCH
+date=$(date -u -d "@$SOURCE_DATE_EPOCH" -R)
 awk -v source="$source" -v version="$version" -v date="$date" '
   !done && $0 ~ /^[ \t]*$/ { print; next }
   !done {
@@ -3934,10 +3952,7 @@ if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
             ],
         )?,
     );
-    let env = reproducible_step_env(request)?;
-    if !env.is_empty() {
-        step = step.with_env(env);
-    }
+    step = step.with_env(reproducible_step_env(request)?);
     let _ = transform;
     Ok(step)
 }
@@ -4572,7 +4587,7 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
 /// as positional parameters, tar/delta/output triples with
 /// an empty delta for the gzip form, never interpolated.
 fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
+    const SCRIPT: &str = "set -eu; umask 0022; \
         fail() { echo \"build.origtar export: $1\" >&2; exit 1; }; \
         test -d build.origtar || fail 'no build.origtar directory'; \
         test ! -L build.origtar || fail 'build.origtar is a symlink'; \
@@ -4700,7 +4715,7 @@ fn obscpio_step(
     entries: &[ObscpioEntry],
     extracted: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
+    const SCRIPT: &str = "set -eu; umask 0022; \
         fail() { echo \"debian.obscpio overlay: $1\" >&2; exit 1; }; \
         archive=$1; shift; \
         test -f \"$archive\" || fail 'staged archive is not a regular file'; \
@@ -4842,24 +4857,160 @@ fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
 }
 
 /// The deb reproducible profile environment for the build
-/// steps, when an epoch is declared: canonical build
-/// environment, dpkg-buildflags reproducible area asserted
-/// on, dpkg-deb threads pinned. Without a declared epoch
-/// the map is empty and no profile is invented; that shape
-/// carries no reproducibility claim. Provider-owns-root
-/// mode refuses a declared epoch outright, since sbuild
-/// derives its own and would drop this one.
+/// steps: canonical build environment, dpkg-buildflags
+/// reproducible area asserted on, dpkg-deb threads pinned.
+/// A declared epoch travels as `SOURCE_DATE_EPOCH`; without
+/// one the map carries every profile value but the epoch,
+/// which the step derives from the final `debian/changelog`
+/// latest entry in the root (`EPOCH_DERIVE_SCRIPT`) before
+/// building. A deb source always carries that changelog --
+/// control tree, `debian.changelog` overlay, generated
+/// `.changes`, or inside the `.dsc` tarballs, diff, bundle,
+/// obscpio overlay, or transform archive -- and only in
+/// the root is the final form readable by dpkg's own
+/// parser across every form, so no deb build runs
+/// epoch-less and none invents an epoch host-side.
+/// Provider-owns-root mode refuses a declared epoch
+/// outright, since sbuild derives its own and would drop
+/// this one; the profile map never reaches that plan.
 fn reproducible_step_env(
     request: &BuildRequest,
 ) -> Result<BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(buildcrab_core::reproducible::deb_profile_environment(epoch)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?
-            .into_iter()
-            .map(|(key, value)| (key, value.into()))
-            .collect()),
-        None => Ok(BTreeMap::new()),
-    }
+    let env = match request.source_date_epoch() {
+        Some(epoch) => buildcrab_core::reproducible::deb_profile_environment(epoch)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        None => buildcrab_core::reproducible::deb_changelog_profile_environment(),
+    };
+    Ok(env
+        .into_iter()
+        .map(|(key, value)| (key, value.into()))
+        .collect())
+}
+
+/// Shell fragment deriving `SOURCE_DATE_EPOCH` from a
+/// changelog's latest entry with dpkg's own parser, for
+/// steps whose final changelog sits in the root. The
+/// caller defines `fail` and passes the changelog path as
+/// the function's one argument. A missing, symlinked, or
+/// unparsable changelog, an implausible timestamp, and a
+/// declared epoch disagreeing with the changelog all fail
+/// closed naming the construct: present epoch inputs that
+/// disagree refuse, never pick a winner.
+const EPOCH_DERIVE_SCRIPT: &str = "buildcrab_derive_epoch() { \
+    command -v dpkg-parsechangelog >/dev/null 2>&1 \
+    || fail 'dpkg-parsechangelog is not installed in the build root'; \
+    test -f \"$1\" && test ! -L \"$1\" \
+    || fail 'debian/changelog is not a regular file; cannot derive SOURCE_DATE_EPOCH'; \
+    buildcrab_epoch=$(dpkg-parsechangelog -l \"$1\" -S Timestamp) \
+    || fail 'cannot parse debian/changelog latest entry timestamp'; \
+    case $buildcrab_epoch in ''|*[!0-9]*|0*) \
+    fail 'debian/changelog latest entry timestamp is not a plausible epoch' ;; esac; \
+    test ${#buildcrab_epoch} -le 10 && test \"$buildcrab_epoch\" -le 4102444800 \
+    || fail 'debian/changelog latest entry timestamp is not a plausible epoch'; \
+    if [ -n \"${SOURCE_DATE_EPOCH:-}\" ] && [ \"$SOURCE_DATE_EPOCH\" != \"$buildcrab_epoch\" ]; then \
+    fail \"declared SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH disagrees with debian/changelog epoch $buildcrab_epoch; refusing\"; fi; \
+    SOURCE_DATE_EPOCH=$buildcrab_epoch; export SOURCE_DATE_EPOCH; }; ";
+
+/// Shell fragment pinning the `.buildinfo` `Build-Date` to
+/// the derived epoch and recomputing the `.changes`
+/// checksum rows naming it. dpkg-genbuildinfo stamps
+/// wall-clock `Build-Date` regardless of
+/// `SOURCE_DATE_EPOCH`, so without the pin the bookkeeping
+/// artifacts differ on every rerun while the `.deb` is
+/// byte-identical; generated metadata timestamps equal
+/// the epoch under the profile. The caller defines `fail`,
+/// exports the epoch, and runs in the source root, so the
+/// artifacts sit in `..`. Exactly one `.buildinfo` and one
+/// `.changes`, one RFC 2822 `Build-Date` line, and one
+/// checksum row naming the buildinfo in every present
+/// modelled checksum field (sha256 and md5 required, sha1
+/// optional but complete when present) are the modelled
+/// shape; anything else fails closed naming it instead of
+/// rewriting bookkeeping it cannot judge.
+const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
+    buildinfo=; changes=; \
+    for f in ../*.buildinfo; do [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+    test -z \"$buildinfo\" || fail 'more than one .buildinfo beside the source root'; \
+    buildinfo=$f; done; \
+    for f in ../*.changes; do [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; \
+    test -z \"$changes\" || fail 'more than one .changes beside the source root'; \
+    changes=$f; done; \
+    if [ \"$1\" = required ]; then \
+    test -n \"$buildinfo\" || fail 'no .buildinfo beside the source root to pin Build-Date on'; \
+    test -n \"$changes\" || fail 'no .changes beside the source root to recompute checksums in'; \
+    elif [ -z \"$buildinfo\" ] && [ -z \"$changes\" ]; then return 0; \
+    elif [ -z \"$buildinfo\" ] || [ -z \"$changes\" ]; then \
+    fail 'only one of .buildinfo and .changes beside the source root; cannot pin Build-Date'; fi; \
+    case $(head -n 1 \"$buildinfo\") in '-----BEGIN PGP '*) \
+    fail '.buildinfo is signed; pinning Build-Date would invalidate the signature' ;; esac; \
+    case $(head -n 1 \"$changes\") in '-----BEGIN PGP '*) \
+    fail '.changes is signed; recomputing checksums would invalidate the signature' ;; esac; \
+    date=$(LC_ALL=C date -u -d \"@$SOURCE_DATE_EPOCH\" '+%a, %d %b %Y %H:%M:%S +0000') \
+    || fail 'cannot render the changelog epoch as a Build-Date'; \
+    tmp=../.buildcrab-buildinfo.tmp; \
+    test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
+    awk -v date=\"$date\" ' \
+    /^Build-Date: / { count++; \
+    if ($0 !~ /^Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9][0-9] (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [+-][0-9][0-9][0-9][0-9]$/) exit 1; \
+    print \"Build-Date: \" date; next } \
+    { print } \
+    END { if (count != 1) exit 1 }' \"$buildinfo\" > \"$tmp\" \
+    || { rm -f \"$tmp\"; fail '.buildinfo does not carry exactly one RFC 2822 Build-Date line'; }; \
+    chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .buildinfo mode'; }; \
+    mv \"$tmp\" \"$buildinfo\" || fail 'cannot replace .buildinfo with the pinned copy'; \
+    name=${buildinfo##*/}; size=$(stat -c %s \"$buildinfo\"); \
+    md5=$(md5sum \"$buildinfo\" | awk '{ print $1 }'); \
+    sha1=$(sha1sum \"$buildinfo\" | awk '{ print $1 }'); \
+    sha256=$(sha256sum \"$buildinfo\" | awk '{ print $1 }'); \
+    tmp=../.buildcrab-changes.tmp; \
+    test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
+    awk -v name=\"$name\" -v size=\"$size\" -v md5=\"$md5\" -v sha1=\"$sha1\" -v sha256=\"$sha256\" ' \
+    /^[^ \t]/ { field = $0; sub(/:.*/, \"\", field); present[field]++ } \
+    /^[ \t]/ && field ~ /^Checksums-/ && field != \"Checksums-Sha1\" && field != \"Checksums-Sha256\" && $NF == name { exit 1 } \
+    /^[ \t]/ && (field == \"Checksums-Sha1\" || field == \"Checksums-Sha256\" || field == \"Files\") && $NF == name { \
+    if (NF < 3 || $1 !~ /^[0-9a-f]+$/ || $2 !~ /^[0-9]+$/) exit 1; \
+    digest = field == \"Files\" ? md5 : field == \"Checksums-Sha1\" ? sha1 : sha256; \
+    if (length($1) != length(digest)) exit 1; \
+    seen[field]++; $1 = digest; $2 = size; print \" \" $0; next } \
+    { print } \
+    END { if (present[\"Checksums-Sha256\"] != 1 || present[\"Files\"] != 1 \
+    || present[\"Checksums-Sha1\"] > 1) exit 1; \
+    if (seen[\"Checksums-Sha256\"] != 1 || seen[\"Files\"] != 1) exit 1; \
+    if (present[\"Checksums-Sha1\"] == 1 && seen[\"Checksums-Sha1\"] != 1) exit 1 }' \
+    \"$changes\" > \"$tmp\" \
+    || { rm -f \"$tmp\"; fail '.changes checksum rows naming the .buildinfo are not the modelled shape'; }; \
+    chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .changes mode'; }; \
+    mv \"$tmp\" \"$changes\" || fail 'cannot replace .changes with the recomputed copy'; }; ";
+
+/// The Build-Date pin step after the build step: derive
+/// the epoch from the same final changelog and pin the
+/// bookkeeping artifacts beside the source root to it
+/// (`BUILD_DATE_PIN_SCRIPT`). Required after
+/// dpkg-buildpackage, which always writes the pair;
+/// optional after a `build.script`, which may write
+/// neither, but never exactly one of them.
+fn build_date_pin_step(
+    request: &BuildRequest,
+    source_dir: &Path,
+    required: bool,
+) -> Result<Step, BackendError> {
+    let script = format!(
+        "set -eu; umask 0022; \
+         fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
+         {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
+         buildcrab_derive_epoch debian/changelog; \
+         buildcrab_pin_build_date {}",
+        if required { "required" } else { "optional" }
+    );
+    Ok(Step::build(
+        "deb-build-date-pin",
+        BuildCommand::new(
+            "/bin/sh",
+            vec!["-c".into(), script, "deb-build-date-pin".into()],
+        )?,
+    )
+    .with_workdir(workdir(source_dir)?)
+    .with_env(reproducible_step_env(request)?))
 }
 
 /// The build-script step for the `.dsc` form: source the
@@ -4873,13 +5024,23 @@ fn reproducible_step_env(
 /// steps.
 fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, BackendError> {
     let script_path = staged_recipe_dir(request).join("build.script");
+    // The canonical umask and the changelog epoch reach the
+    // sourced script like the dpkg-buildpackage step; the
+    // script's own exit status stays the step's.
+    let script = format!(
+        "umask 0022; \
+         fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
+         {EPOCH_DERIVE_SCRIPT}\
+         buildcrab_derive_epoch debian/changelog; \
+         buildcrab_script=$1; shift; source \"$buildcrab_script\""
+    );
     let mut step = Step::build(
         "build-script",
         BuildCommand::new_typed(
             "/bin/bash",
             vec![
                 StepText::literal("-c"),
-                StepText::literal("buildcrab_script=$1; shift; source \"$buildcrab_script\""),
+                StepText::literal(script),
                 StepText::literal("build-script"),
                 StepText::root_path(workdir(&script_path)?),
             ],
@@ -4897,9 +5058,7 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, B
     if !options.is_empty() {
         env.insert("DEB_BUILD_OPTIONS".into(), options.join(" ").into());
     }
-    if !env.is_empty() {
-        step = step.with_env(env);
-    }
+    step = step.with_env(env);
     Ok(step)
 }
 
@@ -4915,7 +5074,7 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, B
 /// user, no login shell: stock enters one via `su -c ... -
 /// user`, sourcing the profile the executor already set up.
 fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
+    const SCRIPT: &str = "set -eu; umask 0022; \
         fail() { echo \"deb-release-stamp: $1\" >&2; exit 1; }; \
         test ! -L debian || fail \"debian is a symlink\"; \
         test -f debian/changelog || fail \"no debian/changelog to stamp\"; \
@@ -4970,9 +5129,41 @@ fn baselibs_step(
     request: &BuildRequest,
     pairs: &[BaselibsPair],
     artifact_dir: &Path,
+    changelog_dir: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        fail() { echo \"baselibs-deb generation: $1\" >&2; exit 1; }; \
+    // The changelog path travels first: the repackaged
+    // `.deb` stamps from the same derived epoch and
+    // canonical umask as the build step.
+    let script = format!(
+        "set -eu; umask 0022; \
+         fail() {{ echo \"baselibs-deb generation: $1\" >&2; exit 1; }}; \
+         {EPOCH_DERIVE_SCRIPT}\
+         buildcrab_derive_epoch \"$1\"; shift; {BASELIBS_SCRIPT}"
+    );
+    let changelog = changelog_dir.join("debian/changelog");
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(script),
+        StepText::literal("deb-baselibs"),
+        StepText::root_path(workdir(&changelog)?),
+    ];
+    for pair in pairs {
+        args.push(StepText::literal(pair.package.clone()));
+        args.push(StepText::literal(pair.arch.clone()));
+        args.push(StepText::literal(pair.targetarch.clone()));
+        args.push(StepText::literal(pair.targettype.clone()));
+    }
+    let mut step = Step::build("deb-baselibs", BuildCommand::new_typed("/bin/sh", args)?)
+        .with_env(reproducible_step_env(request)?);
+    if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
+        step = step.with_workdir(workdir(artifact_dir)?);
+    }
+    Ok(step)
+}
+
+/// The baselibs generation body, after the epoch
+/// derivation `baselibs_step` prepends.
+const BASELIBS_SCRIPT: &str = "
         command -v dpkg-deb >/dev/null 2>&1 \
         || fail 'dpkg-deb is not installed in the build root'; \
         while [ $# -ge 4 ]; do \
@@ -5024,23 +5215,6 @@ fn baselibs_step(
         rm -rf \"$tmp\"; \
         test -f \"$output\" || fail \"$output was not generated\"; \
         done";
-    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-baselibs".into()];
-    for pair in pairs {
-        args.push(pair.package.clone());
-        args.push(pair.arch.clone());
-        args.push(pair.targetarch.clone());
-        args.push(pair.targettype.clone());
-    }
-    let mut step = Step::build("deb-baselibs", BuildCommand::new("/bin/sh", args)?);
-    let env = reproducible_step_env(request)?;
-    if !env.is_empty() {
-        step = step.with_env(env);
-    }
-    if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
-        step = step.with_workdir(workdir(artifact_dir)?);
-    }
-    Ok(step)
-}
 
 /// The post-build lintian step, as stock build-recipe-dsc
 /// runs it: after a successful build, `lintian -i` over the
@@ -5739,18 +5913,28 @@ impl RecipeBackend for DebBackend {
             args.push(format!("--jobs={jobs}"));
         }
         let buildpackage = |source_dir: &Path| -> Result<Step, BackendError> {
-            let mut step = Step::build(
-                "dpkg-buildpackage",
-                BuildCommand::new("dpkg-buildpackage", args.clone())?,
-            )
-            .with_workdir(workdir(source_dir)?);
+            // The profile step: canonical umask (process
+            // state the environment map cannot carry, and
+            // the regenerated source tarball member modes
+            // follow it), the epoch derived from the final
+            // changelog, then dpkg-buildpackage. The
+            // Build-Date pin follows as its own step.
+            let script = format!(
+                "set -eu; umask 0022; \
+                 fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
+                 {EPOCH_DERIVE_SCRIPT}\
+                 buildcrab_derive_epoch debian/changelog; \
+                 exec dpkg-buildpackage \"$@\""
+            );
+            let mut argv = vec!["-c".to_owned(), script, "deb-buildpackage".to_owned()];
+            argv.extend(args.clone());
+            let mut step = Step::build("dpkg-buildpackage", BuildCommand::new("/bin/sh", argv)?)
+                .with_workdir(workdir(source_dir)?);
             let mut env = reproducible_step_env(request)?;
             if request.checks() == Some(false) {
                 env.insert("DEB_BUILD_OPTIONS".into(), "nocheck".into());
             }
-            if !env.is_empty() {
-                step = step.with_env(env);
-            }
+            step = step.with_env(env);
             Ok(step)
         };
         let spec = |dir: &Path, kind: &str, glob: &str| {
@@ -5767,7 +5951,7 @@ impl RecipeBackend for DebBackend {
         // dpkg-buildpackage writes artifacts to the parent of
         // the source root it runs in.
         let mut config_files: Vec<ConfigFile> = Vec::new();
-        let (mut build_steps, artifact_dir, mut directories) = match form {
+        let (mut build_steps, artifact_dir, mut directories, changelog_dir) = match form {
             RecipeForm::Control => {
                 let source_dir = staged_control_dir(request)?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
@@ -5779,7 +5963,9 @@ impl RecipeBackend for DebBackend {
                     steps.push(overlay_step(&overlays, &source_dir)?);
                 }
                 steps.push(buildpackage(&source_dir)?);
-                (steps, artifact_dir, Vec::new())
+                steps.push(build_date_pin_step(request, &source_dir, true)?);
+                let changelog_dir = source_dir.clone();
+                (steps, artifact_dir, Vec::new(), changelog_dir)
             }
             RecipeForm::Dsc => {
                 // dpkg-source extracts the staged .dsc (tarball
@@ -5856,11 +6042,18 @@ impl RecipeBackend for DebBackend {
                         .unwrap_or_default();
                     staged_recipe_dir(request).join(recipe_name)
                 };
+                // Extraction modes feed the regenerated
+                // source tarball, so the canonical umask
+                // pins here as on the build step.
                 let extract = Step::build(
                     "dpkg-source",
                     BuildCommand::new_typed(
-                        "dpkg-source",
+                        "/bin/sh",
                         vec![
+                            StepText::literal("-c"),
+                            StepText::literal("umask 0022; exec \"$@\""),
+                            StepText::literal("deb-extract"),
+                            StepText::literal("dpkg-source"),
                             StepText::literal("--extract"),
                             StepText::root_path(workdir(&dsc_path)?),
                             StepText::root_path(workdir(&extracted)?),
@@ -5886,8 +6079,10 @@ impl RecipeBackend for DebBackend {
                     // extracted tree instead of running
                     // dpkg-buildpackage.
                     steps.push(build_script_step(request, &extracted)?);
+                    steps.push(build_date_pin_step(request, &extracted, false)?);
                 } else {
                     steps.push(buildpackage(&extracted)?);
+                    steps.push(build_date_pin_step(request, &extracted, true)?);
                 }
                 let artifact_dir = extracted.parent().map(PathBuf::from).unwrap_or_default();
                 if transform.is_none() && stamp.is_none() && !source_files.is_empty() {
@@ -5902,7 +6097,7 @@ impl RecipeBackend for DebBackend {
                 if transform.is_some() {
                     directories.push(layout.build().join("deb-transform"));
                 }
-                (steps, artifact_dir, directories)
+                (steps, artifact_dir, directories, extracted.clone())
             }
         };
         // dpkg-buildpackage writes artifacts beside the
@@ -5963,7 +6158,12 @@ impl RecipeBackend for DebBackend {
         // build: each generated .deb lands beside the built
         // packages in the artifact directory.
         if !baselibs.is_empty() {
-            build_steps.push(baselibs_step(request, &baselibs, &artifact_dir)?);
+            build_steps.push(baselibs_step(
+                request,
+                &baselibs,
+                &artifact_dir,
+                &changelog_dir,
+            )?);
         }
         // A stamped build declares its artifact names
         // exactly, stamped version and all, and requires the
@@ -6210,7 +6410,12 @@ mod tests {
         let plan = |request: &BuildRequest| {
             backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
         };
-        // No epoch: no profile invented on the build step.
+        // No declared epoch: the profile still arms, with
+        // the epoch derived from the final changelog in
+        // the root, so the map carries every profile value
+        // but SOURCE_DATE_EPOCH and the step script derives
+        // and exports it under the canonical umask. The
+        // Build-Date pin follows the build step.
         let plain = plan(&request).unwrap();
         let step = plain
             .build_steps()
@@ -6218,7 +6423,46 @@ mod tests {
             .find(|step| step.id == "dpkg-buildpackage")
             .unwrap();
         assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"));
-        assert!(!step.env.contains_key("DEB_BUILD_MAINT_OPTIONS"));
+        for (key, value) in [
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            (
+                "DEB_BUILD_MAINT_OPTIONS",
+                "reproducible=+timeless,+fixfilepath,+fixdebugpath",
+            ),
+            ("DPKG_DEB_THREADS_MAX", "1"),
+        ] {
+            assert_eq!(
+                step.env.get(key).map(|v| v.resolve("/")),
+                Some(value.to_owned()),
+                "{key}"
+            );
+        }
+        assert_eq!(step.command.program(), "/bin/sh");
+        let script = format!("{:?}", step.command.args());
+        for needle in [
+            "umask 0022",
+            "dpkg-parsechangelog -l",
+            "buildcrab_derive_epoch debian/changelog",
+            "exec dpkg-buildpackage",
+        ] {
+            assert!(script.contains(needle), "{needle}: {script}");
+        }
+        let pin = plain
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "deb-build-date-pin")
+            .unwrap();
+        let pin_script = format!("{:?}", pin.command.args());
+        for needle in [
+            "buildcrab_pin_build_date required",
+            "Build-Date",
+            "Checksums-Sha256",
+        ] {
+            assert!(pin_script.contains(needle), "{needle}: {pin_script}");
+        }
+        assert!(!pin.env.contains_key("SOURCE_DATE_EPOCH"));
         // Declared epoch: canonical environment, reproducible
         // buildflags area, pinned dpkg-deb threads; nocheck
         // still travels beside them.
@@ -6254,6 +6498,145 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The derive-and-pin fragments executed as the pin
+    /// step runs them, with `dpkg-parsechangelog` stubbed
+    /// to a fixed latest-entry timestamp (the build root
+    /// carries the real tool; the test host may not):
+    /// Build-Date pins to the changelog epoch, the
+    /// `.changes` checksum rows recompute, a second run
+    /// is byte-identical, and a declared epoch disagreeing
+    /// with the changelog refuses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_date_pin_derives_epoch_and_recomputes_checksums() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-deb-pin-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("hello");
+        std::fs::create_dir_all(source.join("debian")).unwrap();
+        std::fs::write(
+            source.join("debian/changelog"),
+            "hello (1.0) unstable; urgency=medium\n",
+        )
+        .unwrap();
+        let stub = dir.join("stubbin");
+        std::fs::create_dir_all(&stub).unwrap();
+        let parse = stub.join("dpkg-parsechangelog");
+        std::fs::write(&parse, "#!/bin/sh\necho 1704067200\n").unwrap();
+        std::fs::set_permissions(&parse, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let buildinfo = "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n";
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
+        let changes = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
+        let script = format!(
+            "set -eu; umask 0022; \
+             fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
+             {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
+             buildcrab_derive_epoch debian/changelog; \
+             buildcrab_pin_build_date required"
+        );
+        let run = |declared: Option<&str>| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", &script, "deb-build-date-pin"])
+                .current_dir(&source)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        stub.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env_remove("SOURCE_DATE_EPOCH");
+            if let Some(epoch) = declared {
+                command.env("SOURCE_DATE_EPOCH", epoch);
+            }
+            command.output().unwrap()
+        };
+        let output = run(None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pinned = std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
+        assert!(
+            pinned.contains("Build-Date: Mon, 01 Jan 2024 00:00:00 +0000\n"),
+            "{pinned}"
+        );
+        let recomputed = std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap();
+        assert!(!recomputed.contains(" 999 "), "{recomputed}");
+        assert!(
+            recomputed.contains(&format!(" {} hello_1.0_amd64.buildinfo", pinned.len())),
+            "{recomputed}"
+        );
+        for tool in ["md5sum", "sha1sum", "sha256sum"] {
+            let digest = std::process::Command::new(tool)
+                .arg(dir.join("hello_1.0_amd64.buildinfo"))
+                .output()
+                .unwrap();
+            let digest = String::from_utf8(digest.stdout).unwrap();
+            let digest = digest.split_whitespace().next().unwrap();
+            assert!(
+                recomputed.contains(&format!(" {digest} {} ", pinned.len())),
+                "{tool}: {recomputed}"
+            );
+        }
+        // A rerun at a later wall time is byte-identical.
+        let output = run(None);
+        assert!(output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
+            pinned
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
+            recomputed
+        );
+        // A declared epoch disagreeing with the changelog
+        // refuses naming both, before any rewrite.
+        let output = run(Some("1767225600"));
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("disagrees with debian/changelog epoch 1704067200"),
+            "{stderr}"
+        );
+        // A present Checksums-Sha1 section listing only
+        // other files is incomplete bookkeeping and refuses
+        // instead of passing with a stale section; the
+        // .changes stays byte-unchanged.
+        let incomplete = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), incomplete).unwrap();
+        let output = run(None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("checksum rows naming the .buildinfo are not the modelled shape"),
+            "{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
+            incomplete
+        );
+        // An absent Checksums-Sha1 section is the modelled
+        // optional shape and pins cleanly.
+        let absent = "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), absent).unwrap();
+        let output = run(None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn declare_reads_control_and_build_delegates() {
         let (dir, request) = fixture(
@@ -6269,7 +6652,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[0].id, "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[0].command.program(), "/bin/sh");
         assert_eq!(plan.artifact_specs()[0].kind(), "deb");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -6355,16 +6739,18 @@ mod tests {
         for mount in ["/build root", "/build%nil"] {
             let invocations =
                 super::super::run_steps_under_expansion_unsafe_mount(plan.build_steps(), mount);
-            // Build and lintian steps; the lintian script
-            // carries no root-relative path either.
-            assert_eq!(invocations.len(), 2, "{mount}");
+            // Build, Build-Date pin, and lintian steps; the
+            // lintian script carries no root-relative path
+            // either.
+            assert_eq!(invocations.len(), 3, "{mount}");
             let args = &invocations[0].args;
             assert!(
                 args.contains(&format!("--workdir={mount}/usr/src/packages/SOURCES")),
                 "{mount}: {args:?}"
             );
             assert!(
-                args.contains(&"dpkg-buildpackage".to_owned()),
+                args.iter()
+                    .any(|arg| arg.contains("exec dpkg-buildpackage")),
                 "{mount}: {args:?}"
             );
         }
@@ -7292,17 +7678,24 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 4);
-        assert_eq!(steps[0].command.program(), "dpkg-source");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].id, "dpkg-source");
+        assert_eq!(steps[0].command.program(), "/bin/sh");
         assert_eq!(
             steps[0].command.resolved_args("/buildroot").unwrap(),
             [
+                "-c",
+                "umask 0022; exec \"$@\"",
+                "deb-extract",
+                "dpkg-source",
                 "--extract",
                 "/buildroot/SOURCES/hello_1.0.dsc",
                 "/buildroot/BUILD/deb-source"
             ]
         );
-        assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
+        assert_eq!(steps[1].id, "dpkg-buildpackage");
+        assert_eq!(steps[1].command.program(), "/bin/sh");
+        assert_eq!(steps[2].id, "deb-build-date-pin");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
         assert_eq!(plan.directories(), [PathBuf::from("BUILD")]);
         assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
@@ -7968,6 +8361,7 @@ mod tests {
                 "dpkg-source",
                 "deb-obscpio-overlay",
                 "dpkg-buildpackage",
+                "deb-build-date-pin",
                 "deb-linked-sources",
                 "lintian"
             ]
@@ -8041,6 +8435,7 @@ mod tests {
                 "deb-obscpio-overlay",
                 "deb-release-stamp",
                 "build-script",
+                "deb-build-date-pin",
                 "lintian"
             ]
         );
@@ -8609,7 +9004,7 @@ mod tests {
             plan.build_steps()[0]
                 .command
                 .resolved_args("/buildroot")
-                .unwrap()[1],
+                .unwrap()[5],
             "/buildroot/SOURCES/sub/hello_1.0.dsc"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -8659,15 +9054,15 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 4);
-        assert_eq!(steps[0].command.program(), "dpkg-source");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].id, "dpkg-source");
         assert_eq!(steps[1].id, "deb-release-stamp");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
         let stamp_args = format!("{:?}", steps[1].command.args());
         for needle in ["hello", "1.0", "1.0+6.1", "dpkg-parsechangelog"] {
             assert!(stamp_args.contains(needle), "{needle}: {stamp_args}");
         }
-        assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
+        assert_eq!(steps[2].id, "dpkg-buildpackage");
         let build_args = format!("{:?}", steps[2].command.args());
         assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
@@ -8821,8 +9216,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 4);
-        assert_eq!(plan.build_steps()[3].id, "lintian");
+        assert_eq!(plan.build_steps().len(), 5);
+        assert_eq!(plan.build_steps()[4].id, "lintian");
         let build_args = format!("{:?}", plan.build_steps()[1].command.args());
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         assert!(!build_args.contains("-sa"), "{build_args}");
@@ -8835,8 +9230,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 2);
-        assert_eq!(plan.build_steps()[1].id, "lintian");
+        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps()[2].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9221,7 +9616,8 @@ mod tests {
         let overlay_args = format!("{:?}", steps[0].command.args());
         assert!(overlay_args.contains("debian.control"), "{overlay_args}");
         assert!(overlay_args.contains("debian.changelog"), "{overlay_args}");
-        assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
+        assert_eq!(steps[1].id, "dpkg-buildpackage");
+        assert_eq!(steps[1].command.program(), "/bin/sh");
         let _ = std::fs::remove_dir_all(dir);
 
         for sibling in ["debian.obscpio", "debian.tar.xz", "debian.rules"] {
@@ -9482,9 +9878,10 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[1].id, "lintian");
-        let script = format!("{:?}", steps[1].command.args());
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1].id, "deb-build-date-pin");
+        assert_eq!(steps[2].id, "lintian");
+        let script = format!("{:?}", steps[2].command.args());
         for needle in [
             "lintian -i",
             "lintian not installed in build root; skipping lintian",
@@ -9496,13 +9893,14 @@ mod tests {
         // Control-form artifacts land beside the source root,
         // so lintian runs in the artifact directory (the OBS
         // topdir in this fixture).
-        assert_eq!(steps[1].effective_workdir().as_str(), "/usr/src/packages");
+        assert_eq!(steps[2].effective_workdir().as_str(), "/usr/src/packages");
         let off = request.clone().with_checks(false);
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps().len(), 2);
         assert_eq!(plan.build_steps()[0].id, "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[1].id, "deb-build-date-pin");
         let env = format!("{:?}", plan.build_steps()[0].env);
         assert!(env.contains("DEB_BUILD_OPTIONS"), "{env}");
         assert!(env.contains("nocheck"), "{env}");
@@ -9515,8 +9913,8 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps[3].id, "lintian");
-        assert_eq!(steps[3].effective_workdir().as_str(), "/BUILD");
+        assert_eq!(steps[4].id, "lintian");
+        assert_eq!(steps[4].effective_workdir().as_str(), "/BUILD");
         let _ = std::fs::remove_dir_all(dir);
 
         // The stamped form lints its exact .changes name.
@@ -9527,16 +9925,16 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps[3].id, "lintian");
-        assert_eq!(steps[3].effective_workdir().as_str(), "/BUILD");
-        let args = format!("{:?}", steps[3].command.args());
+        assert_eq!(steps[4].id, "lintian");
+        assert_eq!(steps[4].effective_workdir().as_str(), "/BUILD");
+        let args = format!("{:?}", steps[4].command.args());
         assert!(args.contains("hello_1.0+6.1_amd64.changes"), "{args}");
         assert!(steps.iter().all(|step| !step.login_shell));
         let off = request.clone().with_checks(false);
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps().len(), 4);
         assert!(plan.build_steps().iter().all(|step| step.id != "lintian"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -9699,6 +10097,7 @@ mod tests {
                 "debtransform",
                 "dpkg-source",
                 "dpkg-buildpackage",
+                "deb-build-date-pin",
                 "lintian"
             ]
         );
@@ -10505,9 +10904,10 @@ mod tests {
 
     /// Run the planned transform step against a real orig
     /// tarball: the script is the unit under test, with
-    /// `dpkg-parsechangelog` stubbed to the two fields the
+    /// `dpkg-parsechangelog` stubbed to the fields the
     /// script reads back (the build root carries the real
-    /// tool; the test host may not).
+    /// tool; the test host may not): source and version
+    /// from the heading, a fixed latest-entry timestamp.
     #[cfg(target_os = "linux")]
     fn run_transform(
         dsc: &str,
@@ -10516,10 +10916,13 @@ mod tests {
         orig_files: &[(&str, &str)],
         orig_links: &[(&str, &str)],
     ) -> (PathBuf, std::process::Output) {
-        run_transform_inner(dsc, files, tarball, orig_files, orig_links, false, None)
+        run_transform_inner(
+            dsc, files, tarball, orig_files, orig_links, false, None, None,
+        )
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn run_transform_inner(
         dsc: &str,
         files: &[(&str, &str)],
@@ -10528,6 +10931,7 @@ mod tests {
         orig_links: &[(&str, &str)],
         corrupt_bz2: bool,
         obscpio: Option<&[u8]>,
+        declared_epoch: Option<&str>,
     ) -> (PathBuf, std::process::Output) {
         use std::os::unix::fs::PermissionsExt;
         let (dir, request) = transform_fixture(dsc, files);
@@ -10589,7 +10993,7 @@ mod tests {
         let parse = stub.join("dpkg-parsechangelog");
         std::fs::write(
             &parse,
-            "#!/bin/sh\nawk -v field=\"$4\" 'NF { if (field == \"Source\") print $1; else { v = $2; gsub(/[()]/, \"\", v); print v } exit }' \"$2\"\n",
+            "#!/bin/sh\nif [ \"$4\" = Timestamp ]; then echo 1704067200; exit 0; fi\nawk -v field=\"$4\" 'NF { if (field == \"Source\") print $1; else { v = $2; gsub(/[()]/, \"\", v); print v } exit }' \"$2\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&parse, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10598,15 +11002,18 @@ mod tests {
             stub.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let output = std::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        command
             .args(["-c", &script, "debtransform"])
             .arg(&dir)
             .arg(&build)
             .arg(transform_dir.join("manifest"))
             .env("PATH", path)
-            .env("SOURCE_DATE_EPOCH", "1767225600")
-            .output()
-            .unwrap();
+            .env_remove("SOURCE_DATE_EPOCH");
+        if let Some(epoch) = declared_epoch {
+            command.env("SOURCE_DATE_EPOCH", epoch);
+        }
+        let output = command.output().unwrap();
         (dir, output)
     }
 
@@ -11146,9 +11553,10 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 4);
-        assert_eq!(steps[0].command.program(), "dpkg-source");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].id, "dpkg-source");
         assert_eq!(steps[1].id, "build-script");
+        assert_eq!(steps[2].id, "deb-build-date-pin");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
         // Stock sources the script in the login shell (bash)
         // with no script argument: the step runs bash and
@@ -11156,16 +11564,20 @@ mod tests {
         // script using bashisms and seeing no positional
         // parameters builds as in stock.
         assert_eq!(steps[1].command.program(), "/bin/bash");
-        assert_eq!(
-            steps[1].command.resolved_args("/buildroot").unwrap(),
-            [
-                "-c",
-                "buildcrab_script=$1; shift; source \"$buildcrab_script\"",
-                "build-script",
-                "/buildroot/SOURCES/build.script"
-            ]
+        let script_args = steps[1].command.resolved_args("/buildroot").unwrap();
+        assert_eq!(script_args[0], "-c");
+        assert!(
+            script_args[1].contains("buildcrab_derive_epoch debian/changelog")
+                && script_args[1]
+                    .contains("buildcrab_script=$1; shift; source \"$buildcrab_script\""),
+            "{}",
+            script_args[1]
         );
-        assert_eq!(steps[3].id, "lintian");
+        assert_eq!(
+            script_args[2..],
+            ["build-script", "/buildroot/SOURCES/build.script"]
+        );
+        assert_eq!(steps[4].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
         // A build.script that is not a regular file refuses.
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
@@ -11326,7 +11738,8 @@ mod tests {
             .unwrap();
         let steps = plan.build_steps();
         assert_eq!(steps[0].id, "deb-origtar");
-        assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
+        assert_eq!(steps[1].id, "dpkg-buildpackage");
+        assert_eq!(steps[1].command.program(), "/bin/sh");
         let build_args = format!("{:?}", steps[1].command.args());
         assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
@@ -11412,8 +11825,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-source");
-        assert_eq!(plan.build_steps()[1].command.program(), "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[0].id, "dpkg-source");
+        assert_eq!(plan.build_steps()[1].id, "dpkg-buildpackage");
         let _ = std::fs::remove_dir_all(dir);
 
         // A component orig tarball is part of the quilt set.
@@ -11572,7 +11985,7 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-source");
+        assert_eq!(plan.build_steps()[0].id, "dpkg-source");
         let _ = std::fs::remove_dir_all(dir);
 
         let with_files = dsc.replace(
@@ -11583,7 +11996,7 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-source");
+        assert_eq!(plan.build_steps()[0].id, "dpkg-source");
         let build_args = format!("{:?}", plan.build_steps()[1].command.args());
         assert!(
             build_args.contains("--source-option=--include-binaries"),
@@ -11901,6 +12314,37 @@ mod tests {
     // test host (GNU date/cpio spellings).
     #[cfg(target_os = "linux")]
     #[test]
+    fn debtransform_declared_epoch_disagreeing_with_changelog_refuses() {
+        // The stubbed changelog timestamp is 1704067200;
+        // a declared epoch naming another instant refuses
+        // instead of dating the fake entry from it.
+        let (dir, output) = run_transform_inner(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.tar.gz",
+            &[("src/hello.txt", "hello\n")],
+            &[],
+            false,
+            None,
+            Some("1767225600"),
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("disagrees with debian/changelog epoch 1704067200"),
+            "{stderr}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
     fn debtransform_script_corrupt_archive_and_leading_blank_changelog() {
         // A compressed source archive whose stream is corrupt
         // after the payload fails the transform: the
@@ -11922,6 +12366,7 @@ mod tests {
             &[("src/hello.txt", "hello\n")],
             &[],
             true,
+            None,
             None,
         );
         assert!(
@@ -11985,6 +12430,7 @@ mod tests {
             &[],
             false,
             Some(&bytes),
+            None,
         );
         assert!(
             output.status.success(),
@@ -12021,6 +12467,7 @@ mod tests {
             &[],
             false,
             Some(&bytes),
+            None,
         );
         assert!(!output.status.success());
         assert!(

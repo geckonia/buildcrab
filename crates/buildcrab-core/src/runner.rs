@@ -6878,16 +6878,25 @@ mod tests {
     fn container_cidfile_after_unknown_option_refuses() {
         // A --cidfile the scan cannot reach might override the
         // injected one; refuse naming it instead of leaking.
-        for args in [
-            vec!["run", "-q", "--cidfile=/tmp/mine.cid", "image", "true"],
-            vec!["run", "--frobnicate", "--cidfile", "/tmp/mine.cid", "image"],
-            vec![
-                "run",
-                "--cidfile=/tmp/first.cid",
+        for (args, unknown) in [
+            (
+                vec!["run", "-q", "--cidfile=/tmp/mine.cid", "image", "true"],
+                "-q",
+            ),
+            (
+                vec!["run", "--frobnicate", "--cidfile", "/tmp/mine.cid", "image"],
                 "--frobnicate",
-                "--cidfile=/tmp/second.cid",
-                "image",
-            ],
+            ),
+            (
+                vec![
+                    "run",
+                    "--cidfile=/tmp/first.cid",
+                    "--frobnicate",
+                    "--cidfile=/tmp/second.cid",
+                    "image",
+                ],
+                "--frobnicate",
+            ),
         ] {
             let invocation = Invocation {
                 program: "podman".into(),
@@ -6897,7 +6906,12 @@ mod tests {
                 panic!("{args:?}: must refuse");
             };
             assert_eq!(error.kind, std::io::ErrorKind::Unsupported, "{args:?}");
-            assert!(error.message.contains("--cidfile"), "{args:?}: {error}");
+            // The refusal names the unclassifiable option the
+            // scan stopped at, not the cidfile after it.
+            assert!(
+                error.message.contains(&format!("option {unknown:?}")),
+                "{args:?}: {error}"
+            );
         }
     }
 
@@ -7199,5 +7213,185 @@ mod tests {
         };
         run.remove(false);
         assert!(marker.exists(), "rm child killed before finishing");
+    }
+
+    #[test]
+    fn plan_shm_leaf_mode_is_sticky_and_parents_are_plain() {
+        // Only the leaf of a synthesized parent chain carries
+        // the requested mode; the parents are plain 0o755.
+        fn mode_of(plan: &RootLayoutPlan, relative: &str) -> u32 {
+            plan.dirs
+                .iter()
+                .find(|dir| dir.relative == relative)
+                .unwrap_or_else(|| panic!("{relative} not planned in {:?}", plan.dirs))
+                .mode
+        }
+        let layout = RootLayout {
+            merged_usr: false,
+            runtime_dir: None,
+            shm_dir: PosixPath::new("/run/shm").unwrap(),
+        };
+        let root = root_spec("/srv/root").with_layout(layout);
+        let plan = RootLayoutPlan::new(&root).unwrap();
+        assert_eq!(mode_of(&plan, "run"), 0o755);
+        assert_eq!(mode_of(&plan, "run/shm"), 0o1777);
+        // The default shm leaf under the pre-planned dev parent
+        // is sticky; dev itself stays plain.
+        let plan = RootLayoutPlan::new(&root_spec("/srv/root")).unwrap();
+        assert_eq!(mode_of(&plan, "dev"), 0o755);
+        assert_eq!(mode_of(&plan, "dev/shm"), 0o1777);
+    }
+
+    #[test]
+    fn prepare_root_refuses_file_at_planned_directory() {
+        // A regular file where a planned directory belongs
+        // refuses NotDirectory naming that path; it is never
+        // counted as an existing directory or chmodded.
+        let temp = TempRoot::new("file-dir");
+        let tmp = temp.0.join("tmp");
+        std::fs::write(&tmp, "x").unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::NotDirectory { path }) if path == tmp
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_accepts_symlinked_root_directory() {
+        // A host root symlink to a directory is the intended
+        // root container and prepares through the link; a
+        // symlink to a file refuses NotDirectory.
+        let temp = TempRoot::new("link-root");
+        let target = temp.0.join("real-root");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.0.join("root-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let root =
+            RootSpec::new(link, "buildhost", BuildUser::abuild(1000, 1000).unwrap()).unwrap();
+        prepare_root(&root, &Metrics::new()).unwrap();
+        assert!(target.join("etc/hostname").is_file());
+
+        let file = temp.0.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let file_link = temp.0.join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        let root = RootSpec::new(
+            file_link.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::NotDirectory { path }) if path == file_link
+        ));
+    }
+
+    #[test]
+    fn run_container_nonzero_exit_records_failed_not_ok() {
+        // A non-zero engine exit is an outcome, recorded as
+        // failed; only a successful exit records ok.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap();
+        let metrics = Metrics::new();
+        let mut executor = RecordingExecutor {
+            invocations: Vec::new(),
+            outcome: Ok(ProcessOutcome::exited(1)),
+        };
+        let outcome = run_container(&spec, Stage::Build, &mut executor, &metrics).unwrap();
+        assert!(!outcome.success());
+        let snapshot = metrics.snapshot();
+        assert!(
+            snapshot
+                .iter()
+                .any(|metric| metric.name == "runner.podman.failed" && metric.counter.count == 1),
+            "{snapshot:?}"
+        );
+        assert!(
+            !snapshot
+                .iter()
+                .any(|metric| metric.name == "runner.podman.ok" && metric.counter.count > 0),
+            "{snapshot:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_remove_waits_for_stable_cidfile_id() {
+        // A cidfile still being written reads as a changing
+        // id; cleanup waiting on it must require a stable
+        // repeat read and remove by the final id, never the
+        // partial first read. A FIFO serves each read in
+        // turn: the partial id first, then the final id
+        // until cleanup stops reading.
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("cidfile");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let log = dir.path().join("rm.log");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let fifo = fifo.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut first = true;
+                while !stop.load(Ordering::SeqCst) {
+                    let value = if first { "partial-id" } else { "final-id" };
+                    // A non-blocking write open pairs only with
+                    // a reader already waiting on the FIFO;
+                    // retry until cleanup's next read or stop.
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        Ok(mut file) => {
+                            let _ = file.write_all(value.as_bytes());
+                            drop(file);
+                            first = false;
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    }
+                }
+            })
+        };
+        let run = ContainerRun {
+            program: script.display().to_string(),
+            cidfile: fifo.display().to_string(),
+            owned_cidfile: false,
+            fallback_name: None,
+        };
+        run.remove(true);
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f final-id\n");
     }
 }

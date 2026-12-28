@@ -2281,6 +2281,9 @@ body_file=""
 config_tmp=""
 cleanup_temp_files() {
     rm -f "$aux_conf" "$body_file" "$config_tmp"
+    if [ -n "$aux_conf" ]; then
+        rm -f "$aux_conf.qemu"
+    fi
 }
 trap cleanup_temp_files EXIT
 
@@ -2436,6 +2439,35 @@ if [ -n "$AUX_PROJECT" ]; then
             }
             END { if (failed) exit 1 }
         ' "$TUMBLEWEED_CONF" > "$aux_conf"
+        # The maintained config defines %qemu_tools under
+        # an %ifarch the reduction drops, while its
+        # top-level kiwi-image:iso Substitute references
+        # the macro: carried verbatim, the scheduler
+        # resolves a literal %qemu_tools dependency and
+        # every iso-type kiwi package is unresolvable.
+        # Define it for the fixture arch as the source
+        # conditional does, only when the reduced config
+        # still references it.
+        if budget_run_bounded 30 grep -q '%qemu_tools' "$aux_conf"; then
+            case "$ARCH" in
+                x86_64|aarch64|ppc64le|s390x|riscv)
+                    qemu_tools='qemu-tools'
+                    ;;
+                *)
+                    qemu_tools='%nil'
+                    ;;
+            esac
+            # Top-level, before the Substitute referencing
+            # it, as in the source config: inside the
+            # Macros section the line lands in .rpmmacros,
+            # where %global is a built-in and the build
+            # fails on it, and the scheduler never expands
+            # the Substitute from there.
+            printf '%s\n' "%global qemu_tools $qemu_tools" \
+                > "$aux_conf.qemu"
+            budget_run_bounded 30 cat "$aux_conf" >> "$aux_conf.qemu"
+            mv "$aux_conf.qemu" "$aux_conf"
+        fi
         printf '%s\n' \
             'Preinstall: rpm' \
             'ExpandFlags: preinstallexpand' \

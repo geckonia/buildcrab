@@ -564,8 +564,18 @@ def buildinfo_modelled(root, expect):
                     child, _BI_BDEP_ATTRS, {"name"},
                     allow_hyphen=expect["backend"] in ("deb", "arch", "apk")):
                 return False
+            # The install class is part of the identity: a
+            # kiwi buildinfo carries the same package once as
+            # a noinstall image-pool entry and once as a
+            # preinstall/notmeta build-root entry, and both
+            # are scheduler evidence. An exact repeat (same
+            # identity, same class) is still a duplicate.
             key = (tag, child.get("name"), child.get("arch"),
-                   child.get("project"), child.get("repository"))
+                   child.get("project"), child.get("repository"),
+                   tuple(child.get(flag) for flag in (
+                       "preinstall", "vminstall", "cbpreinstall",
+                       "cbinstall", "runscripts", "notmeta",
+                       "noinstall", "installonly", "sysroot")))
             if key in seen_repeatable:
                 return False
             seen_repeatable.add(key)

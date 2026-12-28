@@ -18,5 +18,7 @@
   </packages>
   <packages type="image">
     <package name="bash"/>
+    <package name="dracut-kiwi-oem-repart"/>
+    <package name="dracut"/>
   </packages>
 </image>

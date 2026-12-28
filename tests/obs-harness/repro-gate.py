@@ -205,9 +205,13 @@ def _declared(snapshot, label, problems):
                 f"absolute modelled path: {outer[dimension]!r}"
             )
             return None
-    if not re.fullmatch(r"[0-9]+(,[0-9]+)*", outer["cpu_affinity"]) or len(
-        set(outer["cpu_affinity"].split(","))
-    ) != len(outer["cpu_affinity"].split(",")):
+    # Canonical numeric IDs only: taskset reads 0,00 as the
+    # single CPU 0, so an alias must refuse here rather than
+    # count as a second CPU. Deduplicate by numeric value.
+    cpu_ids = outer["cpu_affinity"].split(",")
+    if not re.fullmatch(
+        r"(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*", outer["cpu_affinity"]
+    ) or len({int(cpu) for cpu in cpu_ids}) != len(cpu_ids):
         problems.append(
             f"{label} repro outer cpu_affinity is not a CPU "
             f"list: {outer['cpu_affinity']!r}"
@@ -468,8 +472,8 @@ def compare(baseline, perturbed):
                     f"outer {dimension} is not perturbed: "
                     f"{outer_a[dimension]!r} in both arms"
                 )
-        if len(outer_a["cpu_affinity"].split(",")) == len(
-            outer_b["cpu_affinity"].split(",")
+        if len({int(cpu) for cpu in outer_a["cpu_affinity"].split(",")}) == len(
+            {int(cpu) for cpu in outer_b["cpu_affinity"].split(",")}
         ):
             problems.append(
                 "outer cpu_affinity count is not perturbed: "

@@ -1840,11 +1840,29 @@ run_arm() {
     # mode only; empty clears any inherited perturbation so
     # a parity arm never runs perturbed by accident).
     local arm="$1" target="$2" pkg exit_code exit_code_rc before
+    # CPU perturbation selects from this process's allowed
+    # set (the worker container carries no cpuset of its
+    # own, and worker-entry verifies the effective mask
+    # before recording anything): baseline pins the first
+    # allowed CPU, perturbed the first two. Fewer than two
+    # allowed CPUs refuses the arm instead of assuming
+    # CPUs 0 and 1 exist.
+    local repro_cpus=""
+    if [ -n "${3:-}" ]; then
+        repro_cpus="$(budget_run_bounded 30 python3 -c 'import os; print(",".join(str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]))')" || repro_cpus=""
+        case "$repro_cpus" in
+            *,*) ;;
+            *)
+                package_fail "$arm arm CPU perturbation needs two allowed CPUs, allowed set starts '${repro_cpus:-unreadable}'; refusing"
+                return 0
+                ;;
+        esac
+    fi
     case "${3:-}" in
         baseline)
             REPRO_TZ=UTC REPRO_LC_ALL=C.UTF-8 REPRO_TMPDIR=/tmp
             REPRO_UMASK=0022 REPRO_JUNK=baseline
-            REPRO_HOME=/root REPRO_CPU_AFFINITY=0
+            REPRO_HOME=/root REPRO_CPU_AFFINITY="${repro_cpus%%,*}"
             REPRO_BUILD_PATH=/var/cache/obs/worker/root_1
             REPRO_DIR_ORDER=sorted
             ;;
@@ -1852,7 +1870,7 @@ run_arm() {
             REPRO_TZ=Pacific/Kiritimati REPRO_LC_ALL=C
             REPRO_TMPDIR=/tmp/repro-perturbed
             REPRO_UMASK=0027 REPRO_JUNK=perturbed
-            REPRO_HOME=/tmp/repro-home REPRO_CPU_AFFINITY=0,1
+            REPRO_HOME=/tmp/repro-home REPRO_CPU_AFFINITY="$repro_cpus"
             REPRO_BUILD_PATH=/var/cache/obs/worker-perturbed/root_1
             REPRO_DIR_ORDER=reverse
             ;;

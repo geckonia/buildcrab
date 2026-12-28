@@ -68,9 +68,8 @@ The kiwi description carries a network repository
 upstream; the fetch drops exactly that repository
 element and refuses any other repository shape. The
 Factory preinstallimage recipe carries no `Name:` line
-(the OBS package name supplies the identity upstream);
-the fetch prepends exactly that line and refuses any
-other shape.
+(the OBS package name supplies the identity upstream)
+and materialises byte-identical to upstream.
 Each rpm package carries the checked-in fixed `.changes`
 entry under `corpus/real/`, so both arms build with the
 same `SOURCE_DATE_EPOCH`. The real tier is local
@@ -104,8 +103,8 @@ kiwi-descriptions Tumbleweed container description, its
 network repository dropped at fetch since the OBS project
 path supplies the fixture repository, and
 preinstallimage's real tier pins the Factory
-`preinstallimage-base` recipe, its missing `Name:` line
-prepended at fetch. Preinstallimage has no failing
+`preinstallimage-base` recipe byte-identical, `Name:`
+line absent as upstream. Preinstallimage has no failing
 package -- the stock build only tars the installed
 root -- so its smoke tier is hello/unresolvable and
 full adds extra),

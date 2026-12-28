@@ -805,11 +805,14 @@ recorded_recipe_identity() {
     # Arch/flatpak/apk/preinstallimage recipes share one name
     # across packages,
     # so identity is the recorded recipe content: returns 0
-    # when it names this package, 3 when it positively carries
-    # another package's name field, and 1 when identity cannot
-    # be proven (missing/symlinked/non-regular/unreadable/
-    # empty recorded recipe, no name field, grep error, or
-    # budget refusal). Grep no-match maps to 3 in the wrapper
+    # when it names this package (or, for a corpus-declared
+    # nameless package, carries the complete nameless shape:
+    # no name field but a dependency declaration), 3 when it
+    # positively carries another package's name field, and 1
+    # when identity cannot be proven (missing/symlinked/
+    # non-regular/unreadable/empty recorded recipe, no name
+    # field on a named package, grep error, or budget
+    # refusal). Grep no-match maps to 3 in the wrapper
     # because a budget refusal also returns 1 and must not
     # read as another package.
     local d="$1" want_recipe="$2" pkg="$3" grep_rc=0
@@ -832,17 +835,37 @@ recorded_recipe_identity() {
     esac
     # Not naming this package is another package only when
     # the recorded recipe positively carries a name field
-    # (pkgname= arch/apk, id: flatpak, Name: preinstallimage);
+    # (pkgname= arch/apk, id: flatpak, Name: preinstallimage,
+    # judged case-insensitively as stock reads the tag);
     # a partial copy with no name field proves nothing.
     grep_rc=0
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
-        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        'grep -qiE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
         _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]]|Name:[[:space:]]*[^[:space:]])' \
         "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?
     case "$grep_rc" in
         0) return 3 ;;
+        3) ;;
+        *) return 1 ;;
+    esac
+    # No name field: only a corpus-declared nameless
+    # package (Factory preinstallimage-base, whose recipe
+    # is BuildRequires/#!BuildIgnore lines only) is proven
+    # by the complete nameless shape. A partial copy with
+    # no dependency declaration, and a nameless recipe
+    # beside a named package, prove nothing.
+    recipe_nameless "$BACKEND" "$pkg" || return 1
+    grep_rc=0
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    budget_run_bounded 10 sh -c \
+        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ '^(BuildRequires|BuildPrereq|#!BuildRequires)[[:space:]]*:' \
+        "$d/inputs/$want_recipe" \
+        2>/dev/null || grep_rc=$?
+    case "$grep_rc" in
+        0) return 0 ;;
         *) return 1 ;;
     esac
 }

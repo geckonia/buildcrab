@@ -26,9 +26,10 @@
 # upstream; exactly that repository element is dropped
 # (the OBS project path supplies the fixture
 # repository), any other repository shape refuses. The
-# Factory preinstallimage recipe carries no Name: line;
-# exactly that line is prepended, any other shape
-# refuses.
+# Factory preinstallimage recipe carries no Name: line
+# and materialises byte-identical to upstream: stock
+# and the modelled core read the identity from the
+# package, not the recipe.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -222,25 +223,6 @@ if backend == "kiwi" and pkg == "tumbleweed-container":
         sys.exit("fetch-real-corpus: tumbleweed-container.kiwi "
                  "still names a repository; refusing")
     recipe.write_text(text)
-elif backend == "preinstallimage" and pkg == "preinstallimage-base":
-    recipe = root / "_preinstallimage"
-    text = recipe.read_text()
-    # The Factory recipe names no package: the OBS
-    # package name is the identity upstream. Prepend
-    # exactly that Name: line; a recipe already carrying
-    # a Name: tag, or not starting with BuildRequires:,
-    # refuses instead of being rewritten into a shape
-    # nobody pinned. The download digest above is the
-    # identity; this scan only guards the prepend.
-    for line in text.splitlines():
-        tag = line.split(":", 1)[0].strip().lower()
-        if tag == "name":
-            sys.exit("fetch-real-corpus: _preinstallimage "
-                     "already names a package; refusing")
-    if not text.startswith("BuildRequires:"):
-        sys.exit("fetch-real-corpus: _preinstallimage "
-                 "shape refused")
-    recipe.write_text(f"Name: {pkg}\n" + text)
 elif backend == "arch" and pkg == "cowsay":
     recipe = root / "PKGBUILD"
     sub(recipe, "makedepends=('git')", "makedepends=()")
@@ -333,11 +315,10 @@ PYEOF
             }
             ;;
         preinstallimage)
-            grep -qE "^Name:[[:space:]]+${pkg}[[:space:]]*$" \
-                "$work/src/$recipe" || {
-                echo "fetch-real-corpus: $recipe does not name package $pkg; refusing" >&2
-                exit 1
-            }
+            # The Factory recipe is nameless upstream and
+            # materialises byte-identical; the pinned
+            # download digest is its identity, judged
+            # above, so no name check applies.
             ;;
     esac
     printf '%s\n' "$pins" > "$work/src/.pinned"

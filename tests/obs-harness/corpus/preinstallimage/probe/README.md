@@ -13,6 +13,13 @@ the entry.
 The `_preinstallimage` recipe parses through the spec
 parser (`Build::Rpm::parse`), probed directly:
 
+- `Name:` is optional: the Factory
+  `preinstallimage-base`/`preinstallimage-minimal`
+  recipes carry `BuildRequires:` and `#!BuildIgnore:`
+  lines only, the OBS package name supplying the
+  identity, and stock builds them as-is. The modelled
+  core accepts the absent name the same way; a repeated
+  or empty `Name:` still refuses.
 - The keyword is lowercased before matching, so
   `name:`, `buildrequires:`, and `#!buildignore:` are
   the same lines as their canonical spellings, and
@@ -104,8 +111,8 @@ tier pins the openSUSE:Factory `preinstallimage-base`
 recipe at revision 7, digest-pinned fetch, as unclaimed
 prep evidence -- its closure is the maintained
 Tumbleweed config's preinstall set the fixture projects
-carry, and the fetch prepends the `Name:` line the
-Factory recipe omits, refusing any other shape), fixture
+carry, and the recipe materialises byte-identical,
+`Name:` line absent as upstream), fixture
 provisioning into the rpm-shaped project per leg
 (`buildcrab:stage2-preinstallimage` and
 `buildcrab:stage2-preinstallimage-aarch64`; stock finds

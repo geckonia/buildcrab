@@ -860,7 +860,7 @@ recorded_recipe_identity() {
     grep_rc=0
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
-        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        'grep -qiE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
         _ '^(BuildRequires|BuildPrereq|#!BuildRequires)[[:space:]]*:' \
         "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?

@@ -688,6 +688,7 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
                 name_is_placeholder: false,
             },
         ],
+        ..Default::default()
     }
 }
 

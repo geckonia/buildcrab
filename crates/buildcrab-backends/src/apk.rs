@@ -428,6 +428,7 @@ fn placeholder_declaration() -> Declaration {
                 name_is_placeholder: true,
             })
             .collect(),
+        ..Default::default()
     }
 }
 

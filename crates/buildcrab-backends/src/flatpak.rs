@@ -1703,6 +1703,7 @@ pub fn declaration(
             kind: "flatpak-bundle".into(),
             name_is_placeholder: false,
         }],
+        ..Default::default()
     })
 }
 

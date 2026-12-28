@@ -3387,6 +3387,7 @@ fn declare_transform(
             inputs,
             dependencies: finish_dependencies(deps),
             outputs,
+            ..Default::default()
         },
         stamp: None,
         build_script: stock_siblings.build_script,
@@ -4339,6 +4340,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             inputs,
             dependencies: finish_dependencies(deps),
             outputs,
+            ..Default::default()
         },
         stamp,
         build_script: siblings.build_script,
@@ -4520,6 +4522,7 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
             inputs,
             dependencies: finish_dependencies(control.deps),
             outputs,
+            ..Default::default()
         },
         siblings.overlays,
         siblings.origtar,

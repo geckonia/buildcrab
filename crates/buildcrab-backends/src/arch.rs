@@ -9770,6 +9770,7 @@ impl ArchBackend {
                     name_is_placeholder: false,
                 })
                 .collect(),
+            ..Default::default()
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
         Ok((declaration, packages, pkgbase))

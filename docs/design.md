@@ -123,7 +123,12 @@ table below is remaining scope.
 
 Recipe formats are backends behind a trait/registry in the core
 (`buildcrab-core::backend`): each backend declares its inputs,
-dependencies, and outputs in distro-neutral terms and provides a
+dependencies, and outputs in distro-neutral terms, plus typed
+auxiliary-package media (source/debug disposition, in medium
+order) and repository layering where the format carries them
+(`buildcrab-core::declaration`; stock's pseudo-dependency
+spelling of unordered repositories is never a dependency name),
+and provides a
 build plan — install steps, config files, staging, build steps,
 and artifact specs — for the engine orchestrator. Execution modes
 are engine-root, provider-owns-root, and declaration-less; a mode
@@ -378,11 +383,29 @@ Target supported set (not yet supported):
   empty or flavor tag refuses), build_options as
   composer-delegated options with selected-flavor
   append and sequential remove_build_options (the
-  OBS_unordered_product_repos switch, an option
-  outside the composer schema in the global value
-  or any flavor, a bare global or selected-flavor
-  list, a top-level remove, and a flavor remove
-  of an unset option refuse by name), top-level
+  OBS_unordered_product_repos switch declaring
+  unordered repository layering typed on the
+  declaration instead of as stock's
+  pseudo-dependency, with a flavor-only statement
+  of the switch and a flavor remove of the global
+  switch refusing by name as the scheduler parser
+  silently drops both, an option outside the
+  composer schema in the global value or any
+  flavor, a bare global or selected-flavor list, a
+  top-level remove, and a flavor remove of an
+  unset option refusing by name), source and
+  debug medium dispositions declaring typed on the
+  declaration in medium order (the scheduler
+  supplies the auxiliary packages unless the
+  global value is drop, the composer merges a
+  truthy flavor value and links include into the
+  main medium, split into its own medium, and drop
+  or an unstated value nowhere, so unstated and
+  flavor-drop-over-supplying-global declare
+  supplied-unlinked, a flavor include/split over a
+  global drop refuses, and a disposition outside
+  drop/include/split in the global value or any
+  flavor refuses), top-level
   scc as composer-carried product metadata and a
   packageset supportstatus in the composer
   l3/l2/acc/unsupported vocabulary (an scc
@@ -411,8 +434,8 @@ Target supported set (not yet supported):
   name), product-composer delegation;
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
-  malformed qualifiers, source, debug, and
-  other keys refuse by name),
+  malformed qualifiers and other keys refuse by
+  name),
   unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,

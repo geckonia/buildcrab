@@ -789,6 +789,7 @@ fn declaration(
             })
             .collect(),
         outputs,
+        ..Default::default()
     })
 }
 

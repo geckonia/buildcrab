@@ -150,10 +150,11 @@ seeds); identity and path variables stay executor-owned.
   a native-CPU flag (`-march=native`, `-mtune=native`,
   `-mcpu=native`) in the distro optflags setting or in any
   distro, caller, or recipe macro definition under any
-  name, and an expansion-valued CPU flag (`-march=%{cpu}`,
-  `-mtune=%{cpu}`, `-mcpu=%{cpu}`) in the distro optflags
-  setting or any such definition, so expanding another
-  macro into `optflags` cannot smuggle a native baseline
+  name, and an expansion-valued CPU flag (`-march=%{cpu}`
+  or unbraced `-march=%cpu`, likewise `-mtune=`/`-mcpu=`)
+  in the distro optflags setting or any such definition,
+  so expanding another macro into `optflags` cannot
+  smuggle a native baseline
   (other expansions pass when no walked definition carries
   a native or expansion-valued CPU flag: a recipe `optflags`
   self-reference appending a fixed baseline and the stock

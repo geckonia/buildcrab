@@ -290,9 +290,12 @@ Target supported set (not yet supported):
   flavors selected by variant, milestone stamping,
   iso/baseiso with the baseiso dependency and root step,
   qualified packageset references resolving under their
-  architecture/flavor overrides, product-composer
-  delegation; dotted flavors, empty or dotted qualified
-  flavors, non-scheduler architecture names, malformed
+  architecture/flavor overrides, edition/update/
+  product_directory_name/version_from_package as
+  composer-delegated identity keys with flavor
+  overrides, product-composer delegation; dotted
+  flavors, empty or dotted qualified flavors,
+  non-scheduler architecture names, malformed
   qualifiers, source, debug, build_options, scc, and
   other keys refuse by name),
   unclaimed

@@ -21,10 +21,24 @@
 //! differ. Effective architectures must be scheduler
 //! arch names; another entry can never be scheduled
 //! and product-composer would build a tree for it.
-//! Source, debug, build_options,
-//! scc, repodata, installcheck, and every other
-//! top-level or flavor key refuse by name. The `__all__`
-//! set refuses when applicable: it names the whole
+//! The product identity keys `edition`, `update`,
+//! `product_directory_name`, and
+//! `version_from_package` model as composer-delegated:
+//! the scheduler parser ignores them, so the declared
+//! set does not change, and product-composer applies
+//! them with selected-flavor values overriding the
+//! global ones. An empty identity value refuses: an
+//! empty flavor value does not override in
+//! product-composer and an empty directory name falls
+//! back to the default there. `version_from_package`
+//! must already resolve in the first architecture's
+//! set, where product-composer looks it up in the
+//! pool; the scheduler parser does not declare it, so
+//! a package outside the resolved set refuses instead
+//! of silently widening the closure. Source, debug,
+//! build_options, scc, repodata, installcheck, and
+//! every other top-level or flavor key refuse by
+//! name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
 //! Qualified set references (`set architecture=x
 //! flavor=y`, in the stock qualifier order) resolve
@@ -103,6 +117,14 @@ struct ProductCompose {
     #[serde(default)]
     milestone: Option<String>,
     #[serde(default)]
+    edition: Option<String>,
+    #[serde(default)]
+    update: Option<String>,
+    #[serde(default)]
+    product_directory_name: Option<String>,
+    #[serde(default)]
+    version_from_package: Option<String>,
+    #[serde(default)]
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
     // unselected flavor builds in its own job, so its
@@ -135,6 +157,14 @@ struct Flavor {
     unpack: Option<Vec<String>>,
     #[serde(default)]
     iso: Option<Iso>,
+    #[serde(default)]
+    edition: Option<String>,
+    #[serde(default)]
+    update: Option<String>,
+    #[serde(default)]
+    product_directory_name: Option<String>,
+    #[serde(default)]
+    version_from_package: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -241,6 +271,10 @@ fn check_nested_keys(
             "content",
             "unpack",
             "milestone",
+            "edition",
+            "update",
+            "product_directory_name",
+            "version_from_package",
             "iso",
             "flavors",
             "packagesets",
@@ -291,6 +325,10 @@ fn check_nested_keys(
                 "content",
                 "unpack",
                 "iso",
+                "edition",
+                "update",
+                "product_directory_name",
+                "version_from_package",
             ],
             "flavor ",
         )?;
@@ -741,6 +779,45 @@ fn parse_productcompose(
     if let Some(milestone) = &parsed.milestone {
         validate_bare_name("productcompose milestone", milestone)?;
     }
+    // Product identity keys are composer-delegated: the
+    // scheduler parser ignores them and the selected
+    // flavor's value overrides the global one in
+    // product-composer. Only the effective value is
+    // judged, as with the merged iso fields; an empty
+    // effective value refuses instead of falling back
+    // to the composer's default.
+    let identity = |global: &Option<String>, flavor: Option<&Option<String>>| {
+        flavor
+            .and_then(|value| value.clone())
+            .or_else(|| global.clone())
+    };
+    let edition = identity(
+        &parsed.edition,
+        flavor.as_ref().map(|flavor| &flavor.edition),
+    );
+    let update = identity(&parsed.update, flavor.as_ref().map(|flavor| &flavor.update));
+    let product_directory_name = identity(
+        &parsed.product_directory_name,
+        flavor.as_ref().map(|flavor| &flavor.product_directory_name),
+    );
+    let version_from_package = identity(
+        &parsed.version_from_package,
+        flavor.as_ref().map(|flavor| &flavor.version_from_package),
+    );
+    for (what, value) in [
+        ("productcompose edition", &edition),
+        ("productcompose update", &update),
+        (
+            "productcompose product_directory_name",
+            &product_directory_name,
+        ),
+        ("productcompose version_from_package", &version_from_package),
+    ] {
+        if let Some(value) = value {
+            validate_bare_name(what, value)?;
+        }
+    }
+    let _ = (&edition, &update, &product_directory_name);
     let iso = merged_iso(
         parsed.iso.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
@@ -782,9 +859,10 @@ fn parse_productcompose(
         sets: &parsed.packagesets,
     };
     let mut packages: Vec<String> = Vec::new();
+    let mut first_arch_packages: Vec<String> = Vec::new();
     // Stock collects the declared set over every listed
     // architecture; the medium carries all of them.
-    for seen_arch in &architectures {
+    for (index, seen_arch) in architectures.iter().enumerate() {
         for entry in content.iter().chain(unpack.iter()) {
             if content_defaulted
                 && entry == "main"
@@ -793,6 +871,9 @@ fn parse_productcompose(
                 continue;
             }
             for package in resolver.resolve(entry, seen_arch, variant, &mut Vec::new())? {
+                if index == 0 && !first_arch_packages.contains(&package) {
+                    first_arch_packages.push(package.clone());
+                }
                 if !packages.contains(&package) {
                     packages.push(package);
                 }
@@ -811,6 +892,24 @@ fn parse_productcompose(
         if !packages.contains(&dependency) {
             packages.push(dependency);
         }
+    }
+    // product-composer looks version_from_package up in
+    // the pool for the first architecture and dies
+    // without it; the scheduler parser does not declare
+    // it, so refuse a package the resolved set does not
+    // already carry instead of widening the closure.
+    if let Some(package) = &version_from_package
+        && !first_arch_packages.contains(package)
+        && !iso
+            .base
+            .as_ref()
+            .is_some_and(|base| package == &format!("baseiso-{base}"))
+    {
+        return Err(unsupported(format!(
+            "productcompose version_from_package {package:?} is not in the \
+             resolved packages for {}; refusing",
+            architectures[0]
+        )));
     }
     Ok(ProductRecipe {
         name,
@@ -1153,16 +1252,13 @@ packagesets:
         let error = declare_error(&text, Some("extra"));
         assert!(error.contains("source"), "{error}");
         // Milestone is top-level only; a flavor milestone
-        // and a flavor product_directory_name refuse.
-        for key in ["milestone: Beta1", "product_directory_name: example-1"] {
-            let text = FLAVORED.replace(
-                "    content: [extraset]\n    iso:",
-                &format!("    content: [extraset]\n    {key}\n    iso:"),
-            );
-            let needle = key.split(':').next().unwrap();
-            let error = declare_error(&text, Some("extra"));
-            assert!(error.contains(needle), "{needle}: {error}");
-        }
+        // refuses.
+        let text = FLAVORED.replace(
+            "    content: [extraset]\n    iso:",
+            "    content: [extraset]\n    milestone: Beta1\n    iso:",
+        );
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("milestone"), "{error}");
     }
 
     #[test]
@@ -1408,6 +1504,102 @@ packagesets:
             );
             let error = declare_error(&text, None);
             assert!(error.contains(needle), "{reference}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
+    fn product_identity_keys_model_as_composer_delegated() {
+        // Stock-probed on both parsers: the scheduler
+        // parser ignores edition, update,
+        // product_directory_name, and version_from_package
+        // (deps, name, and version unchanged), while
+        // product-composer applies them with selected
+        // flavor values overriding the global ones. The
+        // declared set therefore does not change.
+        let text = format!(
+            "{RECIPE}edition: enterprise\nupdate: sp1\n\
+             product_directory_name: Example-1.0\n\
+             version_from_package: skelcd-example\n"
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        let declared = ProductComposeBackend::new().declare(&request).unwrap();
+        assert_eq!(declared.outputs[0].name, "example");
+
+        // Flavor identity keys override the global ones;
+        // an unselected flavor's keys do not refuse.
+        let text = FLAVORED
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    edition: extra-edition\n    \
+                 update: sp2\n    product_directory_name: Example-Extra\n    \
+                 version_from_package: extra-package\n    iso:",
+            )
+            .replace(
+                "  arm:\n    architectures: [aarch64]",
+                "  arm:\n    edition: ''\n    architectures: [aarch64]",
+            );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+
+        // version_from_package names a package
+        // product-composer looks up in the pool for the
+        // first architecture and dies without; the
+        // scheduler parser does not declare it, so a
+        // package outside the resolved set refuses
+        // instead of silently widening the closure.
+        let text = format!("{RECIPE}version_from_package: missing-package\n");
+        let error = declare_error(&text, None);
+        assert!(error.contains("version_from_package"), "{error}");
+        // In the union over architectures but not in the
+        // first architecture's set is likewise refused:
+        // the composer lookup is first-architecture only.
+        let text = "\
+name: example
+architectures: [x86_64, aarch64]
+content: [main]
+version_from_package: arm-package
+packagesets:
+- name: main
+  add: [x86-set, arm-set]
+- name: x86-set
+  architectures: [x86_64]
+  packages: [x86-package]
+- name: arm-set
+  architectures: [aarch64]
+  packages: [arm-package]
+";
+        let error = declare_error(text, None);
+        assert!(error.contains("version_from_package"), "{error}");
+
+        // Empty identity values refuse: an empty flavor
+        // value does not override in product-composer,
+        // and an empty product_directory_name falls back
+        // to the default directory there.
+        for (text, variant, needle) in [
+            (
+                format!("{RECIPE}product_directory_name: ''\n"),
+                None,
+                "product_directory_name",
+            ),
+            (format!("{RECIPE}edition: ''\n"), None, "edition"),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    edition: ''\n    iso:",
+                ),
+                Some("extra"),
+                "edition",
+            ),
+            (
+                format!("{RECIPE}product_directory_name: a/b\n"),
+                None,
+                "product_directory_name",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
         }
         assert!(ProductComposeBackend::new().claimed().is_empty());
     }

@@ -41,7 +41,12 @@
 //! modelled: the `sbom:<format>` buildflag the stock
 //! recipe consumes refuses by name in the shared
 //! buildflag policy instead of being consumed and
-//! dropped.
+//! dropped. A judged `container-timestamp` buildflag
+//! (numeric epoch, `source_date_epoch` through the
+//! typed request field, or `scm` through the sources
+//! `_scmsync.obsinfo` mtime) stamps podman
+//! `--timestamp=<epoch>`; garbage and a missing named
+//! input refuse instead of stock warn-and-continue.
 //! Containerinfo repos/base-registry fields stay empty
 //! because the shapes filling them refuse above.
 //! A metadata disturl stamps the image label stock
@@ -74,9 +79,10 @@ use super::docker_containerinfo::{
     ContainerInfo, normalize_tag, stock_file_stem, version_from_tags,
 };
 use super::{
-    BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS,
-    docker_build_args, other_artifact_spec, package_identity, read_recipe, staged_recipe_dir,
-    validate_buildflags, validate_image_init, validate_image_plan, workdir,
+    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
+    docker_build_args, other_artifact_spec, package_identity, read_recipe,
+    resolve_container_timestamp, staged_recipe_dir, validate_buildflags, validate_image_init,
+    validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -721,17 +727,27 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        IMAGE_REQUEST_FIELDS
+        CONTAINER_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
         IMAGE_DEPENDENCY_FLAGS
     }
 
+    fn distro_setting_keys(&self) -> &'static [&'static str] {
+        // The buildflags the plan judges whole (the
+        // container timestamp among them).
+        &["buildflags"]
+    }
+
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
         platform(request.arch())?;
         build_arguments(request)?;
+        // Judge the container timestamp whole at init:
+        // a garbage flag or a missing named input refuses
+        // before the root is adopted, not at plan.
+        resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
         if !request.dependencies().is_empty() {
             // Judge the resolved base dependency whole
             // here, before an adapter adopts the root,
@@ -758,6 +774,7 @@ impl RecipeBackend for DockerBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         build_arguments(request)?;
+        resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
@@ -772,7 +789,7 @@ impl RecipeBackend for DockerBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "docker", &["buildflags"])?;
+        validate_image_plan(request, "docker", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
@@ -800,6 +817,12 @@ impl RecipeBackend for DockerBackend {
         if let Some(flavor) = flavor {
             build_args.push(StepText::literal("--build-arg"));
             build_args.push(StepText::literal(format!("BUILD_FLAVOR={flavor}")));
+        }
+        // The judged container timestamp, stamped as
+        // stock stamps it for podman; no flag, no option.
+        if let Some(epoch) = resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?
+        {
+            build_args.push(StepText::literal(format!("--timestamp={epoch}")));
         }
         for tag in &recipe.tags {
             build_args.push(StepText::literal("-t"));
@@ -932,6 +955,131 @@ mod tests {
         assert!(backend.validate_init(&matched).is_ok());
         let mismatched = request.with_variant("other").unwrap();
         assert!(backend.validate_init(&mismatched).is_err());
+    }
+
+    fn with_buildflags(request: BuildRequest, flags: &[&str]) -> BuildRequest {
+        request.with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    flags.iter().map(|flag| flag.to_string()).collect(),
+                )
+                .unwrap(),
+        )
+    }
+
+    fn build_args(request: &BuildRequest) -> Vec<String> {
+        DockerBackend::new()
+            .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+            .unwrap()
+            .build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn plan_stamps_judged_container_timestamp() {
+        // Numeric epoch, canonicalised.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:01767225600"]);
+        assert!(
+            build_args(&request)
+                .iter()
+                .any(|arg| arg == "--timestamp=1767225600"),
+            "{:?}",
+            build_args(&request)
+        );
+        // source_date_epoch through the typed request field.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(
+            build_args(&request)
+                .iter()
+                .any(|arg| arg == "--timestamp=1767225600")
+        );
+        // scm through the sources obsinfo mtime.
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        std::fs::write(
+            dir.join("_scmsync.obsinfo"),
+            "commit: abc\nmtime: 1767225600\n",
+        )
+        .unwrap();
+        let request = with_buildflags(request, &["container-timestamp:scm"]);
+        assert!(
+            build_args(&request)
+                .iter()
+                .any(|arg| arg == "--timestamp=1767225600")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Engine init accepts the retained buildflags
+        // setting the adapter carries.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["genmetaalgo:1"]);
+        let mut registry = buildcrab_core::backend::Registry::new();
+        registry.register(Box::new(DockerBackend::new())).unwrap();
+        let selected = registry.select("docker").unwrap();
+        assert!(buildcrab_core::backend::validate_backend_init(&request, &selected).is_ok());
+        // No flag, no stamp.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        assert!(
+            !build_args(&request)
+                .iter()
+                .any(|arg| arg.starts_with("--timestamp"))
+        );
+    }
+
+    #[test]
+    fn container_timestamp_garbage_and_missing_inputs_refuse_at_every_boundary() {
+        for flags in [
+            &["container-timestamp:banana"][..],
+            &["container-timestamp:source_date_epoch"][..],
+            &["container-timestamp:scm"][..],
+            &["container-timestamp:123", "container-timestamp:456"][..],
+        ] {
+            let (_dir, request) = request_with("Dockerfile", RECIPE);
+            let request = with_buildflags(request, flags);
+            let backend = DockerBackend::new();
+            assert!(backend.validate_init(&request).is_err(), "{flags:?}");
+            assert!(backend.declare(&request).is_err(), "{flags:?}");
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flags:?}"
+            );
+        }
+        // A malformed or repeated obsinfo mtime refuses.
+        for obsinfo in [
+            "commit: abc\n",
+            "mtime: banana\n",
+            "mtime: 0\n",
+            "mtime: 1767225600\nmtime: 1767225600\n",
+        ] {
+            let (dir, request) = request_with("Dockerfile", RECIPE);
+            std::fs::write(dir.join("_scmsync.obsinfo"), obsinfo).unwrap();
+            let request = with_buildflags(request, &["container-timestamp:scm"]);
+            assert!(
+                DockerBackend::new().declare(&request).is_err(),
+                "{obsinfo:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A typed epoch no flag consumes refuses instead
+        // of dropping.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(DockerBackend::new().declare(&request).is_err());
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:123"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert!(DockerBackend::new().declare(&request).is_err());
     }
 
     #[test]

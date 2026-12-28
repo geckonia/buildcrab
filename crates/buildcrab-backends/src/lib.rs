@@ -233,6 +233,16 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
 /// validation, never dropped.
 pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "variant"];
 
+/// Request fields the container image backends (docker,
+/// kiwi) honour: the image fields plus the typed
+/// `source_date_epoch` the `container-timestamp:
+/// source_date_epoch` buildflag resolves through. The
+/// other image backends keep [`IMAGE_REQUEST_FIELDS`], so
+/// an epoch travelling to them refuses instead of
+/// dropping.
+pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] =
+    &["metadata", "release", "variant", "source_date_epoch"];
+
 /// Dependency flags the rpm-closure image backends
 /// honour, shared with the rpm backend's closure shape.
 pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
@@ -269,9 +279,10 @@ pub(crate) fn validate_image_plan(
     request: &BuildRequest,
     label: &str,
     applied_settings: &[&str],
+    request_fields: &[&str],
 ) -> Result<(), BackendError> {
     validate_request(request)?;
-    buildcrab_core::backend::validate_request_fields(request, IMAGE_REQUEST_FIELDS)?;
+    buildcrab_core::backend::validate_request_fields(request, request_fields)?;
     buildcrab_core::backend::validate_dependency_flags(request, IMAGE_DEPENDENCY_FLAGS)?;
     validate_distro_settings(request, applied_settings)?;
     validate_image_init(request, label)
@@ -618,6 +629,176 @@ pub(crate) fn docker_build_args(values: &[String]) -> Result<Vec<String>, Backen
     Ok(stamps)
 }
 
+/// The judged `container-timestamp:VALUE` buildflag the
+/// stock docker and kiwi container recipes consume: a
+/// numeric epoch, `source_date_epoch` (the build
+/// environment epoch, carried here as the typed request
+/// field), or `scm` (the `_scmsync.obsinfo` commit
+/// mtime in the sources). Stock passes any other value
+/// to podman verbatim, silently drops a non-numeric
+/// value for kiwi, and warns-and-continues when the
+/// named input is missing, building at build time
+/// instead of the pinned time. Judged whole instead,
+/// deliberately diverging from stock warn-and-continue:
+/// only the three modelled forms pass, a numeric epoch
+/// is a plausible timestamp (the
+/// `source_date_epoch` ceiling; an explicit `0` pin
+/// stays modelled), conflicting repeats refuse, and a
+/// missing or malformed named input refuses naming the
+/// flag instead of building unpinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerTimestamp {
+    SourceDateEpoch,
+    Scm,
+    Epoch(u64),
+}
+
+/// 2100-01-01 UTC, the plausible-evidence ceiling the
+/// request `source_date_epoch` field judges against.
+const CONTAINER_TIMESTAMP_CEILING: u64 = 4_102_444_800;
+
+fn parse_container_timestamp(value: Option<&str>) -> Option<ContainerTimestamp> {
+    match value {
+        Some("source_date_epoch") => Some(ContainerTimestamp::SourceDateEpoch),
+        Some("scm") => Some(ContainerTimestamp::Scm),
+        Some(value) if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| *epoch <= CONTAINER_TIMESTAMP_CEILING)
+            .map(ContainerTimestamp::Epoch),
+        _ => None,
+    }
+}
+
+/// The judged container timestamp the request's
+/// `buildflags` distro setting carries, if any, with
+/// the whole setting validated under `policy` first so
+/// a malformed sibling flag refuses at the same
+/// boundary. Conflicting repeats refuse in
+/// [`validate_buildflags`]; identical repeats judge as
+/// one.
+pub fn container_timestamp_flag(
+    request: &BuildRequest,
+    policy: BuildflagPolicy,
+) -> Result<Option<ContainerTimestamp>, BackendError> {
+    let Some(values) = request.distro().settings().get("buildflags") else {
+        return Ok(None);
+    };
+    validate_buildflags(
+        values,
+        policy,
+        BuildflagContext {
+            package: package_identity(request.metadata().package(), request.metadata().disturl()),
+            ..Default::default()
+        },
+    )?;
+    Ok(values.iter().find_map(|flag| {
+        flag.strip_prefix("container-timestamp:")
+            .and_then(|value| parse_container_timestamp(Some(value)))
+    }))
+}
+
+/// Resolve the judged container timestamp to the epoch
+/// the plan stamps, or `None` when no flag asks for
+/// one. `consume` is whether this build is a container
+/// build the stock recipe stamps (docker always; kiwi
+/// only its docker/oci container types): a flag on a
+/// build stock does not stamp passes judged and
+/// unstamped, as `dockerarg` passes where no recipe
+/// consumes it, typed epoch included; a typed
+/// `source_date_epoch` travelling with no flag, or a
+/// flag naming another input, refuses instead of
+/// dropping. A consumed
+/// `source_date_epoch` with no epoch on the request,
+/// and a consumed `scm` with no well-formed
+/// `_scmsync.obsinfo` mtime in the sources, refuse
+/// instead of stock warning-and-building-unpinned.
+pub fn resolve_container_timestamp(
+    request: &BuildRequest,
+    policy: BuildflagPolicy,
+    consume: bool,
+) -> Result<Option<u64>, BackendError> {
+    let flag = container_timestamp_flag(request, policy)?;
+    // A non-container build passes the judged flag
+    // unstamped as stock does, typed epoch included: the
+    // adapter carries the build-environment epoch without
+    // knowing the kiwi type, so refusing it here would
+    // break every non-container build in a project that
+    // sets the flag. A typed epoch with no flag, or a
+    // flag naming another input, still refuses below.
+    if !consume && flag == Some(ContainerTimestamp::SourceDateEpoch) {
+        return Ok(None);
+    }
+    if !consume || flag != Some(ContainerTimestamp::SourceDateEpoch) {
+        if request.source_date_epoch().is_some() {
+            return Err(BackendError::Unsupported(
+                "source_date_epoch is not consumed by this build; refusing \
+                 instead of dropping it (container-timestamp:source_date_epoch \
+                 is the consuming buildflag)"
+                    .into(),
+            ));
+        }
+        if !consume {
+            return Ok(None);
+        }
+    }
+    match flag {
+        None => Ok(None),
+        Some(ContainerTimestamp::Epoch(epoch)) => Ok(Some(epoch)),
+        Some(ContainerTimestamp::SourceDateEpoch) => {
+            request.source_date_epoch().map(Some).ok_or_else(|| {
+                BackendError::Unsupported(
+                    "buildflag container-timestamp:source_date_epoch has no \
+                     source_date_epoch on the request; refusing instead of \
+                     building unpinned"
+                        .into(),
+                )
+            })
+        }
+        Some(ContainerTimestamp::Scm) => scm_timestamp(request).map(Some),
+    }
+}
+
+/// The `scm` input judged whole: `_scmsync.obsinfo` at
+/// the sources root, a regular file (never a symlink
+/// out of the sources) carrying exactly one `mtime:`
+/// line with a plausible epoch. Stock takes the first
+/// `mtime:` line verbatim and warns-and-continues when
+/// the file is absent; a missing file, a missing or
+/// repeated mtime, and a malformed epoch refuse here.
+fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError> {
+    let refuse = |why: &str| {
+        BackendError::Unsupported(format!(
+            "buildflag container-timestamp:scm {why}; refusing instead of \
+             building unpinned"
+        ))
+    };
+    let path = request.sources().join("_scmsync.obsinfo");
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|_| refuse("has no _scmsync.obsinfo in the sources"))?;
+    if !metadata.is_file() {
+        return Err(refuse("_scmsync.obsinfo is not a regular file"));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| refuse("_scmsync.obsinfo is not readable UTF-8"))?;
+    let mut mtime: Option<u64> = None;
+    for line in text.lines() {
+        let Some(value) = line.strip_prefix("mtime:") else {
+            continue;
+        };
+        let epoch = parse_container_timestamp(Some(value.trim()))
+            .and_then(|parsed| match parsed {
+                ContainerTimestamp::Epoch(epoch) if epoch > 0 => Some(epoch),
+                _ => None,
+            })
+            .ok_or_else(|| refuse("_scmsync.obsinfo mtime is not a plausible epoch"))?;
+        if mtime.replace(epoch).is_some() {
+            return Err(refuse("_scmsync.obsinfo repeats the mtime line"));
+        }
+    }
+    mtime.ok_or_else(|| refuse("_scmsync.obsinfo carries no mtime line"))
+}
+
 /// Buildflags the plan honours, shared by every backend
 /// and the OBS adapter: scheduler/publisher-decided flags
 /// (already reflected in the dispatch, the resolved
@@ -641,6 +822,7 @@ pub fn validate_buildflags(
 ) -> Result<(), BackendError> {
     let mut full_timestamps: Option<&str> = None;
     let mut ccache_type: Option<&str> = None;
+    let mut container_timestamp: Option<ContainerTimestamp> = None;
     let mut useccache_applies = false;
     for flag in values {
         let (name, value) = match flag.split_once(':') {
@@ -706,6 +888,33 @@ pub fn validate_buildflags(
                 value.is_some_and(|value| parse_dockerarg(value).is_some())
             }
             "dockerarg" => argument,
+            // The stock docker recipe stamps the judged
+            // value as podman --timestamp and the stock
+            // kiwi container recipe as the kiwi-ng
+            // SOURCE_DATE_EPOCH; no other stock recipe
+            // consumes it, so a judged value passes
+            // elsewhere like dockerarg. Garbage refuses
+            // under every policy instead of stock passing
+            // it to podman, dropping it for kiwi, or
+            // warning-and-building-unpinned, and
+            // conflicting repeats refuse instead of one
+            // silently winning.
+            "container-timestamp" => {
+                let judged = parse_container_timestamp(value);
+                if let Some(judged) = judged {
+                    match container_timestamp {
+                        Some(existing) if existing != judged => {
+                            return Err(BackendError::Unsupported(
+                                "buildflag container-timestamp repeats with conflicting \
+                                 values; refusing instead of one silently winning"
+                                    .into(),
+                            ));
+                        }
+                        _ => container_timestamp = Some(judged),
+                    }
+                }
+                judged.is_some()
+            }
             "obsgendiff" => matches!(value, None | Some("0" | "1")),
             // SBOM files for a repository are generated
             // by the publisher, and onlydirectrepos constrains
@@ -1558,7 +1767,6 @@ mod tests {
             "dockerarg:HAS SPACE=amd64",
             "container-build-format:oci",
             "container-compression-format:zstd",
-            "container-timestamp:123",
         ] {
             let error = validate_buildflags(&flags(&[flag]), docker, known).unwrap_err();
             let name = flag.split(':').next().unwrap();
@@ -1586,10 +1794,74 @@ mod tests {
         let kiwi = BuildflagPolicy::kiwi();
         assert!(validate_buildflags(&flags(&["dockerarg:TARGETARCH=amd64"]), kiwi, known).is_ok());
         assert!(validate_buildflags(&flags(&["dockerarg:banana"]), kiwi, known).is_ok());
-        for flag in ["dockerarg", "container-timestamp:123", "kiwiprofile:demo"] {
+        for flag in ["dockerarg", "kiwiprofile:demo"] {
             let error = validate_buildflags(&flags(&[flag]), kiwi, known).unwrap_err();
             let name = flag.split(':').next().unwrap();
             assert!(error.to_string().contains(name), "{flag}: {error}");
+        }
+        // Judged container-timestamp values pass under
+        // every policy (only the docker/kiwi container
+        // plans stamp them); garbage, a bare flag, an
+        // implausible epoch, and conflicting repeats
+        // refuse naming the flag instead of stock
+        // warn-and-continue.
+        for policy in [
+            BuildflagPolicy::rpm(),
+            BuildflagPolicy::scheduler_only(),
+            BuildflagPolicy::docker(),
+            BuildflagPolicy::kiwi(),
+        ] {
+            for flag in [
+                "container-timestamp:123",
+                "container-timestamp:0",
+                "container-timestamp:source_date_epoch",
+                "container-timestamp:scm",
+            ] {
+                assert!(
+                    validate_buildflags(&flags(&[flag]), policy, known).is_ok(),
+                    "{flag} {policy:?}"
+                );
+            }
+            for flag in [
+                "container-timestamp",
+                "container-timestamp:",
+                "container-timestamp:banana",
+                "container-timestamp:-1",
+                "container-timestamp:+123",
+                "container-timestamp:123.0",
+                "container-timestamp:4102444801",
+                "container-timestamp:99999999999999999999",
+                "container-timestamp:scm:extra",
+            ] {
+                let error = validate_buildflags(&flags(&[flag]), policy, known).unwrap_err();
+                assert!(
+                    error.to_string().contains("container-timestamp"),
+                    "{flag}: {error}"
+                );
+            }
+            assert!(
+                validate_buildflags(
+                    &flags(&["container-timestamp:123", "container-timestamp:0123"]),
+                    policy,
+                    known
+                )
+                .is_ok(),
+                "{policy:?}"
+            );
+            for pair in [
+                ["container-timestamp:123", "container-timestamp:456"],
+                ["container-timestamp:scm", "container-timestamp:123"],
+                [
+                    "container-timestamp:source_date_epoch",
+                    "container-timestamp:scm",
+                ],
+            ] {
+                let error = validate_buildflags(&flags(&pair), policy, known).unwrap_err();
+                assert!(
+                    error.to_string().contains("container-timestamp"),
+                    "{pair:?}: {error}"
+                );
+            }
         }
         // Package identity: named package wins, disturl tail
         // needs the srcmd5 shape, recipe stem never counts.

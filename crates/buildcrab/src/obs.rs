@@ -118,6 +118,10 @@ const SUPPORTED_ENV: &[&str] = &[
     "BUILD_RPMS",
     "BUILD_DEBUG",
     "BUILD_RPM_BUILD_STAGE",
+    // Read only when a docker/kiwi container-timestamp
+    // buildflag names it, as the stock recipes read the
+    // build-environment epoch; ambient otherwise.
+    "SOURCE_DATE_EPOCH",
 ];
 
 /// Which processes a lifecycle scan classifies. Production
@@ -155,6 +159,14 @@ impl Env {
                 match value.into_string() {
                     Ok(value) => {
                         vars.insert((*name).to_owned(), value);
+                    }
+                    // SOURCE_DATE_EPOCH is ambient unless a
+                    // container-timestamp flag names it, so a
+                    // non-UTF-8 value refuses only there (the
+                    // sentinel fails the numeric judgement),
+                    // never every build.
+                    Err(_) if *name == "SOURCE_DATE_EPOCH" => {
+                        vars.insert((*name).to_owned(), "\u{fffd}".to_owned());
                     }
                     Err(_) => invalid.push((*name).to_owned()),
                 }
@@ -2342,10 +2354,13 @@ fn resolve_distro(
         // artifacts and no plan models that generation;
         // the other backends' SBOM is publisher-generated.
         // Docker models `dockerarg:NAME=value` as
-        // `--build-arg` stamps judged whole, so its
+        // `--build-arg` stamps judged whole, and docker
+        // and kiwi model the judged
+        // `container-timestamp` buildflag, so their
         // buildflags travel to the backend as the applied
-        // `buildflags` setting (the rpm shape); no other
-        // stock recipe consumes dockerarg.
+        // `buildflags` setting (the rpm shape) instead of
+        // being consumed here; no other stock recipe
+        // consumes dockerarg.
         // Spec buildflags travel to the rpm backend, which
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
@@ -2371,7 +2386,7 @@ fn resolve_distro(
                         },
                     )
                     .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
-                    if build_type == BuildType::Docker {
+                    if matches!(build_type, BuildType::Docker | BuildType::Kiwi) {
                         retained.push((key, values));
                     }
                 } else {
@@ -2409,13 +2424,14 @@ fn resolve_distro(
         let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
         // Settings a non-spec backend applies: arch honours
         // the buildconfig Release template as its pkgrel
-        // stamp opt-in, docker applies its buildflags as
-        // `--build-arg` stamps. Every other setting
-        // refuses rather than travelling to a backend
-        // that drops it.
+        // stamp opt-in, docker and kiwi apply their
+        // buildflags as judged dockerarg /
+        // container-timestamp choices. Every other
+        // setting refuses rather than travelling to a
+        // backend that drops it.
         let applied: &[&str] = match build_type {
             BuildType::Arch => &["release"],
-            BuildType::Docker => &["buildflags"],
+            BuildType::Docker | BuildType::Kiwi => &["buildflags"],
             _ => &[],
         };
         let unapplied: Vec<&str> = settings
@@ -5986,6 +6002,36 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
 /// changelog headings. A bare flag is value 1 and the last
 /// entry wins, as in the stock config parser; only value 1
 /// turns the form on.
+/// The build-environment epoch a judged
+/// `container-timestamp:source_date_epoch` flag names,
+/// judged whole: digits only (as stock kiwi judges it)
+/// and a plausible timestamp (the typed field's bound;
+/// an epoch of 0 refuses, the numeric flag form is the
+/// explicit zero pin). Docker is always a container
+/// build, so a malformed or implausible epoch refuses
+/// naming the variable. For kiwi the adapter does not
+/// know the image type and stock reads the epoch only
+/// for its container type, so a malformed or
+/// implausible epoch is left unstamped: a container
+/// type then refuses at the backend for the missing
+/// epoch, a non-container type passes unstamped as
+/// stock.
+fn container_env_epoch(backend: &str, epoch: &str) -> Result<Option<u64>, String> {
+    let judged = (!epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()))
+        .then(|| epoch.parse::<u64>().ok())
+        .flatten()
+        .filter(|epoch| *epoch > 0 && *epoch <= 4_102_444_800);
+    match judged {
+        Some(epoch) => Ok(Some(epoch)),
+        None if backend == "docker" => Err(
+            "SOURCE_DATE_EPOCH is not a plausible numeric epoch; refusing \
+             instead of building unpinned"
+                .to_owned(),
+        ),
+        None => Ok(None),
+    }
+}
+
 fn changelog_full_timestamps(distro: &DistroConfig) -> bool {
     let mut value: Option<&str> = None;
     if let Some(flags) = distro.settings().get("buildflags") {
@@ -6540,6 +6586,33 @@ fn build_request(
             .with_changelog(changelog)
             .and_then(|request| request.with_source_date_epoch(epoch))
             .map_err(|error| format!("{changes_name}: {error}"))?;
+    }
+    // The judged `container-timestamp:source_date_epoch`
+    // channel: the stock docker/kiwi recipes read the
+    // build-environment SOURCE_DATE_EPOCH, so the adapter
+    // carries that epoch as the typed request field the
+    // backend stamps. No epoch in the environment leaves
+    // the field unset and the backend refuses instead of
+    // stock warning-and-building-unpinned; a malformed
+    // or implausible epoch refuses here naming the
+    // variable for docker, and is left unstamped for
+    // kiwi (see `container_env_epoch`).
+    if matches!(backend, "docker" | "kiwi")
+        && request
+            .distro()
+            .settings()
+            .get("buildflags")
+            .is_some_and(|flags| {
+                flags
+                    .iter()
+                    .any(|flag| flag == "container-timestamp:source_date_epoch")
+            })
+        && let Some(epoch) = env.get("SOURCE_DATE_EPOCH")
+        && let Some(epoch) = container_env_epoch(backend, epoch)?
+    {
+        request = request
+            .with_source_date_epoch(epoch)
+            .map_err(|error| format!("SOURCE_DATE_EPOCH: {error}"))?;
     }
     if args.baselibs == Some("baselibs-internal") && backend == "rpm" {
         request = request.with_baselibs_internal(true);
@@ -12547,9 +12620,8 @@ Source: demo
                 assert!(error.contains("sbom"), "{build_type:?} {format}: {error}");
             }
             // Scheduler flags beside no SBOM request still
-            // pass; docker's buildflags travel to the
-            // backend that judges them whole, kiwi's are
-            // consumed here.
+            // pass; docker/kiwi buildflags travel to the
+            // backend that judges them whole.
             fs::write(
                 &dist,
                 format!(
@@ -12561,15 +12633,80 @@ Source: demo
             .unwrap();
             let (distro, _) =
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None).unwrap();
-            if build_type == BuildType::Docker {
+            if matches!(build_type, BuildType::Docker | BuildType::Kiwi) {
                 assert_eq!(
                     distro.settings().get("buildflags").map(Vec::as_slice),
                     Some(["genmetaalgo:1".to_owned()].as_slice()),
-                    "{distro:?}"
+                    "{build_type:?} {distro:?}"
                 );
             } else {
                 assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
             }
+        }
+    }
+
+    #[test]
+    fn buildconfig_container_timestamp_travels_to_docker_and_kiwi() {
+        // Judged container-timestamp values travel to the
+        // docker/kiwi backends that stamp them; garbage
+        // refuses here instead of stock warn-and-continue.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
+        for build_type in [BuildType::Docker, BuildType::Kiwi] {
+            for flag in [
+                "container-timestamp:1767225600",
+                "container-timestamp:source_date_epoch",
+                "container-timestamp:scm",
+            ] {
+                fs::write(
+                    &dist,
+                    format!(
+                        "Type: {}\nBuildFlags: {flag}\n\
+                         Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                        build_type.name()
+                    ),
+                )
+                .unwrap();
+                let (distro, _) =
+                    resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
+                        .unwrap();
+                assert_eq!(
+                    distro.settings().get("buildflags").map(Vec::as_slice),
+                    Some([flag.to_owned()].as_slice()),
+                    "{build_type:?} {flag}"
+                );
+            }
+            fs::write(
+                &dist,
+                format!(
+                    "Type: {}\nBuildFlags: container-timestamp:banana\n\
+                     Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                    build_type.name()
+                ),
+            )
+            .unwrap();
+            let error = resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
+                .unwrap_err();
+            assert!(
+                error.contains("container-timestamp"),
+                "{build_type:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_env_epoch_judged_whole_per_backend() {
+        for backend in ["docker", "kiwi"] {
+            assert_eq!(
+                container_env_epoch(backend, "1767225600").unwrap(),
+                Some(1_767_225_600),
+                "{backend}"
+            );
+        }
+        for epoch in ["banana", "+1767225600", "1767225600 ", "0", "4102444801"] {
+            assert!(container_env_epoch("docker", epoch).is_err(), "{epoch}");
+            assert_eq!(container_env_epoch("kiwi", epoch).unwrap(), None, "{epoch}");
         }
     }
 
@@ -12643,7 +12780,8 @@ Source: demo
             Some(["genmetaalgo:1".to_owned()].as_slice()),
             "{distro:?}"
         );
-        // Kiwi does not consume dockerarg: unchanged.
+        // Kiwi does not consume dockerarg: unchanged, and
+        // the flag travels judged with the rest.
         write(BuildType::Kiwi, "dockerarg:TARGETARCH=amd64");
         let (distro, _) = resolve_distro(
             &args,
@@ -12654,7 +12792,11 @@ Source: demo
             None,
         )
         .unwrap();
-        assert!(distro.settings().is_empty(), "{distro:?}");
+        assert_eq!(
+            distro.settings().get("buildflags").map(Vec::as_slice),
+            Some(["dockerarg:TARGETARCH=amd64".to_owned()].as_slice()),
+            "{distro:?}"
+        );
     }
 
     #[test]

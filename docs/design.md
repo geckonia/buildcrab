@@ -199,7 +199,9 @@ Target supported set (not yet supported):
   kiwi-ng delegation over the offline closure; product
   type, repository, profiles, containerconfig, include,
   containers, extension, and unknown top-level elements
-  refuse by name), unclaimed
+  refuse by name; a judged `container-timestamp`
+  buildflag stamps the kiwi-ng `SOURCE_DATE_EPOCH` for
+  the docker/oci container types), unclaimed
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
@@ -225,7 +227,13 @@ Target supported set (not yet supported):
   `BUILD_FLAVOR=<flavor>` for a flavour recipe),
   judged whole — a malformed dockerarg refuses by
   name where stock silently ignores it, a deliberate
-  divergence from stock's fail-open shape;
+  divergence from stock's fail-open shape; a judged
+  `container-timestamp` buildflag (numeric epoch,
+  `source_date_epoch` through the typed request field /
+  build-environment epoch, or `scm` through the sources
+  `_scmsync.obsinfo` mtime) stamps podman
+  `--timestamp=<epoch>`, garbage and a missing named
+  input refusing instead of stock warn-and-continue;
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant),
   unclaimed

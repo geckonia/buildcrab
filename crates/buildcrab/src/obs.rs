@@ -1224,6 +1224,29 @@ fn absolutize(env: &Env, path: &Path) -> PathBuf {
     }
 }
 
+/// Recipe file name with any `_service:` prefix stripped.
+fn stripped_recipe_name(path: &Path) -> OsString {
+    strip_service_prefix_os(path.file_name().unwrap_or_default())
+}
+
+/// Whether a directory-scan candidate is a `.dsc` recipe,
+/// including a non-UTF-8 name claiming by extension.
+fn is_dsc_candidate(path: &Path) -> bool {
+    let stripped = stripped_recipe_name(path);
+    if let Some(text) = stripped.to_str() {
+        return text.ends_with(".dsc");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        stripped.as_bytes().ends_with(b".dsc")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
     let positional = match args.recipes.as_slice() {
         [] => env.cwd.clone(),
@@ -1247,9 +1270,52 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
         }
         let control = positional.join("debian/control");
         if control.is_file() {
-            candidates.push(control);
+            candidates.push(control.clone());
         }
         candidates.sort();
+        // Stock directory expansion resolves the deb shapes
+        // by precedence within the dsc type: `*.dsc` first,
+        // then the `debian.control` overlay, then
+        // `debian/control`. A directory whose candidates are
+        // all deb shapes therefore has one stock pick when
+        // exactly one `.dsc` is present, or the overlay
+        // beside the tree control with no `.dsc`; a tree
+        // carrying both the `debian/` tree and the overlay
+        // builds with the overlay recipe instead of refusing
+        // as ambiguous. Several `.dsc` files are several
+        // stock builds and stay ambiguous under one verdict
+        // per build, as does any candidate of another type
+        // beside the deb shapes and, with no `.dsc`, plain
+        // beside `_service:`-prefixed overlay spellings (a
+        // lone prefixed overlay counts, as the source view
+        // strips it to the overlay name; beside a single
+        // `.dsc` the pick is the `.dsc` and the source view
+        // refuses the stripping collision). A symlinked
+        // overlay or
+        // tree still refuses in the source view / backend
+        // as before.
+        if candidates.len() > 1 {
+            let is_overlay = |path: &PathBuf| stripped_recipe_name(path) == "debian.control";
+            let deb_shape =
+                |path: &PathBuf| path == &control || is_dsc_candidate(path) || is_overlay(path);
+            if candidates.iter().all(deb_shape) {
+                let dsc: Vec<&PathBuf> = candidates
+                    .iter()
+                    .filter(|path| is_dsc_candidate(path))
+                    .collect();
+                if let [one] = dsc.as_slice() {
+                    return recipe_from_file(one);
+                }
+                if dsc.is_empty() && candidates.iter().filter(|path| is_overlay(path)).count() == 1
+                {
+                    let overlay = candidates
+                        .iter()
+                        .find(|path| is_overlay(path))
+                        .expect("counted one overlay");
+                    return recipe_from_file(overlay);
+                }
+            }
+        }
         return match candidates.as_slice() {
             [one] => recipe_from_file(one),
             [] => Err(format!(
@@ -8447,6 +8513,110 @@ mod tests {
         let error = resolve_recipe(&args, &env(dir.path())).unwrap_err();
         assert!(error.contains("ambiguous"), "{error}");
     }
+
+    #[test]
+    fn directory_overlay_recipe_wins_over_debian_control() {
+        // Stock directory expansion picks `debian.control`
+        // before `debian/control` when no `.dsc` is present:
+        // a tree carrying both the `debian/` tree and the
+        // overlay builds with the overlay recipe instead of
+        // refusing the directory as ambiguous.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("debian")).unwrap();
+        fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+        fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+        fs::write(
+            dir.path().join("debian.changelog"),
+            "demo (1) unstable; urgency=low\n",
+        )
+        .unwrap();
+        let args = parse_ok(&[]);
+        let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+        assert_eq!(recipe.build_type, BuildType::Dsc);
+        assert_eq!(recipe.relative, PathBuf::from("debian.control"));
+        assert_eq!(recipe.file_name, "debian.control");
+        assert_eq!(recipe.sources, dir.path());
+    }
+
+    #[test]
+    fn directory_dsc_wins_over_overlay_and_control() {
+        // Stock directory expansion tries `*.dsc` first; the
+        // overlay and the tree control are only fallbacks
+        // when no `.dsc` is present.
+        for overlay in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("debian")).unwrap();
+            fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+            if overlay {
+                fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+            }
+            fs::write(dir.path().join("demo.dsc"), "Source: demo\n").unwrap();
+            let args = parse_ok(&[]);
+            let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+            assert_eq!(recipe.build_type, BuildType::Dsc);
+            assert_eq!(recipe.relative, PathBuf::from("demo.dsc"));
+            assert_eq!(recipe.sources, dir.path());
+        }
+        // The debtransform shape: overlay beside the `.dsc`
+        // with no tree at all also picks the `.dsc`.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+        fs::write(dir.path().join("demo.dsc"), "Source: demo\n").unwrap();
+        let args = parse_ok(&[]);
+        let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+        assert_eq!(recipe.relative, PathBuf::from("demo.dsc"));
+    }
+
+    #[test]
+    fn directory_deb_precedence_stays_ambiguous_beyond_one_pick() {
+        // Several `.dsc` files are several stock builds, and
+        // a recipe of another type beside the deb shapes has
+        // no claimed precedence: both stay ambiguous.
+        for extra in ["other.dsc", "a.spec"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("debian")).unwrap();
+            fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+            fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+            fs::write(dir.path().join("demo.dsc"), "Source: demo\n").unwrap();
+            fs::write(dir.path().join(extra), "Source: other\n").unwrap();
+            let args = parse_ok(&[]);
+            let error = resolve_recipe(&args, &env(dir.path())).unwrap_err();
+            assert!(error.contains("ambiguous"), "{extra}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("debian")).unwrap();
+        fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+        fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+        fs::write(dir.path().join("a.spec"), "Name: a\n").unwrap();
+        let args = parse_ok(&[]);
+        let error = resolve_recipe(&args, &env(dir.path())).unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_service_prefixed_overlay_wins_but_duplicate_overlay_refuses() {
+        // `_service:` names strip to the overlay spelling in
+        // the source view, so a lone prefixed overlay takes
+        // the same precedence; plain beside prefixed is two
+        // overlay candidates and stays ambiguous.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("debian")).unwrap();
+        fs::write(dir.path().join("debian/control"), "Source: tree\n").unwrap();
+        fs::write(
+            dir.path().join("_service:obs_scm:debian.control"),
+            "Source: overlay\n",
+        )
+        .unwrap();
+        let args = parse_ok(&[]);
+        let recipe = resolve_recipe(&args, &env(dir.path())).unwrap();
+        assert_eq!(recipe.relative, PathBuf::from("debian.control"));
+
+        fs::write(dir.path().join("debian.control"), "Source: overlay\n").unwrap();
+        let error = resolve_recipe(&args, &env(dir.path())).unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+    }
+
     fn run_args(args: &[&str], cwd: &Path) -> i32 {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         run_with_env(&args, &registry().unwrap(), &env(cwd))

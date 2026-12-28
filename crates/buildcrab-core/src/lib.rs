@@ -9,6 +9,7 @@ pub(crate) mod archive_names;
 pub mod artifacts;
 pub mod backend;
 pub mod contract;
+pub mod declaration;
 pub mod engine;
 pub mod install;
 pub mod metrics;

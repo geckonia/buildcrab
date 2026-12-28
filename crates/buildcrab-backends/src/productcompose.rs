@@ -62,10 +62,12 @@
 //! composer-delegated the same way: the scheduler
 //! parser ignores them except the top-level
 //! `OBS_unordered_product_repos` switch, which
-//! declares repository layering the core contract
-//! does not carry, so that switch refuses by name
-//! stated globally or in the selected flavor,
-//! where the scheduler parser silently drops it.
+//! declares unordered repository layering on the
+//! declaration, typed instead of as stock's
+//! pseudo-dependency; a flavor-only statement of
+//! the switch and a flavor remove of the global
+//! switch refuse by name, as the scheduler parser
+//! silently drops both.
 //! A selected flavor appends its `build_options`
 //! to the global list and removes
 //! `remove_build_options` from it sequentially, as
@@ -124,9 +126,23 @@
 //! refuses by name: product-composer never reads
 //! that key, only the build-options entry blocks
 //! embargoed updates, so the stated intent would
-//! silently drop. Source, debug, and
-//! every other top-level or flavor key refuse by
-//! name. The `__all__` set refuses when applicable: it names the whole
+//! silently drop. The source and debug medium
+//! dispositions declare typed on the declaration,
+//! source before debug: the scheduler parser
+//! supplies the auxiliary packages unless the
+//! global value is drop, product-composer merges a
+//! truthy flavor value over it and links include
+//! into the main medium, split into a medium of
+//! its own, and drop or an unstated value nowhere,
+//! so an unstated disposition and a flavor drop
+//! over a supplying global value declare
+//! supplied-unlinked and a flavor include/split
+//! over a global drop refuses by name, as it would
+//! link packages the scheduler never supplies. A
+//! disposition outside drop/include/split in the
+//! global value or any flavor refuses by name, as
+//! the composer schema dies on it. Every other
+//! top-level or flavor key refuses by name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
 //! Qualified set references (`set architecture=x
 //! flavor=y`, in the stock qualifier order) resolve
@@ -148,6 +164,9 @@ use buildcrab_core::backend::{
     PlanContext, RecipeBackend, recipe_inside_sources,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::declaration::{
+    AuxiliaryPackages, MediumDeclaration, MediumDisposition, RepositoryLayering,
+};
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::{RunAs, StepText};
 use serde::Deserialize;
@@ -228,6 +247,12 @@ struct ProductCompose {
     bcntsynctag: Option<String>,
     #[serde(default)]
     repodata: Option<String>,
+    // Judged against the composer disposition
+    // vocabulary in the pre-scan, in every flavor too.
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    debug: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     installcheck: Vec<String>,
     #[serde(default)]
@@ -299,6 +324,10 @@ struct Flavor {
     version_from_package: Option<String>,
     #[serde(default)]
     repodata: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    debug: Option<String>,
     #[serde(default)]
     installcheck: Option<Vec<String>>,
     #[serde(default)]
@@ -373,6 +402,8 @@ struct ProductRecipe {
     flavor: Option<String>,
     milestone: Option<String>,
     baseiso: Option<String>,
+    media: Vec<MediumDeclaration>,
+    repository_layering: RepositoryLayering,
 }
 
 /// Refuse an unmodelled key by its own name instead of
@@ -407,6 +438,8 @@ const NULL_FLAVOR_VALUE_KEYS: &[&str] = &[
     "product_directory_name",
     "version_from_package",
     "repodata",
+    "source",
+    "debug",
     "installcheck",
     "supportstatus_override_from",
     "set_updateinfo_from",
@@ -467,12 +500,39 @@ fn check_flavor_tree_keys(flavor: &yaml_serde::Mapping) -> Result<(), BackendErr
     Ok(())
 }
 
+/// The source/debug medium dispositions against
+/// product-composer's schema, which validates the whole
+/// document before merging the selected flavor: a
+/// disposition outside drop/include/split in the global
+/// value or any flavor dies there for the selected job
+/// too, while the scheduler parser reads every non-drop
+/// value as medium 1 and would declare a supply the
+/// composer never builds. A null value is the unstated
+/// shape and passes.
+fn check_medium_keys(mapping: &yaml_serde::Mapping, what: &str) -> Result<(), BackendError> {
+    for key in ["source", "debug"] {
+        if let Some(value) = mapping.get(key)
+            && !value.is_null()
+            && !matches!(value.as_str(), Some("drop" | "include" | "split"))
+        {
+            return Err(unsupported(match value.as_str() {
+                Some(value) => format!(
+                    "productcompose {what}{key} {value:?} is not modelled; \
+                     refusing"
+                ),
+                None => format!("productcompose {what}{key} is not modelled; refusing"),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Build options in product-composer's schema. Every
 /// stated value is judged against it, in an unselected
 /// flavor too, as the schema validates the whole
 /// document before merging the selected flavor. The
-/// unordered-repos switch is schema-valid here; it
-/// refuses where it is stated for this job, in
+/// unordered-repos switch is schema-valid here; where
+/// it is stated for this job is judged in
 /// `parse_productcompose`.
 const BUILD_OPTIONS: &[&str] = &[
     "abort_on_empty_updateinfo",
@@ -778,6 +838,8 @@ fn check_nested_keys(
             "version_from_package",
             "bcntsynctag",
             "repodata",
+            "source",
+            "debug",
             "installcheck",
             "build_options",
             "remove_build_options",
@@ -795,6 +857,7 @@ fn check_nested_keys(
     check_schema(mapping)?;
     check_vendor(mapping)?;
     check_composer_string_keys(mapping, "")?;
+    check_medium_keys(mapping, "")?;
     check_scc(mapping.get("scc"), "scc")?;
     if mapping
         .get("flavors")
@@ -829,6 +892,7 @@ fn check_nested_keys(
                 check_build_option_list(flavor, "build_options")?;
                 check_build_option_list(flavor, "remove_build_options")?;
                 check_composer_string_keys(flavor, "flavor ")?;
+                check_medium_keys(flavor, "flavor ")?;
                 check_scc(flavor.get("scc"), "flavor scc")?;
             }
         }
@@ -874,6 +938,8 @@ fn check_nested_keys(
                 "product_directory_name",
                 "version_from_package",
                 "repodata",
+                "source",
+                "debug",
                 "installcheck",
                 "build_options",
                 "remove_build_options",
@@ -1422,6 +1488,38 @@ fn effective_truthy<'a>(
     }
 }
 
+/// One auxiliary medium's declared disposition from the
+/// global and selected-flavor values. The scheduler
+/// parser reads only the global value: it supplies the
+/// packages unless that value is drop. Product-composer
+/// merges a truthy flavor value over the global one and
+/// links include into the main medium, split into a
+/// medium of its own, and drop or an unstated value
+/// nowhere. The declaration carries both halves: a
+/// flavor include/split over a global drop would link
+/// packages the scheduler never supplies and refuses by
+/// name, while a flavor drop over a global value that
+/// supplies declares supplied-unlinked, as stock does.
+/// Every stated value was already judged against the
+/// composer vocabulary in the pre-scan.
+fn medium_disposition(
+    key: &str,
+    global: Option<&String>,
+    flavor: Option<&String>,
+) -> Result<MediumDisposition, BackendError> {
+    let effective = flavor.or(global).map(String::as_str);
+    match (global.map(String::as_str), effective) {
+        (Some("drop"), Some("include" | "split")) => Err(unsupported(format!(
+            "productcompose flavor {key} is modelled only when the \
+             global {key} supplies it; refusing"
+        ))),
+        (Some("drop"), _) => Ok(MediumDisposition::Dropped),
+        (_, Some("include")) => Ok(MediumDisposition::Included),
+        (_, Some("split")) => Ok(MediumDisposition::Split),
+        _ => Ok(MediumDisposition::SuppliedUnlinked),
+    }
+}
+
 fn parse_productcompose(
     text: &str,
     arch: &str,
@@ -1633,31 +1731,31 @@ fn parse_productcompose(
     // Build options are composer-delegated: the
     // scheduler parser ignores them except the
     // top-level unordered-repos switch, which declares
-    // repository layering the core contract does not
-    // carry, so that switch refuses stated globally
-    // (even when a flavor removes it, as the scheduler
-    // declaration stands) or in the selected flavor,
-    // where the scheduler parser silently drops it and
-    // product-composer never consumes it. The selected
-    // flavor appends its options to the global list
-    // and removes its remove list from the result
-    // sequentially, as product-composer merges them;
-    // removing an option that is not set crashes
-    // there and refuses here. A top-level remove list
-    // is ignored by both parsers, so its entries
+    // unordered repository layering (stock carries it as
+    // a pseudo-dependency; the declaration carries it
+    // typed) and product-composer never consumes. A
+    // flavor-only statement of the switch refuses, as
+    // the scheduler parser silently drops it, and so
+    // does a flavor remove of the global switch, as the
+    // scheduler declaration stands and the stated
+    // ordered intent would silently not happen; a flavor
+    // restating the global switch declares the same
+    // layering. The selected flavor appends its options
+    // to the global list and removes its remove list
+    // from the result sequentially, as product-composer
+    // merges them; removing an option that is not set
+    // crashes there and refuses here. A top-level remove
+    // list is ignored by both parsers, so its entries
     // refuse instead of silently dropping; a bare or
     // empty one is a no-op and passes. Every stated
     // entry was already judged against the composer
     // schema in the pre-scan, unselected flavors
     // included.
     let mut build_options: Vec<&str> = Vec::new();
+    let mut repository_layering = RepositoryLayering::Layered;
     for option in parsed.build_options.iter().flatten() {
         if option == "OBS_unordered_product_repos" {
-            return Err(unsupported(
-                "productcompose build_options entry \
-                 \"OBS_unordered_product_repos\" is not modelled; refusing"
-                    .into(),
-            ));
+            repository_layering = RepositoryLayering::Unordered;
         }
         build_options.push(option);
     }
@@ -1672,17 +1770,27 @@ fn parse_productcompose(
     }
     if let Some(flavor) = &flavor {
         for option in flavor.build_options.iter().flatten() {
-            if option == "OBS_unordered_product_repos" {
+            if option == "OBS_unordered_product_repos"
+                && repository_layering == RepositoryLayering::Layered
+            {
                 return Err(unsupported(
                     "productcompose flavor build_options entry \
-                     \"OBS_unordered_product_repos\" is not modelled; \
-                     refusing"
+                     \"OBS_unordered_product_repos\" is modelled only \
+                     globally; refusing"
                         .into(),
                 ));
             }
             build_options.push(option);
         }
         for option in flavor.remove_build_options.iter().flatten() {
+            if option == "OBS_unordered_product_repos" {
+                return Err(unsupported(
+                    "productcompose flavor remove_build_options entry \
+                     \"OBS_unordered_product_repos\" is not modelled; \
+                     refusing"
+                        .into(),
+                ));
+            }
             let Some(index) = build_options.iter().position(|seen| seen == option) else {
                 return Err(unsupported(format!(
                     "productcompose flavor remove_build_options entry \
@@ -1794,6 +1902,24 @@ fn parse_productcompose(
                 .into(),
         ));
     }
+    let media = vec![
+        MediumDeclaration {
+            packages: AuxiliaryPackages::Source,
+            disposition: medium_disposition(
+                "source",
+                parsed.source.as_ref(),
+                flavor.as_ref().and_then(|flavor| flavor.source.as_ref()),
+            )?,
+        },
+        MediumDeclaration {
+            packages: AuxiliaryPackages::Debug,
+            disposition: medium_disposition(
+                "debug",
+                parsed.debug.as_ref(),
+                flavor.as_ref().and_then(|flavor| flavor.debug.as_ref()),
+            )?,
+        },
+    ];
     let iso = merged_iso(
         parsed.iso.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
@@ -1905,6 +2031,8 @@ fn parse_productcompose(
         flavor: variant.map(str::to_owned),
         milestone: parsed.milestone.clone(),
         baseiso: iso.base.clone(),
+        media,
+        repository_layering,
     })
 }
 
@@ -1927,6 +2055,8 @@ fn declaration(request: &BuildRequest, recipe: &ProductRecipe) -> Declaration {
             kind: "productcompose".into(),
             name_is_placeholder: false,
         }],
+        media: recipe.media.clone(),
+        repository_layering: recipe.repository_layering,
     }
 }
 
@@ -2237,13 +2367,6 @@ packagesets:
         let text = FLAVORED.replace("content: [extraset]\n    iso:", "content: []\n    iso:");
         let error = declare_error(&text, Some("extra"));
         assert!(error.contains("content"), "{error}");
-        // Unmodelled flavor keys refuse by name.
-        let text = FLAVORED.replace(
-            "    content: [extraset]\n    iso:",
-            "    content: [extraset]\n    source: split\n    iso:",
-        );
-        let error = declare_error(&text, Some("extra"));
-        assert!(error.contains("source"), "{error}");
         // Milestone is top-level only; a flavor milestone
         // refuses.
         let text = FLAVORED.replace(
@@ -2924,6 +3047,178 @@ packagesets:
     }
 
     #[test]
+    fn source_debug_media_and_unordered_repos_declare_typed() {
+        use buildcrab_core::declaration::{
+            AuxiliaryPackages, MediumDeclaration, MediumDisposition, RepositoryLayering,
+        };
+        let medium = |packages, disposition| MediumDeclaration {
+            packages,
+            disposition,
+        };
+        let declared = |text: &str, variant: Option<&str>| {
+            let (_dir, request) = request_with_variant(text, variant);
+            ProductComposeBackend::new().declare(&request).unwrap()
+        };
+        // Absent: the scheduler supplies source/debug on
+        // the main medium, product-composer links neither.
+        let declaration = declared(RECIPE, None);
+        assert_eq!(
+            declaration.media,
+            [
+                medium(
+                    AuxiliaryPackages::Source,
+                    MediumDisposition::SuppliedUnlinked
+                ),
+                medium(
+                    AuxiliaryPackages::Debug,
+                    MediumDisposition::SuppliedUnlinked
+                ),
+            ]
+        );
+        assert_eq!(declaration.repository_layering, RepositoryLayering::Layered);
+        // Stated dispositions declare as stated, in medium
+        // order, and the unordered switch declares typed
+        // layering instead of a pseudo-dependency.
+        let text = format!(
+            "{RECIPE}source: split\ndebug: include\n\
+             build_options: [OBS_unordered_product_repos]\n"
+        );
+        let declaration = declared(&text, None);
+        assert_eq!(
+            declaration.media,
+            [
+                medium(AuxiliaryPackages::Source, MediumDisposition::Split),
+                medium(AuxiliaryPackages::Debug, MediumDisposition::Included),
+            ]
+        );
+        assert_eq!(
+            declaration.repository_layering,
+            RepositoryLayering::Unordered
+        );
+        assert!(
+            !declaration
+                .dependencies
+                .iter()
+                .any(|dep| dep.name.starts_with("--")),
+            "{:?}",
+            declaration.dependencies
+        );
+        let text = format!("{RECIPE}source: drop\ndebug: drop\n");
+        let declaration = declared(&text, None);
+        assert_eq!(
+            declaration.media,
+            [
+                medium(AuxiliaryPackages::Source, MediumDisposition::Dropped),
+                medium(AuxiliaryPackages::Debug, MediumDisposition::Dropped),
+            ]
+        );
+        // A selected flavor overrides truthy-only, as
+        // product-composer merges it; a flavor drop over a
+        // global split keeps the scheduler supply and links
+        // nowhere, and a null flavor value inherits.
+        let text = FLAVORED
+            .replace(
+                "content: [mainset]\n",
+                "content: [mainset]\nsource: split\ndebug: split\n",
+            )
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    source: drop\n    debug:\n    iso:",
+            );
+        let declaration = declared(&text, Some("extra"));
+        assert_eq!(
+            declaration.media,
+            [
+                medium(
+                    AuxiliaryPackages::Source,
+                    MediumDisposition::SuppliedUnlinked
+                ),
+                medium(AuxiliaryPackages::Debug, MediumDisposition::Split),
+            ]
+        );
+        // A flavor include/split over a global drop would
+        // link packages the scheduler never supplies, a
+        // flavor-only unordered switch and a flavor remove
+        // of the global switch state intent the scheduler
+        // silently drops, and a disposition outside
+        // drop/include/split in the global value or any
+        // flavor dies in the composer schema: all refuse
+        // by name.
+        for (text, variant, needle) in [
+            (
+                FLAVORED
+                    .replace("content: [mainset]\n", "content: [mainset]\nsource: drop\n")
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    source: split\n    iso:",
+                    ),
+                Some("extra"),
+                "source",
+            ),
+            (
+                FLAVORED
+                    .replace("content: [mainset]\n", "content: [mainset]\ndebug: drop\n")
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    debug: include\n    iso:",
+                    ),
+                Some("extra"),
+                "debug",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    \
+                     build_options: [OBS_unordered_product_repos]\n    iso:",
+                ),
+                Some("extra"),
+                "OBS_unordered_product_repos",
+            ),
+            (
+                FLAVORED
+                    .replace(
+                        "content: [mainset]\n",
+                        "content: [mainset]\n\
+                         build_options: [OBS_unordered_product_repos]\n",
+                    )
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    \
+                         remove_build_options: [OBS_unordered_product_repos]\n    iso:",
+                    ),
+                Some("extra"),
+                "OBS_unordered_product_repos",
+            ),
+            (format!("{RECIPE}source: banana\n"), None, "source"),
+            (format!("{RECIPE}debug: 42\n"), None, "debug"),
+            (format!("{RECIPE}source: ''\n"), None, "source"),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    source: banana\n    architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "source",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // Schema-valid dispositions and the unordered
+        // switch in an unselected flavor do not refuse the
+        // selected job; they declare in their own job.
+        let text = FLAVORED.replace(
+            "  arm:\n    architectures: [aarch64]",
+            "  arm:\n    source: split\n    \
+             build_options: [OBS_unordered_product_repos]\n    \
+             architectures: [aarch64]",
+        );
+        let declaration = declared(&text, Some("extra"));
+        assert_eq!(declaration.repository_layering, RepositoryLayering::Layered);
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
     fn build_options_model_as_composer_delegated() {
         // The scheduler parser ignores build options
         // except the top-level unordered-repos switch;
@@ -2977,10 +3272,9 @@ packagesets:
         assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
 
         // Shapes stock dies on or silently drops refuse
-        // by name: the unordered-repos switch (the
-        // scheduler declares repository layering the
-        // core contract does not carry, and a flavor
-        // statement of it is silently dropped there), an
+        // by name: a flavor statement of the
+        // unordered-repos switch (the scheduler parser
+        // silently drops it there), an
         // option outside the composer schema in the
         // global value or any flavor, a bare global
         // build_options or selected-flavor list
@@ -2988,11 +3282,6 @@ packagesets:
         // remove both parsers ignore, and a flavor
         // remove of an option that is not set.
         for (text, variant, needle) in [
-            (
-                format!("{RECIPE}build_options: [OBS_unordered_product_repos]\n"),
-                None,
-                "OBS_unordered_product_repos",
-            ),
             (
                 format!("{RECIPE}build_options: [bogus_option]\n"),
                 None,
@@ -3570,8 +3859,6 @@ architectures: [x86_64]\ncontent: [main]\npackagesets:\n\
     #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
-            (format!("{RECIPE}source: split\n"), "source"),
-            (format!("{RECIPE}debug: split\n"), "debug"),
             (format!("{RECIPE}iso:\n  vendor_id: EXAMPLE\n"), "vendor_id"),
             (format!("{RECIPE}iso:\n  checksums: [md5]\n"), "checksums"),
             (format!("{RECIPE}iso:\n  tree: keep\n"), "tree"),

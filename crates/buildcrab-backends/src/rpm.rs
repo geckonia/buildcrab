@@ -473,6 +473,7 @@ impl RpmBackend {
             inputs,
             dependencies: dedup_dependencies(&summary.build_requires),
             outputs,
+            ..Default::default()
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
         Ok(declaration)

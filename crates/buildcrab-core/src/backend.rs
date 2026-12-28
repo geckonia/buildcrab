@@ -19,6 +19,7 @@ use crate::contract::{
     DependencyRef, ErrorKind, ExecutionMode, RootPreparation, Stage, is_system_tree_ancestor,
     validate_declaration_constraint, validate_declaration_name,
 };
+use crate::declaration::{MediumDeclaration, RepositoryLayering, validate_media};
 use crate::install::{InstallPlan, Step, validate_steps};
 use crate::runner::StepText;
 
@@ -78,6 +79,18 @@ pub struct Declaration {
     pub inputs: Vec<Input>,
     pub dependencies: Vec<Dependency>,
     pub outputs: Vec<Output>,
+    /// Auxiliary-package media (source/debug disposition),
+    /// in medium order. Empty when the backend has no
+    /// auxiliary-medium surface; a backend that has one
+    /// declares every class it judges, so an absent entry
+    /// never reads as an unstated disposition. See
+    /// [`crate::declaration`].
+    pub media: Vec<MediumDeclaration>,
+    /// How the repositories feeding the build layer.
+    /// [`RepositoryLayering::Layered`] unless the recipe
+    /// declares unordered repositories; carried typed,
+    /// never as a pseudo-dependency.
+    pub repository_layering: RepositoryLayering,
 }
 
 /// Command run inside the prepared root. Program and arguments are
@@ -531,6 +544,7 @@ impl BuildPlan {
                 )));
             }
         }
+        validate_media(&self.declaration.media).map_err(unsupported)?;
         if self.build_steps.is_empty() {
             return Err(unsupported("plan carries no build steps".into()));
         }
@@ -1565,6 +1579,7 @@ mod tests {
                     kind: "stub-package".into(),
                     name_is_placeholder: false,
                 }],
+                ..Default::default()
             })
         }
     }
@@ -1936,6 +1951,7 @@ mod tests {
                     kind: "stub-package".into(),
                     name_is_placeholder: false,
                 }],
+                ..Default::default()
             },
             ExecutionMode::EngineRoot,
         )

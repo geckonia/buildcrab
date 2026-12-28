@@ -48,7 +48,14 @@
 //! plus summary must name a plausible stream and the
 //! modelled sections must carry their modulemd v2
 //! shapes, or the build
-//! refuses naming the field. Unknown keys still render
+//! refuses naming the field. The stream arch must also
+//! name the request arch, or a modelled baselibs target
+//! arch the request actually generates: stock stamps
+//! `data.arch` verbatim, so a sidecar naming another
+//! arch would publish a stream for an architecture no
+//! built artifact carries. Cross/qemu builds name the
+//! target arch as the request arch, so they need no
+//! exception. Unknown keys still render
 //! sorted after the ordered ones, as stock renders them.
 
 use std::path::PathBuf;
@@ -111,6 +118,7 @@ pub(crate) fn modulemd_for_request(
     request: &BuildRequest,
     source_package: &str,
     produces_source: bool,
+    generated_target_arches: &[String],
 ) -> Result<Option<ModulemdSidecar>, BackendError> {
     // Detection is existence beside the recipe, without
     // resolving the tree: a declaration from a parsed
@@ -167,7 +175,8 @@ pub(crate) fn modulemd_for_request(
     } else {
         None
     };
-    let template = render_template(&text, source_package, disturl)
+    let generated: Vec<&str> = generated_target_arches.iter().map(String::as_str).collect();
+    let template = render_template(&text, source_package, disturl, request.arch(), &generated)
         .map_err(|error| BackendError::InvalidRecipe(format!("{file_name}: {error}")))?;
     let input_path = request
         .recipe()
@@ -185,6 +194,8 @@ fn render_template(
     text: &str,
     source_package: &str,
     disturl: Option<&str>,
+    request_arch: &str,
+    generated_target_arches: &[&str],
 ) -> Result<String, String> {
     let mut documents: Vec<Value> = Vec::new();
     for document in yaml_serde::Deserializer::from_str(text) {
@@ -245,7 +256,7 @@ fn render_template(
                 .get(Value::from("data"))
                 .and_then(Value::as_mapping)
                 .ok_or("modulemd document carries no data mapping")?;
-            validate_stream(data)?;
+            validate_stream(data, request_arch, generated_target_arches)?;
         } else {
             let data = mapping
                 .get(Value::from("data"))
@@ -339,7 +350,11 @@ fn optional_string(data: &Mapping, key: &str, field: &str) -> Result<(), String>
 /// rebuilt license/artifacts blocks are sentinels; the
 /// input `license.content` shape is judged in
 /// `stamp_data` before the sentinel replaces it.
-fn validate_stream(data: &Mapping) -> Result<(), String> {
+fn validate_stream(
+    data: &Mapping,
+    request_arch: &str,
+    generated_target_arches: &[&str],
+) -> Result<(), String> {
     validate_identity(data.get(Value::from("name")), "data.name")?;
     validate_identity(data.get(Value::from("stream")), "data.stream")?;
     if data
@@ -384,6 +399,27 @@ fn validate_stream(data: &Mapping) -> Result<(), String> {
     {
         return Err(format!(
             "modulemd data.arch {stream_arch:?} is not a plausible arch"
+        ));
+    }
+    // The stream arch names the architecture the stream
+    // publishes for. It must be the request arch, or a
+    // modelled baselibs target arch this request
+    // actually generates (an i586 request generating
+    // x86_64 baselibs under an x86_64 stream): stock
+    // stamps the sidecar arch verbatim, so anything else
+    // publishes a stream no built artifact carries. A
+    // pairing without generation, a local-config-only or
+    // reverse pairing, and a `noarch` stream all refuse
+    // by field instead of stamping fail-open.
+    if stream_arch != request_arch
+        && !(generated_target_arches.contains(&stream_arch.as_str())
+            && super::baselibs::modelled_baselibs_target(request_arch, &stream_arch))
+    {
+        return Err(format!(
+            "modulemd data.arch {stream_arch:?} does not match request arch \
+             {request_arch:?} and is not a modelled baselibs target generated \
+             for it; refusing instead of publishing a stream for another \
+             architecture"
         ));
     }
     match data.get(Value::from("summary")) {
@@ -1688,7 +1724,8 @@ data:
 
     #[test]
     fn template_stamps_host_side_parts() {
-        let template = render_template(SIDECAR, "demo", Some("obs://example/demo")).unwrap();
+        let template =
+            render_template(SIDECAR, "demo", Some("obs://example/demo"), "x86_64", &[]).unwrap();
         assert!(template.contains(ARTIFACTS_SENTINEL), "{template}");
         assert!(template.contains(LICENSE_CONTENT_SENTINEL), "{template}");
         assert!(template.contains("MIT"), "{template}");
@@ -1700,8 +1737,14 @@ data:
         // stream names quoted as stock quotes them.
         assert!(template.contains("platform: [el9]"), "{template}");
         assert!(template.contains("other: [\"1\", \"2\"]"), "{template}");
-        let template =
-            render_template(&SIDECAR.replace("- other:1:2", "- 'other:'"), "demo", None).unwrap();
+        let template = render_template(
+            &SIDECAR.replace("- other:1:2", "- 'other:'"),
+            "demo",
+            None,
+            "x86_64",
+            &[],
+        )
+        .unwrap();
         assert!(template.contains("other: []"), "{template}");
     }
 
@@ -1741,7 +1784,8 @@ data:
     - requires: [platform:el9]
       buildrequires: [platform:el9]
 ";
-        let template = render_template(text, "demo", Some("obs://example/demo")).unwrap();
+        let template =
+            render_template(text, "demo", Some("obs://example/demo"), "x86_64", &[]).unwrap();
         let expected = "\
 ---
 document: modulemd
@@ -1782,7 +1826,7 @@ data:
         let text = format!(
             "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  stream: stable\n  profiles:\n    stable: [default]\n  module: demo\n"
         );
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(
             template.contains("---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: stable\n  profiles:\n    stable: [default]\n...\n"),
             "{template}"
@@ -1795,7 +1839,7 @@ data:
             "    content:\n      - StaleLicense\n",
             "    content:\n      - StaleLicense\n    x-note: keepme\n",
         );
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("x-note: keepme"), "{template}");
         assert!(!template.contains("StaleLicense"), "{template}");
     }
@@ -1844,7 +1888,7 @@ data:
                 "mapping key is not a string",
             ),
         ] {
-            let error = render_template(text, "demo", None).unwrap_err();
+            let error = render_template(text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
     }
@@ -1917,19 +1961,52 @@ data:
                 "data.summary",
             ),
         ] {
-            let error = render_template(&text, "demo", None).unwrap_err();
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
-        // The stream arch is judged plausible, not equal
-        // to the request arch: a baselibs or cross build
-        // request arch is not necessarily the stream arch,
-        // and stock states no equality to enforce.
-        assert!(render_template(SIDECAR, "demo", None).is_ok());
+        // The stream arch equals the request arch here;
+        // the pairing judgement itself is pinned in
+        // `template_judges_stream_arch_against_request`.
+        assert!(render_template(SIDECAR, "demo", None, "x86_64", &[]).is_ok());
         // A numeric stream spelling stock quotes is the
         // same stream, not an exotic shape.
         let text = SIDECAR.replace("stream: stable", "stream: 5.6");
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("stream: \"5.6\""), "{template}");
+    }
+
+    #[test]
+    fn template_judges_stream_arch_against_request() {
+        // Equality passes; a stream for another arch
+        // refuses naming both, however plausible it is.
+        assert!(render_template(SIDECAR, "demo", None, "x86_64", &[]).is_ok());
+        let other = SIDECAR.replace("arch: x86_64", "arch: aarch64");
+        let error = render_template(&other, "demo", None, "x86_64", &[]).unwrap_err();
+        assert!(
+            error.contains("aarch64") && error.contains("x86_64"),
+            "{error}"
+        );
+        // A modelled baselibs pairing passes only when
+        // the request actually generates the stream arch:
+        // an i586 request under an x86_64 stream with no
+        // generation publishes i586 artifacts as x86_64.
+        let error = render_template(SIDECAR, "demo", None, "i586", &[]).unwrap_err();
+        assert!(error.contains("baselibs"), "{error}");
+        assert!(render_template(SIDECAR, "demo", None, "i586", &["x86_64"]).is_ok());
+        // Pairings generation does not model refuse even
+        // when a target of that arch is generated: the
+        // ia64 and x86-64-v3 global targets, a reverse
+        // local pairing, and a noarch stream.
+        for (stream, request, generated) in [
+            ("ia64", "i586", &["ia64"][..]),
+            ("x86_64", "x86_64_v3", &["x86_64"][..]),
+            ("i586", "x86_64", &["i586"][..]),
+            ("noarch", "x86_64", &[][..]),
+        ] {
+            let text = SIDECAR.replace("arch: x86_64", &format!("arch: {stream}"));
+            let error = render_template(&text, "demo", None, request, generated).unwrap_err();
+            assert!(error.contains("data.arch"), "{stream}/{request}: {error}");
+        }
     }
 
     #[test]
@@ -1965,7 +2042,7 @@ data:
             ("  description: [Demo]\n", "data.description"),
         ] {
             let text = SIDECAR.replace("  components:", &format!("{insert}  components:"));
-            let error = render_template(&text, "demo", None).unwrap_err();
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
         for (text, needle) in [
@@ -1996,7 +2073,7 @@ data:
                 "components.rpms",
             ),
         ] {
-            let error = render_template(&text, "demo", None).unwrap_err();
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
         // A defaults document without its module, or with
@@ -2028,14 +2105,15 @@ data:
             ),
         ] {
             let text = format!("{SIDECAR}---\n{defaults}");
-            let error = render_template(&text, "demo", None).unwrap_err();
+            let error = render_template(&text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
         // A source component ref the disturl stamp would
         // overwrite is judged on the input shape, not
         // silently discarded by the stamp.
         let text = SIDECAR.replace("ref: oldref", "ref: [oldref]");
-        let error = render_template(&text, "demo", Some("obs://example/demo")).unwrap_err();
+        let error =
+            render_template(&text, "demo", Some("obs://example/demo"), "x86_64", &[]).unwrap_err();
         assert!(
             error.contains("data.components.rpms.demo.ref"),
             "{error} lacks ref field"
@@ -2051,7 +2129,7 @@ data:
             "  components:",
             "  profiles:\n    default:\n      description: Default profile\n      rpms: [demo]\n  api:\n    rpms: [demo]\n  filter:\n    rpms: [demo-debug]\n  buildopts:\n    rpms:\n      whitelist: [demo]\n    arches: [x86_64]\n  servicelevels:\n    rawhide:\n      eol: '2027-01-01'\n  references:\n    documentation: https://example.invalid/demo\n  xmd:\n    obs: demo\n  components:",
         );
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         for needle in ["profiles:", "api:", "filter:", "servicelevels:", "xmd:"] {
             assert!(template.contains(needle), "{template} lacks {needle}");
         }
@@ -2063,13 +2141,13 @@ data:
         let text = format!(
             "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: 5.6\n  profiles:\n    '5.6': [default]\n    '8': [minimal]\n  intents:\n    default:\n      stream: 8\n      profiles:\n        '8': [default]\n"
         );
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("modulemd-defaults"), "{template}");
     }
 
     #[test]
     fn template_without_disturl_keeps_ref() {
-        let template = render_template(SIDECAR, "demo", None).unwrap();
+        let template = render_template(SIDECAR, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("oldref"), "{template}");
     }
 
@@ -2093,7 +2171,7 @@ data:
                 "exactly one",
             ),
         ] {
-            let error = render_template(text, "demo", None).unwrap_err();
+            let error = render_template(text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
     }
@@ -2103,7 +2181,7 @@ data:
         let text = format!(
             "{SIDECAR}---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: demo\n  stream: stable\n"
         );
-        let template = render_template(&text, "demo", None).unwrap();
+        let template = render_template(&text, "demo", None, "x86_64", &[]).unwrap();
         assert!(template.contains("modulemd-defaults"), "{template}");
     }
     #[test]
@@ -2139,7 +2217,7 @@ data:
         buildonly: false
   x-custom: after-artifacts
 ";
-        let template = render_template(text, "demo", None).unwrap();
+        let template = render_template(text, "demo", None, "x86_64", &[]).unwrap();
         // Numeric stream/context and a boolean-looking
         // summary quote as stock quotes them; the data
         // version renders as a number.
@@ -2185,6 +2263,8 @@ data:
             "document: modulemd\nversion: 2\ndata:\n  name: !custom demo\n",
             "demo",
             None,
+            "x86_64",
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("tagged"), "{error}");
@@ -2223,7 +2303,8 @@ data:
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let template = render_template(SIDECAR, "demo", Some("obs://example/demo")).unwrap();
+        let template =
+            render_template(SIDECAR, "demo", Some("obs://example/demo"), "x86_64", &[]).unwrap();
         let template_path = dir.join("template.yaml");
         std::fs::write(&template_path, &template).unwrap();
         let out = topdir.join("OTHER/_modulemd.yaml");
@@ -2322,7 +2403,7 @@ data:
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let template = render_template(SIDECAR, "demo", None).unwrap();
+            let template = render_template(SIDECAR, "demo", None, "x86_64", &[]).unwrap();
             let template_path = dir.join("template.yaml");
             std::fs::write(&template_path, &template).unwrap();
             let out = topdir.join("OTHER/_modulemd.yaml");
@@ -2478,7 +2559,7 @@ data:
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let template = render_template(SIDECAR, "demo", None).unwrap();
+            let template = render_template(SIDECAR, "demo", None, "x86_64", &[]).unwrap();
             let template_path = dir.join("template.yaml");
             std::fs::write(&template_path, &template).unwrap();
             let out = topdir.join("OTHER/_modulemd.yaml");
@@ -2632,7 +2713,7 @@ data:
                 RootLayout::new(crate::test_root()).unwrap(),
             )
             .unwrap();
-            let result = modulemd_for_request(&request, "demo", true);
+            let result = modulemd_for_request(&request, "demo", true, &[]);
             let _ = std::fs::remove_dir_all(&dir);
             result
         }

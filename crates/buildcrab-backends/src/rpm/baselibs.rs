@@ -154,6 +154,19 @@ const GLOBAL_TARGETS: &[(&str, &str, &str)] = &[
     ("aarch64_ilp32", "aarch64", "32bit"),
 ];
 
+/// Whether `(source, target)` is a modelled baselibs
+/// generation pairing: a stock global target whose type
+/// generation supports (`32bit`/`64bit`). Pairings whose
+/// target type generation refuses (`ia64:x86`, the
+/// `x86-64-v*` levels) produce no artifact of the target
+/// arch, so they are not modelled pairings however the
+/// global config spells them.
+pub(crate) fn modelled_baselibs_target(source: &str, target: &str) -> bool {
+    GLOBAL_TARGETS.iter().any(|(from, to, kind)| {
+        *from == source && *to == target && matches!(*kind, "32bit" | "64bit")
+    })
+}
+
 /// The `arch`/`targettype`/`targetarch` prefixes narrowing
 /// one config line, stripped once each in that order with
 /// one exact value each, as `mkbaselibs` strips them.

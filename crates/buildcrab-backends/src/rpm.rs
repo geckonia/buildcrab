@@ -237,10 +237,16 @@ impl RpmBackend {
             let source_package = summary
                 .expanded_package_name(&summary.name)
                 .unwrap_or_else(|_| summary.name.clone());
+            let generated_target_arches: Vec<String> = derivation
+                .packages
+                .iter()
+                .map(|package| package.target_arch.clone())
+                .collect();
             let sidecar = modulemd::modulemd_for_request(
                 request,
                 &source_package,
                 self.config.effective_stage().produces_source(),
+                &generated_target_arches,
             )?;
             let declaration =
                 self.declaration_inner(request, summary, &derivation, sidecar.as_ref())?;
@@ -3452,6 +3458,52 @@ stray prose
     }
 
     #[test]
+    fn plan_modulemd_stream_arch_mismatch_refuses() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // A stream naming another architecture refuses at
+        // declare and plan naming both arches; the modelled
+        // baselibs pairing without generation refuses too.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-modulemd-arch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("_modulemd.yaml"),
+            "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: aarch64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
+        )
+        .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap();
+        for error in [
+            RpmBackend::new().declare(&request).unwrap_err(),
+            RpmBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("aarch64") && error.to_string().contains("x86_64"),
+                "arch refusal names both arches: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn plan_modulemd_directory_sidecar_refuses() {
         use buildcrab_core::contract::{DistroConfig, RootLayout};
 
@@ -5260,6 +5312,17 @@ stray prose
         // and the modulemd shape refuses there too, on
         // both claimed architectures.
         for arch in ["x86_64", "aarch64"] {
+            // The sidecar stream arch names the request
+            // arch, as a modelled stream must; a mismatched
+            // stream refuses on the arch judgement before
+            // the claim boundary, pinned below.
+            std::fs::write(
+                dir.join("_modulemd.yaml"),
+                format!(
+                    "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: {arch}\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n"
+                ),
+            )
+            .unwrap();
             let factory_release = base.clone().with_arch(arch).unwrap().with_distro(
                 DistroConfig::new("openSUSE:Factory")
                     .unwrap()
@@ -5273,6 +5336,16 @@ stray prose
                 "{arch}: {error}"
             );
         }
+        // A stream arch naming another architecture
+        // refuses on that judgement, not as an unproven
+        // claimed shape: the sidecar above names aarch64,
+        // this request is x86_64.
+        let error = backend.validate_init(&claimed_request).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message)
+                if message.contains("data.arch")),
+            "{error}"
+        );
         std::fs::remove_file(dir.join("_modulemd.yaml")).unwrap();
         std::fs::write(
             dir.join("baselibs.conf"),

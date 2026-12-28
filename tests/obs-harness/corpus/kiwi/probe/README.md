@@ -23,20 +23,34 @@ fixture for x86_64 and aarch64:
   `kiwi-packagemanager:zypper`. The engine declaration
   carries the same virtuals for its chosen type.
 - Stock collects every type and ignores build-type,
-  delete, and uninstall package sets: extra deps carry
-  `kiwi-image:iso` and `kiwi-image:oem` with imagetype
-  `iso oem`, and neither `grub2` nor `isolinux`. The
-  engine builds one `--type`, so it declares the primary
-  type's virtuals and the matching build-type set only;
-  unbuilt types contribute no virtuals: intentional
-  divergence from stock, stated here and in the design;
-  the comparator artifact shape is #185.
-- Failing and unresolvable parse clean in stock; their
-  expected results (kiwi-ng failure, scheduler
-  unresolvable) are leg assertions to prove, not probe
-  results. Hello carries a kernel and EFI packages as the
-  smallest plausible bootable oem set; whether kiwi-ng
-  completes it is likewise leg evidence, not assumed here.
+  delete, and uninstall package sets for the scheduler
+  pool: extra deps carry `kiwi-image:iso` and
+  `kiwi-image:oem` with imagetype `iso oem`, and not
+  `isolinux`. Kiwi-ng still installs the matching
+  build-type set and deletes the delete/uninstall sets,
+  so those packages (`grub2`, `vim`, `nano` in extra)
+  also sit in the image set or the stock build fails
+  with no provider for them. The engine builds one
+  `--type`, so it declares the primary type's virtuals
+  and the matching build-type set only; unbuilt types
+  contribute no virtuals: intentional divergence from
+  stock, stated here and in the design; the comparator
+  artifact shape is #185.
+- The oem image set carries `dracut` and
+  `dracut-kiwi-oem-repart`: kiwi-ng refuses the oem
+  type without the repart module package in the image
+  list, and without `dracut` itself the initrd system
+  is not implemented in the image root. With both,
+  stock kiwi-ng builds the hello image root and
+  creates `buildcrab-hello.x86_64-1.0.0.raw`, the
+  modelled artifact name shape, then fails at
+  `losetup` in the rootless harness venue, which has
+  no usable loop device (#271). Failing reaches the
+  same venue failure; unresolvable is scheduler
+  unresolvable naming its missing package. No clean
+  dual-run report exists yet, so no artifact suffix
+  set beyond the observed `.raw` name, sidecar, or
+  bundle meta is observed evidence.
 
 Every fixture carries the one modelled repository
 shape, `<repository type="rpm-md"><source
@@ -72,10 +86,20 @@ sidecar must pair with its primary digest, success
 requires a primary artifact, and any unmodelled name
 diffs instead of normalizing. Stock kiwi writes no
 Wrote or deliberate-failure marker, so the log judges
-by started/building/finished and result. The aarch64
-leg's dual-run evidence is the same prep-evidence
-shape as x86_64: differences report, no entry is
-claimed. Left for the claiming change: a clean
+by started/building/finished and result. The kiwi
+buildinfo carries the same package once as a
+`noinstall` image-pool bdep and once as a
+`preinstall`/`notmeta` build-root bdep; both entries
+are modelled evidence, an exact repeat is not. The
+reduced auxiliary config defines `%qemu_tools` for
+the fixture arch ahead of the `kiwi-image:iso`
+Substitute referencing it, as the source config's
+`%ifarch` does; the reduction drops that conditional.
+The aarch64 leg's dual-run evidence is the same
+prep-evidence shape as x86_64: differences report, no
+entry is claimed. Left for the claiming change: a
+loop-capable venue (#271) and the scheduler
+`--kiwi-parameter` wiring (#276), then a clean
 full-tier dual-run against stock obs-build observing
 that shape. The claimed entry, README status, and
 integration status move only with that report.

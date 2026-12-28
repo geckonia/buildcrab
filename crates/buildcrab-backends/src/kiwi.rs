@@ -1399,7 +1399,9 @@ mod tests {
                 "bash",
                 "kernel-default",
                 "shim",
-                "grub2-x86_64-efi"
+                "grub2-x86_64-efi",
+                "dracut-kiwi-oem-repart",
+                "dracut"
             ]
         );
         assert_eq!(
@@ -1412,7 +1414,9 @@ mod tests {
                 "bash",
                 "kernel-default",
                 "shim",
-                "grub2-arm64-efi"
+                "grub2-arm64-efi",
+                "dracut-kiwi-oem-repart",
+                "dracut"
             ]
         );
         let extra = include_str!(
@@ -1427,7 +1431,14 @@ mod tests {
                 "filesystem",
                 "bash",
                 "coreutils",
-                "grub2"
+                "kernel-default",
+                "shim",
+                "grub2-x86_64-efi",
+                "dracut-kiwi-oem-repart",
+                "dracut",
+                "grub2",
+                "vim",
+                "nano"
             ]
         );
         let failing = include_str!(
@@ -1440,7 +1451,9 @@ mod tests {
                 "kiwi-filesystem:ext4",
                 "kiwi-packagemanager:zypper",
                 "filesystem",
-                "bash"
+                "bash",
+                "dracut-kiwi-oem-repart",
+                "dracut"
             ]
         );
         let unresolvable = include_str!(

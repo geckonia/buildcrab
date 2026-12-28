@@ -20,6 +20,15 @@
   <packages type="image">
     <package name="bash"/>
     <package name="coreutils"/>
+    <package name="kernel-default"/>
+    <package name="shim"/>
+    <package name="grub2-x86_64-efi" arch="x86_64"/>
+    <package name="grub2-arm64-efi" arch="aarch64"/>
+    <package name="dracut-kiwi-oem-repart"/>
+    <package name="dracut"/>
+    <package name="grub2"/>
+    <package name="vim"/>
+    <package name="nano"/>
   </packages>
   <packages type="oem">
     <package name="grub2"/>
@@ -31,6 +40,6 @@
     <package name="vim"/>
   </packages>
   <packages type="uninstall">
-    <package name="emacs"/>
+    <package name="nano"/>
   </packages>
 </image>

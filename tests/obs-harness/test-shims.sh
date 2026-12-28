@@ -2132,6 +2132,45 @@ assert obs_model.buildinfo_modelled(
 assert not obs_model.version_ok("1-2")
 assert obs_model.version_ok("1-2", allow_hyphen=True)
 assert not obs_model.evr_ok("1-2-3")
+# A kiwi buildinfo carries the same package once as a
+# noinstall image-pool bdep and once as a
+# preinstall/notmeta build-root bdep: both entries are
+# modelled evidence, or provision waits out its cap on a
+# resolved document. An exact repeat (same identity,
+# same install class) is still a duplicate and refuses.
+kiwi_bdep = (
+    "<bdep name='bash' {flags} version='5.3' release='1' "
+    "arch='x86_64' "
+    "hdrmd5='d0af51e7664ca9bd8f24cf863aa7fd05' "
+    "project='buildcrab:stage2-kiwi-tw' "
+    "repository='standard'/>")
+kiwi_body = (
+    "<buildinfo project='buildcrab:stage2-kiwi' "
+    "repository='standard' package='buildcrab-hello'>"
+    "<arch>x86_64</arch><rev>1</rev>"
+    "<specfile>buildcrab-hello.kiwi</specfile>"
+    "<file>buildcrab-hello.kiwi</file>"
+    "<versrel>1.0.0-1</versrel><bcnt>1</bcnt>"
+    "<release>1.1</release><debuginfo>1</debuginfo>"
+    "<imagetype>oem</imagetype>"
+    + kiwi_bdep.format(flags="noinstall='1'")
+    + kiwi_bdep.format(flags="preinstall='1' notmeta='1'")
+    + "<path project='buildcrab:stage2-kiwi' "
+    "repository='standard'/></buildinfo>")
+root, problem = obs_model.parse_xml_document(
+    kiwi_body.encode())
+assert problem is None, problem
+kiwi_expect = dict(
+    project="buildcrab:stage2-kiwi",
+    repository="standard", arch="x86_64",
+    package="buildcrab-hello", backend="kiwi")
+assert obs_model.buildinfo_modelled(root, kiwi_expect)
+dup_body = kiwi_body.replace(
+    "preinstall='1' notmeta='1'", "noinstall='1'")
+root, problem = obs_model.parse_xml_document(
+    dup_body.encode())
+assert problem is None, problem
+assert not obs_model.buildinfo_modelled(root, kiwi_expect)
 MODELEOF
 for bad_body in \
     "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>nothing provides $dep</error></buildinfo>" \
@@ -2972,6 +3011,12 @@ unset PROVISION_AUX_RESULT FIXTURE_CONF
 # Macros section or around it) do not travel.
 printf '%s\n' \
     'Prefer: pkg' \
+    '%ifarch x86_64 aarch64' \
+    '%global qemu_tools qemu-tools' \
+    '%else' \
+    '%global qemu_tools %nil' \
+    '%endif' \
+    'Substitute: kiwi-image:iso kiwi-systemdeps-iso-media %qemu_tools' \
     '%define suse_version 1699' \
     'Macros:' \
     '%distribution openSUSE Tumbleweed' \
@@ -3012,6 +3057,13 @@ for identity_line in \
     grep -qxF "$identity_line" "$aux_config_body" \
         || fail_test "auxiliary _config drops identity $identity_line: $(cat "$aux_config_body")"
 done
+# The reduction drops the %ifarch defining %qemu_tools
+# but keeps the top-level kiwi-image:iso Substitute
+# referencing it, so the auxiliary config defines the
+# macro for the fixture arch; without it the scheduler
+# resolves a literal %qemu_tools dependency.
+grep -qxF '%global qemu_tools qemu-tools' "$aux_config_body" \
+    || fail_test "auxiliary _config lacks qemu_tools definition: $(cat "$aux_config_body")"
 for dropped_line in '%not_identity 1' \
     '%_vendor conditional-vendor' \
     '%_vendor else-vendor' \

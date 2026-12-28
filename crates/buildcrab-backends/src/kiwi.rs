@@ -2058,9 +2058,19 @@ mod tests {
     fn pkgsummaries_marker_escaping_sources_refuses() {
         let (dir, request) = request_with(RECIPE);
         std::fs::create_dir_all(dir.join("repos")).unwrap();
-        std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+        // Hermetic outside target: /etc/hostname does not
+        // exist on macOS, where the marker would dangle
+        // and declare instead of refusing.
+        let outside = std::env::temp_dir().join(format!(
+            "buildcrab-kiwi-outside-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&outside, "").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("repos/.pkgsummaries")).unwrap();
         let error = KiwiBackend::new().declare(&request).unwrap_err();
         assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

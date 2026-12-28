@@ -1992,10 +1992,21 @@ mod tests {
             std::os::unix::fs::symlink("missing", dir.join("repos/.pkgsummaries")).unwrap();
             assert!(backend.declare(&request).is_ok());
             // A marker escaping the staged sources refuses.
+            // The target is a hermetic outside file: a host
+            // path such as /etc/hostname does not exist on
+            // macOS, where the marker would dangle and
+            // declare instead of refusing.
+            let outside = std::env::temp_dir().join(format!(
+                "buildcrab-docker-outside-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::write(&outside, "").unwrap();
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
-            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("repos/.pkgsummaries")).unwrap();
             let error = backend.declare(&request).unwrap_err();
             assert!(error.to_string().contains("pkgsummaries"), "{error}");
+            let _ = std::fs::remove_file(&outside);
         }
     }
 
@@ -3291,11 +3302,18 @@ mod tests {
         // the remaining assertions stay cross-platform.
         #[cfg(unix)]
         {
+            let outside = std::env::temp_dir().join(format!(
+                "buildcrab-docker-outside-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::write(&outside, "").unwrap();
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
-            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("repos/.pkgsummaries")).unwrap();
             let error = backend.declare(&request).unwrap_err();
             assert!(error.to_string().contains(".pkgsummaries"), "{error}");
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
+            let _ = std::fs::remove_file(&outside);
         }
         std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
         std::fs::create_dir_all(dir.join("repos/UPLOAD")).unwrap();

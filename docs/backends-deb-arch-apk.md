@@ -464,14 +464,17 @@ overlays, a debtransform template, a control-form
 `build.origtar` export, generating baselibs, and
 `source_date_epoch`, as sbuild honours none of them.
 The Debian 13 claim evidence names its proven corpus
-packages; the quilt, component, diff, clearsigned,
-`build.script`, baselibs, and debtransform shapes in
-the full dual-run tier are corpus-modelled and enter
-the claim evidence only on a clean full dual-run with
-the evidence tuple updated. The control-form overlay
-and `build.origtar` export stay fixture-proven: the
-corpus upload shape is flat files, so no control-form
-package dual-runs and neither is claim evidence.
+packages: the full dual-run tier (quilt, component,
+diff, clearsigned, `build.script`, baselibs no-op
+config, and debtransform diff, quilt,
+debian-in-archive, and zstd debian archive forms)
+compared clean against stock obs-build on a local
+stack, and those shapes are claim evidence. The
+control-form overlay and `build.origtar` export stay
+fixture-proven: OBS package sources are flat files
+(a nested `debian/control` upload has no route), so
+no control-form package dual-runs and neither is
+claim evidence; both refuse on the claimed tuple.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

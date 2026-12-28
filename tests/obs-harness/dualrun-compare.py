@@ -6022,7 +6022,8 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
                                stamp=None):
     """Debian bookkeeping text with per-arm values normalized.
 
-    Build-Date is wall-clock run state in a .buildinfo;
+    Build-Date and the Environment SOURCE_DATE_EPOCH are
+    wall-clock run state in a .buildinfo;
     in a stamped .changes the Date and the debtransform
     fake entry in Changes carry the transform time, and
     the Version field carries the stamp. Checksum rows
@@ -6058,6 +6059,7 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
     field = None
     paragraph = 0
     build_date_normalized = False
+    sde_normalized = False
     version_normalized = False
     date_normalized = False
     changes_normalized = False
@@ -6085,6 +6087,20 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
             index += 1
             continue
         if line[:1] in (" ", "\t"):
+            if kind == "buildinfo" and paragraph == 0 \
+                    and field == "Environment" \
+                    and not sde_normalized \
+                    and re.fullmatch(
+                        r' SOURCE_DATE_EPOCH="[0-9]+"', line):
+                # The epoch OBS stamps per arm is run
+                # state like Build-Date; a malformed or
+                # duplicate line compares as written.
+                sde_normalized = True
+                lines.append(
+                    ' SOURCE_DATE_EPOCH="<normalized>"'
+                    + cr + terminator)
+                index += 1
+                continue
             if paragraph == 0 and field in CHECKSUM_FIELD_HEX:
                 waived = _checksum_row_waived(
                     field, line, package, identity)

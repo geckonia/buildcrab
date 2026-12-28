@@ -61,8 +61,8 @@ use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
 use buildcrab_core::backend::{InputSource, Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, ErrorKind,
-    MaterializedInput, Outcome, RetryHint, RootLayout, RootPreparation, Stage, StagingMode,
-    Verdict,
+    MaterializedInput, Outcome, RetryHint, RootLayout, RootPreparation, SbomConfig, Stage,
+    StagingMode, Verdict,
 };
 use buildcrab_core::engine;
 use buildcrab_core::{named_symlink_metadata, physical_path};
@@ -2352,19 +2352,23 @@ fn resolve_distro(
         // package and unknown flags refuse naming the
         // flag, never silently dropped and never travelling
         // to a backend that would refuse the setting by
-        // key. Docker and kiwi refuse `sbom:<format>`: the
-        // stock recipes generate the SBOM beside the build
-        // artifacts and no plan models that generation;
-        // the other backends' SBOM is publisher-generated.
-        // Docker models `dockerarg:NAME=value` as
-        // `--build-arg` stamps and the container format
-        // buildflags, both judged whole, and docker
-        // and kiwi model the judged
-        // `container-timestamp` buildflag, so their
-        // buildflags travel to the backend as the applied
-        // `buildflags` setting (the rpm shape) instead of
-        // being consumed here; no other stock recipe
-        // consumes dockerarg.
+        // key. Kiwi refuses `sbom:<format>`: the stock
+        // kiwi recipe generates the SBOM beside the build
+        // artifacts and no kiwi plan models that
+        // generation; the other backends' SBOM is
+        // publisher-generated. Docker models
+        // `dockerarg:NAME=value` as `--build-arg` (a
+        // malformed shape refuses instead of dropping as
+        // stock drops it), `sbom:<format>` as SBOM
+        // generation beside the archive against the
+        // resolved dist/configdir (`sbom_config`), and
+        // the container format buildflags, all judged
+        // whole, and docker and kiwi model the judged
+        // `container-timestamp` buildflag. The whole
+        // buildflags list travels as the applied
+        // `buildflags` setting and the backend judges it
+        // whole at init, declare, and plan. No other
+        // stock recipe consumes dockerarg.
         // Spec buildflags travel to the rpm backend, which
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
@@ -2429,11 +2433,11 @@ fn resolve_distro(
         // Settings a non-spec backend applies: arch honours
         // the buildconfig Release template as its pkgrel
         // stamp opt-in, docker and kiwi apply their
-        // buildflags as judged dockerarg /
-        // container-timestamp choices and docker as
-        // judged container format choices. Every
-        // other setting refuses rather than travelling
-        // to a backend that drops it.
+        // retained buildflags (dockerarg stamps, sbom
+        // generation, container-timestamp, and docker
+        // container format choices). Every other
+        // setting refuses rather than travelling to a
+        // backend that drops it.
         let applied: &[&str] = match build_type {
             BuildType::Arch => &["release"],
             BuildType::Docker | BuildType::Kiwi => &["buildflags"],
@@ -2464,6 +2468,82 @@ fn resolve_distro(
     let distro =
         distro.ok_or_else(|| format!("unknown dist {id:?}: not a canonical distro name"))?;
     Ok((distro, warnings))
+}
+
+/// The SBOM generation inputs a docker buildconfig
+/// carrying `sbom:<format>` travels with: the resolved
+/// dist identity stock `generate_sbom --dist` is pointed
+/// at (an existing buildconfig file as its absolute
+/// path, a bare name as the name, from
+/// `--dist`/`BUILD_DIST` over the rpmlist dist, the
+/// `resolve_distro` precedence) and the config directory
+/// bare names resolve under (`--configdir`/`CONFIG_DIR`,
+/// defaulting to the stock `/usr/lib/build/configs`).
+/// Generation runs in the prepared root, so both paths
+/// resolve there; a host-only buildconfig path fails
+/// generation naming the format instead of reading
+/// another config. No dist identity refuses instead of
+/// guessing a config.
+fn sbom_config(
+    args: &ObsArgs,
+    env: &Env,
+    rpmlist_dist: Option<&str>,
+) -> Result<SbomConfig, String> {
+    let dist = args
+        .dist
+        .clone()
+        .filter(|dist| !dist.is_empty())
+        .or_else(|| {
+            env.get("BUILD_DIST")
+                .filter(|dist| !dist.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            rpmlist_dist
+                .filter(|dist| !dist.is_empty())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            "docker sbom generation requires a dist identity from --dist/BUILD_DIST \
+             or the rpmlist; refusing instead of generating against a guessed config"
+                .to_owned()
+        })?;
+    if looks_like_url(&dist) {
+        return Err(
+            "--dist with a URL needs config fetching, which is caller-owned; refusing".to_owned(),
+        );
+    }
+    // A POSIX-absolute dist/configdir is already the
+    // in-root spelling generation reads and travels
+    // unchanged on every host; only a relative shape
+    // absolutizes against the host cwd (and a host-only
+    // path then fails generation naming the format, or
+    // refuses here where its spelling is not POSIX).
+    let as_file = absolutize(env, Path::new(&dist));
+    let dist = if !dist.starts_with('/') && as_file.is_file() {
+        as_file.to_string_lossy().into_owned()
+    } else {
+        dist
+    };
+    let configdir = args
+        .configdir
+        .clone()
+        .filter(|configdir| !configdir.is_empty())
+        .or_else(|| {
+            env.get("CONFIG_DIR")
+                .filter(|configdir| !configdir.is_empty())
+                .map(str::to_owned)
+        })
+        .map(|configdir| {
+            if configdir.starts_with('/') {
+                PathBuf::from(configdir)
+            } else {
+                absolutize(env, Path::new(&configdir))
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/lib/build/configs"));
+    SbomConfig::new(dist, configdir)
+        .map_err(|error| format!("docker sbom config: {error}; refusing"))
 }
 
 /// The macro name one rendered macro line defines or
@@ -6437,6 +6517,15 @@ fn build_request(
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let backend = recipe.build_type.backend().expect("checked by caller");
     let stamp_release = backend != "arch" || distro.settings().contains_key("release");
+    // A docker buildconfig carrying sbom:<format> travels
+    // with the dist/configdir generation reads; the flag
+    // itself rides the retained buildflags setting.
+    let sbom_requested = backend == "docker"
+        && distro
+            .settings()
+            .get("buildflags")
+            .is_some_and(|flags| flags.iter().any(|flag| flag.starts_with("sbom:")));
+    let rpmlist_dist = rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.clone());
     // Stock recipe_setup_arch renders PACKAGER from the
     // worker host into TOPDIR/makepkg.conf; the host travels
     // as the arch `packager` distro setting the plan renders
@@ -6530,6 +6619,9 @@ fn build_request(
             .map_err(|error| error.to_string())?;
     }
     request = request.with_metadata(metadata);
+    if sbom_requested {
+        request = request.with_sbom(sbom_config(args, env, rpmlist_dist.as_deref())?);
+    }
     if let Some(rpmlist) = rpmlist {
         request = request.with_dependencies(rpmlist.dependencies);
         if let Some(image) = rpmlist.preinstall_image {
@@ -11089,10 +11181,8 @@ Source: demo
     fn repos_directory_marker_carries_package_summaries() {
         // The worker enablement stock stages as
         // repos/.pkgsummaries reaches the request field
-        // for docker; generation is not modelled, so the
-        // build refuses naming pkgsummaries before the
-        // root is adopted instead of shipping without
-        // the sidecar.
+        // for docker, whose plan generates the sidecar;
+        // the build itself refuses only as unclaimed.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -11118,9 +11208,31 @@ Source: demo
             dir.path(),
         );
         assert_eq!(code, 1);
-        assert!(root.join("keep").exists(), "refusal deletes nothing");
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(log.contains("pkgsummaries"), "{log}");
+        assert!(
+            !log.contains("generation is not modelled"),
+            "generation modelled, no pkgsummaries refusal: {log}"
+        );
+        // The unclaimed refusal lands after adoption, so
+        // restore the sentinel the refusal cases below
+        // judge deletion against.
+        fs::write(root.join("keep"), "stock").unwrap();
+        // The marker reaches the enablement the adapter
+        // carries into the request field.
+        let args = parse_ok(&["--repos-directory", repos.to_str().unwrap()]);
+        assert!(
+            package_summaries(
+                &args,
+                &env(dir.path()),
+                "docker",
+                &SourceView {
+                    path: sources.clone(),
+                    _temp: None,
+                },
+            )
+            .unwrap(),
+            "repos-directory marker enables package summaries"
+        );
         // A repos directory carrying repository
         // definitions refuses naming the entry instead
         // of dropping it.
@@ -12758,45 +12870,77 @@ Source: demo
     }
 
     #[test]
-    fn buildconfig_sbom_buildflag_refuses_for_docker_and_kiwi() {
+    fn buildconfig_sbom_buildflag_travels_to_docker_refuses_for_kiwi() {
         // Stock build-recipe-docker and build-recipe-kiwi
         // generate the SBOM beside the build artifacts when
-        // the project config carries sbom:<format>; neither
-        // plan models that generation, so the flag refuses
-        // naming it instead of being consumed and dropped.
-        // The publisher-generated shapes (rpm, deb, arch,
-        // apk, flatpak) pass in the sibling test above.
+        // the project config carries sbom:<format>. The
+        // docker plan models that generation, so the flag
+        // travels as the buildflags setting the plan
+        // applies; the kiwi plan models none, so it
+        // refuses naming the flag instead of being
+        // consumed and dropped. The publisher-generated
+        // shapes (rpm, deb, arch, apk, flatpak) pass in
+        // the sibling test above.
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join(".build.config");
         let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
-        for build_type in [BuildType::Docker, BuildType::Kiwi] {
-            for format in ["spdx", "cyclonedx"] {
-                fs::write(
-                    &dist,
-                    format!(
-                        "Type: {}\nBuildFlags: sbom:{format}\n\
-                         Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
-                        build_type.name()
-                    ),
-                )
-                .unwrap();
-                let error =
-                    resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
-                        .unwrap_err();
-                assert!(error.contains("sbom"), "{build_type:?} {format}: {error}");
-            }
-            // Scheduler flags beside no SBOM request still
-            // pass; docker/kiwi buildflags travel to the
-            // backend that judges them whole.
+        let write = |build_type: BuildType, flags: &str| {
             fs::write(
                 &dist,
                 format!(
-                    "Type: {}\nBuildFlags: genmetaalgo:1\n\
+                    "Type: {}\nBuildFlags: {flags}\n\
                      Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
                     build_type.name()
                 ),
             )
             .unwrap();
+        };
+        for format in ["spdx", "cyclonedx", "spdx3"] {
+            write(BuildType::Docker, &format!("sbom:{format}"));
+            let (distro, _) = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Docker,
+                None,
+                "x86_64",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                distro.settings().get("buildflags").map(Vec::as_slice),
+                Some([format!("sbom:{format}")].as_slice()),
+                "sbom travels to the docker plan: {distro:?}"
+            );
+        }
+        write(BuildType::Docker, "sbom:banana");
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Docker,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("sbom"), "{error}");
+        for format in ["spdx", "cyclonedx"] {
+            write(BuildType::Kiwi, &format!("sbom:{format}"));
+            let error = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Kiwi,
+                None,
+                "x86_64",
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("sbom"), "kiwi {format}: {error}");
+        }
+        // Scheduler flags beside no SBOM request still
+        // pass; docker and kiwi whole buildflags lists
+        // travel to the backend that judges them whole.
+        for build_type in [BuildType::Docker, BuildType::Kiwi] {
+            write(build_type, "genmetaalgo:1");
             let (distro, _) =
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None).unwrap();
             if matches!(build_type, BuildType::Docker | BuildType::Kiwi) {
@@ -12877,16 +13021,84 @@ Source: demo
     }
 
     #[test]
+    fn sbom_config_names_resolved_dist_and_configdir() {
+        // Docker SBOM generation reads the dist config
+        // stock generate_sbom is pointed at: the resolved
+        // --dist/BUILD_DIST/rpmlist identity (a buildconfig
+        // file as its absolute path, a bare name as the
+        // name) and --configdir/CONFIG_DIR, defaulting to
+        // the stock /usr/lib/build/configs. No dist
+        // identity refuses instead of guessing a config.
+        let dir = tempfile::tempdir().unwrap();
+        let bare = parse_ok(&["--dist", "tumbleweed"]);
+        let config = sbom_config(&bare, &env(dir.path()), None).unwrap();
+        assert_eq!(config.dist(), "tumbleweed");
+        assert_eq!(config.configdir(), Path::new("/usr/lib/build/configs"));
+
+        // A POSIX-absolute dist/configdir is the in-root
+        // spelling and travels unchanged on every host,
+        // Windows included (host absolutizing would
+        // cwd-join it into a spelling the contract
+        // refuses).
+        let filed = parse_ok(&[
+            "--dist",
+            "/build/.build.config",
+            "--configdir",
+            "/build/configs",
+        ]);
+        let config = sbom_config(&filed, &env(dir.path()), None).unwrap();
+        assert_eq!(config.dist(), "/build/.build.config");
+        assert_eq!(config.configdir(), Path::new("/build/configs"));
+
+        // A relative dist naming an existing buildconfig
+        // file absolutizes against the cwd.
+        #[cfg(unix)]
+        {
+            let file = dir.path().join(".build.config");
+            fs::write(&file, "Type: docker\n").unwrap();
+            let configdir = dir.path().join("configs");
+            fs::create_dir_all(&configdir).unwrap();
+            let filed = parse_ok(&[
+                "--dist",
+                file.to_str().unwrap(),
+                "--configdir",
+                configdir.to_str().unwrap(),
+            ]);
+            let config = sbom_config(&filed, &env(dir.path()), None).unwrap();
+            assert_eq!(config.dist(), file.to_str().unwrap());
+            assert_eq!(config.configdir(), configdir.as_path());
+        }
+
+        // Empty BUILD_DIST/CONFIG_DIR fall through to
+        // the next source / stock default, never cwd
+        // (empty --dist/--configdir values refuse in the
+        // argument parser).
+        let mut empty_env = env(dir.path());
+        empty_env.vars.insert("BUILD_DIST".into(), String::new());
+        empty_env.vars.insert("CONFIG_DIR".into(), String::new());
+        let config = sbom_config(&parse_ok(&[]), &empty_env, Some("leap-16.0")).unwrap();
+        assert_eq!(config.dist(), "leap-16.0");
+        assert_eq!(config.configdir(), Path::new("/usr/lib/build/configs"));
+
+        let plain = parse_ok(&[]);
+        let config = sbom_config(&plain, &env(dir.path()), Some("leap-16.0")).unwrap();
+        assert_eq!(config.dist(), "leap-16.0");
+        let error = sbom_config(&plain, &env(dir.path()), None).unwrap_err();
+        assert!(error.contains("sbom"), "{error}");
+        assert!(error.contains("--dist"), "{error}");
+    }
+
+    #[test]
     fn buildconfig_dockerarg_buildflag_travels_to_docker_only() {
         // Stock build-recipe-docker passes each
         // dockerarg:NAME=value as --build-arg (a stock
         // config default, e.g. TARGETARCH) and the docker
-        // plan models the stamp judged whole: a valid
-        // shape travels as the applied buildflags setting,
-        // a malformed shape refuses naming the flag
-        // without echoing the value, instead of stock
-        // silently ignoring it. Stock kiwi does not
-        // consume it, so it still passes there consumed.
+        // plan models build arguments, so a well-formed
+        // flag travels as the buildflags setting the plan
+        // applies and a malformed shape refuses naming
+        // the flag instead of dropping as stock drops it.
+        // Stock kiwi does not consume it, so it still
+        // passes there and is consumed.
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join(".build.config");
         let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
@@ -12914,9 +13126,14 @@ Source: demo
         assert_eq!(
             distro.settings().get("buildflags").map(Vec::as_slice),
             Some(["dockerarg:TARGETARCH=amd64".to_owned()].as_slice()),
-            "{distro:?}"
+            "dockerarg travels to the docker plan: {distro:?}"
         );
-        for flag in ["dockerarg:banana", "dockerarg:", "dockerarg"] {
+        for flag in [
+            "dockerarg:banana",
+            "dockerarg:",
+            "dockerarg:=secret",
+            "dockerarg",
+        ] {
             write(BuildType::Docker, flag);
             let error = resolve_distro(
                 &args,
@@ -12928,6 +13145,7 @@ Source: demo
             )
             .unwrap_err();
             assert!(error.contains("dockerarg"), "{flag}: {error}");
+            assert!(!error.contains("secret"), "{flag}: {error}");
         }
         // Judged container format flags travel to docker;
         // a garbage value refuses instead of stock

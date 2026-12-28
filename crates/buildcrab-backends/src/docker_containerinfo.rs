@@ -33,9 +33,10 @@
 //! and dot segments, so a stem joined to a result
 //! directory cannot escape it.
 //! SBOM generation itself is not modelled here; only
-//! the stock SBOM file naming is, so a caller that
-//! cannot generate the file refuses by name instead of
-//! silently dropping a requested format.
+//! the stock SBOM file naming is, so the docker
+//! backend generating the file names it as stock and
+//! a caller that cannot generate it refuses by name
+//! instead of silently dropping a requested format.
 
 use std::fmt;
 
@@ -417,6 +418,10 @@ pub fn sbom_file_name(stem: &str, format: &str) -> Result<String, ContainerInfoE
     match format {
         "spdx" => Ok(format!("{stem}.spdx.json")),
         "cyclonedx" => Ok(format!("{stem}.cdx.json")),
+        // Stock substitutes only cyclonedx to cdx in
+        // `${format/cyclonedx/cdx}.json`, so spdx3 keeps
+        // its format name.
+        "spdx3" => Ok(format!("{stem}.spdx3.json")),
         other => Err(refuse(format!(
             "docker sbom format {other} is not modelled; refusing"
         ))),
@@ -571,6 +576,10 @@ mod tests {
         assert_eq!(
             sbom_file_name("example-app-1.2.3.x86_64-7", "cyclonedx").unwrap(),
             "example-app-1.2.3.x86_64-7.cdx.json"
+        );
+        assert_eq!(
+            sbom_file_name("example-app-1.2.3.x86_64-7", "spdx3").unwrap(),
+            "example-app-1.2.3.x86_64-7.spdx3.json"
         );
         assert!(sbom_file_name("stem", "banana").is_err());
         // Stock filename name is BuildName-only: with a

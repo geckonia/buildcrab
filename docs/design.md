@@ -243,8 +243,10 @@ Target supported set (not yet supported):
   appends, tag placeholders expanded as stock
   expands them);
   multi-stage, digest/port bases, remote assets, OBS
-  repositories, and other `#!` directives refuse by
-  name; containerinfo repos/base-registry fields ride
+  repositories, and other `#!` directives except
+  `#!NoSquash` and `#!SbomNoFilesGeneration` refuse
+  by name;
+  containerinfo repos/base-registry fields ride
   from the typed base-container annotation in request
   metadata (stock `containers/annotation`, numeric
   repo priorities, registry fields only with a base
@@ -253,33 +255,71 @@ Target supported set (not yet supported):
   and a registry refname naming another image than the
   `FROM` base refuse instead of stock rendering caller
   metadata verbatim into the published sidecar) while
-  recipe repositories
-  refuse with the offline build, and
-  SBOM generation is not modelled: the
-  `sbom:<format>` buildflag refuses by name (as for
-  kiwi, whose stock recipe also generates it) instead
-  of dropping; build arguments stamp as stock stamps
-  them (each `dockerarg:NAME=value` buildflag as a
-  `--build-arg` in config order, then
-  `BUILD_FLAVOR=<flavor>` for a flavour recipe),
-  judged whole — a malformed dockerarg refuses by
-  name where stock silently ignores it, a deliberate
-  divergence from stock's fail-open shape; a judged
-  `container-timestamp` buildflag (numeric epoch,
-  `source_date_epoch` through the typed request field /
-  build-environment epoch, or `scm` through the sources
+  recipe repositories refuse with the offline build.
+  Build arguments are modelled: each
+  `dockerarg:NAME=value` passes as `--build-arg` in
+  config order, then `BUILD_FLAVOR=<flavor>` stamps
+  a flavour build as stock appends it (duplicate
+  build-args last-wins); a malformed dockerarg stock
+  silently drops refuses by name instead, a
+  deliberate fail-closed divergence. The
+  `.packages` sidecar always generates by
+  introspecting the saved archive (skopeo through
+  its transport -- `docker-archive`, or
+  `oci-archive` beside a non-gzip compression as
+  stock passes `--$archive_format` -- then umoci
+  unpack, stock `rpm -qa` query format),
+  `.basepackages` from the staged base archive
+  (staying `docker-archive`, as stock saves the base
+  container plain), and
+  `.pkgsummaries` under package-summaries
+  enablement (the `package_summaries` request field
+  or the staged `repos/.pkgsummaries` marker); the
+  stock introspection script exits 0
+  with an empty sidecar when its tools are missing,
+  so the modelled step fails closed instead, and
+  the `repos/UPLOAD/packages` copy shape refuses.
+  Stock introspects as root; the modelled step is
+  a build-user step, unpacking rootless and
+  chrooting the image rpm inside a nested user
+  namespace declared on the step, with sys_chroot
+  declared beside it so the container executor
+  scopes CAP_SYS_CHROOT to that invocation (its
+  cap-drop=ALL seccomp profile gates the chroot
+  syscall even in the nested namespace).
+  SBOM generation is modelled: each
+  `sbom:<format>` (spdx/cyclonedx/spdx3, sorted
+  unique as stock) generates its sidecar through
+  the stock `generate_sbom` with the request's
+  dist/configdir passed as stock
+  `--dist`/`--configdir` beside `--arch`, the
+  metadata vcs/disturl/buildtime stamps, and the
+  archive flag matching the saved archive
+  (`--container-oci-archive` beside a non-gzip
+  compression, as stock switches it); a
+  requested format with no dist/configdir refuses
+  by name, a generation failure fails the build,
+  and an empty result is removed with the artifact
+  optional, as stock. Generation runs in the
+  prepared root where every plan step runs; stock
+  runs host-side, so the tool and the named dist
+  config must be present in the root and host-side
+  execution is not modelled. Kiwi SBOM still
+  refuses by name. A judged `container-timestamp`
+  buildflag (numeric epoch, `source_date_epoch`
+  through the typed request field / build-environment
+  epoch, or `scm` through the sources
   `_scmsync.obsinfo` mtime) stamps podman
   `--timestamp=<epoch>`, garbage and a missing named
-  input refusing instead of stock warn-and-continue;
+  input refusing instead of stock warn-and-continue.
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant;
   package-summaries enablement, carried as the
   `package_summaries` request field, the staged
   `repos/.pkgsummaries` marker, or a marker-only
-  `--repos-directory`, refuses by name instead of
-  shipping without the `.pkgsummaries` sidecar stock
-  writes, and the field refuses on every backend but
-  docker and kiwi),
+  `--repos-directory`, generates the sidecar above,
+  and the field refuses on every backend but docker
+  (generating) and kiwi (refusing by name)),
   unclaimed
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:` with the

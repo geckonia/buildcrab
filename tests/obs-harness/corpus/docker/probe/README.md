@@ -62,11 +62,43 @@ appends `_<os>`, then `.<arch>` and `-<release>`):
 `<stem>.packages`, `<stem>.basepackages` (with a base
 container), `<stem>.pkgsummaries` (when summaries are
 enabled), and one SBOM per requested format,
-`<stem>.spdx.json` / `<stem>.cdx.json`, generated from
-the saved archive by `generate_sbom` when the project
-config carries `BuildFlags: sbom:spdx` /
-`sbom:cyclonedx` (`#!SbomNoFilesGeneration` passes
-`--no-files-generation`). Base images load from
+`<stem>.spdx.json` / `<stem>.cdx.json` /
+`<stem>.spdx3.json`, generated from the saved archive
+by `generate_sbom --dist "$BUILD_DIST" --configdir
+"$CONFIG_DIR" --arch "$BUILD_ARCH" --format <format>`
+(vcs/disturl/buildtime stamps when set,
+`--container-docker-archive`, then
+`--no-files-generation` under
+`#!SbomNoFilesGeneration`) when the project config
+carries `BuildFlags: sbom:spdx` / `sbom:cyclonedx` /
+`sbom:spdx3`, one run per format `sort -u`, stdout to
+the sidecar; a generation failure fails the build and
+an empty result is removed (`test -s ... || rm -f`),
+so the sidecar is optional even when requested.
+Stock runs generation host-side; the modelled step
+runs in the prepared root with the request's
+dist/configdir, so the tool and the named dist
+config must be present in the root — host-side
+execution and a clean dual-run over an SBOM shape are
+NOT-PROVEN, and no docker entry is claimed. Each
+`dockerarg:NAME=value` passes as `--build-arg` in config order, then
+`BUILD_FLAVOR=<flavor>` for a flavour build.
+
+Deliberate divergences from stock, recorded for the
+dual-run comparator as intentional, not parity
+failures (parity is stock behaviour minus its bugs):
+stock silently ignores a `dockerarg` value not
+matching `[a-zA-Z0-9_]*=*`, where buildcrab refuses
+that shape by name instead of dropping it
+(digit-start and dash/dot/colon names stamp as stock
+stamps them); the stock
+`create_container_package_list` exits 0 with an empty
+`.packages` when skopeo/umoci are missing (probed on
+a saved scratch archive) and the stock recipe ignores
+its exit status, where the modelled introspection
+step fails closed naming the missing tool. An empty `.packages`
+from an image with no rpm packages is stock shape
+and stays. Base images load from
 `containers/*.tar*`: `docker load` when the archive
 carries `manifest.json`, `docker import` under the
 `FROM` tag otherwise. The build runs with the OBS

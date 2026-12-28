@@ -42,17 +42,44 @@
 //! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
 //! repositories (`#!UseOBSRepositories:` and
 //! package-manager `RUN` reaching them, `obs_pkg_mgr`
-//! included), and every other `#!` directive, SBOM
-//! directives included. SBOM generation is not
-//! modelled: the `sbom:<format>` buildflag the stock
-//! recipe consumes refuses by name in the shared
-//! buildflag policy instead of being consumed and
-//! dropped. A judged `container-timestamp` buildflag
-//! (numeric epoch, `source_date_epoch` through the
-//! typed request field, or `scm` through the sources
-//! `_scmsync.obsinfo` mtime) stamps podman
-//! `--timestamp=<epoch>`; garbage and a missing named
-//! input refuse instead of stock warn-and-continue.
+//! included), and every other `#!` directive except
+//! `#!NoSquash` and `#!SbomNoFilesGeneration`.
+//! SBOM generation is
+//! modelled: each `sbom:<format>` buildflag
+//! (spdx/cyclonedx/spdx3, deduplicated and sorted as
+//! stock `sort -u`) generates `<stem>.spdx.json` /
+//! `<stem>.cdx.json` / `<stem>.spdx3.json` beside the
+//! archive through the stock `generate_sbom` tool,
+//! with the request's SBOM dist/configdir passed as
+//! stock `--dist`/`--configdir` beside `--arch`, the
+//! metadata vcs/disturl/buildtime stamps,
+//! `--container-docker-archive` or, beside a non-gzip
+//! compression's OCI archive as stock switches it,
+//! `--container-oci-archive`, and
+//! `--no-files-generation` from the directive; a
+//! requested format with no dist/configdir in the
+//! request refuses by name instead of generating
+//! against a guessed config, and a config with no
+//! requested format refuses instead of dropping. As
+//! stock, a generation failure fails the build and an
+//! empty result is removed, the artifact optional even
+//! when requested. Generation runs in the prepared
+//! root, where every plan step runs; stock runs it
+//! host-side, so the tool and the named dist config
+//! must be present in the root and a host-only
+//! buildconfig path fails the step naming the format
+//! instead of silently reading another config —
+//! host-side execution is not modelled. Config-driven
+//! defaults are the tool's, read from the named dist
+//! config; the `spdx-files-generation` buildflag
+//! itself still refuses in the shared policy. A judged
+//! `container-timestamp` buildflag (numeric epoch,
+//! `source_date_epoch` through the typed request field,
+//! or `scm` through the sources `_scmsync.obsinfo`
+//! mtime) stamps podman `--timestamp=<epoch>`; garbage
+//! and a missing named input refuse instead of stock
+//! warn-and-continue. Dockerarg recipe-expansion in
+//! `FROM`/tags still refuses above.
 //! Containerinfo `repos` carries the base-container
 //! annotation repositories (typed caller metadata, the
 //! stock `containers/annotation` input) with numeric
@@ -64,16 +91,41 @@
 //! offline build cannot reach OBS repositories, so a
 //! recipe adding one refuses by name rather than
 //! rendering a `repos` entry for a repository the
-//! build never used. A metadata disturl stamps the
-//! image label stock appends to the recipe
+//! build never used.
+//! A metadata disturl stamps the image label stock
+//! appends to the recipe
 //! (`org.openbuildservice.disturl`), as a typed
 //! `--label` overriding any recipe label of the same
 //! key, beside the sidecar field. The stock
-//! `.packages`/`.basepackages` sidecars are not
-//! generated, and package-summaries enablement (the
-//! request field or the staged `repos/.pkgsummaries`
-//! marker) refuses by name instead of shipping without
-//! the `.pkgsummaries` sidecar stock writes. `Dockerfile.<flavor>` recipes
+//! `.packages` sidecar always generates beside the
+//! archive by introspecting the saved archive
+//! (skopeo through its transport -- `docker-archive`,
+//! or `oci-archive` beside a non-gzip compression as
+//! stock passes `--$archive_format` -- then umoci
+//! unpack, `rpm -qa` with the stock
+//! query format), `.basepackages` from the staged
+//! base archive with a base image, and
+//! `.pkgsummaries` when package-summaries enablement
+//! (the request field or the staged
+//! `repos/.pkgsummaries` marker) is on; the stock
+//! introspection script
+//! exits 0 with an empty sidecar when skopeo/umoci
+//! are missing (probed), so the modelled step fails
+//! closed on a missing tool or unreadable archive
+//! instead — a deliberate divergence, with an empty
+//! sidecar legitimate only when introspection ran
+//! over an image with no rpm packages. Stock
+//! introspects as root; the modelled step is a
+//! build-user step, so it unpacks rootless and
+//! chroots the image rpm inside a nested user
+//! namespace (both declared on the step: the
+//! container executor's cap-drop=ALL seccomp profile
+//! gates the chroot syscall even nested, so it scopes
+//! CAP_SYS_CHROOT to that invocation), the output
+//! shape unchanged. The stock
+//! `repos/UPLOAD/packages` copy shape refuses by
+//! name: the `obs_pkg_mgr` shapes creating it refuse
+//! above. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
 //! request variant at init. No entry is claimed: a claim
 //! requires a clean dual-run corpus leg against stock
@@ -94,13 +146,14 @@ use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
 use super::docker_containerinfo::{
-    ContainerInfo, Repo, RepoPriority, normalize_tag, stock_file_stem, version_from_tags,
+    ContainerInfo, Repo, RepoPriority, normalize_tag, sbom_file_name, stock_file_stem,
+    version_from_tags,
 };
 use super::{
-    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
-    docker_build_args, judge_package_summaries, other_artifact_spec, package_identity, read_recipe,
-    resolve_container_timestamp, staged_recipe_dir, validate_buildflags, validate_image_init,
-    validate_image_plan, workdir,
+    BuildflagContext, BuildflagPolicy, DOCKER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
+    docker_build_args, other_artifact_spec, package_identity, package_summaries_enabled,
+    read_recipe, resolve_container_timestamp, staged_recipe_dir, validate_buildflags,
+    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -120,6 +173,7 @@ struct DockerRecipe {
     version: Option<String>,
     milestone: Option<String>,
     nosquash: bool,
+    sbom_no_files_generation: bool,
 }
 
 /// One modelled base image: the `FROM` reference split
@@ -301,6 +355,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
     let mut release = None;
     let mut milestone = None;
     let mut nosquash = false;
+    let mut sbom_no_files_generation = false;
     for line in text.lines() {
         let line = line.trim();
         if line.ends_with('\\') {
@@ -358,6 +413,22 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
                          refusing"
                             .into(),
                     ));
+                }
+                "SbomNoFilesGeneration" => {
+                    // Stock matches the bare directive
+                    // only and silently ignores a value;
+                    // refusing the valued shape naming the
+                    // directive is the fail-closed
+                    // divergence. Repeating the bare
+                    // directive is idempotent, as stock.
+                    if !value.is_empty() {
+                        return Err(unsupported(
+                            "docker #!SbomNoFilesGeneration directive carries a \
+                             value; refusing instead of ignoring it"
+                                .into(),
+                        ));
+                    }
+                    sbom_no_files_generation = true;
                 }
                 "RemoteAssetUrl" => {
                     return Err(unsupported(
@@ -550,6 +621,7 @@ fn parse_docker(text: &str, scheduler_release: Option<&str>) -> Result<DockerRec
         version,
         milestone,
         nosquash,
+        sbom_no_files_generation,
     })
 }
 
@@ -619,12 +691,362 @@ fn artifact_stem(
     .map_err(|error| unsupported(error.to_string()))
 }
 
+/// The docker-consumed buildflags judged whole from
+/// the `buildflags` distro setting: every flag
+/// validates under the docker policy (scheduler flags
+/// pass, unknown or unmodelled flags refuse naming
+/// the flag), then the modelled shapes extract in
+/// config order. A setting other than `buildflags`
+/// refuses naming the key. The OBS adapter retains
+/// the whole buildflags list as the applied setting,
+/// so the list judges whole here at init, declare,
+/// and plan; a direct request judges the same way.
+struct DockerBuildFlags {
+    dockerargs: Vec<String>,
+    sbom_formats: Vec<String>,
+}
+
+fn docker_buildflags(request: &BuildRequest) -> Result<DockerBuildFlags, BackendError> {
+    validate_distro_settings(request, &["buildflags"])?;
+    let values: &[String] = request
+        .distro()
+        .settings()
+        .get("buildflags")
+        .map_or(&[], Vec::as_slice);
+    validate_buildflags(
+        values,
+        BuildflagPolicy::docker(),
+        BuildflagContext {
+            package: package_identity(request.metadata().package(), request.metadata().disturl()),
+            ..Default::default()
+        },
+    )?;
+    // Extraction judges the dockerarg shapes again so
+    // it never trusts a caller-side validation.
+    let dockerargs = docker_build_args(values)?;
+    let mut sbom_formats: Vec<String> = Vec::new();
+    for flag in values {
+        if let Some(format) = flag.strip_prefix("sbom:")
+            && !sbom_formats.iter().any(|seen| seen == format)
+        {
+            sbom_formats.push(format.to_owned());
+        }
+    }
+    // Stock generates one SBOM per format, `sort -u`.
+    sbom_formats.sort();
+    // Generation reads the dist config the request
+    // names; without it there is no config to generate
+    // against, and with no requested format the config
+    // would drop silently. Both refuse by name.
+    match (sbom_formats.is_empty(), request.sbom()) {
+        (false, None) => {
+            return Err(unsupported(
+                "docker sbom generation requires the sbom dist/configdir in the \
+                 request; refusing instead of generating against a guessed config"
+                    .into(),
+            ));
+        }
+        (true, Some(_)) => {
+            return Err(unsupported(
+                "request sbom dist/configdir carries no sbom:<format> buildflag \
+                 requesting generation; refusing instead of dropping it"
+                    .into(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(DockerBuildFlags {
+        dockerargs,
+        sbom_formats,
+    })
+}
+
+/// The package-list sidecar shapes the staged sources
+/// carry: stock writes `.pkgsummaries` when package
+/// summaries are enabled (the request field or the
+/// staged `repos/.pkgsummaries` marker, judged by the
+/// shared helper as stock `test -e` judges the
+/// marker), and copies `repos/UPLOAD/packages` instead
+/// of introspecting when the build uploaded one. Both
+/// shapes judge at the stock sources root
+/// (`SOURCES/repos/...`), never beside a subdir
+/// recipe. The enablement shape is modelled; the
+/// UPLOAD copy shape refuses by name instead of
+/// silently introspecting over it (the `obs_pkg_mgr`
+/// shapes creating it refuse at parse).
+fn pkgsummaries_requested(request: &BuildRequest) -> Result<bool, BackendError> {
+    if request.sources().join("repos/UPLOAD/packages").exists() {
+        return Err(unsupported(
+            "docker repos/UPLOAD/packages copy shape is not modelled; refusing \
+             instead of introspecting over it"
+                .into(),
+        ));
+    }
+    package_summaries_enabled(request, "docker")
+}
+
+/// The `.packages`/`.basepackages`/`.pkgsummaries`
+/// introspection step, modelled on the stock
+/// `create_container_package_list` shape (skopeo
+/// through the saved archive's transport to OCI --
+/// `docker-archive`, or `oci-archive` beside a
+/// non-gzip compression, as stock passes
+/// `--$archive_format` for the main archive and
+/// summaries while the plain-saved base container
+/// stays `docker-archive` -- umoci unpack, `rpm -qa`
+/// with the stock query formats, chrooting into the
+/// image rpm when it carries one) but fail-closed:
+/// the stock script exits 0 with an empty sidecar
+/// when skopeo/umoci are missing (probed) and the
+/// stock recipe ignores its exit status, so a missing
+/// tool or unreadable archive fails this step naming
+/// the tool instead of shipping an empty sidecar.
+/// The step stays a build-user step like the podman
+/// steps around it (the archive and sidecar paths are
+/// build-user owned; a root step is the wrong flip):
+/// stock assumes a root caller, so the unpack is
+/// rootless (`umoci unpack --rootless`, the shape
+/// stock `generate_sbom` uses when non-root) and the
+/// image rpm chroots inside a nested user namespace
+/// (`unshare --user --map-root-user`), declared via
+/// `nested_userns` like the podman steps, with
+/// `sys_chroot` declared beside it: a plain
+/// build-user `chroot` is EPERM, and the container
+/// executor's cap-drop=ALL seccomp profile gates the
+/// chroot syscall even inside the nested namespace
+/// unless CAP_SYS_CHROOT rides this invocation
+/// (podman grants it ambient/effective to the build
+/// user, so the judgement is a scoped chroot
+/// capability in the disposable invocation).
+/// Values travel as positional
+/// parameters, never interpolated; an empty
+/// base/summaries argument skips that sidecar. The
+/// main archive transport is judged by the caller
+/// from the compression and refused here in any
+/// other shape.
+fn packages_step(
+    transport: &'static str,
+    archive: &std::path::Path,
+    packages: &std::path::Path,
+    base: Option<(&std::path::Path, &std::path::Path)>,
+    summaries: Option<&std::path::Path>,
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"docker packages: $1\" >&2; exit 1; }; \
+        for tool in skopeo umoci rpm; do \
+        command -v \"$tool\" >/dev/null 2>&1 \
+        || fail \"$tool is not installed in the build root\"; done; \
+        introspect() { \
+        archive=$1; qf=$2; out=$3; transport=$4; \
+        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
+        tmp=$(mktemp -d) || fail 'cannot create a temporary directory'; \
+        case \"$archive\" in \
+        *.tar.gz|*.tgz) command -v gzip >/dev/null 2>&1 \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail 'gzip is not installed in the build root'; }; \
+        gzip -dc \"$archive\" > \"$tmp/cont\" \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot decompress $archive\"; } ;; \
+        *.tar) cp \"$archive\" \"$tmp/cont\" \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot read $archive\"; } ;; \
+        *) chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"unsupported archive name $archive\" ;; \
+        esac; \
+        skopeo copy \"$transport:$tmp/cont\" \"oci:$tmp/image:latest\" \
+        >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"skopeo cannot read $archive\"; }; \
+        umoci unpack --rootless --image \"$tmp/image:latest\" \"$tmp/unpack\" \
+        >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"umoci cannot unpack $archive\"; }; \
+        if test -x \"$tmp/unpack/rootfs/usr/bin/rpm\"; then \
+        command -v unshare >/dev/null 2>&1 \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail 'unshare is not installed in the build root'; }; \
+        unshare --user --map-root-user \
+        chroot \"$tmp/unpack/rootfs\" rpm -qa --qf \"$qf\" > \"$tmp/out\" \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"rpm query failed for $archive\"; }; \
+        else \
+        rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\" \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"rpm query failed for $archive\"; }; \
+        fi; \
+        mv \"$tmp/out\" \"$out\" \
+        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot write $out\"; }; \
+        chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; }; \
+        case \"$6\" in docker-archive|oci-archive) ;; \
+        *) fail \"unsupported archive transport $6\" ;; esac; \
+        qf='[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}\n]'; \
+        sqf='[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\n]'; \
+        introspect \"$1\" \"$qf\" \"$2\" \"$6\"; \
+        if test -n \"$3\"; then introspect \"$3\" \"$qf\" \"$4\" docker-archive; fi; \
+        if test -n \"$5\"; then introspect \"$1\" \"$sqf\" \"$5\" \"$6\"; fi";
+    let path_arg = |path: &std::path::Path| -> Result<StepText, BackendError> {
+        Ok(StepText::root_path(workdir(path)?))
+    };
+    let (base_archive, basepackages) = match base {
+        Some((archive, out)) => (path_arg(archive)?, path_arg(out)?),
+        None => (StepText::literal(""), StepText::literal("")),
+    };
+    let summaries = match summaries {
+        Some(out) => path_arg(out)?,
+        None => StepText::literal(""),
+    };
+    Ok(Step::build(
+        "docker-packages",
+        BuildCommand::new_typed(
+            "/bin/sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(SCRIPT),
+                StepText::literal("buildcrab-docker-packages"),
+                path_arg(archive)?,
+                path_arg(packages)?,
+                base_archive,
+                basepackages,
+                summaries,
+                StepText::literal(transport),
+            ],
+        )?,
+    )
+    .with_nested_userns(true)
+    .with_sys_chroot(true))
+}
+
+/// The SBOM generation step: one `generate_sbom` run
+/// per requested format over the saved archive, in
+/// stock argv order (`--dist`/`--configdir`/`--arch`/
+/// `--format`, the metadata vcs/disturl/buildtime
+/// stamps the request carries, the archive flag
+/// matching the saved archive
+/// (`--container-docker-archive`, or
+/// `--container-oci-archive` beside a non-gzip
+/// compression, as stock switches
+/// `--container-${archive_format}-archive`),
+/// `--no-files-generation` from the recipe directive,
+/// the archive), stdout to the sidecar. As stock, a
+/// generation failure fails the step naming the format
+/// and an empty result is removed with the build
+/// succeeding, the artifact spec optional. The step
+/// runs in the prepared root like every plan step;
+/// stock runs host-side, so the tool and the named
+/// dist config must be present in the root. Values
+/// travel as positional parameters, format/output
+/// pairs after the archive and the stamp arguments,
+/// never interpolated. The caller judged the request
+/// carries the SBOM config (`docker_buildflags`).
+fn sbom_step(
+    request: &BuildRequest,
+    recipe: &DockerRecipe,
+    archive_flag: &'static str,
+    archive: &std::path::Path,
+    outputs: &[(String, std::path::PathBuf)],
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"docker sbom: $1\" >&2; exit 1; }; \
+        test -x /usr/lib/build/generate_sbom \
+        || fail 'generate_sbom is not installed in the build root'; \
+        archive=$1; dist=$2; configdir=$3; arch=$4; \
+        vcs=$5; disturl=$6; buildtime=$7; nofiles=$8; \
+        archive_flag=$9; shift 9; \
+        case \"$archive_flag\" in \
+        --container-docker-archive|--container-oci-archive) ;; \
+        *) fail \"unsupported archive flag $archive_flag\" ;; esac; \
+        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
+        gen() { \
+        format=$1; out=$2; \
+        set -- --dist \"$dist\" --configdir \"$configdir\" \
+        --arch \"$arch\" --format \"$format\"; \
+        if test -n \"$vcs\"; then set -- \"$@\" \"--vcs=$vcs\"; fi; \
+        if test -n \"$disturl\"; then set -- \"$@\" \"--disturl=$disturl\"; fi; \
+        if test -n \"$buildtime\"; then set -- \"$@\" \"--buildtime=$buildtime\"; fi; \
+        set -- \"$@\" \"$archive_flag\"; \
+        if test \"$nofiles\" = 1; then set -- \"$@\" --no-files-generation; fi; \
+        tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+        /usr/lib/build/generate_sbom \"$@\" \"$archive\" > \"$tmp\" \
+        || { rm -f \"$tmp\" \"$out\"; fail \"generate_sbom failed for $format\"; }; \
+        if test -s \"$tmp\"; then \
+        mv \"$tmp\" \"$out\" \
+        || { rm -f \"$tmp\" \"$out\"; fail \"cannot write $out\"; }; \
+        else rm -f \"$tmp\" \"$out\"; fi; }; \
+        while test $# -ge 2; do \
+        format=$1; out=$2; shift 2; gen \"$format\" \"$out\"; done; \
+        test $# -eq 0 || fail 'unpaired sbom format/output argument'";
+    let sbom = request
+        .sbom()
+        .expect("docker_buildflags judged the sbom config present");
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(SCRIPT),
+        StepText::literal("buildcrab-docker-sbom"),
+        StepText::root_path(workdir(archive)?),
+        StepText::literal(sbom.dist()),
+        StepText::literal(sbom.configdir().to_string_lossy().into_owned()),
+        StepText::literal(request.arch()),
+        StepText::literal(request.metadata().vcs().unwrap_or_default()),
+        StepText::literal(request.metadata().disturl().unwrap_or_default()),
+        StepText::literal(
+            request
+                .metadata()
+                .buildtime()
+                .map(|buildtime| buildtime.to_string())
+                .unwrap_or_default(),
+        ),
+        StepText::literal(if recipe.sbom_no_files_generation {
+            "1"
+        } else {
+            "0"
+        }),
+        StepText::literal(archive_flag),
+    ];
+    for (format, out) in outputs {
+        args.push(StepText::literal(format.clone()));
+        args.push(StepText::root_path(workdir(out)?));
+    }
+    Ok(Step::build(
+        "docker-sbom",
+        BuildCommand::new_typed("/bin/sh", args)?,
+    ))
+}
+
 fn declaration(
     request: &BuildRequest,
     recipe: &DockerRecipe,
     flavor: Option<&str>,
+    pkgsummaries: bool,
+    sbom_formats: &[String],
 ) -> Result<Declaration, BackendError> {
     let stem = artifact_stem(request, recipe, flavor)?;
+    let mut outputs = vec![
+        Output {
+            name: recipe.tags[0].clone(),
+            kind: "container-image".into(),
+            name_is_placeholder: false,
+        },
+        Output {
+            name: format!("{stem}.containerinfo"),
+            kind: "containerinfo".into(),
+            name_is_placeholder: false,
+        },
+        Output {
+            name: format!("{stem}.packages"),
+            kind: "packages".into(),
+            name_is_placeholder: false,
+        },
+    ];
+    if recipe.base.is_some() {
+        outputs.push(Output {
+            name: format!("{stem}.basepackages"),
+            kind: "basepackages".into(),
+            name_is_placeholder: false,
+        });
+    }
+    if pkgsummaries {
+        outputs.push(Output {
+            name: format!("{stem}.pkgsummaries"),
+            kind: "pkgsummaries".into(),
+            name_is_placeholder: false,
+        });
+    }
+    for format in sbom_formats {
+        outputs.push(Output {
+            name: sbom_file_name(&stem, format).map_err(|error| unsupported(error.to_string()))?,
+            kind: "sbom".into(),
+            name_is_placeholder: false,
+        });
+    }
     Ok(Declaration {
         inputs: vec![Input {
             name: "recipe".into(),
@@ -638,18 +1060,7 @@ fn declaration(
                 constraint: Some(base.tag.clone()),
             })
             .collect(),
-        outputs: vec![
-            Output {
-                name: recipe.tags[0].clone(),
-                kind: "container-image".into(),
-                name_is_placeholder: false,
-            },
-            Output {
-                name: format!("{stem}.containerinfo"),
-                kind: "containerinfo".into(),
-                name_is_placeholder: false,
-            },
-        ],
+        outputs,
     })
 }
 
@@ -833,30 +1244,6 @@ fn staged_base_image(
     Ok(staged.into_iter().next().map(|(_, _, path)| path))
 }
 
-/// The `--build-arg` stamps the request's `buildflags`
-/// distro setting carries, judged whole at every
-/// boundary (init, declare, plan) so a malformed
-/// dockerarg or an unmodelled flag (`sbom:<format>`)
-/// refuses before the build instead of dropping. The
-/// whole flag list judges through the shared validator
-/// under the docker policy with the request's package
-/// identity; only the dockerarg stamps travel into the
-/// plan argv. No setting, no stamps.
-fn build_arguments(request: &BuildRequest) -> Result<Vec<String>, BackendError> {
-    let Some(values) = request.distro().settings().get("buildflags") else {
-        return Ok(Vec::new());
-    };
-    validate_buildflags(
-        values,
-        BuildflagPolicy::docker(),
-        BuildflagContext {
-            package: package_identity(request.metadata().package(), request.metadata().disturl()),
-            ..Default::default()
-        },
-    )?;
-    docker_build_args(values)
-}
-
 /// The stock build/archive formats the request's
 /// `buildflags` distro setting carries, judged whole at
 /// every boundary (init, declare, plan) through the
@@ -912,7 +1299,7 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        CONTAINER_REQUEST_FIELDS
+        DOCKER_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -927,9 +1314,8 @@ impl RecipeBackend for DockerBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_image_init(request, "docker")?;
-        judge_package_summaries(request, "docker")?;
+        docker_buildflags(request)?;
         platform(request.arch())?;
-        build_arguments(request)?;
         // Judge the container timestamp whole at init:
         // a garbage flag or a missing named input refuses
         // before the root is adopted, not at plan.
@@ -975,14 +1361,19 @@ impl RecipeBackend for DockerBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
-        judge_package_summaries(request, "docker")?;
-        build_arguments(request)?;
+        let flags = docker_buildflags(request)?;
         resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?;
         container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
-        declaration(request, &recipe, name.strip_prefix("Dockerfile."))
+        declaration(
+            request,
+            &recipe,
+            name.strip_prefix("Dockerfile."),
+            pkgsummaries_requested(request)?,
+            &flags.sbom_formats,
+        )
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -993,13 +1384,15 @@ impl RecipeBackend for DockerBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "docker", &["buildflags"], CONTAINER_REQUEST_FIELDS)?;
+        validate_image_plan(request, "docker", &["buildflags"], DOCKER_REQUEST_FIELDS)?;
+        let flags = docker_buildflags(request)?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
         let recipe = parse_docker(&read_recipe(request)?, request.release())?;
         let flavor = name.strip_prefix("Dockerfile.");
         let stem = artifact_stem(request, &recipe, flavor)?;
+        let pkgsummaries = pkgsummaries_requested(request)?;
         let staged_base = staged_base_image(request, &recipe)?;
         let other = request.root_layout().other().to_owned();
         let recipe_dir = staged_recipe_dir(request);
@@ -1020,13 +1413,20 @@ impl RecipeBackend for DockerBackend {
         if !recipe.nosquash {
             build_args.push(StepText::literal("--layers=false"));
         }
-        // Build arguments as stock stamps them: each
-        // dockerarg in config order, then the flavour
-        // stamp, so BUILD_FLAVOR carries the recipe
-        // flavour even beside a dockerarg naming it.
-        for stamp in build_arguments(request)? {
+        for tag in &recipe.tags {
+            build_args.push(StepText::literal("-t"));
+            build_args.push(StepText::literal(tag.clone()));
+        }
+        // Stock passes each dockerarg as --build-arg in
+        // config order, then stamps BUILD_FLAVOR for a
+        // flavour build; duplicate build-args resolve
+        // last-wins in podman (probed), so the stamp
+        // overrides a dockerarg naming BUILD_FLAVOR and
+        // a repeated dockerarg name keeps its last
+        // value, as stock.
+        for dockerarg in &flags.dockerargs {
             build_args.push(StepText::literal("--build-arg"));
-            build_args.push(StepText::literal(stamp));
+            build_args.push(StepText::literal(dockerarg.clone()));
         }
         if let Some(flavor) = flavor {
             build_args.push(StepText::literal("--build-arg"));
@@ -1037,10 +1437,6 @@ impl RecipeBackend for DockerBackend {
         if let Some(epoch) = resolve_container_timestamp(request, BuildflagPolicy::docker(), true)?
         {
             build_args.push(StepText::literal(format!("--timestamp={epoch}")));
-        }
-        for tag in &recipe.tags {
-            build_args.push(StepText::literal("-t"));
-            build_args.push(StepText::literal(tag.clone()));
         }
         // Stock appends the disturl as an
         // `org.openbuildservice.disturl` LABEL when the
@@ -1064,6 +1460,17 @@ impl RecipeBackend for DockerBackend {
         .with_workdir(workdir(&recipe_dir)?)
         .with_nested_userns(true);
         let archive = other.join(format!("{stem}.tar"));
+        // Stock archive_format: docker beside gzip, oci
+        // beside a non-gzip compression. The sidecars
+        // over the saved archive follow it (packages
+        // transport, SBOM archive flag); the staged base
+        // archive stays docker-archive, as stock saves
+        // the base container plain and passes no format.
+        let (archive_transport, sbom_archive_flag) = if compression == "gzip" {
+            ("docker-archive", "--container-docker-archive")
+        } else {
+            ("oci-archive", "--container-oci-archive")
+        };
         // Stock archive shape: a docker archive through
         // `podman save`, or an OCI archive carrying the
         // judged non-gzip compression through `podman
@@ -1086,7 +1493,7 @@ impl RecipeBackend for DockerBackend {
         let save_step = Step::build("podman-save", BuildCommand::new_typed("podman", save_args)?)
             .with_nested_userns(true);
         let mut steps = Vec::new();
-        if let Some(staged) = staged_base {
+        if let Some(staged) = &staged_base {
             // Load the caller-staged base archive offline.
             // No retagging: if the archive manifest tag is
             // not the FROM reference, the --pull=never
@@ -1100,7 +1507,7 @@ impl RecipeBackend for DockerBackend {
                         vec![
                             StepText::literal("load"),
                             StepText::literal("-i"),
-                            StepText::root_path(workdir(&staged)?),
+                            StepText::root_path(workdir(staged)?),
                         ],
                     )?,
                 )
@@ -1109,18 +1516,68 @@ impl RecipeBackend for DockerBackend {
         }
         steps.push(build_step);
         steps.push(save_step);
-        let plan = BuildPlan::new(declaration(request, &recipe, flavor)?, context.mode())
-            .with_directories(vec![other.clone()])
-            .with_config_files(vec![ConfigFile {
-                path: other.join(format!("{stem}.containerinfo")),
-                contents: containerinfo(request, &recipe, &stem)?,
-                mode: 0o644,
-            }])
-            .with_build_steps(steps)
-            .with_artifact_specs(vec![
-                other_artifact_spec(request, "container-image", &format!("{stem}.tar"))?,
-                other_artifact_spec(request, "containerinfo", &format!("{stem}.containerinfo"))?,
-            ]);
+        let packages = other.join(format!("{stem}.packages"));
+        let basepackages = other.join(format!("{stem}.basepackages"));
+        let summaries = other.join(format!("{stem}.pkgsummaries"));
+        steps.push(packages_step(
+            archive_transport,
+            &archive,
+            &packages,
+            staged_base
+                .as_deref()
+                .map(|staged| (staged, basepackages.as_path())),
+            pkgsummaries.then_some(summaries.as_path()),
+        )?);
+        let mut artifact_specs = vec![
+            other_artifact_spec(request, "container-image", &format!("{stem}.tar"))?,
+            other_artifact_spec(request, "containerinfo", &format!("{stem}.containerinfo"))?,
+            other_artifact_spec(request, "packages", &format!("{stem}.packages"))?,
+        ];
+        if staged_base.is_some() {
+            artifact_specs.push(other_artifact_spec(
+                request,
+                "basepackages",
+                &format!("{stem}.basepackages"),
+            )?);
+        }
+        if pkgsummaries {
+            artifact_specs.push(other_artifact_spec(
+                request,
+                "pkgsummaries",
+                &format!("{stem}.pkgsummaries"),
+            )?);
+        }
+        if !flags.sbom_formats.is_empty() {
+            let mut sbom_outputs = Vec::new();
+            for format in &flags.sbom_formats {
+                let name = sbom_file_name(&stem, format)
+                    .map_err(|error| unsupported(error.to_string()))?;
+                // Stock removes an empty result and
+                // succeeds: the artifact is optional even
+                // when requested.
+                artifact_specs.push(other_artifact_spec(request, "sbom", &name)?.optional());
+                sbom_outputs.push((format.clone(), other.join(name)));
+            }
+            steps.push(sbom_step(
+                request,
+                &recipe,
+                sbom_archive_flag,
+                &archive,
+                &sbom_outputs,
+            )?);
+        }
+        let plan = BuildPlan::new(
+            declaration(request, &recipe, flavor, pkgsummaries, &flags.sbom_formats)?,
+            context.mode(),
+        )
+        .with_directories(vec![other.clone()])
+        .with_config_files(vec![ConfigFile {
+            path: other.join(format!("{stem}.containerinfo")),
+            contents: containerinfo(request, &recipe, &stem)?,
+            mode: 0o644,
+        }])
+        .with_build_steps(steps)
+        .with_artifact_specs(artifact_specs);
         plan.validate()?;
         Ok(plan)
     }
@@ -1140,8 +1597,9 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(name), text).unwrap();
+        let recipe = dir.join(name);
+        std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        std::fs::write(&recipe, text).unwrap();
         let request = super::super::test_request(name, dir.clone(), "x86_64", "openSUSE:Factory");
         (dir, request)
     }
@@ -1161,27 +1619,43 @@ mod tests {
     }
 
     #[test]
-    fn package_summaries_enablement_is_judged_not_dropped() {
+    fn package_summaries_enablement_generates_sidecar() {
         // Stock writes <stem>.pkgsummaries when summaries
-        // are enabled; generation is not modelled on this
-        // tree, so enablement (field or staged marker)
-        // refuses by name instead of shipping without it.
+        // are enabled; generation is modelled, so
+        // enablement (field or staged marker) declares
+        // the sidecar instead of refusing or dropping it.
         let (dir, request) = request_with("Dockerfile", RECIPE);
         let backend = DockerBackend::new();
         let enabled = request.clone().with_package_summaries(true);
-        for error in [
-            backend.validate_init(&enabled).unwrap_err(),
-            backend.declare(&enabled).unwrap_err(),
+        assert!(backend.validate_init(&enabled).is_ok());
+        for declared in [
+            backend.declare(&enabled).unwrap(),
             backend
                 .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
-                .unwrap_err(),
+                .unwrap()
+                .declaration()
+                .clone(),
         ] {
-            assert!(error.to_string().contains("pkgsummaries"), "{error}");
+            assert!(
+                declared
+                    .outputs
+                    .iter()
+                    .any(|output| output.name.ends_with(".pkgsummaries")),
+                "field enablement declares pkgsummaries: {:?}",
+                declared.outputs
+            );
         }
         std::fs::create_dir_all(dir.join("repos")).unwrap();
         std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
-        let error = backend.declare(&request).unwrap_err();
-        assert!(error.to_string().contains("pkgsummaries"), "{error}");
+        assert!(
+            backend
+                .declare(&request)
+                .unwrap()
+                .outputs
+                .iter()
+                .any(|output| output.name.ends_with(".pkgsummaries")),
+            "marker enablement declares pkgsummaries"
+        );
         #[cfg(unix)]
         {
             // A dangling marker is stock test -e false:
@@ -1608,12 +2082,13 @@ mod tests {
     }
 
     #[test]
-    fn malformed_dockerarg_and_sbom_setting_refuse_at_every_boundary() {
+    fn malformed_dockerarg_and_unconfigured_sbom_refuse_at_every_boundary() {
         // Judged whole: a malformed dockerarg refuses at
         // init, declare, and plan instead of stock
-        // silently ignoring it, and an sbom buildflag in
-        // the setting still refuses (SBOM generation is
-        // not modelled). The refused value is not echoed.
+        // silently ignoring it, and an sbom buildflag
+        // with no dist/configdir in the request refuses
+        // instead of generating against a guessed
+        // config. The refused value is not echoed.
         for flag in [
             "dockerarg:banana",
             "dockerarg",
@@ -1880,7 +2355,9 @@ mod tests {
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.artifact_specs().len(), 2);
+        // Archive, containerinfo, and the always-written
+        // .packages sidecar.
+        assert_eq!(plan.artifact_specs().len(), 3);
         let info = plan
             .config_files()
             .iter()
@@ -1954,6 +2431,606 @@ mod tests {
             .position(|arg| arg.starts_with("org.openbuildservice.disturl="))
             .unwrap();
         assert_eq!(args[position - 1], "--label", "{args:?}");
+    }
+
+    fn flagged(request: &BuildRequest, flags: &[&str]) -> BuildRequest {
+        request.clone().with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    flags.iter().map(|flag| (*flag).to_owned()).collect(),
+                )
+                .unwrap(),
+        )
+    }
+
+    fn build_arg_pairs(request: &BuildRequest) -> Vec<String> {
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "podman-build")
+            .unwrap();
+        step.command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect()
+    }
+
+    #[test]
+    fn plan_stamps_build_flavor_and_dockerargs_as_stock() {
+        // Stock passes each dockerarg:NAME=value as
+        // --build-arg in config order, then stamps
+        // BUILD_FLAVOR=<flavor> for a flavor build;
+        // podman duplicate build-args resolve last-wins
+        // (probed), so the flavour stamp overrides a
+        // dockerarg naming BUILD_FLAVOR. A plain
+        // Dockerfile stamps no BUILD_FLAVOR.
+        let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
+        let request = flagged(
+            &request,
+            &[
+                "dockerarg:TARGETARCH=amd64",
+                "dockerarg:BUILD_FLAVOR=dockerargval",
+                "dockerarg:EMPTY=",
+            ],
+        )
+        .with_variant("extra")
+        .unwrap();
+        let args = build_arg_pairs(&request);
+        let pairs: Vec<&String> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--build-arg")
+            .map(|pair| &pair[1])
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                "TARGETARCH=amd64",
+                "BUILD_FLAVOR=dockerargval",
+                "EMPTY=",
+                "BUILD_FLAVOR=extra"
+            ],
+            "dockerargs in order, flavour stamp last: {args:?}"
+        );
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let args = build_arg_pairs(&request);
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("BUILD_FLAVOR")),
+            "no flavour, no stamp: {args:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_dockerarg_refuses_instead_of_dropping_as_stock() {
+        // Stock silently ignores a dockerarg value not
+        // matching [a-zA-Z0-9_]*=*; buildcrab refuses
+        // that shape naming the flag, never echoing the
+        // value. Digit-start names stamp as stock
+        // stamps them (pinned in the shared policy
+        // test), so they are not refused here.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        for flag in [
+            "dockerarg:banana",
+            "dockerarg:=secret",
+            "dockerarg:",
+            "dockerarg",
+        ] {
+            let flagged = flagged(&request, &[flag]);
+            let error = DockerBackend::new().validate_init(&flagged).unwrap_err();
+            assert!(error.to_string().contains("dockerarg"), "{flag}: {error}");
+            assert!(!error.to_string().contains("secret"), "{flag}: {error}");
+            assert!(
+                DockerBackend::new()
+                    .plan(&PlanContext::new(&flagged, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flag} must refuse at plan"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_generates_packages_sidecars_by_introspection() {
+        // Stock always writes <stem>.packages beside the
+        // archive by introspecting the saved archive
+        // (skopeo/umoci unpack, rpm -qa with the stock
+        // query format), plus <stem>.basepackages from
+        // the base container. The stock introspection
+        // script exits 0 with an empty sidecar when
+        // skopeo/umoci are missing (probed); the modelled
+        // step fails closed instead.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.name.ends_with(".packages")),
+            "packages output declared: {:?}",
+            declared.outputs
+        );
+        assert!(
+            !declared
+                .outputs
+                .iter()
+                .any(|output| output.name.ends_with(".basepackages")),
+            "scratch recipe declares no basepackages: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.pattern().ends_with(".packages")),
+            "packages artifact spec: {:?}",
+            plan.artifact_specs()
+        );
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-packages")
+            .expect("packages introspection step");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        let script = &args[1];
+        assert!(script.contains("set -eu"), "{script}");
+        assert!(script.contains("skopeo"), "{script}");
+        assert!(script.contains("umoci"), "{script}");
+        // Executor shape: build-user step (archive and
+        // sidecars are build-user owned), rootless
+        // unpack, image rpm chrooted inside a nested
+        // user namespace declared on the step, with
+        // sys_chroot declared beside it so the container
+        // executor puts CAP_SYS_CHROOT in the bounding
+        // set (its cap-drop=ALL seccomp profile gates
+        // the chroot syscall even in the nested
+        // namespace). A plain build-user chroot is EPERM
+        // for every rpm-carrying image.
+        assert_eq!(step.run_as, buildcrab_core::runner::RunAs::BuildUser);
+        assert!(step.nested_userns, "nested userns declared: {step:?}");
+        assert!(step.sys_chroot, "sys_chroot declared: {step:?}");
+        assert!(
+            script.contains("umoci unpack --rootless"),
+            "rootless unpack: {script}"
+        );
+        assert!(
+            script.contains("unshare --user --map-root-user chroot"),
+            "nested-userns chroot: {script}"
+        );
+        assert!(
+            !script.contains("then chroot") && !script.contains("; chroot"),
+            "no plain chroot: {script}"
+        );
+        assert!(
+            script.contains("%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}"),
+            "stock query format: {script}"
+        );
+        assert!(
+            args.iter().any(|arg| arg.ends_with(".tar")),
+            "saved archive introspected: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg.ends_with(".packages")),
+            "packages sidecar written: {args:?}"
+        );
+        // With a base image the basepackages sidecar
+        // introspects the staged base archive.
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        let declared = backend.declare(&resolved).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.name.ends_with(".basepackages")),
+            "basepackages output declared: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-packages")
+            .expect("packages introspection step");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg.contains("deps/0-base.tar")),
+            "staged base archive introspected: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg.ends_with(".basepackages")),
+            "basepackages sidecar written: {args:?}"
+        );
+    }
+
+    #[test]
+    fn pkgsummaries_marker_and_upload_shape_judged() {
+        // Stock writes <stem>.pkgsummaries when the
+        // repos/.pkgsummaries marker is present, and
+        // copies UPLOAD/packages instead of introspecting
+        // when the build uploaded one. The marker shape
+        // is modelled; the UPLOAD copy shape refuses by
+        // name (the obs_pkg_mgr shapes creating it
+        // already refuse).
+        let (dir, request) = request_with("Dockerfile", RECIPE);
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        assert!(
+            declared
+                .outputs
+                .iter()
+                .any(|output| output.name.ends_with(".pkgsummaries")),
+            "pkgsummaries output declared: {:?}",
+            declared.outputs
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-packages")
+            .expect("packages introspection step");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            args[1].contains("%{SUMMARY}"),
+            "stock summaries query format: {}",
+            args[1]
+        );
+        assert!(
+            args.iter().any(|arg| arg.ends_with(".pkgsummaries")),
+            "pkgsummaries sidecar written: {args:?}"
+        );
+        // A marker symlink escaping the staged sources
+        // refuses instead of being followed. Unix-only:
+        // the symlink shape has no Windows spelling, and
+        // the remaining assertions stay cross-platform.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            let error = backend.declare(&request).unwrap_err();
+            assert!(error.to_string().contains(".pkgsummaries"), "{error}");
+            std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
+        }
+        std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+        std::fs::create_dir_all(dir.join("repos/UPLOAD")).unwrap();
+        std::fs::write(dir.join("repos/UPLOAD/packages"), "demo|1\n").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("UPLOAD"), "{error}");
+        assert!(
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err(),
+            "UPLOAD shape must refuse at plan"
+        );
+        // Stock judges the UPLOAD shape at the sources
+        // root (SOURCES/repos/UPLOAD/packages), the same
+        // root as the .pkgsummaries marker, not beside
+        // the recipe: a subdir recipe with a non-stock
+        // sub/repos/UPLOAD/packages declares, and the
+        // stock-root shape refuses at declare and plan.
+        let (dir, request) = request_with("sub/Dockerfile", RECIPE);
+        std::fs::create_dir_all(dir.join("sub/repos/UPLOAD")).unwrap();
+        std::fs::write(dir.join("sub/repos/UPLOAD/packages"), "demo|1\n").unwrap();
+        assert!(
+            backend.declare(&request).is_ok(),
+            "non-stock subdir UPLOAD shape must not refuse"
+        );
+        std::fs::create_dir_all(dir.join("repos/UPLOAD")).unwrap();
+        std::fs::write(dir.join("repos/UPLOAD/packages"), "demo|1\n").unwrap();
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("UPLOAD"), "{error}");
+        assert!(
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err(),
+            "stock-root UPLOAD shape must refuse at plan for a subdir recipe"
+        );
+    }
+
+    #[test]
+    fn plan_generates_sbom_sidecars_as_stock() {
+        // Stock generates one SBOM per sbom:<format>
+        // buildflag beside the archive via generate_sbom
+        // (sort -u) with --dist/--configdir/--arch against
+        // the dist config, #!SbomNoFilesGeneration passing
+        // --no-files-generation, stdout to the sidecar, an
+        // empty result removed (the artifact is optional
+        // even when requested), and a generation failure
+        // failing the build.
+        let text = format!("#!SbomNoFilesGeneration\n{RECIPE}");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let request = flagged(
+            &request,
+            &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx3", "sbom:spdx"],
+        )
+        .with_sbom(
+            buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                .unwrap(),
+        )
+        .with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_buildtime(1_700_000_000)
+                .with_disturl("obs://example.invalid/demo/example-app")
+                .unwrap()
+                .with_vcs("https://example.invalid/demo.git")
+                .unwrap(),
+        );
+        let backend = DockerBackend::new();
+        let declared = backend.declare(&request).unwrap();
+        for suffix in [".spdx.json", ".cdx.json", ".spdx3.json"] {
+            assert!(
+                declared
+                    .outputs
+                    .iter()
+                    .any(|output| output.name.ends_with(suffix)),
+                "sbom output {suffix} declared: {:?}",
+                declared.outputs
+            );
+        }
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for suffix in [".spdx.json", ".cdx.json", ".spdx3.json"] {
+            assert!(
+                plan.artifact_specs()
+                    .iter()
+                    .any(|spec| spec.pattern().ends_with(suffix) && !spec.required()),
+                "sbom artifact spec {suffix} optional as stock: {:?}",
+                plan.artifact_specs()
+            );
+        }
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-sbom")
+            .expect("sbom generation step");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(args[1].contains("set -eu"), "{}", args[1]);
+        assert!(args[1].contains("generate_sbom"), "{}", args[1]);
+        assert!(
+            args.iter().any(|arg| arg == "--container-docker-archive"),
+            "gzip archive flag travels: {args:?}"
+        );
+        // Stock argv order, values as positional
+        // parameters: --dist/--configdir/--arch/--format,
+        // the stamps, the travelled archive flag,
+        // --no-files-generation, then the archive.
+        for needle in [
+            "--dist \"$dist\" --configdir \"$configdir\" --arch \"$arch\" --format \"$format\"",
+            "set -- \"$@\" \"$archive_flag\"",
+            "else rm -f \"$tmp\" \"$out\"; fi",
+            "generate_sbom failed for $format",
+        ] {
+            assert!(args[1].contains(needle), "{needle}: {}", args[1]);
+        }
+        assert!(
+            args.iter().any(|arg| arg == "tumbleweed"),
+            "dist travels: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "/usr/lib/build/configs"),
+            "configdir travels: {args:?}"
+        );
+        // Formats deduplicated and sorted as stock
+        // sort -u, each beside its stock file name.
+        let formats: Vec<&String> = args
+            .iter()
+            .filter(|arg| ["spdx", "cyclonedx", "spdx3"].contains(&arg.as_str()))
+            .collect();
+        assert_eq!(formats, ["cyclonedx", "spdx", "spdx3"], "{args:?}");
+        assert!(args[1].contains("--no-files-generation"), "{}", args[1]);
+        assert!(
+            args.iter()
+                .any(|arg| arg == "obs://example.invalid/demo/example-app"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "https://example.invalid/demo.git"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "1700000000"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "1"), "nofiles flag: {args:?}");
+        // No sbom flag: no step, no outputs, and the
+        // bare directive alone generates nothing.
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            !plan
+                .build_steps()
+                .iter()
+                .any(|step| step.id == "docker-sbom"),
+            "no sbom flag, no sbom step"
+        );
+    }
+
+    #[test]
+    fn plan_threads_archive_format_into_packages_and_sbom_sidecars() {
+        // Stock build-recipe-docker sets archive_format=oci
+        // exactly when container-compression-format is
+        // non-gzip and passes it to both sidecars over the
+        // saved archive: create_container_package_list
+        // --$archive_format (skopeo oci-archive:) for
+        // .packages/.pkgsummaries and generate_sbom
+        // --container-${archive_format}-archive. The base
+        // container is saved with plain save and passed no
+        // format flag, so .basepackages stays
+        // docker-archive even beside an OCI main archive.
+        for (compression, transport, sbom_flag) in [
+            ("gzip", "docker-archive", "--container-docker-archive"),
+            ("zstd", "oci-archive", "--container-oci-archive"),
+            ("zstd:chunked", "oci-archive", "--container-oci-archive"),
+        ] {
+            let (dir, request) = request_with("Dockerfile", BASE_RECIPE);
+            std::fs::create_dir_all(dir.join("repos")).unwrap();
+            std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
+            let request = flagged(
+                &request.with_dependencies([base_dependency()].into_iter().collect()),
+                &[
+                    &format!("container-compression-format:{compression}"),
+                    "sbom:spdx",
+                ],
+            )
+            .with_sbom(
+                buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                    .unwrap(),
+            );
+            let plan = DockerBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let step_args = |id: &str| -> Vec<String> {
+                plan.build_steps()
+                    .iter()
+                    .find(|step| step.id == id)
+                    .unwrap_or_else(|| panic!("{id} step"))
+                    .command
+                    .args()
+                    .iter()
+                    .map(|arg| arg.resolve(""))
+                    .collect()
+            };
+            let packages = step_args("docker-packages");
+            assert!(
+                packages.iter().any(|arg| arg == transport),
+                "{compression}: main archive transport {transport} travels: {packages:?}"
+            );
+            let other = if transport == "oci-archive" {
+                "docker-archive"
+            } else {
+                "oci-archive"
+            };
+            assert!(
+                !packages.iter().skip(2).any(|arg| arg == other),
+                "{compression}: no {other} main transport: {packages:?}"
+            );
+            // Main and summaries introspect through the
+            // travelled transport; the staged base archive
+            // stays docker-archive as stock saves it.
+            for needle in [
+                "skopeo copy \"$transport:$tmp/cont\"",
+                "introspect \"$1\" \"$qf\" \"$2\" \"$6\"",
+                "introspect \"$3\" \"$qf\" \"$4\" docker-archive",
+                "introspect \"$1\" \"$sqf\" \"$5\" \"$6\"",
+            ] {
+                assert!(
+                    packages[1].contains(needle),
+                    "{compression}: {needle}: {}",
+                    packages[1]
+                );
+            }
+            let sbom = step_args("docker-sbom");
+            assert!(
+                sbom.iter().any(|arg| arg == sbom_flag),
+                "{compression}: {sbom_flag} travels: {sbom:?}"
+            );
+            let other_flag = if sbom_flag == "--container-oci-archive" {
+                "--container-docker-archive"
+            } else {
+                "--container-oci-archive"
+            };
+            assert!(
+                !sbom.iter().skip(2).any(|arg| arg == other_flag),
+                "{compression}: no {other_flag}: {sbom:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn malformed_sbom_shapes_refuse_by_name() {
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        for flag in ["sbom:banana", "sbom:", "sbom"] {
+            let flagged = flagged(&request, &[flag]);
+            let error = DockerBackend::new().validate_init(&flagged).unwrap_err();
+            assert!(error.to_string().contains("sbom"), "{flag}: {error}");
+            assert!(
+                DockerBackend::new()
+                    .plan(&PlanContext::new(&flagged, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{flag} must refuse at plan"
+            );
+        }
+        // Stock silently ignores a SbomNoFilesGeneration
+        // directive carrying a value; refusing it naming
+        // the directive is the fail-closed divergence.
+        let text = format!("#!SbomNoFilesGeneration: yes\n{RECIPE}");
+        let (_dir, request) = request_with("Dockerfile", &text);
+        let error = DockerBackend::new().declare(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("SbomNoFilesGeneration"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sbom_generation_without_dist_config_refuses() {
+        // A requested format with no sbom dist/configdir
+        // in the request refuses by name at init, declare,
+        // and plan instead of generating against a guessed
+        // config; a config with no requested format refuses
+        // instead of dropping silently.
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let backend = DockerBackend::new();
+        let flagged_request = flagged(&request, &["sbom:spdx"]);
+        for error in [
+            backend.validate_init(&flagged_request).unwrap_err(),
+            backend.declare(&flagged_request).unwrap_err(),
+            backend
+                .plan(&PlanContext::new(
+                    &flagged_request,
+                    ExecutionMode::EngineRoot,
+                ))
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("sbom"), "{error}");
+            assert!(error.to_string().contains("configdir"), "{error}");
+        }
+        let configured = request.clone().with_sbom(
+            buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                .unwrap(),
+        );
+        let error = backend.validate_init(&configured).unwrap_err();
+        assert!(error.to_string().contains("sbom"), "{error}");
+        assert!(
+            backend
+                .plan(&PlanContext::new(&configured, ExecutionMode::EngineRoot))
+                .is_err(),
+            "config without a requested format must refuse at plan"
+        );
     }
 
     #[test]

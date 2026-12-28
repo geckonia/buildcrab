@@ -834,7 +834,7 @@ pub fn validate_dependency_flags(
 /// whether each is set. One list drives both
 /// [`validate_request_fields`] and the engine-level refusal in
 /// [`validate_backend_init`], so the two cannot drift.
-fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 17] {
+fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 18] {
     [
         ("variant", request.variant().is_some()),
         ("release", request.release().is_some()),
@@ -859,6 +859,7 @@ fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 17] {
         ("memory_bytes", request.memory_bytes().is_some()),
         ("disk_bytes", request.disk_bytes().is_some()),
         ("build_user", request.build_user().is_some()),
+        ("sbom", request.sbom().is_some()),
     ]
 }
 

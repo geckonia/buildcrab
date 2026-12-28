@@ -1013,65 +1013,11 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
     }
 
     #[test]
-    fn zone_offsets_are_exact() {
-        for (zone, offset) in [
-            ("UTC", 0),
-            ("GMT", 0),
-            ("UT", 0),
-            ("WET", 0),
-            ("CET", 3600),
-            ("BST", 3600),
-            ("CEST", 2 * 3600),
-            ("EET", 2 * 3600),
-            ("EEST", 3 * 3600),
-            ("MSK", 3 * 3600),
-            ("IST", 5 * 3600 + 1800),
-            ("EST", -5 * 3600),
-            ("EDT", -4 * 3600),
-            ("AST", -4 * 3600),
-            ("CST", -6 * 3600),
-            ("CDT", -5 * 3600),
-            ("MST", -7 * 3600),
-            ("PDT", -7 * 3600),
-            ("MDT", -6 * 3600),
-            ("PST", -8 * 3600),
-            ("AKDT", -8 * 3600),
-            ("AKST", -9 * 3600),
-            ("HST", -10 * 3600),
-            ("JST", 9 * 3600),
-            ("KST", 9 * 3600),
-            ("AEST", 10 * 3600),
-            ("AEDT", 11 * 3600),
-            ("NZST", 12 * 3600),
-            ("NZDT", 13 * 3600),
-        ] {
-            assert_eq!(
-                stock_zone_offset_seconds(zone),
-                Some((offset, Some(offset))),
-                "{zone}"
-            );
-        }
-        assert_eq!(stock_zone_offset_seconds("+1400"), Some((14 * 3600, None)));
-        assert_eq!(stock_zone_offset_seconds("-1400"), Some((-14 * 3600, None)));
-        assert_eq!(
-            stock_zone_offset_seconds("+0530"),
-            Some((5 * 3600 + 1800, None))
-        );
-        assert_eq!(
-            stock_zone_offset_seconds("-0530"),
-            Some((-(5 * 3600 + 1800), None))
-        );
-        assert_eq!(stock_zone_offset_seconds("+0059"), Some((59 * 60, None)));
-        assert_eq!(stock_zone_offset_seconds("-0059"), Some((-59 * 60, None)));
-        assert_eq!(stock_zone_offset_seconds("+1500"), None);
-        assert_eq!(stock_zone_offset_seconds("+1460"), None);
-        // Named zones are case-insensitive.
-        assert_eq!(stock_zone_offset_seconds("cet"), Some((3600, Some(3600))));
-        assert_eq!(stock_zone_offset_seconds("utc"), Some((0, Some(0))));
-        assert_eq!(stock_zone_offset_seconds("+0060"), None);
-        assert_eq!(stock_zone_offset_seconds("+05300"), None);
-        assert_eq!(stock_zone_offset_seconds("-05300"), None);
-        assert_eq!(stock_zone_offset_seconds("XYZ"), None);
+    fn numeric_zone_offsets_render_and_refuse_through_conversion() {
+        // The zone table itself is the validator stock
+        // grammar's, pinned there; here only the converter
+        // boundary: a modelled numeric offset renders in
+        // that zone, an unmodelled one refuses.
         let out = convert_suse_changes(
             "Mon Dec  1 00:30:00 +1400 2025 - a@example.com\n\n- x\n",
             false,

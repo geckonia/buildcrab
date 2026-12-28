@@ -393,12 +393,36 @@ fn profile_override(field: &'static str, reason: &str) -> ReproError {
 /// on the CPU count.
 pub fn deb_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     let mut env = canonical_build_environment(epoch)?;
+    deb_profile_options(&mut env);
+    Ok(env)
+}
+
+/// The deb reproducible profile environment when the epoch
+/// derives from the source `debian/changelog` latest entry
+/// inside the build root, where the final changelog form
+/// (control tree, overlay, generated, or archive-carried)
+/// is readable by dpkg's own parser: every profile value
+/// except `SOURCE_DATE_EPOCH`, which the step derives and
+/// exports before building. The profile arms either way; a
+/// deb source always carries a changelog, so no epoch-less
+/// deb build invents or omits one.
+pub fn deb_changelog_profile_environment() -> BTreeMap<String, String> {
+    // The canonical environment at any plausible epoch,
+    // minus the epoch itself: the remaining values do not
+    // depend on it.
+    let mut env = canonical_build_environment(FALLBACK_SOURCE_DATE_EPOCH)
+        .expect("fallback epoch is plausible");
+    env.remove("SOURCE_DATE_EPOCH");
+    deb_profile_options(&mut env);
+    env
+}
+
+fn deb_profile_options(env: &mut BTreeMap<String, String>) {
     env.insert(
         "DEB_BUILD_MAINT_OPTIONS".to_owned(),
         "reproducible=+timeless,+fixfilepath,+fixdebugpath".to_owned(),
     );
     env.insert("DPKG_DEB_THREADS_MAX".to_owned(), "1".to_owned());
-    Ok(env)
 }
 
 /// The docker reproducible profile environment for a
@@ -1276,6 +1300,11 @@ mod tests {
         );
         assert_eq!(deb["DPKG_DEB_THREADS_MAX"], "1");
         assert_eq!(deb["SOURCE_DATE_EPOCH"], "1700000000");
+        // The changelog-derived profile is the same map
+        // minus the epoch the step derives in-root.
+        let mut derived = deb.clone();
+        derived.remove("SOURCE_DATE_EPOCH");
+        assert_eq!(deb_changelog_profile_environment(), derived);
 
         let apk = apk_profile_environment(1_700_000_000).unwrap();
         assert_eq!(apk["SOURCE_DATE_EPOCH"], "1700000000");

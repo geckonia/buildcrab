@@ -2086,6 +2086,7 @@ impl RecipeBackend for ProductComposeBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        super::refuse_modulemd_sidecar(request, "productcompose")?;
         // The flavor variant is judged against the recipe
         // at declare/plan time, where the flavors are
         // read; a dotted variant refuses here already.
@@ -2094,6 +2095,7 @@ impl RecipeBackend for ProductComposeBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        super::refuse_modulemd_sidecar(request, "productcompose")?;
         recipe_inside_sources(request)?;
         let recipe =
             parse_productcompose(&read_recipe(request)?, request.arch(), request.variant())?;
@@ -2101,6 +2103,7 @@ impl RecipeBackend for ProductComposeBackend {
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        super::refuse_modulemd_sidecar(context.request(), "productcompose")?;
         let request = context.request();
         if context.mode() != ExecutionMode::EngineRoot {
             return Err(unsupported(format!(

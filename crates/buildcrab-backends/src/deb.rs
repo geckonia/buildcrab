@@ -4849,6 +4849,31 @@ fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
 /// carries no reproducibility claim. Provider-owns-root
 /// mode refuses a declared epoch outright, since sbuild
 /// derives its own and would drop this one.
+/// The canonical umask for epoch-profile steps: umask is
+/// process state, not environment, so a step whose file
+/// modes reach an artifact (dpkg-source extraction,
+/// dpkg-buildpackage's source tarball) runs through a
+/// shell that pins `umask 0022` before exec when an epoch
+/// is declared. Without a declared epoch the command
+/// travels unwrapped and no profile is invented.
+fn canonical_umask_command(
+    request: &BuildRequest,
+    program: &str,
+    args: Vec<StepText>,
+) -> Result<BuildCommand, BackendError> {
+    if request.source_date_epoch().is_none() {
+        return BuildCommand::new_typed(program, args);
+    }
+    let mut wrapped = vec![
+        StepText::literal("-c"),
+        StepText::literal("umask 0022; exec \"$@\""),
+        StepText::literal("buildcrab-umask"),
+        StepText::literal(program),
+    ];
+    wrapped.extend(args);
+    BuildCommand::new_typed("/bin/sh", wrapped)
+}
+
 fn reproducible_step_env(
     request: &BuildRequest,
 ) -> Result<BTreeMap<String, StepText>, BackendError> {
@@ -5741,7 +5766,11 @@ impl RecipeBackend for DebBackend {
         let buildpackage = |source_dir: &Path| -> Result<Step, BackendError> {
             let mut step = Step::build(
                 "dpkg-buildpackage",
-                BuildCommand::new("dpkg-buildpackage", args.clone())?,
+                canonical_umask_command(
+                    request,
+                    "dpkg-buildpackage",
+                    args.iter().cloned().map(StepText::literal).collect(),
+                )?,
             )
             .with_workdir(workdir(source_dir)?);
             let mut env = reproducible_step_env(request)?;
@@ -5858,7 +5887,8 @@ impl RecipeBackend for DebBackend {
                 };
                 let extract = Step::build(
                     "dpkg-source",
-                    BuildCommand::new_typed(
+                    canonical_umask_command(
+                        request,
                         "dpkg-source",
                         vec![
                             StepText::literal("--extract"),
@@ -6219,6 +6249,7 @@ mod tests {
             .unwrap();
         assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"));
         assert!(!step.env.contains_key("DEB_BUILD_MAINT_OPTIONS"));
+        assert_eq!(step.command.program(), "dpkg-buildpackage");
         // Declared epoch: canonical environment, reproducible
         // buildflags area, pinned dpkg-deb threads; nocheck
         // still travels beside them.
@@ -6233,6 +6264,14 @@ mod tests {
             .iter()
             .find(|step| step.id == "dpkg-buildpackage")
             .unwrap();
+        // The canonical umask pins through a shell wrap:
+        // umask is process state, not environment.
+        assert_eq!(step.command.program(), "/bin/sh");
+        assert!(
+            format!("{:?}", step.command.args()).contains("umask 0022"),
+            "{:?}",
+            step.command.args()
+        );
         for (key, value) in [
             ("SOURCE_DATE_EPOCH", "1767225600"),
             ("TZ", "UTC"),

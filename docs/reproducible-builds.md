@@ -117,13 +117,18 @@ The corpus repro gate is `run-harness.sh <smoke|full>
 <rpm|deb> repro` with a declared `FIXTURE_REPRO_EPOCH`:
 the engine arm reruns under a perturbed outer environment
 (timezone, locale, `TMPDIR`, umask, junk environment,
-later wall time) and `repro-gate.py` requires the
+`HOME`, CPU affinity pinned so the CPU count differs,
+worker build-root path, statedir/build symlink creation
+order, later wall time) and `repro-gate.py` requires the
 byte-identical artifact manifest, naming the first
 differing artifact; an unperturbed rerun, a differing
 declared epoch/profile, or malformed evidence refuses.
-Hostname, uid/gid, build path, CPU count, directory
-order, and `HOME` are not perturbed by the harness and
-are not claimed by its gate. The dual-run comparator
+Hostname and uid/gid are not perturbed by the harness
+and are not claimed by its gate (hostname derives the
+worker registration id; uid/gid is the image build
+user); directory order is perturbed only as the worker
+statedir/build listing order, not payload directory
+order inside the build root. The dual-run comparator
 shrinks its rpm buildhost/buildtime and payload-mtime
 waivers only under the same declaration in dual mode:
 `BUILDHOST` must be `reproducible`, `BUILDTIME` the

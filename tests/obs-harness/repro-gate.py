@@ -14,7 +14,9 @@ writes per arm in repro mode:
      "profile": {name: value, ...},
      "outer": {"wall_time": ..., "timezone": ...,
                "locale": ..., "tmpdir": ..., "umask": ...,
-               "junk_env": ...}}
+               "junk_env": ..., "home": ...,
+               "cpu_affinity": ..., "build_path": ...,
+               "dir_order": ...}}
 
 The gate builds one canonical manifest per snapshot --
 package, backend, epoch, profile, result, and every
@@ -32,8 +34,14 @@ epoch, profile, result) and every modelled outer dimension
 must actually differ between the arms, wall time strictly
 later on the rerun: an unperturbed rerun proves nothing
 and refuses instead of passing. Dimensions this harness
-cannot perturb (hostname, uid/gid, build path, CPU count,
-directory order, HOME) are not claimed by this gate; the
+cannot perturb (hostname, uid/gid) are not claimed by
+this gate; HOME, CPU affinity (the pinned CPU count must
+differ, not only which CPUs), the worker build-root path,
+and the statedir/build symlink creation order (readdir
+order of that directory) are perturbed and judged like
+the other dimensions. Directory order is claimed only
+for that worker directory listing, not for payload
+directory order inside the build root. The
 matched-profile comparator judges buildhost/buildtime/
 payload mtimes exact instead. The declared epoch/profile
 are operator assertions, so for rpm they are also verified
@@ -73,6 +81,10 @@ OUTER_DIMENSIONS = (
     "tmpdir",
     "umask",
     "junk_env",
+    "home",
+    "cpu_affinity",
+    "build_path",
+    "dir_order",
 )
 # One modelled epoch window with the comparator and
 # run-harness: a declared epoch or wall time outside
@@ -184,6 +196,29 @@ def _declared(snapshot, label, problems):
                 f"{outer[dimension]!r}"
             )
             return None
+    for dimension in ("home", "build_path"):
+        if not re.fullmatch(
+            r"/[A-Za-z0-9._+/-]*[A-Za-z0-9._+-]", outer[dimension]
+        ) or "//" in outer[dimension] or "/." in outer[dimension]:
+            problems.append(
+                f"{label} repro outer {dimension} is not an "
+                f"absolute modelled path: {outer[dimension]!r}"
+            )
+            return None
+    if not re.fullmatch(r"[0-9]+(,[0-9]+)*", outer["cpu_affinity"]) or len(
+        set(outer["cpu_affinity"].split(","))
+    ) != len(outer["cpu_affinity"].split(",")):
+        problems.append(
+            f"{label} repro outer cpu_affinity is not a CPU "
+            f"list: {outer['cpu_affinity']!r}"
+        )
+        return None
+    if outer["dir_order"] not in ("sorted", "reverse"):
+        problems.append(
+            f"{label} repro outer dir_order is not modelled: "
+            f"{outer['dir_order']!r}"
+        )
+        return None
     if not re.fullmatch(r"0[0-7]{3}", outer["umask"]):
         problems.append(
             f"{label} repro outer umask is not an octal mask: "
@@ -433,6 +468,15 @@ def compare(baseline, perturbed):
                     f"outer {dimension} is not perturbed: "
                     f"{outer_a[dimension]!r} in both arms"
                 )
+        if len(outer_a["cpu_affinity"].split(",")) == len(
+            outer_b["cpu_affinity"].split(",")
+        ):
+            problems.append(
+                "outer cpu_affinity count is not perturbed: "
+                f"{outer_a['cpu_affinity']!r} -> "
+                f"{outer_b['cpu_affinity']!r} pins the same "
+                "number of CPUs"
+            )
         if outer_b["wall_time"] <= outer_a["wall_time"]:
             problems.append(
                 "perturbed wall_time is not later than baseline: "

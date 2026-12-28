@@ -21,6 +21,7 @@ struct Case {
     distro_release: Option<&'static str>,
     variant: Option<&'static str>,
     declared: Option<&'static str>,
+    dependency: Option<&'static str>,
     builder: &'static str,
 }
 
@@ -34,6 +35,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "rpmbuild",
     },
     Case {
@@ -45,6 +47,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "rpmbuild",
     },
     Case {
@@ -56,6 +59,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -67,6 +71,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -78,6 +83,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "makepkg",
     },
     Case {
@@ -89,6 +95,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: None,
+        dependency: None,
         builder: "abuild",
     },
     Case {
@@ -100,6 +107,7 @@ const CASES: &[Case] = &[
         distro_release: Some("24.08"),
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
+        dependency: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -111,6 +119,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -122,6 +131,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: None,
         builder: "makepkg",
     },
     Case {
@@ -133,6 +143,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: None,
+        dependency: None,
         builder: "abuild",
     },
     Case {
@@ -144,6 +155,7 @@ const CASES: &[Case] = &[
         distro_release: Some("24.08"),
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
+        dependency: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -155,6 +167,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
+        dependency: None,
         builder: "podman",
     },
     Case {
@@ -166,6 +179,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
+        dependency: None,
         builder: "podman",
     },
     Case {
@@ -177,6 +191,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
+        dependency: None,
         builder: "podman",
     },
     Case {
@@ -188,6 +203,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: Some("skelcd-buildcrab-e2e-hello"),
         builder: "product-composer",
     },
     Case {
@@ -199,6 +215,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
+        dependency: Some("buildcrab-e2e-missing"),
         builder: "product-composer",
     },
     Case {
@@ -210,6 +227,7 @@ const CASES: &[Case] = &[
         distro_release: None,
         variant: Some("extra"),
         declared: Some("buildcrab-e2e-hello-extra"),
+        dependency: Some("skelcd-buildcrab-e2e-hello-extra"),
         builder: "product-composer",
     },
 ];
@@ -325,6 +343,20 @@ fn fixture_cases_detect_declare_and_plan() {
                         case.backend,
                         declaration.outputs
                     );
+                    if let Some(dependency) = case.dependency {
+                        let dependencies: Vec<&str> = declaration
+                            .dependencies
+                            .iter()
+                            .map(|d| d.name.as_str())
+                            .collect();
+                        assert_eq!(
+                            dependencies,
+                            [dependency],
+                            "{} {version}: {:?}",
+                            case.fixture,
+                            declaration.dependencies
+                        );
+                    }
                 }
                 (Err(BackendError::Unsupported(_)), None) => {}
                 (result, expected) => {

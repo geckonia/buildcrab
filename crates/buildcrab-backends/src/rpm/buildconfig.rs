@@ -6,9 +6,19 @@
 //! [`BackendError::Unsupported`] naming the directive, never
 //! silently dropped. Token-level validity is the solver's and
 //! `rpmbuild`'s call; this parser checks directive shape only.
+//!
+//! The literal prjconf grammar — line kinds, conditional
+//! recognition, macro expansion and `%if` condition
+//! evaluation — is `opensuse_spec_model::prjconf`, shared
+//! with geectl. What stays here is consumer policy: which
+//! directives exist, their arity and duplicate rules, the
+//! solver-hint shape, rendering, and error mapping.
 
 use buildcrab_core::backend::BackendError;
-use opensuse_spec_model::spec::{is_macro_name, is_rpm_whitespace};
+use opensuse_spec_model::prjconf::{
+    classify_line, ConditionError, ConditionalKind, PrjconfLine, PrjconfMacros,
+};
+use opensuse_spec_model::spec::is_rpm_whitespace;
 
 use crate::rpm::config::{MacroSet, RpmConfig};
 
@@ -124,35 +134,10 @@ struct Conditional {
     seen_else: bool,
 }
 
-/// The conditional directive a `%`-line carries, if any: the
-/// directive name and the rest of the line. Every conditional
-/// form is recognised here — tab separators included — so an
-/// unmodelled sibling can never be skipped as a macro line
-/// and silently drop its branch or corrupt the nesting.
-fn conditional_directive(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix('%')?;
-    let name_len = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    let (name, rest) = rest.split_at(name_len);
-    // The boundary after a conditional name is ASCII
-    // whitespace or end of line; a glued non-ASCII
-    // separator is not a conditional rpm recognises, and
-    // treating it as one lets negation invent a branch.
-    if !rest.is_empty() && !rest.starts_with(|c: char| is_rpm_whitespace(c)) {
-        return None;
-    }
-    match name {
-        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifnarch"
-        | "elifos" | "elifnos" | "else" | "endif" => {
-            Some((name, rest.trim_matches(is_rpm_whitespace)))
-        }
-        _ => None,
-    }
-}
-
 /// `%else`/`%endif` take no argument; a trailing comment is
-/// the same directive, trailing junk refuses.
+/// the same directive, trailing junk refuses. Consumer
+/// policy: the shared grammar classifies the line and hands
+/// over the argument, this parser decides what it accepts.
 fn check_no_argument(name: &str, rest: &str, line_number: usize) -> Result<(), BackendError> {
     if rest.is_empty() || rest.starts_with('#') {
         return Ok(());
@@ -162,172 +147,21 @@ fn check_no_argument(name: &str, rest: &str, line_number: usize) -> Result<(), B
     )))
 }
 
-fn eval_ifos(list: &str, line_number: usize) -> Result<bool, BackendError> {
-    // The engine builds on Linux only; %ifos selects on that.
-    let mut seen = false;
-    for token in list.split(is_rpm_whitespace).filter(|t| !t.is_empty()) {
-        seen = true;
-        if token.starts_with('%') {
-            return Err(BackendError::Unsupported(format!(
-                "buildconfig line {line_number}: unmodelled %ifos macro; refusing"
-            )));
-        }
-        if token == "linux" {
-            return Ok(true);
-        }
-    }
-    if !seen {
-        return Err(BackendError::InvalidRecipe(format!(
-            "buildconfig line {line_number}: %ifos needs an OS list"
-        )));
-    }
-    Ok(false)
-}
-
-fn expand_condition_operand(
-    operand: &str,
-    macros: &MacroSet,
-    line_number: usize,
-) -> Result<String, BackendError> {
-    let unsupported = || {
-        BackendError::Unsupported(format!(
-            "buildconfig line {line_number}: unmodelled %if expression; refusing"
-        ))
-    };
-    let Some(inner) = operand
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    else {
-        return Err(unsupported());
-    };
-    if let Some(rest) = inner.strip_prefix("%{sub ") {
-        let Some(rest) = rest.strip_suffix('}') else {
-            return Err(unsupported());
-        };
-        let fields: Vec<&str> = rest
-            .split(is_rpm_whitespace)
-            .filter(|t| !t.is_empty())
-            .collect();
-        let [name, start, len] = fields.as_slice() else {
-            return Err(unsupported());
-        };
-        let Some(name) = name.strip_prefix('%') else {
-            return Err(unsupported());
-        };
-        let (Ok(start), Ok(len)) = (start.parse::<usize>(), len.parse::<usize>()) else {
-            return Err(unsupported());
-        };
-        if start == 0 {
-            return Err(unsupported());
-        }
-        let value = macros.get(name).ok_or_else(unsupported)?;
-        return Ok(value.chars().skip(start - 1).take(len).collect::<String>());
-    }
-    if let Some(name) = inner
-        .strip_prefix("%{")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .or_else(|| inner.strip_prefix('%'))
-    {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(unsupported());
-        }
-        return macros.get(name).map(str::to_owned).ok_or_else(unsupported);
-    }
-    if inner.contains('%') {
-        return Err(unsupported());
-    }
-    Ok(inner.to_owned())
-}
-
-fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bool, BackendError> {
-    let unsupported = || {
-        BackendError::Unsupported(format!(
-            "buildconfig line {line_number}: unmodelled %if expression; refusing"
-        ))
-    };
-    // The definedness shape prjconf writes for project
-    // identity macros: `0%{?name}` expands to 0 when the
-    // macro is undefined and to 0<value> when it is defined,
-    // so a numeric value selects the branch. A non-numeric
-    // value is not this shape and refuses.
-    if let Some(name) = expression
-        .strip_prefix("0%{?")
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        if !is_macro_name(name) {
-            return Err(unsupported());
-        }
-        // A defined macro whose value is not modelled
-        // (continued definition) refuses instead of
-        // reading as undefined.
-        let value = match macros.get(name) {
-            Some(value) => value,
-            None if macros.is_defined(name) => {
-                return Err(unsupported());
-            }
-            None => "",
-        };
-        return format!("0{value}")
-            .parse::<i64>()
-            .map(|number| number != 0)
-            .map_err(|_| unsupported());
-    }
-    // The prjconf conditional shape: quoted comparisons joined
-    // by || or &&. Anything else refuses instead of guessing.
-    for or_part in expression.split("||") {
-        let mut all = true;
-        for comparison in or_part.split("&&") {
-            let comparison = comparison.trim_matches(is_rpm_whitespace);
-            let (lhs, rhs, equal) = if let Some((lhs, rhs)) = comparison.split_once("==") {
-                (
-                    lhs.trim_matches(is_rpm_whitespace),
-                    rhs.trim_matches(is_rpm_whitespace),
-                    true,
-                )
-            } else if let Some((lhs, rhs)) = comparison.split_once("!=") {
-                (
-                    lhs.trim_matches(is_rpm_whitespace),
-                    rhs.trim_matches(is_rpm_whitespace),
-                    false,
-                )
-            } else {
-                return Err(unsupported());
-            };
-            let lhs = expand_condition_operand(lhs, macros, line_number)?;
-            let rhs = expand_condition_operand(rhs, macros, line_number)?;
-            if (lhs == rhs) != equal {
-                all = false;
-            }
-        }
-        if all {
-            return Ok(true);
+/// The shared literal-grammar macro table for one condition
+/// evaluation: the standard macros `read_config` seeds, overlaid
+/// with the macros defined so far. A macro defined without a
+/// modelled single-line value (a continued definition) is
+/// unknown, never read as undefined.
+fn condition_macros(macros: &MacroSet, arch: &str) -> PrjconfMacros {
+    let mut table = PrjconfMacros::with_std_macros(arch);
+    for (name, _) in macros.definitions() {
+        match macros.get(&name) {
+            Some(value) => table.define(&name, value),
+            None if macros.is_defined(&name) => table.mark_unknown(&name),
+            None => table.forget(&name),
         }
     }
-    Ok(false)
-}
-
-fn eval_ifarch(list: &str, arch: &str, line_number: usize) -> Result<bool, BackendError> {
-    if !list.split(is_rpm_whitespace).any(|t| !t.is_empty()) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "buildconfig line {line_number}: arch conditional needs an arch list"
-        )));
-    }
-    for token in list.split(is_rpm_whitespace).filter(|t| !t.is_empty()) {
-        let matches = match token {
-            "%ix86" => matches!(arch, "i386" | "i486" | "i586" | "i686"),
-            "%arm" => matches!(arch, "armv6l" | "armv6hl" | "armv7l" | "armv7hl"),
-            _ if token.starts_with('%') => {
-                return Err(BackendError::Unsupported(format!(
-                    "buildconfig line {line_number}: unmodelled %ifarch macro; refusing"
-                )));
-            }
-            _ => token == arch,
-        };
-        if matches {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    table
 }
 
 /// Parse buildconfig text without a target architecture.
@@ -355,12 +189,24 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
     while let Some((index, raw_line)) = lines.next() {
         let line_number = index + 1;
         let line = raw_line.trim_matches(is_rpm_whitespace);
-        if line.is_empty() || line.starts_with('#') {
+        let classified = classify_line(line);
+        if matches!(classified, PrjconfLine::Blank | PrjconfLine::Comment) {
             continue;
         }
         let active = conditionals.iter().all(|cond| cond.active);
-        if let Some((name, rest)) = conditional_directive(line) {
-            let arch_conditional = matches!(name, "ifarch" | "ifnarch" | "elifarch" | "elifnarch");
+        // `%elifnarch` / `%elifnos` are not conditionals in
+        // obs-build's `Build::Rpm::parse`: the server ignores
+        // the line, so this does too. The branch state is
+        // untouched, exactly as the scheduler sees it.
+        if matches!(classified, PrjconfLine::IgnoredConditional { .. }) {
+            continue;
+        }
+        if let PrjconfLine::Conditional { kind, argument: rest } = classified {
+            let name = kind.name();
+            let arch_conditional = matches!(
+                kind,
+                ConditionalKind::IfArch | ConditionalKind::IfNArch | ConditionalKind::ElifArch
+            );
             if arch.is_empty() && arch_conditional {
                 return Err(BackendError::Unsupported(format!(
                     "buildconfig line {line_number}: arch conditional without a target \
@@ -375,24 +221,25 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                 if !can_select {
                     return Ok(false);
                 }
-                match name {
-                    "if" | "elif" => {
-                        if rest.is_empty() {
-                            return Err(BackendError::InvalidRecipe(format!(
-                                "buildconfig line {line_number}: %{name} needs an expression"
-                            )));
+                condition_macros(macros, arch)
+                    .eval_conditional(kind, rest, arch)
+                    .map_err(|error| match error {
+                        ConditionError::MissingArgument => {
+                            BackendError::InvalidRecipe(format!(
+                                "buildconfig line {line_number}: %{name} needs an argument"
+                            ))
                         }
-                        eval_if(rest, macros, line_number)
-                    }
-                    "ifarch" | "elifarch" => eval_ifarch(rest, arch, line_number),
-                    "ifnarch" | "elifnarch" => Ok(!eval_ifarch(rest, arch, line_number)?),
-                    "ifos" | "elifos" => eval_ifos(rest, line_number),
-                    "ifnos" | "elifnos" => Ok(!eval_ifos(rest, line_number)?),
-                    _ => unreachable!("else/endif carry no condition"),
-                }
+                        ConditionError::Unevaluatable(_) => BackendError::Unsupported(format!(
+                            "buildconfig line {line_number}: unmodelled %{name} condition; refusing"
+                        )),
+                    })
             };
-            match name {
-                "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" => {
+            match kind {
+                ConditionalKind::If
+                | ConditionalKind::IfArch
+                | ConditionalKind::IfNArch
+                | ConditionalKind::IfOs
+                | ConditionalKind::IfNoOs => {
                     let selected = evaluate(active, &config.macros)?;
                     conditionals.push(Conditional {
                         parent_active: active,
@@ -401,7 +248,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                         seen_else: false,
                     });
                 }
-                "elif" | "elifarch" | "elifnarch" | "elifos" | "elifnos" => {
+                ConditionalKind::Elif | ConditionalKind::ElifArch | ConditionalKind::ElifOs => {
                     let Some(cond) = conditionals.last() else {
                         return Err(BackendError::InvalidRecipe(format!(
                             "buildconfig line {line_number}: %{name} without %if"
@@ -418,7 +265,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                     cond.active = can_select && selected;
                     cond.taken = cond.taken || cond.active;
                 }
-                "else" => {
+                ConditionalKind::Else => {
                     check_no_argument(name, rest, line_number)?;
                     let Some(cond) = conditionals.last_mut() else {
                         return Err(BackendError::InvalidRecipe(format!(
@@ -434,7 +281,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                     cond.active = cond.parent_active && !cond.taken;
                     cond.taken = cond.taken || cond.active;
                 }
-                "endif" => {
+                ConditionalKind::Endif => {
                     check_no_argument(name, rest, line_number)?;
                     if conditionals.pop().is_none() {
                         return Err(BackendError::InvalidRecipe(format!(
@@ -442,11 +289,11 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                         )));
                     }
                 }
-                _ => unreachable!("conditional_directive names are matched above"),
+                _ => unreachable!("conditional kinds are matched above"),
             }
             continue;
         }
-        if line.starts_with('%') {
+        if matches!(classified, PrjconfLine::PercentLine { .. }) {
             if !active {
                 continue;
             }
@@ -458,13 +305,13 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             config.macros.merge(&macros);
             continue;
         }
-        if line.eq_ignore_ascii_case("Macros:") {
+        if matches!(classified, PrjconfLine::MacrosStart) {
             let mut block = String::new();
             for (_, block_line) in lines.by_ref() {
-                if block_line
-                    .trim_matches(is_rpm_whitespace)
-                    .eq_ignore_ascii_case(":Macros")
-                {
+                if matches!(
+                    classify_line(block_line.trim_matches(is_rpm_whitespace)),
+                    PrjconfLine::MacrosEnd
+                ) {
                     break;
                 }
                 block.push_str(block_line);
@@ -487,12 +334,15 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
         if !active {
             continue;
         }
-        let Some((directive, value)) = line.split_once(':') else {
+        let PrjconfLine::Directive {
+            name: directive,
+            value,
+        } = classified
+        else {
             return Err(BackendError::InvalidRecipe(format!(
                 "buildconfig line {line_number}: not a directive"
             )));
         };
-        let value = value.trim_matches(is_rpm_whitespace);
         match directive.to_ascii_lowercase().as_str() {
             "substitute" => {
                 let tokens = tokens(directive, value, line_number)?;
@@ -974,8 +824,7 @@ RegistryURL: https://registry.opensuse.org\n\
             assert!(error.contains("takes one value"), "{text:?}: {error}");
             assert!(!error.contains("spec:"), "{text:?}: {error}");
         }
-        // An unmodelled conditional refuses instead of guessing.
-        assert!(parse_buildconfig_for_arch("%if 1 > 0\nPrefer: x\n%endif\n", "x86_64").is_err());
+        // An unclosed conditional refuses instead of guessing.
         assert!(parse_buildconfig_for_arch("%ifarch x86_64\nPrefer: x\n", "x86_64").is_err());
     }
 
@@ -1122,6 +971,24 @@ RegistryURL: https://registry.opensuse.org\n\
                 "{text:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn ignored_elif_forms_do_not_select_a_branch() {
+        // obs-build's Build::Rpm::parse has no %elifnarch /
+        // %elifnos branch: the line is ignored and the
+        // enclosing branch state carries on, so a dead %if
+        // stays dead and a live one stays live.
+        let dead = "%if 0\nPrefer: a\n%elifnarch x86_64\nPrefer: b\n%endif\n";
+        assert!(parse_buildconfig_for_arch(dead, "x86_64")
+            .unwrap()
+            .prefer
+            .is_empty());
+        let live = "%if 1\nPrefer: a\n%elifnos darwin\nPrefer: b\n%endif\n";
+        assert_eq!(
+            parse_buildconfig_for_arch(live, "x86_64").unwrap().prefer,
+            ["a", "b"]
+        );
     }
 
     #[test]

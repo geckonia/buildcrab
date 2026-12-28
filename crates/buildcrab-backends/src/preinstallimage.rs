@@ -740,7 +740,7 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
 }
 
 /// The preinstallimage reproducible profile environment
-/// for the tar, info, and compression steps, when an
+/// for the records, tar, info, and compression steps, when an
 /// epoch is declared. Without a declared epoch the map
 /// is empty and no profile is invented.
 fn reproducible_step_env(
@@ -917,10 +917,21 @@ impl RecipeBackend for PreinstallImageBackend {
         // symlinked or regular-file path is removed rather
         // than followed or refused on a raw mkdir error.
         let records = installed_records(request)?;
+        // Under a declared epoch the records directory and
+        // files are tar members, so their modes pin to the
+        // canonical umask instead of the ambient one; the
+        // epoch-less shape stays stock exactly.
+        let records_umask = if request.source_date_epoch().is_some() {
+            "umask 0022; "
+        } else {
+            ""
+        };
         let mut records_args = vec![
             StepText::literal("-c"),
             StepText::literal(
-                "root=$1; shift; \
+                [
+                    records_umask,
+                    "root=$1; shift; \
                  command -v rpm >/dev/null 2>&1 || { \
                  echo \"preinstallimage root carries no rpm to judge \
                  .preinstall_image records; refusing\" >&2; exit 1; }; \
@@ -970,6 +981,8 @@ impl RecipeBackend for PreinstallImageBackend {
                  printf '%s %s-%s %s\\n' \"$md5\" \"$name\" \"$evr\" \
                  \"$stamp\" > \"$root/.preinstall_image/$pkg\" || exit 1; \
                  done",
+                ]
+                .concat(),
             ),
             StepText::literal("sh"),
             StepText::literal("/"),
@@ -978,12 +991,14 @@ impl RecipeBackend for PreinstallImageBackend {
             records_args.push(StepText::literal(*name));
             records_args.push(StepText::literal(*hdrmd5));
         }
+        let profile_env = reproducible_step_env(request)?;
         let records_step = Step::build(
             "preinstallimage-records",
             BuildCommand::new_typed("sh", records_args)?,
         )
         .with_run_as(RunAs::Root)
-        .with_sys_chroot(true);
+        .with_sys_chroot(true)
+        .with_env(profile_env.clone());
         // Under a declared epoch the tar spelling pins
         // member mtimes to the clamp, drops owner names,
         // and prefers GNU tar (bytewise sort, pax
@@ -1039,7 +1054,6 @@ impl RecipeBackend for PreinstallImageBackend {
             StepText::literal("/"),
         ];
         tar_args.extend(excludes.into_iter().map(StepText::literal));
-        let profile_env = reproducible_step_env(request)?;
         let tar_step = Step::build(
             "preinstallimage-tar",
             BuildCommand::new_typed("sh", tar_args)?,
@@ -1937,8 +1951,11 @@ mod tests {
         for step in plan.build_steps() {
             assert!(step.env.is_empty(), "{} env", step.id);
         }
-        let script = |plan: &BuildPlan, index: usize| {
-            plan.build_steps()[index]
+        let script = |plan: &BuildPlan, id: &str| {
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == id)
+                .unwrap_or_else(|| panic!("step {id}"))
                 .command
                 .args()
                 .iter()
@@ -1946,9 +1963,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert!(script(&plan, 0).contains("bsdtar --format pax --chroot -cf"));
-        assert!(!script(&plan, 0).contains("--clamp-mtime"));
-        assert!(script(&plan, 2).contains("zstd --no-progress --rm -19 -T0"));
+        assert!(script(&plan, "preinstallimage-tar").contains("bsdtar --format pax --chroot -cf"));
+        assert!(!script(&plan, "preinstallimage-tar").contains("--clamp-mtime"));
+        assert!(!script(&plan, "preinstallimage-records").contains("umask"));
+        assert!(
+            script(&plan, "preinstallimage-compress").contains("zstd --no-progress --rm -19 -T0")
+        );
 
         // Declared epoch: every step carries the canonical
         // environment, the tar spelling clamps member
@@ -1977,7 +1997,11 @@ mod tests {
                 );
             }
         }
-        let tar = script(&plan, 0);
+        assert!(
+            script(&plan, "preinstallimage-records").contains("umask 0022; root="),
+            "records modes pin under epoch"
+        );
+        let tar = script(&plan, "preinstallimage-tar");
         for needle in [
             "--sort=name",
             "--numeric-owner",
@@ -1988,10 +2012,10 @@ mod tests {
         ] {
             assert!(tar.contains(needle), "tar script carries {needle}: {tar}");
         }
-        let info = script(&plan, 1);
+        let info = script(&plan, "preinstallimage-info");
         assert!(info.contains("chmod 0644"), "{info}");
         assert!(info.contains("touch -d @1767225600"), "{info}");
-        let compress = script(&plan, 2);
+        let compress = script(&plan, "preinstallimage-compress");
         assert!(
             compress.contains("zstd --no-progress --rm -19 -T1"),
             "{compress}"
@@ -2026,7 +2050,11 @@ mod tests {
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = plan.build_steps()[0]
+        let script = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "preinstallimage-tar")
+            .expect("tar step")
             .command
             .args()
             .iter()

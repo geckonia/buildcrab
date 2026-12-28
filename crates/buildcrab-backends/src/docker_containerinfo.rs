@@ -978,7 +978,7 @@ mod tests {
             archive: "a.tar".into(),
         };
         let argv = bare.argv().unwrap();
-        assert!(argv.contains(&"--container-oci-archive".to_string()));
+        assert!(argv.iter().any(|arg| arg == "--container-oci-archive"));
         assert!(
             !argv
                 .iter()

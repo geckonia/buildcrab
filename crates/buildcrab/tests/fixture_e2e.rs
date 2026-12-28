@@ -5,7 +5,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_backends::rpm::RpmConfig;
-use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
+use buildcrab_backends::{
+    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, RpmBackend,
+};
 use buildcrab_core::backend::{BackendError, PlanContext, RecipeBackend, Registry};
 use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
 
@@ -131,6 +133,36 @@ const CASES: &[Case] = &[
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
         builder: "flatpak-builder",
     },
+    Case {
+        backend: "docker",
+        fixture: "docker/hello",
+        recipe: "Dockerfile",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello:1.2.3"),
+        builder: "podman",
+    },
+    Case {
+        backend: "docker",
+        fixture: "docker/broken",
+        recipe: "Dockerfile",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello:1.2.3"),
+        builder: "podman",
+    },
+    Case {
+        backend: "docker",
+        fixture: "docker/flavor",
+        recipe: "Dockerfile.extra",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
+        builder: "podman",
+    },
 ];
 
 fn registry() -> Registry {
@@ -142,6 +174,7 @@ fn registry() -> Registry {
         Box::new(ArchBackend::new()),
         Box::new(ApkBackend::new()),
         Box::new(FlatpakBackend::default()),
+        Box::new(DockerBackend::new()),
     ] {
         registry.register(backend).expect("register");
     }

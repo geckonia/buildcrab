@@ -1585,6 +1585,29 @@ mod tests {
     }
 
     #[test]
+    fn engine_init_accepts_the_buildflags_setting_plan_applies() {
+        // The plan honours the `buildflags` distro setting
+        // as `--build-arg` stamps, so the backend must
+        // declare the key: engine init refuses every
+        // undeclared setting by name before plan runs.
+        use buildcrab_core::backend::{Registry, validate_backend_init};
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let request = request.with_distro(
+            buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                .unwrap()
+                .with_setting("buildflags", vec!["dockerarg:TARGETARCH=amd64".into()])
+                .unwrap(),
+        );
+        let mut registry = Registry::new();
+        registry.register(Box::new(DockerBackend::new())).unwrap();
+        let selected = registry.select("docker").unwrap();
+        assert_eq!(
+            validate_backend_init(&request, &selected).unwrap(),
+            ExecutionMode::EngineRoot
+        );
+    }
+
+    #[test]
     fn malformed_dockerarg_and_sbom_setting_refuse_at_every_boundary() {
         // Judged whole: a malformed dockerarg refuses at
         // init, declare, and plan instead of stock

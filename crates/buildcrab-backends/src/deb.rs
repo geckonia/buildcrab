@@ -3546,11 +3546,9 @@ if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
             ],
         )?,
     );
-    if let Some(epoch) = request.source_date_epoch() {
-        step = step.with_env(BTreeMap::from([(
-            "SOURCE_DATE_EPOCH".into(),
-            epoch.to_string().into(),
-        )]));
+    let env = reproducible_step_env(request)?;
+    if !env.is_empty() {
+        step = step.with_env(env);
     }
     let _ = transform;
     Ok(step)
@@ -4267,6 +4265,27 @@ fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
     tokens
 }
 
+/// The deb reproducible profile environment for the build
+/// steps, when an epoch is declared: canonical build
+/// environment, dpkg-buildflags reproducible area asserted
+/// on, dpkg-deb threads pinned. Without a declared epoch
+/// the map is empty and no profile is invented; that shape
+/// carries no reproducibility claim. Provider-owns-root
+/// mode refuses a declared epoch outright, since sbuild
+/// derives its own and would drop this one.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(buildcrab_core::reproducible::deb_profile_environment(epoch)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?
+            .into_iter()
+            .map(|(key, value)| (key, value.into()))
+            .collect()),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 /// The build-script step for the `.dsc` form: source the
 /// staged `build.script` in the extracted tree instead of
 /// running dpkg-buildpackage, as stock sources it in the
@@ -4298,11 +4317,12 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, B
     if request.checks() == Some(false) {
         options.push("nocheck".into());
     }
+    let mut env = reproducible_step_env(request)?;
     if !options.is_empty() {
-        step = step.with_env(BTreeMap::from([(
-            "DEB_BUILD_OPTIONS".into(),
-            options.join(" ").into(),
-        )]));
+        env.insert("DEB_BUILD_OPTIONS".into(), options.join(" ").into());
+    }
+    if !env.is_empty() {
+        step = step.with_env(env);
     }
     Ok(step)
 }
@@ -4370,7 +4390,11 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
 /// package, as does an export name already present. Values
 /// travel as positional parameters, package/arch/targetarch/
 /// targettype quadruples, never interpolated.
-fn baselibs_step(pairs: &[BaselibsPair], artifact_dir: &Path) -> Result<Step, BackendError> {
+fn baselibs_step(
+    request: &BuildRequest,
+    pairs: &[BaselibsPair],
+    artifact_dir: &Path,
+) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"baselibs-deb generation: $1\" >&2; exit 1; }; \
         command -v dpkg-deb >/dev/null 2>&1 \
@@ -4432,6 +4456,10 @@ fn baselibs_step(pairs: &[BaselibsPair], artifact_dir: &Path) -> Result<Step, Ba
         args.push(pair.targettype.clone());
     }
     let mut step = Step::build("deb-baselibs", BuildCommand::new("/bin/sh", args)?);
+    let env = reproducible_step_env(request)?;
+    if !env.is_empty() {
+        step = step.with_env(env);
+    }
     if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
         step = step.with_workdir(workdir(artifact_dir)?);
     }
@@ -5131,12 +5159,9 @@ impl RecipeBackend for DebBackend {
                 BuildCommand::new("dpkg-buildpackage", args.clone())?,
             )
             .with_workdir(workdir(source_dir)?);
-            let mut env = BTreeMap::new();
+            let mut env = reproducible_step_env(request)?;
             if request.checks() == Some(false) {
                 env.insert("DEB_BUILD_OPTIONS".into(), "nocheck".into());
-            }
-            if let Some(epoch) = request.source_date_epoch() {
-                env.insert("SOURCE_DATE_EPOCH".into(), epoch.to_string().into());
             }
             if !env.is_empty() {
                 step = step.with_env(env);
@@ -5341,7 +5366,7 @@ impl RecipeBackend for DebBackend {
         // build: each generated .deb lands beside the built
         // packages in the artifact directory.
         if !baselibs.is_empty() {
-            build_steps.push(baselibs_step(&baselibs, &artifact_dir)?);
+            build_steps.push(baselibs_step(request, &baselibs, &artifact_dir)?);
         }
         // A stamped build declares its artifact names
         // exactly, stamped version and all, and requires the
@@ -5578,6 +5603,58 @@ mod tests {
         )
         .unwrap();
         (dir, request)
+    }
+
+    #[test]
+    fn reproducible_profile_env_on_build_steps() {
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let backend = DebBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        // No epoch: no profile invented on the build step.
+        let plain = plan(&request).unwrap();
+        let step = plain
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "dpkg-buildpackage")
+            .unwrap();
+        assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"));
+        assert!(!step.env.contains_key("DEB_BUILD_MAINT_OPTIONS"));
+        // Declared epoch: canonical environment, reproducible
+        // buildflags area, pinned dpkg-deb threads; nocheck
+        // still travels beside them.
+        let epoch = request
+            .clone()
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap()
+            .with_checks(false);
+        let built = plan(&epoch).unwrap();
+        let step = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "dpkg-buildpackage")
+            .unwrap();
+        for (key, value) in [
+            ("SOURCE_DATE_EPOCH", "1767225600"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            (
+                "DEB_BUILD_MAINT_OPTIONS",
+                "reproducible=+timeless,+fixfilepath,+fixdebugpath",
+            ),
+            ("DPKG_DEB_THREADS_MAX", "1"),
+            ("DEB_BUILD_OPTIONS", "nocheck"),
+        ] {
+            assert_eq!(
+                step.env.get(key).map(|v| v.resolve("/")),
+                Some(value.to_owned()),
+                "{key}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

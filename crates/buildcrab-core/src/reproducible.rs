@@ -134,6 +134,9 @@ pub enum ReproError {
     CounterOverflow { epoch: u64, build_counter: u64 },
     /// A manifest field is invalid.
     InvalidManifest { field: &'static str, reason: String },
+    /// A backend profile value would break reproducibility
+    /// and cannot be pinned to the profile.
+    ProfileOverride { field: &'static str, reason: String },
     /// Two manifests differ; the first differing artifact path
     /// in bytewise order, or `None` when only profile fields
     /// differ.
@@ -171,6 +174,9 @@ impl std::fmt::Display for ReproError {
             ),
             ReproError::InvalidManifest { field, reason } => {
                 write!(f, "invalid repro manifest {field}: {reason}")
+            }
+            ReproError::ProfileOverride { field, reason } => {
+                write!(f, "reproducible profile {field}: {reason}")
             }
             ReproError::ManifestMismatch { first_differing } => match first_differing {
                 Some(path) => write!(f, "repro manifests differ at artifact {path:?}"),
@@ -277,6 +283,122 @@ pub fn canonical_environment(sde: &DerivedSde) -> BTreeMap<String, String> {
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
     .collect()
+}
+
+/// Canonical build-step environment for a declared epoch:
+/// the subset of [`canonical_environment`] a backend stamps
+/// onto its build steps. Identity and path variables
+/// (`HOME`, `USER`, `PATH`, `TMPDIR`) stay executor-owned:
+/// the root layout decides them, and overriding them here
+/// would break the staged macro and tool lookup the executor
+/// set up. Everything ambient a recipe commonly captures --
+/// timezone, locale, hostname, hash seeds -- is fixed, and
+/// the epoch is the declared one, never wall clock.
+pub fn canonical_build_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    plausible("declared", epoch)?;
+    Ok([
+        ("SOURCE_DATE_EPOCH", epoch.to_string()),
+        ("TZ", "UTC".to_owned()),
+        ("LC_ALL", "C.UTF-8".to_owned()),
+        ("LANG", "C.UTF-8".to_owned()),
+        ("HOSTNAME", CANONICAL_HOSTNAME.to_owned()),
+        ("PYTHONHASHSEED", "0".to_owned()),
+        ("PERL_HASH_SEED", "0".to_owned()),
+        ("PERL_PERTURB_KEYS", "0".to_owned()),
+        ("ZERO_AR_DATE", "1".to_owned()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect())
+}
+
+/// The rpm reproducible profile macros the engine sets
+/// itself when an epoch is declared, instead of trusting
+/// project configuration to carry them. Both mtime-clamp
+/// spellings travel for compatibility across rpm versions.
+/// Debuginfo macros are not here: they come from distro
+/// configuration, never invented.
+pub const RPM_PROFILE_MACROS: &[(&str, &str)] = &[
+    ("want_reproducible_builds", "1"),
+    ("source_date_epoch_from_changelog", "Y"),
+    ("clamp_mtime_to_source_date_epoch", "Y"),
+    ("build_mtime_policy", "clamp_to_source_date_epoch"),
+    ("use_source_date_epoch_as_buildtime", "Y"),
+    ("_buildhost", CANONICAL_HOSTNAME),
+];
+
+/// Pin an rpm payload compression value to a fixed thread
+/// count by stripping its thread flag: threaded xz/zstd
+/// output depends on the CPU count, so `w19T8.zstdio`
+/// becomes `w19.zstdio` at the same type and level. A value
+/// with no thread flag passes unchanged for rpmbuild to
+/// judge; a threaded shape outside the modelled
+/// `w<level>[T<threads>].<type>` form refuses rather than
+/// passing a thread count the profile cannot pin.
+pub fn strip_payload_threads(value: &str) -> Result<String, ReproError> {
+    let threaded = value.char_indices().any(|(index, c)| {
+        c == 'T'
+            && value[index + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit())
+    });
+    if let Some((head, kind)) = value.split_once('.')
+        && !kind.is_empty()
+        && kind.chars().all(|c| c.is_ascii_alphanumeric())
+        && let Some(rest) = head.strip_prefix('w')
+    {
+        let (level, threads) = match rest.split_once('T') {
+            Some((level, threads)) => (level, Some(threads)),
+            None => (rest, None),
+        };
+        if !level.is_empty() && level.chars().all(|c| c.is_ascii_digit()) {
+            return match threads {
+                None => Ok(value.to_owned()),
+                Some(threads)
+                    if !threads.is_empty() && threads.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    Ok(format!("w{level}.{kind}"))
+                }
+                Some(_) => Err(profile_override(
+                    "payload_compression",
+                    "threaded payload compression cannot be pinned",
+                )),
+            };
+        }
+    }
+    if threaded {
+        return Err(profile_override(
+            "payload_compression",
+            "threaded payload compression cannot be pinned",
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn profile_override(field: &'static str, reason: &str) -> ReproError {
+    ReproError::ProfileOverride {
+        field,
+        reason: reason.to_owned(),
+    }
+}
+
+/// The deb reproducible profile environment for a declared
+/// epoch: the canonical build environment plus the
+/// dpkg-buildflags reproducible area asserted on
+/// (`timeless`, `fixfilepath`, `fixdebugpath` are default-on;
+/// naming them keeps a maintainer-options override from
+/// silently turning them off) and the dpkg-deb compressor
+/// thread count pinned to one, so `.deb` bytes do not depend
+/// on the CPU count.
+pub fn deb_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
+    let mut env = canonical_build_environment(epoch)?;
+    env.insert(
+        "DEB_BUILD_MAINT_OPTIONS".to_owned(),
+        "reproducible=+timeless,+fixfilepath,+fixdebugpath".to_owned(),
+    );
+    env.insert("DPKG_DEB_THREADS_MAX".to_owned(), "1".to_owned());
+    Ok(env)
 }
 
 /// Scrub an outer environment down to the canonical one. The
@@ -1031,5 +1153,46 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn backend_profile_surface() {
+        let env = canonical_build_environment(1_700_000_000).unwrap();
+        assert_eq!(env["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(env["TZ"], "UTC");
+        assert_eq!(env["LC_ALL"], "C.UTF-8");
+        assert_eq!(env["HOSTNAME"], CANONICAL_HOSTNAME);
+        // Executor-owned identity/path keys are not stamped.
+        for key in ["HOME", "USER", "PATH", "TMPDIR"] {
+            assert!(!env.contains_key(key), "{key}");
+        }
+        assert!(canonical_build_environment(0).is_err());
+        assert!(canonical_build_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
+
+        let deb = deb_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(
+            deb["DEB_BUILD_MAINT_OPTIONS"],
+            "reproducible=+timeless,+fixfilepath,+fixdebugpath"
+        );
+        assert_eq!(deb["DPKG_DEB_THREADS_MAX"], "1");
+        assert_eq!(deb["SOURCE_DATE_EPOCH"], "1700000000");
+
+        assert!(RPM_PROFILE_MACROS.contains(&("_buildhost", CANONICAL_HOSTNAME)));
+        assert!(RPM_PROFILE_MACROS.contains(&("want_reproducible_builds", "1")));
+
+        // Thread flags strip at the same type and level;
+        // unthreaded values pass; threaded exotics refuse.
+        assert_eq!(strip_payload_threads("w19T8.zstdio").unwrap(), "w19.zstdio");
+        assert_eq!(strip_payload_threads("w6T0.xzdio").unwrap(), "w6.xzdio");
+        assert_eq!(strip_payload_threads("w9.gzdio").unwrap(), "w9.gzdio");
+        assert_eq!(strip_payload_threads("w19.zstdio").unwrap(), "w19.zstdio");
+        for bad in [
+            "w19T.zstdio",
+            "wT8.zstdio",
+            "T8.zstdio",
+            "w19T8",
+            "w19Tx.zstdio",
+        ] {
+            assert!(strip_payload_threads(bad).is_err(), "{bad}");
+        }
     }
 }

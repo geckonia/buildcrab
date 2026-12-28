@@ -6292,12 +6292,15 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ -f "$HARNESS_DIR/corpus/modulemd/_modulemd.yml" ] || exit 1
     [ ! -e "$HARNESS_DIR/corpus/modulemd/_modulemd.yaml" ] || exit 1
     # The real tier is pinned real source packages per
-    # entry; every backend names its slice, its
-    # manifest files, and well-formed pins.
+    # entry; every backend names its slice, its manifest
+    # files, and well-formed pins. A backend whose fetch
+    # rewrites the recipe pins the transformed digest;
+    # every other real package refuses one.
     [ "$(tier_budget_seconds real)" = "5400" ] || exit 1
     for spec in "rpm cowsay haveged jq" "deb netbase hostname" \
         "arch cowsay" "flatpak converternow" "apk tree" \
-        "kiwi tumbleweed-container"; do
+        "kiwi tumbleweed-container" \
+        "preinstallimage preinstallimage-base"; do
         read -r backend pkgs <<<"$spec"
         tier_packages "$backend" real || exit 1
         [ "${PACKAGES[*]}" = "$pkgs" ] || exit 1
@@ -6314,6 +6317,21 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
                 case "$sha256" in *[!0-9a-f]*) exit 1 ;; esac
                 [ -n "$file" ] || exit 1
             done <<<"$pins"
+            case "$backend:$pkg" in
+                arch:cowsay|flatpak:converternow|kiwi:tumbleweed-container|preinstallimage:preinstallimage-base)
+                    read -r tsha tfile \
+                        <<<"$(real_transformed "$backend" "$pkg")" \
+                        || exit 1
+                    [ "${#tsha}" = 64 ] || exit 1
+                    case "$tsha" in *[!0-9a-f]*) exit 1 ;; esac
+                    [ "$tfile" = \
+                        "$(backend_recipe "$backend" "$pkg")" ] \
+                        || exit 1
+                    ;;
+                *)
+                    ! real_transformed "$backend" "$pkg" || exit 1
+                    ;;
+            esac
         done
         ! real_package "$backend" buildcrab-hello || exit 1
         ! real_pins "$backend" tumbleweed buildcrab-hello || exit 1
@@ -6522,7 +6540,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # adds extra, the recipe is the single shared
     # _preinstallimage file, its project is rpm-shaped
     # with no auxiliary project and no corpus config of
-    # its own, and the real tier refuses.
+    # its own, and its pinned real tier (the Factory
+    # preinstallimage-base recipe, in the shared real-tier
+    # loop above) claims nothing.
     tier_packages preinstallimage smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-unresolvable" ] || exit 1
     tier_packages preinstallimage full || exit 1
@@ -6538,15 +6558,18 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ ! -e "$HARNESS_DIR/corpus/preinstallimage.conf" ] || exit 1
     # The factory-aarch64 leg: modelled variant, own
     # project, aarch64 fixed; other non-rpm backends
-    # still refuse the variant.
+    # still refuse the variant. The real tier pins the
+    # same arch-free Factory recipe on both legs.
     [ "$(fixture_variant_status preinstallimage factory-aarch64)" = ok ] || exit 1
     [ "$(fixture_variant_status deb factory-aarch64)" = unknown ] || exit 1
     [ "$(fixture_project preinstallimage factory-aarch64)" = "buildcrab:stage2-preinstallimage-aarch64" ] || exit 1
     [ "$(validate_fixture_identity preinstallimage factory-aarch64 '')" = aarch64 ] || exit 1
     ! validate_fixture_identity preinstallimage factory-aarch64 x86_64 2>/dev/null || exit 1
-    ! tier_packages preinstallimage real || exit 1
+    [ "$(real_pins preinstallimage factory-aarch64 preinstallimage-base)" = \
+        "$(real_pins preinstallimage tumbleweed preinstallimage-base)" ] || exit 1
     ! real_package preinstallimage buildcrab-hello || exit 1
     ! real_pins kiwi tumbleweed buildcrab-hello || exit 1
+    ! real_pins preinstallimage tumbleweed buildcrab-hello || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
@@ -6596,6 +6619,88 @@ grep -q "does not verify against the pin; refetching" \
     || fail_test "fetch-real-corpus cache refetch unnamed: $(cat "$fetch_tmp/out")"
 grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
     || fail_test "fetch-real-corpus cache refetch did not reach the digest check"
+# The preinstallimage fetch prepends the Name: line the
+# Factory recipe omits, records the pinned transformed
+# digest, and reuses only a cache carrying exactly that
+# transformed line: a nameless cache with no transformed
+# line, and a marker asserting another transformed
+# digest, both refetch instead of provisioning a shape
+# the fresh fetch refuses. The fixture base holds the
+# pinned upstream bytes; the digest pin is the identity.
+mkdir -p "$fetch_tmp/prebase" "$fetch_tmp/precache"
+printf 'BuildRequires: bash\n#!BuildIgnore: brp-trim-desktopfiles\n#!BuildIgnore: cputype-armv6\n' \
+    > "$fetch_tmp/prebase/_preinstallimage"
+REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/precache" preinstallimage tumbleweed \
+    >"$fetch_tmp/out" 2>&1 \
+    || fail_test "fetch-real-corpus preinstallimage fetch failed: $(cat "$fetch_tmp/out")"
+[ "$(head -n 1 \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
+    = "Name: preinstallimage-base" ] \
+    || fail_test "fetch-real-corpus did not prepend the Name: line"
+[ "$(grep -c '^Name:' \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
+    = 1 ] \
+    || fail_test "fetch-real-corpus prepended Name: more than once"
+grep -q '^transformed 27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage$' \
+    "$fetch_tmp/precache/preinstallimage-base/.pinned" \
+    || fail_test "fetch-real-corpus marker lacks the pinned transformed digest"
+REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/precache" preinstallimage tumbleweed \
+    >"$fetch_tmp/out" 2>&1 \
+    || fail_test "fetch-real-corpus preinstallimage cache reuse failed"
+grep -q "pinned sources cached" "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus did not reuse the verified preinstallimage cache"
+# Nameless recipe, coherent marker without a transformed
+# line (pin line plus the upstream per-file digest): the
+# untransformed pinned file must not verify, and only
+# the missing-transformed check can reject it.
+cp "$fetch_tmp/prebase/_preinstallimage" \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage"
+head -n 1 "$fetch_tmp/precache/preinstallimage-base/.pinned" \
+    > "$fetch_tmp/marker"
+printf '%s  _preinstallimage\n' \
+    694dbe11bdd643003f030b26b30b0cd2c247bcdb1f5cbba7b9557392bb3aecd3 \
+    >> "$fetch_tmp/marker"
+mv "$fetch_tmp/marker" \
+    "$fetch_tmp/precache/preinstallimage-base/.pinned"
+REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/precache" preinstallimage tumbleweed \
+    >"$fetch_tmp/out" 2>&1 \
+    || fail_test "fetch-real-corpus nameless-cache refetch failed: $(cat "$fetch_tmp/out")"
+grep -q "does not verify against the pin; refetching" \
+    "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus reused a nameless preinstallimage cache"
+[ "$(head -n 1 \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage")" \
+    = "Name: preinstallimage-base" ] \
+    || fail_test "fetch-real-corpus refetch did not restore the Name: line"
+# A marker asserting another transformed digest for a
+# coherently re-digested recipe (transformed and
+# per-file lines both naming the altered file) is not
+# the pinned corpus; only the pinned-transformed check
+# can reject it.
+printf '# altered\n' \
+    >> "$fetch_tmp/precache/preinstallimage-base/_preinstallimage"
+altered_sha="$(sha256sum \
+    "$fetch_tmp/precache/preinstallimage-base/_preinstallimage" \
+    | cut -d' ' -f1)"
+sed -i "s/^transformed [0-9a-f]* /transformed $altered_sha /; s/^[0-9a-f]*  _preinstallimage$/$altered_sha  _preinstallimage/" \
+    "$fetch_tmp/precache/preinstallimage-base/.pinned"
+REAL_CORPUS_BASE_URL="file://$fetch_tmp/prebase" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/precache" preinstallimage tumbleweed \
+    >"$fetch_tmp/out" 2>&1 \
+    || fail_test "fetch-real-corpus asserted-digest refetch failed: $(cat "$fetch_tmp/out")"
+grep -q "does not verify against the pin; refetching" \
+    "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus reused a self-asserted transformed digest"
+grep -q '^transformed 27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage$' \
+    "$fetch_tmp/precache/preinstallimage-base/.pinned" \
+    || fail_test "fetch-real-corpus refetch did not restore the pinned transformed digest"
 rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies

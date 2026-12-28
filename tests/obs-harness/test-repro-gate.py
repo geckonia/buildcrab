@@ -219,6 +219,34 @@ check(
 )
 
 
+def cpu_alias(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["cpu_affinity"] = "0,00"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(cpu_alias)
+check(
+    "aliased CPU id 0,00 refuses instead of counting as two CPUs",
+    any("cpu_affinity is not a CPU list" in p for p in problems),
+    problems,
+)
+
+
+def cpu_duplicate(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["cpu_affinity"] = "1,1"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(cpu_duplicate)
+check(
+    "duplicated CPU id refuses",
+    any("cpu_affinity is not a CPU list" in p for p in problems),
+    problems,
+)
+
+
 def home_same(baseline, perturbed):
     record = json.loads((perturbed / "repro-env.json").read_text())
     base = json.loads((baseline / "repro-env.json").read_text())

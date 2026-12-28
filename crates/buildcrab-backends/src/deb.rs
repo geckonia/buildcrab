@@ -2285,24 +2285,18 @@ fn declare_transform(
     if parsed.debian_revision.is_none() {
         final_version.push_str("-1");
     }
-    let release_tag =
-        fields.contains_key("DEBTRANSFORM-RELEASE") || paragraph.get("OBS-DCH-RELEASE").is_some();
-    if let Some(value) = fields.get("DEBTRANSFORM-RELEASE")
-        && value.trim() != "1"
-    {
-        return Err(BackendError::Unsupported(format!(
-            ".dsc: DEBTRANSFORM-RELEASE {} is not modelled; only DEBTRANSFORM-RELEASE: 1 stamps",
-            named_value(value.trim())
-        )));
-    }
-    if let Some(value) = paragraph.get("OBS-DCH-RELEASE")
-        && value.trim() != "1"
-    {
-        return Err(BackendError::Unsupported(format!(
-            ".dsc: OBS-DCH-RELEASE {} is not modelled; only OBS-DCH-RELEASE: 1 stamps",
-            named_value(value.trim())
-        )));
-    }
+    // Stock debtransform stamps on a truthy tag value
+    // (its Perl test: anything but empty or `0`), for
+    // both spellings; an empty or `0` tag is no tag and
+    // builds unstamped. The stock `.dsc` form keeps the
+    // `OBS-DCH-RELEASE: 1` spelling stock greps for.
+    let truthy = |value: &str| !matches!(value.trim(), "" | "0");
+    let release_tag = fields
+        .get("DEBTRANSFORM-RELEASE")
+        .is_some_and(|value| truthy(value.as_str()))
+        || paragraph
+            .get("OBS-DCH-RELEASE")
+            .is_some_and(|value| truthy(value.as_str()));
     if release_tag {
         let Some(release) = request.release() else {
             return Err(BackendError::Unsupported(
@@ -8552,6 +8546,66 @@ mod tests {
             assert!(patterns.contains(&expected), "{expected}: {patterns:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn debtransform_release_tag_values_follow_stock() {
+        // Stock debtransform stamps when the release tag
+        // value is truthy in its Perl test: any value but
+        // empty or `0`, for both DEBTRANSFORM-RELEASE and
+        // OBS-DCH-RELEASE in a template. An empty or `0`
+        // tag builds unstamped and needs no scheduler
+        // release; a truthy tag without one refuses.
+        for (field, value, stamped) in [
+            ("DEBTRANSFORM-RELEASE", "yes", true),
+            ("DEBTRANSFORM-RELEASE", "0", false),
+            ("DEBTRANSFORM-RELEASE", "", false),
+            ("OBS-DCH-RELEASE", "yes", true),
+            ("OBS-DCH-RELEASE", "0", false),
+        ] {
+            let dsc = TRANSFORM_DSC.replace(
+                "DEBTRANSFORM-TAR:",
+                &format!("{field}: {value}\nDEBTRANSFORM-TAR:"),
+            );
+            let (dir, request) = transform_fixture(
+                &dsc,
+                &[
+                    ("hello-1.0.tar.gz", "opaque"),
+                    ("debian.control", TRANSFORM_CONTROL),
+                    ("debian.changelog", TRANSFORM_CHANGELOG),
+                ],
+            );
+            let request = if stamped {
+                let error = DebBackend::new().declare(&request).unwrap_err();
+                assert!(
+                    error.to_string().contains("needs a scheduler release"),
+                    "{field}: {value}: {error}"
+                );
+                request.with_release("6.1").unwrap()
+            } else {
+                request
+            };
+            let plan = DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let version = if stamped { "1.0-1+6.1" } else { "1.0-1" };
+            let skeleton = plan
+                .config_files()
+                .iter()
+                .find(|file| file.path.ends_with(format!("hello_{version}.dsc")))
+                .unwrap_or_else(|| panic!("{field}: {value}: generated .dsc skeleton"));
+            assert!(
+                skeleton.contents.contains(&format!("Version: {version}\n")),
+                "{field}: {value}: {}",
+                skeleton.contents
+            );
+            assert!(
+                !skeleton.contents.contains(field),
+                "{field}: {value}: {}",
+                skeleton.contents
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

@@ -9744,5 +9744,145 @@ finally:
     shutil.rmtree(tmp)
 
 
+# Matched reproducible profile (#244): declaring the epoch
+# shrinks the buildhost/buildtime and payload-mtime waivers
+# away; without the declaration they stay. PAYLOAD mtime is
+# epoch+1 for this epoch.
+REPRO_EPOCH = 1765999999
+
+
+def repro_meta(host, buildtime):
+    return META.replace(
+        "PAYLOADFLAGS 19T0\n",
+        f"PAYLOADFLAGS 19T0\nBUILDHOST {host}\n"
+        f"BUILDTIME {buildtime}\n",
+    )
+
+
+def repro_case(name, stock_overrides, engine_overrides,
+               want_clean, want_text=None, **compare_kwargs):
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        stock = write_snapshot(tmp / "stock", **stock_overrides)
+        engine = write_snapshot(tmp / "engine", **engine_overrides)
+        _package, diffs = compare_mod.compare(
+            stock, engine, **compare_kwargs)
+        if want_clean and diffs:
+            raise AssertionError(f"{name}: want clean, got {diffs}")
+        if not want_clean and not diffs:
+            raise AssertionError(
+                f"{name}: want differences, got clean")
+        if want_text and not any(want_text in diff for diff in diffs):
+            raise AssertionError(
+                f"{name}: no diff contains {want_text!r}: {diffs}")
+    finally:
+        shutil.rmtree(tmp)
+
+
+# Unmatched: differing buildhost/buildtime and payload
+# mtimes still waive clean.
+repro_case(
+    "repro-unmatched-waivers-stay",
+    {"meta": repro_meta("host-a", 1766000000)},
+    {
+        "meta": repro_meta("host-b", 1766003600),
+        "payload": PAYLOAD.replace("1766000000", "1766003600"),
+    },
+    True,
+)
+# Matched: profile values and identical mtimes clean.
+matched = {"meta": repro_meta("reproducible", REPRO_EPOCH)}
+repro_case(
+    "repro-matched-clean",
+    dict(matched), dict(matched), True,
+    repro_epoch=REPRO_EPOCH,
+)
+# Matched: a non-profile buildhost diffs even when the
+# other arm carries the profile value.
+repro_case(
+    "repro-matched-buildhost",
+    dict(matched),
+    {"meta": repro_meta("host-b", REPRO_EPOCH)},
+    False, "BUILDHOST is not the matched profile",
+    repro_epoch=REPRO_EPOCH,
+)
+# Matched: buildtime off the declared epoch diffs.
+repro_case(
+    "repro-matched-buildtime",
+    dict(matched),
+    {"meta": repro_meta("reproducible", REPRO_EPOCH + 60)},
+    False, "BUILDTIME is not the declared repro epoch",
+    repro_epoch=REPRO_EPOCH,
+)
+# Matched: snapshots without the pair cannot prove the
+# profile and diff instead of waiving.
+repro_case(
+    "repro-matched-missing-pair",
+    {}, {}, False,
+    "lacks BUILDHOST/BUILDTIME under the declared",
+    repro_epoch=REPRO_EPOCH,
+)
+# Matched: payload mtimes compare exact inside the bound.
+repro_case(
+    "repro-matched-mtime-exact",
+    dict(matched),
+    {
+        "meta": repro_meta("reproducible", REPRO_EPOCH),
+        "payload": PAYLOAD.replace(
+            "1766000000", str(REPRO_EPOCH)),
+    },
+    False, "rpm payload differs",
+    repro_epoch=REPRO_EPOCH,
+)
+# Matched: an unclamped payload mtime is a shape error in
+# both arms, never clean by agreement.
+unclamped = {
+    "meta": repro_meta("reproducible", REPRO_EPOCH),
+    "payload": PAYLOAD.replace("1766000000", "1766003600"),
+}
+repro_case(
+    "repro-matched-mtime-unclamped",
+    dict(unclamped), dict(unclamped), False, "unclamped",
+    repro_epoch=REPRO_EPOCH,
+)
+# Unmatched, only the modelled head pair waives: a
+# BUILDHOST line in the description compares verbatim.
+repro_case(
+    "repro-unmatched-description-buildhost",
+    {"meta": repro_meta("host-a", 1766000000).replace(
+        "Tiny hello package for the harness corpus.",
+        "BUILDHOST description-a")},
+    {"meta": repro_meta("host-b", 1766003600).replace(
+        "Tiny hello package for the harness corpus.",
+        "BUILDHOST description-b")},
+    False, "rpm meta differs",
+)
+# Half a pair is unmodelled evidence even unmatched.
+repro_case(
+    "repro-half-pair",
+    {"meta": META.replace(
+        "PAYLOADFLAGS 19T0\n",
+        "PAYLOADFLAGS 19T0\nBUILDTIME 1766000000\n")},
+    {"meta": META.replace(
+        "PAYLOADFLAGS 19T0\n",
+        "PAYLOADFLAGS 19T0\nBUILDTIME 1766000000\n")},
+    False, "BUILDTIME without BUILDHOST",
+)
+# The declaration itself refuses where no waiver is
+# modelled to shrink, and on an implausible epoch.
+repro_case(
+    "repro-matched-deb-refuses",
+    dict(matched), dict(matched), False,
+    "matched repro profile is not modelled for backend 'deb'",
+    backend="deb", repro_epoch=REPRO_EPOCH,
+)
+repro_case(
+    "repro-epoch-implausible",
+    dict(matched), dict(matched), False,
+    "declared repro epoch is implausible",
+    repro_epoch=123,
+)
+
+
 print("dualrun compare tests passed")
 sys.exit(0)

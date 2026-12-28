@@ -12,6 +12,8 @@ run python3 tests/obs-harness/test-dualrun-compare.py &
 a=$!
 run python3 tests/obs-harness/test-snapshot-extract.py &
 b=$!
+run python3 tests/obs-harness/test-repro-gate.py &
+d=$!
 # Corpus tier shape is derived from corpus.sh, never a
 # hardcoded count: a tier addition must not break this
 # loop the way baselibs broke the rpm-full count. Full
@@ -64,7 +66,7 @@ done
 ' &
 c=$!
 rc=0
-for pid in $a $b $c; do wait "$pid" || rc=1; done
+for pid in $a $b $c $d; do wait "$pid" || rc=1; done
 [ "$SECONDS" -le 300 ] || { echo "dev-validate: over 300s bound" >&2; exit 1; }
 [ "$rc" -eq 0 ] || { echo "dev-validate: FAILED" >&2; exit 1; }
 echo "dev-validate: ok in ${SECONDS}s (bound 300s)"

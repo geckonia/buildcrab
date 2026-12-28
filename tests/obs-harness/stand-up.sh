@@ -469,6 +469,14 @@ export FIXTURE_VARIANT
 export BUILD_ENGINE="${BUILD_ENGINE:-}"
 export ENGINE_TARGET="${ENGINE_TARGET:-}"
 export FIXTURE_ARCH="$ARCH"
+# Repro perturbation for the worker outer environment
+# (run-harness.sh repro mode); empty outside it, where the
+# compose defaults are the canonical values.
+export REPRO_TZ="${REPRO_TZ:-}"
+export REPRO_LC_ALL="${REPRO_LC_ALL:-}"
+export REPRO_TMPDIR="${REPRO_TMPDIR:-}"
+export REPRO_UMASK="${REPRO_UMASK:-}"
+export REPRO_JUNK="${REPRO_JUNK:-}"
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2

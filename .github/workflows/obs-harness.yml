@@ -143,6 +143,7 @@ jobs:
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
           python3 tests/obs-harness/test-snapshot-extract.py
+          python3 tests/obs-harness/test-repro-gate.py
           shellcheck tests/obs-harness/*.sh
           python3 tests/obs-harness/corpus/deb/make-dsc.py --check
           python3 tests/obs-harness/corpus/arch/check-srcinfo.py --check

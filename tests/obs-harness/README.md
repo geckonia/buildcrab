@@ -249,6 +249,32 @@ and never a crash hiding the rest. The tier package lists
 are single-sourced in `corpus.sh`, shared by the driver and
 the fixture provisioner.
 
+The reproducible perturbed-rerun gate runs the engine arm
+twice on the smoke/full tiers (rpm/deb profiles only), the
+second under a perturbed outer environment (timezone,
+locale, `TMPDIR`, umask, junk environment, later wall
+time), and requires a byte-identical artifact manifest
+per package with zero normalization (`repro-gate.py`;
+run records are presence-checked, never hashed, and an
+unperturbed rerun refuses). The matched profile epoch is
+declared, never invented:
+
+```sh
+GEECTL_DIR=/path/to/geectl \
+HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
+FIXTURE_REPRO_EPOCH=1765972800 \
+  bash tests/obs-harness/run-harness.sh smoke rpm repro
+```
+
+It writes `dualrun/repro-report.txt`. In dual mode the
+same declaration (rpm only) shrinks the comparator
+buildhost/buildtime and payload-mtime waivers to exact
+profile values; without it the waivers stay. A clean gate
+run is evidence toward a reproducibility claim, not the
+claim itself: hostname, uid/gid, build path, CPU count,
+directory order, and `HOME` are not perturbed by this
+harness and stay unproven by it.
+
 CI runs the stack under docker compose on the GitHub runner,
 where the privileged worker container is genuinely privileged;
 the geectl fixture is checked out at a pinned commit.
@@ -264,8 +290,9 @@ the recipe backing the result), so a warm rerun cannot pass on
 a previous run's result; inherited `BUILD_ENGINE`/`ENGINE_TARGET`
 values are ignored. `test-shims.sh` covers the shims and that
 driver logic against stubs, `test-dualrun-compare.py` covers
-the comparator against fabricated snapshots, and both run in CI
-before the stack stand-up.
+the comparator against fabricated snapshots,
+`test-repro-gate.py` covers the perturbed-rerun gate, and
+all run in CI before the stack stand-up.
 
 ## Run
 

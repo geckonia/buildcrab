@@ -3215,6 +3215,41 @@ packagesets:
         );
         let declaration = declared(&text, Some("extra"));
         assert_eq!(declaration.repository_layering, RepositoryLayering::Layered);
+        // A selected flavor restating the global unordered
+        // switch declares the same Unordered layering; the
+        // duplicate statement is inert, not a refusal.
+        let text = FLAVORED
+            .replace(
+                "content: [mainset]\n",
+                "content: [mainset]\n\
+                 build_options: [OBS_unordered_product_repos]\n",
+            )
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    \
+                 build_options: [OBS_unordered_product_repos]\n    iso:",
+            );
+        let declaration = declared(&text, Some("extra"));
+        assert_eq!(
+            declaration.repository_layering,
+            RepositoryLayering::Unordered
+        );
+        // A selected-flavor-only include/split over an
+        // unstated global disposition links as stated: the
+        // scheduler supplies absent a global drop.
+        let text = FLAVORED.replace(
+            "    content: [extraset]\n    iso:",
+            "    content: [extraset]\n    source: split\n    \
+             debug: include\n    iso:",
+        );
+        let declaration = declared(&text, Some("extra"));
+        assert_eq!(
+            declaration.media,
+            [
+                medium(AuxiliaryPackages::Source, MediumDisposition::Split),
+                medium(AuxiliaryPackages::Debug, MediumDisposition::Included),
+            ]
+        );
         assert!(ProductComposeBackend::new().claimed().is_empty());
     }
 

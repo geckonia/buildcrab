@@ -1,7 +1,8 @@
 //! SUSE `.changes` to rpm changelog conversion for the
 //! OBS-compat surface (`--changelog`).
 //!
-//! Narrow logical core: entries separated by a dashed rule, each
+//! Narrow logical core over the shared stock heading grammar
+//! (`opensuse-source-validator`): entries separated by a dashed rule, each
 //! headed by `Www Mmm D [HH:MM:SS TZ] YYYY [-] who@host` (the
 //! `* Www Mmm D YYYY Name <mail>` spelling is also accepted),
 //! followed by `- item` body lines; a Debian-format changelog
@@ -23,24 +24,14 @@
 
 use buildcrab_backends::deb::{valid_debian_version, valid_package_name};
 use buildcrab_backends::rpm::escape_changelog_percent;
+use opensuse_source_validator::changelog::stock::{
+    StockHeading, is_stock_rule, parse_stock_heading, stock_zone_offset_seconds,
+};
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-
-struct Heading {
-    year: i32,
-    month: u8,
-    day: u8,
-    /// Heading instant: the written time in its zone, or noon
-    /// UTC when the heading carries no time (stock's rule).
-    epoch: i64,
-    /// Render-zone offset in seconds: stock takes it only
-    /// from a named zone, never from a numeric offset.
-    render_offset: Option<i64>,
-    who: String,
-}
 
 /// Convert SUSE `.changes` text to rpm `%changelog` body text.
 /// With `email_only`, a `Name <mail>` heading keeps only the
@@ -66,7 +57,7 @@ pub(crate) fn convert_suse_changes_with_epoch(
     {
         return Err(".changes carries control characters; refusing".to_owned());
     }
-    let mut entries: Vec<(Heading, Vec<String>)> = Vec::new();
+    let mut entries: Vec<(StockHeading, Vec<String>)> = Vec::new();
     // A separator rule is an entry boundary, not decoration:
     // the next non-blank line after one (and the first line of
     // the file) must start an entry with a valid heading.
@@ -78,20 +69,21 @@ pub(crate) fn convert_suse_changes_with_epoch(
         if line.trim().is_empty() {
             continue;
         }
-        if is_rule(line) {
+        if is_stock_rule(line) {
             expect_heading = true;
             continue;
         }
-        // Only a column-zero line can start an entry: an
-        // indented weekday line inside an entry is a body
-        // continuation (`  Sun Java support`), and indented
-        // before the first entry or after a separator it
-        // starts no entry either, so the separator still
-        // requires a column-zero heading.
-        if !line.starts_with(char::is_whitespace)
-            && let Some(heading) = parse_heading(line)
-        {
-            entries.push((heading?, Vec::new()));
+        // Only a column-zero line can start an entry: the
+        // stock heading model reads an indented weekday
+        // line as body content (`  Sun Java support`), so
+        // indented before the first entry or after a
+        // separator it starts no entry either and the
+        // separator still requires a column-zero heading.
+        // A heading-shaped line outside the stock grammar
+        // refuses naming the field instead of falling
+        // through to body text and dropping the entry.
+        if let Some(heading) = parse_stock_heading(line) {
+            entries.push((heading.map_err(|error| error.to_string())?, Vec::new()));
             expect_heading = false;
             continue;
         }
@@ -161,15 +153,15 @@ pub(crate) fn convert_suse_changes_with_epoch(
         }
         let who = if email_only {
             match heading
-                .who
+                .author
                 .split_once('<')
                 .and_then(|(_, rest)| rest.split_once('>'))
             {
                 Some((mail, _)) if mail.contains('@') => mail.trim().to_owned(),
-                _ => heading.who.clone(),
+                _ => heading.author.clone(),
             }
         } else {
-            heading.who.clone()
+            heading.author.clone()
         };
         out.push_str(&format!(
             "* {} {}\n",
@@ -202,7 +194,7 @@ pub(crate) fn convert_changes_with_epoch(
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
         .lines()
-        .find(|line| !line.trim().is_empty() && !is_rule(line.trim_end()));
+        .find(|line| !line.trim().is_empty() && !is_stock_rule(line.trim_end()));
     if first.is_some_and(|line| looks_like_debian_heading(line.trim_end())) {
         convert_debian_changes_with_epoch(text, email_only)
     } else {
@@ -233,7 +225,7 @@ fn convert_debian_changes_with_epoch(
     let mut lines = text.lines().peekable();
     while let Some(raw) = lines.next() {
         let line = raw.trim_end_matches('\r').trim_end();
-        if line.trim().is_empty() || is_rule(line) {
+        if line.trim().is_empty() || is_stock_rule(line) {
             continue;
         }
         // Heading: `package (version) distribution; ...`.
@@ -476,21 +468,13 @@ fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
             ".changes Debian trailer time {time:?} is not HH:MM:SS; refusing"
         ));
     };
-    let Some((offset, _)) = zone_offset_seconds(zone) else {
+    let Some((offset, _)) = stock_zone_offset_seconds(zone) else {
         return Err(format!(
             ".changes Debian trailer time zone {zone:?} has no modelled offset; refusing"
         ));
     };
     let epoch = days_from_civil(year, month, day) * 86_400 + seconds - offset;
     Ok((epoch, Some(offset)))
-}
-
-/// A separator rule between entries, in the stock shape: a
-/// column-zero prefix of at least fourteen dashes or
-/// twenty-four equals signs, whatever follows it on the line.
-/// An indented rule is body text, as in stock.
-fn is_rule(line: &str) -> bool {
-    line.starts_with("--------------") || line.starts_with("========================")
 }
 
 /// `package (version) distribution; ...` — the Debian changelog
@@ -507,117 +491,6 @@ fn looks_like_debian_heading(line: &str) -> bool {
                 && version.ends_with(')')
                 && line.contains(';')
     )
-}
-
-/// Parse one entry heading. `None` means the line is body
-/// content; `Some(Err(..))` means it has the heading shape but a
-/// field outside the accepted grammar, which refuses naming the
-/// field instead of falling through to body text.
-fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
-    let line = line.strip_prefix("* ").unwrap_or(line);
-    let mut tokens = line.split_whitespace();
-    let weekday = tokens.next()?;
-    if !WEEKDAYS
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(weekday))
-    {
-        return None;
-    }
-    let month_name = tokens.next()?;
-    let Some(month_index) = MONTHS
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(month_name))
-    else {
-        return Some(Err(format!(
-            ".changes heading month {month_name:?} is not a month name; refusing"
-        )));
-    };
-    let month = u8::try_from(month_index + 1).expect("month index fits");
-
-    // Weekday + month is the heading shape: running out of
-    // fields after it is an incomplete heading, not body text.
-    macro_rules! heading_field {
-        () => {
-            match tokens.next() {
-                Some(field) => field,
-                None => {
-                    return Some(Err("incomplete .changes heading: fields run out after \
-                         the month; refusing"
-                        .to_owned()));
-                }
-            }
-        };
-    }
-    let day_token = heading_field!();
-    let Ok(day) = day_token.parse::<u8>() else {
-        return Some(Err(format!(
-            ".changes heading day {day_token:?} is not a day number; refusing"
-        )));
-    };
-    // Optional `HH:MM:SS TZ` between the day and the year.
-    // The zone must have a modelled offset: ordering and the
-    // rendered date follow the epoch, so an unknown zone is
-    // refused naming it rather than read as UTC.
-    let mut next = heading_field!();
-    let mut time_of_day: Option<i64> = None;
-    let mut zone_offset: Option<i64> = None;
-    let mut render_offset: Option<i64> = None;
-    if next.contains(':') {
-        let Some(seconds) = parse_time(next) else {
-            return Some(Err(format!(
-                ".changes heading time {next:?} is not HH:MM:SS; refusing"
-            )));
-        };
-        time_of_day = Some(seconds);
-        let Some(zone) = tokens.next() else {
-            return Some(Err(
-                ".changes heading time carries no time zone; refusing".to_owned()
-            ));
-        };
-        let Some((offset, render)) = zone_offset_seconds(zone) else {
-            return Some(Err(format!(
-                ".changes heading time zone {zone:?} has no modelled offset; refusing"
-            )));
-        };
-        zone_offset = Some(offset);
-        render_offset = render;
-        next = heading_field!();
-    }
-    let Ok(year) = next.parse::<i32>() else {
-        return Some(Err(format!(
-            ".changes heading year {next:?} is not a year; refusing"
-        )));
-    };
-    if !(1900..=9999).contains(&year) {
-        return Some(Err(format!(
-            ".changes heading year {year} is outside 1900-9999; refusing"
-        )));
-    }
-    let rest: Vec<&str> = tokens.collect();
-    let who = rest.join(" ");
-    let who = who.strip_prefix("- ").unwrap_or(&who).trim().to_owned();
-    if !who.contains('@') || who.chars().any(|c| c.is_control()) {
-        return Some(Err(format!(
-            ".changes heading author {who:?} carries no mail address; refusing"
-        )));
-    }
-    // The date must exist; the written weekday is not trusted.
-    let month_enum = time::Month::try_from(month).expect("month in range");
-    if time::Date::from_calendar_date(year, month_enum, day).is_err() {
-        return Some(Err(format!(
-            ".changes heading date {year}-{month:02}-{day:02} does not exist; refusing"
-        )));
-    }
-    let epoch = days_from_civil(year, month, day) * 86_400 + time_of_day.unwrap_or(12 * 3600)
-        - zone_offset.unwrap_or(0);
-    Some(Ok(Heading {
-        year,
-        month,
-        day,
-        epoch,
-        render_offset,
-        who,
-    }))
 }
 
 /// `HH:MM:SS` as seconds of day; a leap second folds to the
@@ -637,57 +510,6 @@ fn parse_time(token: &str) -> Option<i64> {
             .map(i64::from)
     };
     Some(field(hour, 23)? * 3600 + field(minute, 59)? * 60 + field(second, 60)?.min(59))
-}
-
-/// Epoch and render offsets in seconds for a heading zone,
-/// following stock `changelog2spec`: a numeric `+HHMM` offset
-/// sets the epoch only (stock's render zone comes from a
-/// named zone), and a named zone carries the offset stock's
-/// `Time::Zone` table gives it — IST is +05:30 there, and
-/// abbreviations with no stock offset (WEST, SAST, TRT, ACST,
-/// ACDT, AWST, Z) are unmodelled and refuse in the caller
-/// naming the zone instead of carrying an invented offset.
-fn zone_offset_seconds(zone: &str) -> Option<(i64, Option<i64>)> {
-    if zone.len() == 5
-        && matches!(zone.as_bytes()[0], b'+' | b'-')
-        && zone[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        let hours: i64 = zone[1..3].parse().ok()?;
-        let minutes: i64 = zone[3..5].parse().ok()?;
-        if hours > 14 || minutes > 59 {
-            return None;
-        }
-        let offset = hours * 3600 + minutes * 60;
-        let offset = if zone.starts_with('-') {
-            -offset
-        } else {
-            offset
-        };
-        return Some((offset, None));
-    }
-    let offset = match zone.to_ascii_uppercase().as_str() {
-        "UTC" | "GMT" | "UT" | "WET" => 0,
-        "CET" | "BST" => 3600,
-        "CEST" | "EET" => 2 * 3600,
-        "EEST" | "MSK" => 3 * 3600,
-        "IST" => 5 * 3600 + 1800,
-        "EST" => -5 * 3600,
-        "EDT" | "AST" => -4 * 3600,
-        "CST" => -6 * 3600,
-        "CDT" => -5 * 3600,
-        "MST" | "PDT" => -7 * 3600,
-        "MDT" => -6 * 3600,
-        "PST" | "AKDT" => -8 * 3600,
-        "AKST" => -9 * 3600,
-        "HST" => -10 * 3600,
-        "JST" | "KST" => 9 * 3600,
-        "AEST" => 10 * 3600,
-        "AEDT" => 11 * 3600,
-        "NZST" => 12 * 3600,
-        "NZDT" => 13 * 3600,
-        _ => return None,
-    };
-    Some((offset, Some(offset)))
 }
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
@@ -829,6 +651,23 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
                 .unwrap()
                 .contains("* Fri Nov  1 2024 b@example.com\n")
         );
+    }
+
+    #[test]
+    fn stock_heading_author_is_verbatim() {
+        // The stock heading model slices the author from the
+        // original line: repeated spaces survive instead of
+        // being re-joined from tokens.
+        let text = "Mon Dec  1 2025 - Name  <a@example.com>\n\n- fix\n";
+        assert_eq!(
+            convert_suse_changes(text, false).unwrap(),
+            "* Mon Dec  1 2025 Name  <a@example.com>\n- fix\n"
+        );
+        // A year where the zone belongs is a missing zone,
+        // not an unknown zone named by the year.
+        let text = "Mon Dec  1 10:00:00 2025 - a@example.com\n\n- fix\n";
+        let error = convert_suse_changes(text, false).unwrap_err();
+        assert!(error.contains("no time zone"), "{error}");
     }
 
     #[test]
@@ -1207,29 +1046,32 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             ("NZDT", 13 * 3600),
         ] {
             assert_eq!(
-                zone_offset_seconds(zone),
+                stock_zone_offset_seconds(zone),
                 Some((offset, Some(offset))),
                 "{zone}"
             );
         }
-        assert_eq!(zone_offset_seconds("+1400"), Some((14 * 3600, None)));
-        assert_eq!(zone_offset_seconds("-1400"), Some((-14 * 3600, None)));
-        assert_eq!(zone_offset_seconds("+0530"), Some((5 * 3600 + 1800, None)));
+        assert_eq!(stock_zone_offset_seconds("+1400"), Some((14 * 3600, None)));
+        assert_eq!(stock_zone_offset_seconds("-1400"), Some((-14 * 3600, None)));
         assert_eq!(
-            zone_offset_seconds("-0530"),
+            stock_zone_offset_seconds("+0530"),
+            Some((5 * 3600 + 1800, None))
+        );
+        assert_eq!(
+            stock_zone_offset_seconds("-0530"),
             Some((-(5 * 3600 + 1800), None))
         );
-        assert_eq!(zone_offset_seconds("+0059"), Some((59 * 60, None)));
-        assert_eq!(zone_offset_seconds("-0059"), Some((-59 * 60, None)));
-        assert_eq!(zone_offset_seconds("+1500"), None);
-        assert_eq!(zone_offset_seconds("+1460"), None);
+        assert_eq!(stock_zone_offset_seconds("+0059"), Some((59 * 60, None)));
+        assert_eq!(stock_zone_offset_seconds("-0059"), Some((-59 * 60, None)));
+        assert_eq!(stock_zone_offset_seconds("+1500"), None);
+        assert_eq!(stock_zone_offset_seconds("+1460"), None);
         // Named zones are case-insensitive.
-        assert_eq!(zone_offset_seconds("cet"), Some((3600, Some(3600))));
-        assert_eq!(zone_offset_seconds("utc"), Some((0, Some(0))));
-        assert_eq!(zone_offset_seconds("+0060"), None);
-        assert_eq!(zone_offset_seconds("+05300"), None);
-        assert_eq!(zone_offset_seconds("-05300"), None);
-        assert_eq!(zone_offset_seconds("XYZ"), None);
+        assert_eq!(stock_zone_offset_seconds("cet"), Some((3600, Some(3600))));
+        assert_eq!(stock_zone_offset_seconds("utc"), Some((0, Some(0))));
+        assert_eq!(stock_zone_offset_seconds("+0060"), None);
+        assert_eq!(stock_zone_offset_seconds("+05300"), None);
+        assert_eq!(stock_zone_offset_seconds("-05300"), None);
+        assert_eq!(stock_zone_offset_seconds("XYZ"), None);
         let out = convert_suse_changes(
             "Mon Dec  1 00:30:00 +1400 2025 - a@example.com\n\n- x\n",
             false,
@@ -1241,7 +1083,11 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             false,
         )
         .unwrap_err();
-        assert!(error.contains("no modelled offset"), "{error}");
+        // The stock model reads a signed five-digit token
+        // in the year range as a year where the zone
+        // belongs, so the refusal names the missing zone;
+        // either way the heading refuses, never converts.
+        assert!(error.contains("no time zone"), "{error}");
     }
 
     #[test]

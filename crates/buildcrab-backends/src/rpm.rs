@@ -684,16 +684,19 @@ impl RpmBackend {
         // request. Without it rpmbuild stamps build time
         // into payload digests and build-id, and the same
         // source builds differently in each arm.
-        // The epoch environment is shared by every writer
-        // step: the baselibs generation step below runs a
-        // second rpmbuild for the generated packages, and
-        // their payload digests stamp build time exactly as
-        // the source package's would without it; the
-        // rpmlint log writer and the modulemd stamp write
-        // declared OTHER artifacts and pin their mode/mtime
-        // from the same environment. The genbuildreqs probe
-        // inherits it through the rpmbuild step environment
-        // below.
+        // The epoch environment is shared by every step
+        // in the plan: the baselibs generation step below
+        // runs a second rpmbuild for the generated
+        // packages, and their payload digests stamp build
+        // time exactly as the source package's would
+        // without it; the rpmlint log writer and the
+        // modulemd stamp write declared OTHER artifacts
+        // and pin their mode/mtime from the same
+        // environment; the hook steps mutate the root or
+        // the artifact list, so stock scripts and checks
+        // see the canonical profile instead of ambient
+        // values. The genbuildreqs probe inherits it
+        // through the rpmbuild step environment below.
         let epoch_env = match request.source_date_epoch() {
             Some(epoch) => {
                 let mtime = epoch.checked_add(1).ok_or_else(|| {
@@ -935,7 +938,14 @@ impl RpmBackend {
         // /.build.packages naming the topdir. Only the
         // post-build checks carry the running marker the
         // comparator judges; finalize and mkbaselibs
-        // cleanup are setup/mutation, not verdicts.
+        // cleanup are setup/mutation, not verdicts. Every
+        // hook carries the shared epoch environment like
+        // the writer steps: finalize-system mutates the
+        // root the build then packages, the mkbaselibs
+        // cleanup mutates the artifact list, and a stock
+        // check stamping time, hostname, or locale into
+        // the root or its output must see the canonical
+        // profile, never ambient values.
         let hook_step =
             |id: &'static str, dirs: &'static str, announce: bool| -> Result<Step, BackendError> {
                 let announce = if announce {
@@ -964,7 +974,7 @@ impl RpmBackend {
                 // Stock runs the hooks as root in the chroot;
                 // several checks chroot and install, which the
                 // build user cannot.
-                Ok(Step::build(
+                let mut step = Step::build(
                     id,
                     BuildCommand::new_typed(
                         "/bin/sh",
@@ -981,7 +991,11 @@ impl RpmBackend {
                         ],
                     )?,
                 )
-                .with_run_as(buildcrab_core::runner::RunAs::Root))
+                .with_run_as(buildcrab_core::runner::RunAs::Root);
+                if let Some(env) = &epoch_env {
+                    step = step.with_env(env.clone());
+                }
+                Ok(step)
             };
         let mut rpmlint_args = vec![
             StepText::literal("-c"),
@@ -2907,13 +2921,8 @@ stray prose
             format!("{:?}", mkbaselibs.command.args())
                 .contains("/usr/lib/build/post-mkbaselibs-checks")
         );
-        // No epoch declared: no writer step invents one.
-        for step in plan.build_steps().iter().filter(|step| {
-            matches!(
-                step.id.as_str(),
-                "rpmbuild" | "baselibs" | "rpmlint" | "modulemd"
-            )
-        }) {
+        // No epoch declared: no step invents one.
+        for step in plan.build_steps() {
             assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
             assert!(
                 !step.env.contains_key("SOURCE_DATE_EPOCH_MTIME"),
@@ -2923,13 +2932,14 @@ stray prose
         }
         // The generated package is a second rpmbuild, the
         // rpmlint step writes the declared log, and the
-        // modulemd stamp writes the module artifact: the
-        // declared epoch and its mtime clamp travel on
-        // every writer step, so generated payload digests,
-        // the log, and the stamped document are as
-        // reproducible as the source package's. Baselibs,
-        // rpmlint, and modulemd stand in one plan here, so
-        // no writer can consume the shared epoch
+        // modulemd stamp writes the module artifact; the
+        // hook steps mutate the root or the artifact list.
+        // The declared epoch and its mtime clamp travel on
+        // every step in the plan, so no stock script or
+        // check sees ambient time, locale, or hostname
+        // while the writers beside it see the profile.
+        // Baselibs, rpmlint, and modulemd stand in one plan
+        // here, so no writer can consume the shared epoch
         // environment away from the others.
         let epoch_request = request
             .clone()
@@ -2938,12 +2948,7 @@ stray prose
         let epoch_plan = RpmBackend::new()
             .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
             .unwrap();
-        for step in epoch_plan.build_steps().iter().filter(|step| {
-            matches!(
-                step.id.as_str(),
-                "rpmbuild" | "baselibs" | "rpmlint" | "modulemd"
-            )
-        }) {
+        for step in epoch_plan.build_steps() {
             assert_eq!(
                 step.env
                     .get("SOURCE_DATE_EPOCH")

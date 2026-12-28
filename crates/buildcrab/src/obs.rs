@@ -1103,11 +1103,15 @@ impl BuildType {
     }
 
     /// Binary format the type builds, as buildconfig
-    /// `Binarytype:` names it; types with no backend slot
-    /// have no modelled binary format.
+    /// `Binarytype:` names it. Docker, kiwi,
+    /// productcompose, and other types have no modelled
+    /// binary format: no stock spelling is evidenced, so
+    /// none is invented to refuse against.
     fn binary_type(self) -> Option<&'static str> {
         match self {
-            BuildType::Spec | BuildType::Flatpak => Some("rpm"),
+            // Preinstallimage is derived from the recipe
+            // name in an rpm-shaped project.
+            BuildType::Spec | BuildType::Flatpak | BuildType::PreinstallImage => Some("rpm"),
             BuildType::Dsc => Some("deb"),
             BuildType::Arch => Some("arch"),
             BuildType::Apk => Some("apk"),
@@ -2784,17 +2788,19 @@ fn buildconfig_settings(
         ));
     }
     // Release, BuildFlags, and Optflags travel as
-    // settings for every build type: resolve_distro
-    // consumes buildflags through the shared validator
-    // for non-spec backends, arch applies the Release
-    // template as its pkgrel stamp, spec travels all
-    // three to the rpm backend, and every other
-    // combination refuses as an unapplied setting there
-    // instead of dropping silently here. The Macros
-    // block still validates below for every backend:
-    // identity macros are consumed by the identity proof,
-    // any other definition refuses naming it instead of
-    // dropping unverified.
+    // settings for every build type bar preinstallimage
+    // (below): resolve_distro consumes buildflags
+    // through the shared validator for non-spec
+    // backends, arch applies the Release template as
+    // its pkgrel stamp, spec travels all three to the
+    // rpm backend, and every other combination refuses
+    // as an unapplied setting there instead of dropping
+    // silently here. The Macros block validates below
+    // for every backend bar flatpak and preinstallimage,
+    // whose base macros neither travel nor refuse:
+    // identity macros are consumed by the identity
+    // proof, any other definition refuses naming it
+    // instead of dropping unverified.
     let mut settings: Vec<(&'static str, Vec<String>)> = Vec::new();
     if let Some(release) = &config.release {
         settings.push(("release", vec![release.clone()]));
@@ -2845,6 +2851,27 @@ fn buildconfig_settings(
             "optflags",
             vec![format!("{arch} {}", optflags.join(" ").replace("%%", "%"))],
         ));
+    }
+    if build_type == BuildType::PreinstallImage {
+        // The preinstallimage project carries the maintained
+        // Tumbleweed config directly: stock derives the type
+        // from the recipe name in an rpm-shaped project, so
+        // there is no reduced config to model against. Its
+        // macros (qemu_tools, image_package_conflicts,
+        // lua_pref, ...), optflags, and release template are
+        // scheduler solver data already reflected in the
+        // rpmlist closure, with no preinstallimage consumer:
+        // the backend tars the installed root and writes the
+        // info file, applying none of them. The identity
+        // proof reads the modelled tuple in
+        // distro_from_buildconfig_identity. BuildFlags still
+        // travel for the shared validator in resolve_distro
+        // (excludebuild naming this package refuses there);
+        // Target/Type/Binarytype agreement above still
+        // refuses. Like flatpak below, ordinary base macros
+        // neither travel nor refuse.
+        settings.retain(|(key, _)| *key == "buildflags");
+        return Ok(settings);
     }
     if build_type == BuildType::Flatpak {
         // The flatpak base is the Tumbleweed rpm config:
@@ -13146,6 +13173,98 @@ Source: demo
     }
 
     #[test]
+    fn preinstallimage_buildconfig_carries_tumbleweed_solver_data() {
+        // The worker spelling: the maintained Tumbleweed
+        // config in an rpm-shaped project, no Type: line.
+        // Solver macros (qemu_tools and friends), optflags,
+        // and the release template neither travel as
+        // settings nor refuse; scheduler buildflags travel
+        // to the shared validator and are consumed there,
+        // so final settings are empty. The identity tuple
+        // proves Tumbleweed. A Type or Binarytype naming
+        // another format and excludebuild naming this
+        // package still refuse.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "Release: <CI_CNT>.<B_CNT>\nOptflags: x86_64 -fcf-protection\nOptflags: * -O2 -Wall\n\
+             BuildFlags: genmetaalgo:1\nBuildFlags: sbom:spdx\n\
+             BuildFlags: excludebuild:openh264\n\
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-preinstallimage\n%global qemu_tools qemu-tools\n%global qemu_tools %nil\n%global image_package_conflicts !cmake-mini !systemd-mini\n%define lua_pref lua54\n%define primary_python python313\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&[
+            "--dist",
+            dist.to_str().unwrap(),
+            "--obs-package",
+            "buildcrab-hello",
+        ]);
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::PreinstallImage,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        fs::write(
+            &dist,
+            "Type: kiwi\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::PreinstallImage,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("Type: kiwi"), "{error}");
+        fs::write(
+            &dist,
+            "Binarytype: deb\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::PreinstallImage,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("Binarytype: deb"), "{error}");
+        fs::write(
+            &dist,
+            "BuildFlags: excludebuild:buildcrab-hello\n\
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let named = parse_ok(&[
+            "--dist",
+            dist.to_str().unwrap(),
+            "--obs-package",
+            "buildcrab-hello",
+        ]);
+        let error = resolve_distro(
+            &named,
+            &env(dir.path()),
+            BuildType::PreinstallImage,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("excludebuild"), "{error}");
+    }
+
+    #[test]
     fn flatpak_buildconfig_names_the_manifest_runtime() {
         // The worker spelling: Tumbleweed base-closure macros
         // plus Type: flatpak. The target identity is the
@@ -13158,6 +13277,7 @@ Source: demo
         fs::write(
             &dist,
             "Type: flatpak\nBinaryType: rpm\nSupport: flatpak flatpak-builder\n\
+             Release: <CI_CNT>.<B_CNT>\nOptflags: x86_64 -O2\n\
              Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n%global image_package_conflicts !cmake-mini !systemd-mini\n%define lua_pref lua54\n%define primary_python python313\n%define modern_python %{primary_python} \\\ncontinued\n%_buildcrab_corpus 1\n:Macros\n",
         )
         .unwrap();
@@ -14941,6 +15061,8 @@ Source: demo
             ("Type: arch\nBinarytype: arch\n", BuildType::Arch, true),
             ("Type: apk\nBinarytype: apk\n", BuildType::Apk, true),
             ("Type: flatpak\nBinarytype: rpm\n", BuildType::Flatpak, true),
+            ("Binarytype: rpm\n", BuildType::PreinstallImage, true),
+            ("Binarytype: deb\n", BuildType::PreinstallImage, false),
             ("Binarytype: apk\n", BuildType::Spec, false),
             ("Type: spec\n", BuildType::Apk, false),
             ("Binarytype: deb\n", BuildType::Arch, false),
@@ -14953,9 +15075,13 @@ Source: demo
             );
         }
         // Release/BuildFlags/Optflags travel as settings
-        // for every backend: resolve_distro consumes or
-        // refuses them per backend, never a silent drop
-        // here -- pinned so the surface is judged.
+        // at this layer for the backends pinned below;
+        // preinstallimage drops release/optflags here and
+        // keeps buildflags for the shared validator, and
+        // resolve_distro consumes or refuses the rest per
+        // backend (flatpak's drop there is pinned by its
+        // resolve test) -- pinned so the surface is
+        // judged.
         let config = parse_buildconfig_for_arch(
             "Release: <CI_CNT>.<B_CNT>\nBuildFlags: vminstall\nOptflags: x86_64 -O2\n",
             "x86_64",
@@ -14981,6 +15107,7 @@ Source: demo
                 "{build_type:?}"
             );
         }
+        assert_eq!(keys(BuildType::PreinstallImage), ["buildflags"]);
         // A backslash-continued macro stays continued through
         // transport: joining it single-line changes expansion.
         let config = parse_buildconfig_for_arch(

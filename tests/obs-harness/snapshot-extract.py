@@ -1687,6 +1687,14 @@ def _rpm_header_files(tags, store, context):
                     f"{context} rpm header file list is "
                     "malformed")
             paths.append(dirnames[index] + basename)
+    # FILEINODES (1096) is optional in the fabricated
+    # shapes; when present it must line up, and the
+    # hardlink judgement cross-checks it. Absent, the
+    # cpio grouping alone carries the evidence.
+    inodes = _rpm_tag_ints(tags, store, 1096, context, (4,))
+    if inodes is not None and len(inodes) != len(paths):
+        raise ExtractError(
+            f"{context} rpm header file list is malformed")
     arrays = {
         "flags": _rpm_tag_ints(tags, store, 1037, context, (4,)),
         "mode": _rpm_tag_ints(tags, store, 1030, context, (3,)),
@@ -1711,6 +1719,8 @@ def _rpm_header_files(tags, store, context):
             name: values[index]
             for name, values in arrays.items()
         }
+        files[key]["inode"] = (
+            inodes[index] if inodes is not None else None)
     return files
 
 
@@ -1848,6 +1858,18 @@ def verify_rpm_payload(path, dump_text):
     Header/payload digest consistency itself is rpm -K's
     judgement in the driver; this is the file-digest
     half no rpm query verifies.
+
+    Returns the dump with a twelfth hardlink field per
+    row: `-`, or `h<link-count>:<canonical-path>` for a
+    regular file whose cpio entry carries nlink > 1,
+    canonical being the first dump path of its inode
+    group. The eleven --dump fields cannot tell a
+    hardlinked pair from identical copies; the grouping
+    is judged here, where the cpio inodes are, and
+    encoded for the comparator. A ghost regular file
+    sharing a header FILEINODE with another path is
+    refused: no payload entry carries its link count,
+    so the grouping cannot be encoded honestly.
     """
     context = f"{path.name!r}"
     data = read_binary(path)
@@ -1886,21 +1908,43 @@ def verify_rpm_payload(path, dump_text):
     entries = _cpio_entries(payload, context)
     # Hardlink groups: data rides one link, every link
     # carries the group size and digest in the dump.
+    # The group is one inode: members share the link
+    # count, the count covers every member in the
+    # payload (links outside the package only raise it),
+    # and a zero inode groups nothing.
     groups = {}
-    for entry in entries.values():
-        if entry["nlink"] > 1 and \
-                entry["mode"] & 0o170000 == 0o100000:
-            groups.setdefault(entry["ino"], []).append(entry)
+    for name, entry in entries.items():
+        if entry["mode"] & 0o170000 != 0o100000:
+            continue
+        if entry["nlink"] < 1:
+            raise ExtractError(
+                f"{context} rpm payload entry {name!r} "
+                "carries no link count")
+        if entry["nlink"] > 1:
+            if not entry["ino"]:
+                raise ExtractError(
+                    f"{context} rpm payload hardlink entry "
+                    f"{name!r} carries no inode")
+            groups.setdefault(entry["ino"], []).append(
+                (name, entry))
+    hardlink_of = {}
     for group in groups.values():
-        bearing = [entry for entry in group if entry["size"]]
+        counts = {entry["nlink"] for _name, entry in group}
+        if len(counts) != 1 or counts.pop() < len(group):
+            raise ExtractError(
+                f"{context} rpm payload hardlink group "
+                "link count does not cover its links")
+        bearing = [entry for _name, entry in group
+                   if entry["size"]]
         if len(bearing) > 1:
             raise ExtractError(
                 f"{context} rpm payload hardlink group "
                 "carries data on multiple links")
         content = bearing[0]["content"] if bearing else b""
-        for entry in group:
+        for name, entry in group:
             entry["content"] = content
             entry["size"] = len(content)
+            hardlink_of[name] = group
     rows = {}
     for line in dump_text.splitlines():
         fields = line.split()
@@ -2044,6 +2088,63 @@ def verify_rpm_payload(path, dump_text):
                 f"{context} rpm dump row for {dump_path!r} "
                 f"does not match the payload content: "
                 f"{', '.join(problems)}")
+    # Cross-check the grouping against header FILEINODES
+    # when the header carries them: cpio group mates
+    # share a header inode, a header inode shared with
+    # a path outside the group (a ghost link) refuses,
+    # and an ungrouped payload file shares its header
+    # inode with nobody.
+    if header_files is not None and all(
+            info["inode"] is not None
+            for info in header_files.values()):
+        # A zero header inode names no grouping (the
+        # cpio grouping alone carries it); only nonzero
+        # inodes cross-check.
+        by_inode = {}
+        for name, info in header_files.items():
+            if info["inode"]:
+                by_inode.setdefault(
+                    info["inode"], []).append(name)
+        for name, group in hardlink_of.items():
+            if not header_files[name]["inode"]:
+                continue
+            mates = {mate for mate, _entry in group}
+            if set(by_inode[header_files[name]["inode"]]) \
+                    != mates:
+                raise ExtractError(
+                    f"{context} rpm hardlink group for "
+                    f"{name!r} does not match the header "
+                    "file inodes")
+        for name in entries:
+            if name not in hardlink_of \
+                    and header_files[name]["inode"] and len(
+                    by_inode[header_files[name]["inode"]]) > 1:
+                raise ExtractError(
+                    f"{context} rpm payload entry {name!r} "
+                    "shares a header file inode outside a "
+                    "hardlink group")
+        for name in ghosts:
+            if header_files[name]["inode"] and len(
+                    by_inode[header_files[name]["inode"]]) > 1:
+                raise ExtractError(
+                    f"{context} rpm ghost {name!r} shares "
+                    "a header file inode; its hardlink "
+                    "grouping is not modelled")
+    augmented = []
+    for line in dump_text.splitlines():
+        fields = line.split()
+        key = fields[0].lstrip("/")
+        group = hardlink_of.get(key)
+        if group is None:
+            augmented.append(line + " -")
+        else:
+            canonical = min(
+                expected[mate][0] for mate, _entry in group)
+            count = group[0][1]["nlink"]
+            augmented.append(
+                f"{line} h{count}:{canonical}")
+    return "".join(row + "\n" for row in augmented)
+
 
 def extract(path):
     global _EXTRACTION_DEADLINE
@@ -2223,7 +2324,35 @@ def main(argv):
             dump_text = decode_meta(
                 read_binary(dump_out),
                 f"{dump_out.name!r} rpm dump")
-            verify_rpm_payload(binary, dump_text)
+            augmented = verify_rpm_payload(binary, dump_text)
+            # The payload evidence is the augmented dump:
+            # replace it only once verification passed, so
+            # a refused rpm leaves the raw dump for the
+            # driver to drop, never half-encoded evidence.
+            info, error = _lstat(dump_out)
+            if error is not None or not stat.S_ISREG(
+                    info.st_mode):
+                raise ExtractError(
+                    f"evidence write failed: {dump_out!r} "
+                    "is not an existing regular file")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=dump_out.parent,
+                prefix=dump_out.name + ".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w",
+                               encoding="utf-8") as handle:
+                    handle.write(augmented)
+                os.chmod(tmp_name,
+                         stat.S_IMODE(info.st_mode))
+                os.replace(tmp_name, dump_out)
+            except OSError as write_error:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise ExtractError(
+                    f"evidence write failed: {dump_out!r}: "
+                    f"{write_error!r}") from write_error
         except ExtractError as error:
             print(f"snapshot-extract: {error}", file=sys.stderr)
             return 1

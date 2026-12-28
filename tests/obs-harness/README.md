@@ -45,8 +45,10 @@ pins; Leap 16.0 pins under the leap variant, Factory
 pins on factory-aarch64), deb `netbase`/`hostname`
 (Debian 13 native), arch `cowsay`, apk `tree` (Alpine
 3.20), and flatpak `converternow` (Freedesktop 24.08).
-Kiwi's real tier pins `tumbleweed-container` the same
-way as unclaimed prep evidence; it claims nothing
+Kiwi's real tier pins `tumbleweed-container` and
+preinstallimage's pins the openSUSE:Factory
+`preinstallimage-base` recipe at a pinned revision, the
+same way as unclaimed prep evidence; they claim nothing
 until a clean dual-run reads it.
 The synthetic corpus cannot cover real recipe shapes --
 large dependency closures, scriptlets, `%check`,
@@ -64,7 +66,11 @@ exactly that source to the uploaded pinned file and
 refuses any other shape, so the build fetches nothing.
 The kiwi description carries a network repository
 upstream; the fetch drops exactly that repository
-element and refuses any other repository shape.
+element and refuses any other repository shape. The
+Factory preinstallimage recipe carries no `Name:` line
+(the OBS package name supplies the identity upstream);
+the fetch prepends exactly that line and refuses any
+other shape.
 Each rpm package carries the checked-in fixed `.changes`
 entry under `corpus/real/`, so both arms build with the
 same `SOURCE_DATE_EPOCH`. The real tier is local
@@ -96,11 +102,13 @@ engine refusing the unclaimed entry at init, and no CI
 leg gates them. Kiwi's real tier pins the upstream
 kiwi-descriptions Tumbleweed container description, its
 network repository dropped at fetch since the OBS project
-path supplies the fixture repository; no real tier is
-pinned for preinstallimage. Preinstallimage has no
-failing package -- the stock build only tars the
-installed root -- so its smoke tier is
-hello/unresolvable and full adds extra),
+path supplies the fixture repository, and
+preinstallimage's real tier pins the Factory
+`preinstallimage-base` recipe, its missing `Name:` line
+prepended at fetch. Preinstallimage has no failing
+package -- the stock build only tars the installed
+root -- so its smoke tier is hello/unresolvable and
+full adds extra),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and

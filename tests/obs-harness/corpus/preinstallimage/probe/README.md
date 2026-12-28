@@ -100,8 +100,13 @@ The corpus legs are wired: the preinstallimage backend
 in `corpus.sh` (smoke hello/unresolvable, full adds
 extra, projects, recipe, package files, tumbleweed
 x86_64 and factory-aarch64 aarch64 variants; the real
-tier refuses, no pinned recipe), fixture provisioning
-into the rpm-shaped project per leg
+tier pins the openSUSE:Factory `preinstallimage-base`
+recipe at revision 7, digest-pinned fetch, as unclaimed
+prep evidence -- its closure is the maintained
+Tumbleweed config's preinstall set the fixture projects
+carry, and the fetch prepends the `Name:` line the
+Factory recipe omits, refusing any other shape), fixture
+provisioning into the rpm-shaped project per leg
 (`buildcrab:stage2-preinstallimage` and
 `buildcrab:stage2-preinstallimage-aarch64`; stock finds
 a single-file `_preinstallimage` package in a

@@ -11,13 +11,13 @@
 # stock and report differences (the engine refuses the
 # unclaimed entry at init) until a clean full-tier
 # report claims them. Kiwi's real tier pins one small
-# upstream description as prep evidence, which claims
-# nothing until a clean dual-run reads it; no real tier
-# is pinned for preinstallimage. Preinstallimage has no
-# failing package: the stock build only tars the
-# installed root, so its smoke tier is the success and
-# no-dispatch shapes and full adds the richer extra
-# package.
+# upstream description and preinstallimage's pins the
+# Factory preinstallimage-base recipe, as prep evidence
+# which claims nothing until a clean dual-run reads it.
+# Preinstallimage has no failing package: the stock
+# build only tars the installed root, so its smoke tier
+# is the success and no-dispatch shapes and full adds
+# the richer extra package.
 #
 # Cost shape: the dev loop is fixture validation only
 # (scripts/dev-validate.sh, 5-minute bound); smoke is CI;
@@ -32,9 +32,9 @@
 # multibuild flavor, genbuildreqs, and modulemd; deb:
 # debtransform
 # diff/quilt/archive/zst shapes).
-# Real dual-runs pinned real source packages per
-# entry: the synthetic corpus cannot cover real recipe
-# shapes (large dependency closures, scriptlets, %check,
+# Real dual-runs pinned real source packages per entry:
+# the synthetic corpus cannot cover real recipe shapes
+# (large dependency closures, scriptlets, %check,
 # debuginfo, subpackages), so a drop-in claim needs this
 # tier clean beside the synthetic one. The slice stays
 # trimmed per entry: rpm cowsay/haveged/jq (Factory pins,
@@ -43,9 +43,12 @@
 # cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
 # (Freedesktop 24.08), kiwi tumbleweed-container (the
 # upstream kiwi-descriptions Tumbleweed container
-# description, unclaimed prep evidence). Sources are
-# not checked in;
-# fetch-real-corpus.sh downloads every pinned file,
+# description, unclaimed prep evidence), preinstallimage
+# preinstallimage-base (the openSUSE:Factory recipe at a
+# pinned revision, unclaimed prep evidence; its closure
+# is the maintained Tumbleweed config's preinstall set
+# the fixture project carries). Sources are not checked
+# in; fetch-real-corpus.sh downloads every pinned file,
 # verifies its sha256, and materialises exactly the
 # manifest file list. Arch and flatpak recipes carry a
 # network source upstream; the fetch rewrites exactly
@@ -55,7 +58,13 @@
 # upstream; the fetch drops exactly that repository
 # element (the OBS project path supplies the fixture
 # repository, as in the synthetic kiwi corpus) and
-# refuses any other repository shape.
+# refuses any other repository shape. The Factory
+# preinstallimage recipe carries no Name: line (the OBS
+# package name supplies the identity upstream); the
+# fetch prepends exactly that Name: line and refuses any
+# other shape, so capture correlation and the modelled
+# core read the package identity from the recipe both
+# arms build.
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Package names repeat
@@ -202,6 +211,11 @@ tier_packages() {
                 buildcrab-hello
                 buildcrab-extra
                 buildcrab-unresolvable
+            )
+            ;;
+        preinstallimage:real)
+            PACKAGES=(
+                preinstallimage-base
             )
             ;;
         *)
@@ -489,7 +503,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow|tumbleweed-container)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow|tumbleweed-container|preinstallimage-base)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;
@@ -508,6 +522,7 @@ real_package() {
         deb:netbase|deb:hostname) return 0 ;;
         arch:cowsay|apk:tree|flatpak:converternow) return 0 ;;
         kiwi:tumbleweed-container) return 0 ;;
+        preinstallimage:preinstallimage-base) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -564,6 +579,36 @@ real_pins() {
             ;;
         kiwi:tumbleweed:tumbleweed-container)
             echo "https://raw.githubusercontent.com/OSInside/kiwi-descriptions/dcd200e9af3d30de4686ca77579babb5adb384b0/suse/x86_64/suse-tumbleweed-docker/appliance.kiwi 476c00f769fec36b636f794f77a476734612f83ca9ccdc29a553e6f7874ccd3c tumbleweed-container.kiwi"
+            ;;
+        preinstallimage:tumbleweed:preinstallimage-base|preinstallimage:factory-aarch64:preinstallimage-base)
+            echo "https://api.opensuse.org/public/source/openSUSE:Factory/preinstallimage-base/_preinstallimage?rev=7 694dbe11bdd643003f030b26b30b0cd2c247bcdb1f5cbba7b9557392bb3aecd3 _preinstallimage"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# real_transformed <backend> <package>: prints
+# "<sha256> <file>" for the recipe the fetch rewrites
+# (arch/flatpak network source, kiwi network repository,
+# preinstallimage missing Name: line), or returns
+# nonzero where the fetch rewrites nothing. The
+# transformed digest is pinned here, not only recorded
+# in the cache marker: a cache whose marker asserts any
+# other transformed digest, or none, does not verify
+# and refetches.
+real_transformed() {
+    case "$1:$2" in
+        arch:cowsay)
+            echo "d00b120a7ae347a790e474ccd567fc0b92d3a2a38d9b74e097b1dfe055fe2b5f PKGBUILD"
+            ;;
+        flatpak:converternow)
+            echo "5f35499ea71cc5094e4b96958734b0b2c71d1f5970c4eae6d9bbd775ecfc2bc4 flatpak.yaml"
+            ;;
+        kiwi:tumbleweed-container)
+            echo "d373e9880019286377fc30c9e06c97b4b8db30c41cc7dfe11e05c816f637d488 tumbleweed-container.kiwi"
+            ;;
+        preinstallimage:preinstallimage-base)
+            echo "27cfc411ba18c993749e3261c99e1f7c28bf0cf6a3d7940d9ebdc77c88d2f117 _preinstallimage"
             ;;
         *) return 1 ;;
     esac

@@ -45,19 +45,22 @@ done
 validate_fixture_identity kiwi factory-aarch64 >/dev/null
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
 # Preinstallimage is unclaimed prep evidence with no
-# failing package: identity, smoke and full tiers
-# validate (full strictly extends smoke); the real tier
-# refuses (no pinned real recipe).
+# failing package: identity, smoke, full, and real tiers
+# validate (full strictly extends smoke; the real tier
+# pins the Factory preinstallimage-base recipe and
+# claims nothing).
 validate_fixture_identity preinstallimage tumbleweed >/dev/null
 validate_fixture_identity preinstallimage factory-aarch64 >/dev/null
 tier_packages preinstallimage smoke; smoke=("${PACKAGES[@]}")
 tier_packages preinstallimage full; full=("${PACKAGES[@]}")
+tier_packages preinstallimage real; real=("${PACKAGES[@]}")
 [ "${#smoke[@]}" -gt 0 ]
 [ "${#full[@]}" -gt "${#smoke[@]}" ]
+[ "${#real[@]}" -gt 0 ]
+unique "${real[@]}"
 for pkg in "${smoke[@]}"; do
   printf "%s\n" "${full[@]}" | grep -qx "$pkg"
 done
-if tier_packages preinstallimage real; then exit 1; fi
 ' &
 c=$!
 rc=0

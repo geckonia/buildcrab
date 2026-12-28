@@ -9,8 +9,9 @@
 #        <variant> [package...]
 # With no package, every real-tier package of the
 # backend is fetched. REAL_CORPUS_BASE_URL overrides the
-# rpm source repository base (the pinned URL directory
-# by default); the file name and digest stay pinned.
+# download base for every pinned file (the pinned URL
+# by default); the file name and digest stay pinned, so
+# a mirror or fixture base cannot change the corpus.
 #
 # The pinned sha256 values are the package identity: a
 # download that does not match refuses, a materialised
@@ -24,7 +25,10 @@
 # kiwi description carries a network repository
 # upstream; exactly that repository element is dropped
 # (the OBS project path supplies the fixture
-# repository), any other repository shape refuses.
+# repository), any other repository shape refuses. The
+# Factory preinstallimage recipe carries no Name: line;
+# exactly that line is prepended, any other shape
+# refuses.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -72,6 +76,7 @@ for pkg in "${PACKAGES[@]}"; do
         exit 1
     fi
     pins="$(real_pins "$BACKEND" "$VARIANT" "$pkg")"
+    transformed_pin="$(real_transformed "$BACKEND" "$pkg" || true)"
     FILES=()
     package_files "$BACKEND" "$pkg"
     dest="$CACHE_DIR/$pkg"
@@ -83,7 +88,8 @@ for pkg in "${PACKAGES[@]}"; do
         # pinned or transformed file still hashes to its
         # recorded digest. Anything else refetches.
         if python3 - "$dest" "$pins" "$BACKEND" "$pkg" \
-            "$SCRIPT_DIR" "${FILES[@]}" <<'PYEOF'
+            "$SCRIPT_DIR" "$transformed_pin" \
+            "${FILES[@]}" <<'PYEOF'
 import hashlib
 import pathlib
 import sys
@@ -91,7 +97,8 @@ import sys
 dest = pathlib.Path(sys.argv[1])
 pins, backend, pkg = sys.argv[2], sys.argv[3], sys.argv[4]
 script_dir = pathlib.Path(sys.argv[5])
-files = sys.argv[6:]
+transformed_pin = sys.argv[6]
+files = sys.argv[7:]
 marker = (dest / ".pinned").read_text().splitlines()
 pin_lines = pins.splitlines()
 if marker[:len(pin_lines)] != pin_lines:
@@ -105,12 +112,14 @@ transformed = 0
 for line in extra:
     parts = line.split()
     if len(parts) == 3 and parts[0] == "transformed":
-        # Only the arch/flatpak/kiwi recipe is rewritten; its
-        # post-transform digest replaces the pin exactly
-        # once. Any other transformed claim refuses.
-        recipe = {"arch": "PKGBUILD", "flatpak": "flatpak.yaml",
-                  "kiwi": f"{pkg}.kiwi"}.get(backend)
-        if recipe is None or parts[2] != recipe or transformed:
+        # Only a recipe with a pinned transformed digest
+        # is rewritten, and the marker must claim exactly
+        # that digest: a self-asserted transformed digest
+        # is not the pinned corpus.
+        if not transformed_pin or transformed:
+            sys.exit(1)
+        pin_sha, pin_file = transformed_pin.split(" ")
+        if parts[1] != pin_sha or parts[2] != pin_file:
             sys.exit(1)
         transformed += 1
         digests[parts[2]] = parts[1]
@@ -125,6 +134,12 @@ for line in extra:
         digests.setdefault(parts[1], parts[0])
     else:
         sys.exit(1)
+# A rewritten recipe's cache carries exactly one
+# transformed line: without it the untransformed pinned
+# file would verify against the download digest and
+# provision a shape the fresh fetch refuses to build.
+if transformed_pin and transformed != 1:
+    sys.exit(1)
 expected = set(files) | {".pinned"}
 if backend == "rpm":
     expected.add(f"{pkg}.changes")
@@ -157,8 +172,7 @@ PYEOF
     trap 'rm -rf "$work"' EXIT
     mkdir "$work/dl" "$work/src"
     while read -r url sha256 file; do
-        if [ "$BACKEND" = rpm ] \
-            && [ -n "${REAL_CORPUS_BASE_URL:-}" ]; then
+        if [ -n "${REAL_CORPUS_BASE_URL:-}" ]; then
             url="$REAL_CORPUS_BASE_URL/$file"
         fi
         echo "fetch-real-corpus: downloading $file ..."
@@ -208,6 +222,25 @@ if backend == "kiwi" and pkg == "tumbleweed-container":
         sys.exit("fetch-real-corpus: tumbleweed-container.kiwi "
                  "still names a repository; refusing")
     recipe.write_text(text)
+elif backend == "preinstallimage" and pkg == "preinstallimage-base":
+    recipe = root / "_preinstallimage"
+    text = recipe.read_text()
+    # The Factory recipe names no package: the OBS
+    # package name is the identity upstream. Prepend
+    # exactly that Name: line; a recipe already carrying
+    # a Name: tag, or not starting with BuildRequires:,
+    # refuses instead of being rewritten into a shape
+    # nobody pinned. The download digest above is the
+    # identity; this scan only guards the prepend.
+    for line in text.splitlines():
+        tag = line.split(":", 1)[0].strip().lower()
+        if tag == "name":
+            sys.exit("fetch-real-corpus: _preinstallimage "
+                     "already names a package; refusing")
+    if not text.startswith("BuildRequires:"):
+        sys.exit("fetch-real-corpus: _preinstallimage "
+                 "shape refused")
+    recipe.write_text(f"Name: {pkg}\n" + text)
 elif backend == "arch" and pkg == "cowsay":
     recipe = root / "PKGBUILD"
     sub(recipe, "makedepends=('git')", "makedepends=()")
@@ -299,16 +332,27 @@ PYEOF
                 exit 1
             }
             ;;
-    esac
-    printf '%s\n' "$pins" > "$work/src/.pinned"
-    case "$BACKEND" in
-        arch|flatpak|kiwi)
-            recipe_file="$(backend_recipe "$BACKEND" "$pkg")"
-            printf 'transformed %s %s\n' \
-                "$(sha256sum "$work/src/$recipe_file" | cut -d' ' -f1)" \
-                "$recipe_file" >> "$work/src/.pinned"
+        preinstallimage)
+            grep -qE "^Name:[[:space:]]+${pkg}[[:space:]]*$" \
+                "$work/src/$recipe" || {
+                echo "fetch-real-corpus: $recipe does not name package $pkg; refusing" >&2
+                exit 1
+            }
             ;;
     esac
+    printf '%s\n' "$pins" > "$work/src/.pinned"
+    if [ -n "$transformed_pin" ]; then
+        recipe_file="$(backend_recipe "$BACKEND" "$pkg")"
+        transformed_sha="$(sha256sum "$work/src/$recipe_file" \
+            | cut -d' ' -f1)"
+        if [ "$transformed_sha $recipe_file" != "$transformed_pin" ]; then
+            echo "fetch-real-corpus: transformed $recipe_file does not match the pinned transformed digest; refusing" >&2
+            exit 1
+        fi
+        printf 'transformed %s %s\n' \
+            "$transformed_sha" "$recipe_file" \
+            >> "$work/src/.pinned"
+    fi
     (cd "$work/src" && sha256sum "${FILES[@]}") >> "$work/src/.pinned"
     rm -rf "$dest"
     mv "$work/src" "$dest"

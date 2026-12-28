@@ -5630,6 +5630,24 @@ try:
     _package, diffs = compare_mod.compare(
         failed_bundle, failed_bundle, backend="kiwi")
     assert not any("container" in d for d in diffs), diffs
+    # Cell arch judges whatever the result: a failed
+    # arm listing a coherent wrong-arch image identity
+    # identical in both arms is wrong-cell evidence,
+    # never parity; the success-only presence check
+    # must not be the only arch judgement.
+    failed_wrong_arch_names = [
+        "buildcrab-hello.aarch64-1.0.0-Build1.1.raw.xz",
+        "buildcrab-hello.aarch64-1.0.0-Build1.1.packages",
+    ]
+    failed_wrong_arch = kiwi_failed_arm(
+        kiwi_tmp / "failed-wrong-arch",
+        failed_wrong_arch_names,
+        {failed_wrong_arch_names[0]: image_bytes,
+         failed_wrong_arch_names[1]: b"pkg-a\n"})
+    _package, diffs = compare_mod.compare(
+        failed_wrong_arch, failed_wrong_arch,
+        backend="kiwi")
+    assert any("cell arch" in d for d in diffs), diffs
     # The factory-aarch64 leg identity: its own project
     # and auxiliary project, aarch64 throughout, the
     # arch-filtered image name. Clean only under that
@@ -5666,6 +5684,26 @@ try:
         project="buildcrab:stage2-kiwi-aarch64",
         arch="aarch64", backend="kiwi")
     assert diffs, "kiwi aarch64 aux identity compared clean"
+    # The aarch64 cell judges a failed arm the same: an
+    # x86_64 image identity identical in both failed
+    # arms is not aarch64 leg evidence.
+    kiwi_aarch64_failed = write_snapshot(
+        kiwi_tmp / "aarch64-failed-x86_64",
+        **{**kiwi_aarch64_kwargs,
+           "result": result(
+               result_code="failed", job_code="failed",
+               exit_code=1),
+           "log": kiwi_kwargs["log"].replace(
+               "finished", "failed"),
+           "binaries": ["_buildenv", "_statistics",
+                        kiwi_image],
+           "other": {kiwi_image: image_bytes}})
+    _package, diffs = compare_mod.compare(
+        kiwi_aarch64_failed, kiwi_aarch64_failed,
+        project="buildcrab:stage2-kiwi-aarch64",
+        arch="aarch64", backend="kiwi",
+        aux_project="buildcrab:stage2-kiwi-tw-aarch64")
+    assert any("cell arch" in d for d in diffs), diffs
 finally:
     shutil.rmtree(kiwi_tmp, ignore_errors=True)
 

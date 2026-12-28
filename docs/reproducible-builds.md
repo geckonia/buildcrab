@@ -3,8 +3,8 @@
 Reproducibility is a claim axis beside parity, and conjunctive
 with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
-`buildcrab-core::reproducible`; the rpm and deb backends
-consume it as a profile (below), and no tuple carries a
+`buildcrab-core::reproducible`; the rpm, deb, arch, and apk
+backends consume it as a profile (below), and no tuple carries a
 reproducibility claim yet: hash-exactness is not proven by a
 perturbed-environment rerun or a matched-profile dual-run, so
 claimed entries and their comparator waivers are the README
@@ -128,7 +128,7 @@ are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
 
-The rpm and deb profiles arm on a declared
+The rpm, deb, arch, and apk profiles arm on a declared
 `source_date_epoch` (the adapter derives it from the latest
 changelog entry; the backend invents no epoch, and an
 epoch-less build carries no reproducibility claim). Build
@@ -173,9 +173,51 @@ seeds); identity and path variables stay executor-owned.
   debtransform, build-script, and baselibs steps alike;
   provider-owns-root mode refuses a declared epoch, since
   sbuild derives its own and would drop it.
+- arch: the canonical environment travels on every makepkg
+  step (prepare, build, allsource), so makepkg unifies
+  source and package file times and `.PKGINFO` builddate
+  on the declared epoch instead of its start date. The
+  generated `makepkg.conf` keeps the fixed or declared
+  `PACKAGER` identity and, under the profile, re-asserts
+  `export SOURCE_DATE_EPOCH=<declared epoch>` beside
+  single-threaded compressor lines (`gzip -c -f -n`,
+  `xz -c -z --threads=1 -`, `zstd -c -T1 --ultra -20 -`)
+  after sourcing the root configuration, so neither a root
+  epoch assignment nor the stock threaded zstd line can
+  override the profile or make package bytes depend on
+  the CPU count. Provider-owns-root mode refuses a
+  declared epoch: makechrootpkg passes the epoch itself
+  through, but the canonical environment and compressor
+  profile have no spelling inside its chroot.
+- apk: the canonical environment and the fixed packager
+  identity (`buildcrab <abuild@buildcrab>`) travel on the
+  abuild step, so on a stock root `.PKGINFO` builddate
+  derives from the declared epoch (winning over abuild's
+  git-commit and `APKBUILD`-mtime derivations) and
+  `packager` is the fixed identity. The ephemeral signing
+  key and its `.SIGN` member stay outside the unsigned
+  boundary. Provider-owns-root mode refuses a declared
+  epoch: abuild rootbld constructs the chroot environment
+  itself. Two bounds are not pinned. First, abuild reads
+  the root or user `abuild.conf` after the step
+  environment, so an assignment of `PACKAGER` or
+  `SOURCE_DATE_EPOCH` there wins over the stamped profile
+  values; the stock file ships both commented, and no
+  modelled spelling re-asserts them after that read, so
+  no claim covers a root configuration that assigns
+  either one (#258). Second, abuild prefers `pigz` over
+  `gzip` when the root carries it, and pigz threads over
+  every online processor with no environment spelling for
+  its process count, so a pigz-carrying root can still
+  vary package bytes with the CPU count until that shape
+  is modelled; the perturbed-rerun gate is what detects
+  it, and no claim covers it.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are not wired yet (#244); until that evidence
 exists the rpm buildhost/buildtime and payload-mtime waivers
-stay, and no tuple is reproducibility-claimed.
+stay, and no tuple is reproducibility-claimed. The remaining
+writer-owned shapes are likewise unclaimed: modulemd has no
+backend yet (#119), and containerinfo (#153) and the
+preinstall tar (#154) carry no reproducible profile.

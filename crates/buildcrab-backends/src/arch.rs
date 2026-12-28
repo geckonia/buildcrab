@@ -304,7 +304,7 @@ impl ArchBackend {
 /// root is adopted, laid out, or marked.
 fn validated_packager(request: &BuildRequest) -> Result<String, BackendError> {
     match request.distro().settings().get("packager") {
-        None => Ok("buildcrab <abuild@buildcrab>".to_owned()),
+        None => Ok(buildcrab_core::reproducible::CANONICAL_PACKAGER.to_owned()),
         Some(values) => match values.as_slice() {
             [value]
                 if !value.is_empty()
@@ -9797,6 +9797,47 @@ fn provider_arch_target(request: &BuildRequest) -> Result<(), BackendError> {
 }
 
 /// Provider-owns-root plan: devtools owns the root.
+/// The arch reproducible profile environment for the
+/// makepkg steps, when an epoch is declared. Without a
+/// declared epoch the map is empty and no profile is
+/// invented; that shape carries no reproducibility claim.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::arch_profile_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Provider-owns-root refuses a declared epoch:
+/// `makechrootpkg` passes `SOURCE_DATE_EPOCH` itself through
+/// to makepkg, but the rest of the profile -- the canonical
+/// environment and the single-threaded compressor lines in
+/// the generated `makepkg.conf` -- has no spelling inside
+/// its chroot, whose stock configuration threads zstd over
+/// every core. Refuse naming the field, at init and at
+/// plan, rather than stamping a partial profile.
+fn refuse_provider_epoch(request: &BuildRequest) -> Result<(), BackendError> {
+    if request.source_date_epoch().is_some() {
+        return Err(BackendError::Unsupported(
+            "arch source_date_epoch cannot be honoured in \
+             provider-owns-root mode: makechrootpkg passes the \
+             epoch through, but the canonical environment and \
+             single-threaded compressor profile have no spelling \
+             inside its chroot"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `mkarchroot` creates the pristine chroot at
 /// `<layout build>/arch-chroot/root` with `base-devel`, then
 /// `makechrootpkg -c -r <layout build>/arch-chroot` builds
@@ -9819,6 +9860,7 @@ fn provider_makechrootpkg_plan(
 ) -> Result<BuildPlan, BackendError> {
     validate_request_fields(request, backend.supported_request_fields())?;
     super::validate_metadata(request)?;
+    refuse_provider_epoch(request)?;
     provider_arch_target(request)?;
     if effective_release_stamp(request)?.is_some() {
         return Err(BackendError::Unsupported(
@@ -9919,6 +9961,10 @@ impl RecipeBackend for ArchBackend {
             "checks",
             "release",
             "metadata",
+            // A declared epoch arms the reproducible profile
+            // on the makepkg steps and the generated
+            // makepkg.conf; provider-owns-root refuses it.
+            "source_date_epoch",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
         ]
@@ -9949,6 +9995,7 @@ impl RecipeBackend for ArchBackend {
         // refuse refuses here, before a root is touched.
         validated_packager(request)?;
         if provider_mode_requested(request) {
+            refuse_provider_epoch(request)?;
             provider_arch_target(request)?;
             if stamp.is_some() {
                 return Err(BackendError::Unsupported(
@@ -10236,13 +10283,31 @@ impl RecipeBackend for ArchBackend {
                 format!("/{archpkgs}"),
             )
         };
+        // A declared epoch re-asserts the epoch and appends
+        // the profile compressor lines after the root
+        // configuration is sourced, so a root assignment
+        // cannot override the declared epoch and the stock
+        // threaded zstd line cannot make package bytes depend
+        // on the CPU count. Epoch-less, the generated
+        // configuration is the stock shape exactly.
+        let profile = match request.source_date_epoch() {
+            Some(epoch) => format!(
+                "export SOURCE_DATE_EPOCH={epoch}\n{}",
+                buildcrab_core::reproducible::ARCH_PROFILE_COMPRESSORS
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>()
+            ),
+            None => String::new(),
+        };
         config_files.push(ConfigFile {
             path: topdir.join("makepkg.conf"),
             contents: format!(
                 "source /etc/makepkg.conf\n\
                  BUILDDIR={builddir}\n\
                  PKGDEST={pkgdest}\n\
-                 PACKAGER=\"{packager}\"\n"
+                 PACKAGER=\"{packager}\"\n\
+                 {profile}"
             ),
             mode: 0o644,
         });
@@ -10284,6 +10349,14 @@ impl RecipeBackend for ArchBackend {
             let mut env = BTreeMap::from([("LANG".into(), "C.UTF-8".into())]);
             if let Some(jobs) = request.jobs() {
                 env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
+            }
+            // A declared epoch arms the reproducible
+            // profile on every makepkg step (prepare, build,
+            // allsource alike): canonical environment, so
+            // builddate and file times unify on the declared
+            // epoch instead of makepkg's start date.
+            for (key, value) in reproducible_step_env(request)? {
+                env.insert(key, value);
             }
             Ok::<_, BackendError>(
                 Step::build(id, BuildCommand::new("makepkg", args)?)
@@ -10579,6 +10652,78 @@ mod tests {
             );
             assert!(args.contains(&"makepkg".to_owned()), "{mount}: {args:?}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reproducible_profile_arms_on_declared_epoch() {
+        let (dir, request) = fixture(true);
+        let plan = |request: &BuildRequest| {
+            ArchBackend::new().plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        let makepkg_conf = |plan: &BuildPlan| {
+            plan.config_files()
+                .iter()
+                .find(|file| file.path.ends_with("makepkg.conf"))
+                .map(|file| file.contents.clone())
+                .unwrap()
+        };
+        // Epoch-less: stock shape, no profile keys or
+        // compressor lines invented.
+        let built = plan(&request).unwrap();
+        for step in built.build_steps() {
+            assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"));
+            assert!(!step.env.contains_key("TZ"));
+        }
+        assert!(!makepkg_conf(&built).contains("COMPRESS"));
+        assert!(!makepkg_conf(&built).contains("SOURCE_DATE_EPOCH"));
+        // Declared epoch: canonical environment on every
+        // makepkg step, the epoch re-asserted in the
+        // generated makepkg.conf after the root configuration
+        // is sourced, and single-threaded compressor lines
+        // beside it.
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&request).unwrap();
+        assert_eq!(built.build_steps().len(), 3);
+        for step in built.build_steps() {
+            for (key, expected) in [
+                ("SOURCE_DATE_EPOCH", "1767225600"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("HOSTNAME", "reproducible"),
+                ("PYTHONHASHSEED", "0"),
+            ] {
+                assert_eq!(
+                    step.env.get(key).map(|value| value.resolve("")),
+                    Some(expected.to_owned()),
+                    "{} {key}",
+                    step.id
+                );
+            }
+        }
+        let conf = makepkg_conf(&built);
+        assert!(
+            conf.contains("export SOURCE_DATE_EPOCH=1767225600\nCOMPRESSGZ=(gzip -c -f -n)"),
+            "{conf}"
+        );
+        assert!(
+            conf.find("source /etc/makepkg.conf").unwrap()
+                < conf.find("export SOURCE_DATE_EPOCH=1767225600").unwrap(),
+            "{conf}"
+        );
+        for line in buildcrab_core::reproducible::ARCH_PROFILE_COMPRESSORS {
+            assert!(conf.contains(line), "{line} in {conf}");
+        }
+        assert!(!conf.contains("-T0"), "{conf}");
+        // Provider-owns-root refuses the epoch at plan and
+        // at init, naming the field.
+        let error = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
+        let request = request.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let error = ArchBackend::new().validate_init(&request).unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

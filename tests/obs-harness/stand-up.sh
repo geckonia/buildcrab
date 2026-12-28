@@ -80,6 +80,12 @@ if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
     exit 1
 fi
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
+# A tier/variant pair with no pinned real sources (kiwi
+# real on factory-aarch64) refuses by name here, before
+# anything is provisioned, edited, or recreated,
+# through the shared corpus.sh decision.
+validate_tier_variant stand-up "$FIXTURE_BACKEND" \
+    "$FIXTURE_TIER" "$FIXTURE_VARIANT" || exit 1
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"

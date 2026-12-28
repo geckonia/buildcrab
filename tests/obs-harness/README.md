@@ -88,6 +88,11 @@ native aarch64 host). Kiwi dual-runs on `tumbleweed`
 scheduler start) the same way, each leg with its own
 main and auxiliary project and repository identity;
 a foreign arch on either kiwi leg refuses by name.
+The kiwi real tier is tumbleweed-only (the pinned
+description is the x86_64 Tumbleweed container
+description): `real kiwi` on `factory-aarch64`
+refuses by name before stand-up, while the synthetic
+tiers dual-run on both legs.
 Preinstallimage dual-runs on `tumbleweed` (x86_64) and
 `factory-aarch64` (aarch64, detached scheduler start)
 the same way, each leg with its own project and

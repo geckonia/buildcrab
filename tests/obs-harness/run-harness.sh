@@ -161,6 +161,12 @@ if ! ARCH="$(validate_fixture_identity "$BACKEND" "$FIXTURE_VARIANT" "${FIXTURE_
     exit 1
 fi
 PROJECT="$(fixture_project "$BACKEND" "$FIXTURE_VARIANT")"
+# A tier/variant pair with no pinned real sources (kiwi
+# real on factory-aarch64) refuses by name here, before
+# tool preflight or stand-up, through the shared
+# corpus.sh decision.
+validate_tier_variant run-harness "$BACKEND" "$TIER" \
+    "$FIXTURE_VARIANT" || exit 1
 # The resolved identity propagates to stand-up, provision,
 # and the comparator, which validate the same triple
 # instead of re-defaulting variant or arch on their own.

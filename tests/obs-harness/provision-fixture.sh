@@ -62,6 +62,14 @@ if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
     exit 1
 fi
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
+# A tier/variant pair with no pinned real sources (kiwi
+# real on factory-aarch64) refuses by name here, before
+# anything is provisioned, through the shared corpus.sh
+# decision; the tier is read here so the refusal does
+# not wait for the package selection below.
+FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
+validate_tier_variant provision-fixture "$FIXTURE_BACKEND" \
+    "$FIXTURE_TIER" "$FIXTURE_VARIANT" || exit 1
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 REPO="standard"
 ENGINE="${ENGINE:-podman}"
@@ -522,7 +530,6 @@ validate_fixture_config_identity() {
             "$AUX_DOD_URL" "/extra/os/$ARCH/" AUX_DOD_URL
     fi
 }
-FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 PACKAGES=()
 # shellcheck disable=SC1091 # budget.sh beside this script
 . "$SCRIPT_DIR/budget.sh"
@@ -1823,7 +1830,11 @@ if [ "$FIXTURE_BACKEND" = rpm ]; then
         real_flag=0
         if real_package "$FIXTURE_BACKEND" "$base"; then
             real_flag=1
-            pins="$(real_pins "$FIXTURE_BACKEND" "$FIXTURE_VARIANT" "$base")"
+            if ! pins="$(real_pins "$FIXTURE_BACKEND" \
+                    "$FIXTURE_VARIANT" "$base")"; then
+                echo "real package $base has no pinned real sources on FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
+                exit 1
+            fi
             pins_count="$(printf '%s\n' "$pins" | wc -l)"
             pinned_head=""
             if [ -f "$pkg_dir/.pinned" ]; then

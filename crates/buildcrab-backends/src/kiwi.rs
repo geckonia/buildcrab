@@ -62,17 +62,25 @@
 //! fails on an empty or failed generation instead.
 //! Container image types (docker/oci) generate theirs
 //! from the saved container archive in the container
-//! postprocess below, as stock does. A judged
-//! `container-timestamp` buildflag (numeric
-//! epoch, `source_date_epoch` through the typed request
-//! field, or `scm` through the sources
-//! `_scmsync.obsinfo` mtime) stamps the kiwi-ng
-//! `SOURCE_DATE_EPOCH` environment for the docker/oci
-//! container types stock stamps (docker only in stock;
-//! oci is the same container build); garbage and a
-//! missing named input refuse instead of stock
-//! warn-and-continue, and a non-container type passes
-//! the judged flag unstamped as stock does. Product type, repository and
+//! postprocess below, as stock does. A declared
+//! `source_date_epoch` arms the reproducible profile on
+//! every type: the kiwi-ng step and every writer step
+//! beside it carry the canonical build environment
+//! (epoch, timezone, locale, hostname, hash seeds), and
+//! the containerinfo/SBOM buildtime stamps are the
+//! judged epoch. A judged `container-timestamp`
+//! buildflag (numeric epoch, `source_date_epoch`
+//! through the typed request field, or `scm` through
+//! the sources `_scmsync.obsinfo` mtime) stamps the
+//! same environment for the docker/oci container types
+//! stock stamps (docker only in stock; oci is the same
+//! container build); garbage and a missing named input
+//! refuse instead of stock warn-and-continue, a flag
+//! naming a different epoch than the declared one
+//! refuses instead of picking a winner, and a
+//! non-container type passes a numeric/`scm` flag
+//! unstamped as stock does. Hash-exactness stays
+//! NOT-PROVEN until perturbed-rerun evidence exists. Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
 //! included description is not a declared input),
@@ -124,7 +132,7 @@
 //! and kin, the stock `${archive%.tar}.<format>.json`
 //! naming with cyclonedx shortened to cdx) through
 //! `generate_sbom --dist/--configdir/--arch` with the
-//! metadata buildtime/vcs/disturl stamps and
+//! judged-epoch buildtime and metadata vcs/disturl stamps and
 //! `--container-docker-archive` or
 //! `--container-oci-archive` by archive suffix, as
 //! stock `postprocess_kiwi_containers` passes them;
@@ -164,9 +172,9 @@ use buildcrab_core::runner::StepText;
 
 use super::docker_containerinfo::{ContainerInfo, Repo, sbom_file_name};
 use super::{
-    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, IMAGE_DEPENDENCY_FLAGS,
-    container_timestamp_flag, other_artifact_spec, package_identity, package_summaries_enabled,
-    read_recipe, resolve_container_timestamp, rpm_install_plan, staged_recipe_dir,
+    BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
+    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, other_artifact_spec, package_identity,
+    package_summaries_enabled, read_recipe, rpm_install_plan, scm_timestamp, staged_recipe_dir,
     validate_bare_name, validate_buildflags, validate_distro_settings, validate_image_init,
     validate_image_plan, workdir,
 };
@@ -949,7 +957,7 @@ fn containerinfo_parts(
                 .into(),
         ));
     }
-    let buildtime = match request.metadata().buildtime() {
+    let buildtime = match buildtime_stamp(request, container_type(recipe))? {
         Some(buildtime) => buildtime,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1137,9 +1145,7 @@ fn container_postprocess_step(
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
-            request
-                .metadata()
-                .buildtime()
+            buildtime_stamp(request, container_type(recipe))?
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1294,9 +1300,7 @@ fn sbom_step(
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
-            request
-                .metadata()
-                .buildtime()
+            buildtime_stamp(request, false)?
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1403,6 +1407,87 @@ fn declaration(
     })
 }
 
+/// The epoch the plan stamps, judged whole at every
+/// boundary. A declared `source_date_epoch` arms the
+/// reproducible profile and stamps itself on every
+/// type, whether or not the `container-timestamp` flag
+/// travels; a `source_date_epoch` flag names that same
+/// declared epoch and refuses without one instead of
+/// stock warn-and-continue. A numeric or `scm` flag is
+/// the stock container stamp: on a container type it
+/// stamps, agreeing with a declared epoch or refusing
+/// beside a different one instead of picking a winner
+/// between present inputs; on a non-container type it
+/// is the stock no-op the scheduler project flag
+/// carries, judged and unstamped, so a declared epoch
+/// there arms the profile alone. Without a declared
+/// epoch or a consumed flag, nothing stamps and no
+/// profile is invented.
+fn kiwi_epoch(request: &BuildRequest, container: bool) -> Result<Option<u64>, BackendError> {
+    let flag = container_timestamp_flag(request, BuildflagPolicy::kiwi())?;
+    let declared = request.source_date_epoch();
+    let flagged = match flag {
+        None => None,
+        Some(ContainerTimestamp::SourceDateEpoch) => Some(declared.ok_or_else(|| {
+            unsupported(
+                "buildflag container-timestamp:source_date_epoch has no \
+                 source_date_epoch on the request; refusing instead of \
+                 building unpinned"
+                    .into(),
+            )
+        })?),
+        Some(ContainerTimestamp::Epoch(epoch)) if container => Some(epoch),
+        Some(ContainerTimestamp::Scm) if container => Some(scm_timestamp(request)?),
+        Some(_) => None,
+    };
+    match (flagged, declared) {
+        (Some(flagged), Some(declared)) if flagged != declared => Err(unsupported(format!(
+            "container-timestamp epoch {flagged} disagrees with the declared \
+             source_date_epoch {declared}; refusing instead of picking a winner"
+        ))),
+        (Some(flagged), _) => Ok(Some(flagged)),
+        (None, declared) => Ok(declared),
+    }
+}
+
+/// The reproducible profile environment for every plan
+/// step, when an epoch stamps: the canonical build
+/// environment beside `SOURCE_DATE_EPOCH`, so timezone,
+/// locale, hostname, and hash seeds travel with the
+/// epoch instead of leaking ambient host values. An
+/// explicit zero flag pin is the stock stamp alone --
+/// epoch zero arms no profile -- and no epoch stamps
+/// nothing.
+fn reproducible_step_env(
+    epoch: Option<u64>,
+) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
+    match epoch {
+        None => Ok(std::collections::BTreeMap::new()),
+        Some(0) => Ok(std::collections::BTreeMap::from([(
+            "SOURCE_DATE_EPOCH".to_owned(),
+            StepText::literal("0"),
+        )])),
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::kiwi_profile_environment(epoch)
+                .map_err(|error| unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+    }
+}
+
+/// The buildtime stamp the containerinfo and SBOM
+/// writers carry: the judged epoch (declared, or a
+/// consumed container-timestamp flag on a container
+/// type) under the profile, else the scheduler
+/// metadata stamp, else empty for the SBOM writer and
+/// wall time for the containerinfo document stock
+/// stamps at build time.
+fn buildtime_stamp(request: &BuildRequest, container: bool) -> Result<Option<u64>, BackendError> {
+    Ok(kiwi_epoch(request, container)?.or_else(|| request.metadata().buildtime()))
+}
+
 /// Whether the chosen type is a container build the
 /// container timestamp stamps: stock stamps its docker
 /// type, and oci is the same container build under the
@@ -1460,11 +1545,7 @@ impl RecipeBackend for KiwiBackend {
         match read_recipe(request) {
             Ok(text) => {
                 let recipe = parse_kiwi(&text, request.arch())?;
-                resolve_container_timestamp(
-                    request,
-                    BuildflagPolicy::kiwi(),
-                    container_type(&recipe),
-                )?;
+                kiwi_epoch(request, container_type(&recipe))?;
                 summaries_for(request, &recipe)?;
                 judge_sbom(request, &recipe, &formats)?;
                 judge_container_postprocess(request, &recipe)?;
@@ -1486,14 +1567,20 @@ impl RecipeBackend for KiwiBackend {
                 // judges at declare/plan; an escaping marker
                 // refuses here regardless of the recipe.
                 package_summaries_enabled(request, "kiwi")?;
+                // A declared epoch arms the profile on
+                // every type, so it consumes whatever the
+                // unreadable recipe chooses; a
+                // `source_date_epoch` flag with no declared
+                // epoch names a missing input and refuses
+                // here, type unknown or not.
                 let flag = container_timestamp_flag(request, BuildflagPolicy::kiwi())?;
-                if request.source_date_epoch().is_some()
-                    && flag != Some(super::ContainerTimestamp::SourceDateEpoch)
+                if flag == Some(ContainerTimestamp::SourceDateEpoch)
+                    && request.source_date_epoch().is_none()
                 {
                     return Err(unsupported(
-                        "source_date_epoch is not consumed by this build; refusing \
-                         instead of dropping it (container-timestamp:source_date_epoch \
-                         is the consuming buildflag)"
+                        "buildflag container-timestamp:source_date_epoch has no \
+                         source_date_epoch on the request; refusing instead of \
+                         building unpinned"
                             .into(),
                     ));
                 }
@@ -1513,7 +1600,7 @@ impl RecipeBackend for KiwiBackend {
         let formats = kiwi_sbom_formats(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
-        resolve_container_timestamp(request, BuildflagPolicy::kiwi(), container_type(&recipe))?;
+        kiwi_epoch(request, container_type(&recipe))?;
         judge_sbom(request, &recipe, &formats)?;
         judge_container_postprocess(request, &recipe)?;
         declaration(request, &recipe, summaries_for(request, &recipe)?, &formats)
@@ -1588,23 +1675,16 @@ impl RecipeBackend for KiwiBackend {
                 repository.priority()
             )));
         }
+        // The judged epoch and the canonical build
+        // environment beside it, on kiwi-ng and every
+        // writer step: a declared epoch arms the profile
+        // on every type, a consumed container-timestamp
+        // flag stamps the same environment, and no epoch
+        // stamps nothing.
+        let profile_env = reproducible_step_env(kiwi_epoch(request, container_type(&recipe))?)?;
         let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
-            .with_workdir(workdir(&staged_recipe_dir(request))?);
-        // The judged container timestamp, stamped as the
-        // kiwi-ng SOURCE_DATE_EPOCH stock exports for its
-        // container type; no flag or a non-container
-        // type, no stamp.
-        let step = match resolve_container_timestamp(
-            request,
-            BuildflagPolicy::kiwi(),
-            container_type(&recipe),
-        )? {
-            Some(epoch) => step.with_env(std::collections::BTreeMap::from([(
-                "SOURCE_DATE_EPOCH".to_owned(),
-                StepText::literal(epoch.to_string()),
-            )])),
-            None => step,
-        };
+            .with_workdir(workdir(&staged_recipe_dir(request))?)
+            .with_env(profile_env.clone());
         let summaries = summaries_for(request, &recipe)?;
         let mut steps = vec![step];
         let mut specs = Vec::new();
@@ -1613,12 +1693,10 @@ impl RecipeBackend for KiwiBackend {
             // containerinfo, and the SBOM from each named
             // archive before the summaries introspection,
             // which then pairs the uncompressed archive.
-            steps.push(container_postprocess_step(
-                request,
-                &recipe,
-                &target_dir,
-                &formats,
-            )?);
+            steps.push(
+                container_postprocess_step(request, &recipe, &target_dir, &formats)?
+                    .with_env(profile_env.clone()),
+            );
             // Before the kiwi/** spec: the collector takes
             // the first matching kind, and the sidecar
             // must record containerinfo, not kiwi-image.
@@ -1644,7 +1722,7 @@ impl RecipeBackend for KiwiBackend {
             }
         }
         if summaries {
-            steps.push(pkgsummaries_step(&target_dir)?);
+            steps.push(pkgsummaries_step(&target_dir)?.with_env(profile_env.clone()));
             // Before the kiwi/** spec: the collector takes
             // the first matching kind, and the sidecar
             // must record pkgsummaries, not kiwi-image.
@@ -1669,7 +1747,7 @@ impl RecipeBackend for KiwiBackend {
                 specs.push(other_artifact_spec(request, "sbom", &name)?);
                 outputs.push((format.clone(), other.join(name)));
             }
-            steps.push(sbom_step(request, &image_root, &outputs)?);
+            steps.push(sbom_step(request, &image_root, &outputs)?.with_env(profile_env));
         }
         specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/**")?);
         let plan = BuildPlan::new(
@@ -1873,19 +1951,209 @@ mod tests {
         let request = with_buildflags(request, &["container-timestamp:banana"]);
         assert!(KiwiBackend::new().validate_init(&request).is_err());
         // A non-container type with the flag and the
-        // typed epoch the adapter carries passes judged
-        // and unstamped, as stock does; a typed epoch
-        // with no flag still refuses instead of dropping.
+        // typed epoch arms the profile on the declared
+        // epoch, as a typed epoch with no flag does: the
+        // declared epoch is consumed on every type
+        // instead of refusing or dropping.
         let (_dir, request) = request_with(RECIPE);
         let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert!(KiwiBackend::new().validate_init(&request).is_ok());
         assert!(KiwiBackend::new().declare(&request).is_ok());
-        assert_eq!(plan_epoch(&request), None);
+        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
         let (_dir, request) = request_with(RECIPE);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(KiwiBackend::new().declare(&request).is_ok());
+        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+    }
+
+    #[test]
+    fn declared_epoch_arms_canonical_environment_on_every_step() {
+        // The canonical build environment travels beside
+        // SOURCE_DATE_EPOCH on the kiwi-ng step and every
+        // writer step, for a declared epoch on any type
+        // and for a container-timestamp flag epoch alike;
+        // no epoch, no invented profile.
+        let canonical = [
+            ("SOURCE_DATE_EPOCH", "1767225600"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("LANG", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            ("PYTHONHASHSEED", "0"),
+            ("PERL_HASH_SEED", "0"),
+            ("PERL_PERTURB_KEYS", "0"),
+            ("ZERO_AR_DATE", "1"),
+        ];
+        let assert_canonical = |request: &BuildRequest| {
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert!(!plan.build_steps().is_empty());
+            for step in plan.build_steps() {
+                for (key, expected) in canonical {
+                    assert_eq!(
+                        step.env.get(key).map(|value| value.resolve("")),
+                        Some(expected.to_owned()),
+                        "{} {key}",
+                        step.id
+                    );
+                }
+                for key in ["HOME", "USER", "PATH", "TMPDIR"] {
+                    assert!(!step.env.contains_key(key), "{} {key}", step.id);
+                }
+            }
+            plan
+        };
+        // Declared epoch, non-container type, SBOM writer
+        // step beside kiwi-ng.
+        let (_dir, request) = request_with(RECIPE);
+        let request = flagged(&request, &["sbom:spdx"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = assert_canonical(&request);
+        assert_eq!(plan.build_steps().len(), 2);
+        // Declared epoch, container type: postprocess and
+        // summaries writers carry it too, and the
+        // containerinfo/SBOM buildtime stamps are the
+        // declared epoch, not wall time or a differing
+        // metadata stamp.
+        let docker = RECIPE.replace("oem", "docker");
+        let (_dir, request) = request_with(&docker);
+        let request = flagged(&request, &["sbom:spdx"])
+            .with_sbom(sbom_config())
+            .with_package_summaries(true)
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
+            )
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = assert_canonical(&request);
+        assert_eq!(plan.build_steps().len(), 3);
+        let postprocess = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            postprocess.contains("1767225600"),
+            "buildtime stamps the declared epoch: {postprocess}"
+        );
+        assert!(
+            !postprocess.contains("1700000000"),
+            "metadata buildtime does not win: {postprocess}"
+        );
+        // Flag epoch alone on a container type (numeric
+        // or scm, no declared epoch): the canonical
+        // environment travels beside the stamped epoch,
+        // and the containerinfo/SBOM buildtime stamps
+        // are the flagged epoch, not wall time or a
+        // differing metadata stamp.
+        for flag in ["container-timestamp:1767225600", "container-timestamp:scm"] {
+            let (dir, request) = request_with(&docker);
+            std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 1767225600\n").unwrap();
+            let request = with_buildflags(request, &[flag]).with_metadata(
+                buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
+            );
+            let plan = assert_canonical(&request);
+            let postprocess = plan.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                postprocess.contains("\"buildtime\" : 1767225600"),
+                "{flag} containerinfo buildtime stamps the flagged epoch: {postprocess}"
+            );
+            assert!(
+                !postprocess.contains("1700000000"),
+                "{flag} metadata buildtime does not win: {postprocess}"
+            );
+            assert!(
+                plan.build_steps()[1]
+                    .command
+                    .args()
+                    .iter()
+                    .any(|arg| arg.resolve("") == "1767225600"),
+                "{flag} sbom buildtime arg stamps the flagged epoch"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // The same flag on a non-container type is the
+        // stock no-op: no profile, and the SBOM buildtime
+        // stays the metadata stamp, never the flag epoch.
+        let (_dir, request) = request_with(RECIPE);
+        let request = flagged(&request, &["sbom:spdx", "container-timestamp:1767225600"])
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
+            );
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let sbom = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            sbom.contains("1700000000") && !sbom.contains("1767225600"),
+            "non-container flag unstamped in sbom buildtime: {sbom}"
+        );
+        assert!(plan.build_steps()[1].env.is_empty());
+        // An explicit zero flag pin stays the stock stamp
+        // alone: no profile is armed on epoch zero.
+        let (_dir, request) = request_with(&docker);
+        let request = with_buildflags(request, &["container-timestamp:0"]);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(
+            plan.build_steps()[0]
+                .env
+                .get("SOURCE_DATE_EPOCH")
+                .map(|value| value.resolve("")),
+            Some("0".to_owned())
+        );
+        assert!(!plan.build_steps()[0].env.contains_key("TZ"));
+        let postprocess = plan.build_steps()[1]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            postprocess.contains("\"buildtime\" : 0"),
+            "zero pin stamps containerinfo buildtime: {postprocess}"
+        );
+        // A flag naming a different epoch than the
+        // declared one refuses on a container type
+        // instead of picking a winner; the same flag on
+        // a non-container type is the stock no-op and
+        // the declared epoch arms the profile.
+        let (_dir, request) = request_with(&docker);
+        let request = with_buildflags(request, &["container-timestamp:1700000000"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
         assert!(KiwiBackend::new().declare(&request).is_err());
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_buildflags(request, &["container-timestamp:1700000000"])
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+        // No epoch at all: no stamp, no profile.
+        let (_dir, request) = request_with(&docker);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(plan.build_steps()[0].env.is_empty());
     }
 
     #[test]

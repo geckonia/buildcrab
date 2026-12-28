@@ -855,67 +855,6 @@ pub fn container_timestamp_flag(
     }))
 }
 
-/// Resolve the judged container timestamp to the epoch
-/// the plan stamps, or `None` when no flag asks for
-/// one. `consume` is whether this build is a container
-/// build the stock recipe stamps (docker always; kiwi
-/// only its docker/oci container types): a flag on a
-/// build stock does not stamp passes judged and
-/// unstamped, as `dockerarg` passes where no recipe
-/// consumes it, typed epoch included; a typed
-/// `source_date_epoch` travelling with no flag, or a
-/// flag naming another input, refuses instead of
-/// dropping. A consumed
-/// `source_date_epoch` with no epoch on the request,
-/// and a consumed `scm` with no well-formed
-/// `_scmsync.obsinfo` mtime in the sources, refuse
-/// instead of stock warning-and-building-unpinned.
-pub fn resolve_container_timestamp(
-    request: &BuildRequest,
-    policy: BuildflagPolicy,
-    consume: bool,
-) -> Result<Option<u64>, BackendError> {
-    let flag = container_timestamp_flag(request, policy)?;
-    // A non-container build passes the judged flag
-    // unstamped as stock does, typed epoch included: the
-    // adapter carries the build-environment epoch without
-    // knowing the kiwi type, so refusing it here would
-    // break every non-container build in a project that
-    // sets the flag. A typed epoch with no flag, or a
-    // flag naming another input, still refuses below.
-    if !consume && flag == Some(ContainerTimestamp::SourceDateEpoch) {
-        return Ok(None);
-    }
-    if !consume || flag != Some(ContainerTimestamp::SourceDateEpoch) {
-        if request.source_date_epoch().is_some() {
-            return Err(BackendError::Unsupported(
-                "source_date_epoch is not consumed by this build; refusing \
-                 instead of dropping it (container-timestamp:source_date_epoch \
-                 is the consuming buildflag)"
-                    .into(),
-            ));
-        }
-        if !consume {
-            return Ok(None);
-        }
-    }
-    match flag {
-        None => Ok(None),
-        Some(ContainerTimestamp::Epoch(epoch)) => Ok(Some(epoch)),
-        Some(ContainerTimestamp::SourceDateEpoch) => {
-            request.source_date_epoch().map(Some).ok_or_else(|| {
-                BackendError::Unsupported(
-                    "buildflag container-timestamp:source_date_epoch has no \
-                     source_date_epoch on the request; refusing instead of \
-                     building unpinned"
-                        .into(),
-                )
-            })
-        }
-        Some(ContainerTimestamp::Scm) => scm_timestamp(request).map(Some),
-    }
-}
-
 /// The `scm` input judged whole: `_scmsync.obsinfo` at
 /// the sources root, a regular file (never a symlink
 /// out of the sources) carrying exactly one `mtime:`

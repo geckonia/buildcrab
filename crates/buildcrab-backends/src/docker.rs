@@ -90,7 +90,7 @@
 //! environment with the Go compression scheduler pinned
 //! to one processor (`GOMAXPROCS=1`; podman spells no
 //! compression thread option), and the containerinfo
-//! and SBOM buildtime stamps are the declared epoch
+//! and SBOM buildtime stamps are the judged epoch
 //! instead of wall time or a differing metadata stamp.
 //! The build step environment drops
 //! `SOURCE_DATE_EPOCH`: podman refuses `--timestamp`
@@ -1420,9 +1420,7 @@ fn sbom_step(
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
-            request
-                .source_date_epoch()
-                .or_else(|| request.metadata().buildtime())
+            buildtime_stamp(request)?
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1566,7 +1564,7 @@ fn validate_annotation(request: &BuildRequest, recipe: &DockerRecipe) -> Result<
 /// BuildVersion or first numeric tag, release the
 /// scheduler counter (never `#!BuildRelease:`),
 /// milestone from `#!Milestone:`, tags normalised with
-/// `:latest`, buildtime the declared epoch under the
+/// `:latest`, buildtime the judged epoch under the
 /// reproducible profile, else request metadata, else
 /// the current time as stock stamps it, disturl from
 /// request metadata. Repos and base-registry fields
@@ -1582,12 +1580,9 @@ fn containerinfo(
     stem: &str,
 ) -> Result<String, BackendError> {
     // Under the reproducible profile the generated
-    // metadata timestamp is the declared epoch, never
+    // metadata timestamp is the judged epoch, never
     // wall time or a differing metadata stamp.
-    let buildtime = match request
-        .source_date_epoch()
-        .or_else(|| request.metadata().buildtime())
-    {
+    let buildtime = match buildtime_stamp(request)? {
         Some(buildtime) => buildtime,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1729,6 +1724,16 @@ fn container_formats(request: &BuildRequest) -> Result<(&'static str, &'static s
         }
     }
     Ok((build_format, compression))
+}
+
+/// The buildtime stamp the containerinfo and SBOM
+/// writers carry: the judged epoch (declared, or a
+/// container-timestamp flag alone as stock stamps it),
+/// else the scheduler metadata stamp, else empty for
+/// the SBOM writer and wall time for the containerinfo
+/// document stock stamps at build time.
+fn buildtime_stamp(request: &BuildRequest) -> Result<Option<u64>, BackendError> {
+    Ok(docker_timestamp(request)?.or_else(|| request.metadata().buildtime()))
 }
 
 /// The epoch the plan stamps as podman
@@ -2757,6 +2762,47 @@ mod tests {
         std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 123\n").unwrap();
         assert!(DockerBackend::new().declare(&request).is_err());
         let _ = std::fs::remove_dir_all(dir);
+        // Flag epoch alone: the containerinfo and SBOM
+        // buildtime stamps are the flagged epoch, not
+        // wall time or a differing metadata stamp.
+        let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
+        let request = with_buildflags(
+            request.with_dependencies([base_dependency()].into_iter().collect()),
+            &["sbom:spdx", "container-timestamp:1767225600"],
+        )
+        .with_sbom(
+            buildcrab_core::contract::SbomConfig::new("tumbleweed", "/usr/lib/build/configs")
+                .unwrap(),
+        )
+        .with_metadata(
+            buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
+        );
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let containerinfo = &plan.config_files()[0].contents;
+        assert!(
+            containerinfo.contains("\"buildtime\" : 1767225600"),
+            "containerinfo buildtime stamps the flagged epoch: {containerinfo}"
+        );
+        let sbom_args: Vec<String> = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-sbom")
+            .expect("docker-sbom step")
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            sbom_args.iter().any(|arg| arg == "1767225600"),
+            "sbom buildtime is the flagged epoch: {sbom_args:?}"
+        );
+        assert!(
+            !sbom_args.iter().any(|arg| arg == "1700000000"),
+            "sbom buildtime is not the metadata stamp: {sbom_args:?}"
+        );
         // Epoch-less stays stock: no stamp, no profile
         // environment on any step.
         let (_dir, request) = request_with("Dockerfile", RECIPE);

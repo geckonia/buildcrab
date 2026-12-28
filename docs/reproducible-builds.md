@@ -4,8 +4,9 @@ Reproducibility is a claim axis beside parity, and conjunctive
 with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
 `buildcrab-core::reproducible`; the rpm, deb, arch, apk,
-flatpak, and preinstallimage backends consume it as a
-profile (below), and no tuple carries a reproducibility
+flatpak, preinstallimage, productcompose, and kiwi
+backends consume it as a profile (below), and no tuple
+carries a reproducibility
 claim yet: hash-exactness is not proven by a
 perturbed-environment rerun or a matched-profile dual-run, so
 claimed entries and their comparator waivers are the README
@@ -155,7 +156,8 @@ are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
 
-The rpm, arch, apk, flatpak, and preinstallimage profiles arm on a
+The rpm, arch, apk, flatpak, preinstallimage,
+productcompose, and kiwi profiles arm on a
 declared `source_date_epoch` (the adapter derives it
 from the latest changelog entry; the backend invents no
 epoch, and an epoch-less build carries no
@@ -306,7 +308,7 @@ stay executor-owned.
   compression thread option; the Go compression
   writers follow the scheduler count), and the
   containerinfo and SBOM buildtime stamps are the
-  declared epoch instead of wall time or a differing
+  judged epoch instead of wall time or a differing
   metadata stamp. A flag naming a different epoch
   refuses. The build step environment drops
   `SOURCE_DATE_EPOCH`, which podman refuses beside
@@ -416,8 +418,33 @@ stay executor-owned.
   environment does not reach varies until that shape is
   modelled, and the closure install scriptlets carry no
   canonical environment. No claim covers those shapes
-  until perturbed-rerun evidence exists (#303; the kiwi
-  profile gap stays tracked there).
+  until perturbed-rerun evidence exists (#303).
+
+- kiwi: a declared `source_date_epoch` arms the profile
+  on every appliance type instead of refusing or
+  dropping beside a non-container type: the kiwi-ng step
+  and every writer step beside it (container
+  postprocess, package summaries, SBOM generation)
+  carry the canonical build environment, and the
+  containerinfo/SBOM buildtime stamps are the judged
+  epoch instead of wall time or a differing metadata
+  stamp. A judged `container-timestamp` flag (numeric,
+  `source_date_epoch`, or `scm`) stamps the same
+  environment on the docker/oci container types stock
+  stamps; a flag naming a different epoch than the
+  declared one refuses instead of picking a winner, a
+  `source_date_epoch` flag with no declared epoch
+  refuses, an explicit zero flag pin stays the stock
+  stamp alone with no profile armed, and a numeric or
+  `scm` flag on a non-container type passes judged and
+  unstamped as stock does. Bounds not pinned: the image
+  bytes stay kiwi-ng's own, so a kiwi-internal
+  timestamp, ordering, or umask the environment does
+  not reach, the mount-populated filesystem shapes an
+  epoch alone does not make bit-identical, and the
+  closure install scriptlets (no canonical environment)
+  vary until those shapes are modelled. No claim covers
+  them until perturbed-rerun evidence exists (#303).
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under

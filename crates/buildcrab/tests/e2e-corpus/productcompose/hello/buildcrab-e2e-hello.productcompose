@@ -1,0 +1,8 @@
+product_compose_schema: 0.2
+name: buildcrab-e2e-hello
+version: 1.2.3
+architectures: [x86_64]
+content: [mainset]
+packagesets:
+- name: mainset
+  packages: [skelcd-buildcrab-e2e-hello]

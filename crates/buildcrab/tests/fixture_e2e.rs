@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_backends::rpm::RpmConfig;
 use buildcrab_backends::{
-    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, RpmBackend,
+    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, ProductComposeBackend,
+    RpmBackend,
 };
 use buildcrab_core::backend::{BackendError, PlanContext, RecipeBackend, Registry};
 use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
@@ -18,6 +19,7 @@ struct Case {
     arch: &'static str,
     distro: &'static str,
     distro_release: Option<&'static str>,
+    variant: Option<&'static str>,
     declared: Option<&'static str>,
     builder: &'static str,
 }
@@ -30,6 +32,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "opensuse-tumbleweed",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "rpmbuild",
     },
@@ -40,6 +43,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "opensuse-tumbleweed",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "rpmbuild",
     },
@@ -50,6 +54,7 @@ const CASES: &[Case] = &[
         arch: "amd64",
         distro: "ubuntu-24.04",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "dpkg-buildpackage",
     },
@@ -60,6 +65,7 @@ const CASES: &[Case] = &[
         arch: "amd64",
         distro: "ubuntu-24.04",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "dpkg-buildpackage",
     },
@@ -70,6 +76,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "archlinux",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "makepkg",
     },
@@ -80,6 +87,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "alpine-3.22",
         distro_release: None,
+        variant: None,
         declared: None,
         builder: "abuild",
     },
@@ -90,6 +98,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "org.freedesktop.Platform",
         distro_release: Some("24.08"),
+        variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
         builder: "flatpak-builder",
     },
@@ -100,6 +109,7 @@ const CASES: &[Case] = &[
         arch: "amd64",
         distro: "ubuntu-24.04",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "dpkg-buildpackage",
     },
@@ -110,6 +120,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "archlinux",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello"),
         builder: "makepkg",
     },
@@ -120,6 +131,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "alpine-3.22",
         distro_release: None,
+        variant: None,
         declared: None,
         builder: "abuild",
     },
@@ -130,6 +142,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "org.freedesktop.Platform",
         distro_release: Some("24.08"),
+        variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
         builder: "flatpak-builder",
     },
@@ -140,6 +153,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "openSUSE:Factory",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
         builder: "podman",
     },
@@ -150,6 +164,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "openSUSE:Factory",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
         builder: "podman",
     },
@@ -160,8 +175,42 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "openSUSE:Factory",
         distro_release: None,
+        variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
         builder: "podman",
+    },
+    Case {
+        backend: "productcompose",
+        fixture: "productcompose/hello",
+        recipe: "buildcrab-e2e-hello.productcompose",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "product-composer",
+    },
+    Case {
+        backend: "productcompose",
+        fixture: "productcompose/broken",
+        recipe: "buildcrab-e2e-hello.productcompose",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "product-composer",
+    },
+    Case {
+        backend: "productcompose",
+        fixture: "productcompose/flavor",
+        recipe: "buildcrab-e2e-hello.productcompose",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: Some("extra"),
+        declared: Some("buildcrab-e2e-hello-extra"),
+        builder: "product-composer",
     },
 ];
 
@@ -175,6 +224,7 @@ fn registry() -> Registry {
         Box::new(ApkBackend::new()),
         Box::new(FlatpakBackend::default()),
         Box::new(DockerBackend::new()),
+        Box::new(ProductComposeBackend::new()),
     ] {
         registry.register(backend).expect("register");
     }
@@ -258,6 +308,10 @@ fn fixture_cases_detect_declare_and_plan() {
             let request =
                 BuildRequest::new(None, &recipe, sources.clone(), case.arch, distro, layout)
                     .expect("request");
+            let request = match case.variant {
+                Some(variant) => request.with_variant(variant).expect("variant"),
+                None => request,
+            };
             let registry = registry();
             let detected = registry.detect(&recipe).expect("detect").expect("claimed");
             assert_eq!(detected.id(), case.backend);

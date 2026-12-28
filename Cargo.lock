@@ -285,6 +285,7 @@ dependencies = [
  "deb822-lossless",
  "debversion",
  "opensuse-spec-model",
+ "regex",
  "roxmltree",
  "rpm-spec",
  "serde",

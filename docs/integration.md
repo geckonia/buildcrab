@@ -125,17 +125,45 @@ One engine, two caller surfaces:
   divergence from that silent drop recorded here; an
   owner or lang value carrying spec syntax and a
   hardlink group carrying a `%ghost` member refuse
-  naming the shape. Explicit
-  Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
-  scriptlets/triggers are not carried, and a named package
-  with no library or relocated-config payload fails the
-  generation step.
+  naming the shape. Dependency directives
+  (`provides`/`requires`/`prereq`/`recommends`/
+  `supplements`/`suggests`/`obsoletes`/`conflicts`,
+  quoted literal or `-regex` removal against the
+  accumulated list), scriptlet directives
+  (`pre`/`post`/`preun`/`postun`, quoted, merged with the
+  ldconfig pair), and `autoreqprov` in the package's
+  section shape the generated package as stock shapes it,
+  with `<name>`/`<targettype>`/`<targetarch>` substituted
+  at planning and `<version>`/`<release>`/`<evr>` from
+  the built package; `suggests` carries where stock
+  collects it and never prints it, and `postun` lands in
+  `%postun` where stock pushes it onto the preun list,
+  both deliberate divergences from silent drops recorded
+  here; a dependency, scriptlet, or `autoreqprov`
+  directive before any package section likewise carries
+  to every generated package where stock resets package
+  matching after the global config and silently drops a
+  local pre-section directive, a third deliberate
+  divergence recorded here. Placement directives
+  (`prefix`/`extension`/`configdir`/`legacyversion`)
+  refuse whenever their own prefixes match the
+  generation target, in whatever section they sit, as
+  stock sets them unconditionally; `targetname` and
+  filter rules keep their section scoping. A directive
+  in a regex section, a
+  `<prefix>`/`<extension>`/`<configdir>`/`<match1>`
+  substitution, and a program-form `post`/`postun` that
+  cannot combine with the ldconfig pair refuse naming
+  the line. Explicit source-package
+  Requires/Obsoletes/Conflicts/Recommends and triggers
+  are not carried, and a named package with no library
+  or relocated-config payload fails the generation step.
   Naming outside the modelled core (unnarrowed naming
   matching several targets, debuginfo/debugsource
   variants or debuginfo generation, noarch or conditional
   architectures or subpackages, other target types,
-  generated-name collisions, and generation-shaping
-  directives or filter rules) refuses
+  generated-name collisions, and filter rules or
+  placement directives) refuses
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability. Baselibs targets are not
   claimed: the factory-i586 variant is the baselibs

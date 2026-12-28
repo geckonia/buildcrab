@@ -230,7 +230,10 @@ const DEB_DSC_STAMPED: Case = Case {
 };
 
 // The baselibs form: a local 64bit target for the built
-// architecture generates the renamed package beside it.
+// architecture generates the renamed package beside it, on
+// the claimed tuple (local dual-run proof against stock
+// mkbaselibs; the corpus package's config generates
+// nothing for its architecture).
 const DEB_BASELIBS: Case = Case {
     key: "deb_baselibs_builds",
     fixture: "deb/baselibs",
@@ -248,6 +251,17 @@ const DEB_BASELIBS: Case = Case {
         "Architecture: arm64",
     ],
     ..DEB_HELLO
+};
+
+// The baselibs form beside a .dsc: the same local 64bit
+// target generates the renamed package beside the built
+// one, as stock forcing baselibs for a baselibs-deb.conf
+// beside the .dsc does.
+const DEB_DSC_BASELIBS: Case = Case {
+    key: "deb_dsc_baselibs_builds",
+    fixture: "deb/dsc-baselibs",
+    recipe: "buildcrab-e2e-hello_1.2.3.dsc",
+    ..DEB_BASELIBS
 };
 
 // The origtar form: the control-form build.origtar
@@ -547,6 +561,7 @@ const ALL_CASES: &[&Case] = &[
     &DEB_DSC_HELLO,
     &DEB_DSC_STAMPED,
     &DEB_BASELIBS,
+    &DEB_DSC_BASELIBS,
     &DEB_ORIGTAR,
     &DEB_OVERLAY,
     &DEB_OBSCPIO,
@@ -1453,6 +1468,7 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("deb_dsc_hello_builds", deb_dsc_hello_builds),
         ("deb_dsc_stamped_builds", deb_dsc_stamped_builds),
         ("deb_baselibs_builds", deb_baselibs_builds),
+        ("deb_dsc_baselibs_builds", deb_dsc_baselibs_builds),
         ("deb_origtar_builds", deb_origtar_builds),
         ("deb_overlay_builds", deb_overlay_builds),
         ("deb_obscpio_builds", deb_obscpio_builds),
@@ -1515,6 +1531,12 @@ fn deb_dsc_stamped_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_baselibs_builds() {
     run_case(&DEB_BASELIBS);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_baselibs_builds() {
+    run_case(&DEB_DSC_BASELIBS);
 }
 
 #[test]

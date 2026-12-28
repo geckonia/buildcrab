@@ -529,7 +529,14 @@ mixing the gzip and pristine-tar delta forms), as are
 the stamped include-binaries quilt rebuild and the
 3.0 (git) bundle (`scripts/deb-dsc-shapes-dualrun.sh`,
 against the stock build-recipe-dsc prepare and build
-steps); arch `PKGBUILD`
+steps), the `debian.obscpio` overlay in either form
+(`scripts/deb-obscpio-dualrun.sh`, against the stock
+unpack-over-tree steps), and baselibs generation in
+either form (`scripts/deb-baselibs-dualrun.sh`, against
+stock `mkbaselibs` with the global deb config; the
+corpus `buildcrab-baselibs` config generates nothing
+for its architecture, so generation has no corpus
+proof); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with

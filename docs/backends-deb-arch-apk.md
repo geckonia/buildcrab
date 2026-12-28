@@ -486,9 +486,17 @@ global deb config plus local target declarations) it is
 the no-op stock makes of it, and a named `32bit`/`64bit`
 target generates the renamed package after the build and
 lintian, repackaged as stock `mkbaselibs` does for debs
-(payload unchanged, relations reset with the global
-`-devel` dependency kept, maintainer scripts dropped, the
-global postinst written for non-`-devel` packages); an
+(payload and `md5sums` unchanged, relations reset with
+the global `-devel` dependency kept, maintainer scripts
+and conffiles dropped, the global postinst written for
+non-`-devel` packages); reset relations are dropped, not
+written empty as stock writes them (the empty fields in
+hash order intermittently segfault `dpkg-deb` while
+stock `mkbaselibs` still exits 0 with no generated
+package, so the dual-run stock arm retries the stock
+generation a bounded number of times), and a `-devel`
+package's postinst is dropped where stock keeps it
+through a `postins` typo in its cleanup list. An
 `x86` target and a local generation-shaping directive
 refuse naming the construct. A control-form
 `build.script`, which stock misses after moving the
@@ -575,7 +583,22 @@ the rebuilt bundle heads; the stampinc fixture's debian
 tarball carries a binary file under `debian/` with no
 include-binaries list, so the rebuild only succeeds
 with the flag stock adds for a quilt
-`DEBTRANSFORM-FILES`. A root without
+`DEBTRANSFORM-FILES`. Baselibs generation in either form
+is claim evidence by the same local route
+(`scripts/deb-baselibs-dualrun.sh`): the stock arm builds
+the fixture and runs stock `mkbaselibs` with the global
+deb config and the fixture `baselibs-deb.conf` over the
+built package, as stock copies both into the root, and
+the comparison covers the artifact names, the built and
+generated `.deb` identity, payload, `DEBIAN` listing,
+postinst and `md5sums` bytes, and the source surfaces
+above; the generated control's field order and the empty
+relation fields stock writes are waived differences,
+reset relations comparing by value with empty as absent.
+The dual-run fixtures carry a local `64bit` target in
+each form; the `32bit`, `-devel`, and global-target
+spellings are asserted at the declare/plan level in unit
+tests, not dual-run. A root without
 `pristine-tar` refuses the delta form naming the tool,
 as stock recreation fails there too; more than one delta
 per tarball refuses at declaration instead of stock's

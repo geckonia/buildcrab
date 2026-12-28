@@ -125,9 +125,9 @@ use deb822_lossless::{Deb822, Paragraph};
 use super::{
     check_unique, claimed_tuple, provider_declaration_check, provider_dirs_step,
     provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
-    provider_root_option, provider_spec, read_recipe, staged_recipe_dir, unproven_claimed_shape,
-    validate_bare_filename, validate_distro_settings, validate_recipe_name, validate_request,
-    validate_scheduler_release, workdir,
+    provider_root_option, provider_spec, read_recipe, staged_recipe_dir, validate_bare_filename,
+    validate_distro_settings, validate_recipe_name, validate_request, validate_scheduler_release,
+    workdir,
 };
 
 /// The Debian backend.
@@ -5269,8 +5269,16 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
 /// control package renamed `<name>-<targettype>`, the
 /// architecture forced to the target, relation fields reset
 /// (the global config's `-devel` dependency on the base
-/// package at the same version is the one relation kept),
-/// maintainer scripts and conffiles dropped, and the global
+/// package at the same version is the one relation kept;
+/// reset relations are dropped, not written empty as stock
+/// `mkbaselibs` writes them — the empty fields in hash
+/// order intermittently segfault `dpkg-deb` while stock
+/// still exits 0 with no generated package), maintainer
+/// scripts and conffiles dropped (a `-devel` package's
+/// postinst too: stock keeps it through a `postins` typo
+/// in its cleanup
+/// list), `md5sums` kept as stock keeps it (the payload is
+/// unchanged, so the sums stay valid), and the global
 /// config's postinst written for non-`-devel` packages. The
 /// built `.deb` is the single `<package>_*_<arch>.deb`
 /// beside the source; zero or several refuse naming the
@@ -5358,9 +5366,9 @@ const BASELIBS_SCRIPT: &str = "
         mv \"$tmp/control\" \"$tmp/root/DEBIAN/control\"; \
         rm -f \"$tmp/root/DEBIAN/conffiles\" \"$tmp/root/DEBIAN/postinst\" \
         \"$tmp/root/DEBIAN/postrm\" \"$tmp/root/DEBIAN/preinst\" \
-        \"$tmp/root/DEBIAN/prerm\" \"$tmp/root/DEBIAN/md5sums\"; \
+        \"$tmp/root/DEBIAN/prerm\"; \
         case $package in *-devel) ;; *) \
-        printf '#!/bin/sh\\n' > \"$tmp/root/DEBIAN/postinst\"; \
+        printf '#!/bin/sh' > \"$tmp/root/DEBIAN/postinst\"; \
         chmod 755 \"$tmp/root/DEBIAN/postinst\" ;; esac; \
         dpkg-deb --build \"$tmp/root\" \"$output\" >/dev/null \
         || { rm -rf \"$tmp\"; fail \"cannot build $output\"; }; \
@@ -5708,60 +5716,24 @@ impl RecipeBackend for DebBackend {
             sbuild_dist(request)?;
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
-        // The claimed entry's evidence covers the plain
-        // control/native shapes, the control-form
-        // debian.control/debian.changelog overlay and the
-        // control-form build.origtar export, gzip and
-        // pristine-tar delta forms mixed in one directory
-        // (both proven by the local dual-run route, as the
-        // flat OBS corpus upload cannot carry a source
-        // tree), the stamped include-binaries quilt rebuild
-        // and the 3.0 (git) bundle (proven by the same
-        // local dual-run route against the stock
-        // build-recipe-dsc prepare and build steps),
-        // and the full-tier corpus shapes: quilt
-        // (component orig included), 1.0, clearsigned,
-        // build.script, and debtransform (diff, quilt,
-        // debian-in-archive, and zstd debian archive
-        // forms), and the debian.obscpio overlay in either
-        // form (proven by the local dual-run route against
-        // the stock unpack-over-tree steps). Engine claim
-        // matching judges the tuple only, so every other
-        // modelled shape is enforced here, at the claim
-        // boundary validate_init runs on before that match:
-        // a request matching the claimed tuple carrying
-        // baselibs generation refuses by name instead of
-        // executing unproven.
-        // The shapes are judged by the same declaration
-        // planning uses, so a baselibs config generating
-        // nothing is the proven no-op it plans as, and the
-        // shapes stay plannable for unclaimed tuples, which
-        // the engine claim match refuses as targets.
+        // Every modelled shape is claim evidence on the
+        // claimed tuple (see `claimed`), so no shape refuses
+        // here for want of proof. The claimed tuple still
+        // runs the declaration judgement planning uses, at
+        // the claim boundary validate_init runs on before
+        // the engine claim match, so an unmodelled shape
+        // refuses at init naming the construct instead of
+        // after an adapter touches the build root. Shapes
+        // on unclaimed tuples stay plannable; the engine
+        // claim match refuses them as targets.
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
-            let mut shapes: Vec<String> = Vec::new();
             match recipe_form(request)? {
                 RecipeForm::Control => {
-                    let (_declaration, _overlays, _origtar, baselibs, _obscpio) =
-                        declare_control(request)?;
-                    if !baselibs.is_empty() {
-                        shapes.push("baselibs generation".into());
-                    }
+                    declare_control(request)?;
                 }
                 RecipeForm::Dsc => {
-                    let declared = declare_dsc(request)?;
-                    if !declared.baselibs.is_empty() {
-                        shapes.push("baselibs generation".into());
-                    }
+                    declare_dsc(request)?;
                 }
-            }
-            if !shapes.is_empty() {
-                let shapes: Vec<&str> = shapes.iter().map(String::as_str).collect();
-                return Err(unproven_claimed_shape(
-                    "deb",
-                    request,
-                    "the plain control/native, control-form overlay, control-form build.origtar export, and full-tier corpus shapes",
-                    &shapes,
-                ));
             }
         }
         Ok(())
@@ -5807,10 +5779,15 @@ impl RecipeBackend for DebBackend {
         // build.origtar directory; stock builds both from
         // a scmsync tree), the local dual-run for the
         // debian.obscpio overlay in either form against
-        // the stock unpack-over-tree steps, and the local
+        // the stock unpack-over-tree steps, the local
         // dual-run for the stamped include-binaries quilt
         // rebuild and the 3.0 (git) bundle against the
-        // stock build-recipe-dsc prepare and build steps.
+        // stock build-recipe-dsc prepare and build steps,
+        // and the local dual-run for baselibs generation
+        // in either form against stock `mkbaselibs` with
+        // the global deb config (the corpus package's
+        // config generates nothing for its architecture,
+        // so generation itself has no corpus proof).
         // The evidence tuple is the entry tuple; a corpus
         // difference or contract change unclaims it until
         // re-proven. The evidence scope is the plain
@@ -5824,15 +5801,16 @@ impl RecipeBackend for DebBackend {
         // (component orig included), 1.0, clearsigned,
         // build.script, and debtransform (diff, quilt,
         // debian-in-archive, and zstd debian archive
-        // forms), and the debian.obscpio overlay in either
+        // forms), the debian.obscpio overlay in either
         // form (local dual-run against the stock
-        // unpack-over-tree steps). Baselibs generation is
-        // a scope limitation of this claim, not a
-        // comparator normalization, so it stays out of
-        // `waived_differences` and refuses on the claimed
-        // tuple at init until a clean dual-run covers it.
+        // unpack-over-tree steps), and baselibs generation
+        // in either form (local dual-run against stock
+        // `mkbaselibs`; the dual-run fixtures carry a local
+        // `64bit` target, and the `32bit`, `-devel`, and
+        // global-target spellings rest on the same judged
+        // generation at unit level).
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git-obscpio",
+            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git-obscpio-baselibs",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -5855,6 +5833,8 @@ impl RecipeBackend for DebBackend {
                 "buildcrab-e2e-git",
                 "buildcrab-e2e-obscpio",
                 "buildcrab-e2e-dsc-obscpio",
+                "buildcrab-e2e-baselibs",
+                "buildcrab-e2e-dsc-baselibs",
             ],
             date: "2026-12-28",
             contract_version: 1,
@@ -5875,6 +5855,7 @@ impl RecipeBackend for DebBackend {
                 "deb Installed-Size and control-meta length and digest",
                 "build.origtar gzip-form header timestamp, exported tar payload compared; delta form byte-identical",
                 "3.0 (git) bundle compared by heads, not bytes",
+                "baselibs generated .deb control field order and empty relation fields stock mkbaselibs writes",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -9775,19 +9756,18 @@ mod tests {
     }
 
     #[test]
-    fn claimed_tuple_refuses_unproven_shapes() {
+    fn claimed_tuple_accepts_claimed_shapes() {
         // The claimed entry's evidence covers the plain
         // control/native shapes, the control-form overlay
         // and build.origtar export, the stamped
         // include-binaries quilt rebuild, the 3.0 (git)
-        // bundle, and the full-tier corpus shapes (quilt,
-        // 1.0, clearsigned, build.script, debtransform):
-        // every other modelled shape
-        // matching the claimed tuple refuses at init naming
-        // the shape, instead of executing unproven. The
-        // same shapes on an unclaimed tuple stay plannable
-        // (the engine claim match refuses them as targets),
-        // and claimed proven shapes pass.
+        // bundle, baselibs generation in either form, and
+        // the full-tier corpus shapes (quilt, 1.0,
+        // clearsigned, build.script, debtransform): every
+        // modelled shape matching the claimed tuple passes
+        // init, and the same shapes on an unclaimed tuple
+        // stay plannable (the engine claim match refuses
+        // them as targets).
         use buildcrab_core::contract::DistroConfig;
         let backend = DebBackend::new();
         let claimed = |request: &BuildRequest| {
@@ -9797,17 +9777,6 @@ mod tests {
                     .with_release("13")
                     .unwrap(),
             )
-        };
-        let assert_refuses = |request: &BuildRequest, shape: &str| {
-            let error = backend.validate_init(&claimed(request)).unwrap_err();
-            assert!(
-                matches!(&error, BackendError::Unsupported(message)
-                    if message.contains(shape)
-                        && message.contains("not claimed")
-                        && message.contains("control-form overlay")),
-                "{shape}: {error}"
-            );
-            assert!(backend.validate_init(request).is_ok(), "{shape} unclaimed");
         };
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
         assert!(backend.validate_init(&claimed(&request)).is_ok());
@@ -9834,7 +9803,8 @@ mod tests {
             "arch amd64 targets arm64:64bit\nhello\n",
         )
         .unwrap();
-        assert_refuses(&request, "baselibs");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        assert!(backend.validate_init(&request).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         let (dir, request) = transform_fixture(
@@ -9848,8 +9818,8 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // Baselibs generation beside the control form
-        // refuses the same way.
+        // Baselibs generation beside the control form is
+        // claim evidence the same way.
         let (dir, request) = fixture(
             "Source: hello\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: hello\nArchitecture: any\nDescription: hi\n",
         );
@@ -9858,7 +9828,8 @@ mod tests {
             "arch amd64 targets arm64:64bit\nhello\n",
         )
         .unwrap();
-        assert_refuses(&request, "baselibs");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        assert!(backend.validate_init(&request).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
         // A plain control form on the claimed tuple passes,

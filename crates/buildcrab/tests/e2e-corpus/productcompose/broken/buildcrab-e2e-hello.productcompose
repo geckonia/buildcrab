@@ -1,0 +1,10 @@
+product_compose_schema: 0.2
+name: buildcrab-e2e-hello
+version: 1.2.3
+architectures: [x86_64]
+content: [mainset]
+packagesets:
+- name: mainset
+  # Deliberately broken: no pool carries this package, so
+  # composition against a real pool must fail.
+  packages: [buildcrab-e2e-missing]

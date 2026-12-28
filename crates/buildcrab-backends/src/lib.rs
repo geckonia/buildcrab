@@ -279,23 +279,6 @@ pub(crate) fn package_summaries_enabled(
     Ok(request.package_summaries() || staged)
 }
 
-/// Judge package-summaries enablement where sidecar
-/// generation is not modelled: enabled summaries refuse
-/// by name instead of shipping without the
-/// `.pkgsummaries` sidecar stock writes.
-pub(crate) fn judge_package_summaries(
-    request: &BuildRequest,
-    label: &str,
-) -> Result<(), BackendError> {
-    if package_summaries_enabled(request, label)? {
-        return Err(BackendError::Unsupported(format!(
-            "{label} package summaries (.pkgsummaries) generation is not modelled; \
-             refusing instead of shipping without the sidecar"
-        )));
-    }
-    Ok(())
-}
-
 /// Request fields the docker backend honours: the
 /// container fields (package-summaries enablement
 /// among them, which its plan generates) plus the

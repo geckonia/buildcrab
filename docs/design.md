@@ -359,13 +359,19 @@ Target supported set (not yet supported):
   global value and every flavor, unselected
   included), top-level bcntsynctag as scheduler
   sync metadata (a bare tag reads as unset; an
-  empty or flavor tag refuses), product-composer
-  delegation;
+  empty or flavor tag refuses), build_options as
+  composer-delegated options with selected-flavor
+  append and sequential remove_build_options (the
+  OBS_unordered_product_repos switch, an option
+  outside the composer schema in the global value
+  or any flavor, a bare global or selected-flavor
+  list, a top-level remove, and a flavor remove
+  of an unset option refuse by name),
+  product-composer delegation;
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
-  malformed qualifiers, source, debug,
-  build_options, scc, and other keys refuse by
-  name),
+  malformed qualifiers, source, debug, scc, and
+  other keys refuse by name),
   unclaimed
 
 Proof per format: dual-run corpus vs obs-build clean — exit stage,

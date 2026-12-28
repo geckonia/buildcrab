@@ -58,9 +58,25 @@
 //! metadata neither parser builds from; a bare
 //! tag reads as unset, while an empty tag and a
 //! flavor tag refuse, as neither parser applies
-//! them. Source, debug, build_options, scc,
-//! and every other top-level or flavor key refuse
-//! by name. The `__all__` set refuses when applicable: it names the whole
+//! them. The build options model as
+//! composer-delegated the same way: the scheduler
+//! parser ignores them except the top-level
+//! `OBS_unordered_product_repos` switch, which
+//! declares repository layering the core contract
+//! does not carry, so that switch refuses by name
+//! stated globally or in the selected flavor,
+//! where the scheduler parser silently drops it.
+//! A selected flavor appends its `build_options`
+//! to the global list and removes
+//! `remove_build_options` from it sequentially, as
+//! product-composer merges them; removing an
+//! option that is not set, a top-level remove
+//! both parsers ignore, a bare global or
+//! selected-flavor list product-composer crashes
+//! on, and an option outside the composer schema
+//! in the global value or any flavor refuse by
+//! name. Source, debug, scc, and every other
+//! top-level or flavor key refuse by name. The `__all__` set refuses when applicable: it names the whole
 //! repository, which only the scheduler enumerates.
 //! Qualified set references (`set architecture=x
 //! flavor=y`, in the stock qualifier order) resolve
@@ -153,12 +169,17 @@ struct ProductCompose {
     #[serde(default, deserialize_with = "null_as_default")]
     installcheck: Vec<String>,
     #[serde(default)]
+    build_options: Option<Vec<String>>,
+    #[serde(default)]
+    remove_build_options: Option<Vec<String>>,
+    #[serde(default)]
     iso: Option<Iso>,
     // Flavors stay unparsed until selection: an
     // unselected flavor builds in its own job, so its
     // keys and shapes do not refuse this one, except
-    // schema-invalid repodata/installcheck values,
-    // which the pre-scan judges in every flavor
+    // schema-invalid repodata/installcheck and
+    // build-option values, which the pre-scan judges
+    // in every flavor
     // because product-composer validates the whole
     // document before merging the selected flavor.
     #[serde(default, deserialize_with = "null_as_default")]
@@ -201,6 +222,10 @@ struct Flavor {
     repodata: Option<String>,
     #[serde(default)]
     installcheck: Option<Vec<String>>,
+    #[serde(default)]
+    build_options: Option<Vec<String>>,
+    #[serde(default)]
+    remove_build_options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -346,6 +371,58 @@ fn check_flavor_tree_keys(flavor: &yaml_serde::Mapping) -> Result<(), BackendErr
     Ok(())
 }
 
+/// Build options in product-composer's schema. Every
+/// stated value is judged against it, in an unselected
+/// flavor too, as the schema validates the whole
+/// document before merging the selected flavor. The
+/// unordered-repos switch is schema-valid here; it
+/// refuses where it is stated for this job, in
+/// `parse_productcompose`.
+const BUILD_OPTIONS: &[&str] = &[
+    "abort_on_empty_updateinfo",
+    "add_slsa_provenance",
+    "base_skip_packages",
+    "block_updates_under_embargo",
+    "hide_flavor_in_product_directory_name",
+    "ignore_missing_packages",
+    "no_product_provides",
+    "skip_updateinfos",
+    "take_all_available_versions",
+    "updateinfo_packages_only",
+    "OBS_unordered_product_repos",
+    "discard_artifacts",
+    "enable_cmssign",
+];
+
+fn check_build_option_list(mapping: &yaml_serde::Mapping, key: &str) -> Result<(), BackendError> {
+    let Some(value) = mapping.get(key) else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(entries) = value.as_sequence() else {
+        return Err(unsupported(format!(
+            "productcompose {key} is not modelled; refusing"
+        )));
+    };
+    for entry in entries {
+        if !entry
+            .as_str()
+            .is_some_and(|entry| BUILD_OPTIONS.contains(&entry))
+        {
+            return Err(unsupported(match entry.as_str() {
+                Some(entry) => format!(
+                    "productcompose {key} entry {entry:?} is not modelled; \
+                     refusing"
+                ),
+                None => format!("productcompose {key} entry is not modelled; refusing"),
+            }));
+        }
+    }
+    Ok(())
+}
+
 fn check_nested_keys(
     mapping: &yaml_serde::Mapping,
     variant: Option<&str>,
@@ -370,6 +447,8 @@ fn check_nested_keys(
             "bcntsynctag",
             "repodata",
             "installcheck",
+            "build_options",
+            "remove_build_options",
             "iso",
             "flavors",
             "packagesets",
@@ -384,6 +463,21 @@ fn check_nested_keys(
             "productcompose flavors is not a mapping; refusing".into(),
         ));
     }
+    check_build_option_list(mapping, "build_options")?;
+    check_build_option_list(mapping, "remove_build_options")?;
+    if mapping
+        .get("build_options")
+        .is_some_and(|value| value.is_null())
+    {
+        // A bare global list reads as null in
+        // product-composer and its option checks crash
+        // on it; refuse instead of reading it as empty.
+        // A bare top-level remove list is a no-op in
+        // both parsers and passes.
+        return Err(unsupported(
+            "productcompose build_options is empty; refusing".into(),
+        ));
+    }
     if let Some(flavors) = mapping
         .get("flavors")
         .and_then(|flavors| flavors.as_mapping())
@@ -391,6 +485,8 @@ fn check_nested_keys(
         for (_, flavor) in flavors {
             if let Some(flavor) = flavor.as_mapping() {
                 check_flavor_tree_keys(flavor)?;
+                check_build_option_list(flavor, "build_options")?;
+                check_build_option_list(flavor, "remove_build_options")?;
             }
         }
     }
@@ -436,6 +532,8 @@ fn check_nested_keys(
                 "version_from_package",
                 "repodata",
                 "installcheck",
+                "build_options",
+                "remove_build_options",
             ],
             "flavor ",
         )?;
@@ -1008,6 +1106,69 @@ fn parse_productcompose(
     if let Some(bcntsynctag) = &parsed.bcntsynctag {
         validate_bare_name("productcompose bcntsynctag", bcntsynctag)?;
     }
+    // Build options are composer-delegated: the
+    // scheduler parser ignores them except the
+    // top-level unordered-repos switch, which declares
+    // repository layering the core contract does not
+    // carry, so that switch refuses stated globally
+    // (even when a flavor removes it, as the scheduler
+    // declaration stands) or in the selected flavor,
+    // where the scheduler parser silently drops it and
+    // product-composer never consumes it. The selected
+    // flavor appends its options to the global list
+    // and removes its remove list from the result
+    // sequentially, as product-composer merges them;
+    // removing an option that is not set crashes
+    // there and refuses here. A top-level remove list
+    // is ignored by both parsers, so its entries
+    // refuse instead of silently dropping; a bare or
+    // empty one is a no-op and passes. Every stated
+    // entry was already judged against the composer
+    // schema in the pre-scan, unselected flavors
+    // included.
+    let mut build_options: Vec<&str> = Vec::new();
+    for option in parsed.build_options.iter().flatten() {
+        if option == "OBS_unordered_product_repos" {
+            return Err(unsupported(
+                "productcompose build_options entry \
+                 \"OBS_unordered_product_repos\" is not modelled; refusing"
+                    .into(),
+            ));
+        }
+        build_options.push(option);
+    }
+    if let Some(remove) = &parsed.remove_build_options
+        && !remove.is_empty()
+    {
+        return Err(unsupported(
+            "productcompose remove_build_options is modelled only in a \
+             flavor; refusing"
+                .into(),
+        ));
+    }
+    if let Some(flavor) = &flavor {
+        for option in flavor.build_options.iter().flatten() {
+            if option == "OBS_unordered_product_repos" {
+                return Err(unsupported(
+                    "productcompose flavor build_options entry \
+                     \"OBS_unordered_product_repos\" is not modelled; \
+                     refusing"
+                        .into(),
+                ));
+            }
+            build_options.push(option);
+        }
+        for option in flavor.remove_build_options.iter().flatten() {
+            let Some(index) = build_options.iter().position(|seen| seen == option) else {
+                return Err(unsupported(format!(
+                    "productcompose flavor remove_build_options entry \
+                     {option:?} is not set; refusing"
+                )));
+            };
+            build_options.remove(index);
+        }
+    }
+    let _ = &build_options;
     let iso = merged_iso(
         parsed.iso.as_ref(),
         flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
@@ -2121,12 +2282,175 @@ packagesets:
     }
 
     #[test]
-    fn unmodelled_shapes_refuse_by_name() {
-        for (text, needle) in [
+    fn build_options_model_as_composer_delegated() {
+        // The scheduler parser ignores build options
+        // except the top-level unordered-repos switch;
+        // product-composer applies the rest to the tree
+        // it creates, so the declared set does not
+        // change. A selected flavor appends its options
+        // (duplicates kept, as stock merges them) and
+        // removes global ones sequentially.
+        let text = format!("{RECIPE}build_options: [add_slsa_provenance, skip_updateinfos]\n");
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        let text = FLAVORED
+            .replace(
+                "content: [mainset]\n",
+                "content: [mainset]\nbuild_options: [skip_updateinfos, add_slsa_provenance]\n",
+            )
+            .replace(
+                "    content: [extraset]\n    iso:",
+                "    content: [extraset]\n    build_options: [skip_updateinfos]\n    \
+             remove_build_options: [add_slsa_provenance]\n    iso:",
+            );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        // Removing an option the flavor itself added is
+        // the stock merge order and passes; a bare or
+        // empty top-level remove list is a no-op in both
+        // parsers and passes.
+        let text = FLAVORED.replace(
+            "    content: [extraset]\n    iso:",
+            "    content: [extraset]\n    build_options: [skip_updateinfos]\n    \
+             remove_build_options: [skip_updateinfos]\n    iso:",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        for suffix in ["remove_build_options:\n", "remove_build_options: []\n"] {
+            let text = format!("{RECIPE}{suffix}");
+            let (_dir, request) = request_with(&text);
+            assert_eq!(deps(&request), ["skelcd-example"]);
+        }
+        // Schema-valid options in an unselected flavor
+        // do not refuse the selected job, including a
+        // remove of an option that is not set globally:
+        // product-composer merges only the selected
+        // flavor.
+        let text = FLAVORED.replace(
+            "  arm:\n    architectures: [aarch64]",
+            "  arm:\n    build_options: [OBS_unordered_product_repos]\n    \
+             remove_build_options: [skip_updateinfos]\n    architectures: [aarch64]",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+
+        // Shapes stock dies on or silently drops refuse
+        // by name: the unordered-repos switch (the
+        // scheduler declares repository layering the
+        // core contract does not carry, and a flavor
+        // statement of it is silently dropped there), an
+        // option outside the composer schema in the
+        // global value or any flavor, a bare global
+        // build_options or selected-flavor list
+        // product-composer crashes on, a top-level
+        // remove both parsers ignore, and a flavor
+        // remove of an option that is not set.
+        for (text, variant, needle) in [
             (
-                format!("{RECIPE}build_options: [add_slsa_provenance]\n"),
+                format!("{RECIPE}build_options: [OBS_unordered_product_repos]\n"),
+                None,
+                "OBS_unordered_product_repos",
+            ),
+            (
+                format!("{RECIPE}build_options: [bogus_option]\n"),
+                None,
+                "bogus_option",
+            ),
+            (format!("{RECIPE}build_options:\n"), None, "build_options"),
+            (
+                format!("{RECIPE}build_options: add_slsa_provenance\n"),
+                None,
                 "build_options",
             ),
+            (
+                format!(
+                    "{RECIPE}build_options: [skip_updateinfos]\n\
+                     remove_build_options: [skip_updateinfos]\n"
+                ),
+                None,
+                "remove_build_options",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    \
+                     build_options: [OBS_unordered_product_repos]\n    iso:",
+                ),
+                Some("extra"),
+                "OBS_unordered_product_repos",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    build_options:\n    iso:",
+                ),
+                Some("extra"),
+                "build_options",
+            ),
+            (
+                FLAVORED.replace(
+                    "    content: [extraset]\n    iso:",
+                    "    content: [extraset]\n    remove_build_options:\n    iso:",
+                ),
+                Some("extra"),
+                "remove_build_options",
+            ),
+            (
+                FLAVORED
+                    .replace(
+                        "content: [mainset]\n",
+                        "content: [mainset]\nbuild_options: [skip_updateinfos]\n",
+                    )
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    \
+                     remove_build_options: [add_slsa_provenance]\n    iso:",
+                    ),
+                Some("extra"),
+                "remove_build_options",
+            ),
+            (
+                FLAVORED
+                    .replace(
+                        "content: [mainset]\n",
+                        "content: [mainset]\nbuild_options: [skip_updateinfos]\n",
+                    )
+                    .replace(
+                        "    content: [extraset]\n    iso:",
+                        "    content: [extraset]\n    \
+                     remove_build_options: [skip_updateinfos, skip_updateinfos]\n    iso:",
+                    ),
+                Some("extra"),
+                "remove_build_options",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    build_options: [bogus_option]\n    \
+                     architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "bogus_option",
+            ),
+            (
+                FLAVORED.replace(
+                    "  arm:\n    architectures: [aarch64]",
+                    "  arm:\n    remove_build_options: [bogus_option]\n    \
+                     architectures: [aarch64]",
+                ),
+                Some("extra"),
+                "bogus_option",
+            ),
+        ] {
+            let error = declare_error(&text, variant);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        assert!(ProductComposeBackend::new().claimed().is_empty());
+    }
+
+    #[test]
+    fn unmodelled_shapes_refuse_by_name() {
+        for (text, needle) in [
             (format!("{RECIPE}source: split\n"), "source"),
             (format!("{RECIPE}debug: split\n"), "debug"),
             (format!("{RECIPE}scc:\n  description: example\n"), "scc"),

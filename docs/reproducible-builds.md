@@ -3,9 +3,10 @@
 Reproducibility is a claim axis beside parity, and conjunctive
 with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
-`buildcrab-core::reproducible`; the rpm, deb, arch, apk, and
-flatpak backends consume it as a profile (below), and no tuple carries a
-reproducibility claim yet: hash-exactness is not proven by a
+`buildcrab-core::reproducible`; the rpm, deb, arch, apk,
+flatpak, and preinstallimage backends consume it as a
+profile (below), and no tuple carries a reproducibility
+claim yet: hash-exactness is not proven by a
 perturbed-environment rerun or a matched-profile dual-run, so
 claimed entries and their comparator waivers are the README
 status line, unchanged by this document.
@@ -147,7 +148,7 @@ are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
 are the claimable shape.
 
-The rpm, arch, apk, and flatpak profiles arm on a
+The rpm, arch, apk, flatpak, and preinstallimage profiles arm on a
 declared `source_date_epoch` (the adapter derives it
 from the latest changelog entry; the backend invents no
 epoch, and an epoch-less build carries no
@@ -335,6 +336,25 @@ stay executor-owned.
   only by the perturbed-rerun gate. No claim covers
   those shapes until that evidence exists.
 
+- preinstallimage: the tar, info, and compression
+  steps carry the canonical build environment, tar
+  member mtimes clamp to the declared epoch (older
+  intentional mtimes preserved) with numeric owners,
+  compression pins to one zstd thread instead of the
+  stock `-T0` core count, and `preinstallimage.info`
+  and `preinstallimage.tar.zst` pin mode 0644 and the
+  epoch mtime. The GNU tar spelling is preferred under
+  the profile (bytewise member sort, pax atime/ctime
+  deleted) because it pins what the bsdtar spelling
+  cannot; a root without GNU tar falls back to bsdtar,
+  whose pax headers carry ambient atime/ctime and
+  extended attributes in readdir nested order. No
+  claim covers that fallback, the closure install
+  scriptlets (no backend stamps the canonical
+  environment on install steps yet), or a root whose
+  payload carries extended attributes the GNU spelling
+  does not archive.
+
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are wired as described above; until a
@@ -342,9 +362,6 @@ clean gate run is recorded as evidence the rpm
 buildhost/buildtime and payload-mtime waivers stay without
 the declaration, and no tuple is reproducibility-claimed.
 The remaining writer-owned shapes are likewise unclaimed:
-the modulemd sidecar writer stamps canonical bytes
-(bytewise-sorted licenses, template key order, source
-version and context as declared inputs) but its stamp
-step carries no epoch profile yet, module-stream builds
-remain #119, and containerinfo (#153) and the preinstall
-tar (#154) carry no reproducible profile.
+module-stream builds remain #119, and containerinfo
+(#153) and the preinstallimage corpus claim (#154) carry
+no reproducibility claim.

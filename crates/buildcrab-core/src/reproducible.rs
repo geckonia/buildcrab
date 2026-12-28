@@ -512,6 +512,26 @@ pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String
     canonical_build_environment(epoch)
 }
 
+/// The preinstallimage reproducible profile environment
+/// for a declared epoch: the canonical build environment.
+/// The backend stamps it on the tar, info, and compression
+/// steps, clamps tar member mtimes to the epoch (older
+/// intentional mtimes preserved), sorts members bytewise
+/// and drops owner names on the GNU tar spelling, pins
+/// zstd to one thread, and pins the writer-owned
+/// artifacts' mode and mtime. The bound is the bsdtar
+/// spelling a root without GNU tar falls back to: its pax
+/// headers carry ambient atime/ctime and extended
+/// attributes and its nested directory order is readdir
+/// order, none of which libarchive spells a pin for, so
+/// that shape is detected by the perturbed-rerun gate,
+/// never claimed.
+pub fn preinstallimage_profile_environment(
+    epoch: u64,
+) -> Result<BTreeMap<String, String>, ReproError> {
+    canonical_build_environment(epoch)
+}
+
 /// Compressor lines the arch profile appends to the generated
 /// `makepkg.conf` after it sources the root configuration, so
 /// package compression cannot depend on the CPU count: stock
@@ -1324,6 +1344,13 @@ mod tests {
         assert_eq!(flatpak["TZ"], "UTC");
         assert_eq!(flatpak["LC_ALL"], "C.UTF-8");
         assert!(flatpak_profile_environment(0).is_err());
+
+        let preinstall = preinstallimage_profile_environment(1_700_000_000).unwrap();
+        assert_eq!(preinstall["SOURCE_DATE_EPOCH"], "1700000000");
+        assert_eq!(preinstall["TZ"], "UTC");
+        assert_eq!(preinstall["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert!(preinstallimage_profile_environment(0).is_err());
+        assert!(preinstallimage_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
         // Every pinned compressor is single-threaded; the
         // stock zstd line's -T0 never survives the profile.
         for line in ARCH_PROFILE_COMPRESSORS {

@@ -63,6 +63,23 @@
 //! shape is not a claim: no entry is claimed and every
 //! preinstallimage target refuses at the claimed-entry
 //! check until a clean dual-run corpus leg claims it.
+//!
+//! A declared `source_date_epoch` arms the reproducible
+//! profile: the canonical build environment travels on
+//! the tar, info, and compression steps, tar member
+//! mtimes clamp to the epoch (older intentional mtimes
+//! preserved) with numeric owners, compression pins to
+//! one zstd thread instead of every core, and the
+//! writer-owned artifacts pin mode 0644 and the epoch
+//! mtime. The GNU tar spelling is preferred under the
+//! profile (bytewise member sort, pax atime/ctime
+//! deleted) because it pins what the bsdtar spelling
+//! cannot: a root without GNU tar falls back to bsdtar,
+//! whose pax headers carry ambient atime/ctime and
+//! extended attributes in readdir nested order, a bound
+//! the perturbed-rerun gate detects and no claim covers.
+//! An epoch-less plan is the stock shape exactly; no
+//! epoch is invented and no tuple gains a claim.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -74,7 +91,7 @@ use buildcrab_core::runner::RunAs;
 use buildcrab_core::runner::StepText;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
+    IMAGE_DEPENDENCY_FLAGS, PREINSTALL_REQUEST_FIELDS, other_artifact_spec, read_recipe,
     rpm_install_plan, validate_bare_name, validate_image_init, validate_image_plan,
     validate_recipe_name, workdir,
 };
@@ -722,6 +739,25 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
     }
 }
 
+/// The preinstallimage reproducible profile environment
+/// for the tar, info, and compression steps, when an
+/// epoch is declared. Without a declared epoch the map
+/// is empty and no profile is invented.
+fn reproducible_step_env(
+    request: &BuildRequest,
+) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
+    match request.source_date_epoch() {
+        Some(epoch) => Ok(
+            buildcrab_core::reproducible::preinstallimage_profile_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        ),
+        None => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
 impl RecipeBackend for PreinstallImageBackend {
     fn id(&self) -> &'static str {
         "preinstallimage"
@@ -744,7 +780,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        IMAGE_REQUEST_FIELDS
+        PREINSTALL_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -776,7 +812,7 @@ impl RecipeBackend for PreinstallImageBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "preinstallimage", &[], IMAGE_REQUEST_FIELDS)?;
+        validate_image_plan(request, "preinstallimage", &[], PREINSTALL_REQUEST_FIELDS)?;
         self.validate_init(request)?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;
@@ -948,10 +984,39 @@ impl RecipeBackend for PreinstallImageBackend {
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true);
-        let mut tar_args = vec![
-            StepText::literal("-c"),
-            StepText::literal(
-                "archive=$1; root=$2; shift 2; cd \"$root\" || exit 1; topdirs=; \
+        // Under a declared epoch the tar spelling pins
+        // member mtimes to the clamp, drops owner names,
+        // and prefers GNU tar (bytewise sort, pax
+        // atime/ctime deleted) over the bsdtar spelling
+        // whose pax headers and nested order stay ambient
+        // (module doc bound); a root with neither spelling
+        // fails the step instead of publishing unpinned.
+        let tar_tail = match request.source_date_epoch() {
+            Some(epoch) => format!(
+                "excludes=; \
+                 gnu_tar=; case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) gnu_tar=1 ;; esac; \
+                 if test -n \"$gnu_tar\" || ! test -x /usr/bin/bsdtar; then \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=$path\"; done; \
+                 exec tar --anchored --sort=name --numeric-owner --mtime=@{epoch} --clamp-mtime \
+                 --pax-option=delete=atime,delete=ctime -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 else \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=^$path\"; done; \
+                 exec /usr/bin/bsdtar --format pax --chroot --numeric-owner --mtime @{epoch} --clamp-mtime \
+                 -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 fi"
+            ),
+            None => "excludes=; \
+                 if test -x /usr/bin/bsdtar; then \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=^$path\"; done; \
+                 exec /usr/bin/bsdtar --format pax --chroot -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 else \
+                 for path in \"$@\"; do excludes=\"$excludes --exclude=$path\"; done; \
+                 exec tar --anchored -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
+                 fi"
+                .to_owned(),
+        };
+        let tar_script = format!(
+            "archive=$1; root=$2; shift 2; cd \"$root\" || exit 1; topdirs=; \
                  for dir in .* *; do \
                  test -e \"$dir\" || test -L \"$dir\" || continue; \
                  case \"$dir\" in \
@@ -964,36 +1029,45 @@ impl RecipeBackend for PreinstallImageBackend {
                  topdirs=\"$topdirs $dir\"; \
                  done; \
                  test -n \"$topdirs\" || exit 1; \
-                 excludes=; \
-                 if test -x /usr/bin/bsdtar; then \
-                 for path in \"$@\"; do excludes=\"$excludes --exclude=^$path\"; done; \
-                 exec /usr/bin/bsdtar --format pax --chroot -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
-                 else \
-                 for path in \"$@\"; do excludes=\"$excludes --exclude=$path\"; done; \
-                 exec tar --anchored -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
-                 fi",
-            ),
+                 {tar_tail}"
+        );
+        let mut tar_args = vec![
+            StepText::literal("-c"),
+            StepText::literal(tar_script),
             StepText::literal("sh"),
             StepText::root_path(workdir(&archive)?),
             StepText::literal("/"),
         ];
         tar_args.extend(excludes.into_iter().map(StepText::literal));
+        let profile_env = reproducible_step_env(request)?;
         let tar_step = Step::build(
             "preinstallimage-tar",
             BuildCommand::new_typed("sh", tar_args)?,
         )
         .with_run_as(RunAs::Root)
-        .with_sys_chroot(true);
+        .with_sys_chroot(true)
+        .with_env(profile_env.clone());
         // The info content is judged at plan time from the
         // solver-recorded header digests and rides as $2, so
         // no package name is ever shell-quoted.
+        // Under the profile the info artifact pins mode
+        // 0644 and the epoch mtime, and a pre-existing
+        // output is removed first so no ambient mode or
+        // symlink target survives the write.
+        let info_script = match request.source_date_epoch() {
+            Some(epoch) => format!(
+                "rm -f \"$1\" && printf %s \"$2\" > \"$1\" && chmod 0644 \"$1\" \
+                 && touch -d @{epoch} \"$1\""
+            ),
+            None => "printf %s \"$2\" > \"$1\"".to_owned(),
+        };
         let info_step = Step::build(
             "preinstallimage-info",
             BuildCommand::new_typed(
                 "sh",
                 vec![
                     StepText::literal("-c"),
-                    StepText::literal("printf %s \"$2\" > \"$1\""),
+                    StepText::literal(info_script),
                     StepText::literal("sh"),
                     StepText::root_path(workdir(&info)?),
                     StepText::literal(info_content(request)?),
@@ -1001,7 +1075,8 @@ impl RecipeBackend for PreinstallImageBackend {
             )?,
         )
         .with_run_as(RunAs::Root)
-        .with_sys_chroot(true);
+        .with_sys_chroot(true)
+        .with_env(profile_env.clone());
         // Stock compresses on the host with
         // `zstd --no-progress --rm -19 -T0` when zstd is
         // present, else gzip. The modelled core pins the
@@ -1009,22 +1084,34 @@ impl RecipeBackend for PreinstallImageBackend {
         // closed when the root closure carries no zstd
         // instead of publishing the gzip name the static
         // declaration does not carry.
+        // Under the profile compression pins to one
+        // thread (stock -T0 follows the CPU count, and
+        // zstd frame bytes vary with the thread count)
+        // and the archive pins mode 0644 and the epoch
+        // mtime instead of ambient umask and wall time.
+        let compress_script = match request.source_date_epoch() {
+            Some(epoch) => format!(
+                "rm -f \"$1.zst\" \"$1.gz\" && zstd --no-progress --rm -19 -T1 \"$1\" \
+                 && chmod 0644 \"$1.zst\" && touch -d @{epoch} \"$1.zst\""
+            ),
+            None => "rm -f \"$1.zst\" \"$1.gz\" && exec zstd --no-progress --rm -19 -T0 \"$1\""
+                .to_owned(),
+        };
         let compress_step = Step::build(
             "preinstallimage-compress",
             BuildCommand::new_typed(
                 "sh",
                 vec![
                     StepText::literal("-c"),
-                    StepText::literal(
-                        "rm -f \"$1.zst\" \"$1.gz\" && exec zstd --no-progress --rm -19 -T0 \"$1\"",
-                    ),
+                    StepText::literal(compress_script),
                     StepText::literal("sh"),
                     StepText::root_path(workdir(&archive)?),
                 ],
             )?,
         )
         .with_run_as(RunAs::Root)
-        .with_sys_chroot(true);
+        .with_sys_chroot(true)
+        .with_env(profile_env);
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other])
@@ -1838,5 +1925,178 @@ mod tests {
             std::fs::remove_file(root.join(entry)).unwrap();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn declared_epoch_arms_the_reproducible_profile() {
+        // Epoch-less: the stock shape exactly, no step
+        // environment, stock -T0 compression, no clamp.
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for step in plan.build_steps() {
+            assert!(step.env.is_empty(), "{} env", step.id);
+        }
+        let script = |plan: &BuildPlan, index: usize| {
+            plan.build_steps()[index]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(script(&plan, 0).contains("bsdtar --format pax --chroot -cf"));
+        assert!(!script(&plan, 0).contains("--clamp-mtime"));
+        assert!(script(&plan, 2).contains("zstd --no-progress --rm -19 -T0"));
+
+        // Declared epoch: every step carries the canonical
+        // environment, the tar spelling clamps member
+        // mtimes with numeric owners (GNU preferred, with
+        // bytewise sort and pax atime/ctime deleted;
+        // bsdtar fallback clamped), compression pins to
+        // one thread, and the writer-owned artifacts pin
+        // mode and epoch mtime.
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for step in plan.build_steps() {
+            for (key, expected) in [
+                ("SOURCE_DATE_EPOCH", "1767225600"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("HOSTNAME", "reproducible"),
+                ("PYTHONHASHSEED", "0"),
+            ] {
+                assert_eq!(
+                    step.env.get(key).map(|value| value.resolve("")),
+                    Some(expected.to_owned()),
+                    "{} {key}",
+                    step.id
+                );
+            }
+        }
+        let tar = script(&plan, 0);
+        for needle in [
+            "--sort=name",
+            "--numeric-owner",
+            "--mtime=@1767225600",
+            "--clamp-mtime",
+            "--pax-option=delete=atime,delete=ctime",
+            "bsdtar --format pax --chroot --numeric-owner --mtime @1767225600 --clamp-mtime",
+        ] {
+            assert!(tar.contains(needle), "tar script carries {needle}: {tar}");
+        }
+        let info = script(&plan, 1);
+        assert!(info.contains("chmod 0644"), "{info}");
+        assert!(info.contains("touch -d @1767225600"), "{info}");
+        let compress = script(&plan, 2);
+        assert!(
+            compress.contains("zstd --no-progress --rm -19 -T1"),
+            "{compress}"
+        );
+        assert!(!compress.contains("-T0"), "{compress}");
+        assert!(compress.contains("chmod 0644"), "{compress}");
+        assert!(compress.contains("touch -d @1767225600"), "{compress}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_tar_script_is_perturbed_rerun_identical() {
+        // Writer-level perturbed rerun: two roots with the
+        // same declared content, created in opposite
+        // order, with differing newer mtimes, directory
+        // mtimes, timezone, and locale, tar to identical
+        // bytes under the profile (older intentional
+        // mtimes preserved by the clamp). The GNU spelling
+        // is the pinned one; hosts without GNU tar take
+        // the bsdtar bound and skip the equality leg, as
+        // the stock-set test does.
+        let gnu_tar = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+            .unwrap_or(false);
+        if !gnu_tar {
+            return;
+        }
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .find(|arg| arg.contains("topdirs"))
+            .expect("tar step carries the enumeration script")
+            .resolve("");
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-preinstallimage-repro-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut archives = Vec::new();
+        for (side, order, newer, tz) in [
+            (
+                "a",
+                ["zeta", "alpha", "mid"],
+                "1900000000",
+                "Pacific/Kiritimati",
+            ),
+            (
+                "b",
+                ["mid", "alpha", "zeta"],
+                "1800000000",
+                "America/New_York",
+            ),
+        ] {
+            let root = base.join(side);
+            std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+            std::fs::create_dir_all(root.join("OTHER")).unwrap();
+            for name in order {
+                std::fs::write(root.join("usr/bin").join(name), name).unwrap();
+            }
+            std::fs::write(root.join("etcfile"), "etc").unwrap();
+            let touch = |when: &str, path: &std::path::Path| {
+                let status = std::process::Command::new("touch")
+                    .args(["-d", &format!("@{when}"), path.to_str().unwrap()])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "touch {path:?}");
+            };
+            touch("1500000000", &root.join("usr/bin/alpha"));
+            touch(newer, &root.join("usr/bin/zeta"));
+            touch(newer, &root.join("etcfile"));
+            touch(newer, &root.join("usr/bin"));
+            touch(newer, &root.join("usr"));
+            let output = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &script,
+                    "sh",
+                    "OTHER/preinstallimage.tar",
+                    root.to_str().unwrap(),
+                    "OTHER",
+                    "SOURCES",
+                    "usr/src/packages",
+                    "home/abuild",
+                ])
+                .env("TZ", tz)
+                .env("LC_ALL", "C.UTF-8")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "profile tar script: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            archives.push(std::fs::read(root.join("OTHER/preinstallimage.tar")).unwrap());
+        }
+        assert_eq!(archives[0], archives[1], "perturbed rerun tar bytes differ");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

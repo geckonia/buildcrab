@@ -4311,6 +4311,19 @@ classify_argv "$tmp/argv-build" \
     || fail_test "classify_argv build: CLASS=$CLASS RECIPE=$RECIPE"
 [ "$has_inline" = "caller-value" ] \
     || fail_test "classify_argv leaked has_inline to the caller"
+# Value flags the adapter accepts classify as build argv,
+# not bad: --repos-directory (package-summaries marker)
+# and the --pkg-ccache alias.
+printf '%s\n' --root /root --repos-directory /repos image.kiwi > "$tmp/argv-repos"
+classify_argv "$tmp/argv-repos" \
+    || fail_test "classify_argv refused a repos-directory argv"
+[ "$CLASS" = "build" ] && [ "$RECIPE" = "image.kiwi" ] \
+    || fail_test "classify_argv repos-directory: CLASS=$CLASS RECIPE=$RECIPE"
+printf '%s\n' --root /root --pkg-ccache /a.tar demo.spec > "$tmp/argv-pkgccache"
+classify_argv "$tmp/argv-pkgccache" \
+    || fail_test "classify_argv refused a pkg-ccache argv"
+[ "$CLASS" = "build" ] && [ "$RECIPE" = "demo.spec" ] \
+    || fail_test "classify_argv pkg-ccache: CLASS=$CLASS RECIPE=$RECIPE"
 printf '%s\n' --kill > "$tmp/argv-lifecycle"
 classify_argv "$tmp/argv-lifecycle" \
     || fail_test "classify_argv refused a lifecycle argv"

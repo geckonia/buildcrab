@@ -97,7 +97,7 @@ engine_grammar_parse() {
             obspackage|disturl|incarnation|buildtime|vcs|reason|jobs|\
             threads|define|with|without|extra-packs|extrapacks|X|\
             target|stage|buildtool-opt|ccache-type|sccache-uri|\
-            sccache-archive|oldpackages|vm-memory|xenmemory|memory|\
+            sccache-archive|pkg-ccache|repos-directory|oldpackages|vm-memory|xenmemory|memory|\
             vm-disk-size|vmdisk-rootsize|vm-swap-size|vmdisk-swapsize|\
             vm-type|verbose|vm-disk|vm-swap|xenswap|swap|\
             vm-disk-filesystem|vmdisk-filesystem|\

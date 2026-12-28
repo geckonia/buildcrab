@@ -300,6 +300,57 @@ const DEB_OVERLAY: Case = Case {
     ..DEB_HELLO
 };
 
+// The stamped include-binaries quilt form: a stock quilt
+// .dsc carrying OBS-DCH-RELEASE: 1 and DEBTRANSFORM-FILES
+// stamps the changelog version and rebuilds the source
+// with --include-binaries, keeping the binary file in
+// debian/ the debian tarball carries without an
+// include-binaries list (local dual-run proof).
+const DEB_DSC_STAMPINC: Case = Case {
+    key: "deb_dsc_stampinc_builds",
+    fixture: "deb/dsc-stampinc",
+    recipe: "buildcrab-e2e-stampinc_1.2.3-1.dsc",
+    release: Some("6.1"),
+    artifact_names: &[
+        "buildcrab-e2e-stampinc_1.2.3-1+6.1_all.deb",
+        "buildcrab-e2e-stampinc_1.2.3-1+6.1_amd64.changes",
+        "buildcrab-e2e-stampinc_1.2.3-1+6.1_amd64.buildinfo",
+        "buildcrab-e2e-stampinc_1.2.3-1+6.1.dsc",
+        "buildcrab-e2e-stampinc_1.2.3-1+6.1.debian.tar.xz",
+        "buildcrab-e2e-stampinc_1.2.3.orig.tar.gz",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-stampinc",
+        "Version: 1.2.3-1+6.1",
+        "Architecture: all",
+    ],
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-stampinc'",
+    ..DEB_HELLO
+};
+
+// The 3.0 (git) form: dpkg-source clones the bundle beside
+// the .dsc and dpkg-buildpackage rebuilds the source set
+// (local dual-run proof).
+const DEB_DSC_GIT: Case = Case {
+    key: "deb_dsc_git_builds",
+    fixture: "deb/dsc-git",
+    recipe: "buildcrab-e2e-git_1.2.3.dsc",
+    artifact_names: &[
+        "buildcrab-e2e-git_1.2.3_all.deb",
+        "buildcrab-e2e-git_1.2.3_amd64.changes",
+        "buildcrab-e2e-git_1.2.3_amd64.buildinfo",
+        "buildcrab-e2e-git_1.2.3.dsc",
+        "buildcrab-e2e-git_1.2.3.git",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-git",
+        "Version: 1.2.3",
+        "Architecture: all",
+    ],
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-git'",
+    ..DEB_HELLO
+};
+
 const DEB_BROKEN: Case = Case {
     key: "deb_broken_fails_closed",
     fixture: "deb/broken",
@@ -455,6 +506,8 @@ const ALL_CASES: &[&Case] = &[
     &DEB_BASELIBS,
     &DEB_ORIGTAR,
     &DEB_OVERLAY,
+    &DEB_DSC_STAMPINC,
+    &DEB_DSC_GIT,
     &DEB_BROKEN,
     &ARCH_HELLO,
     &ARCH_BROKEN,
@@ -1357,6 +1410,8 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("deb_baselibs_builds", deb_baselibs_builds),
         ("deb_origtar_builds", deb_origtar_builds),
         ("deb_overlay_builds", deb_overlay_builds),
+        ("deb_dsc_stampinc_builds", deb_dsc_stampinc_builds),
+        ("deb_dsc_git_builds", deb_dsc_git_builds),
         ("deb_broken_fails_closed", deb_broken_fails_closed),
         ("arch_hello_builds", arch_hello_builds),
         ("arch_broken_fails_closed", arch_broken_fails_closed),
@@ -1425,6 +1480,18 @@ fn deb_origtar_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_overlay_builds() {
     run_case(&DEB_OVERLAY);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_stampinc_builds() {
+    run_case(&DEB_DSC_STAMPINC);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_git_builds() {
+    run_case(&DEB_DSC_GIT);
 }
 
 #[test]

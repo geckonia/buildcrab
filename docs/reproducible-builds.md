@@ -300,24 +300,50 @@ stay executor-owned.
 - docker: a declared `source_date_epoch` arms the
   profile with or without the `container-timestamp`
   buildflag: podman `--timestamp=<declared epoch>`
-  stamps, every plan step (load, build, save/push,
-  packages, SBOM) carries the canonical build
+  stamps, every plan step (load, save/push, archive
+  pin, packages, SBOM) carries the canonical build
   environment plus `GOMAXPROCS=1` (podman spells no
   compression thread option; the Go compression
   writers follow the scheduler count), and the
   containerinfo and SBOM buildtime stamps are the
   declared epoch instead of wall time or a differing
   metadata stamp. A flag naming a different epoch
-  refuses. Bounds not pinned: the OCI-archive push
-  stamps tar member mtimes with wall time and ignores
-  `SOURCE_DATE_EPOCH`, so a non-gzip archive wrapper
-  varies across runs even though its compressed blobs
-  and the docker-archive save are deterministic under
-  the stamp; and the recipe `RUN` environment stays
-  the recipe and base image's declared `ENV`/`ARG`
-  shape, which no step environment reaches. No claim
-  covers those shapes until that evidence exists
-  (#305, #306).
+  refuses. The build step environment drops
+  `SOURCE_DATE_EPOCH`, which podman refuses beside
+  `--timestamp` as ambiguous, and the canonical
+  profile reaches the recipe `RUN` environment through
+  podman `--env` stamps, the carrier that reaches
+  `RUN` and instruction expansion over base-image
+  `ENV` and `ARG` defaults; the final image config
+  therefore carries the profile in its `Env`, a
+  deliberate divergence from the stock recipe/base
+  shape that leaves `RUN` ambient-shaped. A declared
+  carrier naming a canonical key with a non-profile
+  value — recipe `ENV`, `ARG` default, or
+  `dockerarg:` — refuses instead of being silently
+  overridden, an expansion-valued canonical carrier
+  fails closed unjudged, and a `dockerarg:` naming
+  `SOURCE_DATE_EPOCH` beside a stamped timestamp
+  refuses as the podman ambiguity it is. After the
+  save/push step the archive pins before the sidecars
+  introspect it: a non-gzip OCI archive is
+  writer-retarred with member order sorted, owners
+  zeroed, modes pinned, and member mtimes stamped at
+  the epoch, its member shape judged whole and GNU
+  tar required, because the podman push stamps wrapper
+  mtimes with wall time and ignores
+  `SOURCE_DATE_EPOCH`; a gzip docker archive, whose
+  save zeroes member mtimes, pins only the archive
+  file mode and mtime, as the OCI archive file does
+  beside its retar. The bound is the recipe's own
+  command shape (a valueless predefined proxy `ARG`,
+  which takes the host value into `RUN`, refuses as an
+  unjudged host transfer): a `RUN` line assigning its own
+  environment, and identity/path defaults (`HOME`,
+  `PATH`, the UTS hostname) the base image and
+  executor declare, stay declared-input-shaped,
+  detected by the perturbed-rerun gate, never
+  claimed.
 
 - flatpak: the builder argv carries
   `--override-source-date-epoch=<declared epoch>`,

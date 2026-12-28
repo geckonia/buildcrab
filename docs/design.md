@@ -418,6 +418,20 @@ Target supported set (not yet supported):
   `_scmsync.obsinfo` mtime) stamps podman
   `--timestamp=<epoch>`, garbage and a missing named
   input refusing instead of stock warn-and-continue.
+  A declared `source_date_epoch` arms the reproducible
+  profile: the timestamp stamps the declared epoch,
+  plan steps carry the canonical environment plus
+  `GOMAXPROCS=1` (the build step dropping the epoch
+  podman refuses beside `--timestamp`), the profile
+  reaches recipe `RUN` through `--env` stamps — the
+  final image config carrying it in `Env`, diverging
+  from stock — with declared `ENV`/`ARG`/`dockerarg:`
+  carriers naming canonical keys judged against it,
+  and the saved archive pins before sidecar
+  introspection (OCI wrapper writer-retarred sorted,
+  owner-zeroed, epoch-stamped; gzip archive file mode
+  and mtime pinned), hash-exactness still unclaimed
+  without perturbed-rerun evidence.
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant;
   package-summaries enablement, carried as the

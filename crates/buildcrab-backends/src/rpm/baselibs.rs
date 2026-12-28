@@ -883,10 +883,10 @@ while [ $# -gt 0 ]; do
     # spec syntax (a comma splits the %attr fields, a
     # parenthesis or space injects directives) refuses
     # naming the path and owner instead of mangling it.
-    case "$user" in ''|-|*[!A-Za-z0-9_.+@$-]*)
+    case "$user" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.+@$-]*)
       printf '%s\n' "baselibs: owner is not modelled: $path ($user:$group); refusing" >&2; exit 1 ;;
     esac
-    case "$group" in ''|-|*[!A-Za-z0-9_.+@$-]*)
+    case "$group" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.+@$-]*)
       printf '%s\n' "baselibs: owner is not modelled: $path ($user:$group); refusing" >&2; exit 1 ;;
     esac
     # File lang metadata carries as %lang where stock
@@ -4078,6 +4078,12 @@ mod tests {
             ),
             (
                 "/usr/lib/demo/libdemo.so.1.0|33188||0|-|root|4294967295\n",
+                "33188\n",
+                vec![],
+                "owner is not modelled",
+            ),
+            (
+                "/usr/lib/demo/libdemo.so.1.0|33188||0|-daemon|root|4294967295\n",
                 "33188\n",
                 vec![],
                 "owner is not modelled",

@@ -1994,9 +1994,12 @@ mod tests {
             assert!(backend.declare(&request).is_ok());
             // A marker escaping the staged sources refuses.
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
-            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            let outside = dir.with_extension("outside");
+            std::fs::write(&outside, "").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("repos/.pkgsummaries")).unwrap();
             let error = backend.declare(&request).unwrap_err();
             assert!(error.to_string().contains("pkgsummaries"), "{error}");
+            let _ = std::fs::remove_file(&outside);
         }
     }
 
@@ -3293,9 +3296,12 @@ mod tests {
         #[cfg(unix)]
         {
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
-            std::os::unix::fs::symlink("/etc/hostname", dir.join("repos/.pkgsummaries")).unwrap();
+            let outside = dir.with_extension("outside");
+            std::fs::write(&outside, "").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("repos/.pkgsummaries")).unwrap();
             let error = backend.declare(&request).unwrap_err();
             assert!(error.to_string().contains(".pkgsummaries"), "{error}");
+            let _ = std::fs::remove_file(&outside);
             std::fs::remove_file(dir.join("repos/.pkgsummaries")).unwrap();
         }
         std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();

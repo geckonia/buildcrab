@@ -1580,8 +1580,8 @@ fn judge_payload_value(source: &str, name: &str, value: &str) -> Result<String, 
 /// Judge one epoch-carrying macro value (`source_date_epoch`
 /// or the manual `_buildtime` override) from `source`
 /// against the declared epoch beside it in the build
-/// environment: a consistent numeric definition passes (the
-/// declared epoch pins in the staged macros), an
+/// environment: a consistent canonical decimal definition
+/// passes (the declared epoch pins in the staged macros), an
 /// inconsistent or non-numeric one refuses naming the
 /// macro and its source, since rpm would stamp or clamp to
 /// a different epoch than the environment declares.
@@ -1591,7 +1591,7 @@ fn judge_epoch_macro_value(
     value: &str,
     epoch: u64,
 ) -> Result<(), BackendError> {
-    if value.trim_ascii().parse::<u64>() == Ok(epoch) {
+    if value.trim_ascii() == epoch.to_string() {
         return Ok(());
     }
     Err(BackendError::Unsupported(format!(
@@ -4511,6 +4511,9 @@ stray prose
             // the declared epoch breaks the BUILDTIME stamp
             // and the clamp_to_buildtime equivalence.
             "%_buildtime 1700000000",
+            // Leading-zero epoch text is not canonical decimal:
+            // rpm base-0 parsing would read it as octal.
+            "%_buildtime 01765972800",
             "%undefine _buildtime",
         ] {
             let bad = epoch.clone().with_distro(
@@ -4555,6 +4558,7 @@ stray prose
             // build time under a reproducible claim.
             "%global use_source_date_epoch_as_buildtime 08\nName: demo\nVersion: 1\nRelease: 1\n",
             "%global _buildtime 1700000000\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global source_date_epoch 01765972800\nName: demo\nVersion: 1\nRelease: 1\n",
             "Name: demo\nVersion: 1\nRelease: 1\n%undefine _buildtime\n",
         ] {
             let (dir, request) = plan_fixture(spec);

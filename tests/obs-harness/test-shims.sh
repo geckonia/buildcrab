@@ -5414,8 +5414,9 @@ esac
 # .oci.tar.xz) or a vmx-compressed vhd/vhdfixed
 # (.xz/.bz2) publishes a modelled primary
 # (dualrun-compare.py KIWI_PRIMARY_SUFFIXES), so the
-# stock-shape check accepts it; unmodelled compression
-# or a generic tar.xz is not a primary and still fails.
+# stock-shape check accepts it; unmodelled compression,
+# a generic tar.xz, or a sidecar alone is not a primary
+# and still fails.
 for kiwi_primary in \
     buildcrab-hello.x86_64-1.0.docker.tar.xz \
     buildcrab-hello.x86_64-1.0.oci.tar.xz \
@@ -5435,8 +5436,11 @@ for kiwi_primary in \
 done
 for kiwi_nonprimary in \
     buildcrab-hello.x86_64-1.0.docker.tar.bz2 \
+    buildcrab-hello.x86_64-1.0.oci.tar.bz2 \
     buildcrab-hello.x86_64-1.0.tar.xz \
     buildcrab-hello.x86_64-1.0.vhd.gz \
+    buildcrab-hello.x86_64-1.0.vhdfixed.gz \
+    buildcrab-hello.x86_64-1.0.vhd.xz.sha256 \
     buildcrab-hello.x86_64-1.0.packages \
     ; do
     printf '_buildenv\n_statistics\n%s\n' "$kiwi_nonprimary" \

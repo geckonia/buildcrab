@@ -544,7 +544,10 @@ scriptlets, changelog, maintainer-script and
 `.INSTALL` modes and digests under the framed deb/arch
 meta encoding, flatpak ref and app metadata); payload
 paths, entry types, sizes, modes, per-file digests, link
-targets, and device numbers (mtimes and uids/gids dropped;
+targets, device numbers, and rpm hardlink grouping (the
+payload verifier appends the link count and canonical
+path to each --dump row, so hardlinks diff against
+identical copies; mtimes and uids/gids dropped;
 container members the evidence cannot encode refuse
 extraction instead of dropping silently); other artifact
 content by digest

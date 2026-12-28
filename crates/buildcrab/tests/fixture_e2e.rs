@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use buildcrab_backends::rpm::RpmConfig;
 use buildcrab_backends::{
     ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, KiwiBackend,
-    ProductComposeBackend, RpmBackend,
+    PreinstallImageBackend, ProductComposeBackend, RpmBackend,
 };
 use buildcrab_core::backend::{BackendError, PlanContext, RecipeBackend, Registry};
-use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
+use buildcrab_core::contract::{BuildRequest, DependencyRef, DistroConfig, RootLayout};
 
 struct Case {
     backend: &'static str,
@@ -22,6 +22,7 @@ struct Case {
     variant: Option<&'static str>,
     declared: Option<&'static str>,
     dependencies: Option<&'static [&'static str]>,
+    resolved: Option<&'static [&'static str]>,
     builder: &'static str,
 }
 
@@ -36,6 +37,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "rpmbuild",
     },
     Case {
@@ -48,6 +50,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "rpmbuild",
     },
     Case {
@@ -60,6 +63,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -72,6 +76,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -84,6 +89,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "makepkg",
     },
     Case {
@@ -96,6 +102,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: None,
         dependencies: None,
+        resolved: None,
         builder: "abuild",
     },
     Case {
@@ -108,6 +115,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
         dependencies: None,
+        resolved: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -120,6 +128,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "dpkg-buildpackage",
     },
     Case {
@@ -132,6 +141,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: None,
+        resolved: None,
         builder: "makepkg",
     },
     Case {
@@ -144,6 +154,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: None,
         dependencies: None,
+        resolved: None,
         builder: "abuild",
     },
     Case {
@@ -156,6 +167,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
         dependencies: None,
+        resolved: None,
         builder: "flatpak-builder",
     },
     Case {
@@ -168,6 +180,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
         dependencies: None,
+        resolved: None,
         builder: "podman",
     },
     Case {
@@ -180,6 +193,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3"),
         dependencies: None,
+        resolved: None,
         builder: "podman",
     },
     Case {
@@ -192,6 +206,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
         dependencies: None,
+        resolved: None,
         builder: "podman",
     },
     Case {
@@ -204,6 +219,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: Some(&["skelcd-buildcrab-e2e-hello"]),
+        resolved: None,
         builder: "product-composer",
     },
     Case {
@@ -216,6 +232,7 @@ const CASES: &[Case] = &[
         variant: None,
         declared: Some("buildcrab-e2e-hello"),
         dependencies: Some(&["buildcrab-e2e-missing"]),
+        resolved: None,
         builder: "product-composer",
     },
     Case {
@@ -228,6 +245,7 @@ const CASES: &[Case] = &[
         variant: Some("extra"),
         declared: Some("buildcrab-e2e-hello-extra"),
         dependencies: Some(&["skelcd-buildcrab-e2e-hello-extra"]),
+        resolved: None,
         builder: "product-composer",
     },
     Case {
@@ -246,6 +264,7 @@ const CASES: &[Case] = &[
             "filesystem",
             "bash",
         ]),
+        resolved: None,
         builder: "kiwi-ng",
     },
     Case {
@@ -264,6 +283,7 @@ const CASES: &[Case] = &[
             "filesystem",
             "buildcrab-e2e-missing",
         ]),
+        resolved: None,
         builder: "kiwi-ng",
     },
     Case {
@@ -285,7 +305,47 @@ const CASES: &[Case] = &[
             "vim",
             "grub2",
         ]),
+        resolved: None,
         builder: "kiwi-ng",
+    },
+    Case {
+        backend: "preinstallimage",
+        fixture: "preinstallimage/hello",
+        recipe: "_preinstallimage",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("preinstallimage.tar.zst"),
+        dependencies: Some(&["bash", "coreutils"]),
+        resolved: Some(&["bash", "coreutils"]),
+        builder: "sh",
+    },
+    Case {
+        backend: "preinstallimage",
+        fixture: "preinstallimage/broken",
+        recipe: "_preinstallimage",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("preinstallimage.tar.zst"),
+        dependencies: Some(&["buildcrab-e2e-missing"]),
+        resolved: Some(&["buildcrab-e2e-missing"]),
+        builder: "sh",
+    },
+    Case {
+        backend: "preinstallimage",
+        fixture: "preinstallimage/extra",
+        recipe: "_preinstallimage",
+        arch: "x86_64",
+        distro: "openSUSE:Factory",
+        distro_release: None,
+        variant: None,
+        declared: Some("preinstallimage.tar.zst"),
+        dependencies: Some(&["bash", "coreutils", "vim"]),
+        resolved: Some(&["bash", "coreutils", "vim"]),
+        builder: "sh",
     },
 ];
 
@@ -301,6 +361,7 @@ fn registry() -> Registry {
         Box::new(DockerBackend::new()),
         Box::new(ProductComposeBackend::new()),
         Box::new(KiwiBackend::new()),
+        Box::new(PreinstallImageBackend::new()),
     ] {
         registry.register(backend).expect("register");
     }
@@ -388,6 +449,32 @@ fn fixture_cases_detect_declare_and_plan() {
                 Some(variant) => request.with_variant(variant).expect("variant"),
                 None => request,
             };
+            // The preinstallimage plan writes
+            // preinstallimage.info from the solver-recorded
+            // header digests and refuses an empty resolved
+            // closure, so its cases carry a synthetic
+            // resolved closure over the declared names with
+            // dummy digests. This is fixture proof only: no
+            // pool is consulted, and the broken case naming
+            // a package no pool carries still fails against
+            // a real pool.
+            let request = match case.resolved {
+                Some(resolved) => request.with_dependencies(
+                    resolved
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| {
+                            DependencyRef::new(*name)
+                                .expect("resolved name")
+                                .with_location(format!("deps/{name}.rpm"))
+                                .expect("resolved location")
+                                .with_hdrmd5(format!("{:032x}", index + 1))
+                                .expect("resolved hdrmd5")
+                        })
+                        .collect(),
+                ),
+                None => request,
+            };
             let registry = registry();
             let detected = registry.detect(&recipe).expect("detect").expect("claimed");
             assert_eq!(detected.id(), case.backend);
@@ -435,9 +522,38 @@ fn fixture_cases_detect_declare_and_plan() {
                     .map(|s| s.command.program())
                     .collect::<Vec<_>>()
             );
+            if case.backend == "preinstallimage" {
+                // The builder assertion above only pins the
+                // shell the tar/info/compress steps run
+                // under; the step ids pin the plan shape
+                // itself, so a dropped or reordered step
+                // cannot pass on the shell alone.
+                let step_ids: Vec<&str> = plan
+                    .build_steps()
+                    .iter()
+                    .map(|step| step.id.as_str())
+                    .collect();
+                assert_eq!(
+                    step_ids,
+                    [
+                        "preinstallimage-tar",
+                        "preinstallimage-info",
+                        "preinstallimage-compress"
+                    ],
+                    "{} {version}",
+                    case.fixture
+                );
+            }
             let _ = fs::remove_dir_all(&dir);
         }
     }
+}
+
+#[test]
+fn preinstallimage_claimed_is_empty() {
+    // Fixture coverage is not a claim: no dual-run corpus
+    // leg has claimed a preinstallimage entry.
+    assert!(PreinstallImageBackend::new().claimed().is_empty());
 }
 
 #[test]

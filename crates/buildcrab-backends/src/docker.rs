@@ -215,9 +215,7 @@
 //! name: the `obs_pkg_mgr` shapes creating it refuse
 //! above. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
-//! request variant at init. No entry is claimed: every
-//! docker target refuses at the claimed-entry check
-//! (#153).
+//! request variant at init.
 //!
 //! The recipe scan is bounded to instruction keywords at
 //! line start: parser directives, line continuations,

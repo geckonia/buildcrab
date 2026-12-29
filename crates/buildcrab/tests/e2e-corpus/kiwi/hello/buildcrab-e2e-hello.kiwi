@@ -18,6 +18,14 @@
   </packages>
   <packages type="image">
     <package name="bash"/>
+    <package name="buildcrab-e2e-dep"/>
     <package name="filesystem"/>
+    <package name="kernel-default"/>
+    <package name="shim"/>
+    <package name="grub2-x86_64-efi" arch="x86_64"/>
+    <package name="grub2-i386-pc" arch="x86_64"/>
+    <package name="grub2-arm64-efi" arch="aarch64"/>
+    <package name="dracut-kiwi-oem-repart"/>
+    <package name="dracut"/>
   </packages>
 </image>

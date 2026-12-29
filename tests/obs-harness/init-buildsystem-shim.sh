@@ -52,4 +52,20 @@ for pair in "fd /proc/self/fd" "stdin fd/0" "stdout fd/1" "stderr fd/2"; do
         exit 1
     fi
 done
+# Kiwi oem: partx adds partitions kernel-side, but the
+# chroot /dev only carries the loop0..3 binds; the
+# partition nodes kiwi then opens do not appear there.
+# Mount devtmpfs over the build root /dev so the kernel
+# creates them with real major/minor (pre-creating them
+# would guess dynamically allocated blkext minors and
+# can alias host devices), then restore the fd links
+# the mount hid. A rootless worker cannot mount and
+# kiwi oem stays refused by the missing node, never
+# silently; the fd links are restored either way.
+if [ "${FIXTURE_BACKEND:-}" = kiwi ] && mount -t devtmpfs -o mode=755,nosuid,noexec devtmpfs "$BUILD_ROOT/dev" 2>/dev/null; then
+    ln -sfn /proc/self/fd "$BUILD_ROOT/dev/fd" || exit 1
+    ln -sfn fd/0 "$BUILD_ROOT/dev/stdin" || exit 1
+    ln -sfn fd/1 "$BUILD_ROOT/dev/stdout" || exit 1
+    ln -sfn fd/2 "$BUILD_ROOT/dev/stderr" || exit 1
+fi
 exit 0

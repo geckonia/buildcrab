@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn run_unclaimed_build_refuses_with_verdict() {
+    fn run_unclaimed_build_attempts_execution_with_verdict() {
         let dir = tempfile::tempdir().unwrap();
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();
@@ -303,7 +303,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
         assert_eq!(value["outcome"], "failure");
-        assert_eq!(value["error_kind"], "unsupported");
+        assert_eq!(value["error_kind"], "recipe");
         assert!(
             value["unchanged"]
                 .as_bool()

@@ -152,9 +152,7 @@
 //! a non-scheduler qualified architecture, and a
 //! malformed qualifier refuse instead of silently
 //! resolving a different set than the one built. Set
-//! cycles refuse instead of truncating. No entry is
-//! claimed and every productcompose target refuses at
-//! the claimed-entry check (#155).
+//! cycles refuse instead of truncating.
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on

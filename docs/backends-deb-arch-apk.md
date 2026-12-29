@@ -3,8 +3,8 @@
 Contract for the deb, Arch, and apk backends in
 `crates/buildcrab-backends/`. Declaration and build plans are
 implemented and registered with the engine orchestrator. The
-claimed entries are the README status line (canonical, not
-restated here); an entry not claimed there refuses at init.
+parity records are reported in engine info; modelled
+semantics execute on every tuple.
 
 One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
@@ -14,8 +14,7 @@ artifact return. Deb, Arch, and apk also advertise
 provider-owns-root, where the distro's clean-room wrapper
 owns root preparation and dependency installation instead
 (see Official clean-room wrappers); no provider entry is
-claimed, so a provider request refuses at init as
-unclaimed. Rpm is engine-root only.
+claimed. Rpm is engine-root only.
 No shell recipe is evaluated; the Arch parses are the
 literal declaration and the release stamp
 below, judged by a dedicated bash parser and never
@@ -604,9 +603,7 @@ resolved dependency with no location or a location outside
 the root layout, materialized inputs, a declared URL input,
 sccache, and a root preparation other than init. No provider
 entry is claimed for any backend; the claimed entries stay
-engine-root (apk declaration-less), so provider requests
-refuse at init as unclaimed; the wrapper plans are not
-claimed.
+engine-root (apk declaration-less).
 
 - deb: `sbuild --chroot-mode=unshare` with `--dist` mapped
   from the request distro (a codename/suite id, `debian`

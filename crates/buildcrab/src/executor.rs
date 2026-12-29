@@ -1526,12 +1526,23 @@ impl StepExecutor for RootExecutor {
                 || step.login_shell
                 || step.nested_userns
                 || step.sys_chroot
-                || step.normalize_tar_xattrs.is_some())
+                || step.normalize_tar_xattrs.is_some()
+                || step.devtmpfs)
         {
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: host step {:?} declares a root-bound mechanism \
                  (install phase, login shell, nested user namespace, sys-chroot, \
-                 or tar xattr ordering), which has no host meaning; refusing",
+                 tar xattr ordering, or devtmpfs), which has no host meaning; refusing",
+                step.id
+            )));
+        }
+        // Devtmpfs mounts into the chroot /dev; a step
+        // shape that never chroots (install phase, host)
+        // refuses instead of dropping the declaration.
+        if step.devtmpfs && (step.phase.is_some() || step.run_as != RunAs::Root) {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares devtmpfs outside a root \
+                 chroot step; refusing instead of running without it",
                 step.id
             )));
         }
@@ -1739,7 +1750,11 @@ impl StepExecutor for RootExecutor {
                 }
                 if chroot {
                     command
-                        .arg("--chroot")
+                        .arg(if step.devtmpfs {
+                            "--chroot-devtmpfs"
+                        } else {
+                            "--chroot"
+                        })
                         .arg(&self.root)
                         .arg(step.effective_workdir().as_str());
                 } else if mount_root {
@@ -2007,17 +2022,20 @@ fn exec_helper(args: &[OsString]) -> i32 {
         } else {
             (None, rest)
         };
-    let (chroot, rest) =
-        if rest.first().map(OsString::as_os_str) == Some(std::ffi::OsStr::new("--chroot")) {
-            let (Some(root), Some(workdir), Some(rest)) = (rest.get(1), rest.get(2), rest.get(3..))
-            else {
-                eprintln!("unsupported: malformed {EXEC_AS_TOKEN} chroot");
-                return 125;
-            };
-            (Some((root.clone(), workdir.clone())), rest)
-        } else {
-            (None, rest)
+    let chroot_token = rest.first().map(OsString::as_os_str);
+    let (chroot, rest) = if chroot_token == Some(std::ffi::OsStr::new("--chroot"))
+        || chroot_token == Some(std::ffi::OsStr::new("--chroot-devtmpfs"))
+    {
+        let devtmpfs = chroot_token == Some(std::ffi::OsStr::new("--chroot-devtmpfs"));
+        let (Some(root), Some(workdir), Some(rest)) = (rest.get(1), rest.get(2), rest.get(3..))
+        else {
+            eprintln!("unsupported: malformed {EXEC_AS_TOKEN} chroot");
+            return 125;
         };
+        (Some((root.clone(), workdir.clone(), devtmpfs)), rest)
+    } else {
+        (None, rest)
+    };
     let (Some(separator), Some(program)) = (rest.first(), rest.get(1)) else {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
@@ -2040,18 +2058,18 @@ fn exec_helper(args: &[OsString]) -> i32 {
         // Install-step shape: proc/sys/dev mounted into the root
         // in this private namespace, no chroot -- the package
         // tool chroots its own scriptlets.
-        if let Err(message) = mount_root_proc(&PathBuf::from(root)) {
+        if let Err(message) = mount_root_proc(&PathBuf::from(root), false) {
             let _ = writeln!(report, "unsupported\t{message}");
             return 125;
         }
     }
-    if let Some((root, workdir)) = &chroot {
+    if let Some((root, workdir, devtmpfs)) = &chroot {
         // A real procfs on the root's /proc, in a private mount
         // namespace that dies with this helper: brp scripts and
         // find-debuginfo use process substitution, which needs
         // /dev/fd -> /proc/self/fd to resolve to live
         // descriptors. A plain directory cannot provide that.
-        if let Err(message) = mount_root_proc(&PathBuf::from(root)) {
+        if let Err(message) = mount_root_proc(&PathBuf::from(root), *devtmpfs) {
             let _ = writeln!(report, "unsupported\t{message}");
             return 125;
         }
@@ -2139,7 +2157,7 @@ fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
 /// instead of running it against plain files with wrong
 /// device semantics.
 #[cfg(target_os = "linux")]
-fn mount_root_proc(root: &Path) -> Result<(), String> {
+fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt;
 
     use nix::mount::{MsFlags, mount};
@@ -2227,6 +2245,43 @@ fn mount_root_proc(root: &Path) -> Result<(), String> {
             sys.display()
         )
     })?;
+    if devtmpfs {
+        // Kernel-created nodes with real major/minor:
+        // pre-creating partition nodes would guess the
+        // dynamically allocated blkext minors and can
+        // alias unrelated host devices. The mount is
+        // private to this step namespace.
+        let dev = root.join("dev");
+        mount(
+            Some("devtmpfs"),
+            &dev,
+            Some("devtmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+            Some("mode=755"),
+        )
+        .map_err(|error| {
+            format!(
+                "unsupported: mounting devtmpfs on {} denied: {error}; \
+                 refusing instead of guessed device nodes",
+                dev.display()
+            )
+        })?;
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "fd/0"),
+            ("stdout", "fd/1"),
+            ("stderr", "fd/2"),
+        ] {
+            let link = dev.join(name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).map_err(|error| {
+                format!(
+                    "unsupported: linking {} denied: {error}; refusing",
+                    link.display()
+                )
+            })?;
+        }
+    }
     for name in DEV_NODES {
         let source = PathBuf::from("/dev").join(name);
         let target = root.join("dev").join(name);

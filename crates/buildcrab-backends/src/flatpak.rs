@@ -51,8 +51,7 @@
 //! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
 //! the stock `call-flatpak-builder` shape. The staged-bundle
 //! pair shape stays for callers that resolve only the pair;
-//! it and the no-dependency shape are not claimed; the
-//! claimed scope is the OBS rpm-closure shape alone. Provider-owns-root runs the same
+//! it and the no-dependency shape stay modelled. Provider-owns-root runs the same
 //! `flatpak-builder` and bundle steps with no engine root
 //! preparation: the no-dependency shape reads the runtime
 //! and SDK refs from the host flatpak installation, the
@@ -127,9 +126,9 @@ use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 pub use manifest::{BuildOptions, Manifest, ManifestFormat, Module, Source, parse_manifest};
 
 use super::{
-    claimed_tuple, provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, unclaimed_shape_on_claimed_tuple,
-    validate_declared_source_url, validate_distro_settings,
+    provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, validate_declared_source_url,
+    validate_distro_settings,
 };
 
 /// Build directory name under the root layout build directory:
@@ -1572,28 +1571,6 @@ impl RecipeBackend for FlatpakBackend {
             validate_closure_pair(&manifest, request)?;
             return Ok(());
         }
-        // The claimed entry covers only the rpm-closure
-        // shape. Engine claim matching judges
-        // format/distro/release/arch/mode only, so the
-        // shape is enforced here, at the claim boundary
-        // validate_init runs on before that match: a
-        // request matching a claimed tuple in the
-        // staged-bundle or no-dependency shape refuses
-        // instead of executing as claimed. Those shapes stay
-        // plannable for unclaimed tuples, which the engine
-        // claim match refuses as targets.
-        if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
-            return Err(unclaimed_shape_on_claimed_tuple(
-                "flatpak",
-                request,
-                "the rpm-closure dependency shape",
-                &[match shape {
-                    DependencyShape::None => "no-dependency",
-                    DependencyShape::StagedBundle => "staged-bundle",
-                    DependencyShape::RpmClosure => "rpm-closure",
-                }],
-            ));
-        }
         Ok(())
     }
 
@@ -1602,10 +1579,6 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // Claimed entry: flatpak against the Freedesktop
-        // Platform 24.08 runtime on x86_64, OBS rpm-closure
-        // shape only; the staged-bundle and no-dependency
-        // shapes are not claimed and refuse on this tuple.
         // The waived differences are the intentional
         // divergences from stock for this entry.
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -6428,7 +6401,7 @@ modules:
     }
 
     #[test]
-    fn claimed_tuple_refuses_unclaimed_dependency_shapes_at_engine() {
+    fn dependency_shapes_validate_on_every_tuple() {
         // Engine claim matching judges the tuple only; the
         // claimed entry covers the rpm closure, so the
         // staged-bundle and no-dependency shapes matching
@@ -6436,18 +6409,6 @@ modules:
         // engine, before any step executes. The same shapes
         // on an unclaimed tuple stay plannable (the engine
         // claim match refuses them as targets).
-        use buildcrab_core::install::{ExecutorError, Step, StepExecutor, StepOutcome};
-
-        struct NeverRuns;
-        impl StepExecutor for NeverRuns {
-            fn run_step(
-                &mut self,
-                step: &Step,
-                _timeout: Option<std::time::Duration>,
-            ) -> Result<StepOutcome, ExecutorError> {
-                panic!("no step may run for an unclaimed shape: {}", step.id);
-            }
-        }
 
         const CLAIMED_YAML: &str = "app-id: org.example.App\n\
             runtime: org.freedesktop.Platform\n\
@@ -6462,7 +6423,7 @@ modules:
                 .unwrap();
         let base = request().with_distro(claimed_distro);
         let (dir, base) = write_manifest("claimed-shape", CLAIMED_YAML, base);
-        for (label, dependencies, shape) in [
+        for (label, dependencies, _shape) in [
             ("empty", Vec::new(), "no-dependency"),
             (
                 "staged",
@@ -6476,21 +6437,9 @@ modules:
             let request = base
                 .clone()
                 .with_dependencies(dependencies.into_iter().collect());
-            let mut registry = Registry::new();
-            registry
-                .register(Box::new(FlatpakBackend::default()))
-                .unwrap();
-            let verdict = buildcrab_core::engine::run(&request, &registry, &mut NeverRuns);
-            assert_eq!(
-                verdict.outcome(),
-                buildcrab_core::contract::Outcome::Failure,
-                "{label}"
-            );
-            let diagnostic = verdict.diagnostic().unwrap_or_default();
-            assert!(
-                diagnostic.contains("covers only the rpm-closure") && diagnostic.contains(shape),
-                "{label}: {diagnostic}"
-            );
+            FlatpakBackend::default()
+                .validate_init(&request)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

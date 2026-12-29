@@ -62,9 +62,7 @@
 //! silently publishing the other name. The claim
 //! scope is that zstd shape only: the gzip name is
 //! not claimed and never waived as a difference.
-//! Modelling the shape is not a claim: no entry is
-//! claimed and every preinstallimage target refuses
-//! at the claimed-entry check (#154).
+
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on

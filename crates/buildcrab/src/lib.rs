@@ -270,6 +270,10 @@ pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
         &[("org.freedesktop.Platform", Some("24.08"), &["x86_64"])],
     ),
     (
+        "kiwi",
+        &[("openSUSE:Factory", None, &["x86_64", "aarch64"])],
+    ),
+    (
         "rpm",
         &[
             ("openSUSE:Factory", None, &["x86_64"]),

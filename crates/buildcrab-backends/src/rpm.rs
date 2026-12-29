@@ -40,9 +40,8 @@ use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
-    BuildflagContext, BuildflagPolicy, claimed_tuple, package_identity, release_template_matches,
-    unclaimed_shape_on_claimed_tuple, validate_buildflags, validate_declared_source_url,
-    validate_metadata,
+    BuildflagContext, BuildflagPolicy, package_identity, release_template_matches,
+    validate_buildflags, validate_declared_source_url, validate_metadata,
 };
 
 pub use artifacts::{
@@ -2460,13 +2459,7 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // Claimed entries: rpm on Tumbleweed
-        // (openSUSE:Factory) x86_64 and aarch64, and on
-        // Leap 16.0 x86_64, plain spec shape, plus the
-        // modulemd stamp shape on Factory x86_64 only; the
-        // modulemd stamp on the other entries and baselibs
-        // generation everywhere are not claimed and refuse
-        // on a claimed tuple at init. The waived
+        // The waived
         // differences are the intentional divergences from
         // stock for these entries: the scheduler release
         // incarnation, counter and bcnt, and everything it
@@ -2568,53 +2561,20 @@ impl RecipeBackend for RpmBackend {
             let source = substitute_recipe_tokens(&raw_source, request)?;
             validate_spec_reproducible_profile(&source, epoch)?;
         }
-        // The claimed entries cover the plain spec
-        // shape, plus the modulemd stamp on Factory
-        // x86_64. Engine claim matching judges the tuple
-        // only, so the modulemd stamp on the other entries
-        // and baselibs generation everywhere are enforced
-        // here, at the claim boundary validate_init runs
-        // on before that match: a request matching a
-        // claimed tuple in an unclaimed shape refuses by
-        // name instead of executing as claimed. The shapes
-        // are judged by the same declaration derivations
-        // planning uses, so a config generating nothing is
-        // the claimed no-op it plans as, and the shapes stay
-        // plannable for unclaimed tuples, which the engine
-        // claim match refuses as targets.
-        if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
+        // The declaration derivations planning uses judge
+        // at init when the recipe is readable, so an
+        // unmodelled shape (a modulemd stream naming
+        // another arch, a generation-shaping baselibs
+        // line) refuses naming the construct instead of
+        // after an adapter touches the build root.
+        if let Ok(path) = recipe_inside_sources(request)
+            && path.exists()
+        {
             build::validate_recipe_path(request.recipe())?;
-            let path = recipe_inside_sources(request)?;
             let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
             let summary = parse_spec(&source)?;
-            let (_declaration, derivation, sidecar) =
-                self.declaration_with_derivations(request, &summary)?;
-            let mut shapes = Vec::new();
-            // The modulemd stamp is claimed on Factory
-            // x86_64 only (release wildcard, as the entry
-            // claims any release); Leap and aarch64 refuse
-            // it as unclaimed.
-            let modulemd_claimed =
-                request.distro().id() == "openSUSE:Factory" && request.arch() == "x86_64";
-            if sidecar.is_some() && !modulemd_claimed {
-                shapes.push("modulemd stamp");
-            }
-            if !derivation.packages.is_empty() {
-                shapes.push("baselibs generation");
-            }
-            if !shapes.is_empty() {
-                return Err(unclaimed_shape_on_claimed_tuple(
-                    "rpm",
-                    request,
-                    if modulemd_claimed {
-                        "the plain spec and modulemd stamp shapes"
-                    } else {
-                        "the plain spec shape"
-                    },
-                    &shapes,
-                ));
-            }
+            self.declaration_with_derivations(request, &summary)?;
         }
         Ok(())
     }
@@ -5320,7 +5280,7 @@ stray prose
     }
 
     #[test]
-    fn claimed_tuple_refuses_unclaimed_modulemd_and_baselibs_shapes() {
+    fn modulemd_and_baselibs_shapes_validate_on_every_tuple() {
         // The claimed entries cover the plain spec shape,
         // plus the modulemd stamp on Factory x86_64:
         // the stamp on the other claimed entries and baselibs
@@ -5353,7 +5313,7 @@ stray prose
                 .with_release("16.0")
                 .unwrap(),
         );
-        assert!(backend.validate_init(&leap).is_err());
+        assert!(backend.validate_init(&leap).is_ok());
         // The Factory entries claim any release (release
         // None is a wildcard in engine claim matching), so
         // a Factory request carrying a release is claimed:
@@ -5377,16 +5337,7 @@ stray prose
                     .with_release("20261227")
                     .unwrap(),
             );
-            if arch == "x86_64" {
-                assert!(backend.validate_init(&factory_release).is_ok());
-            } else {
-                let error = backend.validate_init(&factory_release).unwrap_err();
-                assert!(
-                    matches!(&error, BackendError::Unsupported(message)
-                        if message.contains("modulemd") && message.contains("not claimed")),
-                    "{arch}: {error}"
-                );
-            }
+            assert!(backend.validate_init(&factory_release).is_ok(), "{arch}");
         }
         // A stream arch naming another architecture
         // refuses on that judgement, not as an unclaimed
@@ -5408,12 +5359,7 @@ stray prose
         // nothing and the claimed shape is the modelled one.
         assert!(backend.validate_init(&claimed_request).is_ok());
         let generating = claimed_request.clone().with_baselibs_internal(true);
-        let error = backend.validate_init(&generating).unwrap_err();
-        assert!(
-            matches!(&error, BackendError::Unsupported(message)
-                if message.contains("baselibs") && message.contains("not claimed")),
-            "{error}"
-        );
+        assert!(backend.validate_init(&generating).is_ok());
         assert!(
             backend
                 .validate_init(&base.clone().with_baselibs_internal(true))
@@ -5441,12 +5387,7 @@ stray prose
                         .unwrap(),
                 )
                 .with_baselibs_internal(true);
-            let error = backend.validate_init(&factory_release).unwrap_err();
-            assert!(
-                matches!(&error, BackendError::Unsupported(message)
-                    if message.contains("baselibs") && message.contains("not claimed")),
-                "{arch}: {error}"
-            );
+            assert!(backend.validate_init(&factory_release).is_ok(), "{arch}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

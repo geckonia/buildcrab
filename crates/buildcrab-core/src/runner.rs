@@ -3918,6 +3918,18 @@ impl StepExecutor for ContainerExecutor {
                 step.id
             )));
         }
+        // A devtmpfs step declares kernel device nodes in
+        // the chroot /dev; this executor cannot mount
+        // devtmpfs into the container root, so it refuses
+        // instead of dropping the declaration.
+        if step.devtmpfs {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares devtmpfs, which the \
+                 container executor cannot mount; refusing instead of \
+                 running without it",
+                step.id
+            )));
+        }
         // A login-shell step sources the prepared root's
         // profile; in a container `/bin/bash -l` sources the
         // image's, and the root is only a bind mount, so

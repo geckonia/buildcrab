@@ -5009,8 +5009,8 @@ FORMAT_CASES = {
     ),
 }
 FORMAT_PAYLOAD = (
-    "/usr/share/buildcrab-hello d 0 0755 -\n"
-    "/usr/share/buildcrab-hello/hello.txt f 24 0644 "
+    "/usr/share/buildcrab-hello d 0 0755 0 0 -\n"
+    "/usr/share/buildcrab-hello/hello.txt f 24 0644 0 0 "
     + "a" * 64
     + "\n"
 )
@@ -5246,8 +5246,8 @@ def write_real_deb_snapshot(root, package, version, arch,
         f"Architecture: {arch}\nInstalled-Size: 9\n"
         "Description: corpus\n"))
     (evidence / f"{binary}.payload").write_text(
-        f"/usr/share/doc/{package} d 0 0755 -\n"
-        f"/usr/share/doc/{package}/README f 24 0644 "
+        f"/usr/share/doc/{package} d 0 0755 0 0 -\n"
+        f"/usr/share/doc/{package}/README f 24 0644 0 0 "
         + "a" * 64 + "\n")
     return snap
 
@@ -7543,31 +7543,33 @@ try:
             ), (fmt, meta, diffs)
     bad_payloads = [
         "",                                            # empty payload
-        "/../../etc/passwd f 0 0644 " + "a" * 64 + "\n",
-        "//etc/shadow f 0 0000 " + "a" * 64 + "\n",
+        "/../../etc/passwd f 0 0644 0 0 " + "a" * 64 + "\n",
+        "//etc/shadow f 0 0000 0 0 " + "a" * 64 + "\n",
         "/./x d 0 7777777 -\n",                       # dot + huge mode
-        "/x f 99999999999999999999 0644 -\n",         # 20-digit, no digest
-        "/x f 3 0644 -\n",                            # file without digest
-        "/x d 0 0755 " + "a" * 64 + "\n",             # dir with digest
-        "/x d 5 0755 -\n",                            # dir with size
-        "/x l 0 0777 -\n",                            # symlink no target
-        "/x h 0 0644 -\n",                            # hardlink no target
-        "/x c 0 0666 -\n",                            # device no rdev
-        "/x c 0 0666 - 1\n",                          # rdev not major,minor
-        "/x q 0 0644 -\n",                            # unknown type
-        "/x f 03 0644 " + "a" * 64 + "\n",            # leading-zero size
+        "/x f 99999999999999999999 0644 0 0 -\n",         # 20-digit, no digest
+        "/x f 3 0644 0 0 -\n",                            # file without digest
+        "/x d 0 0755 0 0 " + "a" * 64 + "\n",             # dir with digest
+        "/x d 5 0755 0 0 -\n",                            # dir with size
+        "/x l 0 0777 0 0 -\n",                            # symlink no target
+        "/x h 0 0644 0 0 -\n",                            # hardlink no target
+        "/x c 0 0666 0 0 -\n",                            # device no rdev
+        "/x c 0 0666 0 0 - 1\n",                          # rdev not major,minor
+        "/x q 0 0644 0 0 -\n",                            # unknown type
+        "/x f 03 0644 0 0 " + "a" * 64 + "\n",            # leading-zero size
+        "/x f 3 0644 0399 0 " + "a" * 64 + "\n",          # leading-zero uid
+        "/x f 3 0644 0 4294967296 " + "a" * 64 + "\n",    # gid past u32
         "/x f 3 644 " + "a" * 64 + "\n",              # mode not four digits
-        "/a%2fb f 3 0644 " + "a" * 64 + "\n",         # lowercase escape
-        "/%41 f 3 0644 " + "a" * 64 + "\n",           # unnecessary escape
+        "/a%2fb f 3 0644 0 0 " + "a" * 64 + "\n",         # lowercase escape
+        "/%41 f 3 0644 0 0 " + "a" * 64 + "\n",           # unnecessary escape
         "/x f " + "9" * 5000 + " 0644 " + "a" * 64 + "\n",  # huge size
-        "/x f 3 0644 " + "a" * 64 + " extra\n",       # file with target
-        "/b f 3 0644 " + "a" * 64 + "\n"
-        "/a f 3 0644 " + "a" * 64 + "\n",             # unsorted
-        "/x f 3 0644 " + "a" * 64 + "\n"
-        "/x f 3 0644 " + "a" * 64 + "\n",             # duplicate path
+        "/x f 3 0644 0 0 " + "a" * 64 + " extra\n",       # file with target
+        "/b f 3 0644 0 0 " + "a" * 64 + "\n"
+        "/a f 3 0644 0 0 " + "a" * 64 + "\n",             # unsorted
+        "/x f 3 0644 0 0 " + "a" * 64 + "\n"
+        "/x f 3 0644 0 0 " + "a" * 64 + "\n",             # duplicate path
         "/x 3 0644 " + "a" * 64 + "\n",               # old untyped shape
-        "/ f 3 0644 " + "a" * 64 + "\n",              # root not a directory
-        "/ l 0 0777 - /target\n",                     # root symlink
+        "/ f 3 0644 0 0 " + "a" * 64 + "\n",              # root not a directory
+        "/ l 0 0777 0 0 - /target\n",                     # root symlink
     ]
     for fmt in FORMAT_CASES:
         for index, payload in enumerate(bad_payloads):
@@ -7585,13 +7587,20 @@ try:
                 or "payload rows are not sorted" in d
                 for d in diffs
             ), (fmt, payload, diffs)
-    # Type, rdev, and link-kind differences diff between arms.
+    # Type, rdev, link-kind, and ownership differences diff
+    # between arms: payload uid/gid is package content, not
+    # build state, so a build-user-owned payload beside a
+    # root-owned one is a difference, never a waiver.
     for index, (stock_payload, engine_payload) in enumerate((
-        ("/x d 0 0755 -\n", "/x p 0 0755 -\n"),
-        ("/x c 0 0666 - 1,3\n", "/x c 0 0666 - 1,5\n"),
-        ("/x l 0 0777 - /target\n", "/x h 0 0777 - /target\n"),
-        ("/x%20y f 3 0644 " + "a" * 64 + "\n",
-         "/z%20y f 3 0644 " + "a" * 64 + "\n"),
+        ("/x d 0 0755 0 0 -\n", "/x p 0 0755 0 0 -\n"),
+        ("/x f 3 0644 0 0 " + "a" * 64 + "\n",
+         "/x f 3 0644 399 0 " + "a" * 64 + "\n"),
+        ("/x f 3 0644 0 0 " + "a" * 64 + "\n",
+         "/x f 3 0644 0 399 " + "a" * 64 + "\n"),
+        ("/x c 0 0666 0 0 - 1,3\n", "/x c 0 0666 0 0 - 1,5\n"),
+        ("/x l 0 0777 0 0 - /target\n", "/x h 0 0777 0 0 - /target\n"),
+        ("/x%20y f 3 0644 0 0 " + "a" * 64 + "\n",
+         "/z%20y f 3 0644 0 0 " + "a" * 64 + "\n"),
     )):
         stock = write_format_snapshot(
             tmp / f"type-stock{index}", "deb", payload=stock_payload
@@ -10295,9 +10304,9 @@ try:
         deb_path.write_bytes(deb_bytes(changelog_gz, md5sums))
         payload_rows = [
             "/usr/share/doc/foo/changelog.Debian.gz f "
-            f"{len(changelog_gz)} 0644 "
+            f"{len(changelog_gz)} 0644 0 0 "
             f"{hashlib.sha256(changelog_gz).hexdigest()}",
-            "/usr/share/doc/foo/hello.txt f 6 0644 "
+            "/usr/share/doc/foo/hello.txt f 6 0644 0 0 "
             f"{hashlib.sha256(b'hello' + bytes([10])).hexdigest()}",
         ]
         meta_text = frame_deb(
@@ -10350,7 +10359,7 @@ try:
     bad_deb.write_bytes(deb_bytes(bad_gz, bad_md5sums))
     bad_rows = [
         "/usr/share/doc/foo/changelog.Debian.gz f "
-        f"{len(bad_gz)} 0644 {hashlib.sha256(bad_gz).hexdigest()}",
+        f"{len(bad_gz)} 0644 0 0 {hashlib.sha256(bad_gz).hexdigest()}",
     ]
     _rows, problems = compare_mod.normalized_deb_payload_rows(
         bad_rows, bad_deb, bad_deb.name, "6.2", "foo")

@@ -15,9 +15,10 @@ dualrun-compare.py applies to the snapshot layout:
     .pkg.tar.xz      mode/digest line for .INSTALL when
     .pkg.tar.gz      present and a mode/digest line per
                      .MTREE/.BUILDINFO member over its
-                     normalized content (mtree mtimes and
-                     uid/gid dropped, the .PKGINFO/.BUILDINFO
-                     rows whose digests carry build-specific
+                     normalized content (mtree mtimes
+                     dropped, uid/gid in payload rows,
+                     the .PKGINFO/.BUILDINFO rows whose
+                     digests carry build-specific
                      lines dropped; buildinfo build date,
                      directories, packager, and installed
                      list dropped, pkgver incarnation
@@ -75,20 +76,21 @@ the ref line plus the strict-UTF-8 app metadata; the
 metadata file's mode and digest ride its payload row.
 
 Payload rows are the common shape the comparator validates:
-`path type size mode digest [target]`, path absolute and
-normalized, type one of f (file), d (directory), l
-(symlink), h (hardlink), p (fifo), c (char device), b
-(block device), s (socket), size ASCII decimal, mode four
-octal digits, digest sha256 hex for files and `-` for
-entries with no content. The target field carries the
-symlink/hardlink target, or `major,minor` for devices, so
-entry type and device numbers diff like content does.
-Path and target are percent-encoded UTF-8 (every byte
-outside printable ASCII, plus `%` itself), so a path with
-spaces encodes unambiguously instead of truncating or
-splitting the row. Rows are sorted by path. Uids/gids and
-mtimes never reach the rows: they name the build user and
-clock, not the package.
+`path type size mode uid gid digest [target]`, path
+absolute and normalized, type one of f (file), d
+(directory), l (symlink), h (hardlink), p (fifo), c (char
+device), b (block device), s (socket), size ASCII decimal,
+mode four octal digits, uid/gid ASCII decimal, digest
+sha256 hex for files and `-` for entries with no content.
+The target field carries the symlink/hardlink target, or
+`major,minor` for devices, so entry type and device
+numbers diff like content does. Path and target are
+percent-encoded UTF-8 (every byte outside printable
+ASCII, plus `%` itself), so a path with spaces encodes
+unambiguously instead of truncating or splitting the row.
+Rows are sorted by path. Ownership is package content and
+compares exact, as rpm payload owner/group does; only
+mtimes never reach the rows, naming the build clock.
 
 Every failure is a named error and a nonzero exit with no
 partial evidence written: a malformed binary, an unsupported
@@ -570,10 +572,11 @@ def open_tar(name, data, member_keywords=None):
     )
 
 
-def payload_row(path, entry_type, size, mode, digest, target=None):
+def payload_row(path, entry_type, size, mode, uid, gid,
+                digest, target=None):
     row = (
         f"{encode_field(path)} {entry_type} {size} "
-        f"{mode & 0o7777:04o} {digest}"
+        f"{mode & 0o7777:04o} {uid} {gid} {digest}"
     )
     if target is not None:
         row += f" {encode_field(target)}"
@@ -605,6 +608,12 @@ def payload_rows(members, context):
             raise ExtractError(
                 f"{context} root entry is not a directory: {name!r}"
             )
+        if not (0 <= info.uid <= 2**32 - 1
+                and 0 <= info.gid <= 2**32 - 1):
+            raise ExtractError(
+                f"{context} entry {path!r} has invalid owner "
+                f"{info.uid!r},{info.gid!r}"
+            )
         if entry_type is None:
             raise ExtractError(
                 f"{context} entry {path!r} has unsupported tar type "
@@ -626,7 +635,8 @@ def payload_rows(members, context):
                     "checksum does not match its content"
                 )
             digest = hashlib.sha256(content).hexdigest()
-            rows.append(payload_row(path, "f", info.size, info.mode, digest))
+            rows.append(payload_row(path, "f", info.size, info.mode,
+                                    info.uid, info.gid, digest))
         elif entry_type in ("l", "h"):
             if not info.linkname:
                 raise ExtractError(
@@ -642,7 +652,8 @@ def payload_rows(members, context):
                     f"control characters: {info.linkname!r}"
                 )
             rows.append(
-                payload_row(path, entry_type, 0, info.mode, "-",
+                payload_row(path, entry_type, 0, info.mode,
+                            info.uid, info.gid, "-",
                             info.linkname)
             )
         elif entry_type in ("c", "b"):
@@ -654,12 +665,14 @@ def payload_rows(members, context):
                 )
             rows.append(
                 payload_row(
-                    path, entry_type, 0, info.mode, "-",
+                    path, entry_type, 0, info.mode,
+                    info.uid, info.gid, "-",
                     f"{info.devmajor},{info.devminor}",
                 )
             )
         else:
-            rows.append(payload_row(path, entry_type, 0, info.mode, "-"))
+            rows.append(payload_row(path, entry_type, 0, info.mode,
+                                    info.uid, info.gid, "-"))
     return sorted(rows)
 
 
@@ -767,8 +780,9 @@ def extract_deb(path):
     if control is None:
         raise ExtractError(f"{path.name!r} control tar lacks the control file")
     control_info, control_bytes = control
-    # Ar member modes are container evidence (uid/gid/mtime
-    # name the build user and clock, like payload rows).
+    # Ar member modes are container evidence (the ar
+    # header uid/gid/mtime name the build user and clock,
+    # not package content).
     extra = [
         f"Ar-Member: {encode_field(name)} {members[name][0] & 0o7777:04o}"
         for name in sorted(order)
@@ -828,8 +842,10 @@ def normalized_mtree_digest(content, context):
     """Digest of .MTREE with build-specific fields dropped.
 
     makepkg gzips the mtree; plain text is the same shape
-    uncompressed. Mtimes and uid/gid name the build, and
-    the .PKGINFO/.BUILDINFO rows digest files carrying
+    uncompressed. Mtimes name the build clock, uid/gid
+    compare exact in the payload rows (uname/gname are
+    name resolution), and the .PKGINFO/.BUILDINFO rows
+    digest files carrying
     build-specific lines, so those fields and rows drop.
     Every other row -- path, type, mode, size, sha256,
     link target -- is checksum evidence and compares.
@@ -1227,6 +1243,8 @@ def flatpak_rows(listing):
         if (
             mode > 0o7777
             or size > MAX_SIZE
+            or int(uid) > 2**32 - 1
+            or int(gid) > 2**32 - 1
             or any(
                 text != str(int(text)) for text in (uid, gid, size_text)
             )
@@ -1236,8 +1254,9 @@ def flatpak_rows(listing):
         target = None
         if entry_type == "d":
             # Directory rows carry a second (dirmeta) checksum
-            # before the path; dirmeta names uid/gid/mode, so
-            # it is dropped like uids/gids. The tree checksum
+            # before the path; dirmeta names uid/gid/mode,
+            # which the row carries exact, so the checksum
+            # itself drops. The tree checksum
             # covers children and is likewise not row content.
             # Fields are whitespace-separated and the path is
             # the remainder, as on file/symlink rows: padding
@@ -1272,7 +1291,8 @@ def flatpak_rows(listing):
         if path in seen:
             raise ExtractError(f"ostree ls duplicate path: {path!r}")
         seen.add(path)
-        rows.append(payload_row(path, entry_type, size, mode, digest, target))
+        rows.append(payload_row(path, entry_type, size, mode,
+                                int(uid), int(gid), digest, target))
     return sorted(rows)
 
 
@@ -1550,7 +1570,9 @@ def extract_flatpak(path):
         size, digest = normalized
         rows = [
             payload_row("/files/manifest.json", "f", size,
-                        int(row.split(" ")[3], 8), digest)
+                        int(row.split(" ")[3], 8),
+                        int(row.split(" ")[4]),
+                        int(row.split(" ")[5]), digest)
             if row.startswith("/files/manifest.json f ")
             else row
             for row in rows

@@ -60,7 +60,7 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 require_backend stand-up "$FIXTURE_BACKEND" \
-    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, or preinstallimage: got '$FIXTURE_BACKEND'" \
+    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, preinstallimage, docker, or productcompose: got '$FIXTURE_BACKEND'" \
     || exit 1
 # shellcheck disable=SC2034 # tier_packages output; validation only here
 PACKAGES=()

@@ -50,7 +50,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \
-    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, or preinstallimage: got '$FIXTURE_BACKEND'" \
+    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, preinstallimage, docker, or productcompose: got '$FIXTURE_BACKEND'" \
     || exit 1
 # The fixture identity validates through corpus.sh like
 # every caller: an unknown FIXTURE_VARIANT or an arch the
@@ -163,7 +163,7 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="rpmmd"
         DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
         ;;
-    kiwi)
+    kiwi|docker|productcompose)
         # The variant is the repository identity: the
         # tumbleweed leg serves the x86_64 Tumbleweed
         # repository, the factory-aarch64 leg the
@@ -225,7 +225,7 @@ case "$FIXTURE_BACKEND" in
             FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
         fi
         ;;
-    flatpak|kiwi)
+    flatpak|kiwi|docker|productcompose)
         : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the $FIXTURE_BACKEND backend}"
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
         ;;
@@ -358,6 +358,8 @@ validate_config_identity() {
         arch) want_type=arch; want_binary=arch ;;
         flatpak) want_type=flatpak; want_binary=rpm ;;
         kiwi) want_type=kiwi; want_binary=rpm ;;
+        docker) want_type=docker; want_binary=rpm ;;
+        productcompose) want_type=productcompose; want_binary=rpm ;;
         apk) want_type=apk; want_binary=apk ;;
         rpm|preinstallimage) ;;
         *)
@@ -536,7 +538,9 @@ validate_fixture_config_identity() {
                 exit 1
             fi
         done <<< "$suse_values"
-    elif [ "$FIXTURE_BACKEND" = kiwi ]; then
+    elif [ "$FIXTURE_BACKEND" = kiwi ] \
+        || [ "$FIXTURE_BACKEND" = docker ] \
+        || [ "$FIXTURE_BACKEND" = productcompose ]; then
         # Exact like rpm: the factory-aarch64 ports
         # repository contains the tumbleweed segment, so
         # a segment check cannot tell the kiwi variants
@@ -550,7 +554,9 @@ validate_fixture_config_identity() {
         validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
     fi
     if [ "$FIXTURE_BACKEND" = flatpak ] \
-        || [ "$FIXTURE_BACKEND" = kiwi ]; then
+        || [ "$FIXTURE_BACKEND" = kiwi ] \
+        || [ "$FIXTURE_BACKEND" = docker ] \
+        || [ "$FIXTURE_BACKEND" = productcompose ]; then
         validate_config_identity rpm "$TUMBLEWEED_CONF"
     fi
     if [ -n "$AUX_DOD_URL" ] \
@@ -772,6 +778,16 @@ if [ "$FIXTURE_BACKEND" = preinstallimage ]; then
         tumbleweed:x86_64|factory-aarch64:aarch64) ;;
         *)
             echo "FIXTURE_ARCH $ARCH is not the modelled preinstallimage $FIXTURE_VARIANT leg arch; refusing" >&2
+            exit 1
+            ;;
+    esac
+fi
+if [ "$FIXTURE_BACKEND" = docker ] \
+    || [ "$FIXTURE_BACKEND" = productcompose ]; then
+    case "$FIXTURE_VARIANT:$ARCH" in
+        tumbleweed:x86_64|factory-aarch64:aarch64) ;;
+        *)
+            echo "FIXTURE_ARCH $ARCH is not the modelled $FIXTURE_BACKEND $FIXTURE_VARIANT leg arch; refusing" >&2
             exit 1
             ;;
     esac
@@ -2342,7 +2358,9 @@ if [ -n "$AUX_PROJECT" ]; then
     # before any mutation: a reduction the model
     # refuses never reaches a created project.
     if [ "${#AUX_PACKAGES[@]}" -gt 0 ] \
-        || [ "$FIXTURE_BACKEND" = kiwi ]; then
+        || [ "$FIXTURE_BACKEND" = kiwi ] \
+        || [ "$FIXTURE_BACKEND" = docker ] \
+        || [ "$FIXTURE_BACKEND" = productcompose ]; then
         # The auxiliary config is the Tumbleweed config
         # reduced to its top-level directives plus the
         # base closure: the main project inherits it
@@ -2666,7 +2684,9 @@ if [ -n "$AUX_PROJECT" ]; then
     aux_path="<path project=\"$AUX_PROJECT\" repository=\"$REPO\"/>"
 fi
 if [ "$FIXTURE_BACKEND" = flatpak ] \
-    || [ "$FIXTURE_BACKEND" = kiwi ]; then
+    || [ "$FIXTURE_BACKEND" = kiwi ] \
+    || [ "$FIXTURE_BACKEND" = docker ] \
+    || [ "$FIXTURE_BACKEND" = productcompose ]; then
     # A repository carrying a download element resolves
     # against download-on-demand sources only; the built
     # runtime packages in the auxiliary project are

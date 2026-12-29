@@ -91,7 +91,7 @@ impl RecipeBackend for ApkBackend {
         // entry tuple; a corpus difference or contract
         // change unclaims it until re-proven.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-apk-2026-12-24",
+            corpus_run: "obs-harness-full-apk-2026-12-29",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
@@ -99,7 +99,7 @@ impl RecipeBackend for ApkBackend {
                 "buildcrab-failing",
                 "buildcrab-unresolvable",
             ],
-            date: "2026-12-24",
+            date: "2026-12-29",
             contract_version: 1,
             format: "apk",
             distro: "alpine",

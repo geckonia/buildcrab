@@ -6020,6 +6020,43 @@ try:
     _package, diffs = compare_mod.compare(
         pre_engine, pre_engine2, backend="preinstallimage")
     assert not diffs, diffs
+    # Stock build-recipe-preinstallimage prints no
+    # "----- building" line: the stock log markers are
+    # started/finished where the engine header prints
+    # building second. That stock shape compares clean
+    # against the engine sequence and is no per-arm
+    # absence; the same log in the engine arm still
+    # diffs, and no other backend or arm gets the marker
+    # supplied.
+    pre_no_building = write_snapshot(
+        pre_tmp / "no-building",
+        **dict(engine_kwargs, log=(
+            '[    0s] started "build _preinstallimage"'
+            " at now\n"
+            '[    6s] finished "build _preinstallimage"'
+            " at now\n"
+        )))
+    _package, diffs = compare_mod.compare(
+        pre_no_building, pre_engine,
+        backend="preinstallimage")
+    assert not diffs, diffs
+    _package, diffs = compare_mod.compare(
+        pre_engine, pre_no_building,
+        backend="preinstallimage")
+    assert any(
+        "engine succeeded but log lacks building marker"
+        in d for d in diffs), diffs
+    assert any(
+        "log markers differ" in d for d in diffs), diffs
+    assert compare_mod.canonical_markers(
+        ["started", "failed"], None, "stock",
+        "preinstallimage") == ["started", "building", "failed"]
+    assert compare_mod.canonical_markers(
+        ["started", "finished"], None, "engine",
+        "preinstallimage") == ["started", "finished"]
+    assert compare_mod.canonical_markers(
+        ["started", "finished"], None, "stock",
+        "kiwi") == ["started", "finished"]
     if stock_zst is not None:
         stock_kwargs = pre_kwargs(
             "preinstallimage.tar.zst", stock_zst,

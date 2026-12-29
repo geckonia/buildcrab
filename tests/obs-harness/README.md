@@ -482,8 +482,8 @@ rpm (`<package>.spec`) and under
 3. `buildcrab-extra` — deb/arch/flatpak/apk full; the richer
    shape per format (deb split package with postinst and
    conffile, arch split package with install hooks and a
-   backup conffile, flatpak two modules, apk post-install
-   script).
+   backup conffile, flatpak two modules, apk split package
+   with a post-install script).
 4. `buildcrab-failing` — smoke + full tiers, every backend;
    the build step exits 1, failure shape.
 5. `buildcrab-unresolvable` — smoke + full tiers, every
@@ -628,8 +628,8 @@ the deliberate failure in the failing log,
 `_generated_buildreqs` for
 `buildcrab-genbuildreqs`, the flavor noarch rpm for
 `buildcrab-flavor:extra`, and per backend the format
-artifact itself -- `.deb`, `.pkg.tar.*`, or `.flatpak`,
-plus the split subpackage for deb/arch
+artifact itself -- `.deb`, `.pkg.tar.*`, `.flatpak`, or
+`.apk`, plus the split subpackage for deb/arch/apk
 `buildcrab-extra`), so a broken
 baseline fails as a baseline, not as an engine difference. A malformed or incomplete snapshot diffs;
 missing evidence never passes.

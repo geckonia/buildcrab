@@ -2762,6 +2762,56 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
     "gcc_version",
 ];
 
+/// Kiwi scheduler solver macros judged exactly in
+/// `buildconfig_settings`: `%qemu_tools` feeds the
+/// kiwi-image:iso Substitute and is arch-matched
+/// (`qemu-tools` on the arches whose config defines it
+/// so, `%nil` elsewhere); `%_buildcrab_corpus` marks
+/// the corpus auxiliary config. Both are solver data
+/// already reflected in the rpmlist, with no kiwi-ng
+/// consumer: the judged shape neither travels nor
+/// refuses, any other value refuses naming the macro.
+fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
+    // The macro parser renders a nil definition as
+    // %{nil}; the source spelling is %nil. Both are the
+    // same judged empty value.
+    let expected: &[&str] = match name {
+        "qemu_tools" => {
+            if matches!(arch, "x86_64" | "aarch64" | "ppc64le" | "s390x" | "riscv64") {
+                &["qemu-tools"]
+            } else {
+                &["%nil", "%{nil}"]
+            }
+        }
+        "_buildcrab_corpus" => &["1"],
+        _ => return false,
+    };
+    let Some(rest) = line.strip_prefix('%') else {
+        return false;
+    };
+    let (head, tail) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    let value = match head {
+        "define" | "global" => {
+            let Some(value) = tail.strip_prefix(name) else {
+                return false;
+            };
+            // A parametric define (`%define name(args)`)
+            // or a longer name sharing the prefix is not
+            // the judged plain definition.
+            if !value.starts_with(|c: char| c.is_ascii_whitespace()) {
+                return false;
+            }
+            value.trim()
+        }
+        _ if head == name => tail,
+        _ => return false,
+    };
+    expected.contains(&value)
+}
+
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2890,10 +2940,17 @@ fn buildconfig_settings(
         // refuses.
         return Ok(settings);
     }
-    config
-        .macros
-        .validate_rpmmacros()
-        .map_err(|error| error.to_string())?;
+    // Kiwi stages no macros: the line gate below judges
+    // every definition by name and value, and the judged
+    // %qemu_tools %nil shape is an eager definition the
+    // rpmmacros staging validation refuses for a staging
+    // kiwi never does.
+    if build_type != BuildType::Kiwi {
+        config
+            .macros
+            .validate_rpmmacros()
+            .map_err(|error| error.to_string())?;
+    }
     let rendered = config.macros.render_macro_lines();
     if !rendered.is_empty() {
         // One macro line per setting value; setting values carry
@@ -2969,7 +3026,9 @@ fn buildconfig_settings(
             // apply them to. The scheduler toolchain version
             // (gcc_version) is the same shape: only a spec
             // macro environment consumes it, and the stock
-            // non-spec backends ignore it. Any other macro
+            // non-spec backends ignore it. The kiwi solver
+            // macros are judged exactly beside them
+            // (judged_kiwi_solver_macro). Any other macro
             // definition refuses naming it, never dropped
             // unverified.
             for value in &values {
@@ -2979,12 +3038,30 @@ fn buildconfig_settings(
                         .next()
                         .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
                 });
-                if trimmed.is_empty() || trimmed.starts_with('#') || dnl {
+                // Kiwi skips the rpmmacros staging
+                // validation above, so its refusals that
+                // are not staging shape stay here: %dnl
+                // and an eager identity definition carrying
+                // a macro reference refuse as they did
+                // there; only the judged solver shape is
+                // exempt.
+                if trimmed.is_empty()
+                    || trimmed.starts_with('#')
+                    || (dnl && build_type != BuildType::Kiwi)
+                {
                     continue;
                 }
+                let eager_reference = trimmed
+                    .strip_prefix("%global")
+                    .is_some_and(|rest| rest.contains('%'));
                 let name = macro_line_name(trimmed);
                 match name {
-                    Some(name) if SCHEDULER_IDENTITY_MACROS.contains(&name) => {}
+                    Some(name)
+                        if SCHEDULER_IDENTITY_MACROS.contains(&name)
+                            && !(build_type == BuildType::Kiwi && eager_reference) => {}
+                    Some(name)
+                        if build_type == BuildType::Kiwi
+                            && judged_kiwi_solver_macro(trimmed, name, arch) => {}
                     Some(name) => {
                         return Err(format!(
                             "buildconfig macro {name} is not modelled for the {} backend; refusing",
@@ -15146,6 +15223,92 @@ Source: demo
                 && macros.iter().any(|line| line == "  second"),
             "{macros:?}"
         );
+    }
+
+    #[test]
+    fn kiwi_solver_macros_are_judged_not_dropped() {
+        // The kiwi auxiliary config carries the scheduler
+        // solver macros %qemu_tools (arch-matched, feeding
+        // the kiwi-image:iso Substitute) and
+        // %_buildcrab_corpus beside the identity tuple.
+        // Both are solver data already reflected in the
+        // rpmlist: judged exactly, they neither travel nor
+        // refuse; any other value, and any other macro,
+        // refuses naming it.
+        let judged = |qemu_tools: &str| {
+            format!(
+                "%global qemu_tools {qemu_tools}\n\
+                 Macros:\n\
+                 %suse_version 1699\n\
+                 %is_opensuse 1\n\
+                 %_vendor suse\n\
+                 %distribution buildcrab:stage2-kiwi\n\
+                 %_buildcrab_corpus 1\n\
+                 :Macros\n"
+            )
+        };
+        for arch in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"] {
+            let config = parse_buildconfig_for_arch(&judged("qemu-tools"), arch).unwrap();
+            let settings = buildconfig_settings(&config, arch, BuildType::Kiwi).unwrap();
+            assert!(
+                settings.iter().all(|(key, _)| *key != "macros"),
+                "{arch}: solver macros must not travel: {settings:?}"
+            );
+        }
+        let config = parse_buildconfig_for_arch(&judged("%nil"), "i586").unwrap();
+        buildconfig_settings(&config, "i586", BuildType::Kiwi).unwrap();
+        // Arch-mismatched or unjudged values refuse.
+        for (arch, text) in [
+            ("x86_64", judged("%nil")),
+            ("i586", judged("qemu-tools")),
+            ("x86_64", judged("qemu-x86")),
+            (
+                "x86_64",
+                judged("qemu-tools").replace("%_buildcrab_corpus 1", "%_buildcrab_corpus 0"),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace("%_buildcrab_corpus 1", "%undefine _buildcrab_corpus"),
+            ),
+            (
+                "x86_64",
+                format!("{}%define lua_pref lua54\n", judged("qemu-tools")),
+            ),
+            ("x86_64", format!("{}%dnl comment\n", judged("qemu-tools"))),
+            (
+                "x86_64",
+                format!(
+                    "{}%global distribution %{{_vendor}}\n",
+                    judged("qemu-tools")
+                ),
+            ),
+        ] {
+            let config = parse_buildconfig_for_arch(&text, arch).unwrap();
+            assert!(
+                buildconfig_settings(&config, arch, BuildType::Kiwi).is_err(),
+                "{arch}: {text}"
+            );
+        }
+        // Sibling non-spec backends keep refusing both
+        // macros: the allowance is the kiwi solver shape,
+        // not a general non-spec pass. Spec still travels
+        // them as ordinary macros.
+        let config = parse_buildconfig_for_arch(&judged("qemu-tools"), "x86_64").unwrap();
+        for build_type in [
+            BuildType::Dsc,
+            BuildType::Arch,
+            BuildType::Apk,
+            BuildType::Docker,
+            BuildType::ProductCompose,
+            BuildType::Other("other"),
+        ] {
+            assert!(
+                buildconfig_settings(&config, "x86_64", build_type).is_err(),
+                "{build_type:?}"
+            );
+        }
+        let settings = buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap();
+        assert!(settings.iter().any(|(key, _)| *key == "macros"));
     }
 
     #[test]

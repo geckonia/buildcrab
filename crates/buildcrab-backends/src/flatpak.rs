@@ -43,9 +43,8 @@
 //! /proc for that invocation alone, which an enforcing host
 //! requires for bwrap's devpts/proc mounts. No sandbox-
 //! disabling argument is ever passed to flatpak-builder
-//! itself. The claimed entry is the Freedesktop Platform
-//! 24.08 runtime on x86_64:
-//! the OBS shape resolves the whole base-system rpm closure
+//! itself. The OBS shape resolves the whole base-system
+//! rpm closure
 //! (flatpak-builder plus the runtime/SDK tarball packages),
 //! installs it cumulated like the rpm backend, and unpacks
 //! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
@@ -6401,21 +6400,22 @@ modules:
     }
 
     #[test]
-    fn dependency_shapes_validate_on_every_tuple() {
-        // Engine claim matching judges the tuple only; the
-        // claimed entry covers the rpm closure, so the
-        // staged-bundle and no-dependency shapes matching
-        // the claimed tuple refuse at init through the
-        // engine, before any step executes. The same shapes
-        // on an unclaimed tuple stay plannable (the engine
-        // claim match refuses them as targets).
-
-        const CLAIMED_YAML: &str = "app-id: org.example.App\n\
-            runtime: org.freedesktop.Platform\n\
-            sdk: org.freedesktop.Sdk\n\
-            runtime-version: '24.08'\n\
-            command: app\n\
-            modules: []\n";
+    fn dependency_shapes_plan() {
+        // Claimed entries record proven parity; the
+        // staged-bundle and no-dependency shapes build on
+        // the claimed tuple like the rpm-closure shape.
+        const CLAIMED_YAML: &str = "app-id: org.example.App
+\
+            runtime: org.freedesktop.Platform
+\
+            sdk: org.freedesktop.Sdk
+\
+            runtime-version: '24.08'
+\
+            command: app
+\
+            modules: []
+";
         let claimed_distro =
             buildcrab_core::contract::DistroConfig::new("org.freedesktop.Platform")
                 .unwrap()
@@ -6423,23 +6423,22 @@ modules:
                 .unwrap();
         let base = request().with_distro(claimed_distro);
         let (dir, base) = write_manifest("claimed-shape", CLAIMED_YAML, base);
-        for (label, dependencies, _shape) in [
-            ("empty", Vec::new(), "no-dependency"),
+        let backend = FlatpakBackend::default();
+        for (label, dependencies) in [
+            ("empty", Vec::new()),
             (
                 "staged",
                 vec![
                     dependency("org.freedesktop.Platform-v24.08", Some("platform.flatpak")),
                     dependency("org.freedesktop.Sdk-v24.08", Some("sdk.flatpak")),
                 ],
-                "staged-bundle",
             ),
         ] {
             let request = base
                 .clone()
                 .with_dependencies(dependencies.into_iter().collect());
-            FlatpakBackend::default()
-                .validate_init(&request)
-                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(backend.validate_init(&request).is_ok(), "{label}");
+            assert!(plan(&backend, &request).is_ok(), "{label}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

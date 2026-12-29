@@ -947,8 +947,8 @@ pub enum ErrorKind {
     /// The engine itself failed (root preparation, executor,
     /// artifact collection machinery).
     Engine,
-    /// The requested format, distro, arch, capability, or mode is
-    /// not supported or not claimed.
+    /// The requested format, distro, arch, capability, or mode
+    /// names semantics the engine does not model.
     Unsupported,
     /// No contract version is common to caller and engine.
     #[serde(rename = "contract")]

@@ -1077,10 +1077,10 @@ fn recipe_name(request: &BuildRequest) -> Result<String, BackendError> {
     }
 }
 
-/// OCI platform for a modelled target arch. The plan pins
+/// OCI platform for a target arch. The plan pins
 /// it always: without `--platform` podman builds the host
-/// architecture, so a modelled cross target would silently
-/// produce a host-arch image. An arch with no modelled
+/// architecture, so a cross target would silently
+/// produce a host-arch image. An arch with no OCI
 /// platform refuses instead of building native.
 fn platform(arch: &str) -> Result<&'static str, BackendError> {
     match arch {
@@ -1090,8 +1090,11 @@ fn platform(arch: &str) -> Result<&'static str, BackendError> {
         "s390x" => Ok("linux/s390x"),
         "riscv64" => Ok("linux/riscv64"),
         "i586" | "i686" => Ok("linux/386"),
+        "armv6l" | "armv6hl" => Ok("linux/arm/v6"),
+        "armv7l" | "armv7hl" | "armhf" => Ok("linux/arm/v7"),
+        "loongarch64" => Ok("linux/loong64"),
         other => Err(unsupported(format!(
-            "docker target arch {other} has no modelled platform; refusing"
+            "docker target arch {other} has no OCI platform; refusing"
         ))),
     }
 }

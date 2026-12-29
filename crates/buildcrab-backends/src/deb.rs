@@ -5686,15 +5686,15 @@ impl RecipeBackend for DebBackend {
             sbuild_dist(request)?;
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
-        // A symlinked debian/ tree hides root siblings
-        // from declaration; it refuses at init like in
-        // declare. Other declaration judgements wait for
-        // declare/plan, after root adoption.
-        if request.sources().join(request.recipe()).exists()
-            && let Err(error) = self.declare(request)
-            && error.to_string().contains("symlink")
-        {
-            return Err(error);
+        // Declaration judgement runs at init on every
+        // tuple when the recipe is present, so an
+        // unmodelled shape refuses before an adapter
+        // touches the build root; declare and plan
+        // re-judge through the same code. A recipe not
+        // yet materialized is judged at declare.
+        let path = recipe_inside_sources(request)?;
+        if path.exists() {
+            self.declare(request)?;
         }
         Ok(())
     }
@@ -7790,8 +7790,7 @@ mod tests {
         // and staged plan name, hiding root siblings (the
         // debian.control/debian.changelog overlay,
         // baselibs-deb.conf, build.origtar, build.script)
-        // from declaration and from the claimed/provider
-        // gates that judge by declaration. It refuses like
+        // from declaration judgement. It refuses like
         // the symlinked tree beside the debian.control
         // spelling, at the root and in a subdir.
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
@@ -9656,7 +9655,7 @@ mod tests {
     }
 
     #[test]
-    fn claimed_tuple_accepts_claimed_shapes() {
+    fn modelled_shapes_pass_init() {
         // The claimed entry covers the plain
         // control/native shapes, the control-form overlay
         // and build.origtar export, the stamped
@@ -9664,10 +9663,9 @@ mod tests {
         // bundle, baselibs generation in either form, and
         // the quilt, 1.0, clearsigned, build.script, and
         // debtransform shapes: every
-        // modelled shape matching the claimed tuple passes
-        // init, and the same shapes on an unclaimed tuple
-        // stay plannable (the engine claim match refuses
-        // them as targets).
+        // modelled shape passes init on every tuple,
+        // declaration judgement at init
+        // is de-keyed from the claimed entry.
         use buildcrab_core::contract::DistroConfig;
         let backend = DebBackend::new();
         let claimed = |request: &BuildRequest| {
@@ -9847,13 +9845,13 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
 
-        // A control-form build.script already refuses in
-        // declaration, claimed or not; on the claimed tuple
-        // the gate runs that declaration at init.
+        // A control-form build.script refuses at init
+        // declaration judgement.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         std::fs::write(dir.join("build.script"), "true\n").unwrap();
-        assert!(backend.validate_init(&claimed(&request)).is_ok());
+        let error = backend.validate_init(&claimed(&request)).unwrap_err();
+        assert!(error.to_string().contains("build.script"), "{error}");
         let error = backend.declare(&request).unwrap_err();
         assert!(error.to_string().contains("build.script"), "{error}");
         let _ = std::fs::remove_dir_all(dir);

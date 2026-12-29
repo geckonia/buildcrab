@@ -7011,6 +7011,25 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(fixture_aux_project kiwi factory-aarch64)" = "buildcrab:stage2-kiwi-tw-aarch64" ] || exit 1
     [ "$(fixture_aux_project kiwi tumbleweed)" = "buildcrab:stage2-kiwi-tw" ] || exit 1
     [ "$(fixture_aux_project rpm factory-aarch64)" = "" ] || exit 1
+    # The rpm factory-i586 leg paths to its x86_64 kernel
+    # auxiliary: the maintained config's kernel-obs-build
+    # vminstall is the x86_64 binary exported to i586, and
+    # the ports/i586 repository alone provides none, so
+    # without the auxiliary every package stands up
+    # unresolvable on the vminstalls. The auxiliary
+    # downloads x86_64 and names i586 as its export
+    # target; every other auxiliary shares the fixture
+    # arch and exports nothing.
+    [ "$(fixture_aux_project rpm factory-i586)" = "buildcrab:stage2-rpm-i586-kernel" ] || exit 1
+    [ "$(fixture_aux_project rpm tumbleweed)" = "" ] || exit 1
+    [ "$(fixture_aux_arch rpm factory-i586 i586)" = x86_64 ] || exit 1
+    [ "$(fixture_aux_export_arches rpm factory-i586)" = i586 ] || exit 1
+    [ "$(fixture_aux_arch kiwi factory-aarch64 aarch64)" = aarch64 ] || exit 1
+    [ "$(fixture_aux_export_arches kiwi factory-aarch64)" = "" ] || exit 1
+    [ "$(fixture_aux_arch arch tumbleweed x86_64)" = x86_64 ] || exit 1
+    [ "$(fixture_aux_export_arches arch tumbleweed)" = "" ] || exit 1
+    ! fixture_aux_arch rpm banana i586 || exit 1
+    ! fixture_aux_export_arches rpm banana || exit 1
     ! fixture_aux_project kiwi leap || exit 1
     [ "$(validate_fixture_identity kiwi factory-aarch64 '')" = aarch64 ] || exit 1
     ! validate_fixture_identity kiwi factory-aarch64 x86_64 2>/dev/null || exit 1
@@ -7443,7 +7462,17 @@ provision = (harness / "provision-fixture.sh").read_text()
 assert "stage2-arch-extra" not in provision
 assert "stage2-flatpak-runtime" not in provision
 assert "stage2-kiwi-tw" not in provision
+assert "stage2-rpm-i586-kernel" not in provision
 assert 'fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT"' in provision
+# The kernel auxiliary shape is provision's own: the
+# aux arch/export decisions come from corpus.sh, the
+# download element carries the aux arch, and the
+# ExportFilter-only aux config is the stock kernel line.
+assert 'fixture_aux_arch "$FIXTURE_BACKEND"' in provision
+assert 'fixture_aux_export_arches' in provision
+assert 'arch=\\"$AUX_ARCH\\"' in provision
+assert ("ExportFilter: ^kernel-obs-build.*"
+        "\\.x86_64.rpm$ . i586") in provision
 # The aux config temp file is trap-removed on failure and
 # its awk reduction is byte-bounded, never truncated into
 # the upload.

@@ -77,10 +77,23 @@ same `SOURCE_DATE_EPOCH`. The real tier is local
 dual-run evidence like the full tier; CI never runs it.
 
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
-dimension: `tumbleweed`, `leap`, and `factory-aarch64`
-select the OBS project, download repository, project
-config, and fixture arch as one identity; the corpus
-packages and assertions are the same. The aarch64 leg
+dimension: `tumbleweed`, `leap`, `factory-aarch64`, and
+`factory-i586` select the OBS project, download
+repository, project config, and fixture arch as one
+identity; the corpus packages and assertions are the
+same. The factory-i586 leg (the baselibs leg, unclaimed
+until its dual-run compares clean) builds i586 against
+the ports/i586 repository and paths to an auxiliary
+x86_64 Tumbleweed project
+(`buildcrab:stage2-rpm-i586-kernel`): the maintained
+config's `VMinstall: kernel-obs-build` is the x86_64
+kernel exported to i586, which the ports repository
+alone does not provide, so the auxiliary repository
+carries the x86_64 download element plus the i586
+export-target arch under an ExportFilter-only config --
+the stock Factory shape (both arches in one project,
+kernel exported across) split so the corpus builds
+i586 only. The aarch64 leg
 runs the worker with `--arch aarch64` and executes the
 build root through the host `qemu-aarch64` binfmt (or a
 native aarch64 host). Kiwi dual-runs on `tumbleweed`

@@ -103,21 +103,43 @@ esac
 # paths to a runtime project building the corpus runtime
 # packages (corpus/flatpak/runtime) against Tumbleweed,
 # because no Tumbleweed repository carries
-# org.freedesktop.Sdk-v24.08.
+# org.freedesktop.Sdk-v24.08, and the rpm factory-i586 leg
+# paths to an x86_64 Tumbleweed kernel project whose
+# ExportFilter-only config exports kernel-obs-build to
+# i586, the vminstall the ports/i586 repository alone
+# cannot provide (stock Factory exports it across arches
+# inside one project).
 # The aux project name is single-sourced in corpus.sh
 # (fixture_aux_project, per backend/variant identity);
 # only the per-backend download and package shapes live
 # here.
 AUX_PROJECT="$(fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
+# The auxiliary download arch and export-target arches
+# are corpus.sh decisions like the aux name: the rpm
+# factory-i586 kernel auxiliary downloads x86_64 and
+# names i586 as its export target, every other
+# auxiliary shares the fixture arch and exports
+# nothing.
+AUX_ARCH="$(fixture_aux_arch "$FIXTURE_BACKEND" \
+    "$FIXTURE_VARIANT" "$ARCH")"
+AUX_EXPORT_ARCHES="$(fixture_aux_export_arches \
+    "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 # AUX_DOD_URL overrides only the arch auxiliary
-# repository; other backends have no aux download and
-# ignore it rather than validating a stray value.
+# repository; other backends have no aux download of
+# their own to override (the rpm factory-i586 kernel
+# auxiliary serves the exact Tumbleweed repository)
+# and ignore it rather than validating a stray value.
 aux_dod_override="${AUX_DOD_URL:-}"
 AUX_DOD_URL=""
 AUX_PACKAGES=()
 case "$FIXTURE_BACKEND" in
     arch)
         AUX_DOD_URL="${aux_dod_override:-https://geo.mirror.pkgbuild.com/extra/os/$ARCH/}"
+        ;;
+    rpm)
+        if [ "$FIXTURE_VARIANT" = factory-i586 ]; then
+            AUX_DOD_URL="$(variant_dod_url tumbleweed)"
+        fi
         ;;
     flatpak)
         AUX_PACKAGES=(
@@ -525,9 +547,20 @@ validate_fixture_config_identity() {
         || [ "$FIXTURE_BACKEND" = kiwi ]; then
         validate_config_identity rpm "$TUMBLEWEED_CONF"
     fi
-    if [ -n "$AUX_DOD_URL" ]; then
+    if [ -n "$AUX_DOD_URL" ] \
+        && [ "$FIXTURE_BACKEND" = arch ]; then
         validate_dod_identity "$FIXTURE_BACKEND" \
             "$AUX_DOD_URL" "/extra/os/$ARCH/" AUX_DOD_URL
+    fi
+    if [ "$FIXTURE_BACKEND" = rpm ] \
+        && [ "$FIXTURE_VARIANT" = factory-i586 ] \
+        && [ "$AUX_DOD_URL" != "$(variant_dod_url tumbleweed)" ]; then
+        # Exact like the main repository: the kernel
+        # auxiliary is the x86_64 Tumbleweed repository,
+        # and a ports or Leap spelling would export a
+        # kernel from another distro identity.
+        echo "AUX_DOD_URL $AUX_DOD_URL diverges from the factory-i586 kernel auxiliary repository; refusing" >&2
+        exit 1
     fi
 }
 PACKAGES=()
@@ -2524,13 +2557,38 @@ if [ -n "$AUX_PROJECT" ]; then
             fi
         done
     fi
+    if [ "$FIXTURE_BACKEND" = rpm ] \
+        && [ "$FIXTURE_VARIANT" = factory-i586 ]; then
+        # The kernel auxiliary config is the export alone:
+        # the x86_64 kernel-obs-build binary crosses to
+        # the i586 export target the repository names,
+        # and nothing else crosses (the implicit own-arch
+        # export keeps the rest of the x86_64 pool out of
+        # the i586 resolution). The main project carries
+        # the maintained Tumbleweed config whole, so the
+        # auxiliary config must not duplicate its closure
+        # through the repository path; the one list
+        # directive merging beside the main config's own
+        # spelling is the stock Factory line itself.
+        aux_conf="$(mktemp)"
+        printf '%s\n' \
+            'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
+            > "$aux_conf"
+        validate_config_file "$aux_conf" \
+            "the auxiliary config"
+    fi
     echo "Creating auxiliary fixture project $AUX_PROJECT ..."
     aux_download=""
     if [ -n "$AUX_DOD_URL" ]; then
-        aux_download="<download arch=\"$ARCH\" url=\"$AUX_DOD_URL\" repotype=\"$REPOTYPE\"/>"
+        aux_download="<download arch=\"$AUX_ARCH\" url=\"$AUX_DOD_URL\" repotype=\"$REPOTYPE\"/>"
     else
-        aux_download="<download arch=\"$ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/>"
+        aux_download="<download arch=\"$AUX_ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/>"
     fi
+    aux_arches="<arch>$AUX_ARCH</arch>"
+    for export_arch in $AUX_EXPORT_ARCHES; do
+        aux_arches="$aux_arches
+    <arch>$export_arch</arch>"
+    done
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
         --data-binary @- "$BASE_URL/source/$AUX_PROJECT/_meta" <<XML
 <project name="$AUX_PROJECT">
@@ -2541,7 +2599,7 @@ if [ -n "$AUX_PROJECT" ]; then
        the publisher generates. -->
   <repository name="$REPO">
     $aux_download
-    <arch>$ARCH</arch>
+    $aux_arches
   </repository>
 </project>
 XML

@@ -262,14 +262,59 @@ backend_aux_project() {
 # Tumbleweed project, whose download element carries the
 # aarch64 ports repository: sharing the x86_64 auxiliary
 # project would reuse its repository identity and
-# evidence for the other arch. Every other identity
-# keeps the backend auxiliary project.
+# evidence for the other arch. The rpm factory-i586 leg
+# paths to its own auxiliary x86_64 Tumbleweed project:
+# the maintained config carries
+# "VMinstall: kernel-obs-build" with the x86_64 kernel
+# exported to i586, and the ports/i586 repository alone
+# provides no kernel-obs-build, so every package stands
+# up unresolvable on the vminstalls. Stock Factory
+# builds both arches in one project and the export
+# crosses there; the auxiliary project is that shape
+# split so the corpus builds i586 only, its repository
+# carrying the x86_64 download element plus the i586
+# export target arch under an ExportFilter-only config
+# (fixture_aux_arch/fixture_aux_export_arches below).
+# Every other identity keeps the backend auxiliary
+# project.
 fixture_aux_project() {
     [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
     case "$1:$2" in
         kiwi:factory-aarch64)
             echo "buildcrab:stage2-kiwi-tw-aarch64" ;;
+        rpm:factory-i586)
+            echo "buildcrab:stage2-rpm-i586-kernel" ;;
         *) backend_aux_project "$1" ;;
+    esac
+}
+
+# fixture_aux_arch <backend> <variant> <fixture-arch>:
+# the arch the auxiliary repository downloads and builds
+# under. Every auxiliary identity shares the fixture
+# arch except rpm factory-i586, whose kernel auxiliary
+# downloads x86_64 (the kernel the config exports to
+# i586) while the corpus builds i586.
+fixture_aux_arch() {
+    [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
+    case "$1:$2" in
+        rpm:factory-i586) echo "x86_64" ;;
+        *) echo "$3" ;;
+    esac
+}
+
+# fixture_aux_export_arches <backend> <variant>: extra
+# arch elements the auxiliary repository carries as
+# ExportFilter targets, space-separated, empty where
+# the auxiliary exports nothing across arches. The
+# scheduler only exports a binary to an arch the
+# providing repository names, so the rpm factory-i586
+# kernel auxiliary names i586 beside its x86_64
+# download arch; no package builds there.
+fixture_aux_export_arches() {
+    [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
+    case "$1:$2" in
+        rpm:factory-i586) echo "i586" ;;
+        *) echo "" ;;
     esac
 }
 

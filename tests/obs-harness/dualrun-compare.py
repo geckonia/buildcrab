@@ -616,6 +616,10 @@ FIXTURE_PROJECTS = {
 FIXTURE_AUX_PROJECTS = {
     ("kiwi", "factory-aarch64"):
         "buildcrab:stage2-kiwi-tw-aarch64",
+    # The kernel auxiliary the i586 leg paths to for the
+    # exported x86_64 kernel-obs-build vminstall.
+    ("rpm", "factory-i586"):
+        "buildcrab:stage2-rpm-i586-kernel",
 }
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"

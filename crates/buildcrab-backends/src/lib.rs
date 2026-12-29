@@ -473,6 +473,171 @@ pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))
 }
 
+/// Recipe-text bound for the YAML-consuming backends
+/// (productcompose, flatpak manifest, modulemd sidecar):
+/// a recipe past it refuses naming the bound instead of
+/// materialising without limit.
+pub(crate) const MAX_RECIPE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Expanded-node bound for one YAML recipe, counted
+/// through anchor/alias expansion: an alias-amplified
+/// recipe refuses at the bound instead of exhausting
+/// memory in the materialised value.
+const MAX_YAML_NODES: usize = 100_000;
+/// Nesting bound for one YAML recipe, counted through
+/// alias expansion, so recursive walks over the parsed
+/// value stay bounded too.
+const MAX_YAML_DEPTH: usize = 64;
+
+/// Judge a YAML recipe against the byte, expanded-node,
+/// and depth bounds before the backend materialises it.
+/// The counting pass discards values as it walks, so
+/// alias expansion trips the node bound during the walk
+/// rather than after the expanded value exists. A syntax
+/// error is not judged here: the backend parse that
+/// follows reports it in its own shape.
+pub(crate) fn judge_yaml_bounds(text: &str, what: &str) -> Result<(), BackendError> {
+    if text.len() > MAX_RECIPE_TEXT_BYTES {
+        return Err(BackendError::InvalidRecipe(format!(
+            "{what}: {} bytes is over the {MAX_RECIPE_TEXT_BYTES} byte recipe bound; refusing",
+            text.len()
+        )));
+    }
+    let seed = YamlBudgetSeed {
+        nodes: std::rc::Rc::new(std::cell::Cell::new(0)),
+        exceeded: std::rc::Rc::new(std::cell::Cell::new(None)),
+        depth: 0,
+    };
+    for document in yaml_serde::Deserializer::from_str(text) {
+        let result =
+            <YamlBudgetSeed as serde::de::DeserializeSeed>::deserialize(seed.clone(), document);
+        // A parse error stops the count: the backend parse
+        // reports it in its own shape, and a failing
+        // document must not be recounted without limit.
+        if seed.exceeded.get().is_some() || result.is_err() {
+            break;
+        }
+    }
+    match seed.exceeded.get() {
+        Some("nodes") => Err(BackendError::InvalidRecipe(format!(
+            "{what}: expanded node count is over the {MAX_YAML_NODES} node bound; refusing"
+        ))),
+        Some(_) => Err(BackendError::InvalidRecipe(format!(
+            "{what}: nesting depth is over the {MAX_YAML_DEPTH} depth bound; refusing"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Counting seed for [`judge_yaml_bounds`]: one node per
+/// scalar, sequence, mapping, and tagged value, keys
+/// included, depth through nesting and alias expansion.
+#[derive(Clone)]
+struct YamlBudgetSeed {
+    nodes: std::rc::Rc<std::cell::Cell<usize>>,
+    exceeded: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
+    depth: usize,
+}
+
+impl YamlBudgetSeed {
+    fn child(&self) -> Self {
+        Self {
+            nodes: std::rc::Rc::clone(&self.nodes),
+            exceeded: std::rc::Rc::clone(&self.exceeded),
+            depth: self.depth + 1,
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for YamlBudgetSeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_YAML_DEPTH {
+            self.exceeded.set(Some("depth"));
+            return Err(serde::de::Error::custom("yaml depth bound"));
+        }
+        let nodes = self.nodes.get() + 1;
+        self.nodes.set(nodes);
+        if nodes > MAX_YAML_NODES {
+            self.exceeded.set(Some("nodes"));
+            return Err(serde::de::Error::custom("yaml node bound"));
+        }
+        deserializer.deserialize_any(YamlBudgetVisitor { seed: self })
+    }
+}
+
+struct YamlBudgetVisitor {
+    seed: YamlBudgetSeed,
+}
+
+impl<'de> serde::de::Visitor<'de> for YamlBudgetVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, _: String) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <YamlBudgetSeed as serde::de::DeserializeSeed>::deserialize(self.seed, deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self.seed.child())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(self.seed.child())?.is_some() {
+            map.next_value_seed(self.seed.child())?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        use serde::de::VariantAccess as _;
+        let ((), variant) = data.variant_seed(self.seed.child())?;
+        variant.newtype_variant_seed(self.seed.child())
+    }
+}
+
 /// Validate a URL a recipe declares for host-side
 /// materialization: the core contract validation (absolute,
 /// host present, no credentials, percent triplets) plus the
@@ -1652,6 +1817,34 @@ mod tests {
             error.to_string().contains("container_annotation"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn yaml_bounds_judge_bytes_nodes_and_depth() {
+        // A small recipe passes; a syntax error is left
+        // for the backend parse to report; bytes, alias
+        // expansion, and nesting past their bounds refuse
+        // naming the bound.
+        assert!(judge_yaml_bounds("name: example\n", "test YAML").is_ok());
+        assert!(judge_yaml_bounds("name: [unclosed\n", "test YAML").is_ok());
+        let big = "x".repeat(MAX_RECIPE_TEXT_BYTES + 1);
+        let error = judge_yaml_bounds(&big, "test YAML").unwrap_err();
+        assert!(error.to_string().contains("byte recipe bound"), "{error}");
+        let anchored = vec!["\"lol\""; 1000].join(", ");
+        let mut text = format!("xa: &a [{anchored}]\n");
+        let mut previous = "a";
+        for name in ["b", "c", "d"] {
+            let aliases = vec![format!("*{previous}"); 9].join(", ");
+            text.push_str(&format!("x{name}: &{name} [{aliases}]\n"));
+            previous = name;
+        }
+        let error = judge_yaml_bounds(&text, "test YAML").unwrap_err();
+        assert!(error.to_string().contains("node bound"), "{error}");
+        let deep = format!("x: {}{}\n", "[".repeat(100), "]".repeat(100));
+        let error = judge_yaml_bounds(&deep, "test YAML").unwrap_err();
+        assert!(error.to_string().contains("depth bound"), "{error}");
+        // Anchors within the bounds still pass.
+        assert!(judge_yaml_bounds("x: &a [1, 2]\ny: *a\n", "test YAML").is_ok());
     }
 
     #[test]

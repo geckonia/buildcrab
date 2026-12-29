@@ -2628,11 +2628,10 @@ fn sbom_config_travels(
 /// `resolve_distro` precedence) and the config directory
 /// bare names resolve under (`--configdir`/`CONFIG_DIR`,
 /// defaulting to the stock `/usr/lib/build/configs`).
-/// Generation runs in the prepared root, so both paths
-/// resolve there; a host-only buildconfig path fails
-/// generation naming the format instead of reading
-/// another config. No dist identity refuses instead of
-/// guessing a config.
+/// Generation runs host-side, as stock runs it, so
+/// both paths resolve on the host and a host-only
+/// buildconfig path travels as given. No dist
+/// identity refuses instead of guessing a config.
 fn sbom_config(
     args: &ObsArgs,
     env: &Env,
@@ -2663,11 +2662,10 @@ fn sbom_config(
         );
     }
     // A POSIX-absolute dist/configdir is already the
-    // in-root spelling generation reads and travels
-    // unchanged on every host; only a relative shape
-    // absolutizes against the host cwd (and a host-only
-    // path then fails generation naming the format, or
-    // refuses here where its spelling is not POSIX).
+    // host spelling generation reads and travels
+    // unchanged; only a relative shape absolutizes
+    // against the host cwd (refusing here where its
+    // spelling is not POSIX).
     let as_file = absolutize(env, Path::new(&dist));
     let dist = if !dist.starts_with('/') && as_file.is_file() {
         as_file.to_string_lossy().into_owned()

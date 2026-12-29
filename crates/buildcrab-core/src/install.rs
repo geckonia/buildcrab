@@ -2,7 +2,9 @@
 //!
 //! A backend declares its mechanism as ordered typed-argv steps;
 //! the core executes steps inside the prepared root through a
-//! [`StepExecutor`], captures output for the log, enforces the
+//! [`StepExecutor`] -- or, for a step declaring `host`, on the
+//! engine host outside the root, as stock runs its SBOM
+//! generation -- captures output for the log, enforces the
 //! timeout, times each stage, and reports failures as typed stage
 //! errors instead of scraped exit codes. The core does not know
 //! what any step's argv means.
@@ -46,7 +48,8 @@ impl InstallPhase {
     }
 }
 
-/// One plan step: typed argv run inside the prepared root.
+/// One plan step: typed argv run inside the prepared root,
+/// or on the engine host when it declares `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub id: String,
@@ -109,6 +112,24 @@ pub struct Step {
     /// silently builds with different flags. Undeclared
     /// steps run the command directly.
     pub login_shell: bool,
+    /// The step runs on the engine host, outside the
+    /// prepared root (stock SBOM generation:
+    /// `generate_sbom` and its dist config are host
+    /// inputs, the archive and sidecar root files).
+    /// Literal argv names host paths; root-relative
+    /// paths resolve against the root directory as the
+    /// host sees it; the workdir is that directory (or
+    /// the declared root-relative directory under it).
+    /// The identity drop still applies. Root-bound
+    /// declarations have no host meaning and refuse
+    /// beside it: an install phase, `login_shell`,
+    /// `nested_userns`, and `sys_chroot` (plan
+    /// validation, and every executor as backstop). An
+    /// executor that cannot run a step on the host
+    /// refuses it instead of running it inside the
+    /// root or a container as a substitute. Undeclared
+    /// steps run inside the root.
+    pub host: bool,
 }
 
 impl Step {
@@ -127,6 +148,7 @@ impl Step {
             sys_chroot: false,
             always_run: false,
             login_shell: false,
+            host: false,
         }
     }
 
@@ -195,6 +217,11 @@ impl Step {
         self
     }
 
+    pub fn with_host(mut self, host: bool) -> Self {
+        self.host = host;
+        self
+    }
+
     /// The command as executed: the planned command, wrapped
     /// in a login shell when the step declares one. The
     /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
@@ -256,6 +283,7 @@ impl InstallPlan {
                 });
             }
             previous = Some(phase);
+            validate_host_step(step)?;
             for (key, value) in &step.env {
                 validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
@@ -286,6 +314,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         if !ids.insert(step.id.clone()) {
             return Err(PlanError::DuplicateStepId(step.id.clone()));
         }
+        validate_host_step(step)?;
         for (key, value) in &step.env {
             validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                 step_id: step.id.clone(),
@@ -294,6 +323,32 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         }
     }
     Ok(())
+}
+
+/// A host step carries no root-bound declaration: an
+/// install phase, a login shell, a nested user
+/// namespace, and sys-chroot each name a root mechanism
+/// with no host meaning, so the combination refuses
+/// instead of one side being silently dropped.
+fn validate_host_step(step: &Step) -> Result<(), PlanError> {
+    if !step.host {
+        return Ok(());
+    }
+    let detail = if step.phase.is_some() {
+        "an install phase"
+    } else if step.login_shell {
+        "a login shell"
+    } else if step.nested_userns {
+        "a nested user namespace"
+    } else if step.sys_chroot {
+        "sys-chroot"
+    } else {
+        return Ok(());
+    };
+    Err(PlanError::InvalidHostStep {
+        step_id: step.id.clone(),
+        detail,
+    })
 }
 
 fn valid_step_id(id: &str) -> bool {
@@ -318,6 +373,11 @@ pub enum PlanError {
     },
     /// An install-plan step carries no install phase.
     MissingPhase(String),
+    /// A host step carries a root-bound declaration.
+    InvalidHostStep {
+        step_id: String,
+        detail: &'static str,
+    },
     /// An install-plan step's stage does not derive from its phase.
     StagePhaseMismatch {
         step_id: String,
@@ -347,6 +407,10 @@ impl std::fmt::Display for PlanError {
             PlanError::MissingPhase(step_id) => {
                 write!(f, "install step {step_id:?} carries no install phase")
             }
+            PlanError::InvalidHostStep { step_id, detail } => write!(
+                f,
+                "host step {step_id:?} declares {detail}, which has no host meaning"
+            ),
             PlanError::StagePhaseMismatch {
                 step_id,
                 stage,
@@ -533,7 +597,9 @@ impl std::fmt::Display for ExecutorError {
 
 impl std::error::Error for ExecutorError {}
 
-/// Runs one step inside the prepared root. Implementations own
+/// Runs one step inside the prepared root, or on the
+/// engine host for a step declaring `host`.
+/// Implementations own
 /// the mechanism (container invocation, in-root exec), capture
 /// combined output, and kill the step at `timeout` when given;
 /// the plan executor owns ordering, timing, and failure typing.
@@ -543,7 +609,14 @@ impl std::error::Error for ExecutorError {}
 /// command; a `login_shell` step must source the prepared
 /// root's profile, and an executor that cannot do that
 /// refuses the step instead of sourcing an image or host
-/// profile.
+/// profile. A host step runs outside the root: literal
+/// argv names host paths, root-relative paths resolve
+/// against the root directory as the host sees it, and
+/// the identity drop still applies; an executor that
+/// cannot run it there refuses it instead of running it
+/// inside the root or a container as a substitute, and
+/// a host step carrying a root-bound declaration
+/// refuses in every executor.
 pub trait StepExecutor {
     /// Root-relative directories the plan declares for the
     /// build steps (layout, plan, and cache directories),
@@ -1395,6 +1468,33 @@ mod tests {
                 detail: "invalid environment key \"1BAD\"".into(),
             })
         );
+    }
+
+    #[test]
+    fn host_step_refuses_root_bound_combinations() {
+        // A host step runs outside the prepared root; the
+        // root-bound declarations (install phase, login
+        // shell, nested user namespace, sys-chroot) have no
+        // host meaning and refuse instead of being dropped.
+        let host = Step::build("sbom", BuildCommand::new("tool", vec![]).unwrap()).with_host(true);
+        assert!(host.host);
+        assert!(validate_steps(&[host]).is_ok());
+        for step in [
+            step("bulk", InstallPhase::Bulk).with_host(true),
+            Step::build("sbom", BuildCommand::new("tool", vec![]).unwrap())
+                .with_host(true)
+                .with_login_shell(true),
+            Step::build("sbom", BuildCommand::new("tool", vec![]).unwrap())
+                .with_host(true)
+                .with_nested_userns(true),
+            Step::build("sbom", BuildCommand::new("tool", vec![]).unwrap())
+                .with_host(true)
+                .with_sys_chroot(true),
+        ] {
+            let error = validate_steps(&[step]).unwrap_err();
+            assert!(error.to_string().contains("host"), "{error}");
+        }
+        assert!(InstallPlan::new(vec![step("bulk", InstallPhase::Bulk).with_host(true)]).is_err());
     }
 
     #[test]

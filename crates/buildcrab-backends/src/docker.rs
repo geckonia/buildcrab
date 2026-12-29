@@ -67,13 +67,12 @@
 //! diverges fail-closed here: an empty result fails
 //! the step naming the format and the artifact is
 //! required, so a requested SBOM never drops
-//! silently. Generation runs in the prepared
-//! root, where every plan step runs; stock runs it
-//! host-side, so the tool and the named dist config
-//! must be present in the root and a host-only
-//! buildconfig path fails the step naming the format
-//! instead of silently reading another config —
-//! host-side execution is not modelled. Config-driven
+//! silently. Generation runs host-side, as stock
+//! runs it: the step declares host execution, so the
+//! tool and the named dist config are host inputs and
+//! a host-only buildconfig path resolves as given,
+//! while the archive and sidecars are root files.
+//! Config-driven
 //! defaults are the tool's, read from the named dist
 //! config; the `spdx-files-generation` buildflag
 //! itself still refuses in the shared policy. A judged
@@ -1360,9 +1359,10 @@ fn packages_step(
 /// removes the sidecar and succeeds — the deliberate
 /// fail-closed divergence, with the artifact spec
 /// required. The step
-/// runs in the prepared root like every plan step;
-/// stock runs host-side, so the tool and the named
-/// dist config must be present in the root. Values
+/// declares host execution, as stock runs generation
+/// host-side: the tool and the named dist config are
+/// host inputs, the archive and sidecars root files
+/// resolved against the root directory. Values
 /// travel as positional parameters, format/output
 /// pairs after the archive and the stamp arguments,
 /// never interpolated. The caller judged the request
@@ -1377,7 +1377,7 @@ fn sbom_step(
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"docker sbom: $1\" >&2; exit 1; }; \
         test -x /usr/lib/build/generate_sbom \
-        || fail 'generate_sbom is not installed in the build root'; \
+        || fail 'generate_sbom is not installed on the build host'; \
         archive=$1; dist=$2; configdir=$3; arch=$4; \
         vcs=$5; disturl=$6; buildtime=$7; nofiles=$8; \
         archive_flag=$9; shift 9; \
@@ -1434,10 +1434,7 @@ fn sbom_step(
         args.push(StepText::literal(format.clone()));
         args.push(StepText::root_path(workdir(out)?));
     }
-    Ok(Step::build(
-        "docker-sbom",
-        BuildCommand::new_typed("/bin/sh", args)?,
-    ))
+    Ok(Step::build("docker-sbom", BuildCommand::new_typed("/bin/sh", args)?).with_host(true))
 }
 
 fn declaration(
@@ -4301,6 +4298,7 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-sbom")
             .expect("sbom generation step");
+        assert!(step.host, "stock generate_sbom runs host-side");
         let args: Vec<String> = step
             .command
             .args()

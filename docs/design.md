@@ -257,7 +257,7 @@ Target supported set (not yet supported):
   modelled: each `sbom:<format>` (spdx/cyclonedx/spdx3,
   sorted unique as stock) generates its sidecar from
   the built image root through the stock
-  `generate_sbom` in the root with metadata
+  `generate_sbom` host-side, as stock runs it, with metadata
   vcs/disturl/buildtime stamps; stock copies the
   result beside each bundle `.packages` file under
   that file's stem and silently drops it when the
@@ -401,11 +401,11 @@ Target supported set (not yet supported):
   succeeds, shipping no SBOM for a requested
   format; that fail-open shape diverges fail-closed
   here: an empty result fails the step naming the
-  format and the artifact is required. Generation runs in the
-  prepared root where every plan step runs; stock
-  runs host-side, so the tool and the named dist
-  config must be present in the root and host-side
-  execution is not modelled. A judged
+  format and the artifact is required. Generation runs
+  host-side, as stock runs it: the step declares host
+  execution, so the tool and the named dist config are
+  host inputs while the archive and sidecars are root
+  files. A judged
   `container-timestamp` buildflag (numeric epoch,
   `source_date_epoch` through the typed request field /
   build-environment epoch, or `scm` through the sources

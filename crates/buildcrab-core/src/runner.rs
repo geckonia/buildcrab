@@ -3841,6 +3841,19 @@ impl StepExecutor for ContainerExecutor {
         step: &Step,
         timeout: Option<std::time::Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A host step runs on the engine host; this
+        // executor runs every step in a container, so it
+        // refuses instead of substituting the container
+        // (where host tools and host config paths do not
+        // resolve) for the host.
+        if step.host {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares host execution, which the \
+                 container executor cannot run; refusing instead of running \
+                 it in a container",
+                step.id
+            )));
+        }
         // A login-shell step sources the prepared root's
         // profile; in a container `/bin/bash -l` sources the
         // image's, and the root is only a bind mount, so
@@ -6267,6 +6280,28 @@ mod tests {
             RootPrepPlan::new(&root),
             Err(RunnerError::InvalidMountPoint(_))
         ));
+    }
+
+    #[test]
+    fn container_executor_refuses_host_step() {
+        // A host step runs on the engine host; the
+        // container executor refuses it instead of
+        // substituting the container, and no invocation
+        // is constructed.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(RecordingExecutor {
+                invocations: Vec::new(),
+                outcome: Ok(ProcessOutcome::exited(0)),
+            }),
+        )
+        .unwrap();
+        let step = Step::build("sbom", command()).with_host(true);
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
+        assert!(error.message.contains("host"), "{error}");
     }
 
     #[test]

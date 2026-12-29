@@ -43,6 +43,16 @@
 //! Linux-only: on other Unix platforms a differing identity
 //! refuses as Unsupported, and on non-Unix platforms every
 //! step refuses as Unsupported.
+//!
+//! A step declaring `host` runs on the engine host,
+//! outside the prepared root and never chrooted (stock
+//! SBOM generation): literal argv names host paths,
+//! root-relative paths resolve against the root
+//! directory, the workdir is that directory, and the
+//! identity drop still applies. A host step carrying a
+//! root-bound declaration (install phase, login shell,
+//! nested user namespace, sys-chroot) refuses instead
+//! of dropping one side.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -926,9 +936,25 @@ impl StepExecutor for RootExecutor {
                 }
             )));
         }
+        // A host step runs outside the root; a root-bound
+        // declaration beside it refuses here as backstop
+        // to plan validation, never dropped.
+        if step.host
+            && (step.phase.is_some() || step.login_shell || step.nested_userns || step.sys_chroot)
+        {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: host step {:?} declares a root-bound mechanism \
+                 (install phase, login shell, nested user namespace, or \
+                 sys-chroot), which has no host meaning; refusing",
+                step.id
+            )));
+        }
         // `None` is the root itself, per the core definition
-        // every executor shares.
-        let chroot = self.chroot_build_steps.is_some() && step.phase.is_none();
+        // every executor shares. A host step never
+        // chroots: it runs on the engine host with the
+        // root directory as its workdir and root-relative
+        // paths resolved against that directory.
+        let chroot = self.chroot_build_steps.is_some() && step.phase.is_none() && !step.host;
         // A login-shell step sources the prepared root's
         // profile; without the chroot it would source the
         // host's, leaking host build policy into the build.
@@ -1067,7 +1093,8 @@ impl StepExecutor for RootExecutor {
         // payload only (no scriptlets): mounting proc/sys
         // first makes tar-based extraction fail on the
         // payload's own ./proc and ./sys entries.
-        let mount_root = self.chroot_build_steps.is_some() && mounts_root_for_phase(step.phase);
+        let mount_root =
+            self.chroot_build_steps.is_some() && mounts_root_for_phase(step.phase) && !step.host;
         let mut command;
         if same_identity && !chroot && !mount_root {
             command = Command::new(effective.program());
@@ -1798,6 +1825,61 @@ mod tests {
             outcome.output.contains("truncated") && outcome.output.contains("dropped"),
             "truncation marker names dropped bytes"
         );
+    }
+
+    #[test]
+    fn host_step_runs_outside_the_chroot() {
+        // A host step runs on the engine host even when
+        // build steps chroot: literal paths name host
+        // files, root-relative paths resolve against the
+        // root directory, and the workdir is that
+        // directory.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let home = root.join("home/abuild");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(root.join("OTHER")).unwrap();
+        std::fs::write(root.join("OTHER/archive.tar"), "archive").unwrap();
+        let host_config = dir.path().join("host.config");
+        std::fs::write(&host_config, "host-config").unwrap();
+        let mut executor =
+            RootExecutor::new(root.clone(), home, current_id("-u"), current_id("-g"))
+                .with_chroot_build_steps(vec![root.join("OTHER")]);
+        let host_step = Step::build(
+            "host-probe",
+            BuildCommand::new_typed(
+                "/bin/sh",
+                vec![
+                    "-c".into(),
+                    "pwd; cat \"$1\"; cat \"$2\"".into(),
+                    "host-probe".into(),
+                    buildcrab_core::runner::StepText::literal(host_config.display().to_string()),
+                    buildcrab_core::runner::StepText::root_path(
+                        buildcrab_core::runner::PosixPath::new("/OTHER/archive.tar").unwrap(),
+                    ),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_host(true);
+        let outcome = executor.run_step(&host_step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(outcome.output.contains("host-config"), "{}", outcome.output);
+        assert!(outcome.output.contains("archive"), "{}", outcome.output);
+        assert!(
+            outcome
+                .output
+                .contains(&root.canonicalize().unwrap().display().to_string()),
+            "{}",
+            outcome.output
+        );
+        // Root-bound declarations on a host step refuse
+        // in the executor too, never silently dropped.
+        let error = executor
+            .run_step(&host_step.with_login_shell(true), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
+        assert!(error.message.contains("host"), "{error}");
     }
 
     #[test]

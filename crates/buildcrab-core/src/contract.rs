@@ -7441,6 +7441,21 @@ mod tests {
     }
 
     #[test]
+    fn mutants_contract_epoch_colon_and_single_component_root() {
+        // Epoch colon in a rich declaration: between digits only.
+        assert!(validate_declaration_name("name", "(gcc >= 1:2.0)").is_ok());
+        assert!(validate_declaration_name("name", "(gcc >= 1:secret)").is_err());
+        assert!(validate_declaration_name("name", "(gcc >= :2)").is_err());
+        assert!(validate_declaration_name("name", "(gcc >= 1:)").is_err());
+        // A single normal component under the root is a valid root;
+        // the filesystem root itself (no normal component) refuses.
+        let single = test_root().parent().unwrap().to_owned();
+        assert!(validate_root_path(&single).is_ok(), "{single:?}");
+        let filesystem_root = test_root().ancestors().last().unwrap().to_owned();
+        assert!(validate_root_path(&filesystem_root).is_err());
+    }
+
+    #[test]
     fn mutants_contract_range_and_build_user_getters() {
         let range = ContractRange::new(2, 5).unwrap();
         assert_eq!(range.min(), 2);

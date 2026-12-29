@@ -2446,7 +2446,14 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
     }
     let input = std::fs::File::open(path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
-    let mut child = std::process::Command::new("zstd")
+    let mut command = std::process::Command::new("zstd");
+    // Host tool, scrubbed environment: only PATH reaches
+    // it, so ambient variables cannot change conversion.
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .args(["-dc", "-q"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

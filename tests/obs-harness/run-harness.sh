@@ -2287,8 +2287,9 @@ done
 {
     if [ "$STOCK_BASELINE_NOT_ATTEMPTED" -ne 0 ]; then
         echo "stock baseline: not attempted"
+    else
+        echo "stock baseline shape failures: $STOCK_SHAPE_FAILURES"
     fi
-    echo "stock baseline shape failures: $STOCK_SHAPE_FAILURES"
     echo "package step failures: $PACKAGE_FAILURES"
     echo "packages with differences: $compare_failures"
 } >> "$REPORT"

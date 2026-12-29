@@ -16,8 +16,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::artifacts::ArtifactSpec;
 use crate::contract::{
     BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode,
-    RootPreparation, Stage, is_system_tree_ancestor, validate_declaration_constraint,
-    validate_declaration_name,
+    ReproducibilityClaim, RootPreparation, Stage, is_system_tree_ancestor,
+    validate_declaration_constraint, validate_declaration_name,
 };
 use crate::declaration::{MediumDeclaration, RepositoryLayering, validate_media};
 use crate::install::{InstallPlan, Step, validate_steps};
@@ -212,6 +212,9 @@ pub struct Claimed {
     /// Intentional divergences from stock for this entry,
     /// named in full; empty when there are none.
     pub waived_differences: &'static [&'static str],
+    /// Reproducibility axis beside parity; `Claimed`
+    /// means hash-exact on a perturbed rerun.
+    pub reproducibility: ReproducibilityClaim,
 }
 
 impl Claimed {
@@ -236,14 +239,15 @@ impl Claimed {
         entry = entry
             .with_arches(self.arches.iter().map(|arch| (*arch).to_owned()).collect())
             .map_err(|error| error.to_string())?;
-        entry
+        entry = entry
             .with_waived_differences(
                 self.waived_differences
                     .iter()
                     .map(|waived| (*waived).to_owned())
                     .collect(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(entry.with_reproducibility(self.reproducibility))
     }
 
     fn contract_entry(&self) -> Result<ClaimedEntry, BackendError> {
@@ -2059,10 +2063,12 @@ mod tests {
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
             waived_differences: &["scheduler incarnation"],
+            reproducibility: ReproducibilityClaim::NotClaimed,
         };
         assert_eq!(claimed.refusal(), None);
         let entry = claimed.contract_entry().unwrap();
         assert_eq!(entry.waived_differences(), ["scheduler incarnation"]);
+        assert_eq!(entry.reproducibility(), ReproducibilityClaim::NotClaimed);
         // Malformed tuples and waived differences refuse info
         // conversion, so they never claim.
         for malformed in [

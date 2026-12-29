@@ -262,7 +262,7 @@ use buildcrab_core::backend::{
     InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
     recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
@@ -10032,6 +10032,7 @@ impl RecipeBackend for ArchBackend {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
+            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "pkgrel scheduler stamp pinned on the engine arm; stock leaves the recipe pkgrel (parity-compat)",
                 "scheduler release incarnation in binary names and modelled meta fields",

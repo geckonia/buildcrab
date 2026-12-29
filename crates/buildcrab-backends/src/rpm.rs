@@ -32,7 +32,9 @@ use buildcrab_core::backend::{
     FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
     StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
+use buildcrab_core::contract::{
+    BuildRequest, ErrorKind, ExecutionMode, ReproducibilityClaim, Stage as ContractStage,
+};
 use buildcrab_core::install::{InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
@@ -2487,6 +2489,7 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2495,6 +2498,7 @@ impl RecipeBackend for RpmBackend {
                 release: Some("16.0"),
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2503,6 +2507,7 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["aarch64"],
                 mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
         ];

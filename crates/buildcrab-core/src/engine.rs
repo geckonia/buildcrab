@@ -2502,6 +2502,7 @@ mod tests {
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
             waived_differences: &[],
+            reproducibility: crate::contract::ReproducibilityClaim::NotClaimed,
         },
         Claimed {
             format: "fake",
@@ -2510,6 +2511,7 @@ mod tests {
             arches: &["x86_64"],
             mode: ExecutionMode::ProviderOwnsRoot,
             waived_differences: &[],
+            reproducibility: crate::contract::ReproducibilityClaim::NotClaimed,
         },
         Claimed {
             format: "fake",
@@ -2518,6 +2520,7 @@ mod tests {
             arches: &["x86_64"],
             mode: ExecutionMode::DeclarationLess,
             waived_differences: &[],
+            reproducibility: crate::contract::ReproducibilityClaim::NotClaimed,
         },
     ];
 

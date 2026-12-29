@@ -203,7 +203,7 @@ try:
     for ar_name in ("control.tar.xz", "data.tar.xz", "debian-binary"):
         assert f"Ar-Member: {ar_name} 0644" in meta, meta
     assert rows == [
-        "/usr/share/buildcrab-hello/hello.txt f 3 0644 "
+        "/usr/share/buildcrab-hello/hello.txt f 3 0644 0 0 "
         + hashlib.sha256(b"hi\n").hexdigest()
     ], rows
 
@@ -270,7 +270,7 @@ try:
               member("./usr/x", b"hi\n")],
     ))
     assert "Control-File: . 0700 -" in root_meta, root_meta
-    assert "/ d 0 0755 -" in root_rows, root_rows
+    assert "/ d 0 0755 0 0 -" in root_rows, root_rows
     # A non-directory control root refuses during
     # extraction, as for the payload root: digesting it
     # as Control-File: . is evidence the comparator
@@ -393,15 +393,15 @@ try:
     assert rows == sorted(rows), rows
     by_path = {row.split()[0]: row for row in rows}
     assert by_path["/usr/share/x"].split()[1] == "d", rows
-    assert "/usr/share/x/hello%20world.txt f 3 0644 " in \
+    assert "/usr/share/x/hello%20world.txt f 3 0644 0 0 " in \
         by_path["/usr/share/x/hello%20world.txt"], rows
     assert by_path["/usr/share/x/link"].endswith(
-        " l 0 0644 - hello%20world.txt"), rows
+        " l 0 0644 0 0 - hello%20world.txt"), rows
     assert by_path["/usr/share/x/hard"].split()[1] == "h", rows
     assert by_path["/usr/share/x/fifo"].split()[1] == "p", rows
-    assert by_path["/usr/share/x/null"].endswith(" c 0 0644 - 1,3"), rows
-    assert by_path["/usr/share/x/zero"].endswith(" c 0 0644 - 1,5"), rows
-    assert by_path["/usr/share/x/sda"].endswith(" b 0 0644 - 8,0"), rows
+    assert by_path["/usr/share/x/null"].endswith(" c 0 0644 0 0 - 1,3"), rows
+    assert by_path["/usr/share/x/zero"].endswith(" c 0 0644 0 0 - 1,5"), rows
+    assert by_path["/usr/share/x/sda"].endswith(" b 0 0644 0 0 - 8,0"), rows
     assert len(set(rows)) == len(rows), rows
 
     # Arch: duplicate metadata, symlinked metadata, and
@@ -861,7 +861,7 @@ try:
               member("usr/big", big_content)]),
     )
     assert rows == [
-        f"/usr/big f {len(big_content)} 0644 "
+        f"/usr/big f {len(big_content)} 0644 0 0 "
         + hashlib.sha256(big_content).hexdigest()
     ], rows
 
@@ -1448,10 +1448,18 @@ try:
     )
     rows = extract_mod.flatpak_rows(listing)
     assert rows == [
-        "/ d 0 0755 -",
-        "/files d 0 0755 -",
-        f"/files/hello%20world.txt f 3 0644 {checksum}",
-        "/files/link l 0 0777 - hello%20world.txt",
+        "/ d 0 0755 0 0 -",
+        "/files d 0 0755 0 0 -",
+        f"/files/hello%20world.txt f 3 0644 0 0 {checksum}",
+        "/files/link l 0 0777 0 0 - hello%20world.txt",
+    ], rows
+    # Ownership reaches the row exact: a build-user-owned
+    # ostree entry is not root-owned evidence.
+    rows = extract_mod.flatpak_rows(
+        f"-00644 399 100 3 {checksum} /files/hello.txt\n"
+    )
+    assert rows == [
+        f"/files/hello.txt f 3 0644 399 100 {checksum}"
     ], rows
     for bad in (
         "x00755 0 0 0 " + checksum + " /x\n",          # unknown type
@@ -1646,10 +1654,10 @@ try:
     canon_size, canon_digest = extract_mod.normalized_flatpak_manifest(
         stub_manifest, app_id, "@a(ayay) []")
     assert rows == [
-        "/ d 0 0755 -",
-        f"/files/manifest.json f {canon_size} 0755 {canon_digest}",
-        f"/files/other.txt f 3 0640 {checksum}",
-        f"/metadata f 9 0644 {checksum}",
+        "/ d 0 0755 0 0 -",
+        f"/files/manifest.json f {canon_size} 0755 0 0 {canon_digest}",
+        f"/files/other.txt f 3 0640 0 0 {checksum}",
+        f"/metadata f 9 0644 0 0 {checksum}",
     ], rows
     assert cat_calls == ["/metadata", "/files/manifest.json"], cat_calls
     assert xattrs_calls == ["/files/manifest.json"], xattrs_calls
@@ -1667,10 +1675,10 @@ try:
         extract_mod.run_tool = real_run_tool
         extract_mod.shutil.which = real_which
     assert rows == [
-        "/ d 0 0755 -",
-        f"/files/manifest.json f 55 0755 {checksum}",
-        f"/files/other.txt f 3 0640 {checksum}",
-        f"/metadata f 9 0644 {checksum}",
+        "/ d 0 0755 0 0 -",
+        f"/files/manifest.json f 55 0755 0 0 {checksum}",
+        f"/files/other.txt f 3 0640 0 0 {checksum}",
+        f"/metadata f 9 0644 0 0 {checksum}",
     ], rows
     assert xattrs_calls == [], xattrs_calls
     assert meta.startswith(
@@ -1782,7 +1790,7 @@ try:
     try:
         try:
             extract_mod.write_pair(meta_out, "new meta\n",
-                                   payload_out, ["/x f 0 0644 -"])
+                                   payload_out, ["/x f 0 0644 0 0 -"])
         except extract_mod.ExtractError as error:
             assert "injected" in str(error), error
         else:
@@ -1809,7 +1817,7 @@ try:
             try:
                 extract_mod.write_pair(
                     meta_out, "new meta\n",
-                    payload_out, ["/x f 0 0644 -"],
+                    payload_out, ["/x f 0 0644 0 0 -"],
                 )
             except extract_mod.ExtractError as error:
                 assert "injected" in str(error), error
@@ -1843,7 +1851,7 @@ try:
         try:
             extract_mod.write_pair(
                 meta_out, "new meta\n",
-                payload_out, ["/x f 0 0644 -"],
+                payload_out, ["/x f 0 0644 0 0 -"],
             )
         except extract_mod.ExtractError as error:
             preserved_error = str(error)
@@ -1871,7 +1879,7 @@ try:
     try:
         try:
             extract_mod.write_pair(fresh_meta, "new meta\n",
-                                   fresh_payload, ["/x f 0 0644 -"])
+                                   fresh_payload, ["/x f 0 0644 0 0 -"])
         except extract_mod.ExtractError:
             pass
         else:

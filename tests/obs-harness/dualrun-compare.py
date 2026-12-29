@@ -24,14 +24,14 @@ A snapshot directory (written by run-harness.sh) holds:
                         percent-encoded member names, so
                         member evidence cannot collide with
                         or forge primary content. Payload
-                        rows are paths, sizes, modes, and
-                        per-file digests; build-specific
-                        metadata lines (deb Installed-Size,
-                        arch/apk builddate/packager, apk
-                        datahash and Generated-by comments)
-                        are dropped
-                        here. Non-rpm payload rows are
-                        `path type size mode digest [target]`
+                        rows are paths, sizes, modes,
+                        uid/gid, and per-file digests;
+                        build-specific metadata lines (deb
+                        Installed-Size, arch/apk
+                        builddate/packager, apk datahash
+                        and Generated-by comments) are
+                        dropped here. Non-rpm payload rows are
+                        `path type size mode uid gid digest [target]`
                         with percent-encoded path/target
                         (snapshot-extract.py). Only the
                         directories the binary list needs
@@ -4737,16 +4737,17 @@ def canonical_size(text):
 def common_payload_rows(text):
     """(rows, problems) for the deb/arch/flatpak/apk row shape.
 
-    Rows are `path type size mode digest [target]` as
-    snapshot-extract.py writes them: path/target
+    Rows are `path type size mode uid gid digest [target]`
+    as snapshot-extract.py writes them: path/target
     percent-encoded, type one of f/d/l/h/p/c/b/s, mode four
-    octal digits, digest sha256 hex for files and `-`
-    otherwise, target the link target or device
-    `major,minor`. Validation is total -- normalized
-    absolute path, canonical encoding and size, and
-    type-consistent size/digest/target -- so identical
-    malformed rows in both arms diff instead of passing,
-    and a type or device difference has a field to diff on.
+    octal digits, uid/gid canonical decimal, digest sha256
+    hex for files and `-` otherwise, target the link target
+    or device `major,minor`. Validation is total --
+    normalized absolute path, canonical encoding, size, and
+    ownership, and type-consistent size/digest/target -- so
+    identical malformed rows in both arms diff instead of
+    passing, and a type, device, or ownership difference
+    has a field to diff on.
     Duplicate paths, unsorted rows, and an empty payload
     are malformed too.
     """
@@ -4763,17 +4764,19 @@ def common_payload_rows(text):
     for line in lines:
         fields = line.split()
         malformed = (
-            len(fields) not in (5, 6)
+            len(fields) not in (7, 8)
             or fields[1] not in PAYLOAD_TYPES
             or not canonical_size(fields[2])
             or len(fields[3]) != 4
             or any(char not in "01234567" for char in fields[3])
+            or canonical_int(fields[4], 0, 2**32 - 1) is None
+            or canonical_int(fields[5], 0, 2**32 - 1) is None
             or not (
-                fields[4] == "-"
+                fields[6] == "-"
                 or (
-                    len(fields[4]) == 64
+                    len(fields[6]) == 64
                     and all(
-                        char in "0123456789abcdef" for char in fields[4]
+                        char in "0123456789abcdef" for char in fields[6]
                     )
                 )
             )
@@ -4787,21 +4790,21 @@ def common_payload_rows(text):
             # in both arms are not parity.
             malformed = True
         if not malformed:
-            entry_type, size, digest = fields[1], int(fields[2]), fields[4]
+            entry_type, size, digest = fields[1], int(fields[2]), fields[6]
             target = (
-                decode_field(fields[5]) if len(fields) == 6 else None
+                decode_field(fields[7]) if len(fields) == 8 else None
             )
             if entry_type == "f":
-                malformed = digest == "-" or len(fields) != 5
+                malformed = digest == "-" or len(fields) != 7
             elif entry_type in ("d", "p", "s"):
                 malformed = (
-                    size != 0 or digest != "-" or len(fields) != 5
+                    size != 0 or digest != "-" or len(fields) != 7
                 )
             elif entry_type in ("l", "h"):
                 malformed = (
                     size != 0
                     or digest != "-"
-                    or len(fields) != 6
+                    or len(fields) != 8
                     or not target
                 )
             else:  # c, b: target is major,minor
@@ -4809,7 +4812,7 @@ def common_payload_rows(text):
                 malformed = (
                     size != 0
                     or digest != "-"
-                    or len(fields) != 6
+                    or len(fields) != 8
                     or len(parts) != 2
                     or not all(canonical_size(part) for part in parts)
                     or any(int(part) > 2**32 - 1 for part in parts)
@@ -7017,20 +7020,20 @@ def normalized_deb_payload_rows(rows, path, raw_name, stamp,
         fields = rows[index].split()
         relative = fields[0][1:]
         entry = info["changelogs"].get(relative)
-        if len(fields) != 5 or fields[1] != "f" or entry is None:
+        if len(fields) != 7 or fields[1] != "f" or entry is None:
             problems.append(
                 f"deb payload changelog {fields[0]!r} is not "
                 "the deb data tar changelog")
             continue
         raw_gz, normalized = entry
-        if fields[2] != str(len(raw_gz)) or fields[4] != \
+        if fields[2] != str(len(raw_gz)) or fields[6] != \
                 hashlib.sha256(raw_gz).hexdigest():
             problems.append(
                 f"deb payload changelog {fields[0]!r} does "
                 "not match the deb content")
             continue
         fields[2] = str(len(normalized))
-        fields[4] = hashlib.sha256(normalized).hexdigest()
+        fields[6] = hashlib.sha256(normalized).hexdigest()
         out[index] = " ".join(fields)
     return out, problems
 

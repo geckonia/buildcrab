@@ -586,7 +586,7 @@ paths, entry types, sizes, modes, per-file digests, link
 targets, device numbers, and rpm hardlink grouping (the
 payload verifier appends the link count and canonical
 path to each --dump row, so hardlinks diff against
-identical copies; mtimes and uids/gids dropped;
+identical copies; mtimes dropped, uid/gid compared exact;
 container members the evidence cannot encode refuse
 extraction instead of dropping silently); other artifact
 content by digest

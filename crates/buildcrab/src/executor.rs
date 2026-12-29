@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use buildcrab_core::install::{
     BoundedStepOutput, ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome,
 };
-use buildcrab_core::runner::RunAs;
+use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy};
 
 /// Default build user identity inside the root. Binary-internal:
 /// embedders name the identity they seed in the root.
@@ -1147,7 +1147,10 @@ impl StepExecutor for RootExecutor {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command.spawn().map_err(|error| {
+        // The timeout clock starts before spawning, so time
+        // spent retrying a busy executable counts against it.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut child = spawn_retry_busy(&mut command, SPAWN_BUSY_WAIT).map_err(|error| {
             ExecutorError::spawn(format!(
                 "cannot run {:?} in {}: {error}",
                 effective.program(),
@@ -1156,7 +1159,6 @@ impl StepExecutor for RootExecutor {
         })?;
         let out_reader = spawn_reader(child.stdout.take());
         let err_reader = spawn_reader(child.stderr.take());
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
@@ -1314,7 +1316,6 @@ pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
 fn exec_helper(args: &[OsString]) -> i32 {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::process::CommandExt;
 
     let parse_id = |arg: Option<&OsString>| {
         arg.and_then(|arg| arg.to_str())
@@ -1427,9 +1428,27 @@ fn exec_helper(args: &[OsString]) -> i32 {
             std::ffi::OsStr::from_bytes(&bytes[split + 1..]),
         );
     }
-    let error = command.exec();
+    let error = exec_retry_busy(&mut command, SPAWN_BUSY_WAIT);
     let _ = writeln!(report, "spawn\tcannot run {program:?}: {error}");
     125
+}
+
+/// Exec, retrying `ExecutableFileBusy` until `bound`
+/// expires: the step program inside the root can still be
+/// held open for writing by the step that produced it, and
+/// that transient refusal must not fail the build. Other
+/// exec errors return at once. Never returns on success.
+#[cfg(target_os = "linux")]
+fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + bound;
+    loop {
+        let error = command.exec();
+        if error.kind() != std::io::ErrorKind::ExecutableFileBusy || Instant::now() >= deadline {
+            return error;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Mount procfs on `<root>/proc`, sysfs read-only on
@@ -2168,6 +2187,79 @@ mod tests {
             )),
             "{}",
             outcome.output
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_step_program_retries_until_writer_releases() {
+        // A step program another process still holds open for
+        // writing (a just-written script whose write fd a
+        // forked sibling inherited, an engine binary being
+        // replaced) refuses exec with ExecutableFileBusy
+        // transiently. The deployment executor retries the
+        // spawn bounded, like the core system executor,
+        // instead of failing the build on the race.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-step.sh");
+        std::fs::write(&script, "#!/bin/sh\necho busy-step-ran\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(&step(script.to_str().unwrap(), &[]), None)
+            .unwrap();
+        releaser.join().unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("busy-step-ran"),
+            "{}",
+            outcome.output
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_retry_busy_surfaces_busy_after_bound_and_other_errors_at_once() {
+        // The helper's exec cannot succeed in-process, so
+        // this pins the two returning shapes: busy held past
+        // the bound surfaces as ExecutableFileBusy after it,
+        // and a missing program returns at once.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-exec.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let started = Instant::now();
+        let mut command = Command::new(&script);
+        let error = exec_retry_busy(&mut command, Duration::from_millis(600));
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "busy exec returned before its bound: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        let started = Instant::now();
+        let mut command = Command::new(dir.path().join("missing"));
+        let error = exec_retry_busy(&mut command, Duration::from_secs(30));
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "non-busy exec error was retried: {:?}",
+            started.elapsed()
         );
     }
 

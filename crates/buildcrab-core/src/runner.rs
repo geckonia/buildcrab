@@ -2914,6 +2914,14 @@ const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(5
 /// child, and waiting for it to finish.
 const CONTAINER_REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Bound on retrying a spawn that refuses with
+/// `ExecutableFileBusy`: long enough for a writer holding
+/// the program file open to release it under load, short
+/// enough that a genuinely busy program fails the step
+/// instead of hanging it. Every executor that spawns a
+/// step program retries under this bound.
+pub const SPAWN_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Bounds the system executor runs under. Production uses
 /// `Default`; tests widen individual fields so they do not
 /// race host scheduling delay against production values.
@@ -2926,7 +2934,7 @@ struct ExecutorBounds {
 impl Default for ExecutorBounds {
     fn default() -> Self {
         Self {
-            spawn_wait: CONTAINER_REMOVE_WAIT,
+            spawn_wait: SPAWN_BUSY_WAIT,
             remove_wait: CONTAINER_REMOVE_WAIT,
             drain_grace: PIPE_DRAIN_GRACE,
         }
@@ -3297,13 +3305,13 @@ fn container_run(
 /// replaced) refuses exec transiently, and under load the
 /// holder can take a while to release it. Other spawn
 /// errors return at once.
-fn spawn_retry_busy(
-    mut command: impl FnMut() -> std::process::Command,
+pub fn spawn_retry_busy(
+    command: &mut std::process::Command,
     bound: std::time::Duration,
 ) -> std::io::Result<std::process::Child> {
     let deadline = std::time::Instant::now() + bound;
     loop {
-        match command().spawn() {
+        match command.spawn() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && std::time::Instant::now() < deadline =>
@@ -3355,19 +3363,14 @@ impl ContainerRun {
         let Some(name) = id else {
             return;
         };
-        let Ok(mut child) = spawn_retry_busy(
-            || {
-                let mut command = std::process::Command::new(&self.program);
-                scrub_client_env(&mut command);
-                command
-                    .args(["rm", "-f", &name])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                command
-            },
-            bound,
-        ) else {
+        let mut rm_command = std::process::Command::new(&self.program);
+        scrub_client_env(&mut rm_command);
+        rm_command
+            .args(["rm", "-f", &name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = spawn_retry_busy(&mut rm_command, bound) else {
             return;
         };
         let deadline = std::time::Instant::now() + bound;
@@ -3443,23 +3446,17 @@ impl SystemExecutor {
         // A timeout too large to represent as an instant never
         // expires; checked_add refuses the overflow panic.
         let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
-        let mut child = spawn_retry_busy(
-            || {
-                let mut command = invocation.to_command();
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    command.process_group(0);
-                }
-                command
-            },
-            bounds.spawn_wait,
-        )
-        .map_err(process_error)?;
+        let mut command = invocation.to_command();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = spawn_retry_busy(&mut command, bounds.spawn_wait).map_err(process_error)?;
         let pid = child.id();
         // Drain both pipes concurrently in chunks so a chatty
         // process cannot deadlock on a full pipe buffer, and the
@@ -7565,7 +7562,6 @@ mod tests {
         // Holding a write fd on a script makes exec refuse
         // with ExecutableFileBusy deterministically.
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("busy");
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
@@ -7575,48 +7571,46 @@ mod tests {
             .open(&script)
             .unwrap();
 
-        // Busy first, then a runnable program: retried.
-        let attempts = AtomicUsize::new(0);
-        let mut child = spawn_retry_busy(
-            || {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    std::process::Command::new(&script)
-                } else {
-                    std::process::Command::new("true")
-                }
-            },
-            std::time::Duration::from_secs(30),
-        )
-        .unwrap();
+        // Busy first, writer releases inside the bound: the
+        // spawn is retried and succeeds.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let mut command = std::process::Command::new(&script);
+        let mut child = spawn_retry_busy(&mut command, std::time::Duration::from_secs(30)).unwrap();
         assert!(child.wait().unwrap().success());
-        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        releaser.join().unwrap();
 
-        // Busy past the bound: the busy error surfaces.
-        let attempts = AtomicUsize::new(0);
-        let error = spawn_retry_busy(
-            || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                std::process::Command::new(&script)
-            },
-            std::time::Duration::from_millis(600),
-        )
-        .unwrap_err();
+        // Busy past the bound: the busy error surfaces after
+        // the bound, not at once.
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new(&script);
+        let error =
+            spawn_retry_busy(&mut command, std::time::Duration::from_millis(600)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
-        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(500),
+            "busy spawn returned before its bound: {:?}",
+            started.elapsed()
+        );
         drop(held);
 
-        // A non-busy spawn error returns at once.
-        let attempts = AtomicUsize::new(0);
-        let error = spawn_retry_busy(
-            || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                std::process::Command::new(dir.path().join("missing"))
-            },
-            std::time::Duration::from_secs(30),
-        )
-        .unwrap_err();
+        // A non-busy spawn error returns at once, well inside
+        // the bound a retry would consume.
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new(dir.path().join("missing"));
+        let error = spawn_retry_busy(&mut command, std::time::Duration::from_secs(30)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "non-busy spawn error was retried: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

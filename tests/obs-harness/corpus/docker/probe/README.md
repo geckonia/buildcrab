@@ -78,9 +78,9 @@ so the sidecar is optional even when requested.
 Stock runs generation host-side; the modelled step
 declares host execution the same way, with the
 request's dist/configdir as host inputs and the
-archive and sidecars as root files. No docker entry
-is claimed (#153). Each
-`dockerarg:NAME=value` passes as `--build-arg` in config order, then
+archive and sidecars as root files. Each
+`dockerarg:NAME=value` passes as `--build-arg` in config
+order, then
 `BUILD_FLAVOR=<flavor>` for a flavour build.
 
 Deliberate divergences from stock, recorded for the
@@ -118,6 +118,5 @@ that shape by name instead.
 dual-run exercises base-image loading and the
 milestone field), `buildcrab-failing` (copies an absent
 file), `buildcrab-unresolvable` (base image nothing
-provides). The harness wires these as unclaimed
-smoke/full docker tiers; no docker entry is claimed
-(#153).
+provides). The harness wires these as smoke/full
+docker tiers.

@@ -45,7 +45,7 @@ fixture for x86_64 and aarch64:
   creates `buildcrab-hello.x86_64-1.0.0.raw`, the
   modelled artifact name shape, then fails at
   `losetup` in the rootless harness venue, which has
-  no usable loop device (#271). Failing reaches the
+  no usable loop device. Failing reaches the
   same venue failure; unresolvable is scheduler
   unresolvable naming its missing package. No clean
   dual-run report exists yet, so no artifact suffix
@@ -91,7 +91,7 @@ disturl/buildtime, archive file). Stock silently
 removes an empty/failed containerinfo and succeeds
 with no archive at all; the modelled step fails
 closed instead, a deliberate divergence. Container
-SBOM from the saved archive stays refused (#234).
+SBOM from the saved archive stays refused.
 
 The corpus legs are wired: the kiwi backend in
 `corpus.sh` (smoke/full tiers, projects, recipe, package
@@ -125,11 +125,8 @@ the fixture arch ahead of the `kiwi-image:iso`
 Substitute referencing it, as the source config's
 `%ifarch` does; the reduction drops that conditional.
 The aarch64 leg's dual-run evidence is the same
-prep-evidence shape as x86_64: differences report, no
-entry is claimed. Left for the claiming change: a
-loop-capable venue (#271), then a clean full-tier
-dual-run against stock obs-build observing that
-shape; the scheduler `--kiwi-parameter` wiring the
-engine arm refused on is modelled, so the arms can
-compare, claimed or not. The claimed entry, README status, and
-integration status move only with that report.
+prep-evidence shape as x86_64: differences report.
+A clean full-tier dual-run against stock obs-build
+observing that shape needs a loop-capable venue; the
+scheduler `--kiwi-parameter` wiring the engine arm
+refused on is modelled, so the arms can compare.

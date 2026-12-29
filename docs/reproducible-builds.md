@@ -494,8 +494,8 @@ stay executor-owned.
   composer-internal timestamp or ordering inside them
   (repodata, iso volume and file timestamps, report
   stamps) the environment and umask do not reach
-  varies until that shape is modelled (#206). No
-  claim covers those shapes.
+  varies until that shape is modelled. No
+  reproducibility claim covers those shapes.
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on the offline archive types (`docker`, `oci`, `wsl`,
@@ -539,8 +539,8 @@ stay executor-owned.
   root archives, zip member order and timestamps)
   stay kiwi-ng's own, so a kiwi-internal timestamp or
   ordering inside them the environment and umask do
-  not reach varies until that shape is modelled
-  (#206). The closure install steps carry the canonical
+  not reach varies until that shape is modelled.
+  The closure install steps carry the canonical
   build environment under the canonical umask and the
   judged epoch, declared or flag-only alike; an
   explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
@@ -552,8 +552,6 @@ The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are wired as described above; the rpm
 buildhost/buildtime and payload-mtime waivers stay without
-the declaration, and no tuple is reproducibility-claimed.
-The remaining writer-owned shapes are likewise unclaimed:
-module-stream builds remain #119, and containerinfo
-(#153) and the preinstallimage corpus claim (#154) carry
-no reproducibility claim.
+the declaration. Module-stream builds, containerinfo,
+and the preinstallimage corpus carry no reproducibility
+claim.

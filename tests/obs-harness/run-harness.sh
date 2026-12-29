@@ -26,7 +26,7 @@
 # inventing one. In dual mode the same declaration (rpm
 # only) shrinks the comparator buildhost/buildtime and
 # payload-mtime waivers to exact. Neither mode claims
-# reproducibility by itself (#249); the build uid/gid perturbs
+# reproducibility by itself; the build uid/gid perturbs
 # through the capture shim rewriting the engine argv
 # --uid (baseline 399:399, perturbed 1000:1000); every
 # build capture's delegated argv is verified to carry

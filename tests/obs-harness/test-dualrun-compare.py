@@ -10651,7 +10651,7 @@ finally:
     shutil.rmtree(tmp)
 
 
-# Matched reproducible profile (#244): declaring the epoch
+# Matched reproducible profile: declaring the epoch
 # shrinks the buildhost/buildtime and payload-mtime waivers
 # away; without the declaration they stay. PAYLOAD mtime is
 # epoch+1 for this epoch.

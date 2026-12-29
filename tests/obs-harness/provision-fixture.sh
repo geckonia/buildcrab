@@ -2227,9 +2227,9 @@ request_dod_rechecks() {
 dod_payload_state() {
     # Corpus packages as arguments, _result XML on stdin.
     # Prints the reasons the download-on-demand payload is
-    # not proven ready and returns nonzero whenever it is
-    # not; prints nothing and succeeds only on positive
-    # proof, judged by the shared model in obs_model.py: a
+    # not ready and returns nonzero whenever it is not;
+    # prints nothing and succeeds only on positive proof,
+    # judged by the shared model in obs_model.py: a
     # complete result list naming every corpus package
     # exactly once (and no package beyond the retained
     # other-tier corpus in $DOD_ALLOWED_PACKAGES), each
@@ -2290,8 +2290,8 @@ PYEOF
 aux_packages_state() {
     # Auxiliary packages as arguments, _result XML on
     # stdin. Prints why the auxiliary packages are not
-    # proven built and returns nonzero whenever they are
-    # not; prints nothing and succeeds only when every
+    # built and returns nonzero whenever they are not;
+    # prints nothing and succeeds only when every
     # expected package succeeded in the intended
     # project/repository/arch ($AUX_PROJECT/$REPO/$ARCH),
     # judged by the shared result model: compact XML

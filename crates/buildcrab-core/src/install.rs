@@ -370,10 +370,96 @@ impl std::error::Error for PlanError {}
 pub struct StepOutcome {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
-    /// Combined stdout/stderr captured from the step.
+    /// Combined stdout/stderr captured from the step,
+    /// retained head-and-tail at
+    /// [`MAX_STEP_OUTPUT_BYTES`] per stream with a
+    /// truncation marker naming dropped bytes.
     pub output: String,
     /// The step was killed at the timeout.
     pub timed_out: bool,
+}
+
+/// Retained-output bound for one captured step stream,
+/// shared by every executor: the in-root executor caps
+/// stdout and stderr each at this bound, the container
+/// executor caps the combined stream at it. Recipe output
+/// is untrusted and unbounded; retention past the bound
+/// would let a spewing step grow engine memory until the
+/// process is killed, losing the verdict and the log.
+pub const MAX_STEP_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Bounded step-output capture: head and tail retained up
+/// to [`MAX_STEP_OUTPUT_BYTES`], the middle drained and
+/// discarded. The caller keeps reading the pipe either
+/// way, so the step never blocks on a full pipe; the
+/// finished bytes carry a truncation marker naming the
+/// dropped byte count between head and tail, so failure
+/// classification markers at the end survive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundedStepOutput {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    dropped: u64,
+}
+
+impl BoundedStepOutput {
+    const HEAD_BYTES: usize = MAX_STEP_OUTPUT_BYTES / 2;
+    const TAIL_BYTES: usize = MAX_STEP_OUTPUT_BYTES - Self::HEAD_BYTES;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one drained chunk, discarding past the bound.
+    pub fn push(&mut self, mut chunk: &[u8]) {
+        if self.head.len() < Self::HEAD_BYTES {
+            let take = (Self::HEAD_BYTES - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() > Self::TAIL_BYTES {
+            // The chunk alone covers the whole tail; every
+            // earlier tail byte is dropped with its excess.
+            self.dropped += self.tail.len() as u64 + (chunk.len() - Self::TAIL_BYTES) as u64;
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - Self::TAIL_BYTES..]);
+            return;
+        }
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > 2 * Self::TAIL_BYTES {
+            // Trim in bulk so a spewing step does not pay a
+            // memmove of the whole tail per chunk; retained
+            // memory stays within head + 2 * tail + chunk.
+            let excess = self.tail.len() - Self::TAIL_BYTES;
+            self.tail.drain(..excess);
+            self.dropped += excess as u64;
+        }
+    }
+
+    /// The retained bytes: the exact output at or under
+    /// the bound, else head, truncation marker naming the
+    /// dropped bytes, and tail.
+    pub fn finish(mut self) -> Vec<u8> {
+        if self.dropped == 0 && self.tail.len() <= Self::TAIL_BYTES {
+            self.head.extend_from_slice(&self.tail);
+            return self.head;
+        }
+        let excess = self.tail.len().saturating_sub(Self::TAIL_BYTES);
+        self.dropped += excess as u64;
+        let marker = format!(
+            "\n[buildcrab: step output truncated: dropped {} bytes past the \
+             {MAX_STEP_OUTPUT_BYTES} byte retained-output bound; head and tail retained]\n",
+            self.dropped
+        );
+        let mut output = self.head;
+        output.extend_from_slice(marker.as_bytes());
+        output.extend_from_slice(&self.tail[excess..]);
+        output
+    }
 }
 
 impl StepOutcome {
@@ -479,7 +565,8 @@ pub struct StepReport {
     pub phase: Option<InstallPhase>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
-    /// Combined output captured from the step.
+    /// Combined output captured from the step, bounded
+    /// as [`StepOutcome::output`].
     pub output: String,
     /// The step was killed at the timeout.
     pub timed_out: bool,
@@ -872,6 +959,61 @@ mod tests {
             .find(|metric| metric.name == name)
             .map(|metric| metric.counter.count)
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn bounded_step_output_keeps_exact_output_at_the_bound() {
+        let mut capture = BoundedStepOutput::new();
+        capture.push(b"head");
+        capture.push(b"tail");
+        assert_eq!(capture.finish(), b"headtail");
+        let mut capture = BoundedStepOutput::new();
+        capture.push(&vec![b'x'; MAX_STEP_OUTPUT_BYTES]);
+        let finished = capture.finish();
+        assert_eq!(finished.len(), MAX_STEP_OUTPUT_BYTES);
+        assert!(!String::from_utf8_lossy(&finished).contains("truncated"));
+    }
+
+    #[test]
+    fn bounded_step_output_drops_the_middle_and_names_it() {
+        // One byte past the bound drops exactly that byte
+        // from the middle; a large spew retains the first
+        // and last halves with the dropped count named,
+        // chunked or in one push alike.
+        let mut capture = BoundedStepOutput::new();
+        capture.push(&vec![b'x'; MAX_STEP_OUTPUT_BYTES + 1]);
+        let finished = String::from_utf8_lossy(&capture.finish()).into_owned();
+        assert!(finished.contains("dropped 1 bytes"), "{finished:.80}");
+        for chunked in [false, true] {
+            let mut capture = BoundedStepOutput::new();
+            let spew = {
+                let mut spew = b"HEAD".to_vec();
+                spew.extend(vec![b'x'; 3 * MAX_STEP_OUTPUT_BYTES]);
+                spew.extend_from_slice(b"TAIL");
+                spew
+            };
+            if chunked {
+                for chunk in spew.chunks(8192) {
+                    capture.push(chunk);
+                }
+            } else {
+                capture.push(&spew);
+            }
+            let finished = capture.finish();
+            assert!(
+                finished.len() <= MAX_STEP_OUTPUT_BYTES + 256,
+                "{} bytes retained",
+                finished.len()
+            );
+            let text = String::from_utf8_lossy(&finished);
+            assert!(text.starts_with("HEAD"), "head retained");
+            assert!(text.ends_with("TAIL"), "tail retained");
+            let dropped = spew.len() - MAX_STEP_OUTPUT_BYTES;
+            assert!(
+                text.contains(&format!("dropped {dropped} bytes")),
+                "marker names {dropped} dropped bytes"
+            );
+        }
     }
 
     #[test]

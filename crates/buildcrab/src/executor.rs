@@ -54,7 +54,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use buildcrab_core::install::{ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome};
+use buildcrab_core::install::{
+    BoundedStepOutput, ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome,
+};
 use buildcrab_core::runner::RunAs;
 
 /// Default build user identity inside the root. Binary-internal:
@@ -801,10 +803,23 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
     std::thread::spawn(move || {
         let result = match pipe {
             Some(mut pipe) => {
-                let mut buf = Vec::new();
-                pipe.read_to_end(&mut buf)
-                    .map(|_| buf)
-                    .map_err(|error| error.to_string())
+                // Drain in chunks into the shared bounded
+                // capture: past the retained-output bound
+                // bytes discard as they arrive, so a
+                // spewing step neither grows engine memory
+                // nor blocks on a full pipe.
+                let mut capture = BoundedStepOutput::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break Ok(capture.finish()),
+                        Ok(read) => capture.push(&chunk[..read]),
+                        // read_to_end retried interrupted
+                        // reads; the chunked drain does too.
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) => break Err(error.to_string()),
+                    }
+                }
             }
             None => Ok(Vec::new()),
         };
@@ -1674,6 +1689,41 @@ mod tests {
             outcome
                 .output
                 .contains(&dir.path().canonicalize().unwrap().display().to_string())
+        );
+    }
+
+    #[test]
+    fn spew_output_is_bounded_head_and_tail() {
+        // A step spewing past the retained-output cap keeps
+        // draining, retains head and tail with a truncation
+        // marker naming the dropped bytes, and still
+        // reports its exit code.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(
+                &step(
+                    "sh",
+                    &[
+                        "-c",
+                        "printf HEAD-MARKER; head -c 3000000 /dev/zero | tr '\\0' x; \
+                         printf TAIL-MARKER; exit 3",
+                    ],
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(3));
+        assert!(
+            outcome.output.len() < 1_100_000,
+            "retained output unbounded: {} bytes",
+            outcome.output.len()
+        );
+        assert!(outcome.output.contains("HEAD-MARKER"), "head retained");
+        assert!(outcome.output.contains("TAIL-MARKER"), "tail retained");
+        assert!(
+            outcome.output.contains("truncated") && outcome.output.contains("dropped"),
+            "truncation marker names dropped bytes"
         );
     }
 

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crate::Stage;
 use crate::backend::BuildCommand;
-use crate::install::{ExecutorError, Step, StepExecutor, StepOutcome};
+use crate::install::{BoundedStepOutput, ExecutorError, Step, StepExecutor, StepOutcome};
 use crate::metrics::{Metrics, stage_metric};
 
 /// Absolute POSIX path inside the container or the prepared root.
@@ -2822,7 +2822,10 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
 pub struct ProcessOutcome {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
-    /// Combined stdout/stderr captured from the process.
+    /// Combined stdout/stderr captured from the process,
+    /// retained head-and-tail at the shared
+    /// retained-output bound with a truncation marker
+    /// naming dropped bytes.
     pub output: String,
     /// The process was killed at the timeout.
     pub timed_out: bool,
@@ -3455,6 +3458,10 @@ impl SystemExecutor {
                 loop {
                     match pipe.read(&mut buffer) {
                         Ok(0) => break,
+                        // Interrupted reads retry, as
+                        // read_to_end would; they are not
+                        // output loss.
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         Ok(read) => {
                             if sender.send(Chunk::Data(buffer[..read].to_vec())).is_err() {
                                 return;
@@ -3475,10 +3482,14 @@ impl SystemExecutor {
             });
         }
         drop(sender);
-        let mut output: Vec<u8> = Vec::new();
+        // Retained output is capped head-and-tail at the
+        // shared bound; chunks past it drain and discard
+        // so a spewing step cannot grow engine memory or
+        // block on a full pipe.
+        let mut output = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let collect = |receiver: &std::sync::mpsc::Receiver<Chunk>,
-                       output: &mut Vec<u8>,
+                       output: &mut BoundedStepOutput,
                        readers_done: &mut usize,
                        wait: std::time::Duration|
          -> bool {
@@ -3490,9 +3501,9 @@ impl SystemExecutor {
                 }
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 match receiver.recv_timeout(remaining) {
-                    Ok(Chunk::Data(chunk)) => output.extend_from_slice(&chunk),
+                    Ok(Chunk::Data(chunk)) => output.push(&chunk),
                     Ok(Chunk::ReadError(message)) => {
-                        output.extend_from_slice(message.as_bytes());
+                        output.push(message.as_bytes());
                         *readers_done += 1;
                     }
                     Ok(Chunk::Done) => *readers_done += 1,
@@ -3588,7 +3599,7 @@ impl SystemExecutor {
         Ok(ProcessOutcome {
             exit_code: status.code(),
             signal,
-            output: String::from_utf8_lossy(&output).into_owned(),
+            output: String::from_utf8_lossy(&output.finish()).into_owned(),
             timed_out,
         })
     }
@@ -6842,6 +6853,41 @@ mod tests {
         assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
         assert!(!outcome.timed_out, "{outcome:?}");
         assert!(outcome.output.contains("done"), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_spew_output_is_bounded_head_and_tail() {
+        // A step spewing past the retained-output cap keeps
+        // draining (never blocks on a full pipe), retains
+        // head and tail with a truncation marker naming the
+        // dropped bytes, and still reports its exit code.
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf HEAD-MARKER; head -c 3000000 /dev/zero | tr '\\0' x; \
+                         printf TAIL-MARKER; exit 3"
+                            .into(),
+                    ],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(3), "{outcome:?}");
+        assert!(
+            outcome.output.len() < 1_100_000,
+            "retained output unbounded: {} bytes",
+            outcome.output.len()
+        );
+        assert!(outcome.output.contains("HEAD-MARKER"), "head retained");
+        assert!(outcome.output.contains("TAIL-MARKER"), "tail retained");
+        assert!(
+            outcome.output.contains("truncated") && outcome.output.contains("dropped"),
+            "truncation marker names dropped bytes"
+        );
     }
 
     #[cfg(unix)]

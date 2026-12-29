@@ -386,13 +386,25 @@ stay executor-owned.
   file's modification time before flatpak-builder 1.5,
   the fixed epoch 1321009871 since; an override of 0
   disables the epoch in the build environment, a shape
-  the request contract already refuses), an undeclared
-  job count pins to `--jobs=1` instead of following the
-  CPU count, and the builder and bundle steps carry the
-  canonical build environment in both execution modes,
-  as do the rpm-closure install steps in the OBS
-  closure shape, so closure install scriptlets see the
-  declared epoch instead of ambient values. A manifest
+  the request contract already refuses) and
+  `--disable-cache`, so no cached module result from an
+  earlier build is reused; clean steps remove the
+  OSTree repository and the builder state directory
+  before the builder runs, so a reused root carries no
+  parent commit into the export and no earlier builder
+  state is read back, running as the builder does (as
+  root in the rpm-closure shape); an undeclared job
+  count pins to `--jobs=1` instead of following the
+  CPU count; and the builder and bundle steps carry
+  the canonical build environment in both execution
+  modes, as do the rpm-closure install steps in the
+  OBS closure shape,
+  so closure install scriptlets see the declared epoch
+  instead of ambient values. AppStream composition is
+  not pinned to the epoch, so a manifest that does not
+  set `appstream-compose: false` refuses under the
+  profile, as does an active module setting
+  `no-python-timestamp-fix`. A manifest
   `build-options` env entry naming a
   canonical profile key with a non-profile value
   refuses naming the key, at top level and in every
@@ -408,20 +420,11 @@ stay executor-owned.
   reach the build. `test-args` affect tests only, and
   `config-opts`, `secret-opts`, and `build-commands`
   are the recipe's own configure/build arguments, not
-  judged env carriers. Bounds not pinned (#268): the
-  step environment fixes the builder and bundle
-  processes, but only the epoch is carried into the
-  module sandbox, so sandbox defaults such as
-  `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
-  canonical `C.UTF-8`, and step-environment inheritance
-  into the sandbox (timezone, hash seeds) is not claimed;
-  the OSTree repository under the build directory is
-  not recreated per build, so a
-  reused root can carry a parent commit into the
-  export; the builder state-directory cache and
-  appstream composition are flatpak-builder's, judged
-  only by the perturbed-rerun gate. No claim covers
-  those shapes (#268).
+  judged env carriers. The step environment fixes the
+  builder and bundle processes, but only the epoch is
+  carried into the module sandbox: sandbox defaults
+  such as `LC_ALL=en_US.utf8`, timezone, and hash seeds
+  are flatpak-builder's, not the canonical profile's.
 
 - preinstallimage: the closure install steps and the
   records, tar, info, and compression steps carry the

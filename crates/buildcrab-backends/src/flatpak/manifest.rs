@@ -53,6 +53,11 @@ pub struct Manifest {
     pub branch: Option<String>,
     /// Base metadata file from the `metadata` key, when set.
     pub metadata: Option<String>,
+    /// The `appstream-compose` key as written; `None` is the
+    /// flatpak-builder default (compose runs). Modelled so the
+    /// reproducible profile can refuse composition it does not
+    /// pin to the declared epoch.
+    pub appstream_compose: Option<bool>,
     /// Version from the `#!BuildVersion:` comment, `0` when absent.
     pub build_version: String,
     /// Top-level `build-options` as written, reduced to
@@ -81,6 +86,10 @@ pub struct Module {
     /// License files relative to the module source directory.
     pub license_files: Vec<String>,
     pub disabled: bool,
+    /// The module `no-python-timestamp-fix` key: the builder
+    /// leaves `*.py[oc]` header timestamps unfixed. Modelled
+    /// for the reproducible profile judgement.
+    pub no_python_timestamp_fix: bool,
     pub only_arches: Vec<String>,
     pub skip_arches: Vec<String>,
     /// Module `build-options` as written, reduced to the
@@ -259,6 +268,8 @@ struct RawManifest {
     sdk: Option<String>,
     branch: Option<String>,
     metadata: Option<String>,
+    #[serde(rename = "appstream-compose", alias = "appstream_compose", default)]
+    appstream_compose: Option<bool>,
     #[serde(rename = "extension-tag", alias = "extension_tag")]
     extension_tag: Option<serde_json::Value>,
     #[serde(rename = "token-type", alias = "token_type", default)]
@@ -391,6 +402,7 @@ impl RawManifest {
             sdk,
             branch: self.branch,
             metadata: self.metadata,
+            appstream_compose: self.appstream_compose,
             build_version,
             build_options: self
                 .build_options
@@ -664,6 +676,18 @@ struct RawModule {
     license_files: Vec<String>,
     #[serde(default)]
     disabled: bool,
+    #[serde(
+        rename = "no-python-timestamp-fix",
+        alias = "no-python-timestamp_fix",
+        alias = "no-python_timestamp-fix",
+        alias = "no-python_timestamp_fix",
+        alias = "no_python-timestamp-fix",
+        alias = "no_python-timestamp_fix",
+        alias = "no_python_timestamp-fix",
+        alias = "no_python_timestamp_fix",
+        default
+    )]
+    no_python_timestamp_fix: bool,
     #[serde(rename = "only-arches", alias = "only_arches", default)]
     only_arches: Vec<String>,
     #[serde(rename = "skip-arches", alias = "skip_arches", default)]
@@ -733,6 +757,7 @@ impl RawModule {
             subdir: self.subdir,
             license_files: self.license_files,
             disabled: self.disabled,
+            no_python_timestamp_fix: self.no_python_timestamp_fix,
             only_arches: self.only_arches,
             skip_arches: self.skip_arches,
             build_options: self

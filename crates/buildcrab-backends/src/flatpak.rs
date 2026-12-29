@@ -66,12 +66,23 @@
 //! `--override-source-date-epoch=<epoch>` (replacing the
 //! builder default epoch: the manifest file's
 //! modification time before flatpak-builder 1.5, the
-//! fixed epoch 1321009871 since), jobs pin to one when
-//! the request declares none, and the builder and bundle
-//! steps carry the canonical build environment, as do
-//! the rpm-closure install steps in the OBS closure
-//! shape, so closure install scriptlets see the declared
-//! epoch instead of ambient values. A manifest
+//! fixed epoch 1321009871 since) and `--disable-cache`,
+//! so no cached module result from an earlier build is
+//! reused; clean steps remove the OSTree repository and
+//! the builder state directory before the builder runs,
+//! so the export carries no parent commit from a reused
+//! root and no earlier builder state is read back. The
+//! clean steps run as the builder does, as root in the
+//! rpm-closure shape. Jobs pin to one when the request
+//! declares none, and the builder and bundle steps
+//! carry the canonical build environment, as do the
+//! rpm-closure install steps in the OBS closure shape,
+//! so closure install scriptlets see the
+//! declared epoch instead of ambient values. AppStream
+//! composition is not pinned to the epoch, so a manifest
+//! that does not set `appstream-compose: false` refuses
+//! under the profile, as does an active module setting
+//! `no-python-timestamp-fix`. A manifest
 //! `build-options` env entry naming a canonical
 //! profile key with a non-profile value refuses naming
 //! the key, at top level and per module, in the flat
@@ -86,9 +97,9 @@
 //! only the epoch is carried into the module sandbox
 //! (via the argv override), so sandbox defaults such as
 //! `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
-//! canonical `C.UTF-8`, and step-environment inheritance
-//! into the sandbox (timezone, hash seeds) is not
-//! claimed (bound tracked with the other flatpak bounds, #268).
+//! canonical `C.UTF-8`; timezone and hash-seed values
+//! inside the sandbox are flatpak-builder's defaults,
+//! not the step environment's.
 //! `test-args` affect tests only, and `config-opts`,
 //! `secret-opts`, and `build-commands` are the recipe's
 //! own configure/build arguments, not judged env
@@ -1102,13 +1113,16 @@ impl FlatpakBackend {
         } else {
             Step::build("flatpak-bundle", bundle).with_env(profile_env)
         };
+        let mut build_steps = reproducible_clean_steps(request, &paths, builder_step.run_as)?;
+        build_steps.push(builder_step);
+        build_steps.push(bundle_step);
         let mut plan = BuildPlan::new(declaration, context.mode())
             .with_install(install.map_or_else(
                 || InstallPlan::new(Vec::new()).expect("empty install plan is valid"),
                 |install| install.plan,
             ))
             .with_directories(directories)
-            .with_build_steps(vec![builder_step, bundle_step])
+            .with_build_steps(build_steps)
             .with_artifact_specs(vec![spec]);
         if closure {
             plan = plan.with_config_files(vec![ConfigFile {
@@ -1163,8 +1177,8 @@ fn builder_and_bundle_commands(
         &paths.repo_dir,
     )?;
     let builder = builder.with_leading_arg(format!(
-        "--state-dir={}/.flatpak-builder",
-        validate_argv_dir("build directory", request.root_layout().build())?
+        "--state-dir={}",
+        validate_argv_dir("builder state directory", &paths.state_dir)?
     ))?;
     // The reproducible profile arms on a declared epoch:
     // the epoch override travels in argv, replacing the
@@ -1180,7 +1194,10 @@ fn builder_and_bundle_commands(
     let builder = match request.source_date_epoch() {
         Some(epoch) => {
             judge_manifest_profile_env(manifest, request.arch(), epoch)?;
-            builder.with_leading_arg(format!("--override-source-date-epoch={epoch}"))?
+            judge_manifest_profile_shape(manifest, request.arch())?;
+            builder
+                .with_leading_arg(format!("--override-source-date-epoch={epoch}"))?
+                .with_leading_arg("--disable-cache")?
         }
         None => builder,
     };
@@ -1197,6 +1214,80 @@ fn builder_and_bundle_commands(
         &paths.other_dir,
     )?;
     Ok((builder, bundle))
+}
+
+/// The reproducible profile's fresh-state steps: remove
+/// the OSTree repository and the builder state directory
+/// before the builder runs, so a reused root carries no
+/// parent commit into the export and no earlier builder
+/// state is read back beside `--disable-cache`, which
+/// stops cache reuse but leaves the state tree itself in
+/// place. Empty without a declared epoch: the epoch-less
+/// plan is the stock shape. The steps run as the builder
+/// step does, as root in the rpm-closure shape, so they
+/// can remove trees an earlier profile build left under
+/// the same identity. Both paths are the exact paths the
+/// builder argv carries, layout-validated disjoint from
+/// the sources, builder build, other, home, rpms, and
+/// srpms directories.
+fn reproducible_clean_steps(
+    request: &BuildRequest,
+    paths: &LayoutPaths,
+    run_as: RunAs,
+) -> Result<Vec<Step>, BackendError> {
+    if request.source_date_epoch().is_none() {
+        return Ok(Vec::new());
+    }
+    let repo_dir = validate_argv_dir("repo directory", &paths.repo_dir)?;
+    let state_dir = validate_argv_dir("builder state directory", &paths.state_dir)?;
+    let mut steps = Vec::new();
+    for (id, path) in [
+        ("clean-ostree-repo", repo_dir),
+        ("clean-builder-state", state_dir),
+    ] {
+        steps.push(
+            Step::build(id, BuildCommand::new("rm", vec!["-rf".into(), path])?).with_run_as(run_as),
+        );
+    }
+    Ok(steps)
+}
+
+/// Judge the manifest shapes the reproducible profile does
+/// not pin: AppStream composition (the manifest
+/// `appstream-compose` key, defaulting to on) composes
+/// release dates, screenshot media, and icons outside the
+/// epoch override, and an active module's
+/// `no-python-timestamp-fix` leaves `*.py[oc]` header
+/// timestamps unfixed. Both refuse under a declared epoch
+/// instead of passing unjudged; an inactive module never
+/// reaches the build and passes.
+fn judge_manifest_profile_shape(manifest: &Manifest, arch: &str) -> Result<(), BackendError> {
+    if manifest.appstream_compose != Some(false) {
+        return Err(BackendError::Unsupported(
+            "flatpak manifest does not set appstream-compose: false: \
+             AppStream composition is not pinned to the declared \
+             source_date_epoch"
+                .into(),
+        ));
+    }
+    fn judge_modules(modules: &[Module], arch: &str) -> Result<(), BackendError> {
+        for module in modules {
+            if !module.is_active(arch) {
+                continue;
+            }
+            if module.no_python_timestamp_fix {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak module {:?} sets no-python-timestamp-fix: \
+                     *.py[oc] header timestamps are not pinned to the \
+                     declared source_date_epoch",
+                    module.name
+                )));
+            }
+            judge_modules(&module.modules, arch)?;
+        }
+        Ok(())
+    }
+    judge_modules(&manifest.modules, arch)
 }
 
 /// Provider-owns-root plan: `flatpak-builder` owns the
@@ -1273,6 +1364,11 @@ fn provider_flatpak_plan(
         Step::build("flatpak-bundle", bundle).with_env(profile_env)
     };
     steps.insert(0, provider_dirs_step(&directories)?);
+    steps.extend(reproducible_clean_steps(
+        request,
+        &paths,
+        builder_step.run_as,
+    )?);
     steps.push(builder_step);
     steps.push(bundle_step);
     let spec = ArtifactSpec::new(
@@ -1980,6 +2076,7 @@ struct LayoutPaths {
     other_posix: String,
     build_dir: PathBuf,
     repo_dir: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl LayoutPaths {
@@ -2046,6 +2143,7 @@ impl LayoutPaths {
         // shim config file. Shapes that never write the
         // shim do not reserve its directory.
         let state_dir = layout.build().join(".flatpak-builder");
+        validate_argv_dir("builder state directory", &state_dir)?;
         let shim_dir = Path::new(BWRAP_SHIM_PATH.trim_start_matches('/'))
             .parent()
             .expect("shim path has a parent directory")
@@ -2077,6 +2175,7 @@ impl LayoutPaths {
             other_posix,
             build_dir,
             repo_dir,
+            state_dir,
         })
     }
 }
@@ -3073,6 +3172,7 @@ runtime: org.example.Platform
 sdk: org.example.Sdk
 runtime-version: '1'
 command: app
+appstream-compose: false
 modules:
 - name: app
   buildsystem: simple
@@ -3194,6 +3294,15 @@ modules:
             !args.iter().any(|arg| arg.starts_with("--jobs")),
             "{args:?}"
         );
+        assert!(!args.contains(&"--disable-cache".to_owned()), "{args:?}");
+        assert!(
+            !built
+                .build_steps()
+                .iter()
+                .any(|step| { step.id == "clean-ostree-repo" || step.id == "clean-builder-state" }),
+            "{:?}",
+            built.build_steps()
+        );
         assert!(built.build_steps()[0].env.is_empty());
         assert!(built.build_steps()[1].env.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3217,6 +3326,41 @@ modules:
                 "{mode:?} {args:?}"
             );
             assert!(args.contains(&"--jobs=1".to_owned()), "{mode:?} {args:?}");
+            assert!(
+                args.contains(&"--disable-cache".to_owned()),
+                "{mode:?} {args:?}"
+            );
+            // No screenshot-mirroring or compose argument
+            // rewrites declared references; composition
+            // itself refuses unless the manifest disables it.
+            assert!(
+                !args.iter().any(|arg| {
+                    arg.starts_with("--mirror-screenshots-url") || arg.starts_with("--compose-")
+                }),
+                "{mode:?} {args:?}"
+            );
+            let steps = built.build_steps();
+            let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
+            let builder_at = ids.iter().position(|id| *id == "flatpak-builder").unwrap();
+            assert_eq!(
+                &ids[builder_at - 2..builder_at],
+                ["clean-ostree-repo", "clean-builder-state"],
+                "{mode:?} {ids:?}"
+            );
+            assert_eq!(builder.run_as, RunAs::BuildUser, "{mode:?}");
+            for (id, path) in [
+                ("clean-ostree-repo", "BUILD/repo"),
+                ("clean-builder-state", "BUILD/.flatpak-builder"),
+            ] {
+                let clean = steps.iter().find(|step| step.id == id).unwrap();
+                assert_eq!(clean.command.program(), "rm", "{mode:?} {id}");
+                assert_eq!(
+                    clean.command.resolved_args("/buildroot").unwrap(),
+                    ["-rf", path],
+                    "{mode:?} {id}"
+                );
+                assert_eq!(clean.run_as, builder.run_as, "{mode:?} {id}");
+            }
             let bundle = built
                 .build_steps()
                 .iter()
@@ -3267,7 +3411,11 @@ modules:
                 .with_source_date_epoch(1_767_225_600)
                 .unwrap();
             let built = plan(&backend, &request).unwrap();
-            let builder = &built.build_steps()[0];
+            let builder = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "flatpak-builder")
+                .unwrap();
             for key in [
                 "FLATPAK_SYSTEM_DIR",
                 "FLATPAK_USER_DIR",
@@ -3277,21 +3425,242 @@ modules:
             ] {
                 assert!(builder.env.contains_key(key), "{label} {key}");
             }
-            if label == "repro-closure" {
+            // The closure shape builds as root, so it cleans
+            // as root: a repository or state directory a
+            // previous closure build left root-owned is
+            // still removed. The staged-bundle pair cleans
+            // as the build user, as it builds.
+            let expected_run_as = if label == "repro-closure" {
                 assert!(builder.env.contains_key("FLATPAK_BWRAP"), "{label}");
+                RunAs::Root
+            } else {
+                RunAs::BuildUser
+            };
+            assert_eq!(builder.run_as, expected_run_as, "{label}");
+            for id in ["clean-ostree-repo", "clean-builder-state"] {
+                let clean = built
+                    .build_steps()
+                    .iter()
+                    .find(|step| step.id == id)
+                    .unwrap();
+                assert_eq!(clean.run_as, expected_run_as, "{label} {id}");
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
         // Declared jobs are a declared input and stay honoured.
         let request = request.with_jobs(NonZeroU32::new(4).unwrap());
         let built = plan(&backend, &request).unwrap();
-        let args = built.build_steps()[0]
+        let args = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "flatpak-builder")
+            .unwrap()
             .command
             .resolved_args("/buildroot")
             .unwrap();
         assert!(args.contains(&"--jobs=4".to_owned()), "{args:?}");
         assert!(!args.contains(&"--jobs=1".to_owned()), "{args:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reproducible_clean_steps_remove_reused_root_state() {
+        // The clean steps as planned remove a pre-existing
+        // repository and builder state from a reused root
+        // and leave sibling build content in place.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("repro-clean-run", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-flatpak-repro-clean-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for path in [
+            "BUILD/repo/refs/heads/app/org.example.App",
+            "BUILD/.flatpak-builder/cache",
+            "BUILD/build-dir/files",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join("BUILD/repo/refs/heads/app/org.example.App/commit"),
+            "parent",
+        )
+        .unwrap();
+        std::fs::write(root.join("BUILD/.flatpak-builder/cache/module"), "cached").unwrap();
+        std::fs::write(root.join("BUILD/build-dir/files/app"), "built").unwrap();
+        for id in ["clean-ostree-repo", "clean-builder-state"] {
+            let step = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == id)
+                .unwrap_or_else(|| panic!("{id} step"));
+            let status = std::process::Command::new(step.command.program())
+                .args(step.command.resolved_args("").unwrap())
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{id}");
+        }
+        assert!(!root.join("BUILD/repo").exists());
+        assert!(!root.join("BUILD/.flatpak-builder").exists());
+        assert!(root.join("BUILD/build-dir/files/app").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_refuses_unpinned_appstream_and_python_timestamps() {
+        let backend = FlatpakBackend::default();
+        // AppStream composition defaults on and is not pinned
+        // to the epoch: absent and true refuse under a
+        // declared epoch in both modes, and pass epoch-less.
+        for (label, content) in [
+            (
+                "repro-appstream-absent",
+                LOCAL_YAML.replace("appstream-compose: false\n", ""),
+            ),
+            (
+                "repro-appstream-true",
+                LOCAL_YAML.replace("appstream-compose: false", "appstream-compose: true"),
+            ),
+            (
+                "repro-appstream-alias",
+                LOCAL_YAML.replace("appstream-compose: false", "appstream_compose: true"),
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            plan(&backend, &request).unwrap();
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            for mode in [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot] {
+                let error = backend.plan(&PlanContext::new(&request, mode)).unwrap_err();
+                assert!(
+                    error.to_string().contains("appstream-compose"),
+                    "{label} {mode:?}: {error}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // An active module leaving *.py[oc] header timestamps
+        // unfixed refuses naming the module; an inactive one
+        // never reaches the build and passes.
+        let active = LOCAL_YAML.replace(
+            "  buildsystem: simple\n",
+            "  buildsystem: simple\n  no-python-timestamp-fix: true\n",
+        );
+        let (dir, request) = write_manifest("repro-python-fix", &active, bound_request());
+        plan(&backend, &request).unwrap();
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(
+            error.to_string().contains("no-python-timestamp-fix"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("\"app\""), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let inactive = LOCAL_YAML.replace(
+            "  buildsystem: simple\n",
+            "  buildsystem: simple\n  only-arches: [aarch64]\n  \
+             no-python-timestamp-fix: true\n",
+        );
+        let (dir, request) = write_manifest("repro-python-inactive", &inactive, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // GObject treats `-` and `_` as the same character in
+        // property names, so every spelling of the
+        // three-separator key refuses, not only the
+        // all-hyphen and all-underscore ones.
+        for (index, key) in [
+            "no-python-timestamp-fix",
+            "no-python-timestamp_fix",
+            "no-python_timestamp-fix",
+            "no-python_timestamp_fix",
+            "no_python-timestamp-fix",
+            "no_python-timestamp_fix",
+            "no_python_timestamp-fix",
+            "no_python_timestamp_fix",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let content = LOCAL_YAML.replace(
+                "  buildsystem: simple\n",
+                &format!("  buildsystem: simple\n  {key}: true\n"),
+            );
+            let label = format!("repro-python-spelling-{index}");
+            let (dir, request) = write_manifest(&label, &content, bound_request());
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            let error = plan(&backend, &request).unwrap_err();
+            assert!(
+                error.to_string().contains("no-python-timestamp-fix"),
+                "{key}: {error}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // A nested active module setting the key refuses
+        // naming the nested module; a disabled module
+        // setting it never reaches the build and passes.
+        let nested = LOCAL_YAML.replace(
+            "  sources:\n",
+            "  modules:\n  - name: nested\n    buildsystem: simple\n    \
+             no_python-timestamp-fix: true\n    sources:\n    - type: file\n      \
+             path: hello.txt\n  sources:\n",
+        );
+        let (dir, request) = write_manifest("repro-python-nested", &nested, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(
+            error.to_string().contains("no-python-timestamp-fix"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("\"nested\""), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let disabled = LOCAL_YAML.replace(
+            "  buildsystem: simple\n",
+            "  buildsystem: simple\n  disabled: true\n  \
+             no-python-timestamp-fix: true\n",
+        );
+        let (dir, request) = write_manifest("repro-python-disabled", &disabled, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The JSON spelling of either key refuses the same
+        // way, mixed separators included.
+        for (label, content, key) in [
+            (
+                "repro-json-appstream",
+                r#"{"app-id":"org.example.App","runtime":"org.example.Platform","sdk":"org.example.Sdk","runtime-version":"1","command":"app","appstream_compose":true,"modules":[{"name":"app","buildsystem":"simple","build-commands":["install -D hello.txt /app/hello.txt"],"sources":[{"type":"file","path":"hello.txt"}]}]}"#,
+                "appstream-compose",
+            ),
+            (
+                "repro-json-python",
+                r#"{"app-id":"org.example.App","runtime":"org.example.Platform","sdk":"org.example.Sdk","runtime-version":"1","command":"app","appstream-compose":false,"modules":[{"name":"app","buildsystem":"simple","no_python-timestamp-fix":true,"build-commands":["install -D hello.txt /app/hello.txt"],"sources":[{"type":"file","path":"hello.txt"}]}]}"#,
+                "no-python-timestamp-fix",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-flatpak-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("flatpak.json"), content).unwrap();
+            let request = bound_request()
+                .with_recipe("flatpak.json")
+                .unwrap()
+                .with_sources(dir.clone())
+                .unwrap()
+                .with_source_date_epoch(1_767_225_600)
+                .unwrap();
+            let error = plan(&backend, &request).unwrap_err();
+            assert!(error.to_string().contains(key), "{label}: {error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

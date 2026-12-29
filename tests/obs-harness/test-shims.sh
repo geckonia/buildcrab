@@ -743,8 +743,8 @@ grep -q 'FIXTURE_ARCH: ${FIXTURE_ARCH:-}' \
     || fail_test "worker compose does not pass FIXTURE_ARCH"
 # The binfmt bind rides only the emulated leg: the worker
 # compose carries no host binfmt mount, the overlay does,
-# and stand-up selects it only for an aarch64 fixture on a
-# non-aarch64 host.
+# and stand-up selects it only for an emulated fixture
+# on a foreign host.
 if grep -q 'host-binfmt-misc' \
         "$HARNESS_DIR/docker-compose.worker.yml"; then
     fail_test "worker compose binds host binfmt for native legs"
@@ -769,6 +769,64 @@ binfmt_overlay_case() {
     || fail_test "native aarch64 leg gets the binfmt overlay"
 [ -z "$(binfmt_overlay_case x86_64 x86_64)" ] \
     || fail_test "native x86_64 leg gets the binfmt overlay"
+for emulated in ppc64le s390x riscv64; do
+    [ "$(binfmt_overlay_case "$emulated" x86_64)" \
+        = "$HARNESS_DIR/docker-compose.worker-binfmt.yml" ] \
+        || fail_test "emulated $emulated leg gets no binfmt overlay"
+    [ "$(binfmt_overlay_case "$emulated" aarch64)" \
+        = "$HARNESS_DIR/docker-compose.worker-binfmt.yml" ] \
+        || fail_test "emulated $emulated leg on aarch64 gets no binfmt overlay"
+    [ -z "$(binfmt_overlay_case "$emulated" "$emulated")" ] \
+        || fail_test "native $emulated leg gets the binfmt overlay"
+done
+[ "$(binfmt_overlay_case x86_64 aarch64)" \
+    = "$HARNESS_DIR/docker-compose.worker-binfmt.yml" ] \
+    || fail_test "emulated x86_64 leg on aarch64 gets no binfmt overlay"
+[ -z "$(binfmt_overlay_case i586 x86_64)" ] \
+    || fail_test "native-compat i586 leg gets the binfmt overlay"
+# i586 has no emulation shape, so a foreign host
+# refuses by name through the shared corpus.sh
+# decision instead of standing up an undispatchable
+# leg; every entry point that can start the fixture
+# or worker consumes that decision.
+fixture_host_case() {
+    # $1 fixture arch, $2 host arch
+    bash -c '. "$1/corpus.sh"; require_fixture_host_arch test "$2" "$3"' \
+        _ "$HARNESS_DIR" "$1" "$2"
+}
+fixture_host_case i586 x86_64 \
+    || fail_test "native-compat i586 leg refused on x86_64"
+for foreign_host in aarch64 arm64 ppc64le s390x riscv64; do
+    if fixture_host_case i586 "$foreign_host" \
+            >"$tmp/i586-host.out" 2>&1; then
+        fail_test "i586 leg accepted on foreign host $foreign_host"
+    fi
+    grep -q "i586 fixture requires an x86_64 host (host is $foreign_host)" \
+        "$tmp/i586-host.out" \
+        || fail_test "i586 foreign-host refusal unnamed for $foreign_host"
+done
+# shellcheck disable=SC2016 # literal call-site text
+grep -q 'require_fixture_host_arch stand-up "$ARCH" "$(uname -m)"' \
+    "$HARNESS_DIR/stand-up.sh" \
+    || fail_test "stand-up does not refuse i586 on a foreign host"
+# shellcheck disable=SC2016 # literal call-site text
+grep -q 'require_fixture_host_arch run-harness "$ARCH" "$(uname -m)"' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness does not refuse i586 on a foreign host"
+# shellcheck disable=SC2016 # literal call-site text
+grep -q 'require_fixture_host_arch worker-entry "$FIXTURE_ARCH"' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not refuse i586 on a foreign host"
+# shellcheck disable=SC2016 # literal call-site text
+grep -q 'require_fixture_host_arch provision-fixture "$ARCH"' \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    || fail_test "provision-fixture does not refuse i586 on a foreign host"
+# The worker-entry registration set must equal the
+# overlay set, or an emulated leg loads the binfmt bind
+# yet never registers its hostarch and hangs.
+grep -q 'aarch64|ppc64le|s390x|riscv64|x86_64)' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry arch set drifts from the binfmt overlay set"
 
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
@@ -7126,12 +7184,15 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     done
     # The scheduler start mode is the corpus.sh table
     # stand-up consumes: backend-managed i586/x86_64,
-    # detached aarch64, no mode for other modelled
+    # detached qemu-emulation arches, no mode for other modelled
     # arches (stand-up refuses those by name).
     [ "$(scheduler_start_mode x86_64)" = backend-managed ] || exit 1
     [ "$(scheduler_start_mode i586)" = backend-managed ] || exit 1
     [ "$(scheduler_start_mode aarch64)" = detached ] || exit 1
-    for arch in armv7l ppc64le s390x riscv64 loongarch64 banana; do
+    for arch in ppc64le s390x riscv64; do
+        [ "$(scheduler_start_mode "$arch")" = detached ] || exit 1
+    done
+    for arch in armv7l loongarch64 banana; do
         ! scheduler_start_mode "$arch" || exit 1
     done
     variant_arch_allowed leap x86_64 || exit 1
@@ -11020,11 +11081,11 @@ ensure_sched_case banana 0
     || fail_test "ensure_bs_sched accepted an unmodelled arch"
 grep -q "no scheduler start mode" "$tmp/sched.out" \
     || fail_test "ensure_bs_sched unmodelled refusal unnamed"
-ensure_sched_case ppc64le 0
-[ "$sched_code" -ne 0 ] \
-    || fail_test "ensure_bs_sched accepted a modelled arch with no start mode"
-grep -q "no scheduler start mode for arch ppc64le" "$tmp/sched.out" \
-    || fail_test "ensure_bs_sched ppc64le refusal unnamed"
+ensure_sched_case riscv64 0
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_sched riscv64 absent failed: $(cat "$tmp/sched.out")"
+grep -q "wait:bs_sched riscv64 /srv/obs/log/bs_sched-riscv64.log bs_sched riscv64" "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched riscv64 did not start detached: $(cat "$tmp/sched.calls")"
 # Binfmt guard: enabled handler, binfmt_misc itself
 # enabled (sibling status), and F-pinned -- foreign
 # binaries exec inside the build root, where a

@@ -1,6 +1,6 @@
 # Emulated-leg overlay for the worker service: loaded only
-# when an aarch64 fixture runs on a non-aarch64 host, whose
-# build root executes through the host qemu-aarch64 binfmt
+# when a qemu-emulation fixture runs on a foreign host,
+# whose build root executes through the host qemu binfmt
 # registration. The container /proc masks binfmt_misc by
 # default, so the host registration directory binds in
 # read-only for worker-entry to check. Native legs never

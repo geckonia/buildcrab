@@ -3940,10 +3940,13 @@ stray prose
             steps[1].phase,
             Some(buildcrab_core::install::InstallPhase::Bulk)
         );
-        // Only the supported emulation pair installs with
-        // --ignorearch; this x86_64 request never does,
-        // whatever the host.
-        let ignorearch: &[&str] = &[];
+        // A modelled emulation pair installs with
+        // --ignorearch; a native x86_64 request does not.
+        let ignorearch: &[&str] = if crate::ignorearch_needed(std::env::consts::ARCH, "x86_64") {
+            &["--ignorearch"]
+        } else {
+            &[]
+        };
         let expected: [Vec<&str>; 2] = [
             [
                 &["--root", "/", "--install", "--nodeps"][..],
@@ -3980,33 +3983,53 @@ stray prose
 
     #[test]
     fn ignorearch_only_for_the_emulation_pairs() {
-        // Modelled qemu-user pairs from x86_64; modelling
-        // is not claiming (only aarch64 is claimed).
-        for target in ["aarch64", "ppc64le", "s390x", "riscv64"] {
-            assert!(crate::ignorearch_needed("x86_64", target), "{target}");
-            assert!(crate::modelled_cross_target("x86_64", target), "{target}");
+        // Modelled qemu-user pairs: any distinct pair of
+        // the emulation arches, from any host; modelling
+        // is not claiming (only aarch64 is claimed, and
+        // only from its dual-run leg).
+        for host in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"] {
+            for target in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"] {
+                assert_eq!(
+                    crate::ignorearch_needed(host, target),
+                    host != target,
+                    "{host} {target}"
+                );
+                assert!(
+                    crate::modelled_cross_target(host, target),
+                    "{host} {target}"
+                );
+            }
         }
-        // i586/i686 are native compat: modelled, no
-        // --ignorearch.
+        // i586/i686 are native compat on x86_64 only:
+        // modelled there, no --ignorearch; from a foreign
+        // host they are not modelled at all.
         for target in ["i586", "i686"] {
             assert!(!crate::ignorearch_needed("x86_64", target), "{target}");
             assert!(crate::modelled_cross_target("x86_64", target), "{target}");
+            assert!(!crate::modelled_cross_target("aarch64", target), "{target}");
         }
-        assert!(!crate::modelled_cross_target("aarch64", "x86_64"));
         assert!(!crate::modelled_cross_target("x86_64", "armv7l"));
-        // Native aliases keep RPM's architecture check.
+        assert!(!crate::modelled_cross_target("aarch64", "armv7l"));
+        // Native aliases keep RPM's architecture check:
+        // the ppc64le engine reports powerpc64.
         for (host, target) in [
-            ("x86_64", "x86_64"),
             ("x86", "i586"),
             ("x86", "i686"),
             ("powerpc64", "ppc64le"),
             ("powerpc64", "ppc64"),
-            ("aarch64", "aarch64"),
-            // The reverse pair is not a supported emulation.
-            ("aarch64", "x86_64"),
         ] {
             assert!(!crate::ignorearch_needed(host, target), "{host} {target}");
         }
+        // A little-endian powerpc64 engine is ppc64le; a
+        // big-endian one stays unmodelled.
+        assert_eq!(
+            crate::ignorearch_needed("powerpc64", "riscv64"),
+            cfg!(target_endian = "little")
+        );
+        assert_eq!(
+            crate::modelled_cross_target("powerpc64", "ppc64le"),
+            cfg!(target_endian = "little")
+        );
     }
 
     #[test]

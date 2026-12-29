@@ -83,9 +83,11 @@ case "$ENGINE" in
 esac
 # The download-on-demand repository per backend: repotype and
 # default URL. Rpm and flatpak build against Tumbleweed; deb
-# against Debian trixie main in the <baseurl>/<dist>/
-# <components> form the OBS guide documents for repotype
-# deb; arch against the Arch core repository; apk against
+# against the variant's Debian release main (trixie on
+# the default variant, bookworm on debian12, sid on
+# debian-unstable) in the <baseurl>/<dist>/<components>
+# form the OBS guide documents for repotype deb; arch
+# against the Arch core repository; apk against
 # Alpine v3.20 main. The rpm/
 # flatpak default is the content CDN serving the Tumbleweed
 # repository directly: the public redirector picks mirrors
@@ -209,7 +211,11 @@ case "$FIXTURE_BACKEND" in
         ;;
     deb)
         REPOTYPE="deb"
-        DOD_URL="${DOD_URL:-https://deb.debian.org/debian/trixie/main}"
+        if [ "$FIXTURE_VARIANT" = tumbleweed ]; then
+            DOD_URL="${DOD_URL:-https://deb.debian.org/debian/trixie/main}"
+        else
+            DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
+        fi
         ;;
     arch)
         REPOTYPE="arch"
@@ -233,7 +239,8 @@ esac
 FIXTURE_CONF_ADDITIONS=""
 case "$FIXTURE_BACKEND" in
     rpm)
-        if [ "$FIXTURE_VARIANT" = leap ]; then
+        if [ "$FIXTURE_VARIANT" = leap ] \
+            || [ "$FIXTURE_VARIANT" = leap-aarch64 ]; then
             # The Leap 16.0 project config, carried in-tree
             # (corpus/leap.conf): Leap has no maintained
             # fixture copy beside the Tumbleweed one. The
@@ -258,6 +265,18 @@ case "$FIXTURE_BACKEND" in
     preinstallimage)
         : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the preinstallimage backend}"
         FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
+        ;;
+    deb)
+        # The config identity is the variant's release:
+        # each deb leg carries its own config copy whose
+        # release macros name that release, beside the
+        # shared preinstall/support shape.
+        case "$FIXTURE_VARIANT" in
+            debian12) deb_conf=deb12.conf ;;
+            debian-unstable) deb_conf=deb-unstable.conf ;;
+            *) deb_conf=deb.conf ;;
+        esac
+        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$deb_conf}"
         ;;
     *)
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
@@ -440,13 +459,16 @@ validate_config_identity() {
     done <<< "$binaries"
 }
 # validate_dod_identity <backend> <url> <path-segment>
-# [label]: the repository identity is a path segment,
-# never a query/fragment substring, and dot segments
-# (plain or encoded) must not walk the path to
-# another distro under the wanted segment. The host
-# is a mirror choice and carries no identity.
+# [label] [forbidden-segments] [exact-tail]: the repository
+# identity is a path segment, never a query/fragment
+# substring, and dot segments (plain or encoded) must
+# not walk the path to another distro under the
+# wanted segment. A forbidden segment beside the
+# wanted one is another identity in the same path and
+# refuses the same way. The host is a mirror choice
+# and carries no identity.
 validate_dod_identity() {
-    local label="${4:-DOD_URL}" url="$2" path
+    local label="${4:-DOD_URL}" url="$2" path segment
     # Strip query and fragment before splitting
     # authority from path: a slash inside either is
     # not a path separator, and a URL whose only
@@ -486,18 +508,78 @@ validate_dod_identity() {
         */) ;;
         *) path="$path/" ;;
     esac
-    case "$path" in
-        *"$3"*) ;;
-        *)
-            echo "$label does not name the $1 fixture repository ($3): $2; refusing" >&2
-            exit 1
-            ;;
-    esac
+    if [ "${6:-}" = exact-tail ]; then
+        # The wanted tail ends the path: a dist or
+        # component segment after it, or another
+        # release before it, is another repository
+        # wearing the wanted tail.
+        case "$path" in
+            *"$3") ;;
+            *)
+                echo "$label does not name the $1 fixture repository ($3): $2; refusing" >&2
+                exit 1
+                ;;
+        esac
+    else
+        case "$path" in
+            *"$3"*) ;;
+            *)
+                echo "$label does not name the $1 fixture repository ($3): $2; refusing" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    # shellcheck disable=SC2086 # space-separated segment list
+    for segment in ${5:-}; do
+        case "$path" in
+            *"/$segment/"*)
+                echo "$label does not name the $1 fixture repository ($3): $2 carries the $segment segment; refusing" >&2
+                exit 1
+                ;;
+        esac
+    done
 }
 validate_fixture_config_identity() {
-    local want_url=""
+    local want_url="" forbidden_segments="" exact_tail=""
     case "$FIXTURE_BACKEND" in
-        deb) want_url=/trixie/ ;;
+        deb)
+            # The repository tail is the variant's own
+            # release main, exact at the path end:
+            # trixie on the default variant, bookworm
+            # on debian12, sid on debian-unstable. A
+            # suffixed suite, another component, or a
+            # second release segment is another
+            # repository identity and refuses.
+            local deb_segment
+            case "$FIXTURE_VARIANT" in
+                tumbleweed) deb_segment=trixie ;;
+                debian12) deb_segment=bookworm ;;
+                debian-unstable) deb_segment=sid ;;
+                *)
+                    echo "FIXTURE_VARIANT $FIXTURE_VARIANT is not a modelled variant for backend deb; refusing" >&2
+                    exit 1
+                    ;;
+            esac
+            want_url="/$deb_segment/main/"
+            exact_tail=exact-tail
+            # Exact tail alone lets a second release
+            # ride before it (trixie/bookworm/main):
+            # every other release/suite segment, and
+            # every suffixed suite, beside the tail
+            # refuses the same way.
+            local other_segment suffix
+            for other_segment in stretch buster bullseye bookworm \
+                    trixie forky sid testing unstable \
+                    stable oldstable oldoldstable experimental; do
+                for suffix in "" -backports -updates -proposed-updates \
+                        -security; do
+                    if [ "$other_segment$suffix" \
+                            != "$deb_segment" ]; then
+                        forbidden_segments="${forbidden_segments:+$forbidden_segments }$other_segment$suffix"
+                    fi
+                done
+            done
+            ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
         flatpak) want_url=/tumbleweed/repo/oss/ ;;
         apk) want_url=/v3.20/main/"$ARCH"/ ;;
@@ -522,7 +604,7 @@ validate_fixture_config_identity() {
         fi
         local variant_suse_version
         case "$FIXTURE_VARIANT" in
-            leap) variant_suse_version=1600 ;;
+            leap|leap-aarch64) variant_suse_version=1600 ;;
             *) variant_suse_version=1699 ;;
         esac
         # Every suse_version definition, in either
@@ -577,7 +659,9 @@ validate_fixture_config_identity() {
             exit 1
         fi
     else
-        validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
+        validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" \
+            "$want_url" DOD_URL "$forbidden_segments" \
+            "$exact_tail"
     fi
     if [ "$FIXTURE_BACKEND" = flatpak ] \
         || [ "$FIXTURE_BACKEND" = kiwi ] \
@@ -1618,8 +1702,9 @@ fi
 # naming another arch's repository refuses, never
 # provisions one identity under another.
 validate_fixture_config_identity
-# The claimed deb entry is Debian 13: the effective
-# config must carry the Debian tuple whole, on
+# The deb leg's release is the variant's own: the
+# effective config must carry that release's tuple
+# whole, on
 # unconditional logical lines. The identity rules live
 # in the config validator
 # (fixture_model.debian_identity_problems), as the
@@ -1634,8 +1719,14 @@ validate_fixture_config_identity
 # unreadable config is its own refusal, distinct from
 # a config the validator judges and refuses.
 if [ "$FIXTURE_BACKEND" = deb ]; then
+    case "$FIXTURE_VARIANT" in
+        debian12) deb_release=12 deb_release_version=1200 ;;
+        debian-unstable) deb_release=14 deb_release_version=1400 ;;
+        *) deb_release=13 deb_release_version=1300 ;;
+    esac
     if ! budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" 3<<'PYEOF'
+        "$SCRIPT_DIR" "$deb_release" \
+        "$deb_release_version" 3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -1655,14 +1746,16 @@ def problems_list(result):
 
 valid_text = (
     "Type: dsc\nBinarytype: deb\nRepotype: debian\n"
-    "%define debian 13\n%define debian_version 1300\n")
+    f"%define debian {sys.argv[2]}\n"
+    f"%define debian_version {sys.argv[3]}\n")
 try:
     valid = fixture_model.debian_identity_problems(
-        valid_text)
+        valid_text, sys.argv[2], sys.argv[3])
     conditional = fixture_model.debian_identity_problems(
-        "%if 0\n" + valid_text + "%endif\n")
+        "%if 0\n" + valid_text + "%endif\n",
+        sys.argv[2], sys.argv[3])
     missing = fixture_model.debian_identity_problems(
-        "Prefer: pkg\n")
+        "Prefer: pkg\n", sys.argv[2], sys.argv[3])
     modelled = (
         problems_list(valid) and not valid
         and problems_list(conditional) and conditional
@@ -1684,7 +1777,8 @@ PYEOF
     fi
     deb_code=0
     budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" "$FIXTURE_CONF" 3<<'PYEOF' || deb_code=$?
+        "$SCRIPT_DIR" "$FIXTURE_CONF" "$deb_release" \
+        "$deb_release_version" 3<<'PYEOF' || deb_code=$?
 import sys
 
 try:
@@ -1697,7 +1791,8 @@ except (OSError, UnicodeDecodeError) as error:
 sys.path.insert(0, sys.argv[1])
 try:
     import fixture_model
-    problems = fixture_model.debian_identity_problems(text)
+    problems = fixture_model.debian_identity_problems(
+        text, sys.argv[3], sys.argv[4])
 except Exception as error:  # noqa: BLE001 - named refusal
     print(f"{sys.argv[1]}/fixture_model.py: debian identity "
           f"judgement failed: {error!r}", file=sys.stderr)
@@ -1719,7 +1814,7 @@ PYEOF
             exit 1
             ;;
         3)
-            echo "FIXTURE_CONF $FIXTURE_CONF is not a clean Debian 13 dsc tuple proof; refusing" >&2
+            echo "FIXTURE_CONF $FIXTURE_CONF is not a clean Debian $deb_release dsc tuple proof; refusing" >&2
             exit 1
             ;;
         4)

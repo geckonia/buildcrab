@@ -844,13 +844,14 @@ def arch_identity_problems(text):
     return problems
 
 
-def debian_identity_problems(text):
-    """Problems with a config's Debian 13 identity proof.
+def debian_identity_problems(text, debian="13",
+                             debian_version="1300"):
+    """Problems with a config's Debian identity proof.
 
-    The claimed deb entry is Debian 13: Type dsc,
-    Binarytype deb, Repotype debian exactly once each,
-    and every debian/debian_version definition naming
-    13/1300. The proof is unconditional logical lines,
+    The deb leg's release is the variant's own: Type
+    dsc, Binarytype deb, Repotype debian exactly once
+    each, and every debian/debian_version definition
+    naming the variant release. The proof is unconditional logical lines,
     as the arch proof: a directive inside a Macros
     section or a conditional, or a macro definition
     inside a conditional, is not the config identity,
@@ -873,7 +874,8 @@ def debian_identity_problems(text):
         "type": "dsc", "binarytype": "deb",
         "repotype": "debian",
     }
-    wanted_macros = {"debian": "13", "debian_version": "1300"}
+    wanted_macros = {"debian": debian,
+                     "debian_version": debian_version}
     for line in text.splitlines():
         stripped = line.strip()
         if continued:
@@ -950,7 +952,7 @@ def debian_identity_problems(text):
         if name not in present:
             problems.append(
                 f"config carries no {name} proof for the "
-                "Debian 13 dsc tuple")
+                f"Debian {debian} dsc tuple")
     return problems
 
 

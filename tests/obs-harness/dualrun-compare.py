@@ -626,6 +626,11 @@ BACKEND_AUX_PROJECTS = {
 # the backend project.
 FIXTURE_PROJECTS = {
     ("rpm", "leap"): "buildcrab:stage2-rpm-leap",
+    ("rpm", "leap-aarch64"):
+        "buildcrab:stage2-rpm-leap-aarch64",
+    ("deb", "debian12"): "buildcrab:stage2-deb-debian12",
+    ("deb", "debian-unstable"):
+        "buildcrab:stage2-deb-debian-unstable",
     ("rpm", "factory-aarch64"): "buildcrab:stage2-rpm-aarch64",
     ("rpm", "factory-i586"): "buildcrab:stage2-rpm-i586",
     ("rpm", "factory-ppc64le"): "buildcrab:stage2-rpm-ppc64le",
@@ -670,13 +675,29 @@ FIXTURE_VARIANTS = {
         "default_arch": "x86_64",
         "arches": None,
     },
-    # The rpm Leap 16.0 claim and the Factory aarch64
-    # legs (rpm claimed, kiwi and preinstallimage
-    # unclaimed prep): each fixed to its arch.
+    # The rpm Leap 16.0 legs and the Factory aarch64
+    # legs: each fixed to its arch. The deb
+    # debian12/debian-unstable legs default to aarch64
+    # and allow x86_64 beside it.
     "leap": {
         "backends": frozenset({"rpm"}),
         "default_arch": "x86_64",
         "arches": frozenset({"x86_64"}),
+    },
+    "leap-aarch64": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "aarch64",
+        "arches": frozenset({"aarch64"}),
+    },
+    "debian12": {
+        "backends": frozenset({"deb"}),
+        "default_arch": "aarch64",
+        "arches": frozenset({"aarch64", "x86_64"}),
+    },
+    "debian-unstable": {
+        "backends": frozenset({"deb"}),
+        "default_arch": "aarch64",
+        "arches": frozenset({"aarch64", "x86_64"}),
     },
     "factory-aarch64": {
         "backends": frozenset({"rpm", "kiwi", "preinstallimage",
@@ -684,15 +705,13 @@ FIXTURE_VARIANTS = {
         "default_arch": "aarch64",
         "arches": frozenset({"aarch64"}),
     },
-    # The baselibs leg: rpm-only, fixed i586, unclaimed
-    # until its dual-run compares clean.
+    # The baselibs leg: rpm-only, fixed i586.
     "factory-i586": {
         "backends": frozenset({"rpm"}),
         "default_arch": "i586",
         "arches": frozenset({"i586"}),
     },
-    # The qemu cross legs: rpm-only, fixed arch,
-    # unclaimed until each dual-run compares clean.
+    # The qemu cross legs: rpm-only, fixed arch.
     "factory-ppc64le": {
         "backends": frozenset({"rpm"}),
         "default_arch": "ppc64le",
@@ -6726,7 +6745,10 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
     """Debian bookkeeping text with per-arm values normalized.
 
     Build-Date and the Environment SOURCE_DATE_EPOCH are
-    wall-clock run state in a .buildinfo;
+    wall-clock run state in a .buildinfo, and the
+    canonical locale/timezone Environment lines are
+    the engine reproducible profile, recorded only
+    where the distro dpkg lists them;
     in a stamped .changes the Date and the debtransform
     fake entry in Changes carry the transform time, and
     the Version field carries the stamp. Checksum rows
@@ -6763,6 +6785,7 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
     paragraph = 0
     build_date_normalized = False
     sde_normalized = False
+    locale_normalized = set()
     version_normalized = False
     date_normalized = False
     changes_normalized = False
@@ -6802,6 +6825,21 @@ def normalized_deb_bookkeeping(text, package=None, containing=None,
                 lines.append(
                     ' SOURCE_DATE_EPOCH="<normalized>"'
                     + cr + terminator)
+                index += 1
+                continue
+            if kind == "buildinfo" and paragraph == 0 \
+                    and field == "Environment" \
+                    and line in (' LANG="C.UTF-8"',
+                                 ' LC_ALL="C.UTF-8"',
+                                 ' TZ="UTC"') \
+                    and line not in locale_normalized:
+                # The canonical locale/timezone is
+                # profile state, not distro evidence: a
+                # dpkg that lists it in Environment and
+                # one that does not describe the same
+                # build. Any other value, or a duplicate
+                # line, compares as written.
+                locale_normalized.add(line)
                 index += 1
                 continue
             if paragraph == 0 and field in CHECKSUM_FIELD_HEX:

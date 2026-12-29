@@ -392,9 +392,11 @@ package_files() {
     # A flavor identity (package:flavor) provisions its
     # source package's files.
     local base="${2%%:*}"
+    local variant="${FIXTURE_VARIANT:-tumbleweed}"
     case "$1" in
         rpm)
-            if [ "${FIXTURE_VARIANT:-tumbleweed}" = leap ]; then
+            if [ "$variant" = leap ] \
+                || [ "$variant" = leap-aarch64 ]; then
                 case "$base" in
                     cowsay)
                         FILES=(cowsay.spec cowsay-3.7.0.tar.gz \
@@ -761,12 +763,14 @@ unresolvable_dep() {
 # FIXTURE_ARCH knob: a variant names a default arch and the
 # arches it allows (tumbleweed allows every modelled binary
 # arch, so FIXTURE_ARCH=aarch64 is accepted), and a variant
-# claiming a fixed arch narrows its allowed set here
-# (rpm leap x86_64, rpm, kiwi and preinstallimage
-# factory-aarch64 aarch64, rpm factory-i586 i586: the
-# baselibs leg; rpm
+# with a fixed arch narrows its allowed set here
+# (rpm leap x86_64, rpm leap-aarch64 aarch64, rpm, kiwi
+# and preinstallimage factory-aarch64 aarch64, rpm
+# factory-i586 i586: the baselibs leg; rpm
 # factory-ppc64le/factory-s390x/factory-riscv64: the
-# qemu cross legs). The kiwi factory-aarch64 leg has
+# qemu cross legs). The deb debian12 and
+# debian-unstable variants default to aarch64 and allow
+# x86_64 beside it. The kiwi factory-aarch64 leg has
 # its own project, auxiliary project, and ports
 # repository identity; a foreign arch on the kiwi
 # tumbleweed leg still refuses in provision-fixture.sh.
@@ -785,8 +789,8 @@ unresolvable_dep() {
 # unknown.
 fixture_variant_status() {
     case "$1:$2" in
-        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586|rpm:factory-ppc64le|rpm:factory-s390x|rpm:factory-riscv64) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64|docker:tumbleweed|docker:factory-aarch64|productcompose:tumbleweed|productcompose:factory-aarch64) echo ok ;;
+        rpm:tumbleweed|rpm:leap|rpm:leap-aarch64|rpm:factory-aarch64|rpm:factory-i586|rpm:factory-ppc64le|rpm:factory-s390x|rpm:factory-riscv64) echo ok ;;
+        deb:tumbleweed|deb:debian12|deb:debian-unstable|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64|docker:tumbleweed|docker:factory-aarch64|productcompose:tumbleweed|productcompose:factory-aarch64) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -800,6 +804,10 @@ fixture_project() {
     [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
     case "$1:$2" in
         rpm:leap) echo "buildcrab:stage2-rpm-leap" ;;
+        rpm:leap-aarch64) echo "buildcrab:stage2-rpm-leap-aarch64" ;;
+        deb:debian12) echo "buildcrab:stage2-deb-debian12" ;;
+        deb:debian-unstable)
+            echo "buildcrab:stage2-deb-debian-unstable" ;;
         rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
         rpm:factory-i586) echo "buildcrab:stage2-rpm-i586" ;;
         rpm:factory-ppc64le) echo "buildcrab:stage2-rpm-ppc64le" ;;
@@ -822,7 +830,8 @@ fixture_project() {
 variant_arch() {
     case "$1" in
         tumbleweed|leap) echo "x86_64" ;;
-        factory-aarch64) echo "aarch64" ;;
+        leap-aarch64|factory-aarch64|debian12|debian-unstable)
+            echo "aarch64" ;;
         factory-i586) echo "i586" ;;
         factory-ppc64le) echo "ppc64le" ;;
         factory-s390x) echo "s390x" ;;
@@ -846,12 +855,16 @@ modelled_binary_arch() {
 # variant_arch_allowed <variant> <arch>: whether the
 # variant builds that arch. Tumbleweed is
 # arch-orthogonal; the rpm Leap 16.0 variant is
-# x86_64-only, the Factory aarch64 variant (rpm and
-# kiwi and preinstallimage) is aarch64-only, and the
-# qemu cross variants are fixed to their arch.
+# x86_64-only and its leap-aarch64 leg aarch64-only,
+# the Factory aarch64 variant (rpm and kiwi and
+# preinstallimage) is aarch64-only, the deb
+# debian12/debian-unstable variants build aarch64 and
+# x86_64, and the qemu cross variants are fixed to
+# their arch.
 variant_arch_allowed() {
     case "$1:$2" in
-        leap:x86_64|factory-aarch64:aarch64|factory-i586:i586|factory-ppc64le:ppc64le|factory-s390x:s390x|factory-riscv64:riscv64) return 0 ;;
+        leap:x86_64|leap-aarch64:aarch64|factory-aarch64:aarch64|factory-i586:i586|factory-ppc64le:ppc64le|factory-s390x:s390x|factory-riscv64:riscv64) return 0 ;;
+        debian12:aarch64|debian12:x86_64|debian-unstable:aarch64|debian-unstable:x86_64) return 0 ;;
         tumbleweed:*) modelled_binary_arch "$2" ;;
         *) return 1 ;;
     esac
@@ -934,9 +947,13 @@ validate_fixture_identity() {
 }
 
 # variant_dod_url <variant>: the download-on-demand
-# repository the variant leg builds against, served
-# directly from the content CDN like the Tumbleweed
-# default. DOD_URL overrides in provision-fixture.sh.
+# repository the variant leg builds against. The
+# openSUSE rows serve directly from the content CDN
+# like the Tumbleweed default; the deb rows are the
+# Debian archive in the <baseurl>/<dist>/<component>
+# form. The deb default variant (tumbleweed) serves
+# the trixie repository in provision-fixture.sh, where
+# DOD_URL overrides.
 variant_dod_url() {
     case "$1" in
         tumbleweed)
@@ -944,6 +961,19 @@ variant_dod_url() {
             ;;
         leap)
             echo "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/"
+            ;;
+        leap-aarch64)
+            # The per-arch repository: the pool index at
+            # repo/oss/ resolves x86_64 dependencies for
+            # an aarch64 leg, so the aarch64 leg builds
+            # against its own arch repository.
+            echo "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/aarch64/"
+            ;;
+        debian12)
+            echo "https://deb.debian.org/debian/bookworm/main"
+            ;;
+        debian-unstable)
+            echo "https://deb.debian.org/debian/sid/main"
             ;;
         factory-aarch64)
             echo "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/"

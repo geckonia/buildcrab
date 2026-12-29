@@ -138,9 +138,11 @@ carries whitespace text only, every element tail is
 whitespace only, and leaf text sits in its value domain.
 The _buildenv identity is exact, not plausible: root package/project/repository
 and the arch element (and every bdep's project/repository
-provenance, on the build arch or noarch) must name the
-expected corpus identity threaded into the comparison,
-and _statistics hostarch must name the expected arch.
+provenance, on the build arch or noarch -- bar the one
+named cross-arch kernel bdep of the factory-i586 leg)
+must name the expected corpus identity threaded into
+the comparison, and _statistics hostarch must name the
+expected arch.
 Presence is modelled, not just values: a succeeded arm
 must list all required evidence -- for rpm its own binary
 rpm (an SRPM, _buildenv, _statistics, or rpmlint.log alone
@@ -2511,9 +2513,24 @@ def buildenv_problems_and_stamp(snap, expected):
                 # Provenance is the expected identity too: a
                 # dep from another project/repository, or on
                 # an arch that is neither the build arch nor
-                # noarch, is another cell's closure.
-                or child.attrib["arch"] not in expected.get(
-                    "bdep_arches", (expected["arch"], "noarch")
+                # noarch, is another cell's closure. The one
+                # exception is the named cross-arch bdep
+                # compare() threads in for the exact
+                # factory-i586 identity (kernel-obs-build
+                # x86_64 from the kernel auxiliary): name,
+                # arch, and project must all match it, so
+                # no other x86_64 dep crosses with it.
+                or (
+                    child.attrib["arch"] not in expected.get(
+                        "bdep_arches",
+                        (expected["arch"], "noarch"),
+                    )
+                    and (
+                        child.attrib["name"],
+                        child.attrib["arch"],
+                        child.attrib["project"],
+                    ) not in expected.get(
+                        "cross_arch_bdeps", ())
                 )
                 or not re.fullmatch(r"[0-9a-f]{32}", child.attrib["hdrmd5"])
                 or child.attrib["project"] not in expected.get(
@@ -8945,6 +8962,26 @@ def compare(
     # from binary identity and meta lines below. The
     # problems themselves append at their usual place
     # after the per-binary evidence.
+    # The one cross-arch bdep, granted only to the exact
+    # factory-i586 identity: the maintained config's
+    # VMinstall kernel is the x86_64 kernel-obs-build
+    # exported from the kernel auxiliary to i586, so that
+    # single bdep closes on x86_64 from the auxiliary
+    # project. Every other identity -- and every other
+    # name, arch, or project under this one -- keeps the
+    # build-arch/noarch closure.
+    cross_arch_bdeps = ()
+    if (
+        backend == "rpm"
+        and arch == "i586"
+        and project == FIXTURE_PROJECTS[
+            ("rpm", "factory-i586")]
+        and aux_project == FIXTURE_AUX_PROJECTS[
+            ("rpm", "factory-i586")]
+        and repository == EXPECTED_REPOSITORY
+    ):
+        cross_arch_bdeps = (
+            ("kernel-obs-build", "x86_64", aux_project),)
     buildenv_by_label = {}
     for label, snap in (("stock", stock), ("engine", engine)):
         expected = {
@@ -8956,6 +8993,7 @@ def compare(
             # the fixture arch (deb arm64 on aarch64, never
             # amd64 beside it).
             "bdep_arches": bdep_arches(backend, arch),
+            "cross_arch_bdeps": cross_arch_bdeps,
             "backend": backend,
             # Bdep provenance projects: the corpus project,
             # plus the auxiliary path project where the

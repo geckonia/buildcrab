@@ -7421,9 +7421,32 @@ assert 'fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT"' in provision
 # ExportFilter-only aux config is the stock kernel line.
 assert 'fixture_aux_arch "$FIXTURE_BACKEND"' in provision
 assert 'fixture_aux_export_arches' in provision
-assert 'arch=\\"$AUX_ARCH\\"' in provision
+# Both aux download branches (AUX_DOD_URL and the
+# DOD_URL fallback) carry the aux arch; a presence
+# assert would miss one branch reverting to $ARCH.
+assert provision.count('arch=\\"$AUX_ARCH\\"') == 2
 assert ("ExportFilter: ^kernel-obs-build.*"
         "\\.x86_64.rpm$ . i586") in provision
+# The aux _meta carries both arch elements: the aux
+# download arch plus every export-target arch the loop
+# appends, inside the aux repository beside the
+# download element. Dropping the loop or the element
+# list leaves the scheduler no arch to export to.
+assert 'aux_arches="<arch>$AUX_ARCH</arch>"' in provision
+assert "for export_arch in $AUX_EXPORT_ARCHES; do" in provision
+assert "<arch>$export_arch</arch>" in provision
+assert ("    $aux_download\n    $aux_arches\n"
+        "  </repository>") in provision
+# The kernel auxiliary download is exact by
+# construction, not by a validation that cannot fire:
+# AUX_DOD_URL is assigned the Tumbleweed repository
+# outright and the override variable reaches only the
+# arch auxiliary, so a stray AUX_DOD_URL is ignored
+# like every other non-arch backend's.
+assert ('AUX_DOD_URL="$(variant_dod_url tumbleweed)"'
+        in provision)
+assert provision.count("aux_dod_override") == 2
+assert "kernel auxiliary repository; refusing" not in provision
 # The aux config temp file is trap-removed on failure and
 # its awk reduction is byte-bounded, never truncated into
 # the upload.

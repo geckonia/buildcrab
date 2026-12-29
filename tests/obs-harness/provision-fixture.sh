@@ -138,6 +138,10 @@ case "$FIXTURE_BACKEND" in
         ;;
     rpm)
         if [ "$FIXTURE_VARIANT" = factory-i586 ]; then
+            # Exact by construction: the kernel auxiliary
+            # is the x86_64 Tumbleweed repository, never
+            # the AUX_DOD_URL override (arch only, above),
+            # so no spelling is left to validate later.
             AUX_DOD_URL="$(variant_dod_url tumbleweed)"
         fi
         ;;
@@ -551,16 +555,6 @@ validate_fixture_config_identity() {
         && [ "$FIXTURE_BACKEND" = arch ]; then
         validate_dod_identity "$FIXTURE_BACKEND" \
             "$AUX_DOD_URL" "/extra/os/$ARCH/" AUX_DOD_URL
-    fi
-    if [ "$FIXTURE_BACKEND" = rpm ] \
-        && [ "$FIXTURE_VARIANT" = factory-i586 ] \
-        && [ "$AUX_DOD_URL" != "$(variant_dod_url tumbleweed)" ]; then
-        # Exact like the main repository: the kernel
-        # auxiliary is the x86_64 Tumbleweed repository,
-        # and a ports or Leap spelling would export a
-        # kernel from another distro identity.
-        echo "AUX_DOD_URL $AUX_DOD_URL diverges from the factory-i586 kernel auxiliary repository; refusing" >&2
-        exit 1
     fi
 }
 PACKAGES=()

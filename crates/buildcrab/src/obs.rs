@@ -2940,11 +2940,14 @@ fn buildconfig_settings(
         // refuses.
         return Ok(settings);
     }
-    // Kiwi stages no macros: the line gate below judges
-    // every definition by name and value, and the judged
-    // %qemu_tools %nil shape is an eager definition the
-    // rpmmacros staging validation refuses for a staging
-    // kiwi never does.
+    // Kiwi stages no macros, so it skips the rpmmacros
+    // staging validation that refuses the eager judged
+    // %qemu_tools %nil shape. The line gate below retains
+    // that validation's non-staging refusals for kiwi:
+    // %dnl, eager identity references, and continued
+    // %define/%global/%undefine/%undef heads. Plain
+    // continued definitions and the judged solver shape
+    // stay exempt.
     if build_type != BuildType::Kiwi {
         config
             .macros
@@ -3031,6 +3034,7 @@ fn buildconfig_settings(
             // (judged_kiwi_solver_macro). Any other macro
             // definition refuses naming it, never dropped
             // unverified.
+            let mut in_body = false;
             for value in &values {
                 let trimmed = value.trim_start();
                 let dnl = trimmed.strip_prefix("%dnl").is_some_and(|rest| {
@@ -3038,13 +3042,26 @@ fn buildconfig_settings(
                         .next()
                         .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
                 });
+                // Continuation state as above: comments
+                // and %dnl do not continue, body lines
+                // continue physically. Only a top-level
+                // line is a directive head; a body line
+                // reading as one is body text.
+                let was_body = in_body;
+                in_body = if was_body {
+                    value.ends_with('\\')
+                } else {
+                    value.ends_with('\\') && !trimmed.starts_with('#') && !dnl
+                };
                 // Kiwi skips the rpmmacros staging
                 // validation above, so its refusals that
-                // are not staging shape stay here: %dnl
-                // and an eager identity definition carrying
-                // a macro reference refuse as they did
-                // there; only the judged solver shape is
-                // exempt.
+                // are not staging shape stay here: %dnl, an
+                // eager identity definition carrying a
+                // macro reference, and a continued
+                // %define/%global/%undefine/%undef head
+                // refuse as they did there. A plain
+                // continued definition and the judged
+                // solver shape stay exempt.
                 if trimmed.is_empty()
                     || trimmed.starts_with('#')
                     || (dnl && build_type != BuildType::Kiwi)
@@ -3055,6 +3072,24 @@ fn buildconfig_settings(
                     .strip_prefix("%global")
                     .is_some_and(|rest| rest.contains('%'));
                 let name = macro_line_name(trimmed);
+                let head = trimmed
+                    .strip_prefix('%')
+                    .map(|rest| {
+                        rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if build_type == BuildType::Kiwi
+                    && !was_body
+                    && trimmed.ends_with('\\')
+                    && matches!(head, "define" | "global" | "undefine" | "undef")
+                {
+                    return Err(format!(
+                        "continued %{head} directive in Macros: block is not modelled \
+                         for the kiwi backend; refusing"
+                    ));
+                }
                 match name {
                     Some(name)
                         if SCHEDULER_IDENTITY_MACROS.contains(&name)
@@ -15282,6 +15317,42 @@ Source: demo
                     judged("qemu-tools")
                 ),
             ),
+            // Continued directive heads refuse as they did
+            // under the rpmmacros staging validation kiwi
+            // skips, even when the body line alone reads as
+            // an identity macro (or, under %global, carries
+            // the eager reference the head line lacks).
+            (
+                "x86_64",
+                judged("qemu-tools")
+                    .replace(":Macros\n", "%define _project \\\n%_vendor suse\n:Macros\n"),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace(
+                    ":Macros\n",
+                    "%undefine distribution \\\n%_vendor suse\n:Macros\n",
+                ),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools")
+                    .replace(":Macros\n", "%undef _project \\\n%_vendor suse\n:Macros\n"),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace(
+                    ":Macros\n",
+                    "%global vendor suse \\\n%_vendor suse\n:Macros\n",
+                ),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace(
+                    ":Macros\n",
+                    "%global gcc_version \\\n%distribution %{{_vendor}}\n:Macros\n",
+                ),
+            ),
         ] {
             let config = parse_buildconfig_for_arch(&text, arch).unwrap();
             assert!(
@@ -15289,6 +15360,16 @@ Source: demo
                 "{arch}: {text}"
             );
         }
+        // A plain continued identity definition stays
+        // exempt, as under the staging validation: only
+        // continued directive heads refuse. The judged
+        // solver shape above is the other exemption.
+        let config = parse_buildconfig_for_arch(
+            &judged("qemu-tools").replace(":Macros\n", "%vendor suse \\\n%_vendor suse\n:Macros\n"),
+            "x86_64",
+        )
+        .unwrap();
+        buildconfig_settings(&config, "x86_64", BuildType::Kiwi).unwrap();
         // Sibling non-spec backends keep refusing both
         // macros: the allowance is the kiwi solver shape,
         // not a general non-spec pass. Spec still travels

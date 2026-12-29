@@ -112,6 +112,31 @@ pub struct Step {
     /// silently builds with different flags. Undeclared
     /// steps run the command directly.
     pub login_shell: bool,
+    /// After the step's command succeeds, the executor
+    /// sorts the pax extended-attribute records of the
+    /// tar archive at this root-relative path, bytewise
+    /// by keyword, in place (see
+    /// [`crate::tar_xattr`]). GNU tar archives a
+    /// member's extended attributes in the root
+    /// filesystem's `listxattr` order and spells no
+    /// sort, so the reproducible preinstallimage
+    /// profile declares the ordering here instead of
+    /// leaving archive bytes to the filesystem that
+    /// populated the root. The executor owns the
+    /// rewrite because the root closure carries no
+    /// tool that can rewrite the archive; an executor
+    /// that cannot open the archive as a plain file
+    /// below plain directories under the root for
+    /// writing refuses the step instead of publishing
+    /// the unsorted order. The declaration is
+    /// root-bound: a host step carrying it refuses in
+    /// every executor, and no mount may shadow the
+    /// archive or an ancestor of it inside the step's
+    /// namespace, since the executor sorts the plain
+    /// file below the root. A failed command leaves
+    /// the archive untouched. Undeclared steps never
+    /// rewrite anything.
+    pub normalize_tar_xattrs: Option<PosixPath>,
     /// The step runs on the engine host, outside the
     /// prepared root (stock SBOM generation:
     /// `generate_sbom` and its dist config are host
@@ -149,6 +174,7 @@ impl Step {
             always_run: false,
             login_shell: false,
             host: false,
+            normalize_tar_xattrs: None,
         }
     }
 
@@ -222,6 +248,11 @@ impl Step {
         self
     }
 
+    pub fn with_normalize_tar_xattrs(mut self, archive: PosixPath) -> Self {
+        self.normalize_tar_xattrs = Some(archive);
+        self
+    }
+
     /// The command as executed: the planned command, wrapped
     /// in a login shell when the step declares one. The
     /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
@@ -284,6 +315,7 @@ impl InstallPlan {
             }
             previous = Some(phase);
             validate_host_step(step)?;
+            validate_normalize_tar_step(step)?;
             for (key, value) in &step.env {
                 validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
@@ -315,6 +347,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
             return Err(PlanError::DuplicateStepId(step.id.clone()));
         }
         validate_host_step(step)?;
+        validate_normalize_tar_step(step)?;
         for (key, value) in &step.env {
             validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                 step_id: step.id.clone(),
@@ -327,9 +360,10 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 
 /// A host step carries no root-bound declaration: an
 /// install phase, a login shell, a nested user
-/// namespace, and sys-chroot each name a root mechanism
-/// with no host meaning, so the combination refuses
-/// instead of one side being silently dropped.
+/// namespace, sys-chroot, and tar xattr ordering each
+/// name a root mechanism with no host meaning, so the
+/// combination refuses instead of one side being
+/// silently dropped.
 fn validate_host_step(step: &Step) -> Result<(), PlanError> {
     if !step.host {
         return Ok(());
@@ -342,10 +376,35 @@ fn validate_host_step(step: &Step) -> Result<(), PlanError> {
         "a nested user namespace"
     } else if step.sys_chroot {
         "sys-chroot"
+    } else if step.normalize_tar_xattrs.is_some() {
+        "tar xattr ordering"
     } else {
         return Ok(());
     };
     Err(PlanError::InvalidHostStep {
+        step_id: step.id.clone(),
+        detail,
+    })
+}
+
+/// A tar xattr ordering declaration names a build
+/// step's archive below the root: an install step is a
+/// package transaction with no archive of its own to
+/// order, and the root itself is not an archive, so
+/// either shape refuses instead of the declaration
+/// being silently dropped.
+fn validate_normalize_tar_step(step: &Step) -> Result<(), PlanError> {
+    let Some(archive) = &step.normalize_tar_xattrs else {
+        return Ok(());
+    };
+    let detail = if step.phase.is_some() {
+        "an install phase"
+    } else if archive.as_str() == "/" {
+        "the root itself as the archive"
+    } else {
+        return Ok(());
+    };
+    Err(PlanError::InvalidNormalizeTarStep {
         step_id: step.id.clone(),
         detail,
     })
@@ -375,6 +434,12 @@ pub enum PlanError {
     MissingPhase(String),
     /// A host step carries a root-bound declaration.
     InvalidHostStep {
+        step_id: String,
+        detail: &'static str,
+    },
+    /// A tar xattr ordering declaration carries a shape
+    /// with no archive to order.
+    InvalidNormalizeTarStep {
         step_id: String,
         detail: &'static str,
     },
@@ -410,6 +475,11 @@ impl std::fmt::Display for PlanError {
             PlanError::InvalidHostStep { step_id, detail } => write!(
                 f,
                 "host step {step_id:?} declares {detail}, which has no host meaning"
+            ),
+            PlanError::InvalidNormalizeTarStep { step_id, detail } => write!(
+                f,
+                "step {step_id:?} declares tar xattr ordering beside {detail}, \
+                 which names no archive to order"
             ),
             PlanError::StagePhaseMismatch {
                 step_id,
@@ -616,7 +686,13 @@ impl std::error::Error for ExecutorError {}
 /// cannot run it there refuses it instead of running it
 /// inside the root or a container as a substitute, and
 /// a host step carrying a root-bound declaration
-/// refuses in every executor.
+/// refuses in every executor. A step declaring `normalize_tar_xattrs`
+/// has its archive's pax extended-attribute records
+/// sorted by the executor after the command succeeds
+/// ([`normalize_step_tar_xattrs`]); an executor that
+/// cannot reach that archive as a plain file under
+/// the root refuses instead of returning the unsorted
+/// archive as a success.
 pub trait StepExecutor {
     /// Root-relative directories the plan declares for the
     /// build steps (layout, plan, and cache directories),
@@ -630,6 +706,55 @@ pub trait StepExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError>;
+}
+
+/// Order the pax extended-attribute records of the
+/// archive a step declaring `normalize_tar_xattrs`
+/// just wrote, after its command succeeded. `root` is
+/// the prepared root directory as the executor sees
+/// it on the host; the declared archive path resolves
+/// below it through plain directories only, never a
+/// symlinked component. A step without the declaration, or whose
+/// command failed or timed out, leaves the archive
+/// untouched: a partial archive from a failed tar
+/// step is never rewritten into a shape that looks
+/// finished. A refusal is an executor error naming
+/// the step, so the unsorted archive is never
+/// reported as a successful step outcome.
+pub fn normalize_step_tar_xattrs(
+    step: &Step,
+    outcome: &StepOutcome,
+    root: &std::path::Path,
+) -> Result<(), ExecutorError> {
+    let Some(archive) = &step.normalize_tar_xattrs else {
+        return Ok(());
+    };
+    if outcome.timed_out || outcome.exit_code != Some(0) {
+        return Ok(());
+    }
+    // The declaration is root-bound and names a build
+    // step's archive: plan validation refuses a host or
+    // install-phase step carrying it, and an executor
+    // reaching here with one refuses instead of sorting
+    // below the root anyway.
+    if step.host || step.phase.is_some() {
+        return Err(ExecutorError::unsupported(format!(
+            "unsupported: step {:?} declares tar xattr ordering beside a host or \
+             install-phase shape, which names no archive below the root to order; \
+             refusing",
+            step.id
+        )));
+    }
+    crate::tar_xattr::sort_tar_pax_xattr_records_under_root(
+        root,
+        std::path::Path::new(archive.relative()),
+    )
+    .map_err(|error| {
+        ExecutorError::other(format!(
+            "step {:?}: tar xattr ordering failed: {error}",
+            step.id
+        ))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1490,11 +1615,162 @@ mod tests {
             Step::build("sbom", BuildCommand::new("tool", vec![]).unwrap())
                 .with_host(true)
                 .with_sys_chroot(true),
+            Step::build("tar", BuildCommand::new("tar", vec![]).unwrap())
+                .with_host(true)
+                .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap()),
         ] {
             let error = validate_steps(&[step]).unwrap_err();
             assert!(error.to_string().contains("host"), "{error}");
         }
         assert!(InstallPlan::new(vec![step("bulk", InstallPhase::Bulk).with_host(true)]).is_err());
+    }
+
+    #[test]
+    fn normalize_tar_step_refuses_shapes_with_no_archive() {
+        // The ordering declaration names a build step's
+        // archive below the root; an install phase and
+        // the root itself name no archive and refuse.
+        let archive = PosixPath::new("/OTHER/preinstallimage.tar").unwrap();
+        let tar = Step::build("tar", BuildCommand::new("tar", vec![]).unwrap())
+            .with_normalize_tar_xattrs(archive.clone());
+        assert!(validate_steps(&[tar]).is_ok());
+        for step in [
+            step("bulk", InstallPhase::Bulk).with_normalize_tar_xattrs(archive),
+            Step::build("tar", BuildCommand::new("tar", vec![]).unwrap())
+                .with_normalize_tar_xattrs(PosixPath::root()),
+        ] {
+            let error = validate_steps(&[step]).unwrap_err();
+            assert!(error.to_string().contains("tar xattr ordering"), "{error}");
+        }
+    }
+
+    #[test]
+    fn normalize_step_tar_xattrs_orders_only_after_success() {
+        // The executor ordering runs only on a
+        // successful command: a failed tar step leaves
+        // its partial archive untouched, and a step
+        // without the declaration never rewrites.
+        use crate::tar_xattr::tests::{archive, member, record};
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-install-normalize-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("OTHER")).unwrap();
+        let unsorted = archive(&[
+            member(
+                "PaxHeaders/a",
+                b'x',
+                &[
+                    record("SCHILY.xattr.user.b", b"2"),
+                    record("SCHILY.xattr.user.a", b"1"),
+                ]
+                .concat(),
+            ),
+            member("a", b'0', b"a"),
+        ]);
+        let path = dir.join("OTHER/preinstallimage.tar");
+        let step = Step::build("tar", BuildCommand::new("tar", vec![]).unwrap())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        std::fs::write(&path, &unsorted).unwrap();
+        let failed = StepOutcome {
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        normalize_step_tar_xattrs(&step, &failed, &dir).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), unsorted);
+        let succeeded = StepOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        normalize_step_tar_xattrs(&step, &succeeded, &dir).unwrap();
+        let sorted = std::fs::read(&path).unwrap();
+        assert_ne!(sorted, unsorted);
+        let position = |needle: &[u8]| {
+            sorted
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        assert!(
+            position(b"SCHILY.xattr.user.a=") < position(b"SCHILY.xattr.user.b="),
+            "xattr records sort by keyword"
+        );
+        // No declaration: even a malformed archive is
+        // not the executor's to judge.
+        std::fs::write(&path, b"not a tar").unwrap();
+        let plain = Step::build("tar", BuildCommand::new("tar", vec![]).unwrap());
+        normalize_step_tar_xattrs(&plain, &succeeded, &dir).unwrap();
+        // Declared and successful, a malformed archive
+        // is an executor error naming the step.
+        let error = normalize_step_tar_xattrs(&step, &succeeded, &dir).unwrap_err();
+        assert!(error.message.contains("tar xattr ordering"), "{error}");
+        // A host or install-phase step carrying the
+        // root-bound declaration never has its archive
+        // sorted, whatever executor reaches here.
+        std::fs::write(&path, &unsorted).unwrap();
+        for invalid in [
+            step.clone().with_host(true),
+            crate::install::Step {
+                phase: Some(InstallPhase::Bulk),
+                ..step.clone()
+            },
+        ] {
+            let error = normalize_step_tar_xattrs(&invalid, &succeeded, &dir).unwrap_err();
+            assert!(error.message.contains("tar xattr ordering"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), unsorted);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_step_tar_xattrs_refuses_symlinked_parent() {
+        // Only the archive itself being plain is not
+        // enough: a symlinked intermediate component
+        // resolves inside the root for the chrooted or
+        // container step but on the host here, so sorting
+        // through it would rewrite a file outside the
+        // root. The outside archive stays untouched.
+        use crate::tar_xattr::tests::{archive, member, record};
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-install-normalize-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let unsorted = archive(&[
+            member(
+                "PaxHeaders/a",
+                b'x',
+                &[
+                    record("SCHILY.xattr.user.b", b"2"),
+                    record("SCHILY.xattr.user.a", b"1"),
+                ]
+                .concat(),
+            ),
+            member("a", b'0', b"a"),
+        ]);
+        std::fs::write(outside.join("preinstallimage.tar"), &unsorted).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("OTHER")).unwrap();
+        let step = Step::build("tar", BuildCommand::new("tar", vec![]).unwrap())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        let succeeded = StepOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let error = normalize_step_tar_xattrs(&step, &succeeded, &root).unwrap_err();
+        assert!(error.message.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read(outside.join("preinstallimage.tar")).unwrap(),
+            unsorted
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -458,11 +458,19 @@ stay executor-owned.
   namespaces not archived. A root without GNU tar
   refuses under a declared epoch instead of falling
   back to a spelling whose pax headers and member order
-  carry ambient values. The bound is a member carrying
-  more than one archived extended attribute: GNU tar
-  archives them in the root filesystem's listxattr
-  order and spells no sort for them. No claim covers
-  that ordering (#417).
+  carry ambient values. GNU tar archives a member's
+  extended attributes in the root filesystem's
+  listxattr order and spells no sort for them, so the
+  tar step declares the executor-side ordering of the
+  archive's pax extended-attribute records: after the
+  tar command succeeds the executor sorts each
+  header's attribute records bytewise by keyword,
+  rewriting no other archive byte, and a member
+  carrying more than one archived attribute archives
+  to the same bytes on filesystems that list
+  attributes in different orders. Attribute names
+  that differ only past an `=` in the name spell the
+  same pax keyword and refuse instead of sorting.
 
 - productcompose: a declared `source_date_epoch` arms
   the profile instead of refusing at the request-field

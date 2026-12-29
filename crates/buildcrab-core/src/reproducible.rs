@@ -604,12 +604,12 @@ pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String
 /// writer-owned artifacts' mode and mtime. A root without
 /// GNU tar refuses under the profile instead of falling
 /// back to a spelling whose pax headers and member order
-/// carry ambient values. The bound is a member carrying
-/// more than one archived extended attribute: GNU tar
-/// archives them in the root filesystem's listxattr order
-/// and spells no sort for them, so that ordering is
-/// detected by the perturbed-rerun gate, never claimed
-/// (#417).
+/// carry ambient values. GNU tar archives a member's
+/// extended attributes in the root filesystem's
+/// listxattr order and spells no sort for them, so the
+/// tar step declares the executor-side ordering of the
+/// archive's pax extended-attribute records, sorted
+/// bytewise by keyword after the tar command succeeds.
 pub fn preinstallimage_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {

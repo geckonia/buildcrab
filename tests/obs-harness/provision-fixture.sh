@@ -2802,9 +2802,38 @@ XML
             echo "corpus file missing for $FIXTURE_BACKEND/$base: $path" >&2
             exit 1
         fi
+        if [ "$FIXTURE_BACKEND" = productcompose ] \
+            && [ "$file" = "$base.productcompose" ]; then
+            # The corpus recipe names both modelled leg
+            # architectures; the composer links every
+            # named architecture, so the uploaded recipe
+            # names the leg arch only. Any other
+            # architectures shape refuses instead of
+            # uploading a recipe for another leg.
+            local arch_tmp
+            arch_tmp="$(mktemp)"
+            if ! budget_run_bounded 30 awk \
+                -v arch="$ARCH" '
+                /^architectures: \[x86_64, aarch64\]$/ {
+                    print "architectures: [" arch "]"
+                    seen++
+                    next
+                }
+                { print }
+                END { if (seen != 1) exit 1 }
+            ' "$path" > "$arch_tmp"; then
+                rm -f "$arch_tmp"
+                echo "productcompose corpus recipe $path does not carry the modelled architectures line; refusing" >&2
+                exit 1
+            fi
+            path="$arch_tmp"
+        fi
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
             --data-binary @"$path" \
             "$BASE_URL/source/$PROJECT/$base/$file"
+        if [ "$path" != "$pkg_dir/$file" ]; then
+            rm -f "$path"
+        fi
     done
     if [ "$FIXTURE_BACKEND" = rpm ]; then
         # The .changes entry is the corpus SOURCE_DATE_EPOCH:

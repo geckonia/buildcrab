@@ -7349,6 +7349,8 @@ mod tests {
             "base@sha256:abc",
             "Registry.Example/Base:1",
             "registry.example/base:",
+            "registry.example/base:.1",
+            "registry.example/base:-1",
             "registry.example:port/base",
             "registry.example:0/base",
             "registry.example:65536/base",
@@ -7373,6 +7375,7 @@ mod tests {
             "my__image",
             "my---image",
             "registry.example.invalid/my__image:1",
+            "registry.example.invalid/base:_1",
             "[::1]:5000/base",
             "[2001:db8::1]/base:1.2",
         ] {
@@ -7823,6 +7826,197 @@ mod tests {
         let mut value = value;
         value["sbom"]["configdir"] = serde_json::json!("relative/configs");
         assert!(serde_json::from_value::<BuildRequest>(value).is_err());
+    }
+
+    #[test]
+    fn declaration_constraint_length_bound_is_exact() {
+        // The bound is inclusive: a constraint at the limit
+        // passes, one byte past it refuses.
+        assert!(validate_declaration_constraint(&"a".repeat(8192)).is_ok());
+        assert!(validate_declaration_constraint(&"a".repeat(8193)).is_err());
+    }
+
+    #[test]
+    fn evidence_record_getters_and_waived_bound_are_exact() {
+        let record = ClaimEvidenceRecord::new(
+            "run-1",
+            ClaimEvidenceVerdict::Clean,
+            vec!["hello".into()],
+            "2026-12-21",
+            BuildRequest::CONTRACT_VERSION,
+            "rpm",
+            "example",
+            None,
+            Vec::new(),
+            ExecutionMode::ProviderOwnsRoot,
+        )
+        .unwrap();
+        assert_eq!(record.date(), "2026-12-21");
+        assert_eq!(record.mode(), ExecutionMode::ProviderOwnsRoot);
+        // The waived-difference count bound is inclusive.
+        let waived = |count: usize| {
+            (0..count)
+                .map(|index| format!("waived-{index}"))
+                .collect::<Vec<_>>()
+        };
+        assert!(record.clone().with_waived_differences(waived(16)).is_ok());
+        assert!(record.with_waived_differences(waived(17)).is_err());
+    }
+
+    #[test]
+    fn backend_info_serialize_struct_len_matches_fields() {
+        // The declared struct length counts exactly the
+        // fields written: id and execution_modes always,
+        // capabilities and claimed only when non-empty.
+        // Formats that frame by length rely on the count
+        // matching, so pin it with a recording serializer
+        // instead of JSON, which ignores the hint.
+        #[derive(Debug)]
+        struct StructLenError;
+        impl std::fmt::Display for StructLenError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("struct length recorder")
+            }
+        }
+        impl std::error::Error for StructLenError {}
+        impl serde::ser::Error for StructLenError {
+            fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+                StructLenError
+            }
+        }
+        struct StructLen;
+        struct StructLenState {
+            declared: usize,
+            written: usize,
+        }
+        impl serde::ser::SerializeStruct for StructLenState {
+            type Ok = (usize, usize);
+            type Error = StructLenError;
+
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                _key: &'static str,
+                _value: &T,
+            ) -> Result<(), Self::Error> {
+                self.written += 1;
+                Ok(())
+            }
+
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                Ok((self.declared, self.written))
+            }
+        }
+        macro_rules! unsupported {
+            ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+                $(
+                    fn $name(self, $(_: $arg),*) -> Result<$ret, Self::Error> {
+                        Err(StructLenError)
+                    }
+                )*
+            };
+        }
+        impl serde::Serializer for StructLen {
+            type Ok = (usize, usize);
+            type Error = StructLenError;
+            type SerializeSeq = serde::ser::Impossible<Self::Ok, Self::Error>;
+            type SerializeTuple = serde::ser::Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+            type SerializeMap = serde::ser::Impossible<Self::Ok, Self::Error>;
+            type SerializeStruct = StructLenState;
+            type SerializeStructVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                len: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                Ok(StructLenState {
+                    declared: len,
+                    written: 0,
+                })
+            }
+
+            // Only struct framing is recorded; every other
+            // shape is unsupported by this recorder.
+            unsupported! {
+                serialize_bool(bool) -> Self::Ok;
+                serialize_i8(i8) -> Self::Ok;
+                serialize_i16(i16) -> Self::Ok;
+                serialize_i32(i32) -> Self::Ok;
+                serialize_i64(i64) -> Self::Ok;
+                serialize_u8(u8) -> Self::Ok;
+                serialize_u16(u16) -> Self::Ok;
+                serialize_u32(u32) -> Self::Ok;
+                serialize_u64(u64) -> Self::Ok;
+                serialize_f32(f32) -> Self::Ok;
+                serialize_f64(f64) -> Self::Ok;
+                serialize_char(char) -> Self::Ok;
+                serialize_str(&str) -> Self::Ok;
+                serialize_bytes(&[u8]) -> Self::Ok;
+                serialize_none() -> Self::Ok;
+                serialize_unit() -> Self::Ok;
+                serialize_unit_struct(&'static str) -> Self::Ok;
+                serialize_unit_variant(&'static str, u32, &'static str) -> Self::Ok;
+                serialize_seq(Option<usize>) -> Self::SerializeSeq;
+                serialize_tuple(usize) -> Self::SerializeTuple;
+                serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+                serialize_tuple_variant(&'static str, u32, &'static str, usize)
+                    -> Self::SerializeTupleVariant;
+                serialize_map(Option<usize>) -> Self::SerializeMap;
+                serialize_struct_variant(&'static str, u32, &'static str, usize)
+                    -> Self::SerializeStructVariant;
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+                Err(StructLenError)
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(StructLenError)
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(StructLenError)
+            }
+        }
+        let modes_only = BackendInfo::new("rpm")
+            .unwrap()
+            .with_execution_modes(vec![ExecutionMode::EngineRoot])
+            .unwrap();
+        assert_eq!(modes_only.serialize(StructLen).unwrap(), (2, 2));
+        let with_capabilities = modes_only
+            .clone()
+            .with_capabilities(vec!["sccache".into()])
+            .unwrap();
+        assert_eq!(with_capabilities.serialize(StructLen).unwrap(), (3, 3));
+        let entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
+            .unwrap()
+            .with_evidence(
+                ClaimEvidenceRecord::new(
+                    "run-1",
+                    ClaimEvidenceVerdict::Clean,
+                    vec!["hello".into()],
+                    "2026-12-21",
+                    BuildRequest::CONTRACT_VERSION,
+                    "rpm",
+                    "example",
+                    None,
+                    Vec::new(),
+                    ExecutionMode::EngineRoot,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let with_claimed = with_capabilities.with_claimed(vec![entry]).unwrap();
+        assert_eq!(with_claimed.serialize(StructLen).unwrap(), (4, 4));
     }
 
     #[test]

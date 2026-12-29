@@ -7478,6 +7478,8 @@ mod tests {
             "[::1]",
             "[::1]:0/base",
             "[not-an-ip]/base",
+            "registry.example/base:1/more",
+            "[::1]/base:1/more",
         ] {
             assert!(
                 ContainerAnnotation::new(vec![], Some(bad.into()), None, None).is_err(),
@@ -7501,6 +7503,8 @@ mod tests {
                 "{good}"
             );
         }
+        assert!(ContainerAnnotation::new(vec![], Some("a".repeat(255)), None, None).is_ok());
+        assert!(ContainerAnnotation::new(vec![], Some("a".repeat(256)), None, None).is_err());
         assert!(AnnotationRepo::new("HTTPS://example.invalid/", None).is_err());
         let wire = serde_json::json!({
             "container_annotation": {
@@ -7810,6 +7814,15 @@ mod tests {
             .unwrap();
         assert_eq!(entry.release(), Some("16.0"));
         assert_eq!(entry.arches(), ["x86_64", "aarch64"]);
+        for arch in ["X86_64", "any", "all", "noarch"] {
+            assert!(
+                ClaimedEntry::new("rpm", "openSUSE:Leap", ExecutionMode::EngineRoot)
+                    .unwrap()
+                    .with_arches(vec![arch.into()])
+                    .is_err(),
+                "{arch}"
+            );
+        }
         let entry = entry
             .with_evidence(
                 ClaimEvidenceRecord::new(

@@ -6242,7 +6242,16 @@ mod tests {
                 "refused constraint {constraint:?}"
             );
         }
-        for constraint in [">= 1%2", "%3Asecret", "token:SECRET", ">= a:b"] {
+        for constraint in [
+            ">= 1%2",
+            "%3Asecret",
+            "token:SECRET",
+            ">= a:b",
+            ">= 1.0#fragment",
+            ">= 1.0@host",
+            ">= 1.0?x",
+            ">= \t1.0",
+        ] {
             assert!(
                 DependencyRef::new("compiler")
                     .unwrap()
@@ -6251,6 +6260,19 @@ mod tests {
                 "accepted constraint {constraint:?}"
             );
         }
+        // The constraint length bound is inclusive.
+        assert!(
+            DependencyRef::new("compiler")
+                .unwrap()
+                .with_constraint("a".repeat(256))
+                .is_ok()
+        );
+        assert!(
+            DependencyRef::new("compiler")
+                .unwrap()
+                .with_constraint("a".repeat(257))
+                .is_err()
+        );
         // VCS stamps: plain revisions, scp-like and git-user
         // URLs are legitimate; any other userinfo, empty
         // included, and query/fragment are credentials/shapes.
@@ -6275,6 +6297,8 @@ mod tests {
             "user:pass@example.org/repo.git",
             "https://example.org/repo.git?token=secret",
             "https://example.org/repo.git#fragment",
+            "//example.org/repo.git",
+            "a b",
             "",
         ] {
             assert!(
@@ -6282,6 +6306,12 @@ mod tests {
                 "accepted vcs {vcs:?}"
             );
         }
+    }
+
+    #[test]
+    fn vcs_length_bound_is_exact() {
+        assert!(BuildMetadata::default().with_vcs("a".repeat(512)).is_ok());
+        assert!(BuildMetadata::default().with_vcs("a".repeat(513)).is_err());
     }
 
     #[test]
@@ -6910,6 +6940,41 @@ mod tests {
         let dated = |date: &str| entry(evidence("clean", current).replace("2026-12-21", date));
         let future = serde_json::from_str::<ClaimedEntry>(&dated("2999-01-01")).unwrap_err();
         assert!(future.to_string().contains("in the future"), "{future}");
+        // Year 1 is a real calendar date; year 0 is not.
+        assert_eq!(calendar_date_refusal("0001-01-01"), None);
+        assert_eq!(
+            calendar_date_refusal("0000-01-01"),
+            Some("evidence date is not a calendar date")
+        );
+        for date in [
+            "2026-12-2",
+            "2026/12-21",
+            "2026-12/21",
+            "2026-+1-21",
+            "2026-00-21",
+            "2026-12-00",
+        ] {
+            assert_eq!(
+                calendar_date_refusal(date),
+                Some("evidence date is not a calendar date"),
+                "{date}"
+            );
+        }
+        // One day of future slack, not two.
+        let stamp = |days: i64| {
+            let date = time::OffsetDateTime::now_utc().date() + time::Duration::days(days);
+            format!(
+                "{:04}-{:02}-{:02}",
+                date.year(),
+                u8::from(date.month()),
+                date.day()
+            )
+        };
+        assert_eq!(calendar_date_refusal(&stamp(1)), None);
+        assert_eq!(
+            calendar_date_refusal(&stamp(2)),
+            Some("evidence date is in the future")
+        );
         let invalid = serde_json::from_str::<ClaimedEntry>(&dated("2026-02-30")).unwrap_err();
         assert!(
             invalid.to_string().contains("not a calendar date"),
@@ -8067,6 +8132,10 @@ mod tests {
         .unwrap()
         .with_waived_differences(vec!["scheduler incarnation".into()])
         .unwrap();
+        // Same stored-field pin for the evidence getter.
+        let mut versioned = record.clone();
+        versioned.contract_version = 7;
+        assert_eq!(versioned.contract_version(), 7);
         assert_eq!(
             record.waived_differences(),
             ["scheduler incarnation".to_string()].as_slice()

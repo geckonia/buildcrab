@@ -153,7 +153,34 @@ case "$FIXTURE_BACKEND" in
             org.freedesktop.Platform-v24.08
         )
         ;;
+    productcompose)
+        # The composer links built binaries from the
+        # repository path projects; download-on-demand
+        # metadata alone stages no content rpms. The
+        # corpus content packages build in the
+        # auxiliary project the main repository paths
+        # to, as stock product content does.
+        AUX_PACKAGES=(
+            buildcrab-content
+            buildcrab-extra-content
+        )
+        ;;
 esac
+aux_spec_path() {
+    # $1 = auxiliary package; prints its corpus spec.
+    case "$FIXTURE_BACKEND" in
+        flatpak)
+            printf '%s\n' "$SCRIPT_DIR/corpus/flatpak/runtime/$1.spec"
+            ;;
+        productcompose)
+            printf '%s\n' "$SCRIPT_DIR/corpus/productcompose/aux/$1.spec"
+            ;;
+        *)
+            echo "auxiliary packages are not modelled for $FIXTURE_BACKEND; refusing" >&2
+            return 1
+            ;;
+    esac
+}
 case "$FIXTURE_BACKEND" in
     rpm)
         REPOTYPE="rpmmd"
@@ -1008,7 +1035,7 @@ def modelled_invalid(result):
 
 
 # Spec identity is judged by rpmspec, which only the
-# rpm and flatpak (runtime specs) backends upload
+# rpm and flatpak (auxiliary specs) backends upload
 # specs for; deb/arch/apk provision no spec and need no
 # rpm installation to judge their fixture.
 if sys.argv[2] in ("rpm", "flatpak"):
@@ -1706,17 +1733,17 @@ PYEOF
             ;;
     esac
 fi
-if [ "$FIXTURE_BACKEND" = flatpak ]; then
-    # The auxiliary runtime specs and the Tumbleweed
+if [ "${#AUX_PACKAGES[@]}" -gt 0 ]; then
+    # The auxiliary package specs and the Tumbleweed
     # config they build against are fixture files like
     # the corpus: required, with exact identity, before
-    # any PUT -- a missing runtime spec discovered after
+    # any PUT -- a missing auxiliary spec discovered after
     # the auxiliary project and config are written
     # leaves a partial fixture behind.
     validate_config_file "$TUMBLEWEED_CONF" \
         "the Tumbleweed config"
     for pkg in "${AUX_PACKAGES[@]}"; do
-        runtime_spec="$SCRIPT_DIR/corpus/flatpak/runtime/$pkg.spec"
+        runtime_spec="$(aux_spec_path "$pkg")" || exit 1
         require_fixture_file "$runtime_spec" "$pkg"
         runtime_code=0
         budget_run_bounded 30 python3 /dev/fd/3 \
@@ -1752,11 +1779,11 @@ PYEOF
         case "$runtime_code" in
             0) ;;
             2)
-                echo "runtime spec could not be read: $runtime_spec" >&2
+                echo "auxiliary spec could not be read: $runtime_spec" >&2
                 exit 1
                 ;;
             1)
-                echo "runtime spec does not name package $pkg" \
+                echo "auxiliary spec does not name package $pkg" \
                     "whole-document: $runtime_spec" >&2
                 exit 1
                 ;;
@@ -1767,7 +1794,7 @@ PYEOF
                 exit 1
                 ;;
             *)
-                echo "runtime spec validation failed" \
+                echo "auxiliary spec validation failed" \
                     "(exit $runtime_code) for $runtime_spec" \
                     "with fixture model" \
                     "$SCRIPT_DIR/fixture_model.py; refusing" >&2
@@ -2372,7 +2399,7 @@ if [ -n "$AUX_PROJECT" ]; then
         # maintained Tumbleweed set, not a local copy.
         # The distro identity macros are the exception:
         # they live in the source Macros sections, and
-        # the runtime specs build with the engine, which
+        # the auxiliary specs build with the engine, which
         # refuses a partial identity (the top-level
         # %define suse_version/is_opensuse without the
         # Macros %_vendor/%leap_version). Unconditional
@@ -2629,10 +2656,10 @@ XML
             echo "Creating auxiliary fixture package $pkg ..."
             curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
                 --data-binary @- "$BASE_URL/source/$AUX_PROJECT/$pkg/_meta" <<XML
-<package name="$pkg" project="$AUX_PROJECT"><title>buildcrab harness corpus runtime</title><description>Corpus runtime package for the buildcrab OBS harness.</description></package>
+<package name="$pkg" project="$AUX_PROJECT"><title>buildcrab harness corpus auxiliary</title><description>Corpus auxiliary package for the buildcrab OBS harness.</description></package>
 XML
             curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-                --data-binary @"$SCRIPT_DIR/corpus/flatpak/runtime/$pkg.spec" \
+                --data-binary @"$(aux_spec_path "$pkg")" \
                 "$BASE_URL/source/$AUX_PROJECT/$pkg/$pkg.spec"
         done
         echo "Waiting for the auxiliary packages to build ..."
@@ -2871,7 +2898,7 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
         echo "Creating runtime aggregate package $pkg ..."
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
             --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_meta" <<XML
-<package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus runtime aggregate</title><description>Aggregate of the auxiliary runtime package.</description></package>
+<package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus auxiliary aggregate</title><description>Aggregate of the auxiliary runtime package.</description></package>
 XML
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
             --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_aggregate" <<XML

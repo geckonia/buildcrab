@@ -571,8 +571,8 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-docker",
         "aux_project": "buildcrab:stage2-docker-tw",
     },
-    # Unclaimed: composer output under OTHER, exact
-    # names modelled per corpus package.
+    # Unclaimed: composer output under OTHER; modelled
+    # suffix/repodata shapes, cross-arm exact names.
     "productcompose": {
         "recipe": "{package}.productcompose",
         "buildtype": "productcompose",

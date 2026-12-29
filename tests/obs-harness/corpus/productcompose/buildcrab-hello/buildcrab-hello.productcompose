@@ -9,4 +9,4 @@ debug: drop
 content: [mainset]
 packagesets:
 - name: mainset
-  packages: [bash]
+  packages: [buildcrab-content]

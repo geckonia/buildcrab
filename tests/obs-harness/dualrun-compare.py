@@ -18,10 +18,11 @@ A snapshot directory (written by run-harness.sh) holds:
                         query format carries BUILDHOST/
                         BUILDTIME). Deb/arch/apk meta is framed:
                         a header line carries the primary
-                        metadata byte length, mode, and
-                        digest, then the exact primary bytes,
-                        then mode/digest evidence lines with
-                        percent-encoded member names, so
+                        metadata byte length, mode, uid/gid,
+                        and digest, then the exact primary
+                        bytes, then mode/uid/gid/digest
+                        evidence lines with percent-encoded
+                        member names, so
                         member evidence cannot collide with
                         or forge primary content. Payload
                         rows are paths, sizes, modes,
@@ -166,7 +167,7 @@ package/version/arch (flatpak ref/name) the binary
 filename names, the deb/arch/apk framing header must slice
 and digest-verify the primary metadata it frames, every
 evidence line after it must be canonical (encoded member
-name, mode, digest), and common payload rows must be
+name, mode, uid/gid, digest), and common payload rows must be
 canonical (normalized absolute paths, entry type and
 device numbers encoded, type-consistent size/digest/
 target, non-empty for a succeeded corpus package). Free-text fields carry plausible

@@ -6930,6 +6930,7 @@ mod tests {
         .unwrap()
         .with_waived_differences(vec!["scheduler incarnation".into()])
         .unwrap();
+        assert_eq!(record.arches(), ["x86_64"]);
         let json = serde_json::to_string(&record).unwrap();
         assert!(json.contains("waived_differences"), "{json}");
         assert_eq!(

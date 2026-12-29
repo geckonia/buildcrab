@@ -59,6 +59,12 @@ services:
       REPRO_DIR_ORDER: ${REPRO_DIR_ORDER:-}
       REPRO_HOSTNAME: ${REPRO_HOSTNAME:-}
       REPRO_UID_GID: ${REPRO_UID_GID:-}
+      # Payload directory order inside the build root:
+      # the harness declaration and the engine variable
+      # it maps to, both carried so the capture records
+      # the value the engine was invoked with.
+      REPRO_PAYLOAD_DIR_ORDER: ${REPRO_PAYLOAD_DIR_ORDER:-}
+      BUILDCRAB_PAYLOAD_DIR_ORDER: ${REPRO_PAYLOAD_DIR_ORDER:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

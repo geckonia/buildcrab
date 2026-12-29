@@ -150,6 +150,17 @@ if [ -n "${REPRO_UID_GID:-}" ] \
     echo "worker-entry: REPRO_UID_GID is not a uid:gid pair: $REPRO_UID_GID" >&2
     exit 1
 fi
+# The repro payload directory order (the engine
+# executor reverses payload entry order inside the
+# root before the first build step): modelled value
+# or refuse before setup, never perturb by accident.
+case "${BUILDCRAB_PAYLOAD_DIR_ORDER:-}" in
+    ''|stock|reverse) ;;
+    *)
+        echo "worker-entry: BUILDCRAB_PAYLOAD_DIR_ORDER is not modelled: $BUILDCRAB_PAYLOAD_DIR_ORDER" >&2
+        exit 1
+        ;;
+esac
 # The repro hostname is the container hostname compose
 # set; the kernel name itself (uname -n), not the
 # shell's possibly stale $HOSTNAME, is what the worker
@@ -249,7 +260,7 @@ setup_build_dir() {
 }
 
 mkdir -p "$build_root" /var/cache/obs/worker/cache
-echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted} hostname=$actual_hostname uid_gid=${REPRO_UID_GID:-stock}"
+echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted} hostname=$actual_hostname uid_gid=${REPRO_UID_GID:-stock} payload_dir_order=${BUILDCRAB_PAYLOAD_DIR_ORDER:-stock}"
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"

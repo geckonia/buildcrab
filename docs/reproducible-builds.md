@@ -120,7 +120,8 @@ the engine arm reruns under a perturbed outer environment
 (timezone, locale, `TMPDIR`, umask, junk environment,
 `HOME`, CPU affinity pinned so the CPU count differs,
 worker build-root path, statedir/build symlink creation
-order, worker hostname, build uid/gid, later wall time)
+order, worker hostname, build uid/gid, payload
+directory order, later wall time)
 and
 `repro-gate.py` requires the
 byte-identical artifact manifest, naming the first
@@ -141,10 +142,19 @@ that arm otherwise. The
 worker id is held stable across arms so the perturbed
 hostname leaves no stale registration, and worker-entry
 verifies the container hostname with `uname -n` before
-setup; directory order
-is perturbed only as the worker
-statedir/build listing order, not payload directory
-order inside the build root. The dual-run comparator
+setup. Payload directory order inside the build root
+perturbs through the engine executor:
+`BUILDCRAB_PAYLOAD_DIR_ORDER=reverse` (baseline
+`stock`) recreates every payload directory's entries
+in reverse readdir order before the first build step,
+preserving contents and directory timestamps, never
+following symlinks or descending into mount crossings
+or the root `dev`/`proc`/`sys`, and refusing the
+build step when no directory actually reorders. The
+declared value is not taken on assertion either: the
+driver verifies every build capture's recorded
+environment carries exactly that value, failing the
+package in that arm otherwise. The dual-run comparator
 shrinks its rpm buildhost/buildtime and payload-mtime
 waivers only under the same declaration in dual mode:
 `BUILDHOST` must be `reproducible`, `BUILDTIME` the

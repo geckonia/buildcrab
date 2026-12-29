@@ -185,10 +185,38 @@ use buildcrab_core::runner::{RunAs, StepText};
 use serde::Deserialize;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS, other_artifact_spec, read_recipe,
-    rpm_install_plan, staged_recipe_dir, validate_bare_name, validate_image_init,
+    BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS,
+    other_artifact_spec, package_identity, read_recipe, rpm_install_plan, staged_recipe_dir,
+    validate_bare_name, validate_buildflags, validate_distro_settings, validate_image_init,
     validate_image_plan, workdir,
 };
+
+/// The productcompose build options judged whole from
+/// the `buildflags` distro setting, in config order:
+/// stock passes each as `--build-option=<option>`.
+fn productcompose_build_options(request: &BuildRequest) -> Result<Vec<String>, BackendError> {
+    validate_distro_settings(request, &["buildflags"])?;
+    let values: &[String] = request
+        .distro()
+        .settings()
+        .get("buildflags")
+        .map_or(&[], Vec::as_slice);
+    validate_buildflags(
+        values,
+        BuildflagPolicy::productcompose(),
+        BuildflagContext {
+            package: package_identity(request.metadata().package(), request.metadata().disturl()),
+            ..Default::default()
+        },
+    )?;
+    Ok(values
+        .iter()
+        .filter_map(|flag| {
+            flag.strip_prefix("productcompose-buildoption:")
+                .map(str::to_owned)
+        })
+        .collect())
+}
 
 /// The productcompose backend.
 #[derive(Debug, Default)]
@@ -2136,11 +2164,13 @@ impl RecipeBackend for ProductComposeBackend {
         // at declare/plan time, where the flavors are
         // read; a dotted variant refuses here already.
         check_flavor_variant(request.variant())?;
+        productcompose_build_options(request)?;
         validate_image_init(request, "productcompose")
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         super::refuse_modulemd_sidecar(request, "productcompose")?;
+        productcompose_build_options(request)?;
         recipe_inside_sources(request)?;
         let recipe =
             parse_productcompose(&read_recipe(request)?, request.arch(), request.variant())?;
@@ -2156,7 +2186,12 @@ impl RecipeBackend for ProductComposeBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "productcompose", &[], IMAGE_EPOCH_REQUEST_FIELDS)?;
+        validate_image_plan(
+            request,
+            "productcompose",
+            &["buildflags"],
+            IMAGE_EPOCH_REQUEST_FIELDS,
+        )?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
         let recipe =
@@ -2168,13 +2203,30 @@ impl RecipeBackend for ProductComposeBackend {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        // Stock invocation: build subcommand, flavor when
-        // selected, recipe, output directory. A baseiso
-        // build runs as root, as stock does.
+        // Stock invocation: build subcommand, build
+        // options, release, flavor, disturl, and vcs
+        // stamps when present, then recipe and output
+        // directory. A baseiso build runs as root, as
+        // stock does.
         let mut args = vec![StepText::literal("build")];
+        for option in productcompose_build_options(request)? {
+            args.push(StepText::literal(format!("--build-option={option}")));
+        }
+        if let Some(release) = request.release() {
+            args.push(StepText::literal("--release"));
+            args.push(StepText::literal(release.to_owned()));
+        }
         if let Some(flavor) = &recipe.flavor {
             args.push(StepText::literal("--flavor"));
             args.push(StepText::literal(flavor.clone()));
+        }
+        if let Some(disturl) = request.metadata().disturl() {
+            args.push(StepText::literal("--disturl"));
+            args.push(StepText::literal(disturl.to_owned()));
+        }
+        if let Some(vcs) = request.metadata().vcs() {
+            args.push(StepText::literal("--vcs"));
+            args.push(StepText::literal(vcs.to_owned()));
         }
         args.extend([
             StepText::literal("-v"),
@@ -2435,6 +2487,71 @@ packagesets:
                 .any(|arg| arg.ends_with("example.productcompose")),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn plan_stamps_build_options_release_disturl_and_vcs() {
+        let (_dir, request) = request_with(RECIPE);
+        let request = request
+            .with_distro(
+                buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                    .unwrap()
+                    .with_setting(
+                        "buildflags",
+                        vec![
+                            "productcompose-buildoption:one".to_string(),
+                            "productcompose-buildoption:two=2".to_string(),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .with_release("7")
+            .unwrap()
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_disturl("obs://example.invalid/demo/example")
+                    .unwrap()
+                    .with_vcs("https://example.invalid/demo.git")
+                    .unwrap(),
+            );
+        let args = plan_args(&request, 0);
+        assert_eq!(
+            &args[..9],
+            [
+                "build",
+                "--build-option=one",
+                "--build-option=two=2",
+                "--release",
+                "7",
+                "--disturl",
+                "obs://example.invalid/demo/example",
+                "--vcs",
+                "https://example.invalid/demo.git",
+            ]
+        );
+
+        for flag in [
+            "productcompose-buildoption",
+            "productcompose-buildoption:",
+            "productcompose-buildoption:-x",
+            "productcompose-buildoption:a b",
+        ] {
+            let (_dir, request) = request_with(RECIPE);
+            let request = request.with_distro(
+                buildcrab_core::contract::DistroConfig::new("openSUSE:Factory")
+                    .unwrap()
+                    .with_setting("buildflags", vec![flag.to_string()])
+                    .unwrap(),
+            );
+            let error = ProductComposeBackend::new()
+                .declare(&request)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("productcompose-buildoption"),
+                "{flag}: {error}"
+            );
+        }
     }
 
     #[test]

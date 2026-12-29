@@ -118,7 +118,7 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
-use buildcrab_core::runner::StepText;
+use buildcrab_core::runner::{SPAWN_BUSY_WAIT, StepText, spawn_retry_busy};
 use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 use deb822_lossless::{Deb822, Paragraph};
 use opensuse_spec_model::baselibs::{
@@ -2453,17 +2453,19 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    let mut child = command
+    command
         .args(["-dc", "-q"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            BackendError::Unsupported(format!(
-                ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
-            ))
-        })?;
+        .stderr(std::process::Stdio::piped());
+    // The host tool being replaced refuses exec busy
+    // transiently, like any step program; retry bounded
+    // instead of refusing the archive on the race.
+    let mut child = spawn_retry_busy(&mut command, SPAWN_BUSY_WAIT).map_err(|error| {
+        BackendError::Unsupported(format!(
+            ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
+        ))
+    })?;
     // Feed stdin and drain stderr on their own threads
     // while this thread drains stdout: an archive past a
     // pipe buffer on any side must not deadlock the rest.

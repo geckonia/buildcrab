@@ -8521,4 +8521,27 @@ mod tests {
         }
         assert!(validate_disturl("https:@example.org://evil.example/x").is_err());
     }
+
+    #[test]
+    fn mutants_contract_shard11_pins() {
+        // The declaration-name length bound is inclusive:
+        // a rich expression of exactly 8192 bytes accepts,
+        // one byte past it refuses even though every token
+        // is a valid opaque name on its own.
+        let exact = format!("(aaaaa{})", " or a".repeat(1637));
+        assert_eq!(exact.len(), 8192);
+        assert!(validate_declaration_name("name", &exact).is_ok());
+        let past = format!("(aaaaaa{})", " or a".repeat(1637));
+        assert_eq!(past.len(), 8193);
+        assert!(validate_declaration_name("name", &past).is_err());
+
+        // The SBOM absolute-path length bound is likewise
+        // inclusive: 512 bytes accepts, 513 refuses.
+        let exact = format!("/{}", "a".repeat(511));
+        assert_eq!(exact.len(), 512);
+        assert!(SbomConfig::new("tumbleweed", &exact).is_ok());
+        let past = format!("/{}", "a".repeat(512));
+        assert_eq!(past.len(), 513);
+        assert!(SbomConfig::new("tumbleweed", &past).is_err());
+    }
 }

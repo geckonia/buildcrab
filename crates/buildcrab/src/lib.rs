@@ -328,6 +328,18 @@ mod tests {
                 .map(|(distro, release, arches)| (*distro, *release, arches.to_vec()))
                 .collect();
             assert_eq!(actual, expected, "{}", backend.id());
+            // README status, reproducibility axis: no tuple
+            // is claimed. The pin and the README line move
+            // together.
+            for entry in backend.claimed() {
+                assert_eq!(
+                    entry.reproducibility(),
+                    buildcrab_core::contract::ReproducibilityClaim::NotClaimed,
+                    "{} {}",
+                    backend.id(),
+                    entry.distro()
+                );
+            }
         }
         assert_eq!(info.contract_range().min(), 1);
         assert_eq!(info.contract_range().max(), 1);

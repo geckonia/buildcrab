@@ -148,9 +148,11 @@ only on its claimed entries. A claimed entry is the tuple
 (format, distro, release, arches, mode) plus its
 `waived_differences`: intentional divergences from stock
 (scheduler incarnation, worker timing and cache state) named
-in full, never silently triaged. Info output carries the
-tuple and waived differences. Validation runs record nothing
-in the code: a clean corpus run changes nothing, and a run
+in full, never silently triaged, plus a `reproducibility`
+axis (`claimed` means hash-exact on a perturbed rerun;
+see `docs/reproducible-builds.md`). Info output carries the
+tuple, waived differences, and both claim axes.
+Validation runs record nothing in the code: a clean corpus run changes nothing, and a run
 that produces a difference opens an issue carrying the
 report. A claim also audits the stock login environment: stock obs-build runs
 the build tool through `su - <build user>`, so distro build

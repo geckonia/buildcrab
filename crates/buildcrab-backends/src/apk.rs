@@ -40,7 +40,7 @@ use buildcrab_core::backend::{
     RecipeBackend, recipe_inside_sources, staged_dependencies, validate_dependency_flags,
     validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -95,6 +95,7 @@ impl RecipeBackend for ApkBackend {
             release: Some("3.20"),
             arches: &["x86_64"],
             mode: ExecutionMode::DeclarationLess,
+            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "engine-only APKINDEX.tar.gz (incl. DESCRIPTION) and ephemeral signing public key (*.rsa.pub), stock discards both",
                 "in-package .SIGN.* member name and content (ephemeral per-build key), presence and mode compared",

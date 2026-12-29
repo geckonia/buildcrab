@@ -5,11 +5,16 @@ with it: a tuple counts as claimed for release purposes only
 when it is parity-clean and hash-exact. The core surface is
 `buildcrab-core::reproducible`; the rpm, deb, arch, apk,
 flatpak, preinstallimage, productcompose, and kiwi
-backends consume it as a profile (below), and no tuple
-carries a reproducibility
-claim yet, so claimed entries and their waived differences
-are the README status line, unchanged by this document
-(#206, #249).
+backends consume it as a profile (below). Every claimed
+entry carries the axis explicitly: engine info reports
+`reproducibility: not-claimed` or `claimed` beside the
+parity tuple and its waived differences, omission on the
+wire reads as `not-claimed`, and the README status shows
+both axes. No tuple carries a reproducibility claim. Where
+stock suse-build output is not reproducible, buildcrab
+diverges deliberately to the reproducible behaviour and
+names the difference in `waived_differences`; matching
+stock non-reproducibility is not a parity goal.
 
 ## Definitions
 
@@ -161,7 +166,7 @@ waivers only under the same declaration in dual mode:
 declared epoch, binary payload mtimes no later than
 epoch+1, all exact across arms. Without the declaration
 the waivers stay, and no tuple is
-reproducibility-claimed (#249).
+reproducibility-claimed.
 
 ## Backend profiles
 
@@ -283,7 +288,7 @@ stay executor-owned.
   refuses a declared epoch, since sbuild derives its own
   and would drop it. The claimed-entry waivers naming
   the wall-clock `Build-Date` and tarball modes stay;
-  no waiver shrinks on this wiring alone (#249).
+  no waiver shrinks on this wiring alone.
 - arch: the canonical environment travels on every makepkg
   step (prepare, build, allsource), so makepkg unifies
   source and package file times and `.PKGINFO` builddate
@@ -475,8 +480,7 @@ The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
 matched profiles are wired as described above; the rpm
 buildhost/buildtime and payload-mtime waivers stay without
-the declaration, and no tuple is reproducibility-claimed
-(#249).
+the declaration, and no tuple is reproducibility-claimed.
 The remaining writer-owned shapes are likewise unclaimed:
 module-stream builds remain #119, and containerinfo
 (#153) and the preinstallimage corpus claim (#154) carry

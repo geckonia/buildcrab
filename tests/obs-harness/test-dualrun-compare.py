@@ -7975,6 +7975,16 @@ try:
             ("aarch64", None)
     assert compare_mod.resolve_fixture_arch(
         "rpm", "factory-aarch64", "") == ("aarch64", None)
+    for _variant, _arch in (
+            ("factory-ppc64le", "ppc64le"),
+            ("factory-s390x", "s390x"),
+            ("factory-riscv64", "riscv64")):
+        assert compare_mod.resolve_fixture_arch(
+            "rpm", _variant, "") == (_arch, None)
+        assert compare_mod.resolve_fixture_arch(
+            "rpm", _variant, "x86_64")[0] is None
+        assert compare_mod.resolve_fixture_arch(
+            "deb", _variant, "")[0] is None
     assert compare_mod.resolve_fixture_arch(
         "deb", "tumbleweed", "") == ("x86_64", None)
     assert compare_mod.resolve_fixture_arch(

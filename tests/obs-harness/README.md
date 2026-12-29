@@ -42,7 +42,7 @@ The real tier (`run-harness.sh real <backend>`) dual-runs
 pinned real source packages per entry under the
 same assertions: rpm `cowsay`/`haveged`/`jq` (Factory
 pins; Leap 16.0 pins under the leap variant, Factory
-pins on factory-aarch64), deb `netbase`/`hostname`
+pins on the factory cross variants), deb `netbase`/`hostname`
 (Debian 13 native), arch `cowsay`, apk `tree` (Alpine
 3.20), and flatpak `converternow` (Freedesktop 24.08).
 Kiwi's real tier pins `tumbleweed-container` and
@@ -75,8 +75,9 @@ same `SOURCE_DATE_EPOCH`. The real tier is local
 like the full tier; CI never runs it.
 
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
-dimension: `tumbleweed`, `leap`, `factory-aarch64`, and
-`factory-i586` select the OBS project, download
+dimension: `tumbleweed`, `leap`, `factory-aarch64`,
+`factory-i586`, `factory-ppc64le`, `factory-s390x`, and
+`factory-riscv64` select the OBS project, download
 repository, project config, and fixture arch as one
 identity; the corpus packages and assertions are the
 same. The factory-i586 leg (the baselibs leg, not
@@ -91,10 +92,12 @@ carries the x86_64 download element plus the i586
 export-target arch under an ExportFilter-only config --
 the stock Factory shape (both arches in one project,
 kernel exported across) split so the corpus builds
-i586 only. The aarch64 leg
-runs the worker with `--arch aarch64` and executes the
-build root through the host `qemu-aarch64` binfmt (or a
-native aarch64 host). Kiwi dual-runs on `tumbleweed`
+i586 only. The factory-ppc64le, factory-s390x, and
+factory-riscv64 legs (not claimed, #157) build against
+the ports/ppc, ports/zsystems, and ports/riscv
+repositories. The cross legs run the worker with
+`--arch <arch>` and execute the build root through the
+host `qemu-<arch>` binfmt (or a native host). Kiwi dual-runs on `tumbleweed`
 (x86_64) and `factory-aarch64` (aarch64, detached
 scheduler start) the same way, each leg with its own
 main and auxiliary project and repository identity;
@@ -127,8 +130,8 @@ root -- so its smoke tier is hello/unresolvable and
 full adds extra),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
-Tumbleweed, `buildcrab:stage2-rpm-leap` and
-`buildcrab:stage2-rpm-aarch64` for the other rpm variants,
+Tumbleweed, `buildcrab:stage2-rpm-<variant>` for the other rpm
+variants (leap, aarch64, i586, ppc64le, s390x, riscv64),
 `buildcrab:stage2-kiwi-aarch64` for the kiwi aarch64 leg,
 `buildcrab:stage2-preinstallimage-aarch64` for the
 preinstallimage aarch64 leg, `buildcrab:stage2-<backend>`

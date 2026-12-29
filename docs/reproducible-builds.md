@@ -8,9 +8,9 @@ flatpak, preinstallimage, productcompose, and kiwi
 backends consume it as a profile (below). Every claimed
 entry carries the axis explicitly: engine info reports
 `reproducibility: not-claimed` or `claimed` beside the
-parity tuple and its waived differences, omission on the
-wire reads as `not-claimed`, and the README status shows
-both axes. No tuple carries a reproducibility claim. Where
+parity tuple and its waived differences, and omission
+on the wire reads as `not-claimed`. No tuple carries a
+reproducibility claim. Where
 stock suse-build output is not reproducible, buildcrab
 diverges deliberately to the reproducible behaviour and
 names the difference in `waived_differences`; matching

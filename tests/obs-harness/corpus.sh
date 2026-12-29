@@ -6,17 +6,16 @@
 # Sourced, not executed.
 #
 # Backends: rpm, deb, arch, flatpak, apk, kiwi,
-# preinstallimage, docker, and productcompose. Kiwi,
-# preinstallimage, docker, and productcompose are
-# unclaimed: their legs dual-run against
-# stock and report differences (the engine refuses the
-# unclaimed entry at init). Kiwi's real tier pins one small
+# preinstallimage, docker, and productcompose. Every
+# leg dual-runs against stock and reports differences;
+# modelled semantics execute on every tuple. Kiwi's
+# real tier pins one small
 # upstream description (the x86_64 Tumbleweed container
 # description, so the kiwi real tier is tumbleweed-only
 # and factory-aarch64 refuses by name before stand-up;
 # validate_tier_variant below) and preinstallimage's
 # pins the
-# Factory preinstallimage-base recipe, which claims nothing.
+# Factory preinstallimage-base recipe.
 # Preinstallimage has no failing package: the stock
 # build only tars the installed root, so its smoke tier
 # is the success and no-dispatch shapes and full adds
@@ -46,9 +45,9 @@
 # cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
 # (Freedesktop 24.08), kiwi tumbleweed-container (the
 # upstream kiwi-descriptions Tumbleweed container
-# description, unclaimed), preinstallimage
+# description), preinstallimage
 # preinstallimage-base (the openSUSE:Factory recipe at a
-# pinned revision, unclaimed; its closure
+# pinned revision; its closure
 # is the maintained Tumbleweed config's preinstall set
 # the fixture project carries). Sources are not checked
 # in; fetch-real-corpus.sh downloads every pinned file,
@@ -765,16 +764,13 @@ unresolvable_dep() {
 # claiming a fixed arch narrows its allowed set here
 # (rpm leap x86_64, rpm, kiwi and preinstallimage
 # factory-aarch64 aarch64, rpm factory-i586 i586: the
-# baselibs leg, not claimed, #158; rpm
+# baselibs leg; rpm
 # factory-ppc64le/factory-s390x/factory-riscv64: the
-# qemu cross legs, not claimed, #157). The kiwi
-# factory-aarch64 leg is unclaimed like the kiwi
-# tumbleweed leg, with its
-# own project, auxiliary project, and ports repository
-# identity; a foreign arch on the kiwi tumbleweed leg
-# still refuses in provision-fixture.sh. The
-# preinstallimage factory-aarch64 leg is unclaimed
-# like its tumbleweed leg, with its own
+# qemu cross legs). The kiwi factory-aarch64 leg has
+# its own project, auxiliary project, and ports
+# repository identity; a foreign arch on the kiwi
+# tumbleweed leg still refuses in provision-fixture.sh.
+# The preinstallimage factory-aarch64 leg has its own
 # project and ports repository identity; a foreign arch
 # on the tumbleweed leg still refuses in
 # provision-fixture.sh.

@@ -2091,7 +2091,7 @@ try:
             lambda: clock[0])})()
     extract_mod._EXTRACTION_DEADLINE = clock[0] + 600
     try:
-        extract_mod.run_tool(["/bin/true"])
+        extract_mod.run_tool([sys.executable, "-c", ""])
         clock[0] += 599
         started = time.monotonic()
         try:

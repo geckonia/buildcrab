@@ -54,9 +54,8 @@
 # so CI does not re-run the stock arm on every change.
 #
 # The backend argument defaults to rpm; deb, arch,
-# flatpak, and apk are the other claimed backends; kiwi
-# and preinstallimage are unclaimed
-# (differences reported, no claim). Each
+# flatpak, apk, kiwi, preinstallimage, docker, and
+# productcompose are the other backends. Each
 # backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
 # <package>/, so run one backend at a time and
@@ -100,12 +99,10 @@
 # and the corpus continues; only failures before any package
 # evidence exists (engine binary, tooling) abort the run.
 #
-# The claimed entries (the README status line) are
-# claimed entries, so their comparisons must stay
-# clean. An unclaimed entry is refused by the engine at
-# init and its leg reports differences.
-# The assertions are not weakened
-# to pass on an unclaimed format.
+# Comparisons must stay clean on every leg: modelled
+# semantics execute on every tuple, and a difference is
+# a finding, never a pass. The assertions are not
+# weakened to pass on any format.
 #
 # Every dispatched package gates on a job dispatched for that
 # arm, never on a result a previous run left behind: stand-up

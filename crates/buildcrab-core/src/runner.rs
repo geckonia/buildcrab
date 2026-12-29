@@ -2045,7 +2045,39 @@ impl Invocation {
     pub fn to_command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args);
+        scrub_client_env(&mut command);
         command
+    }
+}
+
+/// Host environment the container client may inherit:
+/// `PATH` to find the client and its helpers, `HOME` and
+/// `XDG_RUNTIME_DIR` for rootless podman storage and its
+/// runtime directory. Everything else is scrubbed, so
+/// ambient `DOCKER_HOST`, `CONTAINERS_CONF`, registry, or
+/// proxy variables cannot redirect the client or change
+/// the invocation the plan constructed.
+const CLIENT_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "XDG_RUNTIME_DIR"];
+
+fn client_env(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    CLIENT_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|name| get(name).map(|value| (*name, value)))
+        .collect()
+}
+
+/// Clear a host-side client command's environment down to
+/// [`CLIENT_ENV_ALLOWLIST`]. Every spawn of the container
+/// client goes through this, including timeout cleanup:
+/// a remove under a different ambient `DOCKER_HOST` than
+/// the run would target another daemon and leave the
+/// container behind.
+fn scrub_client_env(command: &mut std::process::Command) {
+    command.env_clear();
+    for (name, value) in client_env(|name| std::env::var_os(name)) {
+        command.env(name, value);
     }
 }
 
@@ -3326,6 +3358,7 @@ impl ContainerRun {
         let Ok(mut child) = spawn_retry_busy(
             || {
                 let mut command = std::process::Command::new(&self.program);
+                scrub_client_env(&mut command);
                 command
                     .args(["rm", "-f", &name])
                     .stdin(std::process::Stdio::null())
@@ -3360,6 +3393,7 @@ fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         let mut command = std::process::Command::new("kill");
+        scrub_client_env(&mut command);
         command
             .args(["-KILL", &format!("-{pid}")])
             .stdin(std::process::Stdio::null())
@@ -6888,6 +6922,53 @@ mod tests {
             outcome.output.contains("truncated") && outcome.output.contains("dropped"),
             "truncation marker names dropped bytes"
         );
+    }
+
+    #[test]
+    fn client_env_allowlist_scrubs_ambient_client_variables() {
+        // Only PATH/HOME/XDG_RUNTIME_DIR reach the container
+        // client; ambient daemon, config, and proxy
+        // variables never redirect it.
+        let ambient = |name: &str| match name {
+            "PATH" => Some("/usr/bin".into()),
+            "HOME" => Some("/home/builder".into()),
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            "DOCKER_HOST" | "CONTAINERS_CONF" | "HTTPS_PROXY" | "XDG_CONFIG_HOME" => {
+                Some("ambient".into())
+            }
+            _ => None,
+        };
+        assert_eq!(
+            client_env(ambient),
+            [
+                ("PATH", std::ffi::OsString::from("/usr/bin")),
+                ("HOME", std::ffi::OsString::from("/home/builder")),
+                (
+                    "XDG_RUNTIME_DIR",
+                    std::ffi::OsString::from("/run/user/1000")
+                ),
+            ]
+        );
+        assert!(client_env(|_| None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_client_environment_is_scrubbed() {
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf '%s|%s' \"${DOCKER_HOST:-unset}\" \"${PATH:+path-set}\"".into(),
+                    ],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+        assert_eq!(outcome.output, "unset|path-set");
     }
 
     #[cfg(unix)]

@@ -7504,6 +7504,7 @@ mod tests {
         )
         .unwrap();
         assert!(annotation.has_registry_fields());
+        assert_eq!(annotation.repos()[0].url(), "https://example.invalid/anno/");
         assert_eq!(annotation.repos()[0].priority(), Some(42));
         let metadata = BuildMetadata::default().with_container_annotation(annotation);
         assert!(metadata.container_annotation().is_some());
@@ -7545,6 +7546,8 @@ mod tests {
             "[not-an-ip]/base",
             "registry.example/base:1/more",
             "[::1]/base:1/more",
+            // A trailing separator refuses, not panics.
+            "registry.example/a-",
         ] {
             assert!(
                 ContainerAnnotation::new(vec![], Some(bad.into()), None, None).is_err(),
@@ -7562,12 +7565,18 @@ mod tests {
             "registry.example.invalid/base:_1",
             "[::1]:5000/base",
             "[2001:db8::1]/base:1.2",
+            // A lone component's colon is a tag, not a port.
+            "base:latest",
         ] {
             assert!(
                 ContainerAnnotation::new(vec![], Some(good.into()), None, None).is_ok(),
                 "{good}"
             );
         }
+        // Past 512 bytes refuses even when every
+        // component is itself within bounds.
+        let long = format!("{}/{}/base", "a".repeat(255), "b".repeat(255));
+        assert!(ContainerAnnotation::new(vec![], Some(long), None, None).is_err());
         assert!(ContainerAnnotation::new(vec![], Some("a".repeat(255)), None, None).is_ok());
         assert!(ContainerAnnotation::new(vec![], Some("a".repeat(256)), None, None).is_err());
         assert!(AnnotationRepo::new("HTTPS://example.invalid/", None).is_err());
@@ -8108,14 +8117,16 @@ mod tests {
         assert_eq!(request.contract_version(), 7);
 
         let digest = format!("sha256:{}", "b".repeat(64));
+        let fatdigest = format!("sha256:{}", "c".repeat(64));
         let annotation = ContainerAnnotation::new(
             Vec::new(),
             Some("registry.example.invalid/base:1.2".into()),
             Some(digest.clone()),
-            None,
+            Some(fatdigest.clone()),
         )
         .unwrap();
         assert_eq!(annotation.registry_digest(), Some(digest.as_str()));
+        assert_eq!(annotation.registry_fatdigest(), Some(fatdigest.as_str()));
 
         let record = ClaimEvidenceRecord::new(
             "run-1",
@@ -8136,6 +8147,7 @@ mod tests {
         let mut versioned = record.clone();
         versioned.contract_version = 7;
         assert_eq!(versioned.contract_version(), 7);
+        assert_eq!(record.format(), "rpm");
         assert_eq!(
             record.waived_differences(),
             ["scheduler incarnation".to_string()].as_slice()
@@ -8161,6 +8173,22 @@ mod tests {
         .with_waived_differences(vec!["scheduler incarnation".into()])
         .unwrap();
         assert_eq!(bare.serialize(StructLen).unwrap(), (9, 9));
+
+        // Zero and past the 2100 ceiling refuse on their
+        // own; the ceiling itself is a plausible epoch.
+        assert!(request.clone().with_source_date_epoch(0).is_err());
+        assert!(
+            request
+                .clone()
+                .with_source_date_epoch(4_102_444_801)
+                .is_err()
+        );
+        assert!(
+            request
+                .clone()
+                .with_source_date_epoch(4_102_444_800)
+                .is_ok()
+        );
     }
 
     #[test]

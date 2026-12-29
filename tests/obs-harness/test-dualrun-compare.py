@@ -6505,6 +6505,32 @@ try:
         "_buildenv versrel value is implausible" in d
         for d in diffs), diffs
 
+    # unknown-<n> is the versionless versrel for source
+    # counter n, so the release incarnation counter must
+    # be n: unknown-2/999 beside release 1.1 diff even
+    # when both arms carry the same mismatch, while the
+    # matching counter (unknown-2, release 2.1) is clean.
+    for _bad in ("unknown-2", "unknown-999"):
+        pre_counter = write_snapshot(
+            pre_tmp / f"versrel-counter-{_bad}",
+            **_pre_versrel_kwargs(_bad))
+        _package, diffs = compare_mod.compare(
+            pre_counter, pre_counter,
+            backend="preinstallimage")
+        assert any(
+            "does not match release" in d and _bad in d
+            for d in diffs), (_bad, diffs)
+    _matched = _pre_versrel_kwargs("unknown-2")
+    _matched["buildenv"] = _matched["buildenv"].replace(
+        "<release>1.1</release>", "<release>2.1</release>")
+    pre_matched = write_snapshot(
+        pre_tmp / "versrel-counter-matched", **_matched)
+    pre_matched2 = write_snapshot(
+        pre_tmp / "versrel-counter-matched2", **_matched)
+    _package, diffs = compare_mod.compare(
+        pre_matched, pre_matched2, backend="preinstallimage")
+    assert not diffs, diffs
+
     # An absent snapshot is one diff per arm/package, not
     # the cascade of unreadable-evidence diffs a missing
     # directory otherwise produces.
@@ -6526,6 +6552,17 @@ try:
         "stock snapshot is absent",
         "engine snapshot is absent",
     ], diffs
+    # A present but malformed arm beside an absent one
+    # still reports its own malformation; the absent
+    # short-circuit must not swallow it.
+    malformed_engine = pre_tmp / "malformed-engine"
+    malformed_engine.mkdir()
+    _package, diffs = compare_mod.compare(
+        pre_tmp / "absent-stock-malformed", malformed_engine,
+        backend="preinstallimage")
+    assert "stock snapshot is absent" in diffs, diffs
+    assert any(
+        d.startswith("engine snapshot:") for d in diffs), diffs
 finally:
     shutil.rmtree(pre_tmp, ignore_errors=True)
 

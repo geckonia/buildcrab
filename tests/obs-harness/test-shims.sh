@@ -6486,6 +6486,10 @@ EOF
             grep -qx "stock baseline: not attempted" \
                 "$dir/harness/dualrun/dualrun-report.txt" \
                 || fail_test "driver case $mode report lacks baseline not-attempted"
+            if grep -q "^stock baseline shape failures:" \
+                "$dir/harness/dualrun/dualrun-report.txt"; then
+                fail_test "driver case $mode report carries vacuous shape-failure count"
+            fi
             [ "$(grep -c 'stock snapshot is absent' \
                 "$dir/harness/dualrun/dualrun-report.txt")" -eq 3 ] \
                 || fail_test "driver case $mode absent-snapshot diffs are not one per package"

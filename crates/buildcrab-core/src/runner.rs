@@ -3309,14 +3309,39 @@ pub fn spawn_retry_busy(
     command: &mut std::process::Command,
     bound: std::time::Duration,
 ) -> std::io::Result<std::process::Child> {
-    let deadline = std::time::Instant::now() + bound;
+    // A bound too large to represent as an instant never
+    // expires; checked_add refuses the overflow panic.
+    spawn_retry_busy_until(command, std::time::Instant::now().checked_add(bound))
+}
+
+/// [`spawn_retry_busy`] against an absolute deadline, so a
+/// caller with its own deadline (a step timeout) retries
+/// until that instant exactly, never past it. `None` never
+/// expires. A deadline already reached refuses with
+/// `ExecutableFileBusy` without starting the program.
+pub fn spawn_retry_busy_until(
+    command: &mut std::process::Command,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<std::process::Child> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return Err(std::io::ErrorKind::ExecutableFileBusy.into());
+    }
     loop {
         match command.spawn() {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                let Some(deadline) = deadline else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                // No attempt starts after the bound expires.
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
             }
             result => return result,
         }
@@ -3446,6 +3471,17 @@ impl SystemExecutor {
         // A timeout too large to represent as an instant never
         // expires; checked_add refuses the overflow panic.
         let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        // Busy-spawn retry runs until the earlier of the step
+        // deadline and the busy bound, as an absolute instant,
+        // so the program never starts after its deadline.
+        let retry_deadline = match (
+            deadline,
+            std::time::Instant::now().checked_add(bounds.spawn_wait),
+        ) {
+            (Some(step), Some(busy)) => Some(step.min(busy)),
+            (Some(step), None) => Some(step),
+            (None, busy) => busy,
+        };
         let mut command = invocation.to_command();
         command
             .stdin(Stdio::null())
@@ -3456,7 +3492,8 @@ impl SystemExecutor {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = spawn_retry_busy(&mut command, bounds.spawn_wait).map_err(process_error)?;
+        let mut child =
+            spawn_retry_busy_until(&mut command, retry_deadline).map_err(process_error)?;
         let pid = child.id();
         // Drain both pipes concurrently in chunks so a chatty
         // process cannot deadlock on a full pipe buffer, and the
@@ -7601,16 +7638,74 @@ mod tests {
         drop(held);
 
         // A non-busy spawn error returns at once, well inside
-        // the bound a retry would consume.
+        // the bound a retry would consume. A bound too large
+        // to represent as an instant must not panic either.
         let started = std::time::Instant::now();
         let mut command = std::process::Command::new(dir.path().join("missing"));
-        let error = spawn_retry_busy(&mut command, std::time::Duration::from_secs(30)).unwrap_err();
+        let error = spawn_retry_busy(&mut command, std::time::Duration::MAX).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "non-busy spawn error was retried: {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_retry_busy_until_refuses_expired_deadline_without_starting() {
+        // A deadline already reached refuses at once and the
+        // program never starts, busy or not.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("expired");
+        let marker = dir.path().join("ran");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = std::process::Command::new(&script);
+        let error = spawn_retry_busy_until(
+            &mut command,
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(!marker.exists(), "program started past its deadline");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_executor_busy_spawn_retry_is_capped_by_step_timeout() {
+        // The timeout clock starts before spawning, so a busy
+        // program held past a short step timeout surfaces the
+        // busy spawn error at the deadline instead of retrying
+        // for the full busy bound and starting after it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-timeout");
+        let marker = dir.path().join("ran");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: script.display().to_string(),
+                    args: Vec::new(),
+                },
+                Some(std::time::Duration::from_millis(100)),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, std::io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "busy spawn retry outlived the step timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(!marker.exists(), "busy program started after its deadline");
     }
 
     #[cfg(unix)]

@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use buildcrab_core::install::{
     BoundedStepOutput, ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome,
 };
-use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy};
+use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
 /// Default build user identity inside the root. Binary-internal:
 /// embedders name the identity they seed in the root.
@@ -1150,7 +1150,17 @@ impl StepExecutor for RootExecutor {
         // The timeout clock starts before spawning, so time
         // spent retrying a busy executable counts against it.
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        let mut child = spawn_retry_busy(&mut command, SPAWN_BUSY_WAIT).map_err(|error| {
+        // Busy-spawn retry runs until the earlier of the step
+        // deadline and the busy bound, as an absolute instant,
+        // so the program never starts after its deadline. The
+        // identity-drop helper's exec retry runs inside this
+        // process group, so the deadline kill bounds it too.
+        let retry_deadline = match (deadline, Instant::now().checked_add(SPAWN_BUSY_WAIT)) {
+            (Some(step), Some(busy)) => Some(step.min(busy)),
+            (Some(step), None) => Some(step),
+            (None, busy) => busy,
+        };
+        let mut child = spawn_retry_busy_until(&mut command, retry_deadline).map_err(|error| {
             ExecutorError::spawn(format!(
                 "cannot run {:?} in {}: {error}",
                 effective.program(),
@@ -1441,13 +1451,27 @@ fn exec_helper(args: &[OsString]) -> i32 {
 #[cfg(target_os = "linux")]
 fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
     use std::os::unix::process::CommandExt;
-    let deadline = Instant::now() + bound;
+    // A bound too large to represent as an instant never
+    // expires; checked_add refuses the overflow panic.
+    let deadline = Instant::now().checked_add(bound);
     loop {
         let error = command.exec();
-        if error.kind() != std::io::ErrorKind::ExecutableFileBusy || Instant::now() >= deadline {
+        if error.kind() != std::io::ErrorKind::ExecutableFileBusy {
             return error;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let Some(deadline) = deadline else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return error;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        // No attempt starts after the bound expires.
+        if Instant::now() >= deadline {
+            return error;
+        }
     }
 }
 
@@ -2224,6 +2248,40 @@ mod tests {
             "{}",
             outcome.output
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_step_spawn_retry_is_capped_by_step_timeout() {
+        // The timeout clock starts before spawning, so a busy
+        // step program held past a short step timeout surfaces
+        // the busy spawn error at the deadline instead of
+        // retrying for the full busy bound and starting after it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-timeout.sh");
+        let marker = dir.path().join("ran");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let mut executor = executor(dir.path());
+        let started = Instant::now();
+        let error = executor
+            .run_step(
+                &step(script.to_str().unwrap(), &[]),
+                Some(Duration::from_millis(100)),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ExecutorErrorKind::Spawn);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "busy spawn retry outlived the step timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(!marker.exists(), "busy program started after its deadline");
     }
 
     #[cfg(target_os = "linux")]

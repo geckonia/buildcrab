@@ -1473,8 +1473,8 @@ impl RecipeBackend for FlatpakBackend {
             validate_closure_pair(&manifest, request)?;
             return Ok(());
         }
-        // The claimed entry's evidence covers only the
-        // rpm-closure shape. Engine claim matching judges
+        // The claimed entry covers only the rpm-closure
+        // shape. Engine claim matching judges
         // format/distro/release/arch/mode only, so the
         // shape is enforced here, at the claim boundary
         // validate_init runs on before that match: a
@@ -6033,7 +6033,7 @@ modules:
     #[test]
     fn claimed_tuple_refuses_unclaimed_dependency_shapes_at_engine() {
         // Engine claim matching judges the tuple only; the
-        // evidence covers the rpm closure, so the
+        // claimed entry covers the rpm closure, so the
         // staged-bundle and no-dependency shapes matching
         // the claimed tuple refuse at init through the
         // engine, before any step executes. The same shapes

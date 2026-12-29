@@ -973,7 +973,7 @@ pub enum ContainerTimestamp {
     Epoch(u64),
 }
 
-/// 2100-01-01 UTC, the plausible-evidence ceiling the
+/// 2100-01-01 UTC, the plausible-epoch ceiling the
 /// request `source_date_epoch` field judges against.
 const CONTAINER_TIMESTAMP_CEILING: u64 = 4_102_444_800;
 

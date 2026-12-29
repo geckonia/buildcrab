@@ -9663,13 +9663,13 @@ mod tests {
 
     #[test]
     fn claimed_tuple_accepts_claimed_shapes() {
-        // The claimed entry's evidence covers the plain
+        // The claimed entry covers the plain
         // control/native shapes, the control-form overlay
         // and build.origtar export, the stamped
         // include-binaries quilt rebuild, the 3.0 (git)
         // bundle, baselibs generation in either form, and
-        // the full-tier corpus shapes (quilt, 1.0,
-        // clearsigned, build.script, debtransform): every
+        // the quilt, 1.0, clearsigned, build.script, and
+        // debtransform shapes: every
         // modelled shape matching the claimed tuple passes
         // init, and the same shapes on an unclaimed tuple
         // stay plannable (the engine claim match refuses

@@ -1821,7 +1821,7 @@ grep -q 'REPRO_UID_GID=399:399' "$HARNESS_DIR/run-harness.sh" \
 grep -q 'REPRO_UID_GID=1000:1000' "$HARNESS_DIR/run-harness.sh" \
     || fail_test "run-harness lacks perturbed repro uid/gid"
 
-# The deb dual-run proof scripts judge producer status
+# The deb dual-run scripts judge producer status
 # before sorting: a pipeline reports only its last
 # command, so a failed archive listing would compare
 # partial identical listings clean. No producer pipeline
@@ -7163,11 +7163,11 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
     [ "$(backend_recipe apk buildcrab-hello)" = "APKBUILD" ] || exit 1
     [ "$(backend_recipe kiwi buildcrab-hello)" = "buildcrab-hello.kiwi" ] || exit 1
-    # Kiwi is unclaimed prep evidence; its pinned real
+    # Kiwi is unclaimed; its pinned real
     # tier claims nothing, and synthetic packages are
     # never real-tier packages.
     ! real_package kiwi buildcrab-hello || exit 1
-    # Preinstallimage is unclaimed prep evidence with no
+    # Preinstallimage is unclaimed with no
     # failing package (the stock build only tars the
     # installed root): smoke is hello/unresolvable, full
     # adds extra, the recipe is the single shared

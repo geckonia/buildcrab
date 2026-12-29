@@ -111,10 +111,9 @@ use std::path::{Path, PathBuf};
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
-    Declaration, Dependency, Input, InputSource, Output, PlanContext, RecipeBackend,
-    inside_sources, recipe_inside_sources, staged_dependencies, validate_dependency_flags,
-    validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency, Input,
+    InputSource, Output, PlanContext, RecipeBackend, inside_sources, recipe_inside_sources,
+    staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -5684,9 +5683,9 @@ impl RecipeBackend for DebBackend {
             sbuild_dist(request)?;
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
-        // Every modelled shape is claim evidence on the
-        // claimed tuple (see `claimed`), so no shape refuses
-        // here for want of proof. The claimed tuple still
+        // Every modelled shape is claimed on the claimed
+        // tuple (see `claimed`), so no shape refuses here
+        // as unclaimed. The claimed tuple still
         // runs the declaration judgement planning uses, at
         // the claim boundary validate_init runs on before
         // the engine claim match, so an unmodelled shape
@@ -5738,73 +5737,21 @@ impl RecipeBackend for DebBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // Claimed entry: deb on Debian 13 x86_64, proven by
-        // the full dual-run corpus against stock obs-build,
-        // plus the local overlay and origtar dual-runs for
-        // the control-form shapes the flat OBS corpus
-        // upload cannot carry (a source tree with a
-        // debian.control/debian.changelog overlay or a
-        // build.origtar directory; stock builds both from
-        // a scmsync tree), the local dual-run for the
-        // debian.obscpio overlay in either form against
-        // the stock unpack-over-tree steps, the local
-        // dual-run for the stamped include-binaries quilt
-        // rebuild and the 3.0 (git) bundle against the
-        // stock build-recipe-dsc prepare and build steps,
-        // and the local dual-run for baselibs generation
-        // in either form against stock `mkbaselibs` with
-        // the global deb config (the corpus package's
-        // config generates nothing for its architecture,
-        // so generation itself has no corpus proof).
-        // The evidence tuple is the entry tuple; a corpus
-        // difference or contract change unclaims it until
-        // re-proven. The evidence scope is the plain
-        // control/native shapes, the control-form overlay,
-        // the control-form build.origtar export (gzip and
-        // pristine-tar delta forms mixed in one
-        // directory), the release stamp and
+        // Claimed entry: deb on Debian 13 x86_64. Claimed
+        // shapes: plain control/native, control-form
+        // debian.control/debian.changelog overlay,
+        // control-form build.origtar export (gzip and
+        // pristine-tar delta forms), quilt (component orig
+        // included), 1.0, clearsigned, build.script,
+        // debtransform (diff, quilt, debian-in-archive, and
+        // zstd debian archive forms), the release stamp and
         // include-binaries rebuild combined on one quilt
-        // source, the 3.0 (git) bundle, and the full-tier
-        // corpus shapes named in the package list: quilt
-        // (component orig included), 1.0, clearsigned,
-        // build.script, and debtransform (diff, quilt,
-        // debian-in-archive, and zstd debian archive
-        // forms), the debian.obscpio overlay in either
-        // form (local dual-run against the stock
-        // unpack-over-tree steps), and baselibs generation
-        // in either form (local dual-run against stock
-        // `mkbaselibs`; the dual-run fixtures carry a local
-        // `64bit` target, and the `32bit`, `-devel`, and
-        // global-target spellings rest on the same judged
-        // generation at unit level).
-        static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &[
-                "buildcrab-hello",
-                "buildcrab-extra",
-                "buildcrab-quilt",
-                "buildcrab-component",
-                "buildcrab-diff",
-                "buildcrab-clearsigned",
-                "buildcrab-buildscript",
-                "buildcrab-baselibs",
-                "buildcrab-transform-diff",
-                "buildcrab-transform-quilt",
-                "buildcrab-transform-archive",
-                "buildcrab-transform-zst",
-                "buildcrab-failing",
-                "buildcrab-unresolvable",
-                "buildcrab-e2e-overlay",
-                "buildcrab-e2e-origtar",
-                "buildcrab-e2e-stampinc",
-                "buildcrab-e2e-git",
-                "buildcrab-e2e-obscpio",
-                "buildcrab-e2e-dsc-obscpio",
-                "buildcrab-e2e-baselibs",
-                "buildcrab-e2e-dsc-baselibs",
-            ],
-            date: "2026-12-28",
-            contract_version: 1,
+        // source, the 3.0 (git) bundle, the
+        // debian.obscpio overlay in either form, and
+        // baselibs generation in either form. The waived
+        // differences are the intentional divergences from
+        // stock for this entry.
+        static CLAIMED: &[Claimed] = &[Claimed {
             format: "deb",
             distro: "debian",
             release: Some("13"),
@@ -5824,14 +5771,6 @@ impl RecipeBackend for DebBackend {
                 "3.0 (git) bundle compared by heads, not bytes",
                 "baselibs generated .deb control field order and empty relation fields stock mkbaselibs writes",
             ],
-        };
-        static CLAIMED: &[Claimed] = &[Claimed {
-            format: "deb",
-            distro: "debian",
-            release: Some("13"),
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            evidence: &EVIDENCE,
         }];
         CLAIMED
     }
@@ -7050,7 +6989,7 @@ mod tests {
             [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
         );
         // No provider-mode claim: the claimed entry stays
-        // engine-root until dual-run evidence covers sbuild.
+        // engine-root; sbuild is not claimed.
         assert!(
             DebBackend::new()
                 .claimed()
@@ -7713,8 +7652,8 @@ mod tests {
             "/usr/src/packages/SOURCES"
         );
         assert_eq!(plan.artifact_specs()[0].kind(), "deb");
-        // The overlay shape is claim evidence: the claimed
-        // tuple accepts it in either recipe spelling.
+        // The overlay shape is claimed: the claimed tuple
+        // accepts it in either recipe spelling.
         assert!(backend.validate_init(&request).is_ok());
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
             buildcrab_core::contract::DistroConfig::new("debian")
@@ -9786,7 +9725,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         // Baselibs generation beside the control form is
-        // claim evidence the same way.
+        // claimed the same way.
         let (dir, request) = fixture(
             "Source: hello\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: hello\nArchitecture: any\nDescription: hi\n",
         );
@@ -9810,10 +9749,9 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // The control-form overlay siblings are claim
-        // evidence: the local dual-run proof covers the
-        // shape stock builds from a source tree, which the
-        // flat OBS corpus upload cannot carry.
+        // The control-form overlay siblings are claimed
+        // shapes: stock builds them from a source tree,
+        // which the flat OBS corpus upload cannot carry.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         std::fs::write(
@@ -9829,9 +9767,9 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // Each single-overlay subset is claim evidence on
-        // the same route: the dual-run fixture carries both
-        // overlays, and each subset declares exactly its own
+        // Each single-overlay subset is claimed: the
+        // fixture carries both overlays, and each subset
+        // declares exactly its own
         // overlay input and passes the claimed tuple, as
         // stock moves each present file independently.
         for (overlay, content) in [
@@ -9862,10 +9800,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
 
-        // The control-form build.origtar export is
-        // claim evidence: the local dual-run proof covers
-        // the shape stock builds from a source tree, which
-        // the flat OBS corpus upload cannot carry. The
+        // The control-form build.origtar export is a
+        // claimed shape: stock builds it from a source
+        // tree, which the flat OBS corpus upload cannot
+        // carry. The
         // declared input is exactly the exported tarball.
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
@@ -9881,8 +9819,8 @@ mod tests {
         assert_eq!(inputs, ["recipe", "origtar:hello_1.0.orig.tar"]);
         let _ = std::fs::remove_dir_all(dir);
 
-        // The pristine-tar delta form is claim evidence on
-        // the same local dual-run route, mixed with a
+        // The pristine-tar delta form is claimed, mixed
+        // with a
         // gzip-only tarball in one directory as stock
         // exports each tarball by its own form. The
         // declared inputs are exactly the tarballs and the
@@ -9928,8 +9866,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         // The debian.obscpio overlay beside a stock .dsc
-        // is claim evidence: the local dual-run proof
-        // covers the stock unpack over the extracted tree.
+        // is claimed: stock unpacks it over the extracted
+        // tree.
         let (dir, request) = obscpio_fixture(&obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
             ("debian/control", 0o100644, 1, b"Source: hello\n"),
@@ -9937,9 +9875,8 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // The release stamp (OBS-DCH-RELEASE: 1) is claim
-        // evidence: the local dual-run proof covers the
-        // stamped quilt rebuild.
+        // The release stamp (OBS-DCH-RELEASE: 1) is
+        // claimed: the stamped quilt rebuild.
         let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
         let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
         let request = request.with_release("6.1").unwrap();
@@ -9957,8 +9894,7 @@ mod tests {
         assert!(backend.validate_init(&claimed(&request)).is_ok());
         let _ = std::fs::remove_dir_all(dir);
 
-        // The 3.0 (git) bundle is claim evidence: the
-        // local dual-run proof covers the bundle extract
+        // The 3.0 (git) bundle is claimed: bundle extract
         // and rebuild.
         let git = DSC
             .replace("3.0 (native)", "3.0 (git)")
@@ -9974,9 +9910,8 @@ mod tests {
 
         // A stock quilt DEBTRANSFORM-FILES names the
         // include-binaries shape it adds; the stamped
-        // include-binaries rebuild is claim evidence on
-        // the local dual-run route, alone and combined
-        // with the release stamp.
+        // include-binaries rebuild is claimed, alone and
+        // combined with the release stamp.
         let include = QUILT.replace(
             "Format: 3.0 (quilt)\n",
             "Format: 3.0 (quilt)\nDEBTRANSFORM-FILES: hello_1.0.orig.tar.gz hello_1.0-1.debian.tar.xz\n",
@@ -10184,9 +10119,8 @@ mod tests {
             args.contains(&"/buildroot/usr/src/packages/SOURCES/debian.obscpio".to_owned()),
             "{args:?}"
         );
-        // The claimed tuple carries the shape on the local
-        // dual-run proof; the unclaimed tuple stays
-        // plannable.
+        // The claimed tuple carries the shape; the
+        // unclaimed tuple stays plannable.
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
             buildcrab_core::contract::DistroConfig::new("debian")
                 .unwrap()

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local dual-run proof for the control-form build.origtar
+# Local dual-run comparison for the control-form build.origtar
 # export, gzip and pristine-tar delta forms mixed in one
 # directory.
 #
@@ -30,7 +30,7 @@
 # recreated bytes exactly). The gzip form's header
 # timestamp is not compared: stock gzip stamps wall-clock
 # time, the engine exports with gzip -n, matching the
-# claim evidence waived differences. Build-date-bearing
+# claimed entry's waived differences. Build-date-bearing
 # content (.buildinfo and .changes checksums and dates,
 # Installed-Size) is not compared either.
 set -eu

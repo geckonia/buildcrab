@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local dual-run proof for the debian.obscpio overlay in
+# Local dual-run comparison for the debian.obscpio overlay in
 # both forms.
 #
 # The OBS corpus cannot carry the control form: package
@@ -17,7 +17,7 @@
 # the .dsc identity, the source tarball payload listing
 # (entry prefix waived), and the .changes/.buildinfo
 # Source/Version identity. Build-date-bearing content is
-# not compared, matching the claim evidence waived
+# not compared, matching the claimed entry's waived
 # differences. The control fixture's archive carries the
 # package identity (control and changelog merge over the
 # tree); the .dsc fixture's archive replaces the install

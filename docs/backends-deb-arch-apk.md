@@ -4,8 +4,7 @@ Contract for the deb, Arch, and apk backends in
 `crates/buildcrab-backends/`. Declaration and build plans are
 implemented and registered with the engine orchestrator. The
 claimed entries are the README status line (canonical, not
-restated here); an entry not claimed there refuses at init
-until its dual-run corpus is clean.
+restated here); an entry not claimed there refuses at init.
 
 One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
@@ -15,8 +14,8 @@ artifact return. Deb, Arch, and apk also advertise
 provider-owns-root, where the distro's clean-room wrapper
 owns root preparation and dependency installation instead
 (see Official clean-room wrappers); no provider entry is
-claimed, so a provider request refuses at init as unclaimed
-until dual-run evidence covers it. Rpm is engine-root only.
+claimed, so a provider request refuses at init as
+unclaimed. Rpm is engine-root only.
 No shell recipe is evaluated; the Arch parses are the
 literal declaration and the release stamp
 below, judged by a dedicated bash parser and never
@@ -417,12 +416,10 @@ a `debian.control` recipe beside the `debian/` tree (or a
 form, and without either it refuses naming the missing
 tree instead of building the flat files stock leaves
 unbuilt. The `debian.obscpio` overlay in either form is
-claimed on the Debian 13 tuple on the local dual-run
-proof (`scripts/deb-obscpio-dualrun.sh`) against the
-stock unpack-over-tree steps; provider-owns-root still
-refuses it, as sbuild honours no overlay. The dual-run
-covers the merge-over-tree control form and the
-replace-install `.dsc` form; the creating-tree spelling
+claimed on the Debian 13 tuple in both forms
+(merge-over-tree control form and replace-install `.dsc`
+form); provider-owns-root still refuses it, as sbuild
+honours no overlay. The creating-tree spelling
 (a `debian.control` recipe with no staged `debian/`
 tree, the archive creating it) and `debian.obscpio`
 combined with the overlay, `build.origtar`, the release
@@ -493,7 +490,7 @@ non-`-devel` packages); reset relations are dropped, not
 written empty as stock writes them (the empty fields in
 hash order intermittently segfault `dpkg-deb` while
 stock `mkbaselibs` still exits 0 with no generated
-package, so the dual-run stock arm retries the stock
+package, so the harness stock arm retries the stock
 generation a bounded number of times), and a `-devel`
 package's postinst is dropped where stock keeps it
 through a `postins` typo in its cleanup list. An
@@ -521,88 +518,34 @@ release stamp, `build.script`, the
 overlays, a debtransform template, a control-form
 `build.origtar` export, generating baselibs, and
 `source_date_epoch`, as sbuild honours none of them.
-The Debian 13 claim evidence names its proven corpus
-packages: the full dual-run tier (quilt, component,
-diff, clearsigned, `build.script`, baselibs no-op
-config, and debtransform diff, quilt,
-debian-in-archive, and zstd debian archive forms)
-compared clean against stock obs-build on a local
-stack, and those shapes are claim evidence. The
-control-form overlay and the control-form
-`build.origtar` export are claim evidence by the
-local dual-run route (`scripts/deb-overlay-dualrun.sh`,
-`scripts/deb-origtar-dualrun.sh`): OBS package sources
-upload as flat files (a nested `debian/control` upload
-has no route, and neither does a `build.origtar`
-directory), so no control-form package dual-runs in
-the corpus, and the stock arm instead runs the stock
-control-form prepare and build over the same source
-tree the engine arm builds on the claimed tuple,
-comparing artifact names, `.deb` identity fields and
-payload, `.dsc` identity, the source tarball payload
-listing, and `.changes`/`.buildinfo` Source/Version
-identity; build-date-bearing checksums and
-Installed-Size are waived differences. The overlay
-fixture is the `debian/control` spelling carrying both
-overlays; the `debian.control` spelling and each
-single-overlay subset are asserted directly at the
-declare/validate/plan level in unit tests, not
-dual-run. The origtar fixture mixes the gzip form and
-the pristine-tar delta form in one directory, as stock
-exports each tarball by its own form, and the comparison
-also covers both exported tarballs' listings and
-decompressed payload bytes, the delta form's recreated
-bytes exactly (the gzip form's header timestamp is a
-waived difference: stock stamps wall-clock time, the
-engine exports with `gzip -n`). The `debian.obscpio`
-overlay in either form is claim evidence by the same
-local route (`scripts/deb-obscpio-dualrun.sh`): the
-stock arm unpacks the archive over the staged tree
-(control form, merging over `debian/`) or the extracted
-tree (`.dsc` form, replacing the install file) and
-builds source-inclusive, comparing the same artifact,
-payload, identity, and source-tarball-listing surfaces,
-so a carried `debian.obscpio` in the regenerated source
-tarball fails the comparison. That dual-run covers the
-merge-over-tree and replace-install shapes; the
-creating-tree spelling and `debian.obscpio` combined
+The claimed Debian 13 shapes are the plain control/native
+forms, quilt (component orig included), 1.0, clearsigned,
+`build.script`, baselibs generation in either form, and
+debtransform diff, quilt, debian-in-archive, and zstd
+debian archive forms, plus the control-form
+`debian.control`/`debian.changelog` overlay, the
+control-form `build.origtar` export (gzip and
+pristine-tar delta forms mixed in one directory, as stock
+exports each tarball by its own form), the
+`debian.obscpio` overlay in either form, the stamped
+include-binaries quilt rebuild, and the `3.0 (git)`
+bundle. OBS package sources upload as flat files, so the
+control-form shapes have no corpus package; the local
+harness scripts (`scripts/deb-*-dualrun.sh`) compare
+those shapes against the stock steps over the same source
+tree. Build-date-bearing checksums, Installed-Size, the
+gzip-form header timestamp, the generated baselibs
+control field order, and the empty relation fields stock
+writes are waived differences on the claimed entry. The
+creating-tree obscpio spelling, `debian.obscpio` combined
 with the overlay, `build.origtar`, the release stamp, or
-`build.script` are asserted directly at the
-declare/validate/plan level in unit tests, not
-dual-run. The stamped
-include-binaries quilt rebuild and the `3.0 (git)`
-bundle are claim evidence by the same local route
-(`scripts/deb-dsc-shapes-dualrun.sh`): the stock arm
-runs the build-recipe-dsc extract, changelog stamp, and
-`dpkg-buildpackage --source-option=--include-binaries`
-steps over the same fixture sources the engine arm
-builds on the claimed tuple, comparing artifact names,
-`.deb` identity and payload, `.dsc` identity, the
-rebuilt debian tarball listing and binary bytes, and
-the rebuilt bundle heads; the stampinc fixture's debian
-tarball carries a binary file under `debian/` with no
-include-binaries list, so the rebuild only succeeds
-with the flag stock adds for a quilt
-`DEBTRANSFORM-FILES`. Baselibs generation in either form
-is claim evidence by the same local route
-(`scripts/deb-baselibs-dualrun.sh`): the stock arm builds
-the fixture and runs stock `mkbaselibs` with the global
-deb config and the fixture `baselibs-deb.conf` over the
-built package, as stock copies both into the root, and
-the comparison covers the artifact names, the built and
-generated `.deb` identity, payload, `DEBIAN` listing,
-postinst and `md5sums` bytes, and the source surfaces
-above; the generated control's field order and the empty
-relation fields stock writes are waived differences,
-reset relations comparing by value with empty as absent.
-The dual-run fixtures carry a local `64bit` target in
-each form; the `32bit`, `-devel`, and global-target
-spellings are asserted at the declare/plan level in unit
-tests, not dual-run. A root without
-`pristine-tar` refuses the delta form naming the tool,
-as stock recreation fails there too; more than one delta
-per tarball refuses at declaration instead of stock's
-first-glob pick.
+`build.script`, each single-overlay subset, and the
+baselibs `32bit`, `-devel`, and global-target spellings
+are unit-tested at the declare/validate/plan level. A
+root without `pristine-tar` refuses the delta form naming
+the tool, as stock recreation fails there too; more than
+one delta per tarball refuses at declaration instead of
+stock's first-glob pick.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler
@@ -625,8 +568,7 @@ Alpine distro identity from the buildconfig `Type: apk` or
 Binarytype and no Type); the alpine name alone proves
 nothing, and a Type or Binarytype naming another format
 refuses naming the mismatch. Apk on Alpine 3.20 x86_64
-(declaration-less) is claimed on the dual-run corpus
-against stock obs-build; the engine-only index and
+(declaration-less) is claimed; the engine-only index and
 ephemeral public key are named waived differences.
 
 ## Official clean-room wrappers
@@ -653,8 +595,8 @@ the root layout, materialized inputs, a declared URL input,
 sccache, and a root preparation other than init. No provider
 entry is claimed for any backend; the claimed entries stay
 engine-root (apk declaration-less), so provider requests
-refuse at init as unclaimed until dual-run evidence covers
-the wrapper plans.
+refuse at init as unclaimed; the wrapper plans are not
+claimed.
 
 - deb: `sbuild --chroot-mode=unshare` with `--dist` mapped
   from the request distro (a codename/suite id, `debian`
@@ -822,9 +764,8 @@ verified before exec; a denied sequence refuses
 Unsupported naming the construct, never inheriting
 groups. The per-step container executor is a library and
 test shape only and carries no deployment claim. The live
-e2e corpus proves install-then-build under this executor
-per claimed backend; the dual-run corpus proves the
-claimed entries on the OBS surface.
+e2e corpus checks install-then-build under this executor
+per claimed backend.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

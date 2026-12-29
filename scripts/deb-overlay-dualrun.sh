@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local dual-run proof for the control-form
+# Local dual-run comparison for the control-form
 # debian.control/debian.changelog overlay.
 #
 # The OBS corpus cannot carry this shape: package sources
@@ -20,7 +20,7 @@
 # and the .changes/.buildinfo Source/Version identity.
 # Build-date-bearing content (.buildinfo and .changes
 # checksums and dates, Installed-Size) is not compared,
-# matching the claim evidence waived differences. The
+# matching the claimed entry's waived differences. The
 # fixture is the debian/control recipe spelling carrying
 # both overlays; the debian.control spelling and each
 # single-overlay subset are asserted directly at the

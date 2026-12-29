@@ -214,10 +214,9 @@
 //! name: the `obs_pkg_mgr` shapes creating it refuse
 //! above. `Dockerfile.<flavor>` recipes
 //! detect as docker, with the flavour judged against the
-//! request variant at init. No entry is claimed: a claim
-//! requires a clean dual-run corpus leg against stock
-//! obs-build, and until then every docker target
-//! refuses at the claimed-entry check.
+//! request variant at init. No entry is claimed: every
+//! docker target refuses at the claimed-entry check
+//! (#153).
 //!
 //! The recipe scan is bounded to instruction keywords at
 //! line start: parser directives, line continuations,
@@ -4658,10 +4657,9 @@ mod tests {
 
     #[test]
     fn corpus_fixtures_declare_modelled_shapes() {
-        // The dual-run corpus fixtures stay modelled
-        // shapes the backend declares, Milestone
-        // included; the harness leg and any claim wait
-        // for a clean dual-run report. Reading the
+        // The corpus fixtures stay modelled shapes the
+        // backend declares, Milestone included; no entry
+        // is claimed (#153). Reading the
         // fixtures here also pins the containerinfo
         // module wiring: an orphaned module or a refused
         // fixture directive fails this test.

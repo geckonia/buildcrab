@@ -7,10 +7,9 @@ when it is parity-clean and hash-exact. The core surface is
 flatpak, preinstallimage, productcompose, and kiwi
 backends consume it as a profile (below), and no tuple
 carries a reproducibility
-claim yet: hash-exactness is not proven by a
-perturbed-environment rerun or a matched-profile dual-run, so
-claimed entries and their comparator waivers are the README
-status line, unchanged by this document.
+claim yet, so claimed entries and their waived differences
+are the README status line, unchanged by this document
+(#206, #249).
 
 ## Definitions
 
@@ -20,7 +19,7 @@ status line, unchanged by this document.
   reproducibility profile. Everything else is ambient and is
   faked or scrubbed.
 - Hash-exact: identical declared inputs produce byte-identical
-  unsigned artifacts, proven by a second run under a perturbed
+  unsigned artifacts across a second run under a perturbed
   outer environment (wall time, hostname, build path, uid, gid,
   username, umask, timezone, locale, CPU count, directory
   order, `HOME`, `TMPDIR`, junk environment) compared with zero
@@ -112,7 +111,7 @@ fresh UUIDs, directory order, umask-created files, and
 locale-sorted lists, and assert each shape is faked to
 identical output or detected by the gate. Writer-level unit
 tests and one tiny synthetic fixture per backend run in the
-dev loop; the corpus tiers carry full dual-run parity and
+dev loop; the corpus tiers carry the stock comparison and
 perturbed rerun per case on demand.
 
 The corpus repro gate is `run-harness.sh <smoke|full>
@@ -126,7 +125,7 @@ and
 `repro-gate.py` requires the
 byte-identical artifact manifest, naming the first
 differing artifact; an unperturbed rerun, a differing
-declared epoch/profile, or malformed evidence refuses.
+declared epoch/profile, or a malformed capture refuses.
 The build uid/gid perturbs through the capture shim,
 which rewrites the engine argv `--uid` on well-formed
 build invocations only (baseline 399:399, the abuild
@@ -151,8 +150,8 @@ waivers only under the same declaration in dual mode:
 `BUILDHOST` must be `reproducible`, `BUILDTIME` the
 declared epoch, binary payload mtimes no later than
 epoch+1, all exact across arms. Without the declaration
-the waivers stay, and until a clean gate run is recorded
-as evidence no tuple is reproducibility-claimed.
+the waivers stay, and no tuple is
+reproducibility-claimed (#249).
 
 ## Backend profiles
 
@@ -273,10 +272,8 @@ stay executor-owned.
   and rewrites neither file. Provider-owns-root mode
   refuses a declared epoch, since sbuild derives its own
   and would drop it. The claimed-entry waivers naming
-  the wall-clock `Build-Date` and tarball modes stay
-  until a clean dual-run and perturbed-rerun gate run
-  re-proves the tuple; no waiver shrinks on this wiring
-  alone.
+  the wall-clock `Build-Date` and tarball modes stay;
+  no waiver shrinks on this wiring alone (#249).
 - arch: the canonical environment travels on every makepkg
   step (prepare, build, allsource), so makepkg unifies
   source and package file times and `.PKGINFO` builddate
@@ -396,14 +393,14 @@ stay executor-owned.
   module sandbox, so sandbox defaults such as
   `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
   canonical `C.UTF-8`, and step-environment inheritance
-  into the sandbox (timezone, hash seeds) is unproven;
+  into the sandbox (timezone, hash seeds) is not claimed;
   the OSTree repository under the build directory is
   not recreated per build, so a
   reused root can carry a parent commit into the
   export; the builder state-directory cache and
   appstream composition are flatpak-builder's, judged
   only by the perturbed-rerun gate. No claim covers
-  those shapes until that evidence exists.
+  those shapes (#268).
 
 - preinstallimage: the records, tar, info, and compression
   steps carry the canonical build environment, tar
@@ -436,7 +433,7 @@ stay executor-owned.
   environment does not reach varies until that shape is
   modelled, and the closure install scriptlets carry no
   canonical environment. No claim covers those shapes
-  until perturbed-rerun evidence exists (#303).
+  (#303).
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on every appliance type instead of refusing or
@@ -462,14 +459,14 @@ stay executor-owned.
   epoch alone does not make bit-identical, and the
   closure install scriptlets (no canonical environment)
   vary until those shapes are modelled. No claim covers
-  them until perturbed-rerun evidence exists (#303).
+  them (#303).
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under
-matched profiles are wired as described above; until a
-clean gate run is recorded as evidence the rpm
+matched profiles are wired as described above; the rpm
 buildhost/buildtime and payload-mtime waivers stay without
-the declaration, and no tuple is reproducibility-claimed.
+the declaration, and no tuple is reproducibility-claimed
+(#249).
 The remaining writer-owned shapes are likewise unclaimed:
 module-stream builds remain #119, and containerinfo
 (#153) and the preinstallimage corpus claim (#154) carry

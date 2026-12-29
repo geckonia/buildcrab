@@ -22,8 +22,8 @@
 //! land under the layout directories; a request shape the
 //! wrapper cannot honour refuses naming it. No provider-mode
 //! entry is claimed: claimed entries stay engine-root (apk:
-//! declaration-less) until dual-run evidence covers the
-//! wrapper. Rpm is engine-root only. See
+//! declaration-less); the wrapper modes are not claimed.
+//! Rpm is engine-root only. See
 //! `docs/backends-deb-arch-apk.md`.
 
 pub mod apk;
@@ -66,16 +66,15 @@ use buildcrab_core::runner::{PosixPath, StepText};
 /// matching (`ClaimedEntry::matches`): a claimed release
 /// of `None` and an empty claimed arch list claim any
 /// value, every other field matches by equality. Engine
-/// claim matching judges the tuple only, so a shape the
-/// claimed entry's evidence does not cover is enforced by
-/// the backend at the claim boundary `validate_init` runs
-/// on before that match, through this one judgement. Two
-/// `matches` judgements are deliberately not mirrored:
-/// arch-token validity and evidence validity. Both can
-/// only make this gate refuse a shape on a tuple the
-/// engine would not claim, never let an unproven shape
-/// through on a claimed tuple, and every claimed entry
-/// names concrete architectures.
+/// claim matching judges the tuple only, so a shape
+/// outside the claimed scope is enforced by the backend
+/// at the claim boundary `validate_init` runs on before
+/// that match, through this one judgement. One `matches`
+/// judgement is deliberately not mirrored: arch-token
+/// validity. It can only make this gate refuse a shape
+/// on a tuple the engine would not claim, never let an
+/// unclaimed shape through on a claimed tuple, and every
+/// claimed entry names concrete architectures.
 pub(crate) fn claimed_tuple(
     claimed: &[Claimed],
     format: &str,
@@ -95,20 +94,19 @@ pub(crate) fn claimed_tuple(
 }
 
 /// The refusal for a modelled shape matching a claimed
-/// tuple that the claimed entry's evidence does not cover:
-/// it refuses by name instead of executing unproven. The
-/// shape stays plannable for unclaimed tuples, which the
-/// engine claim match refuses as targets. `proven_scope`
-/// names what the evidence does cover, as the entry's
-/// scope limitation.
-pub(crate) fn unproven_claimed_shape(
+/// tuple but outside the claimed scope: it refuses by
+/// name instead of executing as claimed. The shape stays
+/// plannable for unclaimed tuples, which the engine
+/// claim match refuses as targets. `claimed_scope` names
+/// the entry's scope limitation.
+pub(crate) fn unclaimed_shape_on_claimed_tuple(
     format: &str,
     request: &BuildRequest,
-    proven_scope: &str,
+    claimed_scope: &str,
     shapes: &[&str],
 ) -> BackendError {
     BackendError::Unsupported(format!(
-        "{format} claimed entry {} {} covers only {proven_scope}; \
+        "{format} claimed entry {} {} covers only {claimed_scope}; \
          the {} shape is not claimed",
         request.distro().id(),
         request.distro().release().unwrap_or_default(),
@@ -126,8 +124,8 @@ pub(crate) fn unproven_claimed_shape(
 /// names and RPM arches differ even natively (i586/i686
 /// vs x86, ppc64le vs powerpc64). Modelling a pair is not
 /// claiming it: only the claimed entries in the README
-/// status line build, and each cross target claims only
-/// on its own clean dual-run leg.
+/// status line build; cross targets are not claimed
+/// (#157).
 pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
     matches!(
         (host, target),
@@ -311,8 +309,8 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
 /// host_arch differing from the target is a cross build;
 /// it plans only for a modelled pair and refuses by name
 /// otherwise, instead of silently building native. The
-/// claimed-entry check still refuses every image target
-/// until a dual-run corpus leg claims it.
+/// claimed-entry check still refuses every image target:
+/// no image entry is claimed.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
     if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(

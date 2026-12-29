@@ -2,8 +2,8 @@
 //! `SOURCE_DATE_EPOCH` derivation, and the hash manifest.
 //!
 //! Hash-exact means identical declared inputs produce
-//! byte-identical unsigned artifacts, proven by a rerun under a
-//! perturbed outer environment compared with zero normalization.
+//! byte-identical unsigned artifacts across a rerun under a
+//! perturbed outer environment, compared with zero normalization.
 //! This module is the shared core every backend profile consumes;
 //! it carries no distro assumptions and changes no claimed entry.
 //! See `docs/reproducible-builds.md` for the full bound.
@@ -579,7 +579,7 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
 /// sandbox defaults such as `LC_ALL=en_US.utf8` stay
 /// flatpak-builder's, not the canonical `C.UTF-8`, and
 /// step-environment inheritance into the sandbox
-/// (timezone, hash seeds) is unproven.
+/// (timezone, hash seeds) is not claimed.
 pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

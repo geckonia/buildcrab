@@ -36,9 +36,9 @@ use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, Declaration,
-    Output, PlanContext, RecipeBackend, recipe_inside_sources, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, Claimed, Declaration, Output, PlanContext,
+    RecipeBackend, recipe_inside_sources, staged_dependencies, validate_dependency_flags,
+    validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -85,31 +85,16 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // Apk on Alpine 3.20 x86_64, declaration-less, proven by
-        // the full dual-run corpus against stock obs-build
-        // (Alpine v3.20 closure). The evidence tuple is the
-        // entry tuple; a corpus difference or contract
-        // change unclaims it until re-proven.
-        static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &[
-                "buildcrab-hello",
-                "buildcrab-extra",
-                "buildcrab-failing",
-                "buildcrab-unresolvable",
-            ],
-            date: "2026-12-29",
-            contract_version: 1,
+        // Claimed entry: apk on Alpine 3.20 x86_64,
+        // declaration-less. The waived differences are the
+        // intentional divergences from stock for this entry;
+        // everything else is compared exact.
+        static CLAIMED: &[Claimed] = &[Claimed {
             format: "apk",
             distro: "alpine",
             release: Some("3.20"),
             arches: &["x86_64"],
             mode: ExecutionMode::DeclarationLess,
-            // Comparator normalizations on this run that
-            // are not engine behaviour, named in full.
-            // Everything else -- result, job, exit, binary
-            // list, .PKGINFO fields, payload digests, log
-            // markers -- compared exact.
             waived_differences: &[
                 "engine-only APKINDEX.tar.gz (incl. DESCRIPTION) and ephemeral signing public key (*.rsa.pub), stock discards both",
                 "in-package .SIGN.* member name and content (ephemeral per-build key), presence and mode compared",
@@ -120,14 +105,6 @@ impl RecipeBackend for ApkBackend {
                 "build log text beyond canonical stage markers",
                 "payload mtimes",
             ],
-        };
-        static CLAIMED: &[Claimed] = &[Claimed {
-            format: "apk",
-            distro: "alpine",
-            release: Some("3.20"),
-            arches: &["x86_64"],
-            mode: ExecutionMode::DeclarationLess,
-            evidence: &EVIDENCE,
         }];
         CLAIMED
     }
@@ -650,8 +627,7 @@ mod tests {
             ]
         );
         // No provider-mode claim: the claimed entry stays
-        // declaration-less until dual-run evidence covers
-        // rootbld.
+        // declaration-less; rootbld is not claimed.
         assert!(
             ApkBackend::new()
                 .claimed()

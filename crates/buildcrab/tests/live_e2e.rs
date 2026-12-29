@@ -231,8 +231,7 @@ const DEB_DSC_STAMPED: Case = Case {
 
 // The baselibs form: a local 64bit target for the built
 // architecture generates the renamed package beside it, on
-// the claimed tuple (local dual-run proof against stock
-// mkbaselibs; the corpus package's config generates
+// the claimed tuple (the corpus package's config generates
 // nothing for its architecture).
 const DEB_BASELIBS: Case = Case {
     key: "deb_baselibs_builds",
@@ -267,9 +266,8 @@ const DEB_DSC_BASELIBS: Case = Case {
 // The origtar form: the control-form build.origtar
 // directory exports beside the source root before the
 // build, one tarball gzipped and one recreated through
-// its pristine-tar delta, on the claimed tuple (local
-// dual-run proof; the flat OBS corpus upload cannot carry
-// the directory).
+// its pristine-tar delta, on the claimed tuple (the flat
+// OBS corpus upload cannot carry the directory).
 const DEB_ORIGTAR: Case = Case {
     key: "deb_origtar_builds",
     fixture: "deb/origtar",
@@ -342,7 +340,7 @@ const DEB_OBSCPIO: Case = Case {
 // The .dsc obscpio form: the overlay archive beside a
 // stock .dsc unpacks over the extracted debian/ tree,
 // replacing the install file so the payload gains the
-// overlay copy (local dual-run proof).
+// overlay copy.
 const DEB_DSC_OBSCPIO: Case = Case {
     key: "deb_dsc_obscpio_builds",
     fixture: "deb/dsc-obscpio",
@@ -362,7 +360,7 @@ const DEB_DSC_OBSCPIO: Case = Case {
 // stamps the changelog version and rebuilds the source
 // with --include-binaries, keeping the binary file in
 // debian/ the debian tarball carries without an
-// include-binaries list (local dual-run proof).
+// include-binaries list.
 const DEB_DSC_STAMPINC: Case = Case {
     key: "deb_dsc_stampinc_builds",
     fixture: "deb/dsc-stampinc",
@@ -386,8 +384,7 @@ const DEB_DSC_STAMPINC: Case = Case {
 };
 
 // The 3.0 (git) form: dpkg-source clones the bundle beside
-// the .dsc and dpkg-buildpackage rebuilds the source set
-// (local dual-run proof).
+// the .dsc and dpkg-buildpackage rebuilds the source set.
 const DEB_DSC_GIT: Case = Case {
     key: "deb_dsc_git_builds",
     fixture: "deb/dsc-git",

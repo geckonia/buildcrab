@@ -25,8 +25,7 @@
 # inventing one. In dual mode the same declaration (rpm
 # only) shrinks the comparator buildhost/buildtime and
 # payload-mtime waivers to exact. Neither mode claims
-# reproducibility by itself: the claim needs a clean gate
-# run recorded as evidence; the build uid/gid perturbs
+# reproducibility by itself (#249); the build uid/gid perturbs
 # through the capture shim rewriting the engine argv
 # --uid (baseline 399:399, perturbed 1000:1000); every
 # build capture's delegated argv is verified to carry
@@ -48,7 +47,7 @@
 #
 # The backend argument defaults to rpm; deb, arch,
 # flatpak, and apk are the other claimed backends; kiwi
-# and preinstallimage are unclaimed prep evidence
+# and preinstallimage are unclaimed
 # (differences reported, no claim). Each
 # backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
@@ -94,10 +93,10 @@
 # evidence exists (engine binary, tooling) abort the run.
 #
 # The claimed entries (the README status line) are
-# claimed on this corpus, so their comparisons must stay
+# claimed entries, so their comparisons must stay
 # clean. An unclaimed entry is refused by the engine at
-# init and its leg reports differences as prep evidence.
-# The assertions are the claim gate; they are not weakened
+# init and its leg reports differences.
+# The assertions are not weakened
 # to pass on an unclaimed format.
 #
 # Every dispatched package gates on a job dispatched for that
@@ -2349,8 +2348,8 @@ run_arm stock /usr/lib/build/build
 run_arm engine /harness/buildcrab
 
 echo "=== dual-run comparison ($BACKEND $TIER tier) ==="
-# The diff report artifact: local dual-run evidence
-# (promotion evidence at the full tier). One section per
+# The diff report artifact. A clean run records
+# nothing; a difference opens an issue with this report. One section per
 # package with
 # the comparator verdict verbatim.
 REPORT="$HARNESS_DIR/dualrun/dualrun-report.txt"

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Local dual-run proof for baselibs generation in both
+# Local dual-run comparison for baselibs generation in both
 # forms.
 #
 # The OBS corpus package's baselibs-deb.conf generates
 # nothing for its architecture, so generation itself has
-# no corpus proof. Stock forces baselibs when a
+# Stock forces baselibs when a
 # baselibs-deb.conf sits beside the recipe, copies its
 # mkbaselibs and the global deb config into the build
 # root, and runs mkbaselibs with both configs over the
@@ -26,7 +26,7 @@
 # prefix waived), and the .changes/.buildinfo
 # Source/Version identity. Build-date-bearing content
 # and the generated control field order are not
-# compared, matching the claim evidence waived
+# compared, matching the claimed entry's waived
 # differences. The fixtures carry a local 64bit target;
 # the 32bit, -devel, and global-target spellings, like
 # the refusal shapes, are asserted at the
@@ -232,7 +232,7 @@ stock_baselibs='
         # layout while mkbaselibs still exits 0 with no
         # generated package. Retry the stock generation
         # a bounded number of times; a run that never
-        # generates fails the proof instead of comparing
+        # generates fails the comparison instead of comparing
         # a missing package.
         attempt=0
         until test -f /usr/src/packages/DEBS/buildcrab-e2e-hello-64bit_1.2.3_arm64.deb; do

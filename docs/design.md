@@ -1,7 +1,7 @@
 # Rust build engine replacing obs-build
 
-Design scope only. A format/distro is supported only when its
-dual-run corpus is clean; unsupported fails loudly, never silently.
+Design scope only. A format/distro is supported only on a
+claimed entry; unsupported fails loudly, never silently.
 Integration with geectl and OBS is specified in
 [`integration.md`](integration.md). Reproducible builds are
 specified in [`reproducible-builds.md`](reproducible-builds.md).
@@ -60,7 +60,7 @@ Kubernetes non-goals — mapped, not magicked:
   instead of parsing Perl log output; geectl and freshcrab get
   machine-readable build verdicts.
 - Testability: Rust unit/integration tests with fixtures and a
-  dual-run corpus, replacing untested Perl.
+  corpus compared against stock obs-build, replacing untested Perl.
 - Security surface: no shell/Perl script surgery in the build
   root, memory-safe parsing, smaller trusted code in the Pod,
   keys never enter the build environment.
@@ -71,7 +71,7 @@ Kubernetes non-goals — mapped, not magicked:
   shared types.
 - Fleet: Helm + Kubernetes standard deployment and scaling
   instead of bespoke VM management.
-- Adoption: tested, container-native engine with dual-run proof.
+- Adoption: tested, container-native engine.
 
 ## Implemented core and remaining scope
 
@@ -81,10 +81,9 @@ scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
 adapters (OBS-compat argv and the JSON info/run argv) are
 implemented in the standalone binary. The container isolation
-shape is proven by the live e2e proof cases; the claimed
-entries are the README status line, claimed on dual-run
-corpus evidence, every other format/distro/arch refuses
-fail-closed. The
+shape is exercised by the live e2e cases; the claimed
+entries are the README status line, every other
+format/distro/arch refuses fail-closed. The
 table below is remaining scope.
 
 ### Engine core
@@ -144,20 +143,16 @@ productcompose are the OBS-first backends; deb, Arch (PKGBUILD), and
 apk plug in through the same trait without core changes. That
 pluggability is a requirement, not a nicety: an engine that only
 builds rpm will not be picked up by OBS or anyone else. Backends are
-not implemented in the core crate, and a backend's format is claimed
-only when its dual-run corpus is clean. A claimed entry carries its
-evidence (`ClaimEvidence`: comparator verdict, package
-set, date, contract version, and the entry tuple it proves); an
-entry whose evidence is not clean, names another tuple, or was
-proven under another contract version never matches a request and
-fails info conversion. Info output carries the evidence record, so
-consumers audit the same claim. Claiming a target is therefore
-one entry plus its evidence record, added only when a corpus run
-compared clean for the packages it lists, with any
-comparator differences waived as not engine behaviour (scheduler
-incarnation, worker timing and cache state) named in the
-record's `waived_differences`, never silently triaged. A claim
-also audits the stock login environment: stock obs-build runs
+not implemented in the core crate, and a backend's format builds
+only on its claimed entries. A claimed entry is the tuple
+(format, distro, release, arches, mode) plus its
+`waived_differences`: intentional divergences from stock
+(scheduler incarnation, worker timing and cache state) named
+in full, never silently triaged. Info output carries the
+tuple and waived differences. Validation runs record nothing
+in the code: a clean corpus run changes nothing, and a run
+that produces a difference opens an issue carrying the
+report. A claim also audits the stock login environment: stock obs-build runs
 the build tool through `su - <build user>`, so distro build
 policy in the root profile (`SUSE_ZNOW`/`SUSE_ASNEEDED` on
 openSUSE) is part of the build semantics; a backend whose stock
@@ -204,10 +199,9 @@ Target supported set (not yet supported):
   diverges fail-closed there instead of publishing a
   module document no repository metadata can select on;
   the shape is corpus-modelled in the rpm full tier and
-  fixture-tested at detect/declare/plan; it is claim
-  evidence on Factory x86_64, whose full tier dual-ran
-  it clean, and refuses on the other claimed tuples
-  until their own clean dual-run;
+  fixture-tested at detect/declare/plan; it is claimed
+  on Factory x86_64 and refuses on the other claimed
+  tuples as unclaimed;
   the stream arch must name the request arch or a
   modelled baselibs target the request generates, and
   every non-rpm backend refuses a non-empty sidecar by
@@ -256,7 +250,7 @@ Target supported set (not yet supported):
   container archive in stock summaries shape, failing
   closed where stock leaves an empty sidecar on
   introspection failure (deliberate divergence,
-  recorded for the dual-run comparator as intentional);
+  named for the comparator as intentional divergence);
   enablement on a non-container type writes no
   sidecar, as stock judges the marker by type.
   SBOM generation is
@@ -431,7 +425,7 @@ Target supported set (not yet supported):
   introspection (OCI wrapper writer-retarred sorted,
   owner-zeroed, epoch-stamped; gzip archive file mode
   and mtime pinned), hash-exactness still unclaimed
-  without perturbed-rerun evidence.
+  (#206).
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant, a
   flavour recipe without its variant refusing;
@@ -528,16 +522,17 @@ Target supported set (not yet supported):
   name),
   unclaimed
 
-Proof per format: dual-run corpus vs obs-build clean — exit stage,
-artifact list, `rpm -qp` metadata minus buildhost/time, payload
-lists, `_statistics` shape; flatpak: bundle metadata + payload
-lists + naming.
+The corpus harness compares each format against stock
+obs-build — exit stage, artifact list, `rpm -qp` metadata
+minus buildhost/time, payload lists, `_statistics` shape;
+flatpak: bundle metadata + payload lists + naming. A clean
+run records nothing; a difference opens an issue.
 
 ### Distros
 
 | Status | Distros |
 |---|---|
-| Target build targets (to be corpus-proven before claiming) | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
+| Target build targets (not yet claimed) | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
 | Parse-but-unsupported | Remaining shipped configs — parser round-trips them, build target refused loudly |
 
 Distro support is data-driven: configs are parsed as data, support
@@ -571,8 +566,8 @@ stage, naming the capability.
 | ENGINE_PATCHES (bind-mount fallbacks patching obs-build scripts in-container) | Exists only because obs-build assumes chroot/VM mount ownership. Designed out by bind-only root prep. |
 | `build` package install inside geectl container | Engine is geectl itself locally / standalone binary on workers. No distro-version drift, no script patching. |
 | Icecream / distributed compile | sccache only. |
-| Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks, with its own corpus. |
-| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim requires a clean dual-run corpus, expressed as config data and declared backend capabilities, not release-specific code paths. Unclaimed targets refuse loudly rather than build wrong. |
+| Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks. |
+| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Unclaimed targets refuse loudly rather than build wrong. |
 | `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |

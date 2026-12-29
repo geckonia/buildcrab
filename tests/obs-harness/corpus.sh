@@ -7,17 +7,15 @@
 #
 # Backends: rpm, deb, arch, flatpak, apk, kiwi, and
 # preinstallimage. Kiwi and preinstallimage are
-# unclaimed prep evidence: their legs dual-run against
+# unclaimed: their legs dual-run against
 # stock and report differences (the engine refuses the
-# unclaimed entry at init) until a clean full-tier
-# report claims them. Kiwi's real tier pins one small
+# unclaimed entry at init). Kiwi's real tier pins one small
 # upstream description (the x86_64 Tumbleweed container
 # description, so the kiwi real tier is tumbleweed-only
 # and factory-aarch64 refuses by name before stand-up;
 # validate_tier_variant below) and preinstallimage's
 # pins the
-# Factory preinstallimage-base recipe, as prep evidence
-# which claims nothing until a clean dual-run reads it.
+# Factory preinstallimage-base recipe, which claims nothing.
 # Preinstallimage has no failing package: the stock
 # build only tars the installed root, so its smoke tier
 # is the success and no-dispatch shapes and full adds
@@ -47,9 +45,9 @@
 # cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
 # (Freedesktop 24.08), kiwi tumbleweed-container (the
 # upstream kiwi-descriptions Tumbleweed container
-# description, unclaimed prep evidence), preinstallimage
+# description, unclaimed), preinstallimage
 # preinstallimage-base (the openSUSE:Factory recipe at a
-# pinned revision, unclaimed prep evidence; its closure
+# pinned revision, unclaimed; its closure
 # is the maintained Tumbleweed config's preinstall set
 # the fixture project carries). Sources are not checked
 # in; fetch-real-corpus.sh downloads every pinned file,
@@ -378,8 +376,8 @@ recipe_nameless() {
 # debian.control overlay and build.origtar export are
 # modelled in the backend and fixture-tested; the corpus
 # upload shape is flat files, so no control-form package
-# dual-runs there (both are claim evidence by the local
-# dual-run scripts instead).
+# dual-runs there (both are claimed shapes compared
+# by the local dual-run scripts instead).
 # FILES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 package_files() {
@@ -744,9 +742,8 @@ unresolvable_dep() {
 # claiming a fixed arch narrows its allowed set here
 # (rpm leap x86_64, rpm, kiwi and preinstallimage
 # factory-aarch64 aarch64, rpm factory-i586 i586: the
-# baselibs leg, unclaimed until its dual-run compares
-# clean). The kiwi factory-aarch64 leg is unclaimed
-# prep evidence like the kiwi tumbleweed leg, with its
+# baselibs leg, not claimed, #158). The kiwi factory-aarch64 leg is unclaimed
+# unclaimed like the kiwi tumbleweed leg, with its
 # own project, auxiliary project, and ports repository
 # identity; a foreign arch on the kiwi tumbleweed leg
 # still refuses in provision-fixture.sh. The

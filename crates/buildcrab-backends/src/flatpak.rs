@@ -14,7 +14,7 @@
 //! manifest runtime, SDK, and runtime version to the request
 //! distro and release, and refuses archive/file URL sources:
 //! the delegated manifest still names the URL, and no offline
-//! rewrite of it to a local file is proven. Resolved runtime/SDK
+//! rewrite of it to a local file is modelled. Resolved runtime/SDK
 //! dependencies staged as `.flatpak` bundles install offline
 //! into the prepared root's flatpak system directory
 //! (`var/lib/flatpak`); the install and builder steps pin
@@ -44,16 +44,15 @@
 //! requires for bwrap's devpts/proc mounts. No sandbox-
 //! disabling argument is ever passed to flatpak-builder
 //! itself. The claimed entry is the Freedesktop Platform
-//! 24.08 runtime on x86_64, proven by the dual-run corpus:
+//! 24.08 runtime on x86_64:
 //! the OBS shape resolves the whole base-system rpm closure
 //! (flatpak-builder plus the runtime/SDK tarball packages),
 //! installs it cumulated like the rpm backend, and unpacks
 //! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
 //! the stock `call-flatpak-builder` shape. The staged-bundle
 //! pair shape stays for callers that resolve only the pair;
-//! it and the no-dependency shape are not corpus-proven by
-//! the claimed entry's evidence, whose scope is the OBS
-//! rpm-closure shape alone. Provider-owns-root runs the same
+//! it and the no-dependency shape are not claimed; the
+//! claimed scope is the OBS rpm-closure shape alone. Provider-owns-root runs the same
 //! `flatpak-builder` and bundle steps with no engine root
 //! preparation: the no-dependency shape reads the runtime
 //! and SDK refs from the host flatpak installation, the
@@ -85,8 +84,8 @@
 //! (via the argv override), so sandbox defaults such as
 //! `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
 //! canonical `C.UTF-8`, and step-environment inheritance
-//! into the sandbox (timezone, hash seeds) is unproven
-//! (bound tracked with the other flatpak bounds).
+//! into the sandbox (timezone, hash seeds) is not
+//! claimed (bound tracked with the other flatpak bounds, #268).
 //! `test-args` affect tests only, and `config-opts`,
 //! `secret-opts`, and `build-commands` are the recipe's
 //! own configure/build arguments, not judged env
@@ -102,9 +101,9 @@ use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
-    Declaration, Dependency, Input, InputSource, Output, PlanContext, RecipeBackend,
-    inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency, Input,
+    InputSource, Output, PlanContext, RecipeBackend, inside_sources, staged_dependencies,
+    validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -115,7 +114,7 @@ pub use manifest::{BuildOptions, Manifest, ManifestFormat, Module, Source, parse
 
 use super::{
     claimed_tuple, provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, unproven_claimed_shape,
+    provider_mode_requested, provider_plan, provider_root_arg, unclaimed_shape_on_claimed_tuple,
     validate_declared_source_url, validate_distro_settings,
 };
 
@@ -1481,11 +1480,11 @@ impl RecipeBackend for FlatpakBackend {
         // validate_init runs on before that match: a
         // request matching a claimed tuple in the
         // staged-bundle or no-dependency shape refuses
-        // instead of executing unproven. Those shapes stay
+        // instead of executing as claimed. Those shapes stay
         // plannable for unclaimed tuples, which the engine
         // claim match refuses as targets.
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
-            return Err(unproven_claimed_shape(
+            return Err(unclaimed_shape_on_claimed_tuple(
                 "flatpak",
                 request,
                 "the rpm-closure dependency shape",
@@ -1505,28 +1504,12 @@ impl RecipeBackend for FlatpakBackend {
 
     fn claimed(&self) -> &'static [Claimed] {
         // Claimed entry: flatpak against the Freedesktop
-        // Platform 24.08 runtime on x86_64, proven by the
-        // full dual-run corpus against stock obs-build
-        // (hello/extra/failing/unresolvable over the
-        // Tumbleweed base closure). The evidence tuple is
-        // the entry tuple; a corpus difference or contract
-        // change unclaims it until re-proven. The evidence
-        // scope is the OBS rpm-closure shape: the
-        // staged-bundle and no-dependency shapes are a
-        // scope limitation of this claim, not a comparator
-        // normalization, so they stay out of
-        // `waived_differences` and are not corpus-proven by
-        // this entry.
-        static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &[
-                "buildcrab-hello",
-                "buildcrab-extra",
-                "buildcrab-failing",
-                "buildcrab-unresolvable",
-            ],
-            date: "2026-12-24",
-            contract_version: 1,
+        // Platform 24.08 runtime on x86_64, OBS rpm-closure
+        // shape only; the staged-bundle and no-dependency
+        // shapes are not claimed and refuse on this tuple.
+        // The waived differences are the intentional
+        // divergences from stock for this entry.
+        static CLAIMED: &[Claimed] = &[Claimed {
             format: "flatpak",
             distro: "org.freedesktop.Platform",
             release: Some("24.08"),
@@ -1540,14 +1523,6 @@ impl RecipeBackend for FlatpakBackend {
                 "bundle payload mtimes and ostree commit timestamps",
                 "manifest.json source-date-epoch (each arm build time), rest of manifest compared",
             ],
-        };
-        static CLAIMED: &[Claimed] = &[Claimed {
-            format: "flatpak",
-            distro: "org.freedesktop.Platform",
-            release: Some("24.08"),
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            evidence: &EVIDENCE,
         }];
         CLAIMED
     }
@@ -2848,9 +2823,9 @@ fn validate_runtime_binding(
 
 /// Refuse active archive/file URL sources in a build plan. The
 /// manifest is delegated verbatim and the builder runs
-/// `--disable-download`, so a URL source would need a proven
+/// `--disable-download`, so a URL source would need a modelled
 /// offline rewrite of the manifest URL to a local file; staging
-/// a materialized file beside the manifest is not that proof.
+/// a materialized file beside the manifest is not that rewrite.
 /// Declaration still declares the URL input for host-side
 /// materialization. Inactive modules and sources are not built
 /// and do not block the plan.
@@ -2874,7 +2849,7 @@ fn validate_offline_sources(manifest: &Manifest, arch: &str) -> Result<(), Backe
             {
                 return Err(BackendError::Unsupported(format!(
                     "flatpak module {:?}: {} source URL is not supported \
-                     offline; no proven rewrite of the manifest URL to \
+                     offline; no modelled rewrite of the manifest URL to \
                      a local file",
                     module.name, source.kind
                 )));
@@ -2941,7 +2916,7 @@ pub fn bundle_file_name(
 /// (both root-relative, layout-derived by the caller).
 /// `--disable-download` keeps the build offline, so active
 /// archive/file URL sources are refused: no offline rewrite of
-/// the manifest URL to a local file is proven.
+/// the manifest URL to a local file is modelled.
 /// `--disable-rofiles-fuse` drops the FUSE cache mount, which
 /// container roots commonly cannot provide. No signing argument
 /// is constructed.
@@ -4818,7 +4793,7 @@ modules:
             declaration.outputs[0].name,
             "OTHER/org.example.App-0-2.flatpak"
         );
-        // The archive URL source has no proven offline rewrite,
+        // The archive URL source has no modelled offline rewrite,
         // dest/dest-filename notwithstanding: the plan refuses
         // instead of staging the materialized file beside the
         // manifest and planning a download.
@@ -5723,7 +5698,7 @@ modules:
         let backend = FlatpakBackend::default();
         // The delegated manifest still names the https URL and
         // the builder runs --disable-download; staging a
-        // materialized file beside the manifest is not a proven
+        // materialized file beside the manifest is not a modelled
         // offline rewrite, so the plan refuses instead of
         // planning a download or a missing-source build.
         for (label, extra) in [
@@ -6056,7 +6031,7 @@ modules:
     }
 
     #[test]
-    fn claimed_tuple_refuses_unproven_dependency_shapes_at_engine() {
+    fn claimed_tuple_refuses_unclaimed_dependency_shapes_at_engine() {
         // Engine claim matching judges the tuple only; the
         // evidence covers the rpm closure, so the
         // staged-bundle and no-dependency shapes matching

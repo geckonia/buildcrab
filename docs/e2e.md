@@ -6,7 +6,7 @@ binary embedding the engine, running as root inside a
 per-backend podman container, driving
 `buildcrab_core::engine::run` with `RootExecutor` over a
 prepared root, with the buildcrab binary beside it as the
-identity-drop helper. The corpus proves the deployment
+identity-drop helper. The corpus exercises the deployment
 executor shape; the binary surface itself (argv, layout
 construction) is not what it drives. Fixture e2e
 (`crates/buildcrab/tests/fixture_e2e.rs`) runs in the unit
@@ -14,7 +14,7 @@ gate: generated payloads per backend, detect/declare/plan,
 no containers or network.
 
 Corpus runs weekly in CI and on demand (`e2e-full`), locally
-with `scripts/e2e-live.sh`. It is integration evidence only.
+with `scripts/e2e-live.sh`.
 
 Tests are `#[ignore]`d only so the unit gate does not build
 containers; the CI jobs run them explicitly with `--ignored`.
@@ -43,7 +43,7 @@ the per-case directory (prepared root, sources, staged deps,
 `out/build.log`, `out/verdict.json`) after the run instead
 of deleting it.
 
-## What a case proves
+## What a case checks
 
 Per case, in order:
 
@@ -83,10 +83,8 @@ The prepared root comes from the backend image, the
 preinstall-root shape; the staged dependency payload is
 not image-preinstalled and reaches the root only through
 the plan's install steps, and the recipe build requires
-it. Full closure installation is dual-run evidence for the
-claimed entries (see `design.md`); the corpus proves the
-deployment executor's install-then-build plan per claimed
-backend.
+it. The corpus checks the deployment executor's
+install-then-build plan per claimed backend.
 
 ## Images
 

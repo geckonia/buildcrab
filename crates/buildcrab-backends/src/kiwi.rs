@@ -80,7 +80,7 @@
 //! refuses instead of picking a winner, and a
 //! non-container type passes a numeric/`scm` flag
 //! unstamped as stock does. Hash-exactness stays
-//! NOT-PROVEN until perturbed-rerun evidence exists. Product type, repository and
+//! not claimed (#303). Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
 //! included description is not a declared input),
@@ -157,10 +157,8 @@
 //! engine never fetches: a repository element naming
 //! anything but `obsrepositories:/` would make kiwi-ng
 //! resolve outside the offline closure, so it refuses.
-//! No entry
-//! is claimed: a claim requires a clean dual-run corpus
-//! leg against stock obs-build, and until then every
-//! kiwi target refuses at the claimed-entry check.
+//! No entry is claimed: every kiwi target refuses at
+//! the claimed-entry check (#152).
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -3027,7 +3025,7 @@ mod tests {
 
     #[test]
     fn kiwi_parameters_carry_scheduler_repositories_into_plan() {
-        // Scheduler shape captured from the kiwi dual-run:
+        // Scheduler shape for the kiwi corpus fixture:
         // --ignore-repos plus add-repo/add-repotype/
         // add-repoprio triples naming the staged offline
         // repositories in priority order. kiwi-ng does not
@@ -3211,9 +3209,8 @@ mod tests {
 
     #[test]
     fn corpus_fixtures_declare_modelled_shapes() {
-        // The dual-run corpus fixtures stay modelled shapes
-        // the backend declares; the harness leg and any
-        // claim wait for a clean dual-run report.
+        // The corpus fixtures stay modelled shapes the
+        // backend declares; no entry is claimed (#152).
         let hello = include_str!(
             "../../../tests/obs-harness/corpus/kiwi/buildcrab-hello/buildcrab-hello.kiwi"
         );

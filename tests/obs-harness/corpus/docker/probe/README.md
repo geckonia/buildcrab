@@ -79,8 +79,8 @@ Stock runs generation host-side; the modelled step
 runs in the prepared root with the request's
 dist/configdir, so the tool and the named dist
 config must be present in the root — host-side
-execution and a clean dual-run over an SBOM shape are
-NOT-PROVEN, and no docker entry is claimed. Each
+execution is not claimed, and no docker entry is
+claimed (#153, #195). Each
 `dockerarg:NAME=value` passes as `--build-arg` in config order, then
 `BUILD_FLAVOR=<flavor>` for a flavour build.
 
@@ -120,6 +120,4 @@ dual-run exercises base-image loading and the
 milestone field), `buildcrab-failing` (copies an absent
 file), `buildcrab-unresolvable` (base image nothing
 provides). No package is claimed and no harness leg
-exists yet: the fixtures are prep evidence until the
-backend, comparator, and harness wiring land and a
-clean full dual-run claims the entry.
+exists yet: the fixtures are unclaimed fixtures (#153).

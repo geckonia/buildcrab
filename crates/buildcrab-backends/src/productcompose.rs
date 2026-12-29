@@ -154,8 +154,7 @@
 //! resolving a different set than the one built. Set
 //! cycles refuse instead of truncating. No entry is
 //! claimed and every productcompose target refuses at
-//! the claimed-entry check until a clean dual-run corpus
-//! leg claims it.
+//! the claimed-entry check (#155).
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on

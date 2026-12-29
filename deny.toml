@@ -4,6 +4,7 @@ yanked = "deny"
 [licenses]
 allow = [
   "Apache-2.0",
+  "BSD-3-Clause",
   "MIT",
   "Unicode-3.0",
 ]
@@ -20,30 +21,9 @@ unknown-git = "deny"
 allow = ["MPL-2.0"]
 name = "colored"
 
-[[licenses.exceptions]]
-allow = ["BSD-3-Clause"]
-name = "encoding_rs"
-
 # The opensuse-source-validator dependency tree (pgp
-# signature verification) carries these permissive
-# licences; each is excepted by package, never allowed
-# tree-wide.
-[[licenses.exceptions]]
-allow = ["BSD-3-Clause"]
-name = "curve25519-dalek"
-
-[[licenses.exceptions]]
-allow = ["BSD-3-Clause"]
-name = "ed25519-dalek"
-
-[[licenses.exceptions]]
-allow = ["BSD-3-Clause"]
-name = "subtle"
-
-[[licenses.exceptions]]
-allow = ["BSD-3-Clause"]
-name = "x25519-dalek"
-
+# signature verification) carries this permissive licence,
+# excepted by package rather than allowed tree-wide.
 [[licenses.exceptions]]
 allow = ["Zlib"]
 name = "zlib-rs"

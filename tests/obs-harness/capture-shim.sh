@@ -10,12 +10,24 @@
 # Delegation is verbatim -- argv, environment, and exit code --
 # including lifecycle calls, so an engine that refuses --kill or
 # --wipe is recorded refusing, never masked by the stock engine.
+# The one exception is the repro uid/gid dimension: with
+# REPRO_UID_GID set (run-harness.sh repro mode only), a
+# well-formed build invocation delegates with --uid rewritten
+# to that pair -- added before the recipe when bs_worker
+# passed none, with --norootforbuild stripped so the pair is
+# not refused as disagreeing with the abuild identity.
+# Lifecycle and malformed argv delegate verbatim, as does
+# every invocation with REPRO_UID_GID unset; a malformed
+# REPRO_UID_GID delegates verbatim and fails recording
+# closed on an accepted build instead of perturbing by
+# accident.
 # STOCK_ENGINE remains as a fallback spelling for the target.
 #
 # Installed by worker-entry.sh as $statedir/build/build when
 # BUILD_ENGINE=/harness/capture-shim.sh. Captures land in
 # ${CAPTURE_DIR:-/harness/captures}/<utc>-<pid>/:
-#   argv        one argument per line, in order
+#   argv        one argument per line, in order, as received
+#   argv-delegated  the argv the engine was exec'd with
 #   env         sorted environment, secret-looking values redacted
 #               whole-record (multiline values cannot leak)
 #   cwd         working directory
@@ -91,6 +103,7 @@ fi
 # cannot be loaded is itself recording failure and also
 # fails closed as a build, never as lifecycle.
 lifecycle=0
+grammar_ok=0
 root=
 recipe=
 shim_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) \
@@ -99,6 +112,7 @@ shim_dir=$(dirname "$shim_path")
 # shellcheck disable=SC1091 # engine-grammar.sh beside this shim
 if [ -f "$shim_dir/engine-grammar.sh" ] \
     && . "$shim_dir/engine-grammar.sh"; then
+    grammar_ok=1
     engine_grammar_parse "$@"
     root=$EG_ROOT
     recipe=$EG_RECIPE
@@ -128,6 +142,86 @@ if [ -n "$recipe" ] && [ -f "$recipe" ]; then
 elif [ "$lifecycle" -eq 0 ]; then
     echo "capture-shim: recipe ${recipe:-<none>} missing at entry" >&2
     rec_fail=1
+fi
+
+# Repro uid/gid rewrite (see header): build argv only,
+# well-formed only, REPRO_UID_GID modelled only. The
+# delegated argv is recorded beside the received argv
+# either way, so the evidence shows both shapes.
+delegated=("$@")
+if [ -n "${REPRO_UID_GID:-}" ] && [ "$lifecycle" -eq 0 ] \
+    && [ "$grammar_ok" -eq 1 ] && [ "$EG_BAD" -eq 0 ]; then
+    if [[ $REPRO_UID_GID =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]; then
+        rewritten=()
+        argv_copy=("$@")
+        uid_seen=0
+        i=0
+        while [ "$i" -lt "$#" ]; do
+            token=${argv_copy[i]}
+            i=$((i + 1))
+            case "$token" in
+                --norootforbuild|-norootforbuild)
+                    ;;
+                --uid|-uid)
+                    # Grammar judged the value present.
+                    rewritten+=("$token" "$REPRO_UID_GID")
+                    uid_seen=1
+                    i=$((i + 1))
+                    ;;
+                --uid=*|-uid=*)
+                    rewritten+=("${token%%=*}=$REPRO_UID_GID")
+                    uid_seen=1
+                    ;;
+                --kiwi-parameter|-kiwi-parameter)
+                    # Its value is taken verbatim, dash
+                    # spelling included: never a flag to
+                    # strip or rewrite.
+                    rewritten+=("$token" "${argv_copy[i]}")
+                    i=$((i + 1))
+                    ;;
+                *)
+                    rewritten+=("$token")
+                    ;;
+            esac
+        done
+        if [ "$uid_seen" -eq 0 ]; then
+            if [ "$EG_RECIPE_INDEX" -ge 0 ]; then
+                # Insert before the recipe, counting the
+                # tokens the rewrite dropped before it.
+                insert_at=0
+                j=0
+                while [ "$j" -lt "$EG_RECIPE_INDEX" ]; do
+                    case "${argv_copy[j]}" in
+                        --norootforbuild|-norootforbuild) ;;
+                        --kiwi-parameter|-kiwi-parameter)
+                            # Flag plus its verbatim value.
+                            insert_at=$((insert_at + 2))
+                            j=$((j + 1))
+                            ;;
+                        *) insert_at=$((insert_at + 1)) ;;
+                    esac
+                    j=$((j + 1))
+                done
+                delegated=(
+                    "${rewritten[@]:0:insert_at}"
+                    --uid "$REPRO_UID_GID"
+                    "${rewritten[@]:insert_at}"
+                )
+            else
+                delegated=("${rewritten[@]}" --uid "$REPRO_UID_GID")
+            fi
+        else
+            delegated=("${rewritten[@]}")
+        fi
+    else
+        echo "capture-shim: REPRO_UID_GID is not a uid:gid pair: $REPRO_UID_GID" >&2
+        rec_fail=1
+    fi
+fi
+if [ "${#delegated[@]}" -gt 0 ]; then
+    printf '%s\n' "${delegated[@]}" > "$dir/argv-delegated" || rec_fail=1
+else
+    : > "$dir/argv-delegated" || rec_fail=1
 fi
 
 start=$(date +%s)
@@ -177,7 +271,7 @@ if [ -f "$target" ] && [ -x "$target" ]; then
     # async subshell's stdin to /dev/null and the
     # engine would read EOF whatever the shim was
     # fed; <&0 hands it the shim's stdin explicitly.
-    ( trap - TERM INT HUP QUIT; exec "$target" "$@" ) <&0 &
+    ( trap - TERM INT HUP QUIT; exec "$target" "${delegated[@]}" ) <&0 &
     child_pid=$!
     # A signal that landed between trap install and
     # launch recorded itself with no child to forward

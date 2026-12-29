@@ -77,6 +77,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "build_path": "/var/cache/obs/worker/root_1",
             "dir_order": "sorted",
             "hostname": "repro-baseline",
+            "uid_gid": "399:399",
         }
         if arm == "baseline"
         else {
@@ -91,6 +92,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "build_path": "/var/cache/obs/worker-perturbed/root_1",
             "dir_order": "reverse",
             "hostname": "repro-perturbed",
+            "uid_gid": "1000:1000",
         }
     )
     record = {
@@ -582,6 +584,40 @@ check(
     any("hostname is not a modelled" in p for p in problems),
     problems,
 )
+
+
+def unperturbed_uid_gid(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["uid_gid"] = "399:399"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(unperturbed_uid_gid)
+check(
+    "unperturbed uid_gid refuses",
+    problems
+    == ["outer uid_gid is not perturbed: '399:399' in both arms"],
+    problems,
+)
+
+
+for malformed in ("0:1000", "1000:0", "1000", "01000:1000",
+                  "1000:1000:1000", ""):
+    def malformed_uid_gid(_baseline, perturbed, value=malformed):
+        record = json.loads(
+            (perturbed / "repro-env.json").read_text()
+        )
+        record["outer"]["uid_gid"] = value
+        (perturbed / "repro-env.json").write_text(
+            json.dumps(record) + "\n"
+        )
+
+    _package, problems = run_pair(malformed_uid_gid)
+    check(
+        f"malformed uid_gid {malformed!r} refuses",
+        any("uid_gid" in p for p in problems),
+        problems,
+    )
 
 
 if FAILURES:

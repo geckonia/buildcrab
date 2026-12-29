@@ -58,6 +58,7 @@ services:
       REPRO_BUILD_PATH: ${REPRO_BUILD_PATH:-}
       REPRO_DIR_ORDER: ${REPRO_DIR_ORDER:-}
       REPRO_HOSTNAME: ${REPRO_HOSTNAME:-}
+      REPRO_UID_GID: ${REPRO_UID_GID:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

@@ -121,15 +121,22 @@ the engine arm reruns under a perturbed outer environment
 (timezone, locale, `TMPDIR`, umask, junk environment,
 `HOME`, CPU affinity pinned so the CPU count differs,
 worker build-root path, statedir/build symlink creation
-order, worker hostname, later wall time) and
+order, worker hostname, build uid/gid, later wall time)
+and
 `repro-gate.py` requires the
 byte-identical artifact manifest, naming the first
 differing artifact; an unperturbed rerun, a differing
 declared epoch/profile, or malformed evidence refuses.
-uid/gid is not perturbed by the harness and is not
-claimed by its gate (it is the image build user); the
+The build uid/gid perturbs through the capture shim,
+which rewrites the engine argv `--uid` on build
+invocations (baseline 399:399, the abuild identity,
+perturbed 1000:1000; `--norootforbuild` stripped so the
+pair is not refused as disagreeing, lifecycle calls
+delegated verbatim, both argv shapes recorded). The
 worker id is held stable across arms so the perturbed
-hostname leaves no stale registration; directory order
+hostname leaves no stale registration, and worker-entry
+verifies the container hostname with `uname -n` before
+setup; directory order
 is perturbed only as the worker
 statedir/build listing order, not payload directory
 order inside the build root. The dual-run comparator

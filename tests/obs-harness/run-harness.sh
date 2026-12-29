@@ -17,7 +17,8 @@
 # twice, the second under a perturbed outer environment
 # (timezone, locale, TMPDIR, umask, junk environment, HOME,
 # CPU affinity, build-root path, directory order, hostname,
-# later wall time), and gates each package on repro-gate.py:
+# build uid/gid, later wall time), and gates each package
+# on repro-gate.py:
 # byte-identical artifact manifest, zero normalization, no
 # parity waivers. FIXTURE_REPRO_EPOCH declares the matched
 # profile epoch; without it the mode refuses instead of
@@ -25,8 +26,10 @@
 # only) shrinks the comparator buildhost/buildtime and
 # payload-mtime waivers to exact. Neither mode claims
 # reproducibility by itself: the claim needs a clean gate
-# run recorded as evidence, and dimensions this harness
-# cannot perturb (uid/gid) stay unproven by it; directory
+# run recorded as evidence; the build uid/gid perturbs
+# through the capture shim rewriting the engine argv
+# --uid (baseline 399:399, perturbed 1000:1000), and
+# directory
 # order is perturbed only as the worker statedir/build
 # listing order, and the worker id is held stable across
 # arms so the perturbed hostname leaves no stale worker
@@ -1548,6 +1551,7 @@ PYEOF
         REPRO_BUILD_PATH="${REPRO_BUILD_PATH:-}" \
         REPRO_DIR_ORDER="${REPRO_DIR_ORDER:-}" \
         REPRO_HOSTNAME="${REPRO_HOSTNAME:-}" \
+        REPRO_UID_GID="${REPRO_UID_GID:-}" \
         budget_run_bounded 30 python3 - <<'PYEOF' || return 1
 import json
 import os
@@ -1583,6 +1587,7 @@ record = {
         "build_path": os.environ["REPRO_BUILD_PATH"],
         "dir_order": os.environ["REPRO_DIR_ORDER"],
         "hostname": os.environ["REPRO_HOSTNAME"],
+        "uid_gid": os.environ["REPRO_UID_GID"],
     },
 }
 with open(
@@ -1899,6 +1904,7 @@ run_arm() {
             REPRO_HOME=/root REPRO_CPU_AFFINITY="${repro_cpus%%,*}"
             REPRO_BUILD_PATH=/var/cache/obs/worker/root_1
             REPRO_DIR_ORDER=sorted REPRO_HOSTNAME=repro-baseline
+            REPRO_UID_GID=399:399
             ;;
         perturbed)
             REPRO_TZ=Pacific/Kiritimati REPRO_LC_ALL=C
@@ -1907,12 +1913,14 @@ run_arm() {
             REPRO_HOME=/tmp/repro-home REPRO_CPU_AFFINITY="$repro_cpus"
             REPRO_BUILD_PATH=/var/cache/obs/worker-perturbed/root_1
             REPRO_DIR_ORDER=reverse REPRO_HOSTNAME=repro-perturbed
+            REPRO_UID_GID=1000:1000
             ;;
         '')
             REPRO_TZ='' REPRO_LC_ALL='' REPRO_TMPDIR=''
             REPRO_UMASK='' REPRO_JUNK=''
             REPRO_HOME='' REPRO_CPU_AFFINITY=''
             REPRO_BUILD_PATH='' REPRO_DIR_ORDER='' REPRO_HOSTNAME=''
+            REPRO_UID_GID=''
             ;;
         *)
             package_fail "$arm arm perturbation is not modelled: ${3:-}"
@@ -1921,7 +1929,7 @@ run_arm() {
     esac
     export REPRO_TZ REPRO_LC_ALL REPRO_TMPDIR REPRO_UMASK REPRO_JUNK
     export REPRO_HOME REPRO_CPU_AFFINITY REPRO_BUILD_PATH REPRO_DIR_ORDER
-    export REPRO_HOSTNAME
+    export REPRO_HOSTNAME REPRO_UID_GID
     local arm_captures_before
     echo "=== $arm arm ($BACKEND $TIER tier, engine $target) ==="
     # Arm-start capture baseline, before stand-up: the
@@ -1949,6 +1957,7 @@ run_arm() {
         REPRO_BUILD_PATH="$REPRO_BUILD_PATH" \
         REPRO_DIR_ORDER="$REPRO_DIR_ORDER" \
         REPRO_HOSTNAME="$REPRO_HOSTNAME" \
+        REPRO_UID_GID="$REPRO_UID_GID" \
         bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every

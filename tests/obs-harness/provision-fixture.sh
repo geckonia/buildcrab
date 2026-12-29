@@ -2917,8 +2917,7 @@ while true; do
         if [ -n "$last_body" ] || [ -z "$preserved_body" ]; then
             preserved_http="$http_code"
             preserved_body="$last_body"
-            preserved_reason="$(budget_run_bounded 30 \
-                head -c 500 "$reason_file")" || preserved_reason=""
+            preserved_reason="$(budget_run_bounded 30 head -c 500 "$reason_file")" || preserved_reason=""
         fi
     elif [ -n "$last_body" ] && [ -z "$preserved_body" ]; then
         # No judged buildinfo yet: keep the first non-empty

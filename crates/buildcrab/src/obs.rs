@@ -3390,6 +3390,73 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
     })
 }
 
+/// Attach the worker `.build.meta` header digests to the
+/// rpmlist dependencies. The worker records the solver
+/// hdrmd5 per resolved binary there (`<hdrmd5>  <name>`
+/// lines after the leading source-md5/package line) and
+/// forces that record for preinstallimage builds; the
+/// rpmlist itself carries no `rpmid:` entries in that
+/// shape. A malformed line, a duplicate, a name the
+/// rpmlist does not resolve, or a digest conflicting with
+/// an rpmlist `rpmid:` entry refuses instead of writing
+/// records from a guessed digest.
+fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), String> {
+    let text =
+        std::str::from_utf8(meta).map_err(|_| ".build.meta is not UTF-8; refusing".to_owned())?;
+    let mut digests: Vec<(&str, &str)> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let mut fields = line.split_whitespace();
+        let (Some(md5), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(format!(
+                ".build.meta line {} is not <hdrmd5> <name>; refusing",
+                index + 1
+            ));
+        };
+        if index == 0 {
+            // The leading line records the source md5 and
+            // the package being built, not a dependency.
+            continue;
+        }
+        if digests.iter().any(|(existing, _)| *existing == name) {
+            return Err(format!(".build.meta records {name} twice; refusing"));
+        }
+        digests.push((name, md5));
+    }
+    let dependencies: Vec<DependencyRef> =
+        std::mem::replace(&mut rpmlist.dependencies, DepSet::new()).into();
+    let mut updated = Vec::with_capacity(dependencies.len());
+    for dep in dependencies {
+        match digests.iter().find(|(name, _)| *name == dep.name()) {
+            Some((_, md5)) => {
+                if let Some(existing) = dep.hdrmd5() {
+                    if existing != *md5 {
+                        return Err(format!(
+                            ".build.meta hdrmd5 for {} conflicts with the rpmlist rpmid: entry; refusing",
+                            dep.name()
+                        ));
+                    }
+                    updated.push(dep);
+                } else {
+                    updated.push(
+                        dep.with_hdrmd5(*md5)
+                            .map_err(|error| format!(".build.meta: {error}"))?,
+                    );
+                }
+            }
+            None => updated.push(dep),
+        }
+    }
+    for (name, _) in &digests {
+        if !updated.iter().any(|dep| dep.name() == *name) {
+            return Err(format!(
+                ".build.meta records {name}, which the rpmlist does not resolve; refusing"
+            ));
+        }
+    }
+    rpmlist.dependencies = updated.into_iter().collect();
+    Ok(())
+}
+
 /// Add a dependency, refusing a second entry for the same name
 /// instead of letting one silently win.
 fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Result<(), String> {
@@ -6173,7 +6240,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // Rpmlist and buildconfig are read before adoption, so
     // their root-resident worker spellings need no staging;
     // the parsed request data is what the engine consumes.
-    let rpmlist = match &args.rpmlist {
+    let mut rpmlist = match &args.rpmlist {
         Some(rpmlist) => match parse_rpmlist(&absolutize(env, Path::new(rpmlist)), env) {
             Ok(rpmlist) => Some(rpmlist),
             Err(message) => {
@@ -6188,6 +6255,23 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         },
         None => None,
     };
+    // The preinstallimage records carry the solver header
+    // digest per installed package; the worker records it
+    // in `.build.meta`, not the rpmlist, so attach it
+    // before the request is built. Without the meta the
+    // backend refuses by name as before.
+    if backend == "preinstallimage"
+        && let (Some(rpmlist), Some(meta)) = (&mut rpmlist, &context.build_meta)
+        && let Err(message) = apply_build_meta_hdrmd5(rpmlist, meta)
+    {
+        return init_failure(
+            args,
+            &context,
+            &recipe.file_name,
+            Some(recipe.build_type),
+            &message,
+        );
+    }
     // Stage the reserved worker inputs outside the root;
     // every other caller-input/root overlap refuses here,
     // before the root is adopted, laid out, or marked.
@@ -12277,6 +12361,58 @@ mod tests {
         fs::write(&list, format!("\u{feff}gcc {}\n", pkg.display())).unwrap();
         let parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
         assert_eq!(parsed.dependencies.len(), 1);
+    }
+
+    #[test]
+    fn build_meta_hdrmd5_attaches_to_rpmlist_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("bash.rpm");
+        fs::write(&pkg, b"rpm").unwrap();
+        let list = dir.path().join("rpmlist");
+        fs::write(&list, format!("bash {}\n", pkg.display())).unwrap();
+        let digest = "0123456789abcdef0123456789abcdef";
+        // The leading source line is skipped; the digest
+        // line attaches to the named dependency.
+        let mut parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
+        apply_build_meta_hdrmd5(
+            &mut parsed,
+            format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo\n{digest}  bash\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.dependencies.iter().next().unwrap().hdrmd5(),
+            Some(digest)
+        );
+        // Malformed, duplicate, unknown-name, and
+        // conflicting digests refuse.
+        for meta in [
+            "onlyonefield\n".to_owned(),
+            format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo\n{digest}  bash\n{digest}  bash\n"),
+            format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo\n{digest}  nosuchpkg\n"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo\nnothex  bash\n".to_owned(),
+        ] {
+            let mut parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
+            assert!(
+                apply_build_meta_hdrmd5(&mut parsed, meta.as_bytes()).is_err(),
+                "{meta:?} must refuse"
+            );
+        }
+        fs::write(
+            &list,
+            format!(
+                "bash {}\nrpmid: bash:ffffffffffffffffffffffffffffffff\n",
+                pkg.display()
+            ),
+        )
+        .unwrap();
+        let mut parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
+        assert!(
+            apply_build_meta_hdrmd5(
+                &mut parsed,
+                format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo\n{digest}  bash\n").as_bytes(),
+            )
+            .is_err()
+        );
     }
 
     // `_service:` names carry colons, illegal in Windows

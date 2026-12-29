@@ -48,9 +48,10 @@
 //! uncompressed over the stock
 //! top-level set, write `preinstallimage.info` as
 //! `<hdrmd5>  <package>` lines from the solver-recorded
-//! header digests (the rpmlist `rpmid:` values for the
-//! files stock computes the digest from while
-//! installing), and compress the tar with
+//! header digests (the worker `.build.meta` values, or
+//! rpmlist `rpmid:` entries, for the files stock
+//! computes the digest from while installing), and
+//! compress the tar with
 //! `zstd -19`, so the publisher sees
 //! `preinstallimage.tar.zst` beside
 //! `preinstallimage.info` under the layout other
@@ -656,8 +657,9 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
 /// packages the records themselves, and downstream
 /// preinstall consumption reads them back. The modelled
 /// source is the solver-recorded header digest on each
-/// resolved dependency (the rpmlist `rpmid:` value, which
-/// the scheduler records for the same file); a staged-only
+/// resolved dependency (the worker `.build.meta` value,
+/// or an rpmlist `rpmid:` entry, recorded for the same
+/// file); a staged-only
 /// dependency installs nothing and carries no record, and
 /// an installed dependency without a recorded digest
 /// refuses instead of writing records stock would never
@@ -677,7 +679,7 @@ fn installed_records(request: &BuildRequest) -> Result<Vec<(&str, &str)>, Backen
         let hdrmd5 = dependency.hdrmd5().ok_or_else(|| {
             unsupported(format!(
                 "preinstallimage dependency {:?} carries no solver header md5 \
-                 (rpmlist rpmid:); refusing to write preinstallimage.info \
+                 (.build.meta/rpmlist rpmid:); refusing to write preinstallimage.info \
                  and its .preinstall_image record without it",
                 dependency.name()
             ))

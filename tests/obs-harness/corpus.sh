@@ -41,7 +41,7 @@
 # tier clean beside the synthetic one. The slice stays
 # trimmed per entry: rpm cowsay/haveged/jq (Factory pins,
 # Leap 16.0 pins under the leap variant, Factory pins on
-# aarch64), deb netbase/hostname (Debian 13 native), arch
+# the factory cross variants), deb netbase/hostname (Debian 13 native), arch
 # cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
 # (Freedesktop 24.08), kiwi tumbleweed-container (the
 # upstream kiwi-descriptions Tumbleweed container
@@ -594,8 +594,9 @@ real_package() {
 # returns nonzero for a non-real package. The pins are
 # the identity: a moved or rebuilt file refuses at fetch
 # instead of silently changing the corpus. Rpm leap pins
-# are the Leap 16.0 source packages; factory-aarch64
-# reuses the Factory source pins (source is arch-free).
+# are the Leap 16.0 source packages; the factory-*
+# cross variants reuse the Factory source pins
+# (source is arch-free).
 real_pins() {
     case "$1:$2:$3" in
         rpm:leap:cowsay)
@@ -607,13 +608,13 @@ real_pins() {
         rpm:leap:jq)
             echo "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/jq-1.7.1-160000.2.2.src.rpm 7a539f5dcc8f4f5a72dfbd7497322e232c00e628051996a2eb151be76102e648 jq-1.7.1-160000.2.2.src.rpm"
             ;;
-        rpm:tumbleweed:cowsay|rpm:factory-aarch64:cowsay)
+        rpm:tumbleweed:cowsay|rpm:factory-aarch64:cowsay|rpm:factory-ppc64le:cowsay|rpm:factory-s390x:cowsay|rpm:factory-riscv64:cowsay)
             echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/cowsay-3.8.4-1.6.src.rpm fe9ee23bf0110aea06feb14ad168657bdafc93d7f390c63db9c74ed39a3ce57a cowsay-3.8.4-1.6.src.rpm"
             ;;
-        rpm:tumbleweed:haveged|rpm:factory-aarch64:haveged)
+        rpm:tumbleweed:haveged|rpm:factory-aarch64:haveged|rpm:factory-ppc64le:haveged|rpm:factory-s390x:haveged|rpm:factory-riscv64:haveged)
             echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/haveged-1.9.21-1.4.src.rpm d107db35aa618daa7588a133283f5541b3156fce3fc118a0f847bfc5da149796 haveged-1.9.21-1.4.src.rpm"
             ;;
-        rpm:tumbleweed:jq|rpm:factory-aarch64:jq)
+        rpm:tumbleweed:jq|rpm:factory-aarch64:jq|rpm:factory-ppc64le:jq|rpm:factory-s390x:jq|rpm:factory-riscv64:jq)
             echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/jq-1.8.2-3.2.src.rpm dff1fde1a1b44caa046cf98be523fe05320db63f15ec017df8f0c48178c3e5fc jq-1.8.2-3.2.src.rpm"
             ;;
         deb:tumbleweed:netbase)
@@ -742,7 +743,9 @@ unresolvable_dep() {
 # claiming a fixed arch narrows its allowed set here
 # (rpm leap x86_64, rpm, kiwi and preinstallimage
 # factory-aarch64 aarch64, rpm factory-i586 i586: the
-# baselibs leg, not claimed, #158). The kiwi
+# baselibs leg, not claimed, #158; rpm
+# factory-ppc64le/factory-s390x/factory-riscv64: the
+# qemu cross legs, not claimed, #157). The kiwi
 # factory-aarch64 leg is unclaimed like the kiwi
 # tumbleweed leg, with its
 # own project, auxiliary project, and ports repository
@@ -764,7 +767,7 @@ unresolvable_dep() {
 # unknown.
 fixture_variant_status() {
     case "$1:$2" in
-        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586) echo ok ;;
+        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586|rpm:factory-ppc64le|rpm:factory-s390x|rpm:factory-riscv64) echo ok ;;
         deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64) echo ok ;;
         *) echo unknown ;;
     esac
@@ -781,6 +784,9 @@ fixture_project() {
         rpm:leap) echo "buildcrab:stage2-rpm-leap" ;;
         rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
         rpm:factory-i586) echo "buildcrab:stage2-rpm-i586" ;;
+        rpm:factory-ppc64le) echo "buildcrab:stage2-rpm-ppc64le" ;;
+        rpm:factory-s390x) echo "buildcrab:stage2-rpm-s390x" ;;
+        rpm:factory-riscv64) echo "buildcrab:stage2-rpm-riscv64" ;;
         kiwi:factory-aarch64) echo "buildcrab:stage2-kiwi-aarch64" ;;
         preinstallimage:factory-aarch64)
             echo "buildcrab:stage2-preinstallimage-aarch64" ;;
@@ -796,6 +802,9 @@ variant_arch() {
         tumbleweed|leap) echo "x86_64" ;;
         factory-aarch64) echo "aarch64" ;;
         factory-i586) echo "i586" ;;
+        factory-ppc64le) echo "ppc64le" ;;
+        factory-s390x) echo "s390x" ;;
+        factory-riscv64) echo "riscv64" ;;
         *) return 1 ;;
     esac
 }
@@ -815,11 +824,12 @@ modelled_binary_arch() {
 # variant_arch_allowed <variant> <arch>: whether the
 # variant builds that arch. Tumbleweed is
 # arch-orthogonal; the rpm Leap 16.0 variant is
-# x86_64-only and the Factory aarch64 variant (rpm and
-# kiwi and preinstallimage) is aarch64-only.
+# x86_64-only, the Factory aarch64 variant (rpm and
+# kiwi and preinstallimage) is aarch64-only, and the
+# qemu cross variants are fixed to their arch.
 variant_arch_allowed() {
     case "$1:$2" in
-        leap:x86_64|factory-aarch64:aarch64|factory-i586:i586) return 0 ;;
+        leap:x86_64|factory-aarch64:aarch64|factory-i586:i586|factory-ppc64le:ppc64le|factory-s390x:s390x|factory-riscv64:riscv64) return 0 ;;
         tumbleweed:*) modelled_binary_arch "$2" ;;
         *) return 1 ;;
     esac
@@ -918,6 +928,15 @@ variant_dod_url() {
             ;;
         factory-i586)
             echo "https://downloadcontentcdn.opensuse.org/ports/i586/tumbleweed/repo/oss/"
+            ;;
+        factory-ppc64le)
+            echo "https://downloadcontentcdn.opensuse.org/ports/ppc/tumbleweed/repo/oss/"
+            ;;
+        factory-s390x)
+            echo "https://downloadcontentcdn.opensuse.org/ports/zsystems/tumbleweed/repo/oss/"
+            ;;
+        factory-riscv64)
+            echo "https://downloadcontentcdn.opensuse.org/ports/riscv/tumbleweed/repo/oss/"
             ;;
         *) return 1 ;;
     esac

@@ -365,6 +365,22 @@ case "$FIXTURE_ARCH" in
         ;;
 esac
 
+# The Factory config constrains ppc64le jobs to
+# hardware:cpu:flag power8, and bs_worker derives cpu
+# flags from /proc/cpuinfo: an emulated ppc64le worker
+# on a foreign host advertises the host flags and no
+# job dispatches. Present a POWER9 cpuinfo for that
+# leg; the qemu-ppc64le root executes power8 code.
+if [ "$FIXTURE_ARCH" = ppc64le ] \
+    && [ "$(uname -m)" != ppc64le ]; then
+    printf 'processor\t: 0\ncpu\t\t: POWER9 (architected), altivec supported\n' \
+        > /tmp/cpuinfo-ppc64le
+    if ! mount --bind /tmp/cpuinfo-ppc64le /proc/cpuinfo; then
+        echo "worker-entry: ppc64le fixture needs a bind-mounted POWER9 /proc/cpuinfo for the power8 constraint; refusing" >&2
+        exit 1
+    fi
+fi
+
 chown -R obsrun:obsrun /srv/obs/run/
 # The worker id is stable across repro arms: the hostname
 # is a perturbed dimension there, and a hostname-derived

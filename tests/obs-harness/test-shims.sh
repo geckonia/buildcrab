@@ -876,6 +876,22 @@ grep -q 'require_fixture_host_arch provision-fixture "$ARCH"' \
 grep -q 'aarch64|ppc64le|s390x|riscv64|x86_64)' \
     "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry arch set drifts from the binfmt overlay set"
+# The emulated ppc64le leg presents a POWER9 cpuinfo:
+# bs_worker derives cpu flags from /proc/cpuinfo and
+# the Factory config constrains ppc64le to power8, so
+# host flags would leave every job undispatchable.
+grep -q 'mount --bind /tmp/cpuinfo-ppc64le /proc/cpuinfo' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not present POWER9 cpuinfo for ppc64le"
+grep -q 'POWER9 (architected)' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry cpuinfo does not name POWER9"
+grep -q 'FIXTURE_ARCH" = ppc64le' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry cpuinfo guard does not name ppc64le"
+grep -q 'uname -m)" != ppc64le' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry cpuinfo guard is not emulated-only"
 
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
@@ -7013,7 +7029,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # every rpm variant: the .yaml spelling is an OBS
     # module-definition package and never dispatches, and
     # the leap list omitting it would build unshaped.
-    for variant in tumbleweed leap factory-aarch64 factory-i586; do
+    for variant in tumbleweed leap factory-aarch64 factory-i586 \
+            factory-ppc64le factory-s390x factory-riscv64; do
         export FIXTURE_VARIANT="$variant"
         FILES=()
         package_files rpm buildcrab-modulemd || exit 1
@@ -7073,8 +7090,11 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ -s "$HARNESS_DIR/corpus/real/$pkg.changes" ] || exit 1
         leap_pins="$(real_pins rpm leap "$pkg")" || exit 1
         case "$leap_pins" in *"/leap/16.0/"*) ;; *) exit 1 ;; esac
-        [ "$(real_pins rpm factory-aarch64 "$pkg")" = \
-            "$(real_pins rpm tumbleweed "$pkg")" ] || exit 1
+        for variant in factory-aarch64 factory-ppc64le \
+                factory-s390x factory-riscv64; do
+            [ "$(real_pins rpm "$variant" "$pkg")" = \
+                "$(real_pins rpm tumbleweed "$pkg")" ] || exit 1
+        done
         export FIXTURE_VARIANT=leap
         FILES=()
         package_files rpm "$pkg" || exit 1
@@ -7111,12 +7131,20 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm factory-aarch64)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm factory-i586)" = ok ] || exit 1
+    for variant in factory-ppc64le factory-s390x factory-riscv64; do
+        [ "$(fixture_variant_status rpm "$variant")" = ok ] || exit 1
+        [ "$(fixture_variant_status deb "$variant")" = unknown ] || exit 1
+        [ "$(fixture_aux_project rpm "$variant")" = "" ] || exit 1
+    done
     [ "$(fixture_variant_status deb leap)" = unknown ] || exit 1
     [ "$(fixture_variant_status rpm bogus)" = unknown ] || exit 1
     [ "$(fixture_project rpm tumbleweed)" = "buildcrab:stage2" ] || exit 1
     [ "$(fixture_project rpm leap)" = "buildcrab:stage2-rpm-leap" ] || exit 1
     [ "$(fixture_project rpm factory-aarch64)" = "buildcrab:stage2-rpm-aarch64" ] || exit 1
     [ "$(fixture_project rpm factory-i586)" = "buildcrab:stage2-rpm-i586" ] || exit 1
+    [ "$(fixture_project rpm factory-ppc64le)" = "buildcrab:stage2-rpm-ppc64le" ] || exit 1
+    [ "$(fixture_project rpm factory-s390x)" = "buildcrab:stage2-rpm-s390x" ] || exit 1
+    [ "$(fixture_project rpm factory-riscv64)" = "buildcrab:stage2-rpm-riscv64" ] || exit 1
     [ "$(fixture_project deb tumbleweed)" = "buildcrab:stage2-deb" ] || exit 1
     ! fixture_project deb leap || exit 1
     # Kiwi factory-aarch64: modelled variant, own
@@ -7154,6 +7182,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(variant_arch leap)" = x86_64 ] || exit 1
     [ "$(variant_arch factory-aarch64)" = aarch64 ] || exit 1
     [ "$(variant_arch factory-i586)" = i586 ] || exit 1
+    [ "$(variant_arch factory-ppc64le)" = ppc64le ] || exit 1
+    [ "$(variant_arch factory-s390x)" = s390x ] || exit 1
+    [ "$(variant_arch factory-riscv64)" = riscv64 ] || exit 1
     ! variant_arch bogus || exit 1
     # The shared identity decision: an empty arch
     # resolves from the variant; an invalid variant, a
@@ -7165,6 +7196,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         = aarch64 ] || exit 1
     [ "$(validate_fixture_identity rpm factory-i586 '')" \
         = i586 ] || exit 1
+    [ "$(validate_fixture_identity rpm factory-ppc64le '')" \
+        = ppc64le ] || exit 1
+    [ "$(validate_fixture_identity rpm factory-s390x '')" \
+        = s390x ] || exit 1
+    [ "$(validate_fixture_identity rpm factory-riscv64 '')" \
+        = riscv64 ] || exit 1
     [ "$(validate_fixture_identity deb tumbleweed x86_64)" \
         = x86_64 ] || exit 1
     ! validate_fixture_identity rpm bogus '' 2>/dev/null \
@@ -7196,6 +7233,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-i586 x86_64 \
         2>/dev/null || exit 1
+    ! validate_fixture_identity rpm factory-ppc64le x86_64 \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm factory-s390x aarch64 \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm factory-riscv64 s390x \
+        2>/dev/null || exit 1
     # The variant repositories are pinned exact, the one
     # source the provisioner serves from.
     [ "$(variant_dod_url tumbleweed)" = \
@@ -7209,6 +7252,15 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         || exit 1
     [ "$(variant_dod_url factory-i586)" = \
         "https://downloadcontentcdn.opensuse.org/ports/i586/tumbleweed/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url factory-ppc64le)" = \
+        "https://downloadcontentcdn.opensuse.org/ports/ppc/tumbleweed/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url factory-s390x)" = \
+        "https://downloadcontentcdn.opensuse.org/ports/zsystems/tumbleweed/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url factory-riscv64)" = \
+        "https://downloadcontentcdn.opensuse.org/ports/riscv/tumbleweed/repo/oss/" ] \
         || exit 1
     [ -s "$HARNESS_DIR/corpus/leap.conf" ] || exit 1
     grep -q '^%suse_version 1600$' "$HARNESS_DIR/corpus/leap.conf" || exit 1
@@ -7260,6 +7312,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! variant_arch_allowed factory-aarch64 x86_64 || exit 1
     variant_arch_allowed factory-i586 i586 || exit 1
     ! variant_arch_allowed factory-i586 x86_64 || exit 1
+    variant_arch_allowed factory-ppc64le ppc64le || exit 1
+    ! variant_arch_allowed factory-ppc64le s390x || exit 1
+    variant_arch_allowed factory-s390x s390x || exit 1
+    ! variant_arch_allowed factory-s390x riscv64 || exit 1
+    variant_arch_allowed factory-riscv64 riscv64 || exit 1
+    ! variant_arch_allowed factory-riscv64 ppc64le || exit 1
     for arch in noarch src banana ""; do
         ! modelled_binary_arch "$arch" || exit 1
         ! variant_arch_allowed tumbleweed "$arch" || exit 1
@@ -7347,7 +7405,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     for backend in rpm deb arch flatpak apk kiwi \
             preinstallimage; do
         for variant in tumbleweed leap factory-aarch64 \
-                factory-i586; do
+                factory-i586 factory-ppc64le factory-s390x \
+                factory-riscv64; do
             [ "$(fixture_variant_status "$backend" \
                 "$variant")" = ok ] || continue
             tier_packages "$backend" real || exit 1

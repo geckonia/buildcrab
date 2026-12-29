@@ -611,6 +611,9 @@ FIXTURE_PROJECTS = {
     ("rpm", "leap"): "buildcrab:stage2-rpm-leap",
     ("rpm", "factory-aarch64"): "buildcrab:stage2-rpm-aarch64",
     ("rpm", "factory-i586"): "buildcrab:stage2-rpm-i586",
+    ("rpm", "factory-ppc64le"): "buildcrab:stage2-rpm-ppc64le",
+    ("rpm", "factory-s390x"): "buildcrab:stage2-rpm-s390x",
+    ("rpm", "factory-riscv64"): "buildcrab:stage2-rpm-riscv64",
     ("kiwi", "factory-aarch64"): "buildcrab:stage2-kiwi-aarch64",
     ("preinstallimage", "factory-aarch64"):
         "buildcrab:stage2-preinstallimage-aarch64",
@@ -661,6 +664,23 @@ FIXTURE_VARIANTS = {
         "backends": frozenset({"rpm"}),
         "default_arch": "i586",
         "arches": frozenset({"i586"}),
+    },
+    # The qemu cross legs: rpm-only, fixed arch,
+    # unclaimed until each dual-run compares clean.
+    "factory-ppc64le": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "ppc64le",
+        "arches": frozenset({"ppc64le"}),
+    },
+    "factory-s390x": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "s390x",
+        "arches": frozenset({"s390x"}),
+    },
+    "factory-riscv64": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "riscv64",
+        "arches": frozenset({"riscv64"}),
     },
 }
 

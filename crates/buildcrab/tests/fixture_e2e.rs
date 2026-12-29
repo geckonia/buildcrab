@@ -216,7 +216,7 @@ const CASES: &[Case] = &[
         arch: "x86_64",
         distro: "openSUSE:Factory",
         distro_release: None,
-        variant: None,
+        variant: Some("extra"),
         declared: Some("buildcrab-e2e-hello:1.2.3-extra"),
         dependencies: None,
         resolved: None,

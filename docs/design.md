@@ -433,7 +433,8 @@ Target supported set (not yet supported):
   and mtime pinned), hash-exactness still unclaimed
   without perturbed-rerun evidence.
   `Dockerfile.<flavor>` detection
-  with the flavour judged against the variant;
+  with the flavour judged against the variant, a
+  flavour recipe without its variant refusing;
   package-summaries enablement, carried as the
   `package_summaries` request field, the staged
   `repos/.pkgsummaries` marker, or a marker-only

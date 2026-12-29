@@ -375,7 +375,8 @@ pub struct StepOutcome {
     /// [`MAX_STEP_OUTPUT_BYTES`] per stream with a
     /// truncation marker naming dropped bytes.
     pub output: String,
-    /// The step was killed at the timeout.
+    /// The timeout expired, killing the step or ending
+    /// a busy-spawn retry before it started.
     pub timed_out: bool,
 }
 
@@ -568,7 +569,8 @@ pub struct StepReport {
     /// Combined output captured from the step, bounded
     /// as [`StepOutcome::output`].
     pub output: String,
-    /// The step was killed at the timeout.
+    /// The timeout expired, killing the step or ending
+    /// a busy-spawn retry before it started.
     pub timed_out: bool,
     /// Executor failure for a step that could not run; set on an
     /// allowed failure and on a post-failure always-run step,

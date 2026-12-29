@@ -1211,7 +1211,7 @@ def result_modelled(root, expect):
     return ""
 
 
-def job_history_modelled(root, package, arch):
+def job_history_modelled(root, package, arch, backend):
     return ""
 
 
@@ -5592,7 +5592,8 @@ esac
 # snapshot-{garbage,truncated,bare}-engine,
 # snapshot-{truncated-entry,malformed}-stock,
 # result-truncated-stock, binaries-truncated-stock,
-# captures-snapshot-fail, wrong-target, standup-fail-engine,
+# captures-snapshot-fail, wrong-target,
+# standup-fail-{stock,engine},
 # binaries-unicode-stock, capture-unreadable-unresolvable,
 # unresolvable-dispatched, and the unresolvable buildinfo
 # shapes. A failed snapshot must fail that package before its
@@ -5649,6 +5650,10 @@ else
     echo stock > "$dir/state/arm"
 fi
 if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "standup-fail-engine" ]; then
+    echo "stub stand-up failure" >&2
+    exit 1
+fi
+if [ "\${ENGINE_TARGET:-}" = "/usr/lib/build/build" ] && [ "$mode" = "standup-fail-stock" ]; then
     echo "stub stand-up failure" >&2
     exit 1
 fi
@@ -6472,6 +6477,19 @@ EOF
             [ "$(cat "$dir/state/rebuilds")" -eq 3 ] \
                 || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 3"
             ;;
+        standup-fail-stock)
+            # The baseline was not attempted: the report
+            # says so instead of a vacuous zero shape count
+            # reading as a clean baseline, and each absent
+            # stock snapshot is exactly one comparator diff
+            # (smoke tier: 3 packages).
+            grep -qx "stock baseline: not attempted" \
+                "$dir/harness/dualrun/dualrun-report.txt" \
+                || fail_test "driver case $mode report lacks baseline not-attempted"
+            [ "$(grep -c 'stock snapshot is absent' \
+                "$dir/harness/dualrun/dualrun-report.txt")" -eq 3 ] \
+                || fail_test "driver case $mode absent-snapshot diffs are not one per package"
+            ;;
     esac
     # Inherited BUILD_ENGINE/ENGINE_TARGET must not leak into
     # either arm: stock delegates to the stock engine, engine
@@ -6523,6 +6541,7 @@ run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 run_driver_case wrong-target fail "package step failures: 1"
 run_driver_case capture-exit-256 fail "a new capture is unreadable or symlinked"
 run_driver_case standup-fail-engine fail "stand-up failed"
+run_driver_case standup-fail-stock fail "stock baseline not attempted"
 run_driver_case string-arches fail "modelled arches unavailable"
 run_driver_case src-arches fail "modelled arches unavailable"
 # Full tier: the whole corpus dual-runs, including the failing

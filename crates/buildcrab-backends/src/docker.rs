@@ -2005,6 +2005,27 @@ fn archive_pin_step(
     ))
 }
 
+/// A flavor variant names `Dockerfile.<flavor>`; a
+/// variant beside a plain Dockerfile, a flavor file
+/// naming another variant, or a flavor file with no
+/// variant at all refuses instead of building the wrong
+/// flavor. The variant-less flavor file is a dispatch
+/// that lost the variant: the flavour is judged from
+/// the request, never silently taken from the filename.
+fn judge_flavor_variant(request: &BuildRequest, name: &str) -> Result<(), BackendError> {
+    match (request.variant(), name.strip_prefix("Dockerfile.")) {
+        (None, None) => Ok(()),
+        (Some(variant), Some(flavor)) if variant == flavor => Ok(()),
+        (None, Some(flavor)) => Err(unsupported(format!(
+            "docker recipe Dockerfile.{flavor} names flavor {flavor:?} but the \
+             request carries no variant; refusing"
+        ))),
+        (Some(_), _) => Err(unsupported(
+            "docker variant does not name the Dockerfile.<flavor> recipe; refusing".into(),
+        )),
+    }
+}
+
 impl RecipeBackend for DockerBackend {
     fn id(&self) -> &'static str {
         "docker"
@@ -2085,17 +2106,7 @@ impl RecipeBackend for DockerBackend {
             staged_base_image(request, &recipe)?;
         }
         let name = recipe_name(request)?;
-        // A flavor variant names Dockerfile.<flavor>; a
-        // variant beside a plain Dockerfile, or a flavor
-        // file naming another variant, refuses instead of
-        // building the wrong flavor.
-        match (request.variant(), name.strip_prefix("Dockerfile.")) {
-            (None, _) => Ok(()),
-            (Some(variant), Some(flavor)) if variant == flavor => Ok(()),
-            (Some(_), _) => Err(unsupported(
-                "docker variant does not name the Dockerfile.<flavor> recipe; refusing".into(),
-            )),
-        }
+        judge_flavor_variant(request, &name)
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -2106,6 +2117,7 @@ impl RecipeBackend for DockerBackend {
         container_formats(request)?;
         recipe_inside_sources(request)?;
         let name = recipe_name(request)?;
+        judge_flavor_variant(request, &name)?;
         let recipe = parse_docker(
             &read_recipe(request)?,
             request.release(),
@@ -2486,8 +2498,15 @@ mod tests {
     fn flavor_recipe_and_variant_agree_or_refuse() {
         let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
         let backend = DockerBackend::new();
-        assert!(backend.declare(&request).is_ok());
+        // A flavour recipe with no variant is a dispatch
+        // that lost the variant: refuse naming the flavour
+        // at init and in declare, never build it silently.
+        let error = backend.validate_init(&request).unwrap_err();
+        assert!(error.to_string().contains("extra"), "{error}");
+        let error = backend.declare(&request).unwrap_err();
+        assert!(error.to_string().contains("extra"), "{error}");
         let matched = request.clone().with_variant("extra").unwrap();
+        assert!(backend.declare(&matched).is_ok());
         assert!(backend.validate_init(&matched).is_ok());
         let mismatched = request.with_variant("other").unwrap();
         assert!(backend.validate_init(&mismatched).is_err());
@@ -3375,8 +3394,7 @@ mod tests {
         );
         // A plain recipe with a dockerarg stamps it
         // without a flavour stamp, and a flavour recipe
-        // with no variant stamps BUILD_FLAVOR from the
-        // filename, as stock does.
+        // stamps BUILD_FLAVOR from its variant.
         let stamps = |request: &BuildRequest| -> Vec<String> {
             let plan = DockerBackend::new()
                 .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
@@ -3401,6 +3419,7 @@ mod tests {
         );
         assert_eq!(stamps(&request), ["TARGETARCH=amd64"]);
         let (_dir, request) = request_with("Dockerfile.extra", RECIPE);
+        let request = request.with_variant("extra").unwrap();
         assert_eq!(stamps(&request), ["BUILD_FLAVOR=extra"]);
     }
 

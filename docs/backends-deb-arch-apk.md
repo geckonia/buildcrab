@@ -567,12 +567,12 @@ public key as required outputs. A declared
 abuild step and inserts a judge step between keygen and
 abuild: a root configuration assignment overriding a
 judged profile value (`PACKAGER` needs no judging:
-stock `readconfig` restores the environment value after
-every configuration file), or a root carrying `pigz`
-(which abuild prefers over `gzip` and which threads
-over every online processor), refuses naming the shape
-instead of building on a different epoch or varying
-package bytes with the CPU count. The OBS adapter derives the
+stock `readconfig` restores the environment value
+after the configuration sequence), or a root carrying
+`pigz` (which abuild prefers over `gzip` and which
+threads over every online processor), refuses naming
+the shape instead of building on a different epoch or
+varying package bytes with the CPU count. The OBS adapter derives the
 Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves

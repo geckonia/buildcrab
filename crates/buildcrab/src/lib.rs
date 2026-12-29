@@ -41,7 +41,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 /// default re-executes the embedder's own binary with the
 /// helper token and fails closed when it does not implement
 /// it.
-pub use executor::RootExecutor;
+pub use executor::{PayloadDirOrder, RootExecutor};
 
 /// Rust build engine replacing obs-build: minimal container, add deps,
 /// build software, return artifacts.

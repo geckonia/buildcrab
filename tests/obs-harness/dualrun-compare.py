@@ -4558,13 +4558,29 @@ STOCK_TWO_PASS_SECTIONS = (
 )
 
 
-def canonical_markers(markers, stamp=None, arm="engine"):
+def canonical_markers(markers, stamp=None, arm="engine",
+                      backend="rpm"):
     """Log markers for cross-arm comparison.
 
     Wrote names normalize by incarnation and the Wrote set
     sorts: rpmbuild packaging order is not a stage
-    sequence. Every other marker keeps its exact order.
+    sequence. Every other marker keeps its exact order,
+    bar the two modelled stock shapes below.
     """
+    # Stock build-recipe-preinstallimage prints no
+    # "----- building" line: its log markers are started
+    # then the terminal marker, where the engine header
+    # prints building second like every other backend.
+    # Supply the implied marker for the stock
+    # preinstallimage arm only, so the sequence compares
+    # stage for stage; an engine log without building, or
+    # a stock log of any other backend without it, still
+    # diffs. The raw markers stay as logged: the per-arm
+    # succeeded shape exempts the stock arm by name.
+    if backend == "preinstallimage" and arm == "stock" \
+            and markers[:1] == ["started"] \
+            and "building" not in markers:
+        markers = ["started", "building", *markers[1:]]
     wrote = sorted(
         "wrote " + normalized_rpm_name(
             name.split(" ", 1)[1], stamp,
@@ -5700,16 +5716,22 @@ def rpm_log_markers(text, package, arm="engine", listed=None):
 
 
 def format_log_markers(text, package, backend):
-    """(markers, problems) for a deb/arch/flatpak/apk log.
+    """(markers, problems) for a non-rpm backend log.
 
     Same sequence discipline as the rpm markers: one
     started first, building second, wrote markers naming
     this package's modelled artifacts, one terminal last,
     and every marker line carrying the obs-build elapsed
-    prefix. Artifact markers cover each format's own
-    completion line (dpkg-deb building package, makepkg
-    Finished making, flatpak Exporting); a completion line
-    naming another package is shaped garbage, not a stage.
+    prefix. The raw sequence keeps a missing building
+    marker missing (the stock preinstallimage shape);
+    whether that is absence is judged per arm in
+    compare(), and the cross-arm supply is
+    canonical_markers'. Artifact markers cover each
+    format's own completion line (dpkg-deb building
+    package, makepkg Finished making, abuild Create,
+    flatpak Exporting; kiwi and preinstallimage write
+    none); a completion line naming another package is
+    shaped garbage, not a stage.
     """
     recipe = recipe_name(backend, package)
     markers = []
@@ -5727,8 +5749,8 @@ def format_log_markers(text, package, backend):
 
         # An init refusal logs the generic recipe name before
         # the recipe is resolved: the engine's init-failure
-        # path is backend-agnostic, so deb/arch/flatpak/apk logs
-        # carry the same generic spelling rpm logs. Both
+        # path is backend-agnostic, so non-rpm logs carry
+        # the same generic spelling rpm logs. Both
         # spellings are the marker; any other recipe named in
         # a stage line is not this package's build.
         stage = re.search(
@@ -9627,9 +9649,11 @@ def compare(
     if eres.get("result_code") != "unresolvable" and not emarkers:
         diffs.append("engine log has no stage markers")
     stock_markers = canonical_markers(
-        smarkers, buildenv_by_label["stock"][1], "stock")
+        smarkers, buildenv_by_label["stock"][1], "stock",
+        backend)
     engine_markers = canonical_markers(
-        emarkers, buildenv_by_label["engine"][1])
+        emarkers, buildenv_by_label["engine"][1],
+        backend=backend)
     if stock_markers != engine_markers:
         diffs.append(
             f"log markers differ: stock {stock_markers!r} "
@@ -9823,7 +9847,9 @@ def compare(
     # with a wrote marker per listed artifact. A
     # bookkeeping-only list, a subpackage-only list, an
     # empty list, or a started/finished-only log is absence
-    # in both arms, never parity.
+    # in both arms, never parity -- bar the stock
+    # preinstallimage log, whose started/finished shape is
+    # the modelled stock shape (see canonical_markers).
     for label, snap, markers in (
         ("stock", stock, smarkers),
         ("engine", engine, emarkers),
@@ -9904,7 +9930,11 @@ def compare(
                         f"{label} succeeded but lists no {required}: "
                         f"{snap['binaries']!r}"
                     )
-            if "building" not in markers:
+            # The stock preinstallimage log carries no
+            # building marker (see canonical_markers);
+            # the engine header prints one and a succeeded
+            # engine log without it is still absence.
+            if label != "stock" and "building" not in markers:
                 diffs.append(
                     f"{label} succeeded but log lacks building marker"
                 )

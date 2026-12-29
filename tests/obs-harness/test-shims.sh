@@ -5666,6 +5666,55 @@ case "$stock_out" in
     *"stock buildcrab-hello"*)
         fail_test "engine shape apk no-apk mislabelled stock: $stock_out" ;;
 esac
+# The buildcrab-extra split count is backend-aware: two
+# artifacts of the backend's own format (deb/arch/apk
+# split), never one plus a stray artifact of another
+# format, and the non-splitting extra backends (flatpak
+# one bundle, kiwi one image, preinstallimage one
+# archive) carry no split count at all. The apk pair is
+# the proof-rerun shape: counting only .deb/.pkg.tar
+# read two .apk as a missing split subpackage.
+split_shape_case() {
+    # $1 = backend, $2 = wanted shape failures,
+    # $3.. = binary names beside the bookkeeping pair.
+    local split_backend="$1" split_want="$2"
+    shift 2
+    { printf '_buildenv\n_statistics\n'
+      printf '%s\n' "$@"
+    } > "$tmp/stockshape/dualrun/engine/buildcrab-extra/binaries.txt"
+    stock_out="$(run_engine_shape buildcrab-extra succeeded \
+        0 succeeded "$split_backend")" \
+        || fail_test "split shape $split_backend $* exited: $stock_out"
+    case "$stock_out" in
+        *"continued failures=$split_want"*) ;;
+        *) fail_test "split shape $split_backend $* want failures=$split_want: $stock_out" ;;
+    esac
+}
+split_shape_case apk 0 \
+    buildcrab-extra-1.0-r0.apk buildcrab-extra-data-1.0-r0.apk
+split_shape_case apk 1 \
+    buildcrab-extra-1.0-r0.apk
+split_shape_case apk 1 \
+    buildcrab-extra-1.0-r0.apk buildcrab-extra-data_1.0_all.deb
+split_shape_case arch 0 \
+    buildcrab-extra-1.0-1-x86_64.pkg.tar.zst \
+    buildcrab-extra-data-1.0-1-x86_64.pkg.tar.zst
+split_shape_case arch 1 \
+    buildcrab-extra-1.0-1-x86_64.pkg.tar.zst \
+    buildcrab-extra-data-1.0-r0.apk
+split_shape_case arch 1 \
+    buildcrab-extra-1.0-1-x86_64.pkg.tar.bz2 \
+    buildcrab-extra-data-1.0-1-x86_64.pkg.tar.bz2
+split_shape_case deb 0 \
+    buildcrab-extra_1.0_all.deb buildcrab-extra-data_1.0_all.deb
+split_shape_case deb 1 \
+    buildcrab-extra_1.0_all.deb buildcrab-extra-data-1.0-r0.apk
+split_shape_case flatpak 0 \
+    org.buildcrab.Extra_1.0_x86_64.flatpak
+split_shape_case kiwi 0 \
+    buildcrab-extra.x86_64-1.0.raw
+split_shape_case preinstallimage 0 \
+    preinstallimage.info preinstallimage.tar.zst
 # A succeeded kiwi baseline whose only primary is a
 # compressed container archive (.docker.tar.xz /
 # .oci.tar.xz) or a vmx-compressed vhd/vhdfixed

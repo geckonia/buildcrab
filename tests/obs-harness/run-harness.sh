@@ -1736,7 +1736,7 @@ PYEOF
             arch_alt='no-modelled-arch'
         fi
     fi
-    local want count count_rc
+    local want count count_rc split_pattern
     want="$(expected_result "$pkg")"
     if [ "$TERM_RESULT" != "$want" ]; then
         stock_shape_fail "$arm $pkg reached $TERM_RESULT, expected $want"
@@ -1900,11 +1900,20 @@ PYEOF
             "$dir/binaries.txt" \
             || stock_shape_fail "$arm $pkg binaries lack _generated_buildreqs"
     fi
-    if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ] \
-        && [ "$BACKEND" != kiwi ] \
-        && [ "$BACKEND" != preinstallimage ]; then
-        # The richer full-tier package splits in deb/arch: two
-        # binary artifacts, not one.
+    # The richer full-tier package splits in deb/arch/apk:
+    # two binary artifacts of the backend's own format, not
+    # one. flatpak (two modules, one bundle), kiwi (one
+    # image) and preinstallimage (one archive) do not split,
+    # and rpm has no buildcrab-extra, so only the splitting
+    # backends carry a pattern; a stray artifact of another
+    # format never stands in for the split subpackage.
+    split_pattern=''
+    case "$BACKEND" in
+        deb) split_pattern='\.deb$' ;;
+        arch) split_pattern='\.pkg\.tar\.(zst|xz|gz)$' ;;
+        apk) split_pattern='\.apk$' ;;
+    esac
+    if [ "$pkg" = buildcrab-extra ] && [ -n "$split_pattern" ]; then
         # grep -c prints the count even when it is zero
         # (exit 1); a budget refusal or grep error prints
         # no count. Failed counting is a failed baseline,
@@ -1917,7 +1926,7 @@ PYEOF
         # baseline failure; the corpus continues.
         count_rc=0
         count="$(budget_run_bounded 30 grep -cE \
-            '\.(deb|pkg\.tar\.)' "$dir/binaries.txt")" \
+            "$split_pattern" "$dir/binaries.txt")" \
             || count_rc=$?
         case "$count" in
             ''|*[!0-9]*)

@@ -310,9 +310,11 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             }
             // %define/%global/%undefine outside a Macros block
             // are macro environment, in order. The prjconf
-            // spelling `%undef name` is the same undefine;
-            // macro-file parsing would read it as a definition
-            // of a macro named `undef`, so translate it first.
+            // spelling `%undef name` is the same undefine:
+            // macro-set classification reads it as one inside
+            // a Macros block too, and translating it here
+            // keeps the trailing-comment shape and the exact
+            // arity error this parser reports.
             let line = if word == "undef" {
                 let mut parts = argument.splitn(2, is_rpm_whitespace);
                 let name = parts.next().unwrap_or_default();
@@ -350,7 +352,10 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             // An unclosed block at end of file is the shape
             // the scheduler generates: concatconfigs appends
             // the final Macros: block without :Macros, and
-            // obs-build reads it to EOF.
+            // obs-build reads it to EOF. A `%undef name` line
+            // in the block is an undefine of `name`, exactly
+            // as outside it; macro-set classification owns
+            // that spelling, continuation bodies included.
             let macros = MacroSet::parse_rpmmacros(&block).map_err(|error| {
                 BackendError::InvalidRecipe(format!(
                     "buildconfig Macros: block at line {line_number}: {error}"
@@ -1032,6 +1037,12 @@ RegistryURL: https://registry.opensuse.org\n\
         for text in [
             "%undefine _target_cpu\n%if \"%{_target_cpu}\" == \"x86_64\"\nPrefer: a\n%endif\n",
             "Macros:\n%undefine _target_cpu\n:Macros\n%if \"%{_target_cpu}\" == \"x86_64\"\nPrefer: a\n%endif\n",
+            // The prjconf %undef spelling inside a Macros
+            // block is the same undefine, not a definition
+            // of a macro named undef leaving the seeded
+            // value for the branch to select on.
+            "Macros:\n%undef _target_cpu\n:Macros\n%if \"%{_target_cpu}\" == \"x86_64\"\nPrefer: a\n%endif\n",
+            "Macros:\n%_project x\n%undef _project\n:Macros\n%if \"%{_project}\" == \"x\"\nPrefer: a\n%endif\n",
             "%define _project x\n%undef _project\n%if \"%{_project}\" == \"x\"\nPrefer: a\n%endif\n",
         ] {
             assert!(

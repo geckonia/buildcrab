@@ -2697,8 +2697,9 @@ fn sbom_config(
 
 /// The macro name one rendered macro line defines or
 /// undefines (`%name value`, `%define name value`,
-/// `%global name value`, `%undefine name`), or `None` for
-/// a line shape carrying no single macro name (a verbatim
+/// `%global name value`, `%undefine name`, `%undef name`),
+/// or `None` for a line shape carrying no single macro name
+/// (a verbatim
 /// directive, a continuation body, a conditional).
 fn macro_line_name(line: &str) -> Option<&str> {
     let rest = line.strip_prefix('%')?;
@@ -2715,7 +2716,7 @@ fn macro_line_name(line: &str) -> Option<&str> {
         | "elifnarch" | "elifos" | "elifnos" | "else" | "endif" | "include" | "load" => {
             return None;
         }
-        "define" | "global" | "undefine" => tail
+        "define" | "global" | "undefine" | "undef" => tail
             .split(|c: char| c.is_ascii_whitespace() || c == '(')
             .next()
             .unwrap_or_default(),
@@ -9688,6 +9689,7 @@ mod tests {
         assert_eq!(macro_line_name("%define demo_macro 1"), Some("demo_macro"));
         assert_eq!(macro_line_name("%global demo_macro 1"), Some("demo_macro"));
         assert_eq!(macro_line_name("%undefine demo_macro"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%undef demo_macro"), Some("demo_macro"));
     }
 
     #[test]

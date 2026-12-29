@@ -6729,6 +6729,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn system_executor_timeout_does_not_fire_before_deadline() {
+        // A step still running at the first poll but finishing
+        // well inside its timeout completes normally; only
+        // reaching the deadline times it out.
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "sleep 0.2; echo done".into()],
+                },
+                Some(std::time::Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+        assert!(!outcome.timed_out, "{outcome:?}");
+        assert!(outcome.output.contains("done"), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn system_executor_step_exit_leaving_background_process_does_not_hang() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("grandchild-ran");
@@ -6931,6 +6951,71 @@ mod tests {
                 error.message.contains(&format!("option {unknown:?}")),
                 "{args:?}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn container_run_requires_engine_program_and_run_subcommand() {
+        // Each half of the gate refuses on its own: an engine
+        // program without `run`, and `run` under any other
+        // program, are not container runs and get no injected
+        // cidfile.
+        for (program, args) in [
+            ("podman", vec!["ps", "--all"]),
+            ("docker", vec!["images"]),
+            ("build-tool", vec!["run", "image", "true"]),
+            ("/usr/bin/build-tool", vec!["run", "image", "true"]),
+        ] {
+            let invocation = Invocation {
+                program: program.into(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            };
+            assert!(
+                container_run(&invocation).unwrap().is_none(),
+                "{program} {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_short_option_inline_value_keeps_next_option() {
+        // A short value option carrying its value inline
+        // (`-eFOO`, `-e=FOO`) consumes no following token, so
+        // the caller name after it is still scanned.
+        for short in ["-eFOO", "-e=FOO"] {
+            let invocation = Invocation {
+                program: "podman".into(),
+                args: vec![
+                    "run".into(),
+                    short.into(),
+                    "--name=mine".into(),
+                    "image".into(),
+                    "true".into(),
+                ],
+            };
+            let (container, _rewritten) = container_run(&invocation).unwrap().unwrap();
+            assert_eq!(container.fallback_name.as_deref(), Some("mine"), "{short}");
+            assert!(container.owned_cidfile, "{short}");
+        }
+    }
+
+    #[test]
+    fn runtime_scan_ends_at_argv_end() {
+        // Options running to the end of argv with no image
+        // positional end the scan there, keeping what was
+        // scanned and reporting no unknown stop.
+        for (args, name) in [
+            (vec!["run"], None),
+            (vec!["run", "--rm"], None),
+            (vec!["run", "-dit"], None),
+            (vec!["run", "--name=mine"], Some("mine")),
+            (vec!["run", "--name", "mine"], Some("mine")),
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let scan = runtime_scan(&args);
+            assert_eq!(scan.name.as_deref(), name, "{args:?}");
+            assert_eq!(scan.cidfile, None, "{args:?}");
+            assert_eq!(scan.unknown_stop, None, "{args:?}");
         }
     }
 
@@ -7745,6 +7830,31 @@ mod tests {
                 if path == blocker && kind == std::io::ErrorKind::NotADirectory
         ));
         assert_eq!(report.created_dirs, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_engine_file_refuses_non_notfound_metadata_error() {
+        // Only a missing engine file is created. The empty
+        // relative path under a regular file fails metadata
+        // with NotADirectory while a write attempt there
+        // reports IsADirectory, so the kind proves the error
+        // refused as itself instead of falling through to a
+        // creation attempt.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let spec = FileSpec {
+            relative: String::new(),
+            contents: "contents".to_owned(),
+            mode: 0o644,
+        };
+        assert!(matches!(
+            write_engine_file(&blocker, &spec),
+            Err(PrepError::Io { path, kind, .. })
+                if path == blocker.join("")
+                    && kind == std::io::ErrorKind::NotADirectory
+        ));
     }
 
     #[test]

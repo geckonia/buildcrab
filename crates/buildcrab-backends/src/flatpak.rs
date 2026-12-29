@@ -76,9 +76,9 @@
 //! rpm-closure shape. Jobs pin to one when the request
 //! declares none, and the builder and bundle steps
 //! carry the canonical build environment, as do the
-//! rpm-closure install steps in the OBS closure shape,
-//! so closure install scriptlets see the
-//! declared epoch instead of ambient values. AppStream
+//! rpm-closure install steps in the OBS closure shape
+//! (under the canonical umask), so closure install
+//! scriptlets see the declared epoch instead of ambient values. AppStream
 //! composition is not pinned to the epoch, so a manifest
 //! that does not set `appstream-compose: false` refuses
 //! under the profile, as does an active module setting
@@ -3444,6 +3444,30 @@ modules:
                     .find(|step| step.id == id)
                     .unwrap();
                 assert_eq!(clean.run_as, expected_run_as, "{label} {id}");
+            }
+            if label == "repro-closure" {
+                // The rpm-closure install steps carry the
+                // canonical environment under the canonical
+                // umask, so closure scriptlets see the
+                // declared epoch, not ambient values.
+                let install_steps: Vec<_> = built
+                    .install()
+                    .steps()
+                    .iter()
+                    .filter(|step| matches!(step.id.as_str(), "preinstall" | "install"))
+                    .collect();
+                assert_eq!(install_steps.len(), 2, "{label}");
+                for step in install_steps {
+                    assert_eq!(
+                        step.env
+                            .get("SOURCE_DATE_EPOCH")
+                            .map(|value| value.resolve("")),
+                        Some("1767225600".to_owned()),
+                        "{label} {} env",
+                        step.id
+                    );
+                    assert_eq!(step.command.program(), "sh", "{label} {}", step.id);
+                }
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }

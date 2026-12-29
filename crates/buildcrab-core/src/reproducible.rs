@@ -581,9 +581,9 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
 /// builder and bundle steps themselves (timezone,
 /// locale, hostname, hash seeds) around it, and the
 /// backend stamps it on the rpm-closure install steps
-/// in the OBS closure shape. The bound
-/// is the sandbox: only the epoch reaches it, so
-/// sandbox defaults such as `LC_ALL=en_US.utf8` stay
+/// in the OBS closure shape, under the canonical umask.
+/// The bound is the sandbox: only the epoch reaches it,
+/// so sandbox defaults such as `LC_ALL=en_US.utf8` stay
 /// flatpak-builder's, not the canonical `C.UTF-8`, and
 /// step-environment inheritance into the sandbox
 /// (timezone, hash seeds) is not claimed.
@@ -593,17 +593,23 @@ pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String
 
 /// The preinstallimage reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the closure install steps and
-/// the records, tar, info, and compression steps, clamps
-/// tar member mtimes to the epoch (older intentional
-/// mtimes preserved), sorts members bytewise, drops owner
-/// names, and archives POSIX ACLs with the `user.*` and
+/// The backend stamps it on the closure install steps
+/// (under the canonical umask) and the records, tar,
+/// info, and compression steps, clamps tar member mtimes
+/// to the epoch (older intentional mtimes preserved),
+/// sorts members bytewise, drops owner names, and
+/// archives POSIX ACLs with the `user.*` and
 /// `security.capability` extended attributes on the GNU
 /// tar spelling, pins zstd to one thread, and pins the
 /// writer-owned artifacts' mode and mtime. A root without
 /// GNU tar refuses under the profile instead of falling
 /// back to a spelling whose pax headers and member order
-/// carry ambient values.
+/// carry ambient values. The bound is a member carrying
+/// more than one archived extended attribute: GNU tar
+/// archives them in the root filesystem's listxattr order
+/// and spells no sort for them, so that ordering is
+/// detected by the perturbed-rerun gate, never claimed
+/// (#417).
 pub fn preinstallimage_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -612,16 +618,16 @@ pub fn preinstallimage_profile_environment(
 
 /// The productcompose reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the product-composer step,
-/// the milestone writer step, and the closure install
-/// transactions, runs the composer under the canonical
-/// umask, and the writer-owned milestone stamps pin mode
-/// 0644 and the epoch mtime. The bound is the composer
-/// itself: the tree, iso, and report bytes
-/// product-composer writes stay its own, so a
-/// composer-internal timestamp or ordering the
-/// environment and umask do not reach is detected by the
-/// perturbed-rerun gate, never claimed.
+/// The backend stamps it on the closure install steps
+/// and the product-composer step (both under the
+/// canonical umask) and the milestone writer step, and
+/// the writer-owned milestone stamps pin mode 0644 and
+/// the epoch mtime. The bound is the composer itself:
+/// the tree, iso, and report bytes product-composer
+/// writes stay its own, so a composer-internal timestamp
+/// or ordering the environment and umask do not reach
+/// is detected by the perturbed-rerun gate, never
+/// claimed.
 pub fn productcompose_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -632,7 +638,8 @@ pub fn productcompose_profile_environment(
 /// judged epoch (declared, or a consumed
 /// `container-timestamp` flag epoch): the canonical
 /// build environment. The backend stamps it on the
-/// closure install steps, the kiwi-ng step, and every
+/// closure install steps (under the canonical umask),
+/// the kiwi-ng step, and every
 /// writer step beside it (container postprocess,
 /// package summaries, SBOM generation), and runs
 /// kiwi-ng under the

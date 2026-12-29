@@ -206,13 +206,13 @@ stay executor-owned.
   and level, and pins the declared epoch as the
   `source_date_epoch` macro. Every step in the rpm plan
   carries the canonical epoch environment (the closure
-  install steps) or that environment plus
-  `SOURCE_DATE_EPOCH_MTIME` (rpmbuild, baselibs
-  generation, the genbuildreqs probe, the rpmlint log
-  writer, the modulemd stamp, and the finalize-system /
-  post-mkbaselibs-checks / post-build-checks hook
-  steps),
-  so no stock script or check stamps ambient time,
+  install steps, under the canonical umask) or that
+  environment plus `SOURCE_DATE_EPOCH_MTIME` (rpmbuild,
+  baselibs generation, the genbuildreqs probe, the
+  rpmlint log writer, the modulemd stamp, and the
+  finalize-system / post-mkbaselibs-checks /
+  post-build-checks hook steps), so no stock script or
+  check stamps ambient time,
   hostname, or locale into the root or the artifact list;
   the writer-owned artifacts stamped directly
   (`OTHER/_generated_buildreqs`,
@@ -409,7 +409,7 @@ stay executor-owned.
   CPU count; and the builder and bundle steps carry
   the canonical build environment in both execution
   modes, as do the rpm-closure install steps in the
-  OBS closure shape,
+  OBS closure shape, under the canonical umask,
   so closure install scriptlets see the declared epoch
   instead of ambient values. AppStream composition is
   not pinned to the epoch, so a manifest that does not
@@ -437,9 +437,10 @@ stay executor-owned.
   such as `LC_ALL=en_US.utf8`, timezone, and hash seeds
   are flatpak-builder's, not the canonical profile's.
 
-- preinstallimage: the closure install steps and the
-  records, tar, info, and compression steps carry the
-  canonical build environment, tar member mtimes clamp
+- preinstallimage: the closure install steps (under the
+  canonical umask) and the records, tar, info, and
+  compression steps carry the canonical build
+  environment, tar member mtimes clamp
   to the declared epoch (older intentional mtimes
   preserved) with numeric owners, compression pins to
   one zstd thread instead of the stock `-T0` core
@@ -452,28 +453,32 @@ stay executor-owned.
   namespaces not archived. A root without GNU tar
   refuses under a declared epoch instead of falling
   back to a spelling whose pax headers and member order
-  carry ambient values.
+  carry ambient values. The bound is a member carrying
+  more than one archived extended attribute: GNU tar
+  archives them in the root filesystem's listxattr
+  order and spells no sort for them. No claim covers
+  that ordering (#417).
 
 - productcompose: a declared `source_date_epoch` arms
   the profile instead of refusing at the request-field
-  check: the product-composer step, the milestone
-  writer step, and the closure install transactions
-  carry the canonical build environment, the composer
-  step runs under the canonical umask, and the
-  writer-owned milestone stamps pin mode 0644 and the
-  epoch mtime, removing any pre-existing stamp first.
-  Bounds not pinned: the tree, iso, and report bytes
-  stay product-composer's own, so a composer-internal
+  check: the closure install steps and the
+  product-composer step (both under the canonical
+  umask) and the milestone writer step carry the
+  canonical build environment, and the writer-owned
+  milestone stamps pin mode 0644 and the epoch mtime,
+  removing any pre-existing stamp first. Bounds not
+  pinned: the tree, iso, and report bytes stay
+  product-composer's own, so a composer-internal
   timestamp or ordering the environment and umask do
   not reach varies until that shape is modelled. No
   claim covers those shapes.
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on the offline archive types (`docker`, `oci`, `wsl`,
-  `appx`, `tbz`): the kiwi-ng step runs under the
-  canonical umask and it, every writer step beside it
-  (container postprocess, package summaries, SBOM
-  generation), and the closure install transactions
+  `appx`, `tbz`): the kiwi-ng step and the closure
+  install transactions run under the canonical umask,
+  and they and every writer step beside them (container
+  postprocess, package summaries, SBOM generation)
   carry the canonical build environment, and the
   containerinfo/SBOM buildtime stamps are the judged
   epoch instead of wall time or a differing metadata
@@ -493,13 +498,15 @@ stay executor-owned.
   `scm` flag on a mount-populated type passes judged
   and unstamped as stock does, as does a
   `source_date_epoch` flag naming the declared epoch
-  there. Bounds not pinned: the archive bytes stay
-  kiwi-ng's own, so a kiwi-internal timestamp or
-  ordering the environment and umask do not reach
-  varies until that shape is modelled. An explicit
-  zero flag pin stamps `SOURCE_DATE_EPOCH=0` alone on
-  the closure install steps, as on the build steps. No
-  claim covers the kiwi-internal shapes.
+  there. The closure install steps carry the canonical
+  build environment under the canonical umask and the
+  judged epoch, declared or flag-only alike; an
+  explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
+  alone there, as on the build steps. Bounds not
+  pinned: the archive bytes stay kiwi-ng's own, so a
+  kiwi-internal timestamp or ordering the environment
+  and umask do not reach varies until that shape is
+  modelled. No claim covers the kiwi-internal shapes.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under

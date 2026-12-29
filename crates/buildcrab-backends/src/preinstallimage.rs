@@ -80,9 +80,15 @@
 //! host-label attribute namespaces are not archived): a
 //! root without GNU tar refuses instead of falling back
 //! to a spelling whose pax headers and member order carry
-//! ambient values. An epoch-less plan is the stock shape
-//! exactly; no epoch is invented and no tuple gains a
-//! claim.
+//! ambient values. The closure install steps also run
+//! under the canonical umask, so scriptlet-created modes
+//! follow the profile. The bound is a member carrying
+//! more than one archived extended attribute: GNU tar
+//! archives them in the root filesystem's listxattr
+//! order and spells no sort for them, so no claim covers
+//! that ordering (#417). An epoch-less plan is the stock
+//! shape exactly; no epoch is invented and no tuple
+//! gains a claim.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -860,10 +866,12 @@ impl RecipeBackend for PreinstallImageBackend {
         // carrying whitespace or a glob character would tar
         // the wrong paths silently; the modelled step
         // refuses it instead, a deliberate fail-closed
-        // divergence. The tar tool is
+        // divergence. Epoch-less, the tar tool is
         // `bsdtar --format pax --chroot` when the root
         // carries it, else `tar`; stock chooses by host
         // presence, the modelled step by root presence.
+        // Under a declared epoch the spelling is GNU tar
+        // only and a root without it refuses (module doc).
         let layout = request.root_layout();
         let mut excludes: Vec<String> = Vec::new();
         for dir in [
@@ -2054,9 +2062,10 @@ mod tests {
         // mtimes, timezone, and locale, tar to identical
         // bytes under the profile (older intentional
         // mtimes preserved by the clamp), payload
-        // extended attributes included where the host
-        // filesystem carries them. Hosts without GNU tar
-        // skip the equality leg and cover the refusal
+        // extended attributes, file capabilities, and
+        // POSIX ACLs included where the host filesystem
+        // and privileges carry them. Hosts without GNU
+        // tar skip the equality leg and cover the refusal
         // below instead.
         let gnu_tar = std::process::Command::new("tar")
             .arg("--version")
@@ -2089,6 +2098,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         let mut archives = Vec::new();
+        let mut attribute_legs = Vec::new();
         for (side, order, newer, tz) in [
             (
                 "a",
@@ -2110,10 +2120,12 @@ mod tests {
                 std::fs::write(root.join("usr/bin").join(name), name).unwrap();
             }
             std::fs::write(root.join("etcfile"), "etc").unwrap();
-            // Payload extended attributes archive under the
-            // profile; a host filesystem without user
-            // attributes skips this leg on both sides alike.
-            set_user_xattr(&root.join("usr/bin/alpha"), "user.payload", b"declared");
+            // Payload attributes archive under the profile;
+            // a host filesystem or privilege set without
+            // them skips that leg on both sides alike, and
+            // the legs that landed are asserted present in
+            // the archive below, never assumed.
+            attribute_legs.push(set_payload_attributes(&root.join("usr/bin/alpha")));
             let touch = |when: &str, path: &std::path::Path| {
                 let status = std::process::Command::new("touch")
                     .args(["-d", &format!("@{when}"), path.to_str().unwrap()])
@@ -2150,34 +2162,66 @@ mod tests {
             archives.push(std::fs::read(root.join("OTHER/preinstallimage.tar")).unwrap());
         }
         assert_eq!(archives[0], archives[1], "perturbed rerun tar bytes differ");
-        if archives[0]
-            .windows(b"user.payload".len())
-            .any(|window| window == b"user.payload")
-        {
-            assert!(
-                archives[0]
-                    .windows(b"declared".len())
-                    .any(|window| window == b"declared"),
-                "payload extended attribute value archives"
-            );
+        assert_eq!(
+            attribute_legs[0], attribute_legs[1],
+            "attribute legs differ between perturbed sides"
+        );
+        let carries = |needle: &[u8]| {
+            archives[0]
+                .windows(needle.len())
+                .any(|window| window == needle)
+        };
+        if attribute_legs[0].contains("user") {
+            assert!(carries(b"user.payload"), "user attribute name archives");
+            assert!(carries(b"declared"), "user attribute value archives");
+        }
+        if attribute_legs[0].contains("cap") {
+            assert!(carries(b"security.capability"), "file capability archives");
+        }
+        if attribute_legs[0].contains("acl") {
+            assert!(carries(b"SCHILY.acl.access"), "POSIX ACL archives");
+            assert!(carries(b"user:12345"), "named ACL user archives numeric");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
-    fn set_user_xattr(path: &std::path::Path, name: &str, value: &[u8]) {
+    fn set_payload_attributes(path: &std::path::Path) -> String {
         // Best effort through python3: a host without
-        // python3 or user extended attributes skips the
-        // attribute leg on both perturbed sides alike.
-        let _ = std::process::Command::new("python3")
-            .args([
-                "-c",
-                "import os,sys; os.setxattr(sys.argv[1], sys.argv[2], sys.argv[3].encode())",
-                path.to_str().unwrap_or_default(),
-                name,
-                std::str::from_utf8(value).unwrap_or_default(),
-            ])
-            .output();
+        // python3, the filesystem support, or the
+        // privilege for a leg skips it on both perturbed
+        // sides alike. The returned leg names state what
+        // actually landed, so the archive assertions
+        // cover exactly those legs.
+        let script = "import os, struct, sys
+path = sys.argv[1]
+legs = []
+try:
+    os.setxattr(path, 'user.payload', b'declared')
+    legs.append('user')
+except Exception:
+    pass
+try:
+    os.setxattr(path, 'security.capability',
+                struct.pack('<IIIII', 0x02000001, 1 << 13, 0, 0, 0))
+    legs.append('cap')
+except Exception:
+    pass
+try:
+    entries = [(1, 7, 0xffffffff), (2, 4, 12345), (4, 5, 0xffffffff),
+               (8, 6, 54321), (16, 4, 0xffffffff), (32, 5, 0xffffffff)]
+    os.setxattr(path, 'system.posix_acl_access',
+                struct.pack('<I', 2) + b''.join(
+                    struct.pack('<HHI', *entry) for entry in entries))
+    legs.append('acl')
+except Exception:
+    pass
+print(' '.join(legs))";
+        std::process::Command::new("python3")
+            .args(["-c", script, path.to_str().unwrap_or_default()])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default()
     }
 
     #[cfg(unix)]

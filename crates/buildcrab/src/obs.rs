@@ -6450,8 +6450,10 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
 /// naming the variable. For kiwi a malformed or
 /// implausible epoch is left unstamped and the backend
 /// refuses for the missing epoch the flag names,
-/// whatever the image type: the declared epoch arms
-/// the reproducible profile on every kiwi type.
+/// whatever the image type. A plausible epoch beside a
+/// mount-populated kiwi type is the stock flag no-op:
+/// the backend leaves it unstamped there, where a typed
+/// epoch alone refuses by name.
 fn container_env_epoch(backend: &str, epoch: &str) -> Result<Option<u64>, String> {
     let judged = (!epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()))
         .then(|| epoch.parse::<u64>().ok())

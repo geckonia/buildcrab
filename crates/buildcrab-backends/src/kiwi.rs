@@ -64,12 +64,18 @@
 //! from the saved container archive in the container
 //! postprocess below, as stock does. A declared
 //! `source_date_epoch` arms the reproducible profile on
-//! every type: the closure install steps, the kiwi-ng
-//! step, and every writer step beside it carry the
-//! canonical build environment (epoch, timezone,
-//! locale, hostname, hash seeds), and
-//! the containerinfo/SBOM buildtime stamps are the
-//! judged epoch. A judged `container-timestamp`
+//! the offline archive types (`docker`, `oci`, `wsl`,
+//! `appx`, `tbz`): the kiwi-ng step runs under the
+//! canonical umask and it, every writer step beside it,
+//! and the closure install transactions carry the
+//! canonical build environment (epoch, timezone, locale,
+//! hostname, hash seeds), and the containerinfo/SBOM
+//! buildtime stamps are the judged epoch. A declared
+//! epoch beside a mount-populated filesystem or disk
+//! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
+//! or an unmodelled type) refuses by name: an epoch alone
+//! does not make a mounted filesystem image bit-identical,
+//! and no claim covers that shape. A judged `container-timestamp`
 //! buildflag (numeric epoch, `source_date_epoch`
 //! through the typed request field, or `scm` through
 //! the sources `_scmsync.obsinfo` mtime) stamps the
@@ -81,8 +87,12 @@
 //! naming a different epoch than the declared one
 //! refuses instead of picking a winner, and a
 //! non-container type passes a numeric/`scm` flag
-//! unstamped as stock does. Hash-exactness stays
-//! not claimed (#303). Product type, repository and
+//! unstamped as stock does; the `source_date_epoch`
+//! flag beside a mount-populated type is the same stock
+//! no-op, unstamped and unrefused, where a typed epoch
+//! alone there refuses. Hash-exactness stays
+//! not claimed; the perturbed-rerun gate is the
+//! evidence bound. Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
 //! included description is not a declared input),
@@ -957,7 +967,7 @@ fn containerinfo_parts(
                 .into(),
         ));
     }
-    let buildtime = match buildtime_stamp(request, container_type(recipe))? {
+    let buildtime = match buildtime_stamp(request, recipe)? {
         Some(buildtime) => buildtime,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1145,7 +1155,7 @@ fn container_postprocess_step(
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
-            buildtime_stamp(request, container_type(recipe))?
+            buildtime_stamp(request, recipe)?
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1271,6 +1281,7 @@ fn judge_sbom(
 /// and the stamp arguments, never interpolated.
 fn sbom_step(
     request: &BuildRequest,
+    recipe: &KiwiRecipe,
     image_root: &std::path::Path,
     outputs: &[(String, std::path::PathBuf)],
 ) -> Result<Step, BackendError> {
@@ -1306,7 +1317,7 @@ fn sbom_step(
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
-            buildtime_stamp(request, false)?
+            buildtime_stamp(request, recipe)?
                 .map(|buildtime| buildtime.to_string())
                 .unwrap_or_default(),
         ),
@@ -1412,23 +1423,41 @@ fn declaration(
 
 /// The epoch the plan stamps, judged whole at every
 /// boundary. A declared `source_date_epoch` arms the
-/// reproducible profile and stamps itself on every
-/// type, whether or not the `container-timestamp` flag
-/// travels; a `source_date_epoch` flag names that same
-/// declared epoch and refuses without one instead of
-/// stock warn-and-continue. A numeric or `scm` flag is
-/// the stock container stamp: on a container type it
-/// stamps, agreeing with a declared epoch or refusing
-/// beside a different one instead of picking a winner
-/// between present inputs; on a non-container type it
-/// is the stock no-op the scheduler project flag
-/// carries, judged and unstamped, so a declared epoch
-/// there arms the profile alone. Without a declared
-/// epoch or a consumed flag, nothing stamps and no
-/// profile is invented.
-fn kiwi_epoch(request: &BuildRequest, container: bool) -> Result<Option<u64>, BackendError> {
+/// reproducible profile on the offline archive types,
+/// whether or not the `container-timestamp` flag
+/// travels; beside a mount-populated filesystem or disk
+/// type it refuses by name instead of stamping an epoch
+/// that cannot make the mounted image bit-identical. A
+/// `source_date_epoch` flag names that same declared
+/// epoch and refuses without one instead of stock
+/// warn-and-continue; beside a mount-populated
+/// non-container type the flag is the stock no-op the
+/// scheduler project flag carries, judged and unstamped.
+/// A numeric or `scm` flag is the stock container stamp:
+/// on a container type it stamps, agreeing with a
+/// declared epoch or refusing beside a different one
+/// instead of picking a winner between present inputs;
+/// on a non-container type it is the same stock no-op,
+/// judged and unstamped. Without a declared epoch or a
+/// consumed flag, nothing stamps and no profile is
+/// invented.
+fn kiwi_epoch(request: &BuildRequest, recipe: &KiwiRecipe) -> Result<Option<u64>, BackendError> {
+    let container = container_type(recipe);
     let flag = container_timestamp_flag(request, BuildflagPolicy::kiwi())?;
     let declared = request.source_date_epoch();
+    if declared.is_some() && !offline_archive_type(recipe) {
+        if flag == Some(ContainerTimestamp::SourceDateEpoch) && !container {
+            return Ok(None);
+        }
+        return Err(unsupported(format!(
+            "kiwi image type {} is mount-populated; a declared \
+             source_date_epoch arms the reproducible profile only on \
+             the offline archive types (docker, oci, wsl, appx, tbz); \
+             refusing instead of stamping an epoch that cannot make \
+             the mounted filesystem image bit-identical",
+            recipe.image_type
+        )));
+    }
     let flagged = match flag {
         None => None,
         Some(ContainerTimestamp::SourceDateEpoch) => Some(declared.ok_or_else(|| {
@@ -1487,8 +1516,11 @@ fn reproducible_step_env(
 /// metadata stamp, else empty for the SBOM writer and
 /// wall time for the containerinfo document stock
 /// stamps at build time.
-fn buildtime_stamp(request: &BuildRequest, container: bool) -> Result<Option<u64>, BackendError> {
-    Ok(kiwi_epoch(request, container)?.or_else(|| request.metadata().buildtime()))
+fn buildtime_stamp(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+) -> Result<Option<u64>, BackendError> {
+    Ok(kiwi_epoch(request, recipe)?.or_else(|| request.metadata().buildtime()))
 }
 
 /// Whether the chosen type is a container build the
@@ -1497,6 +1529,21 @@ fn buildtime_stamp(request: &BuildRequest, container: bool) -> Result<Option<u64
 /// other archive name.
 fn container_type(recipe: &KiwiRecipe) -> bool {
     matches!(recipe.image_type.as_str(), "docker" | "oci")
+}
+
+/// Whether the chosen type packs the root tree into an
+/// archive offline (`docker`/`oci` container tarballs,
+/// `wsl`/`appx` container archives, the `tbz` root
+/// archive): the claimable reproducible shape. Every
+/// other type creates a filesystem or disk image
+/// (`oem`, `iso`, `kis`, `pxe`, the filesystem types)
+/// through a mounted image, or is unmodelled; a declared
+/// epoch refuses there instead of claiming the shape.
+fn offline_archive_type(recipe: &KiwiRecipe) -> bool {
+    matches!(
+        recipe.image_type.as_str(),
+        "docker" | "oci" | "wsl" | "appx" | "tbz"
+    )
 }
 
 impl RecipeBackend for KiwiBackend {
@@ -1548,7 +1595,7 @@ impl RecipeBackend for KiwiBackend {
         match read_recipe(request) {
             Ok(text) => {
                 let recipe = parse_kiwi(&text, request.arch())?;
-                kiwi_epoch(request, container_type(&recipe))?;
+                kiwi_epoch(request, &recipe)?;
                 summaries_for(request, &recipe)?;
                 judge_sbom(request, &recipe, &formats)?;
                 judge_container_postprocess(request, &recipe)?;
@@ -1571,8 +1618,10 @@ impl RecipeBackend for KiwiBackend {
                 // refuses here regardless of the recipe.
                 package_summaries_enabled(request, "kiwi")?;
                 // A declared epoch arms the profile on
-                // every type, so it consumes whatever the
-                // unreadable recipe chooses; a
+                // the offline archive types and refuses
+                // beside a mount-populated type; the type
+                // is unknown here, so that judgement waits
+                // for declare/plan. A
                 // `source_date_epoch` flag with no declared
                 // epoch names a missing input and refuses
                 // here, type unknown or not.
@@ -1603,7 +1652,7 @@ impl RecipeBackend for KiwiBackend {
         let formats = kiwi_sbom_formats(request)?;
         recipe_inside_sources(request)?;
         let recipe = parse_kiwi(&read_recipe(request)?, request.arch())?;
-        kiwi_epoch(request, container_type(&recipe))?;
+        kiwi_epoch(request, &recipe)?;
         judge_sbom(request, &recipe, &formats)?;
         judge_container_postprocess(request, &recipe)?;
         declaration(request, &recipe, summaries_for(request, &recipe)?, &formats)
@@ -1681,13 +1730,30 @@ impl RecipeBackend for KiwiBackend {
         // The judged epoch and the canonical build
         // environment beside it, on the closure install
         // steps, kiwi-ng, and every writer step: a
-        // declared epoch arms the profile on every type,
-        // a consumed container-timestamp flag stamps the
-        // same environment with no declared epoch beside
-        // it, and no epoch stamps nothing.
-        let epoch = kiwi_epoch(request, container_type(&recipe))?;
+        // declared epoch arms the profile on the offline
+        // archive types, a consumed container-timestamp
+        // flag stamps the same environment, and no epoch
+        // stamps nothing. Under the profile the kiwi-ng
+        // step also runs under the canonical umask, so
+        // archive member modes follow the profile instead
+        // of the ambient umask; the epoch-less and
+        // explicit-zero shapes keep the stock invocation
+        // exactly.
+        let epoch = kiwi_epoch(request, &recipe)?;
         let profile_env = reproducible_step_env(epoch)?;
-        let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
+        let command = if profile_env.contains_key("TZ") {
+            let mut wrapped = vec![
+                StepText::literal("-c"),
+                StepText::literal("umask 0022; exec \"$@\""),
+                StepText::literal("kiwi-ng"),
+                StepText::literal("kiwi-ng"),
+            ];
+            wrapped.extend(args);
+            BuildCommand::new_typed("sh", wrapped)?
+        } else {
+            BuildCommand::new_typed("kiwi-ng", args)?
+        };
+        let step = Step::build("kiwi-ng", command)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(profile_env.clone());
         let summaries = summaries_for(request, &recipe)?;
@@ -1752,7 +1818,9 @@ impl RecipeBackend for KiwiBackend {
                 specs.push(other_artifact_spec(request, "sbom", &name)?);
                 outputs.push((format.clone(), other.join(name)));
             }
-            steps.push(sbom_step(request, &image_root, &outputs)?.with_env(profile_env));
+            steps.push(
+                sbom_step(request, &recipe, &image_root, &outputs)?.with_env(profile_env.clone()),
+            );
         }
         specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/**")?);
         let plan = BuildPlan::new(
@@ -1955,22 +2023,33 @@ mod tests {
         let (_dir, request) = request_with(RECIPE);
         let request = with_buildflags(request, &["container-timestamp:banana"]);
         assert!(KiwiBackend::new().validate_init(&request).is_err());
-        // A non-container type with the flag and the
-        // typed epoch arms the profile on the declared
-        // epoch, as a typed epoch with no flag does: the
-        // declared epoch is consumed on every type
-        // instead of refusing or dropping.
+        // A mount-populated type with the flag and the
+        // typed epoch is the stock no-op: the scheduler
+        // project flag stamps only container types, so
+        // the build plans unstamped and unrefused. A
+        // typed epoch alone there is a reproducible
+        // request the mounted shape cannot honour and
+        // refuses by name at every boundary.
         let (_dir, request) = request_with(RECIPE);
         let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert!(KiwiBackend::new().validate_init(&request).is_ok());
         assert!(KiwiBackend::new().declare(&request).is_ok());
-        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+        assert_eq!(plan_epoch(&request), None);
         let (_dir, request) = request_with(RECIPE);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
-        assert!(KiwiBackend::new().declare(&request).is_ok());
-        assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
+        for error in [
+            KiwiBackend::new().validate_init(&request).unwrap_err(),
+            KiwiBackend::new().declare(&request).unwrap_err(),
+            KiwiBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(error.contains("oem"), "{error}");
+            assert!(error.contains("mount-populated"), "{error}");
+        }
     }
 
     #[test]
@@ -1978,9 +2057,9 @@ mod tests {
         // The canonical build environment travels beside
         // SOURCE_DATE_EPOCH on the closure install steps,
         // the kiwi-ng step, and every writer step, for a
-        // declared epoch on any type and for a
-        // container-timestamp flag epoch alike; no epoch,
-        // no invented profile.
+        // declared epoch on an offline archive type and
+        // for a container-timestamp flag epoch alike; no
+        // epoch, no invented profile.
         let canonical = [
             ("SOURCE_DATE_EPOCH", "1767225600"),
             ("TZ", "UTC"),
@@ -2034,9 +2113,9 @@ mod tests {
             }
             plan
         };
-        // Declared epoch, non-container type, SBOM writer
-        // step beside kiwi-ng.
-        let (_dir, request) = request_with(RECIPE);
+        // Declared epoch, offline archive non-container
+        // type, SBOM writer step beside kiwi-ng.
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
         let request = flagged(&request, &["sbom:spdx"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
@@ -2182,14 +2261,14 @@ mod tests {
         // A flag naming a different epoch than the
         // declared one refuses on a container type
         // instead of picking a winner; the same flag on
-        // a non-container type is the stock no-op and
+        // an offline archive type is the stock no-op and
         // the declared epoch arms the profile.
         let (_dir, request) = request_with(&docker);
         let request = with_buildflags(request, &["container-timestamp:1700000000"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert!(KiwiBackend::new().declare(&request).is_err());
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
         let request = with_buildflags(request, &["container-timestamp:1700000000"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
@@ -2200,6 +2279,63 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert!(plan.build_steps()[0].env.is_empty());
+    }
+
+    #[test]
+    fn declared_epoch_refuses_mount_populated_types_and_pins_umask() {
+        // Mount-populated filesystem/disk types and an
+        // unmodelled type refuse a declared epoch by
+        // name; the epoch-less shape still plans, as
+        // stock.
+        for image_type in ["oem", "iso", "kis", "pxe", "ext4", "squashfs", "banana"] {
+            let text = RECIPE.replace("oem", image_type);
+            let (_dir, request) = request_with(&text);
+            assert!(
+                KiwiBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_ok(),
+                "{image_type} epoch-less plans"
+            );
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            let error = KiwiBackend::new()
+                .declare(&request)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(image_type), "{image_type}: {error}");
+            assert!(error.contains("mount-populated"), "{image_type}: {error}");
+            assert!(error.contains("offline archive"), "{image_type}: {error}");
+        }
+        // Offline archive types arm the profile: the
+        // canonical environment stamps and the kiwi-ng
+        // step runs under the canonical umask. The
+        // epoch-less invocation is the stock shape.
+        for image_type in ["docker", "oci", "wsl", "appx", "tbz"] {
+            let text = RECIPE.replace("oem", image_type);
+            let (_dir, request) = request_with(&text);
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert_eq!(plan.build_steps()[0].command.program(), "kiwi-ng");
+            let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let step = &plan.build_steps()[0];
+            assert_eq!(step.command.program(), "sh", "{image_type}");
+            let args: Vec<String> = step
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            assert_eq!(args[1], "umask 0022; exec \"$@\"", "{image_type}");
+            assert_eq!(args[3], "kiwi-ng", "{image_type}");
+            assert_eq!(
+                step.env.get("TZ").map(|value| value.resolve("")).as_deref(),
+                Some("UTC"),
+                "{image_type}"
+            );
+        }
     }
 
     #[test]

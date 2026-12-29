@@ -58,8 +58,10 @@ def tar_bytes(members, mode="w:xz",
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode=mode,
                           format=fmt) as tar:
-        for name, data, typ, link, dev, member_mode in members:
+        for (name, data, typ, link, dev, member_mode,
+             uid, gid) in members:
             info = tarfile.TarInfo(name)
+            info.uid, info.gid = uid, gid
             info.mode = (
                 member_mode if member_mode is not None
                 else 0o755 if typ == tarfile.DIRTYPE else 0o644
@@ -77,8 +79,8 @@ def tar_bytes(members, mode="w:xz",
 
 
 def member(name, data=b"", typ=tarfile.REGTYPE, link="", dev=None,
-           mode=None):
-    return (name, data, typ, link, dev, mode)
+           mode=None, uid=0, gid=0):
+    return (name, data, typ, link, dev, mode, uid, gid)
 
 
 def ar(members):
@@ -205,6 +207,23 @@ try:
     assert rows == [
         "/usr/share/buildcrab-hello/hello.txt f 3 0644 0 0 "
         + hashlib.sha256(b"hi\n").hexdigest()
+    ], rows
+    # Tar member ownership reaches the row exact: a
+    # build-user-owned payload file is not root-owned
+    # evidence, in file, directory, and symlink rows.
+    _meta, rows = extract_bytes("owner.deb", deb(data=[
+        member("./usr", b"", tarfile.DIRTYPE, uid=399, gid=100),
+        member("./usr/share/buildcrab-hello/hello.txt", b"hi\n",
+               uid=399, gid=100),
+        member("./usr/share/buildcrab-hello/link", b"",
+               tarfile.SYMTYPE, "hello.txt", uid=1000, gid=1000),
+    ]))
+    assert rows == [
+        "/usr d 0 0755 399 100 -",
+        "/usr/share/buildcrab-hello/hello.txt f 3 0644 399 100 "
+        + hashlib.sha256(b"hi\n").hexdigest(),
+        "/usr/share/buildcrab-hello/link l 0 0644 1000 1000 "
+        "- hello.txt",
     ], rows
 
     # A second control archive is a duplicate ar member,
@@ -1442,16 +1461,17 @@ try:
     dirmeta = "b" * 64
     listing = (
         f"d00755 0 0      0 {checksum} {dirmeta} /\n"
-        f"d00755 0 0 0 {checksum} {dirmeta}   /files\n"
+        f"d00755 399 100 0 {checksum} {dirmeta}   /files\n"
         f"-00644 0 0 3 {checksum} /files/hello world.txt\n"
-        f"l00777 0 0 15 {checksum} /files/link -> hello world.txt\n"
+        f"l00777 1000 1000 15 {checksum} "
+        "/files/link -> hello world.txt\n"
     )
     rows = extract_mod.flatpak_rows(listing)
     assert rows == [
         "/ d 0 0755 0 0 -",
-        "/files d 0 0755 0 0 -",
+        "/files d 0 0755 399 100 -",
         f"/files/hello%20world.txt f 3 0644 0 0 {checksum}",
-        "/files/link l 0 0777 0 0 - hello%20world.txt",
+        "/files/link l 0 0777 1000 1000 - hello%20world.txt",
     ], rows
     # Ownership reaches the row exact: a build-user-owned
     # ostree entry is not root-owned evidence.
@@ -1613,7 +1633,7 @@ try:
     stub_listing = (
         f"d00755 0 0 0 {checksum} {dirmeta} /\n"
         f"-00644 0 0 9 {checksum} /metadata\n"
-        f"-00755 0 0 55 {checksum} /files/manifest.json\n"
+        f"-00755 399 100 55 {checksum} /files/manifest.json\n"
         f"-00640 0 0 3 {checksum} /files/other.txt\n"
     )
     cat_calls = []
@@ -1630,7 +1650,7 @@ try:
         if argv[2] == "ls" and "-X" in argv:
             xattrs_calls.append(argv[-1])
             return (
-                f"-00755 0 0 55 {checksum} {{ @a(ayay) [] }} "
+                f"-00755 399 100 55 {checksum} {{ @a(ayay) [] }} "
                 "/files/manifest.json\n").encode()
         if argv[2] == "ls":
             return stub_listing.encode()
@@ -1653,9 +1673,12 @@ try:
         extract_mod.shutil.which = real_which
     canon_size, canon_digest = extract_mod.normalized_flatpak_manifest(
         stub_manifest, app_id, "@a(ayay) []")
+    # The normalized manifest row keeps the ostree row's
+    # ownership exact, like its mode.
     assert rows == [
         "/ d 0 0755 0 0 -",
-        f"/files/manifest.json f {canon_size} 0755 0 0 {canon_digest}",
+        f"/files/manifest.json f {canon_size} 0755 399 100 "
+        f"{canon_digest}",
         f"/files/other.txt f 3 0640 0 0 {checksum}",
         f"/metadata f 9 0644 0 0 {checksum}",
     ], rows
@@ -1676,7 +1699,7 @@ try:
         extract_mod.shutil.which = real_which
     assert rows == [
         "/ d 0 0755 0 0 -",
-        f"/files/manifest.json f 55 0755 0 0 {checksum}",
+        f"/files/manifest.json f 55 0755 399 100 {checksum}",
         f"/files/other.txt f 3 0640 0 0 {checksum}",
         f"/metadata f 9 0644 0 0 {checksum}",
     ], rows
@@ -2106,7 +2129,8 @@ try:
     else:
         raise AssertionError("fast watch expansion accepted")
     # Dropped .MTREE rows/fields and .BUILDINFO keys are
-    # shape-validated before dropping.
+    # shape-validated before dropping; kept uid/gid are
+    # shape-validated like every other kept field.
     good_mtree = (
         b"#mtree\n/set uid=0 gid=0 uname=root gname=root\n"
         b"/unset uid gid uname gname\n"
@@ -2120,6 +2144,39 @@ try:
     extract_mod.normalized_mtree_digest(
         good_mtree.replace(b"/unset uid gid uname gname",
                            b"/unset all"), "t")
+    # .MTREE uid/gid compare exact, on /set defaults and
+    # payload rows alike: the mtree can disagree with the
+    # tar payload ownership, so dropping it would waive
+    # that divergence. uname/gname are name resolution
+    # and waive.
+    mtree_digest = extract_mod.normalized_mtree_digest(
+        good_mtree, "t")
+    for variant in (
+            good_mtree.replace(b"/set uid=0", b"/set uid=399"),
+            good_mtree.replace(b"/set uid=0 gid=0",
+                               b"/set uid=0 gid=100"),
+            good_mtree.replace(
+                b"./usr/a type=file",
+                b"./usr/a type=file uid=399 gid=100"),
+    ):
+        assert extract_mod.normalized_mtree_digest(
+            variant, "t") != mtree_digest, variant
+    assert extract_mod.normalized_mtree_digest(
+        good_mtree.replace(
+            b"./usr/a type=file",
+            b"./usr/a type=file uid=0 gid=0"), "t") !=         extract_mod.normalized_mtree_digest(
+            good_mtree.replace(
+                b"./usr/a type=file",
+                b"./usr/a type=file uid=399 gid=100"), "t")
+    assert extract_mod.normalized_mtree_digest(
+        good_mtree.replace(b"uname=root gname=root",
+                           b"uname=abuild gname=users"),
+        "t") == mtree_digest
+    assert extract_mod.normalized_mtree_digest(
+        good_mtree.replace(
+            b"./usr/a type=file",
+            b"./usr/a type=file uname=abuild gname=users"),
+        "t") == mtree_digest
     for bad in (
             good_mtree.replace(b"time=1.5", b"time=garbage"),
             good_mtree + b"./.PKGINFO GARBAGE TOKENS\n",

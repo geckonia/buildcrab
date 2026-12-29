@@ -16,8 +16,9 @@ dualrun-compare.py applies to the snapshot layout:
     .pkg.tar.gz      present and a mode/digest line per
                      .MTREE/.BUILDINFO member over its
                      normalized content (mtree mtimes
-                     dropped, uid/gid in payload rows,
-                     the .PKGINFO/.BUILDINFO rows whose
+                     and uname/gname dropped, uid/gid
+                     compared exact, the
+                     .PKGINFO/.BUILDINFO rows whose
                      digests carry build-specific
                      lines dropped; buildinfo build date,
                      directories, packager, and installed
@@ -842,13 +843,16 @@ def normalized_mtree_digest(content, context):
     """Digest of .MTREE with build-specific fields dropped.
 
     makepkg gzips the mtree; plain text is the same shape
-    uncompressed. Mtimes name the build clock, uid/gid
-    compare exact in the payload rows (uname/gname are
-    name resolution), and the .PKGINFO/.BUILDINFO rows
-    digest files carrying
+    uncompressed. Mtimes name the build clock and
+    uname/gname are name resolution, and the
+    .PKGINFO/.BUILDINFO rows digest files carrying
     build-specific lines, so those fields and rows drop.
-    Every other row -- path, type, mode, size, sha256,
-    link target -- is checksum evidence and compares.
+    uid/gid compare exact here as in the payload rows:
+    the mtree is installed-database evidence and can
+    disagree with the tar payload ownership, so dropping
+    it would waive that divergence. Every other row --
+    path, type, mode, size, sha256, link target -- is
+    checksum evidence and compares.
     Garbage, an empty member, or a row shape this does
     not model refuses instead of waiving by mode alone.
     """
@@ -888,10 +892,10 @@ def normalized_mtree_digest(content, context):
         if tokens[0] == "/unset":
             # /unset names keywords bare (/unset uid gid,
             # /unset all); key=value there is not the
-            # directive. The waived ownership names carry
-            # no build value, so the line compares as
-            # written; an unmodelled or repeated name
-            # refuses like any other unmodelled row.
+            # directive. The names carry no value, so the
+            # line compares as written; an unmodelled or
+            # repeated name refuses like any other
+            # unmodelled row.
             names = tokens[1:]
             if not names or len(set(names)) != len(names) \
                     or any(name not in shapes and name != "all"
@@ -921,9 +925,12 @@ def normalized_mtree_digest(content, context):
                     f"{line!r}"
                 )
         if tokens[0] in ("/set", "/unset"):
+            # /set defaults are evidence like the rows
+            # they default: uid/gid compare, uname/gname
+            # are name resolution.
             kept = [token for token in tokens
                     if not token.startswith(
-                        ("uid=", "gid=", "uname=", "gname="))]
+                        ("uname=", "gname="))]
             lines.append(" ".join(kept))
             continue
         if not tokens[0].startswith("./"):
@@ -943,8 +950,7 @@ def normalized_mtree_digest(content, context):
         payload_rows.add(tokens[0])
         kept = [token for token in tokens
                 if not token.startswith(
-                    ("time=", "uid=", "gid=", "uname=",
-                     "gname="))]
+                    ("time=", "uname=", "gname="))]
         rows += 1
         lines.append(" ".join(kept))
     if not lines or lines[0] != "#mtree" or not rows:

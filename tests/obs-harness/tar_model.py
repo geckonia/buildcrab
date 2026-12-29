@@ -66,15 +66,20 @@ _PAX_TIME = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 
 # Pax keywords the evidence carries or explicitly excludes.
 # path/linkpath/size are modelled (name, link target, size
-# reach the rows or the digest check); mtime/atime/ctime
-# name the build clock and uid/gid/uname/gname the build
-# user, the same exclusions payload rows make. Every other
-# keyword (comment, SCHILY.xattr.*, hdrcharset, a custom
-# keyword) is content the evidence does not carry, so it
-# refuses instead of comparing clean. A global header may
-# carry only the excluded-metadata subset: a modelled
-# field set globally would fold into every following
-# member instead of naming that member's own value.
+# reach the rows or the digest check) and uid/gid are
+# modelled too: tarfile folds them into the member and
+# the payload rows carry ownership exact. mtime/atime/
+# ctime name the build clock and uname/gname are name
+# resolution, the exclusions payload rows make. Every
+# other keyword (comment, SCHILY.xattr.*, hdrcharset, a
+# custom keyword) is content the evidence does not carry,
+# so it refuses instead of comparing clean. A global
+# header may carry only the defaulting subset
+# (mtime/atime/ctime/uid/gid/uname/gname): tarfile folds
+# those into every following member as defaults the rows
+# still judge, while a global path/linkpath/size would
+# rename or resize every member instead of naming that
+# member's own value.
 PAX_MEMBER_KEYWORDS = {
     "path", "linkpath", "size",
     "mtime", "atime", "ctime",

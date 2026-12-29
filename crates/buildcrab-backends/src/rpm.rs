@@ -2563,8 +2563,8 @@ impl RecipeBackend for RpmBackend {
             let source = substitute_recipe_tokens(&raw_source, request)?;
             validate_spec_reproducible_profile(&source, epoch)?;
         }
-        // The claimed entries' evidence covers the plain
-        // spec shape, plus the modulemd stamp on Factory
+        // The claimed entries cover the plain spec
+        // shape, plus the modulemd stamp on Factory
         // x86_64. Engine claim matching judges the tuple
         // only, so the modulemd stamp on the other entries
         // and baselibs generation everywhere are enforced
@@ -5253,8 +5253,8 @@ stray prose
 
     #[test]
     fn claimed_tuple_refuses_unclaimed_modulemd_and_baselibs_shapes() {
-        // The claimed entries' evidence covers the plain spec
-        // shape, plus the modulemd stamp on Factory x86_64:
+        // The claimed entries cover the plain spec shape,
+        // plus the modulemd stamp on Factory x86_64:
         // the stamp on the other claimed entries and baselibs
         // generation everywhere refuse at init naming the
         // shape, instead of executing as claimed. The same

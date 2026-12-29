@@ -742,13 +742,14 @@ unresolvable_dep() {
 # claiming a fixed arch narrows its allowed set here
 # (rpm leap x86_64, rpm, kiwi and preinstallimage
 # factory-aarch64 aarch64, rpm factory-i586 i586: the
-# baselibs leg, not claimed, #158). The kiwi factory-aarch64 leg is unclaimed
-# unclaimed like the kiwi tumbleweed leg, with its
+# baselibs leg, not claimed, #158). The kiwi
+# factory-aarch64 leg is unclaimed like the kiwi
+# tumbleweed leg, with its
 # own project, auxiliary project, and ports repository
 # identity; a foreign arch on the kiwi tumbleweed leg
 # still refuses in provision-fixture.sh. The
-# preinstallimage factory-aarch64 leg is unclaimed prep
-# evidence like its tumbleweed leg, with its own
+# preinstallimage factory-aarch64 leg is unclaimed
+# like its tumbleweed leg, with its own
 # project and ports repository identity; a foreign arch
 # on the tumbleweed leg still refuses in
 # provision-fixture.sh.

@@ -20,6 +20,9 @@ url = "2.5"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+# Descriptor-relative no-follow opens for the tar xattr
+# ordering traversal; unsafe_code is forbidden workspace-wide.
+rustix = { version = "1", features = ["fs"] }
 
 
 [dev-dependencies]

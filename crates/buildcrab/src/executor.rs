@@ -51,8 +51,8 @@
 //! directory, the workdir is that directory, and the
 //! identity drop still applies. A host step carrying a
 //! root-bound declaration (install phase, login shell,
-//! nested user namespace, sys-chroot) refuses instead
-//! of dropping one side.
+//! nested user namespace, sys-chroot, tar xattr
+//! ordering) refuses instead of dropping one side.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -66,6 +66,7 @@ use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
     BoundedStepOutput, ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome,
+    normalize_step_tar_xattrs,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -113,6 +114,34 @@ fn mounts_root_for_phase(phase: Option<InstallPhase>) -> bool {
         phase,
         Some(InstallPhase::Bulk | InstallPhase::Scriptlet | InstallPhase::Finalize)
     )
+}
+
+/// Whether the mounts a chrooted build step runs
+/// under (procfs on `/proc`, sysfs on `/sys`, the
+/// device-node binds) shadow a declared tar xattr
+/// archive: the step would write through the mount
+/// while the executor sorts the plain file below the
+/// root, a different file.
+#[cfg(unix)]
+fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> bool {
+    let path = archive.as_str();
+    path == "/proc"
+        || path.starts_with("/proc/")
+        || path == "/sys"
+        || path.starts_with("/sys/")
+        || DEV_NODES
+            .iter()
+            .any(|name| path.strip_prefix("/dev/") == Some(name))
+}
+
+/// Platforms without the chroot mount setup refuse
+/// chrooted steps on identity switching; the proc/sys
+/// shapes still refuse here so the declaration never
+/// sorts a path a mount would shadow.
+#[cfg(not(unix))]
+fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> bool {
+    let path = archive.as_str();
+    path == "/proc" || path.starts_with("/proc/") || path == "/sys" || path.starts_with("/sys/")
 }
 
 /// Hidden first argv token selecting the identity-drop helper
@@ -1440,6 +1469,28 @@ impl StepExecutor for RootExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A declared tar xattr archive under a mount the
+        // chrooted step runs with names a different file
+        // inside the chroot than the plain file below
+        // the root sorted afterwards; refuse before any
+        // preparation or the step itself runs instead of
+        // sorting the wrong file.
+        if self.chroot_build_steps.is_some()
+            && step.phase.is_none()
+            && !step.host
+            && step
+                .normalize_tar_xattrs
+                .as_ref()
+                .is_some_and(chroot_mount_shadows_archive)
+        {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares tar xattr ordering for {}, but a \
+                 chroot mount shadows the archive inside the root; refusing \
+                 instead of sorting a different file below the root",
+                step.id,
+                step.normalize_tar_xattrs.as_ref().unwrap()
+            )));
+        }
         self.replant_engine_marker();
         if self.chroot_build_steps.is_some() && step.phase.is_none() {
             self.prepare_build_ownership()?;
@@ -1471,12 +1522,16 @@ impl StepExecutor for RootExecutor {
         // declaration beside it refuses here as backstop
         // to plan validation, never dropped.
         if step.host
-            && (step.phase.is_some() || step.login_shell || step.nested_userns || step.sys_chroot)
+            && (step.phase.is_some()
+                || step.login_shell
+                || step.nested_userns
+                || step.sys_chroot
+                || step.normalize_tar_xattrs.is_some())
         {
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: host step {:?} declares a root-bound mechanism \
-                 (install phase, login shell, nested user namespace, or \
-                 sys-chroot), which has no host meaning; refusing",
+                 (install phase, login shell, nested user namespace, sys-chroot, \
+                 or tar xattr ordering), which has no host meaning; refusing",
                 step.id
             )));
         }
@@ -1837,12 +1892,19 @@ impl StepExecutor for RootExecutor {
         };
         #[cfg(not(unix))]
         let signal = None;
-        Ok(StepOutcome {
+        let outcome = StepOutcome {
             exit_code: status.code(),
             signal,
             output,
             timed_out,
-        })
+        };
+        // A declared tar xattr ordering runs in the
+        // executor after the step command succeeds:
+        // the archive below the root is a plain file
+        // here, and no tool inside the root rewrites
+        // it.
+        normalize_step_tar_xattrs(step, &outcome, &self.root)?;
+        Ok(outcome)
     }
 }
 
@@ -2571,6 +2633,61 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
         assert!(error.message.contains("host"), "{error}");
+    }
+
+    #[test]
+    fn declared_tar_xattr_ordering_runs_after_a_successful_step() {
+        // The executor orders the declared archive
+        // below the root after the command succeeds: a
+        // malformed archive is an executor error naming
+        // the ordering, never a successful outcome, and
+        // a failed command leaves the archive untouched.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("OTHER")).unwrap();
+        let archive = dir.path().join("OTHER/preinstallimage.tar");
+        std::fs::write(&archive, vec![b'x'; 10240]).unwrap();
+        let mut executor = executor(dir.path());
+        let declare = |program: &str, args: &[&str]| {
+            step(program, args).with_normalize_tar_xattrs(
+                buildcrab_core::runner::PosixPath::new("/OTHER/preinstallimage.tar").unwrap(),
+            )
+        };
+        let outcome = executor
+            .run_step(&declare("/bin/sh", &["-c", "exit 1"]), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(1));
+        assert_eq!(std::fs::read(&archive).unwrap(), vec![b'x'; 10240]);
+        let error = executor
+            .run_step(&declare("/bin/sh", &["-c", "exit 0"]), None)
+            .unwrap_err();
+        assert!(error.message.contains("tar xattr ordering"), "{error}");
+        // The declaration is root-bound: a host step
+        // carrying it refuses in the executor backstop,
+        // never honoured below the root.
+        let error = executor
+            .run_step(&declare("/bin/sh", &["-c", "exit 0"]).with_host(true), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
+        assert!(error.message.contains("host"), "{error}");
+        // A chrooted build step mounts proc/sys and the
+        // device nodes into the root, so a declared
+        // archive under one of those mounts names a
+        // different file than the plain file below the
+        // root the executor would sort; it refuses
+        // before the step runs.
+        let mut chrooted = executor.with_chroot_build_steps(vec![dir.path().join("OTHER")]);
+        for archive in [
+            "/proc/preinstallimage.tar",
+            "/sys/preinstallimage.tar",
+            "/dev/null",
+        ] {
+            let step = step("/bin/sh", &["-c", "exit 0"]).with_normalize_tar_xattrs(
+                buildcrab_core::runner::PosixPath::new(archive).unwrap(),
+            );
+            let error = chrooted.run_step(&step, None).unwrap_err();
+            assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
+            assert!(error.message.contains("shadow"), "{archive}: {error}");
+        }
     }
 
     #[test]

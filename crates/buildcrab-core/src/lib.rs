@@ -17,6 +17,7 @@ pub(crate) mod paths;
 pub mod reproducible;
 pub mod runner;
 pub mod sccache;
+pub mod tar_xattr;
 
 pub use archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 pub use contract::Stage;

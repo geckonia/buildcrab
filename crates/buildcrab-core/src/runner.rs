@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use crate::Stage;
 use crate::backend::BuildCommand;
-use crate::install::{BoundedStepOutput, ExecutorError, Step, StepExecutor, StepOutcome};
+use crate::install::{
+    BoundedStepOutput, ExecutorError, Step, StepExecutor, StepOutcome, normalize_step_tar_xattrs,
+};
 use crate::metrics::{Metrics, stage_metric};
 
 /// Absolute POSIX path inside the container or the prepared root.
@@ -3812,6 +3814,13 @@ impl ContainerExecutor {
         self
     }
 
+    /// Caller extra binds. A bind shadowing a step's
+    /// declared tar xattr archive (or an ancestor of
+    /// it) inside the container refuses that step
+    /// before it runs: the ordering sorts the plain
+    /// file below the host root, which a shadowing
+    /// bind would make a different file than the one
+    /// the container step wrote.
     pub fn with_extra_binds(mut self, extra_binds: Vec<BindMount>) -> Self {
         self.extra_binds = extra_binds;
         self
@@ -3833,6 +3842,61 @@ impl ContainerExecutor {
         self.base_env = base_env;
         self
     }
+}
+
+/// A declared tar xattr ordering sorts the plain file
+/// below the host root after the container step
+/// succeeds, so no mount inside the container may
+/// shadow the declared archive or an ancestor of it:
+/// a caller extra bind, or one of the root's own
+/// device/tmpfs/devpts binds, over that path means
+/// the container step writes a different file than
+/// the host path sorted afterwards. The bounded
+/// scratch mounts render before the root bind and the
+/// root bind covers them, so only mounts rendered
+/// after the root bind shadow. Allowed image volumes
+/// mount at image-chosen paths that cannot be judged
+/// against the archive, so the declaration refuses
+/// there too. The refusal lands before the step runs.
+fn refuse_shadowed_tar_xattr_archive(
+    spec: &ContainerSpec,
+    step: &Step,
+) -> Result<(), ExecutorError> {
+    let Some(archive) = &step.normalize_tar_xattrs else {
+        return Ok(());
+    };
+    if spec.allow_image_volumes {
+        return Err(ExecutorError::unsupported(format!(
+            "unsupported: step {:?} declares tar xattr ordering for {archive}, but \
+             allowed image volumes may shadow the archive inside the container; \
+             refusing instead of sorting a different file below the host root",
+            step.id
+        )));
+    }
+    let container_archive = spec.root.mount_point.join_path(archive);
+    let plan = RootPrepPlan::new(&spec.root)
+        .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+    let shadowed = plan
+        .mounts()
+        .skip(1)
+        .chain(spec.extra_binds.iter())
+        .find(|mount| {
+            let target = mount.target.as_str();
+            container_archive.as_str() == target
+                || container_archive
+                    .as_str()
+                    .strip_prefix(target)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+    if let Some(mount) = shadowed {
+        return Err(ExecutorError::unsupported(format!(
+            "unsupported: step {:?} declares tar xattr ordering for {archive}, but \
+             the mount at {} shadows the archive inside the container; refusing \
+             instead of sorting a different file below the host root",
+            step.id, mount.target
+        )));
+    }
+    Ok(())
 }
 
 impl StepExecutor for ContainerExecutor {
@@ -3901,6 +3965,7 @@ impl StepExecutor for ContainerExecutor {
         .with_read_only_rootfs(self.read_only_rootfs)
         .with_allow_image_volumes(self.allow_image_volumes)
         .with_extra_binds(self.extra_binds.clone());
+        refuse_shadowed_tar_xattr_archive(&spec, step)?;
         check_canonical_bind_sources(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let invocation = build_invocation(&spec)
@@ -3909,12 +3974,19 @@ impl StepExecutor for ContainerExecutor {
             .executor
             .execute(&invocation, timeout)
             .map_err(|error| ExecutorError::spawn(error.to_string()))?;
-        Ok(StepOutcome {
+        let outcome = StepOutcome {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
             output: outcome.output,
             timed_out: outcome.timed_out,
-        })
+        };
+        // A declared tar xattr ordering runs here, on
+        // the host side of the bind mount: the archive
+        // the container step wrote under the mount
+        // point is the plain file below the host root,
+        // and no tool inside the root rewrites it.
+        normalize_step_tar_xattrs(step, &outcome, &self.root.host_root)?;
+        Ok(outcome)
     }
 }
 
@@ -6302,6 +6374,208 @@ mod tests {
         let error = executor.run_step(&step, None).unwrap_err();
         assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
         assert!(error.message.contains("host"), "{error}");
+    }
+
+    #[test]
+    fn container_executor_refuses_tar_xattr_ordering_shadowed_by_a_bind() {
+        // A bind over the declared archive's ancestor
+        // means the container step writes a different
+        // file than the host path sorted afterwards; the
+        // declaration refuses before the step runs. The
+        // root's own device/tmpfs binds shadow the same
+        // way when the archive sits under one.
+        struct Counting {
+            runs: std::sync::Arc<AtomicUsize>,
+        }
+        impl ProcessExecutor for Counting {
+            fn execute(
+                &mut self,
+                _invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        // The judgement is over container paths only; the
+        // host root is a POSIX engine path, never a native
+        // temporary directory (a drive-letter root refuses
+        // as a bind source before any step runs, below).
+        let root = root_spec("/srv/root");
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root.clone(),
+            Box::new(Counting { runs: runs.clone() }),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new(
+                "/srv/other",
+                PosixPath::new("/buildroot/OTHER").unwrap(),
+                false,
+            )
+            .unwrap(),
+        ]);
+        let step = Step::build("tar", command())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert!(error.message.contains("shadow"), "{error}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "step never ran");
+
+        // No extra bind: the root tmpfs at /dev/shm still
+        // shadows an archive declared under it.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root.clone(),
+            Box::new(Counting { runs: runs.clone() }),
+        )
+        .unwrap();
+        let step = Step::build("tar", command())
+            .with_normalize_tar_xattrs(PosixPath::new("/dev/shm/preinstallimage.tar").unwrap());
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert!(error.message.contains("shadow"), "{error}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "step never ran");
+
+        // Allowed image volumes mount at image-chosen
+        // paths the executor cannot judge against the
+        // archive, so the declaration refuses there too.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root,
+            Box::new(Counting { runs: runs.clone() }),
+        )
+        .unwrap()
+        .with_allow_image_volumes(true);
+        let step = Step::build("tar", command())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert!(error.message.contains("shadow"), "{error}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "step never ran");
+
+        // A native Windows host root is not a POSIX engine
+        // path, so a declared ordering refuses at
+        // invocation construction and the step never runs:
+        // the archive is neither written nor sorted under
+        // a root the engine cannot bind.
+        let root = RootSpec::new(
+            PathBuf::from(r"C:\Users\runner\AppData\Local\Temp\root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root,
+            Box::new(Counting { runs: runs.clone() }),
+        )
+        .unwrap();
+        let step = Step::build("tar", command())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Invocation);
+        assert!(error.message.contains("invalid bind source"), "{error}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "step never ran");
+    }
+
+    // The archive sorted after the step is the plain file
+    // below the host root, and the root bind source must
+    // be a POSIX engine path: a native Windows temporary
+    // root refuses at invocation construction (pinned
+    // above), so the ordering leg through this executor
+    // is reachable only where the host root is a real
+    // POSIX path.
+    #[cfg(unix)]
+    #[test]
+    fn container_executor_orders_declared_tar_xattrs_on_the_host_root() {
+        // The archive the container step writes under
+        // the mount point is the plain file below the
+        // host root; a declared xattr ordering sorts
+        // its pax attribute records there after the
+        // command succeeds, and a failed command leaves
+        // the archive as written.
+        use crate::tar_xattr::tests::{archive, member, record};
+        let temp = TempRoot::new("tar-xattr");
+        std::fs::create_dir_all(temp.0.join("OTHER")).unwrap();
+        let unsorted = archive(&[
+            member(
+                "PaxHeaders/a",
+                b'x',
+                &[
+                    record("SCHILY.xattr.user.b", b"2"),
+                    record("SCHILY.xattr.user.a", b"1"),
+                ]
+                .concat(),
+            ),
+            member("a", b'0', b"a"),
+        ]);
+        struct Writer {
+            archive: std::path::PathBuf,
+            bytes: Vec<u8>,
+            exit_code: i32,
+        }
+        impl ProcessExecutor for Writer {
+            fn execute(
+                &mut self,
+                _invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                std::fs::write(&self.archive, &self.bytes).unwrap();
+                Ok(ProcessOutcome::exited(self.exit_code))
+            }
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let step = Step::build("tar", command())
+            .with_normalize_tar_xattrs(PosixPath::new("/OTHER/preinstallimage.tar").unwrap());
+        let path = temp.0.join("OTHER/preinstallimage.tar");
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root.clone(),
+            Box::new(Writer {
+                archive: path.clone(),
+                bytes: unsorted.clone(),
+                exit_code: 1,
+            }),
+        )
+        .unwrap();
+        let outcome = executor.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1));
+        assert_eq!(std::fs::read(&path).unwrap(), unsorted);
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root,
+            Box::new(Writer {
+                archive: path.clone(),
+                bytes: unsorted.clone(),
+                exit_code: 0,
+            }),
+        )
+        .unwrap();
+        let outcome = executor.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        let sorted = std::fs::read(&path).unwrap();
+        assert_ne!(sorted, unsorted);
+        let position = |needle: &[u8]| {
+            sorted
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        assert!(
+            position(b"SCHILY.xattr.user.a=") < position(b"SCHILY.xattr.user.b="),
+            "xattr records sort by keyword"
+        );
     }
 
     #[test]

@@ -82,13 +82,20 @@
 //! to a spelling whose pax headers and member order carry
 //! ambient values. The closure install steps also run
 //! under the canonical umask, so scriptlet-created modes
-//! follow the profile. The bound is a member carrying
-//! more than one archived extended attribute: GNU tar
-//! archives them in the root filesystem's listxattr
-//! order and spells no sort for them, so no claim covers
-//! that ordering (#417). An epoch-less plan is the stock
-//! shape exactly; no epoch is invented and no tuple
-//! gains a claim.
+//! follow the profile. GNU tar archives a member's
+//! extended attributes in the root filesystem's
+//! listxattr order and spells no sort for them, so the
+//! tar step declares the executor-side ordering of the
+//! archive's pax extended-attribute records: after the
+//! tar command succeeds the executor sorts each
+//! header's attribute records bytewise by keyword, and
+//! a member carrying more than one archived attribute
+//! archives to the same bytes on filesystems that list
+//! attributes in different orders. Attribute names
+//! that differ only past an `=` in the name spell the
+//! same pax keyword and refuse instead of sorting. An
+//! epoch-less plan is the stock shape exactly; no
+//! epoch is invented and no tuple gains a claim.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -1066,13 +1073,24 @@ impl RecipeBackend for PreinstallImageBackend {
             StepText::literal("/"),
         ];
         tar_args.extend(excludes.into_iter().map(StepText::literal));
-        let tar_step = Step::build(
+        let mut tar_step = Step::build(
             "preinstallimage-tar",
             BuildCommand::new_typed("sh", tar_args)?,
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true)
         .with_env(profile_env.clone());
+        if request.source_date_epoch().is_some() {
+            // GNU tar spells no sort for a member's
+            // extended attributes, which archive in
+            // listxattr order; the executor orders the
+            // archive's pax attribute records after the
+            // tar command succeeds (module doc). The
+            // epoch-less stock shape declares no
+            // ordering and keeps the tar bytes as
+            // written.
+            tar_step = tar_step.with_normalize_tar_xattrs(workdir(&archive)?);
+        }
         // The info content is judged at plan time from the
         // solver-recorded header digests and rides as $2, so
         // no package name is ever shell-quoted.
@@ -1984,6 +2002,12 @@ mod tests {
         };
         assert!(script(&plan, "preinstallimage-tar").contains("bsdtar --format pax --chroot -cf"));
         assert!(!script(&plan, "preinstallimage-tar").contains("--clamp-mtime"));
+        assert!(
+            plan.build_steps()
+                .iter()
+                .all(|step| step.normalize_tar_xattrs.is_none()),
+            "epoch-less plan declares no xattr ordering"
+        );
         assert!(!script(&plan, "preinstallimage-records").contains("umask"));
         assert!(
             script(&plan, "preinstallimage-compress").contains("zstd --no-progress --rm -19 -T0")
@@ -2040,6 +2064,23 @@ mod tests {
             !tar.contains("bsdtar"),
             "profile tar carries no bsdtar fallback: {tar}"
         );
+        // GNU tar spells no sort for a member's
+        // extended attributes, so the profile tar step
+        // declares the executor-side ordering of the
+        // archive's pax attribute records; no other
+        // step declares it.
+        for step in plan.build_steps() {
+            let expected =
+                (step.id == "preinstallimage-tar").then_some("/OTHER/preinstallimage.tar");
+            assert_eq!(
+                step.normalize_tar_xattrs
+                    .as_ref()
+                    .map(|archive| archive.as_str()),
+                expected,
+                "{} xattr ordering",
+                step.id
+            );
+        }
         let info = script(&plan, "preinstallimage-info");
         assert!(info.contains("chmod 0644"), "{info}");
         assert!(info.contains("touch -d @1767225600"), "{info}");
@@ -2064,9 +2105,15 @@ mod tests {
         // mtimes preserved by the clamp), payload
         // extended attributes, file capabilities, and
         // POSIX ACLs included where the host filesystem
-        // and privileges carry them. Hosts without GNU
-        // tar skip the equality leg and cover the refusal
-        // below instead.
+        // and privileges carry them. The attributes are
+        // set in opposite order on the two sides, so a
+        // filesystem listing them in set order hands GNU
+        // tar opposite listxattr orders; the executor
+        // ordering the profile declares then sorts the
+        // archive's pax attribute records before the
+        // bytes compare. Hosts without GNU tar skip the
+        // equality leg and cover the refusal below
+        // instead.
         let gnu_tar = std::process::Command::new("tar")
             .arg("--version")
             .output()
@@ -2125,7 +2172,10 @@ mod tests {
             // them skips that leg on both sides alike, and
             // the legs that landed are asserted present in
             // the archive below, never assumed.
-            attribute_legs.push(set_payload_attributes(&root.join("usr/bin/alpha")));
+            attribute_legs.push(set_payload_attributes(
+                &root.join("usr/bin/alpha"),
+                side == "b",
+            ));
             let touch = |when: &str, path: &std::path::Path| {
                 let status = std::process::Command::new("touch")
                     .args(["-d", &format!("@{when}"), path.to_str().unwrap()])
@@ -2159,6 +2209,11 @@ mod tests {
                 "profile tar script: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            buildcrab_core::tar_xattr::sort_tar_pax_xattr_records_under_root(
+                &root,
+                std::path::Path::new("OTHER/preinstallimage.tar"),
+            )
+            .unwrap();
             archives.push(std::fs::read(root.join("OTHER/preinstallimage.tar")).unwrap());
         }
         assert_eq!(archives[0], archives[1], "perturbed rerun tar bytes differ");
@@ -2178,6 +2233,22 @@ mod tests {
         if attribute_legs[0].contains("cap") {
             assert!(carries(b"security.capability"), "file capability archives");
         }
+        if attribute_legs[0].contains("user") && attribute_legs[0].contains("cap") {
+            // The multi-xattr member's records sort
+            // bytewise by keyword whatever order the
+            // filesystem listed the attributes in.
+            let position = |needle: &[u8]| {
+                archives[0]
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                    .unwrap()
+            };
+            assert!(
+                position(b"SCHILY.xattr.security.capability=")
+                    < position(b"SCHILY.xattr.user.payload="),
+                "xattr records sort by keyword"
+            );
+        }
         if attribute_legs[0].contains("acl") {
             assert!(carries(b"SCHILY.acl.access"), "POSIX ACL archives");
             assert!(carries(b"user:12345"), "named ACL user archives numeric");
@@ -2186,7 +2257,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_payload_attributes(path: &std::path::Path) -> String {
+    fn set_payload_attributes(path: &std::path::Path, reverse: bool) -> String {
         // Best effort through python3: a host without
         // python3, the filesystem support, or the
         // privilege for a leg skips it on both perturbed
@@ -2195,30 +2266,35 @@ mod tests {
         // cover exactly those legs.
         let script = "import os, struct, sys
 path = sys.argv[1]
+reverse = sys.argv[2] == 'reverse'
 legs = []
-try:
+def user():
     os.setxattr(path, 'user.payload', b'declared')
     legs.append('user')
-except Exception:
-    pass
-try:
+def cap():
     os.setxattr(path, 'security.capability',
                 struct.pack('<IIIII', 0x02000001, 1 << 13, 0, 0, 0))
     legs.append('cap')
-except Exception:
-    pass
-try:
+def acl():
     entries = [(1, 7, 0xffffffff), (2, 4, 12345), (4, 5, 0xffffffff),
                (8, 6, 54321), (16, 4, 0xffffffff), (32, 5, 0xffffffff)]
     os.setxattr(path, 'system.posix_acl_access',
                 struct.pack('<I', 2) + b''.join(
                     struct.pack('<HHI', *entry) for entry in entries))
     legs.append('acl')
-except Exception:
-    pass
-print(' '.join(legs))";
+for leg in ([acl, cap, user] if reverse else [user, cap, acl]):
+    try:
+        leg()
+    except Exception:
+        pass
+print(' '.join(sorted(legs)))";
         std::process::Command::new("python3")
-            .args(["-c", script, path.to_str().unwrap_or_default()])
+            .args([
+                "-c",
+                script,
+                path.to_str().unwrap_or_default(),
+                if reverse { "reverse" } else { "forward" },
+            ])
             .output()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .unwrap_or_default()

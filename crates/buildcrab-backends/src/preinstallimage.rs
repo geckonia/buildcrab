@@ -59,10 +59,7 @@
 //! core pins the stock-preferred zstd shape so the
 //! declared output name is static, and a root closure
 //! without zstd fails the compression step instead of
-//! silently publishing the other name. The claim
-//! scope is that zstd shape only: the gzip name is
-//! not claimed and never waived as a difference.
-
+//! silently publishing the other name.
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on

@@ -80,11 +80,7 @@ pub enum Command {
     },
 }
 
-/// Registry with every implemented recipe backend. Claimed
-/// entries are backend data; the
-/// canonical claimed list is the README status line, pinned
-/// by the claimed-entry table in the tests below. Every
-/// other format/distro/arch refuses real builds fail-closed.
+/// Registry with every implemented recipe backend.
 pub fn registry() -> Result<Registry, BackendError> {
     let mut registry = Registry::new();
     registry.register(Box::new(RpmBackend::new()))?;

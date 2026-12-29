@@ -2821,10 +2821,11 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_targets_execute_and_unknown_refuses_at_init() {
-        // Claimed entries record parity; execution attempts
-        // every modelled target, claimed or not.
+    fn targets_build_and_unknown_targets_refuse_at_init() {
         let fixture = make_fixture();
+        // Claimed entries record proven parity and never
+        // gate execution: a backend claiming nothing
+        // builds its target.
         let mut backend = FakeBackend::new(Behavior::Success);
         backend.claimed = &[];
         let mut executor = make_executor(&fixture, Behavior::Success);
@@ -3547,10 +3548,9 @@ mod tests {
     }
 
     #[test]
-    fn refused_fields_name_the_field_even_when_unclaimed() {
-        // Every field no layer honours refuses naming the field,
-        // before a later refusal can mask it with an
-        // unclaimed-target diagnostic.
+    fn refused_fields_name_the_field_at_init() {
+        // Every field no layer honours refuses naming the
+        // field at init.
         let fixture = make_fixture();
         let base = fixture.request.clone();
         let cases: Vec<(&str, BuildRequest)> = vec![
@@ -3638,9 +3638,8 @@ mod tests {
                 ),
             ),
         ];
-        // The diagnostic must name the refused field itself: an
-        // unclaimed-target diagnostic also contains words like
-        // "release", so reject it explicitly or a row whose
+        // The diagnostic must name the refused field itself,
+        // never a claimed-tuple refusal, or a row whose
         // refusal regressed would still pass masked.
         let check = |field: &str,
                      flags: &'static [&'static str],
@@ -3666,7 +3665,7 @@ mod tests {
             );
             assert!(
                 !diagnostic.contains("does not claim"),
-                "{field}: refusal masked by unclaimed-target diagnostic: {diagnostic}"
+                "{field}: refusal not named: {diagnostic}"
             );
             assert!(executor.ran.is_empty(), "{field}");
             assert!(

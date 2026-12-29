@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn run_unclaimed_build_attempts_execution_with_verdict() {
+    fn run_build_attempts_and_reports_verdict() {
         let dir = tempfile::tempdir().unwrap();
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();

@@ -59,49 +59,31 @@ use buildcrab_core::contract::{BuildRequest, ExecutionMode, RootPreparation};
 use buildcrab_core::install::{InstallPhase, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
-/// The arches between which qemu-user binfmt emulation
-/// is modelled: any distinct pair builds foreign-arch
-/// roots through the host binfmt registration (slow, but
-/// riscv64/s390x/ppc64le have no native fleet at scale).
-/// Modelling a pair is not claiming it: only the claimed
-/// entries in the README status line build, and each
-/// cross target claims only on its own clean dual-run
-/// leg (issue #157).
-const QEMU_EMULATION_ARCHES: &[&str] = &["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"];
-
 /// Engine host arch in RPM spelling: Rust target names
 /// and RPM arches differ even natively (a little-endian
-/// powerpc64 engine is the ppc64le host; a big-endian
-/// one stays unmodelled and refuses cross pairs).
+/// powerpc64 engine is the ppc64le host, a big-endian
+/// one the ppc64 host).
 fn rpm_host_arch(host: &str) -> &str {
     match host {
         "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
         other => other,
     }
 }
 
 /// Whether installing a `target` root on a `host` engine
-/// needs rpm's `--ignorearch`: a modelled qemu-user
-/// emulation pair, as stock init_buildsystem passes it
-/// for a foreign-arch root under binfmt. i586/i686
-/// targets are native compat on x86_64 and keep RPM's
-/// architecture check, as do native installs generally.
+/// needs rpm's `--ignorearch`: any foreign-arch root, as
+/// stock init_buildsystem passes it under binfmt. The
+/// pair is not allowlisted: qemu-user registration decides
+/// what executes, and a missing registration fails the
+/// install by name. i586/i686 targets are native compat
+/// on x86_64 and noarch targets install anywhere; both
+/// keep RPM's architecture check, as do native installs.
 pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
     let host = rpm_host_arch(host);
     host != target
-        && QEMU_EMULATION_ARCHES.contains(&host)
-        && QEMU_EMULATION_ARCHES.contains(&target)
-}
-
-/// The modelled qemu-user cross pairs, plus the
-/// i586/i686 native-compat targets from x86_64. A pair
-/// outside this set is not modelled and a cross request
-/// naming it refuses instead of building native silently.
-pub(crate) fn modelled_cross_target(host: &str, target: &str) -> bool {
-    let host = rpm_host_arch(host);
-    host == target
-        || ignorearch_needed(host, target)
-        || matches!((host, target), ("x86_64", "i586" | "i686"))
+        && target != "noarch"
+        && !matches!((host, target), ("x86_64" | "x86", "i586" | "i686"))
 }
 
 /// Install steps for a resolved rpm closure staged under
@@ -311,11 +293,9 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
     &["preinstall", "noinstall", "runscripts", "vminstall"];
 
 /// Init judgement shared by the image backends: metadata
-/// host_arch, the scheduler release counter shape, and a
-/// target arch the modelled cross pairs do not cover. A
-/// host_arch differing from the target is a cross build;
-/// it plans only for a modelled pair and refuses by name
-/// otherwise, instead of silently building native.
+/// host_arch and the scheduler release counter shape. A
+/// host_arch differing from the target is a cross build
+/// and plans as one; no pair is allowlisted.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
     if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(
@@ -327,16 +307,6 @@ pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result
         return Err(BackendError::Unsupported(format!(
             "metadata container_annotation is a docker base-container input and \
              {label} does not consume it; refusing instead of dropping it"
-        )));
-    }
-    if let Some(host_arch) = request.metadata().host_arch()
-        && host_arch != request.arch()
-        && !modelled_cross_target(host_arch, request.arch())
-    {
-        return Err(BackendError::Unsupported(format!(
-            "metadata host_arch {host_arch} to target {} is not a modelled \
-             cross pair for {label}; refusing instead of building native",
-            request.arch()
         )));
     }
     validate_scheduler_release(request.release(), label)
@@ -702,7 +672,7 @@ pub(crate) fn validate_distro_settings(
 /// identity the adapter renders into `_buildenv`; the one
 /// field a plan must judge is `host_arch` -- a host arch
 /// differing from the target is a cross build no backend
-/// claims, refused by name instead of silently building
+/// models, refused by name instead of silently building
 /// native.
 pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
     if request.metadata().container_annotation().is_some() {

@@ -2089,7 +2089,7 @@ impl RecipeBackend for KiwiBackend {
         // The scheduler repository wiring judges whole at
         // init, readable recipe or not: an unmodelled
         // parameter changes where kiwi-ng resolves
-        // packages and refuses before the claimed check.
+        // packages and refuses at init.
         kiwi_repositories(request)?;
         // Judge the container timestamp whole at init
         // when the recipe is readable (the chosen type

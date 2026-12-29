@@ -32,7 +32,7 @@ Scheduler, signing, and publishing stay OBS-owned; bs_worker is the
 OBS-side engine caller; geectl is the local caller surface
 specified in `integration.md`. What is implemented and what is left
 behind as crust is specified below; nothing outside the
-implemented set is claimed.
+implemented set is in scope.
 
 ## Deployment model
 
@@ -199,8 +199,7 @@ Target supported set (not yet supported):
   diverges fail-closed there instead of publishing a
   module document no repository metadata can select on;
   the shape is corpus-modelled in the rpm full tier and
-  fixture-tested at detect/declare/plan; it is claimed
-  on Factory x86_64;
+  fixture-tested at detect/declare/plan;
   the stream arch must name the request arch or a
   modelled baselibs target the request generates, and
   every non-rpm backend refuses a non-empty sidecar by
@@ -314,7 +313,6 @@ Target supported set (not yet supported):
   empty or failed container SBOM result and
   succeeds); a failed step removes the containerinfo
   and SBOM sidecars it already wrote.
-
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
@@ -427,8 +425,7 @@ Target supported set (not yet supported):
   and the saved archive pins before sidecar
   introspection (OCI wrapper writer-retarred sorted,
   owner-zeroed, epoch-stamped; gzip archive file mode
-  and mtime pinned), hash-exactness still unclaimed
-  (#206).
+  and mtime pinned).
   `Dockerfile.<flavor>` detection
   with the flavour judged against the variant, a
   flavour recipe without its variant refusing;
@@ -437,8 +434,7 @@ Target supported set (not yet supported):
   `repos/.pkgsummaries` marker, or a marker-only
   `--repos-directory`, generates the sidecar above,
   and the field refuses on every backend but docker
-  (generating) and kiwi (refusing by name)),
-  unclaimed
+  (generating) and kiwi (refusing by name))
 - preinstallimage — narrow core modelled
   (`Name:`/`BuildRequires:`/`#!BuildIgnore:` with the
   stock keyword casing, comma tokenisation, and alias
@@ -449,9 +445,8 @@ Target supported set (not yet supported):
   `<hdrmd5>  <package>` info lines from the
   solver-recorded header digests, and pinned
   `zstd -19` compression to the stock
-  `preinstallimage.tar.zst` name; the claim scope
-  is the zstd shape only, the stock gzip fallback
-  name neither claimed nor waived), unclaimed
+  `preinstallimage.tar.zst` name;
+  the stock gzip fallback name is not modelled.)
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
   with flavor/architecture-filtered set resolution,
@@ -524,8 +519,7 @@ Target supported set (not yet supported):
   dotted flavors, empty or dotted qualified
   flavors, non-scheduler architecture names,
   malformed qualifiers and other keys refuse by
-  name),
-  unclaimed
+  name)
 
 The corpus harness compares each format against stock
 obs-build — exit stage, artifact list, `rpm -qp` metadata
@@ -537,7 +531,7 @@ run records nothing; a difference opens an issue.
 
 | Status | Distros |
 |---|---|
-| Target build targets (not yet claimed) | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
+| Target build targets | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
 | Parse-but-unsupported | Remaining shipped configs — parser round-trips them, build target refused loudly |
 
 Distro support is data-driven: configs are parsed as data, support
@@ -572,7 +566,7 @@ stage, naming the capability.
 | `build` package install inside geectl container | Engine is geectl itself locally / standalone binary on workers. No distro-version drift, no script patching. |
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks. |
-| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Unmodelled semantics refuse loudly rather than build wrong. |
+| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Only unmodelled semantics refuse, by name. |
 | `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |

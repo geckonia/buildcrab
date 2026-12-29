@@ -1005,7 +1005,7 @@ pub(crate) fn backend_snapshot<B: RecipeBackend + ?Sized>(backend: &B) -> Backen
 
 impl BackendSnapshot {
     /// Validated info form: the whole claimed set converts and
-    /// validates, or the snapshot does not claim at all.
+    /// validates, or info refuses.
     pub(crate) fn info(&self) -> Result<BackendInfo, BackendError> {
         crate::contract::validate_identifier("id", self.id)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;

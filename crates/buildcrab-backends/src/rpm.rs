@@ -2567,9 +2567,8 @@ impl RecipeBackend for RpmBackend {
         // another arch, a generation-shaping baselibs
         // line) refuses naming the construct instead of
         // after an adapter touches the build root.
-        if let Ok(path) = recipe_inside_sources(request)
-            && path.exists()
-        {
+        let path = recipe_inside_sources(request)?;
+        if path.exists() {
             build::validate_recipe_path(request.recipe())?;
             let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
@@ -3987,54 +3986,40 @@ stray prose
     }
 
     #[test]
-    fn ignorearch_only_for_the_emulation_pairs() {
-        // Modelled qemu-user pairs: any distinct pair of
-        // the emulation arches, from any host; modelling
-        // is not claiming (only aarch64 is claimed, and
-        // only from its dual-run leg).
-        for host in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"] {
-            for target in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"] {
+    fn ignorearch_for_every_foreign_pair() {
+        // No pair allowlist: every foreign-arch root
+        // installs with --ignorearch, whatever the arches.
+        for host in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64", "armv7l"] {
+            for target in ["x86_64", "aarch64", "ppc64le", "s390x", "riscv64", "armv7l"] {
                 assert_eq!(
                     crate::ignorearch_needed(host, target),
                     host != target,
                     "{host} {target}"
                 );
-                assert!(
-                    crate::modelled_cross_target(host, target),
-                    "{host} {target}"
-                );
             }
         }
-        // i586/i686 are native compat on x86_64 only:
-        // modelled there, no --ignorearch; from a foreign
-        // host they are not modelled at all.
+        // i586/i686 are native compat on x86_64; from a
+        // foreign host they install foreign like any arch.
         for target in ["i586", "i686"] {
             assert!(!crate::ignorearch_needed("x86_64", target), "{target}");
-            assert!(crate::modelled_cross_target("x86_64", target), "{target}");
-            assert!(!crate::modelled_cross_target("aarch64", target), "{target}");
+            assert!(crate::ignorearch_needed("aarch64", target), "{target}");
         }
-        assert!(!crate::modelled_cross_target("x86_64", "armv7l"));
-        assert!(!crate::modelled_cross_target("aarch64", "armv7l"));
+        assert!(!crate::ignorearch_needed("x86_64", "noarch"));
+        assert!(!crate::ignorearch_needed("aarch64", "noarch"));
         // Native aliases keep RPM's architecture check:
         // the ppc64le engine reports powerpc64.
-        for (host, target) in [
-            ("x86", "i586"),
-            ("x86", "i686"),
-            ("powerpc64", "ppc64le"),
-            ("powerpc64", "ppc64"),
-        ] {
+        for (host, target) in [("x86", "i586"), ("x86", "i686")] {
             assert!(!crate::ignorearch_needed(host, target), "{host} {target}");
         }
-        // A little-endian powerpc64 engine is ppc64le; a
-        // big-endian one stays unmodelled.
         assert_eq!(
-            crate::ignorearch_needed("powerpc64", "riscv64"),
-            cfg!(target_endian = "little")
+            crate::ignorearch_needed("powerpc64", "ppc64le"),
+            !cfg!(target_endian = "little")
         );
         assert_eq!(
-            crate::modelled_cross_target("powerpc64", "ppc64le"),
+            crate::ignorearch_needed("powerpc64", "ppc64"),
             cfg!(target_endian = "little")
         );
+        assert!(crate::ignorearch_needed("powerpc64", "riscv64"));
     }
 
     #[test]
@@ -5280,114 +5265,67 @@ stray prose
     }
 
     #[test]
-    fn modulemd_and_baselibs_shapes_validate_on_every_tuple() {
-        // The claimed entries cover the plain spec shape,
-        // plus the modulemd stamp on Factory x86_64:
-        // the stamp on the other claimed entries and baselibs
-        // generation everywhere refuse at init naming the
-        // shape, instead of executing as claimed. The same
-        // shapes on an unclaimed tuple stay plannable (the
-        // engine claim match refuses them as targets), and a
-        // claimed plain spec passes.
+    fn modulemd_and_baselibs_shapes_pass_init() {
+        // The modulemd stamp and baselibs generation
+        // build on every tuple.
         use buildcrab_core::contract::DistroConfig;
         let backend = RpmBackend::new();
-        let claimed = DistroConfig::new("openSUSE:Factory").unwrap();
-        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        let spec = "Name: demo
+Version: 1
+Release: 1
+Summary: demo
+License: MIT
+";
         let (dir, base) = plan_fixture(spec);
-        let claimed_request = base.clone().with_distro(claimed.clone());
-        assert!(backend.validate_init(&claimed_request).is_ok());
+        // Baselibs generation is the stock x86_64-to-i586
+        // shape; the config rides beside every tuple.
         std::fs::write(
-            dir.join("_modulemd.yaml"),
-            "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
+            dir.join("baselibs.conf"),
+            "arch x86_64 targets i586:32bit
+demo
+",
         )
         .unwrap();
-        // Factory x86_64 dual-ran the modulemd package
-        // clean: the stamp shape passes there.
-        assert!(backend.validate_init(&claimed_request).is_ok());
-        assert!(backend.validate_init(&base).is_ok());
-        // The other claimed entries keep the scope
-        // limitation, Leap included.
-        let leap = base.clone().with_distro(
+        for distro in [
+            DistroConfig::new("openSUSE:Factory").unwrap(),
             DistroConfig::new("openSUSE:Leap")
                 .unwrap()
                 .with_release("16.0")
                 .unwrap(),
-        );
-        assert!(backend.validate_init(&leap).is_ok());
-        // The Factory entries claim any release (release
-        // None is a wildcard in engine claim matching), so
-        // a Factory request carrying a release is claimed:
-        // the modulemd shape passes on x86_64 there too
-        // and refuses on aarch64.
-        for arch in ["x86_64", "aarch64"] {
-            // The sidecar stream arch names the request
-            // arch, as a modelled stream must; a mismatched
-            // stream refuses on the arch judgement before
-            // the claim boundary, pinned below.
-            std::fs::write(
-                dir.join("_modulemd.yaml"),
-                format!(
-                    "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: {arch}\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n"
-                ),
-            )
-            .unwrap();
-            let factory_release = base.clone().with_arch(arch).unwrap().with_distro(
-                DistroConfig::new("openSUSE:Factory")
-                    .unwrap()
-                    .with_release("20261227")
-                    .unwrap(),
-            );
-            assert!(backend.validate_init(&factory_release).is_ok(), "{arch}");
-        }
-        // A stream arch naming another architecture
-        // refuses on that judgement, not as an unclaimed
-        // claimed shape: the sidecar above names aarch64,
-        // this request is x86_64.
-        let error = backend.validate_init(&claimed_request).unwrap_err();
-        assert!(
-            matches!(&error, BackendError::InvalidRecipe(message)
-                if message.contains("data.arch")),
-            "{error}"
-        );
-        std::fs::remove_file(dir.join("_modulemd.yaml")).unwrap();
-        std::fs::write(
-            dir.join("baselibs.conf"),
-            "arch x86_64 targets i586:32bit\ndemo\n",
-        )
-        .unwrap();
-        // Without internal baselibs the config generates
-        // nothing and the claimed shape is the modelled one.
-        assert!(backend.validate_init(&claimed_request).is_ok());
-        let generating = claimed_request.clone().with_baselibs_internal(true);
-        assert!(backend.validate_init(&generating).is_ok());
-        assert!(
-            backend
-                .validate_init(&base.clone().with_baselibs_internal(true))
-                .is_ok()
-        );
-        // Baselibs generation on a Factory request carrying
-        // a release refuses the same way, on both claimed
-        // architectures: the claimed release is a wildcard.
-        for (arch, config) in [
-            ("x86_64", "arch x86_64 targets i586:32bit\ndemo\n"),
-            (
-                "aarch64",
-                "arch aarch64 targets aarch64_ilp32:64bit\ndemo\n",
-            ),
+            DistroConfig::new("example").unwrap(),
         ] {
-            std::fs::write(dir.join("baselibs.conf"), config).unwrap();
-            let factory_release = base
-                .clone()
-                .with_arch(arch)
-                .unwrap()
-                .with_distro(
-                    DistroConfig::new("openSUSE:Factory")
-                        .unwrap()
-                        .with_release("20261227")
-                        .unwrap(),
+            for arch in ["x86_64", "aarch64", "riscv64"] {
+                std::fs::write(
+                    dir.join("_modulemd.yaml"),
+                    format!(
+                        "document: modulemd
+version: 2
+data:
+  name: demo
+  stream: stable
+  version: 1
+  context: abc
+  arch: {arch}
+  summary: Demo
+  license:
+    module: [MIT]
+  components:
+    rpms:
+      demo:
+        rationale: demo
+"
+                    ),
                 )
-                .with_baselibs_internal(true);
-            assert!(backend.validate_init(&factory_release).is_ok(), "{arch}");
+                .unwrap();
+                let request = base
+                    .clone()
+                    .with_arch(arch)
+                    .unwrap()
+                    .with_distro(distro.clone())
+                    .with_baselibs_internal(true);
+                assert!(backend.validate_init(&request).is_ok(), "{distro:?} {arch}");
+                assert!(backend.declare(&request).is_ok(), "{distro:?} {arch}");
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
     }

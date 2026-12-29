@@ -4,8 +4,7 @@ Status: logical core and caller surface adapters implemented.
 Typed contract types, verdict and info output, and the engine
 orchestrator exist in `buildcrab-core`; the standalone binary
 carries both caller surfaces below. Recorded fixtures are not
-implemented. The claimed entries are the README status
-line; every other format/distro/arch refuses fail-closed. Scope is in
+implemented. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema
 detail belongs to the contract types and their tests, not here.
@@ -172,9 +171,7 @@ One engine, two caller surfaces:
   generated-name collisions, and shaping lines outside
   the modelled bound) refuses
   at init naming it, and `--baselibs` and other backends
-  refuse naming the capability. Baselibs targets are not
-  claimed: the factory-i586 variant is the baselibs
-  corpus leg; baselibs targets stay unclaimed (#158).
+  refuse naming the capability.
   Lifecycle verbs are marker-safe: `--wipe` removes only a
   marked root with no tied processes, no mount under it, and
   the caller standing
@@ -224,9 +221,7 @@ the verdict JSON geectl surfaces, so there is no third contract.
    supported contract range, and per backend its capabilities
    and claimed entries (format, distro, release, arches, mode,
    waived differences, and the reproducibility axis).
-   Discovery never claims support: a declared but unclaimed
-   backend or entry is refused as a
-   build target.
+   The backend builds every target it can model.
 2. The caller resolves and downloads dependencies, materializes
    declared URL inputs to files, and writes the **request**.
 3. The engine validates the request at the `init` stage, prepares
@@ -297,10 +292,10 @@ marked incomplete); stage timings and counters; log location.
   names its runtime id and version in the same fields
   (`org.freedesktop.Platform` / `24.08`). Claimed entries match
   the request target by exact string: no case folding, aliasing,
-  or normalization — `opensuse:factory` is a different, unclaimed
-  target for parity purposes, and a non-canonical spelling
-  (`openSUSE::Factory`, `Leap 16.0`) is refused at
-  construction and on the wire. A buildconfig `Release:` macro template
+  or normalization — `opensuse:factory` is a different
+  target, and a non-canonical spelling (`openSUSE::Factory`,
+  `Leap 16.0`) is refused at construction and on the wire. Each
+  caller surface must send the canonical spelling. A buildconfig `Release:` macro template
   is not a distro release and travels as distro setting data.
 - **The engine never fetches.** Dependency solving, download,
   and URL materialization are caller-side, before the

@@ -13,8 +13,7 @@ The engine owns isolation, dependency installation, and
 artifact return. Deb, Arch, and apk also advertise
 provider-owns-root, where the distro's clean-room wrapper
 owns root preparation and dependency installation instead
-(see Official clean-room wrappers); no provider entry is
-claimed. Rpm is engine-root only.
+(see Official clean-room wrappers). Rpm is engine-root only.
 No shell recipe is evaluated; the Arch parses are the
 literal declaration and the release stamp
 below, judged by a dedicated bash parser and never
@@ -601,9 +600,8 @@ install phases or staging (`preinstall`, `vminstall`,
 `runscripts`, `noinstall`, `installonly`, `sysroot`), a
 resolved dependency with no location or a location outside
 the root layout, materialized inputs, a declared URL input,
-sccache, and a root preparation other than init. No provider
-entry is claimed for any backend; the claimed entries stay
-engine-root (apk declaration-less).
+sccache, and a root preparation other than init. Provider
+requests build through the wrapper plans.
 
 - deb: `sbuild --chroot-mode=unshare` with `--dist` mapped
   from the request distro (a codename/suite id, `debian`

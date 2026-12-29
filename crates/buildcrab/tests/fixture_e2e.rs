@@ -665,7 +665,7 @@ fn preinstallimage_claimed_is_empty() {
 }
 
 #[test]
-fn unknown_recipe_is_unclaimed() {
+fn unknown_recipe_has_no_backend() {
     assert!(
         registry()
             .detect("recipe.unknown")

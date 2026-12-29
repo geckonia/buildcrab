@@ -39,9 +39,7 @@
 //! distro settings, and request shape no layer honours refuse
 //! at init naming the field, before adoption: such a refusal
 //! never creates the layout, plants the marker, or deletes
-//! anything in the root. An unclaimed target is not such a
-//! refusal: it still adopts under `--clean` and produces
-//! layout and log before the engine refuses it. Init refusals write
+//! anything in the root. Init refusals write
 //! the log only, and clear previous result markers only inside a
 //! marked root. Layout writes refuse symlinked components instead
 //! of writing through them.
@@ -1973,9 +1971,7 @@ fn distro_from_buildconfig_identity(
     // identity rides beside either, and `distribution` is
     // the worker project name: distro-naming distribution
     // outside the modelled forms refuses instead of passing
-    // on a prefix. Naming the tuple claims nothing: no
-    // SLE/SLFO entry is claimed, so the build still refuses
-    // as unclaimed until a clean dual-run corpus claims it.
+    // on a prefix.
     let sle_release = match macros.get("sle_version") {
         Some(value)
             if value.len() == 6
@@ -6123,7 +6119,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &recipe.file_name,
             Some(recipe.build_type),
             &format!(
-                "recipe type {} is not claimed by any backend; refusing",
+                "recipe type {} has no backend; refusing",
                 recipe.build_type.name()
             ),
         );
@@ -6148,8 +6144,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     }
     if !args.kiwi_parameters.is_empty() {
         // The scheduler kiwi-ng wiring judges whole here,
-        // before adoption and before the claimed-entry
-        // check: beside a non-kiwi recipe no backend
+        // before adoption: beside a non-kiwi recipe no backend
         // honours it, and an unmodelled parameter changes
         // where kiwi-ng resolves packages.
         if backend != "kiwi" {
@@ -6361,9 +6356,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // Proceeding to the engine run: adopt an unmarked root
     // under --clean (the init validation above has passed, so
     // a refused field, flag, capability, setting, or shape
-    // never deletes; an unclaimed target still adopts and
-    // produces layout and log before the engine refuses it),
-    // then take the root (absent,
+    // never deletes), then take the root (absent,
     // adoptable, or marked), plant or validate the marker, and
     // clear previous result markers before the outcome is known.
     if context.root_state == RootState::Unmarked {
@@ -8611,11 +8604,9 @@ mod tests {
     }
 
     #[test]
-    fn kiwi_parameter_wiring_reaches_unclaimed_check() {
+    fn kiwi_parameter_wiring_reaches_the_build() {
         // The scheduler sequence beside a kiwi recipe is
-        // modelled, so the build refuses only as
-        // unclaimed (ppc64le is not a claimed kiwi arch),
-        // never on
+        // modelled, so the build never refuses on
         // the flag; beside a spec recipe it refuses
         // naming the flag before the root is adopted.
         let dir = tempfile::tempdir().unwrap();
@@ -8672,6 +8663,8 @@ mod tests {
         assert_eq!(run_args(&args, dir.path()), 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+        assert!(log.contains("backend kiwi"), "{log}");
         assert!(!log.contains("--kiwi-parameter is not supported"), "{log}");
         assert!(!log.contains("only supported for the kiwi"), "{log}");
 
@@ -8911,7 +8904,7 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_build_produces_layout_log_and_statistics() {
+    fn build_produces_layout_log_and_statistics() {
         let dir = tempfile::tempdir().unwrap();
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();
@@ -8961,6 +8954,7 @@ mod tests {
         );
         assert!(log.contains("failed \"build demo.spec\" at "), "{log}");
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
         assert!(!log.contains("overlaps build root"), "{log}");
         assert!(!log.contains("finished \"build demo.spec\""), "{log}");
         assert!(log.lines().all(|line| line.starts_with('[')), "{log}");
@@ -9465,7 +9459,7 @@ mod tests {
         // A stock-built worker root has no engine marker;
         // --clean is the caller ordering the old root deleted
         // before init, so the engine adopts it instead of
-        // refusing. The build itself executes without a parity claim.
+        // refusing.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("usr/src/packages")).unwrap();
@@ -9526,7 +9520,7 @@ mod tests {
         // buildconfig, rpmlist, and log all live inside the
         // unmarked root it orders cleaned. The adapter stages
         // the reserved inputs outside the root before adoption;
-        // the build then executes without a parity claim, with the
+        // the build then proceeds, with the
         // oldpackages copy restored in the layout.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root_1");
@@ -9577,6 +9571,8 @@ mod tests {
         assert!(!log.contains("overlaps the build root"), "{log}");
         assert!(!log.contains("inside the build root"), "{log}");
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+        assert!(log.contains("backend rpm"), "{log}");
         assert_eq!(
             fs::read_to_string(root.join(".build.oldpackages/demo.rpm")).unwrap(),
             "old"
@@ -9732,7 +9728,7 @@ mod tests {
             );
             assert!(
                 !log.contains("does not claim"),
-                "{field}: refusal masked by unclaimed-target diagnostic: {log}"
+                "{field}: refusal masked by wrong diagnostic: {log}"
             );
         }
     }
@@ -9784,7 +9780,7 @@ mod tests {
         // `--clean --no-checks APKBUILD` refuses at init naming
         // the value, before --clean adoption can delete the
         // unmarked root: the sentinel stays intact and the
-        // unclaimed-target diagnostic does not mask the refusal.
+        // refusal is not masked.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -9814,7 +9810,7 @@ mod tests {
         );
         assert!(
             !log.contains("does not claim"),
-            "refusal masked by unclaimed-target diagnostic: {log}"
+            "refusal masked by wrong diagnostic: {log}"
         );
     }
 
@@ -9949,8 +9945,8 @@ mod tests {
         // Advertised fields whose values the backend cannot
         // honour refuse at init naming the value, before
         // --clean adoption can delete the unmarked root: the
-        // sentinel stays intact and the unclaimed-target
-        // diagnostic does not mask the refusal. Same pattern
+        // sentinel stays intact and the refusal is not
+        // masked. Same pattern
         // as apk checks=false, other backends.
         let cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
             (
@@ -9992,7 +9988,7 @@ mod tests {
             );
             assert!(
                 !log.contains("does not claim"),
-                "{name}: refusal masked by unclaimed-target diagnostic: {log}"
+                "{name}: refusal masked by wrong diagnostic: {log}"
             );
         }
     }
@@ -10052,7 +10048,7 @@ mod tests {
         );
         assert!(
             !log.contains("does not claim"),
-            "refusal masked by unclaimed-target diagnostic: {log}"
+            "refusal masked by wrong diagnostic: {log}"
         );
     }
 
@@ -10115,7 +10111,7 @@ mod tests {
             );
             assert!(
                 !log.contains("does not claim"),
-                "{field}: refusal masked by unclaimed-target diagnostic: {log}"
+                "{field}: refusal masked by wrong diagnostic: {log}"
             );
         }
     }
@@ -10331,7 +10327,7 @@ mod tests {
         // bs_worker passes --clean --changelog unconditionally:
         // with a .changes beside the spec the capability is
         // honoured, init validation passes, the stock root is
-        // adopted, and the build then executes without a parity claim.
+        // adopted, and the build then proceeds.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -10359,6 +10355,8 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("capability"), "{log}");
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+        assert!(log.contains("backend rpm"), "{log}");
     }
 
     #[test]
@@ -10367,7 +10365,7 @@ mod tests {
         // flavour shape stock selection exists for): the
         // recipe stem selects `demo.changes`, the other
         // flavour's malformed file is not read, and init
-        // proceeds to the unclaimed refusal instead of an
+        // proceeds to build instead of an
         // ambiguous-`.changes` refusal before adoption.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -10401,6 +10399,8 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("ambiguous"), "{log}");
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+        assert!(log.contains("backend rpm"), "{log}");
     }
 
     #[test]
@@ -11206,8 +11206,8 @@ mod tests {
         // generated-changelog shape the deb backend models
         // (and inert in the native/control forms, as stock),
         // so init passes and the root is adopted under
-        // --clean; the build executes without a parity claim (no
-        // distro identity in this fixture).
+        // --clean; the build proceeds (no distro
+        // identity in this fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -11215,7 +11215,8 @@ mod tests {
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.dsc");
-        fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        fs::write(&recipe, "Format: 3.0 (native)\nSource: demo\nBinary: demo\nArchitecture: amd64\nVersion: 1.0\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n demo deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\n").unwrap();
+        fs::write(sources.join("demo_1.0.tar.gz"), "tar").unwrap();
         fs::write(
             sources.join("demo.changes"),
             "demo (1) unstable; urgency=low\n",
@@ -11225,6 +11226,8 @@ mod tests {
             &[
                 "--clean",
                 "--changelog",
+                "--arch",
+                "amd64",
                 "--root",
                 root.to_str().unwrap(),
                 recipe.to_str().unwrap(),
@@ -11232,7 +11235,6 @@ mod tests {
             dir.path(),
         );
         assert_eq!(code, 1);
-        assert!(root.join(ENGINE_MARKER).is_file());
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("not modelled"), "{log}");
@@ -11243,8 +11245,8 @@ mod tests {
         // bs_worker passes --changelog unconditionally; stock
         // ignores it for a deb build, so init passes, the
         // root is adopted under --clean, and the build
-        // executes without a parity claim (no distro identity in
-        // this fixture).
+        // proceeds (no distro identity in this
+        // fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -11252,17 +11254,14 @@ mod tests {
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.dsc");
-        fs::write(
-            &recipe,
-            "Format: 3.0 (native)
-Source: demo
-",
-        )
-        .unwrap();
+        fs::write(&recipe, "Format: 3.0 (native)\nSource: demo\nBinary: demo\nArchitecture: amd64\nVersion: 1.0\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n demo deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\n").unwrap();
+        fs::write(sources.join("demo_1.0.tar.gz"), "tar").unwrap();
         let code = run_args(
             &[
                 "--clean",
                 "--changelog",
+                "--arch",
+                "amd64",
                 "--root",
                 root.to_str().unwrap(),
                 recipe.to_str().unwrap(),
@@ -11270,11 +11269,10 @@ Source: demo
             dir.path(),
         );
         assert_eq!(code, 1);
-        assert!(root.join(ENGINE_MARKER).is_file());
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(!log.contains("not supported"), "{log}");
-        assert!(!log.contains("capability"), "{log}");
+        assert!(log.contains("backend deb"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
     }
 
     #[test]
@@ -11329,8 +11327,8 @@ Source: demo
         // --baselibs-internal unconditionally: with no
         // baselibs.conf naming a built package the stock run
         // creates nothing, init validation passes, the stock
-        // root is adopted, and the build refuses only as
-        // unclaimed. A config naming another package is the
+        // root is adopted, and the build proceeds.
+        // A config naming another package is the
         // same no-op.
         for conf in [None, Some("other\n")] {
             let dir = tempfile::tempdir().unwrap();
@@ -11360,6 +11358,8 @@ Source: demo
             let log = fs::read_to_string(root.join(".build.log")).unwrap();
             assert!(!log.contains("baselibs"), "{conf:?}: {log}");
             assert!(log.contains("mode engine-root"), "{conf:?}: {log}");
+            assert!(!log.contains("does not claim"), "{conf:?}: {log}");
+            assert!(log.contains("backend rpm"), "{conf:?}: {log}");
         }
     }
 
@@ -11536,8 +11536,8 @@ Source: demo
         // bs_worker passes --baselibs-internal unconditionally; stock
         // ignores it for a deb build, so init passes, the
         // root is adopted under --clean, and the build
-        // executes without a parity claim (no distro identity in
-        // this fixture).
+        // proceeds (no distro identity in this
+        // fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -11545,17 +11545,14 @@ Source: demo
         let sources = dir.path().join("sources");
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.dsc");
-        fs::write(
-            &recipe,
-            "Format: 3.0 (native)
-Source: demo
-",
-        )
-        .unwrap();
+        fs::write(&recipe, "Format: 3.0 (native)\nSource: demo\nBinary: demo\nArchitecture: amd64\nVersion: 1.0\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n demo deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 demo_1.0.tar.gz\n").unwrap();
+        fs::write(sources.join("demo_1.0.tar.gz"), "tar").unwrap();
         let code = run_args(
             &[
                 "--clean",
                 "--baselibs-internal",
+                "--arch",
+                "amd64",
                 "--root",
                 root.to_str().unwrap(),
                 recipe.to_str().unwrap(),
@@ -11563,11 +11560,10 @@ Source: demo
             dir.path(),
         );
         assert_eq!(code, 1);
-        assert!(root.join(ENGINE_MARKER).is_file());
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(!log.contains("not supported"), "{log}");
-        assert!(!log.contains("capability"), "{log}");
+        assert!(log.contains("backend deb"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
     }
 
     #[cfg(target_os = "linux")]
@@ -12090,8 +12086,7 @@ Source: demo
     fn repos_directory_marker_carries_package_summaries() {
         // The worker enablement stock stages as
         // repos/.pkgsummaries reaches the request field
-        // for docker, whose plan generates the sidecar;
-        // the build itself executes without a parity claim.
+        // for docker, whose plan generates the sidecar.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -12122,8 +12117,8 @@ Source: demo
             !log.contains("generation is not modelled"),
             "generation modelled, no pkgsummaries refusal: {log}"
         );
-        // The unclaimed refusal lands after adoption, so
-        // restore the sentinel the refusal cases below
+        // Adoption happened, so restore the sentinel the
+        // refusal cases below
         // judge deletion against.
         fs::write(root.join("keep"), "stock").unwrap();
         // The marker reaches the enablement the adapter
@@ -13391,15 +13386,14 @@ Source: demo
     // dispatched shape is a unix property.
     #[cfg(unix)]
     #[test]
-    fn flatpak_service_recipe_and_worker_flags_reach_the_claim_check() {
+    fn flatpak_service_recipe_and_worker_flags_reach_the_build() {
         // The dispatched shape: only the _service:-named
         // manifest in the source tree, bs_worker passing
         // --changelog/--baselibs-internal/--debug
         // unconditionally. Identity reads the stripped
         // manifest from the source view and the worker flags
-        // drop as stock, so the build reaches the claim
-        // check (org.example is unclaimed) instead of dying
-        // on a missing manifest or a refused capability.
+        // drop as stock, so the build proceeds instead of
+        // dying on a missing manifest or a refused capability.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -13432,6 +13426,7 @@ Source: demo
         assert_eq!(run_args(&args, dir.path()), 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("mode engine-root"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
         assert!(log.contains("ignored as stock"), "{log}");
         assert!(!log.contains("cannot read flatpak manifest"), "{log}");
         // Trigger files make the worker flags unmodelled

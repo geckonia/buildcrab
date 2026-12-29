@@ -822,8 +822,8 @@ def extract_deb(path):
                     f"{context} root entry is not a "
                     f"directory: {name!r}"
                 )
-            # The control tar root directory: mode evidence,
-            # no content digest.
+            # The control tar root directory: mode and
+            # ownership evidence, no content digest.
             control_lines.append(
                 f"Control-File: . {mode_text(info)} "
                 f"{owner_text(info, context)} -"

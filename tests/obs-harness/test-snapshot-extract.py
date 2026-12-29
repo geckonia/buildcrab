@@ -6,9 +6,9 @@ members it cannot encode refuse by name instead of dropping
 silently (duplicate/extra ar members, wrong debian-binary,
 trailing garbage, symlinked control members, duplicate
 .PKGINFO), meta encoding is total (framed primary with
-mode and digest, percent-encoded member names, strict
-UTF-8 -- a mode difference, invalid bytes, or a crafted
-member name cannot collide with another artifact), payload
+mode, uid/gid, and digest, percent-encoded member names,
+strict UTF-8 -- a mode/owner difference, invalid bytes,
+or a crafted member name cannot collide with another artifact), payload
 rows encode entry type and device numbers, paths with
 spaces percent-encode, and every failure is a named
 nonzero exit with no partial pair -- including a failure

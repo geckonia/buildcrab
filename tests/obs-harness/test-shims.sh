@@ -1967,7 +1967,6 @@ done
 # with no waiver to shrink all refuse by name.
 for repro_case in \
     "FIXTURE_REPRO_EPOCH=1765972800|real rpm repro|smoke/full tiers only" \
-    "FIXTURE_REPRO_EPOCH=1765972800|smoke arch repro|rpm/deb profiles only" \
     "FIXTURE_REPRO_EPOCH=|smoke rpm repro|requires FIXTURE_REPRO_EPOCH" \
     "FIXTURE_REPRO_EPOCH=0123|smoke rpm repro|not a modelled epoch" \
     "FIXTURE_REPRO_EPOCH=1765972800|smoke deb dual|rpm only in dual mode" \

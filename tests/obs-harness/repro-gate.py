@@ -69,9 +69,9 @@ are operator assertions, so for rpm they are also verified
 in-artifact: every rpm meta must carry BUILDHOST
 `reproducible` and BUILDTIME at the declared epoch, or
 byte-identical arms built at another epoch would gate
-clean. Deb carries no in-artifact epoch evidence in the
-snapshot, so its declaration stays asserted, bounded by
-the artifact-byte identity. A package with no artifacts
+clean. The other backends carry no in-artifact epoch
+evidence in the snapshot, so their declaration stays
+asserted, bounded by the artifact-byte identity. A package with no artifacts
 (failed/unresolvable corpus shapes) is labelled not
 claimed, never clean evidence. Malformed evidence in
 either arm is a difference, never a pass.
@@ -118,7 +118,17 @@ EPOCH_MAX = 4_102_444_800
 PACKAGE_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+-]*(:[A-Za-z0-9][A-Za-z0-9._+-]*)?"
 )
-BACKENDS = {"rpm", "deb"}
+BACKENDS = {
+    "rpm",
+    "deb",
+    "arch",
+    "flatpak",
+    "apk",
+    "kiwi",
+    "preinstallimage",
+    "docker",
+    "productcompose",
+}
 RESULTS = {"succeeded", "failed", "unresolvable"}
 
 

@@ -125,6 +125,29 @@ package, problems = run_pair()
 check("perturbed identical artifacts clean", problems == [], problems)
 check("package named", package == "buildcrab-hello", package)
 
+# Every backend gates under the same manifest rule; the
+# rpm in-artifact epoch check is rpm-only.
+for _backend, _artifact in (
+    ("arch", "buildcrab-hello-1.0-1-x86_64.pkg.tar.zst"),
+    ("apk", "buildcrab-hello-1.0-r0.apk"),
+    ("flatpak", "buildcrab-hello.flatpak"),
+    ("kiwi", "buildcrab-hello.x86_64-1.0.tar.xz"),
+    ("preinstallimage", "preinstallimage.tar.zst"),
+    ("docker", "buildcrab-hello-1.0.x86_64-1.tar"),
+    ("productcompose", "buildcrab-hello-1.0.x86_64.tree.tar.zst"),
+):
+    _package, problems = run_pair(
+        artifacts={"_buildenv": b"<buildenv/>", _artifact: b"bytes"},
+        backend=_backend,
+        profile={"source_date_epoch": str(EPOCH)},
+    )
+    check(f"{_backend} perturbed identical artifacts clean",
+          problems == [], problems)
+
+_package, problems = run_pair(backend="nosuchbackend")
+check("unmodelled backend refuses",
+      any("not modelled" in problem for problem in problems), problems)
+
 
 def run_records_differ(_baseline, perturbed):
     (perturbed / "files" / "_statistics").write_bytes(b"<other/>")
@@ -419,7 +442,7 @@ check(
 
 def bad_backend(_baseline, perturbed):
     record = json.loads((perturbed / "repro-env.json").read_text())
-    record["backend"] = "arch"
+    record["backend"] = "nosuchbackend"
     (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
 
 

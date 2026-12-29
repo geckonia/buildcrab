@@ -5042,7 +5042,7 @@ mod tests {
     #[test]
     fn corpus_fixtures_declare_modelled_shapes() {
         // The corpus fixtures stay modelled shapes the
-        // backend declares; no entry is claimed (#152).
+        // backend declares.
         let hello = include_str!(
             "../../../tests/obs-harness/corpus/kiwi/buildcrab-hello/buildcrab-hello.kiwi"
         );

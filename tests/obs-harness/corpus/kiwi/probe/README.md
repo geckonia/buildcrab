@@ -8,7 +8,7 @@ among iso, build-type and delete/uninstall package sets),
 package), and `buildcrab-unresolvable` (image package no
 repository provides). The backend unit tests declare every
 fixture, so the shapes stay modelled; the harness legs
-consume them and no entry is claimed.
+consume them.
 
 Stock shape, probed with the installed obs-build parser
 (`Build::Kiwi::show`, deps and imagetype fields) on each

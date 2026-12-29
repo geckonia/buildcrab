@@ -20,9 +20,8 @@
 //! no install steps, staging, or config files. The source
 //! tree stands at the layout sources directory and artifacts
 //! land under the layout directories; a request shape the
-//! wrapper cannot honour refuses naming it. No provider-mode
-//! entry is claimed: claimed entries stay engine-root (apk:
-//! declaration-less); the wrapper modes are not claimed.
+//! wrapper cannot honour refuses naming it. Claimed entries
+//! stay engine-root (apk: declaration-less).
 //! Rpm is engine-root only. See
 //! `docs/backends-deb-arch-apk.md`.
 

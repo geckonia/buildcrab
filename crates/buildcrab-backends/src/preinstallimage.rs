@@ -1506,7 +1506,7 @@ mod tests {
     #[test]
     fn corpus_fixtures_declare_modelled_shapes() {
         // The corpus fixtures stay modelled shapes the
-        // backend declares; no entry is claimed (#154).
+        // backend declares.
         let hello = include_str!(
             "../../../tests/obs-harness/corpus/preinstallimage/\
              buildcrab-hello/_preinstallimage"

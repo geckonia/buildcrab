@@ -103,16 +103,15 @@ and compression pins
 the stock-preferred `zstd -19` shape so the declared
 `preinstallimage.tar.zst` name is static, where stock
 compresses on the host and falls back to gzip without
-zstd. The clean dual-run remains the claim work;
-none of it is claimed here.
+zstd.
 
 The corpus legs are wired: the preinstallimage backend
 in `corpus.sh` (smoke hello/unresolvable, full adds
 extra, projects, recipe, package files, tumbleweed
 x86_64 and factory-aarch64 aarch64 variants; the real
 tier pins the openSUSE:Factory `preinstallimage-base`
-recipe at revision 7, digest-pinned fetch, as unclaimed
-unclaimed -- its closure is the maintained
+recipe at revision 7, digest-pinned fetch -- its closure
+is the maintained
 Tumbleweed config's preinstall set the fixture projects
 carry, and the recipe materialises byte-identical,
 `Name:` line absent as upstream), fixture
@@ -139,11 +138,7 @@ tag, so a stock/modelled shape difference still
 reports per package, and a malformed line identical
 in both arms refuses by name. The aarch64 leg's
 dual-run evidence is the same prep-evidence shape as
-x86_64: differences report, no entry is claimed. Left
-for the claiming change: a clean full-tier dual-run
-against stock obs-build. The claimed entry, README
-status, and
-integration status move only with that report.
+x86_64: differences report.
 
 ## Corpus packages
 

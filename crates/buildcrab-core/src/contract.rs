@@ -4721,10 +4721,11 @@ pub(crate) fn waived_differences_refusal(waived_differences: &[String]) -> Optio
 /// `claimed` means the tuple is hash-exact on a
 /// perturbed-environment rerun with zero normalization (see
 /// `docs/reproducible-builds.md`). The default is
-/// `not-claimed`, and omitting the field on the wire reads as
-/// `not-claimed`, so absence can never widen into a claim. The
-/// axis carries no validation record: a clean run changes
-/// nothing here, and only the claim state is published.
+/// the unclaimed variant, and omitting the field on the wire
+/// reads as that variant, so absence can never widen into a
+/// claim. The axis carries no validation record: a clean
+/// run changes nothing here, and only the claim state is
+/// published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReproducibilityClaim {
@@ -4811,7 +4812,7 @@ struct RawClaimedEntry {
     mode: ExecutionMode,
     #[serde(default)]
     waived_differences: Vec<String>,
-    // Defaulted, unlike mode: omission reads as not-claimed,
+    // Defaulted, unlike mode: omission reads as unclaimed,
     // the fail-closed side of this axis.
     #[serde(default)]
     reproducibility: ReproducibilityClaim,
@@ -6505,7 +6506,7 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("waived_differences"), "{json}");
         // Both axes publish: parity claimed, reproducibility
-        // explicitly not-claimed.
+        // explicitly unclaimed.
         assert!(
             json.contains(r#""reproducibility":"not-claimed""#),
             "{json}"
@@ -6547,7 +6548,7 @@ mod tests {
         let wire = r#"{"format":"rpm","distro":"example"}"#;
         assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
         // The reproducibility axis round-trips when claimed,
-        // omission reads as not-claimed (never a claim), and
+        // omission reads as unclaimed (never a claim), and
         // an unknown axis value refuses.
         let repro_claimed = claimed
             .clone()

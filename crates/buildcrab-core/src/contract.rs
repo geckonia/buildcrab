@@ -8380,4 +8380,66 @@ mod tests {
         assert_eq!(past.len(), 513);
         assert!(ContainerAnnotation::new(vec![], Some(past), None, None).is_err());
     }
+
+    #[test]
+    fn mutants_contract_shard9_pins() {
+        // Only incarnation, disturl, and buildtime are
+        // buildenv stamps; metadata without any of them,
+        // including other fields alone, has none.
+        assert!(!BuildMetadata::default().has_buildenv_stamps());
+        assert!(
+            !BuildMetadata::default()
+                .with_package("hello")
+                .unwrap()
+                .has_buildenv_stamps()
+        );
+        assert!(
+            BuildMetadata::default()
+                .with_incarnation(0)
+                .has_buildenv_stamps()
+        );
+        assert!(
+            BuildMetadata::default()
+                .with_disturl("https://example.org/dist")
+                .unwrap()
+                .has_buildenv_stamps()
+        );
+        assert!(
+            BuildMetadata::default()
+                .with_buildtime(0)
+                .has_buildenv_stamps()
+        );
+
+        // The shortest absolute SBOM path has one normal
+        // segment; the filesystem root itself refuses.
+        assert!(SbomConfig::new("tumbleweed", "/a").is_ok());
+        assert!(SbomConfig::new("tumbleweed", "/").is_err());
+
+        // The waived-difference length bound is inclusive:
+        // 128 bytes accepts, 129 refuses.
+        let record = ClaimEvidenceRecord::new(
+            "run-9",
+            ClaimEvidenceVerdict::Clean,
+            vec!["hello".into()],
+            "2026-12-21",
+            BuildRequest::CONTRACT_VERSION,
+            "rpm",
+            "example",
+            None,
+            vec!["x86_64".into()],
+            ExecutionMode::EngineRoot,
+        )
+        .unwrap();
+        assert!(
+            record
+                .clone()
+                .with_waived_differences(vec!["x".repeat(128)])
+                .is_ok()
+        );
+        assert!(
+            record
+                .with_waived_differences(vec!["x".repeat(129)])
+                .is_err()
+        );
+    }
 }

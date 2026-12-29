@@ -607,14 +607,15 @@ pub fn preinstallimage_profile_environment(
 
 /// The productcompose reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the closure install steps,
-/// the product-composer step, and the milestone writer
-/// step, and the writer-owned milestone stamps pin mode
-/// 0644 and the epoch mtime.
-/// The bound is the composer itself: the tree, iso, and
-/// report bytes product-composer writes stay its own, so
-/// a composer-internal timestamp, ordering, or umask the
-/// environment does not reach is detected by the
+/// The backend stamps it on the product-composer step,
+/// the milestone writer step, and the closure install
+/// transactions, runs the composer under the canonical
+/// umask, and the writer-owned milestone stamps pin mode
+/// 0644 and the epoch mtime. The bound is the composer
+/// itself: the tree, iso, and report bytes
+/// product-composer writes stay its own, so a
+/// composer-internal timestamp or ordering the
+/// environment and umask do not reach is detected by the
 /// perturbed-rerun gate, never claimed.
 pub fn productcompose_profile_environment(
     epoch: u64,
@@ -628,16 +629,19 @@ pub fn productcompose_profile_environment(
 /// build environment. The backend stamps it on the
 /// closure install steps, the kiwi-ng step, and every
 /// writer step beside it (container postprocess,
-/// package summaries, SBOM generation), so timezone,
-/// locale, hostname, and hash seeds travel beside
-/// `SOURCE_DATE_EPOCH` instead of leaking ambient host
-/// values into the image description build. The bound
-/// is kiwi-ng itself: the image bytes it writes stay
-/// its own, so a kiwi-internal timestamp, ordering, or
-/// umask the environment does not reach -- and the
-/// mount-populated filesystem shapes an epoch alone
-/// does not make bit-identical -- are detected by the
-/// perturbed-rerun gate, never claimed.
+/// package summaries, SBOM generation), and runs
+/// kiwi-ng under the
+/// canonical umask, so timezone, locale, hostname, and
+/// hash seeds travel beside `SOURCE_DATE_EPOCH` instead
+/// of leaking ambient host values into the image
+/// description build. The profile arms only on the
+/// offline archive types; a declared epoch beside a
+/// mount-populated filesystem or disk type refuses by
+/// name. The bound is kiwi-ng itself: the archive bytes
+/// it writes stay its own, so a kiwi-internal timestamp
+/// or ordering the environment and umask do not reach
+/// is detected by the perturbed-rerun gate, never
+/// claimed.
 pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

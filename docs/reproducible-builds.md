@@ -442,46 +442,49 @@ stay executor-owned.
 
 - productcompose: a declared `source_date_epoch` arms
   the profile instead of refusing at the request-field
-  check: the product-composer step and the milestone
-  writer step carry the canonical build environment,
-  and the writer-owned milestone stamps pin mode 0644
-  and the epoch mtime, removing any pre-existing stamp
-  first. Bounds not pinned: the tree, iso, and report
-  bytes stay product-composer's own, so a
-  composer-internal timestamp, ordering, or umask the
-  environment does not reach varies until that shape is
-  modelled. The closure install steps carry the
-  canonical build environment. No claim covers the
-  composer-internal shapes (#303).
+  check: the product-composer step, the milestone
+  writer step, and the closure install transactions
+  carry the canonical build environment, the composer
+  step runs under the canonical umask, and the
+  writer-owned milestone stamps pin mode 0644 and the
+  epoch mtime, removing any pre-existing stamp first.
+  Bounds not pinned: the tree, iso, and report bytes
+  stay product-composer's own, so a composer-internal
+  timestamp or ordering the environment and umask do
+  not reach varies until that shape is modelled. No
+  claim covers those shapes.
 
 - kiwi: a declared `source_date_epoch` arms the profile
-  on every appliance type instead of refusing or
-  dropping beside a non-container type: the kiwi-ng step
-  and every writer step beside it (container
-  postprocess, package summaries, SBOM generation)
+  on the offline archive types (`docker`, `oci`, `wsl`,
+  `appx`, `tbz`): the kiwi-ng step runs under the
+  canonical umask and it, every writer step beside it
+  (container postprocess, package summaries, SBOM
+  generation), and the closure install transactions
   carry the canonical build environment, and the
   containerinfo/SBOM buildtime stamps are the judged
   epoch instead of wall time or a differing metadata
-  stamp. A judged `container-timestamp` flag (numeric,
+  stamp. A declared epoch beside a mount-populated
+  filesystem or disk type (`oem`, `iso`, `kis`, `pxe`, a
+  filesystem type, or an unmodelled type) refuses by
+  name: an epoch alone does not make a mounted
+  filesystem image bit-identical. A judged
+  `container-timestamp` flag (numeric,
   `source_date_epoch`, or `scm`) stamps the same
   environment on the docker/oci container types stock
   stamps; a flag naming a different epoch than the
   declared one refuses instead of picking a winner, a
   `source_date_epoch` flag with no declared epoch
   refuses, an explicit zero flag pin stays the stock
-  stamp alone with no profile armed, and a numeric or
-  `scm` flag on a non-container type passes judged and
-  unstamped as stock does. Bounds not pinned: the image
-  bytes stay kiwi-ng's own, so a kiwi-internal
-  timestamp, ordering, or umask the environment does
-  not reach and the mount-populated filesystem shapes
-  an epoch alone does not make bit-identical vary until
-  those shapes are modelled. The closure install steps
-  carry the canonical build environment under the
-  judged epoch, declared or flag-only alike; an
-  explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
-  alone there, as on the build steps. No claim covers
-  the kiwi-internal shapes (#303).
+  stamp alone with no profile armed, and a numeric,
+  `scm`, or `source_date_epoch` flag on a
+  mount-populated type passes judged and unstamped as
+  stock does. Bounds not pinned: the archive bytes stay
+  kiwi-ng's own, so a kiwi-internal timestamp or
+  ordering the environment and umask do not reach
+  varies until that shape is modelled. An explicit
+  zero flag pin stamps `SOURCE_DATE_EPOCH=0` alone on
+  the closure install steps, as on the build steps. No
+  claim covers the kiwi-internal shapes.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under

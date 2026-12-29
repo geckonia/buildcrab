@@ -2545,7 +2545,11 @@ def buildenv_problems_and_stamp(snap, expected):
                     child.tag in ("srcmd5", "verifymd5")
                     and bool(re.fullmatch(r"[0-9a-f]{32}", text))
                 )
-                or (child.tag == "versrel" and evr_ok(text))
+                or (
+                    child.tag == "versrel"
+                    and obs_model.versrel_ok(
+                        text, expected.get("backend"))
+                )
                 or (
                     child.tag == "bcnt"
                     and canonical_int(text, 1, 10**6) is not None
@@ -8701,6 +8705,38 @@ def compare(
             ]
     if project is None:
         project = BACKEND_PROJECTS[backend]
+    # An absent snapshot directory is one diff per
+    # arm/package: the arm was not attempted (or its
+    # snapshot never landed), and the cascade of
+    # unreadable-evidence diffs a missing directory
+    # otherwise produces only buries that fact. A present
+    # but malformed snapshot still diffs in full below.
+    absent = []
+    for label, snap_dir in (("stock", stock_dir),
+                            ("engine", engine_dir)):
+        _info, error = safe_lstat(Path(snap_dir))
+        if error is not None and error.errno == errno.ENOENT:
+            absent.append(label)
+    if absent:
+        package = None
+        for label, snap_dir in (("stock", stock_dir),
+                                ("engine", engine_dir)):
+            if label in absent:
+                continue
+            snap, _problems = load_snapshot(snap_dir)
+            package = snap["result"].get("package")
+            if package:
+                break
+        if not package:
+            for snap_dir in (stock_dir, engine_dir):
+                if IDENTITY_RE.fullmatch(Path(snap_dir).name):
+                    package = Path(snap_dir).name
+                    break
+            else:
+                package = "?"
+        return package, [
+            f"{label} snapshot is absent" for label in absent
+        ]
     stock, stock_problems = load_snapshot(stock_dir)
     engine, engine_problems = load_snapshot(engine_dir)
     package = stock["result"].get("package") or engine["result"].get("package")

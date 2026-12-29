@@ -2289,9 +2289,10 @@ PYEOF
 # reuse it.
 aux_conf=""
 body_file=""
+reason_file=""
 config_tmp=""
 cleanup_temp_files() {
-    rm -f "$aux_conf" "$body_file" "$config_tmp"
+    rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp"
     if [ -n "$aux_conf" ]; then
         rm -f "$aux_conf.qemu"
     fi
@@ -2811,7 +2812,10 @@ fi
 
 buildinfo_resolved() {
     # $1 = buildinfo body file; prints the bdep count when the
-    # document is complete and resolved, nonzero otherwise.
+    # document is complete and resolved, nonzero otherwise
+    # with the rejection reason on stderr, so the wait below
+    # can preserve why the last judged body refused instead
+    # of reporting a bare timeout.
     # Parse the complete XML against the shared model in
     # obs_model.py (the same buildinfo schema run-harness.sh
     # judges the unresolvable diagnostic with, each field in
@@ -2837,6 +2841,8 @@ with open(sys.argv[2], "rb") as body:
 # declaration or namespace construct is modelled evidence.
 root, problem = obs_model.parse_xml_document(data)
 if problem is not None or root is None:
+    print(f"buildinfo {problem or 'is not modelled'}",
+          file=sys.stderr)
     sys.exit(1)
 # A document for another project, repository, arch, or
 # package (or naming none of them), an error anywhere in
@@ -2848,11 +2854,23 @@ expect = dict(
     arch=sys.argv[5], package=sys.argv[6],
     backend=sys.argv[7])
 if obs_model.buildinfo_modelled(root, expect) is not True:
+    # Diagnostics only; the verdict above stands whatever
+    # the reason probe returns, and a model without the
+    # probe still refuses with the generic phrase.
+    probe = getattr(obs_model, "buildinfo_problem", None)
+    reason = probe(root, expect) if callable(probe) else None
+    print(reason if type(reason) is str and reason
+          else "buildinfo is not modelled", file=sys.stderr)
     sys.exit(1)
-if any(child.tag == "error" for child in root):
+errors = [child for child in root if child.tag == "error"]
+if errors:
+    text = " ".join((errors[0].text or "").split())
+    print(f"buildinfo carries an error: {text[:500]}",
+          file=sys.stderr)
     sys.exit(1)
 deps = [child for child in root if child.tag == "bdep"]
 if not deps:
+    print("buildinfo carries no bdep elements", file=sys.stderr)
     sys.exit(1)
 print(len(deps))
 PYEOF
@@ -2865,7 +2883,16 @@ BUDGET_WAIT_DEADLINE="$deadline"
 buildinfo_started=$SECONDS
 buildinfo_last_report=$SECONDS
 body_file="$(mktemp)"
+reason_file="$(mktemp)"
 # Removed by the cleanup_temp_files EXIT trap above.
+# The last judged evidence, preserved across polls: a
+# later 404/transport-empty poll must not overwrite the
+# HTTP status, body and rejection reason of the buildinfo
+# that actually refused, or the timeout diagnostic reports
+# an empty body and no reason for a shaped refusal.
+preserved_http=""
+preserved_body=""
+preserved_reason=""
 attempt=0
 while true; do
     attempt=$((attempt + 1))
@@ -2880,14 +2907,28 @@ while true; do
             ;;
     esac
     last_body="$(budget_run_bounded 30 cat "$body_file")" || last_body=""
-    if [ "$http_code" = "200" ] \
-        && deps="$(buildinfo_resolved "$body_file")"; then
-        echo "Buildinfo resolved after $attempt poll(s): $deps deps."
-        break
+    if [ "$http_code" = "200" ]; then
+        if deps="$(buildinfo_resolved "$body_file" \
+                2>"$reason_file")"; then
+            echo "Buildinfo resolved after $attempt poll(s): $deps deps."
+            break
+        fi
+        preserved_http="$http_code"
+        preserved_body="$last_body"
+        preserved_reason="$(budget_run_bounded 30 \
+            head -c 500 "$reason_file")" || preserved_reason=""
+    elif [ -n "$last_body" ] && [ -z "$preserved_body" ]; then
+        # No judged buildinfo yet: keep the first non-empty
+        # error body as the diagnostic, not whichever empty
+        # poll happens to land on the deadline.
+        preserved_http="$http_code"
+        preserved_body="$last_body"
+        preserved_reason="buildinfo request returned HTTP $http_code"
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "buildinfo did not resolve within cap ${POLL_TIMEOUT_SECONDS}s (budget remaining $(budget_remaining)s, last HTTP $http_code)" >&2
-        printf '%s\n' "$last_body" >&2
+        echo "buildinfo did not resolve within cap ${POLL_TIMEOUT_SECONDS}s (budget remaining $(budget_remaining)s, last HTTP $http_code, preserved HTTP ${preserved_http:-none})" >&2
+        echo "buildinfo rejection: ${preserved_reason:-no buildinfo body was judged}" >&2
+        printf '%s\n' "$preserved_body" >&2
         unset BUDGET_WAIT_DEADLINE
         budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c \
             'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true

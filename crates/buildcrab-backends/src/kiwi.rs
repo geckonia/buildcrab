@@ -1078,12 +1078,12 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     fail \"both $tar and $xz exist; refusing to overwrite\"; fi; \
     tmp=$(mktemp) || fail 'cannot create a temporary file'; \
     if xzdec < \"$xz\" > \"$tmp\" && test -s \"$tmp\" && mv \"$tmp\" \"$tar\" && { chmod \"$mode\" \"$tar\" || { rm -f \"$tar\"; fail \"cannot set mode $mode on $tar\"; }; }; then :; \
-    else rm -f \"$tmp\"; fail \"uncompressing $xz failed\"; fi; \
+    else rm -f \"$tmp\" \"$tar\"; fail \"uncompressing $xz failed\"; fi; \
     if test -e \"$xz.sha256\"; then \
-    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    tmp=$(mktemp) || { rm -f \"$tar\"; fail 'cannot create a temporary file'; }; \
     if (cd \"$dir\" && sha256sum \"${tar##*/}\") > \"$tmp\" && test -s \"$tmp\" && \
-    mv \"$tmp\" \"$tar.sha256\" && { chmod \"$mode\" \"$tar.sha256\" || { rm -f \"$tar.sha256\"; fail \"cannot set mode $mode on $tar.sha256\"; }; }; then rm -f \"$xz\" \"$xz.sha256\"; \
-    else rm -f \"$tmp\"; fail \"regenerating sha256 for $tar failed\"; fi; \
+    mv \"$tmp\" \"$tar.sha256\" && { chmod \"$mode\" \"$tar.sha256\" || { rm -f \"$tar.sha256\" \"$tar\"; fail \"cannot set mode $mode on $tar.sha256\"; }; }; then rm -f \"$xz\" \"$xz.sha256\"; \
+    else rm -f \"$tmp\" \"$tar\"; fail \"regenerating sha256 for $tar failed\"; fi; \
     else rm -f \"$xz\"; fi; done; \
     for tar in \"$dir\"/*.docker.tar \"$dir\"/*.oci.tar; do \
     test -e \"$tar\" || test -L \"$tar\" || continue; \
@@ -1099,7 +1099,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     if printf '%s%s%s' \"$prefix\" \"$base\" \"$suffix\" > \"$tmp\" && \
     test -s \"$tmp\" && mv \"$tmp\" \"$info\" && { chmod \"$mode\" \"$info\" || { rm -f \"$info\"; fail \"cannot set mode $mode on $info\"; }; }; then found=1; \
     made=\"$made$info\n\"; \
-    else rm -f \"$tmp\"; fail \"writing containerinfo for $tar failed\"; fi; \
+    else rm -f \"$tmp\" \"$info\"; fail \"writing containerinfo for $tar failed\"; fi; \
     case \"$base\" in *.oci.tar) containerformat=oci;; \
     *) containerformat=docker;; esac; \
     for format in $formats; do \
@@ -1124,7 +1124,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     fail \"generate_sbom produced an empty $format SBOM from $base\"; }; \
     if mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; }; then \
     made=\"$made$out\n\"; \
-    else rm -f \"$tmp\"; fail \"cannot write $out\"; fi; \
+    else rm -f \"$tmp\" \"$out\"; fail \"cannot write $out\"; fi; \
     done; \
     done; \
     test \"$found\" = 1 || fail \"no docker/oci container archive in $dir\"";
@@ -3088,8 +3088,124 @@ mod tests {
             );
             assert!(!stderr.contains(misleading), "{name}: {stderr}");
             assert!(!case_dir.join(artifact).exists(), "{name} artifact removed");
+            if name == "chmod-sha256" {
+                // The decompressed tar goes too, keeping
+                // the compressed pair, so a retry after
+                // restoring chmod succeeds instead of
+                // refusing to overwrite the tar.
+                assert!(!case_dir.join("img.docker.tar").exists(), "tar removed");
+                assert!(case_dir.join("img.docker.tar.xz").exists(), "xz kept");
+                assert!(
+                    case_dir.join("img.docker.tar.xz.sha256").exists(),
+                    "xz sha256 kept"
+                );
+                std::fs::remove_file(bin.join("chmod")).unwrap();
+                let out = run(&script, &case_dir);
+                assert!(
+                    out.status.success(),
+                    "retry: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(case_dir.join("img.docker.tar").exists());
+                assert!(case_dir.join("img.docker.tar.sha256").exists());
+                assert!(!case_dir.join("img.docker.tar.xz").exists());
+            }
         }
-        std::fs::remove_file(bin.join("chmod")).unwrap();
+        std::fs::remove_file(bin.join("chmod")).ok();
+        // Sibling sha256-stage failures after the tar
+        // is decompressed (generation, temporary file)
+        // leave the same retryable state: tar removed,
+        // compressed pair kept.
+        for (name, tool, body) in [
+            ("sha256sum-fail", "sha256sum", "exit 1"),
+            (
+                "sha256-mktemp-fail",
+                "mktemp",
+                "if test -e \"$SBOM_LOG.mktemp\"; then exit 1; fi; \
+                 touch \"$SBOM_LOG.mktemp\"; exec /usr/bin/mktemp \"$@\"",
+            ),
+        ] {
+            stub(tool, body);
+            let case_dir = dir.join(name);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            for file in ["img.docker.tar.xz", "img.docker.tar.xz.sha256"] {
+                std::fs::write(case_dir.join(file), "archive").unwrap();
+            }
+            let out = run(&script, &case_dir);
+            assert!(!out.status.success(), "{name} must fail");
+            assert!(
+                !case_dir.join("img.docker.tar").exists(),
+                "{name} tar removed"
+            );
+            assert!(
+                case_dir.join("img.docker.tar.xz").exists(),
+                "{name} xz kept"
+            );
+            assert!(
+                case_dir.join("img.docker.tar.xz.sha256").exists(),
+                "{name} xz sha256 kept"
+            );
+            std::fs::remove_file(bin.join(tool)).unwrap();
+            std::fs::remove_file(dir.join("sbom.log.mktemp")).ok();
+            let out = run(&script, &case_dir);
+            assert!(
+                out.status.success(),
+                "{name} retry: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(case_dir.join("img.docker.tar").exists(), "{name} retry tar");
+            assert!(
+                !case_dir.join("img.docker.tar.xz").exists(),
+                "{name} retry xz gone"
+            );
+        }
+        // An mv that creates the destination and then
+        // fails (cross-device copy) leaves no guarded
+        // destination behind: retry succeeds.
+        for (name, pattern, files, artifact) in [
+            (
+                "mv-tar",
+                "*.docker.tar",
+                &["img.docker.tar.xz", "img.docker.tar.xz.sha256"][..],
+                "img.docker.tar",
+            ),
+            (
+                "mv-info",
+                "*.containerinfo",
+                &["img.docker.tar"][..],
+                "img.docker.containerinfo",
+            ),
+            (
+                "mv-sbom",
+                "*.cdx.json",
+                &["img.docker.tar"][..],
+                "img.docker.cdx.json",
+            ),
+        ] {
+            stub(
+                "mv",
+                &format!(
+                    "case \"$2\" in {pattern}) cp \"$1\" \"$2\"; exit 1;; \
+                     *) exec /bin/mv \"$@\";; esac"
+                ),
+            );
+            let case_dir = dir.join(name);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            for file in files {
+                std::fs::write(case_dir.join(file), "archive").unwrap();
+            }
+            let out = run(&script, &case_dir);
+            assert!(!out.status.success(), "{name} mv failure must fail");
+            assert!(!case_dir.join(artifact).exists(), "{name} artifact removed");
+            std::fs::remove_file(bin.join("mv")).unwrap();
+            let out = run(&script, &case_dir);
+            assert!(
+                out.status.success(),
+                "{name} retry: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(case_dir.join(artifact).exists(), "{name} retry artifact");
+        }
         // A missing tool fails before any sidecar.
         let missing = args[1].replace("/usr/lib/build/generate_sbom", "/nonexistent/generate_sbom");
         let out = run(&missing, &target);

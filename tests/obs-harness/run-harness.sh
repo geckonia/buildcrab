@@ -13,7 +13,7 @@
 #     bash run-harness.sh smoke rpm repro
 #                                    # perturbed-rerun gate
 #
-# Repro mode (smoke/full, rpm/deb only) runs the engine arm
+# Repro mode (smoke/full, every backend) runs the engine arm
 # twice, the second under a perturbed outer environment
 # (timezone, locale, TMPDIR, umask, junk environment, HOME,
 # CPU affinity, build-root path, directory order, hostname,
@@ -197,13 +197,6 @@ if [ "$MODE" = repro ]; then
         smoke|full) ;;
         *)
             echo "run-harness: repro mode is modelled on smoke/full tiers only, not $TIER; refusing" >&2
-            exit 1
-            ;;
-    esac
-    case "$BACKEND" in
-        rpm|deb) ;;
-        *)
-            echo "run-harness: repro mode is modelled for rpm/deb profiles only, not $BACKEND; refusing" >&2
             exit 1
             ;;
     esac
@@ -1692,11 +1685,15 @@ if backend == "rpm":
         "buildhost": "reproducible",
         "source_date_epoch": epoch,
     }
-else:
+elif backend == "deb":
     profile = {
         "deb_build_maint_options":
             "reproducible=+timeless,+fixfilepath,+fixdebugpath",
         "dpkg_deb_threads_max": "1",
+        "source_date_epoch": epoch,
+    }
+else:
+    profile = {
         "source_date_epoch": epoch,
     }
 record = {

@@ -119,7 +119,7 @@ dev loop; the corpus tiers carry the stock comparison and
 perturbed rerun per case on demand.
 
 The corpus repro gate is `run-harness.sh <smoke|full>
-<rpm|deb> repro` with a declared `FIXTURE_REPRO_EPOCH`:
+<backend> repro` with a declared `FIXTURE_REPRO_EPOCH`:
 the engine arm reruns under a perturbed outer environment
 (timezone, locale, `TMPDIR`, umask, junk environment,
 `HOME`, CPU affinity pinned so the CPU count differs,

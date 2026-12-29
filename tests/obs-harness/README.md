@@ -289,7 +289,7 @@ are single-sourced in `corpus.sh`, shared by the driver and
 the fixture provisioner.
 
 The reproducible perturbed-rerun gate runs the engine arm
-twice on the smoke/full tiers (rpm/deb profiles only), the
+twice on the smoke/full tiers (every backend), the
 second under a perturbed outer environment (timezone,
 locale, `TMPDIR`, umask, junk environment, `HOME`, CPU
 affinity pinned with `taskset` so the CPU count differs,

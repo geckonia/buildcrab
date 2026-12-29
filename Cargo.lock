@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "buildcrab-backends",
  "buildcrab-core",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-backends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alpm-srcinfo",
  "alpm-types 0.13.0",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "globset",

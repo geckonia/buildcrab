@@ -1,0 +1,19 @@
+product_compose_schema: 0.2
+vendor: example
+name: buildcrab-extra
+version: 1.0
+milestone: Beta1
+architectures: [x86_64, aarch64]
+source: drop
+debug: drop
+content: [mainset]
+flavors:
+  extra:
+    name: buildcrab-extra-extra
+    content: [extraset]
+packagesets:
+- name: mainset
+  packages: [bash]
+- name: extraset
+  add: [mainset]
+  packages: [coreutils]

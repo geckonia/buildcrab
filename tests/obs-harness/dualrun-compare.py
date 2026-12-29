@@ -562,6 +562,23 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-preinstallimage",
         "aux_project": "",
     },
+    # Unclaimed: the saved archive beside its
+    # containerinfo/packages sidecars, stem carrying
+    # the fixture arch and scheduler release.
+    "docker": {
+        "recipe": "Dockerfile",
+        "buildtype": "docker",
+        "project": "buildcrab:stage2-docker",
+        "aux_project": "buildcrab:stage2-docker-tw",
+    },
+    # Unclaimed: composer output under OTHER, exact
+    # names modelled per corpus package.
+    "productcompose": {
+        "recipe": "{package}.productcompose",
+        "buildtype": "productcompose",
+        "project": "buildcrab:stage2-productcompose",
+        "aux_project": "buildcrab:stage2-productcompose-tw",
+    },
 }
 BACKEND_RECIPES = {
     backend: descriptor["recipe"]
@@ -617,6 +634,10 @@ FIXTURE_PROJECTS = {
     ("kiwi", "factory-aarch64"): "buildcrab:stage2-kiwi-aarch64",
     ("preinstallimage", "factory-aarch64"):
         "buildcrab:stage2-preinstallimage-aarch64",
+    ("docker", "factory-aarch64"):
+        "buildcrab:stage2-docker-aarch64",
+    ("productcompose", "factory-aarch64"):
+        "buildcrab:stage2-productcompose-aarch64",
 }
 # Variant auxiliary projects (corpus.sh
 # fixture_aux_project): a pair absent here keeps the
@@ -624,6 +645,10 @@ FIXTURE_PROJECTS = {
 FIXTURE_AUX_PROJECTS = {
     ("kiwi", "factory-aarch64"):
         "buildcrab:stage2-kiwi-tw-aarch64",
+    ("docker", "factory-aarch64"):
+        "buildcrab:stage2-docker-tw-aarch64",
+    ("productcompose", "factory-aarch64"):
+        "buildcrab:stage2-productcompose-tw-aarch64",
     # The kernel auxiliary the i586 leg paths to for the
     # exported x86_64 kernel-obs-build vminstall.
     ("rpm", "factory-i586"):
@@ -654,7 +679,8 @@ FIXTURE_VARIANTS = {
         "arches": frozenset({"x86_64"}),
     },
     "factory-aarch64": {
-        "backends": frozenset({"rpm", "kiwi", "preinstallimage"}),
+        "backends": frozenset({"rpm", "kiwi", "preinstallimage",
+                              "docker", "productcompose"}),
         "default_arch": "aarch64",
         "arches": frozenset({"aarch64"}),
     },
@@ -1328,6 +1354,63 @@ def normalized_kiwi_name(name, stamp=None):
     return f"{base}.{arch}-{version}-incarnation{tail}{sidecar}"
 
 
+DOCKER_ARTIFACT_SUFFIXES = (
+    ".tar", ".containerinfo", ".packages",
+    ".basepackages", ".pkgsummaries", ".spdx.json",
+    ".cdx.json", ".spdx3.json",
+)
+_DOCKER_ARTIFACT_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<version>[^-]+)\.(?P<arch>[A-Za-z0-9_]+)"
+    r"-(?P<release>[^-]+)"
+    r"(?P<suffix>\.tar|\.containerinfo|\.packages"
+    r"|\.basepackages|\.pkgsummaries|\.spdx\.json"
+    r"|\.cdx\.json|\.spdx3\.json)$")
+
+
+def parse_docker_artifact_name(name, package=None):
+    """(stem, version, arch, release, suffix) or None.
+
+    The stock docker stem is name-version.arch-release
+    beside one modelled suffix; the stem names the
+    corpus package when a package is given.
+    """
+    if "/" in name:
+        return None
+    match = _DOCKER_ARTIFACT_RE.match(name)
+    if match is None:
+        return None
+    if package is not None and match.group("stem") != \
+            source_package(package):
+        return None
+    return (match.group("stem"), match.group("version"),
+            match.group("arch"), match.group("release"),
+            match.group("suffix"))
+
+
+PRODUCTCOMPOSE_ARTIFACT_SUFFIXES = (
+    ".report", ".iso", ".tar", ".tar.gz", ".tar.xz",
+    ".tar.zst", ".milestone", ".sha256", ".sha512",
+    ".rpm", ".xml", ".xml.gz", ".json",
+)
+
+
+def parse_productcompose_artifact_name(name, package=None):
+    """The name when it is a modelled composer output.
+
+    Composer output nests under OTHER: a safe relative
+    path whose final component carries a modelled
+    suffix, or a repodata member. Anything else is
+    unmodelled, never digest parity.
+    """
+    if not safe_binary_name(name):
+        return None
+    base = name.rsplit("/", 1)[-1]
+    if "/repodata/" in f"/{name}" or \
+            base.endswith(PRODUCTCOMPOSE_ARTIFACT_SUFFIXES):
+        return name
+    return None
+
+
 def binary_name_ok(name, package, backend="rpm", listed=None):
     """A modelled binary name for this snapshot package.
 
@@ -1376,8 +1459,14 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
         # to unmodelled below.
         if parse_deb_bookkeeping_name(name, package) is not None:
             return True
+    if backend == "productcompose":
+        return parse_productcompose_artifact_name(
+            name, package) is not None
     if not package or "/" in name:
         return False
+    if backend == "docker":
+        return parse_docker_artifact_name(
+            name, package) is not None
     if backend == "kiwi":
         # Only the modelled stock artifact shape for
         # this package's own image; a foreign or
@@ -1748,6 +1837,10 @@ def normalized_binary_name(name, stamp=None, package=None):
         return name
     if parse_kiwi_artifact_name(name, package) is not None:
         return normalized_kiwi_name(name, stamp)
+    docker = parse_docker_artifact_name(name, package)
+    if docker is not None:
+        stem, version, arch, _release, suffix = docker
+        return f"{stem}-{version}.{arch}-incarnation{suffix}"
     return normalized_deb_name(name, stamp, package)
 
 
@@ -1793,6 +1886,9 @@ def stamped_artifacts(binaries):
         elif parse_kiwi_artifact_name(name) is not None:
             parsed = parse_kiwi_artifact_name(name)
             rows.append((name, parsed[3], parsed[4], False))
+        elif parse_docker_artifact_name(name) is not None:
+            parsed = parse_docker_artifact_name(name)
+            rows.append((name, parsed[1], parsed[3], False))
         else:
             # Deb bookkeeping carries the same stamp slot
             # (orig excepted: upstream version, no stamp),
@@ -9831,7 +9927,8 @@ def compare(
     # stable marker, so its failing shape judges by
     # result and the started/failed markers.
     if (source_package(package) == "buildcrab-failing"
-            and backend != "kiwi"):
+            and backend not in ("kiwi", "docker",
+                                "productcompose")):
         for label, snap in (("stock", stock), ("engine", engine)):
             if "buildcrab harness deliberate failure" not in snap["log.txt"]:
                 diffs.append(
@@ -10064,6 +10161,41 @@ def compare(
             # the engine header prints one and a succeeded
             # engine log without it is still absence.
             if label != "stock" and "building" not in markers:
+                diffs.append(
+                    f"{label} succeeded but log lacks building marker"
+                )
+            continue
+        if backend in ("docker", "productcompose"):
+            parse = (parse_docker_artifact_name
+                     if backend == "docker"
+                     else parse_productcompose_artifact_name)
+            artifacts = [
+                name for name in snap["binaries"]
+                if parse(name, arm_package) is not None
+            ]
+            if not artifacts:
+                diffs.append(
+                    f"{label} succeeded but lists no {backend} "
+                    f"artifact of {arm_package!r}: "
+                    f"{snap['binaries']!r}"
+                )
+            if backend == "docker":
+                for suffix in (".tar", ".containerinfo",
+                               ".packages"):
+                    if not any(name.endswith(suffix)
+                               for name in artifacts):
+                        diffs.append(
+                            f"{label} succeeded but lists no "
+                            f"docker {suffix} artifact: "
+                            f"{snap['binaries']!r}"
+                        )
+            for required in ("_buildenv", "_statistics"):
+                if required not in snap["binaries"]:
+                    diffs.append(
+                        f"{label} succeeded but lists no {required}: "
+                        f"{snap['binaries']!r}"
+                    )
+            if "building" not in markers:
                 diffs.append(
                     f"{label} succeeded but log lacks building marker"
                 )

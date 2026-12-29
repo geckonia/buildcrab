@@ -5,8 +5,9 @@
 # an arm provisions one corpus and compares another.
 # Sourced, not executed.
 #
-# Backends: rpm, deb, arch, flatpak, apk, kiwi, and
-# preinstallimage. Kiwi and preinstallimage are
+# Backends: rpm, deb, arch, flatpak, apk, kiwi,
+# preinstallimage, docker, and productcompose. Kiwi,
+# preinstallimage, docker, and productcompose are
 # unclaimed: their legs dual-run against
 # stock and report differences (the engine refuses the
 # unclaimed entry at init). Kiwi's real tier pins one small
@@ -76,7 +77,7 @@
 # backend_status <backend>: echoes ok or unknown.
 backend_status() {
     case "$1" in
-        rpm|deb|arch|flatpak|apk|kiwi|preinstallimage) echo ok ;;
+        rpm|deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -124,7 +125,7 @@ tier_budget_seconds() {
 # shellcheck disable=SC2034
 tier_packages() {
     case "$1:$2" in
-        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke|apk:smoke|kiwi:smoke)
+        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke|apk:smoke|kiwi:smoke|docker:smoke|productcompose:smoke)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-failing
@@ -193,7 +194,7 @@ tier_packages() {
                 buildcrab-unresolvable
             )
             ;;
-        arch:full|flatpak:full|apk:full|kiwi:full)
+        arch:full|flatpak:full|apk:full|kiwi:full|docker:full|productcompose:full)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-extra
@@ -230,7 +231,7 @@ tier_packages() {
 backend_project() {
     case "$1" in
         rpm) echo "buildcrab:stage2" ;;
-        deb|arch|flatpak|apk|kiwi|preinstallimage) echo "buildcrab:stage2-$1" ;;
+        deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose) echo "buildcrab:stage2-$1" ;;
         *) return 1 ;;
     esac
 }
@@ -250,6 +251,8 @@ backend_aux_project() {
         arch) echo "buildcrab:stage2-arch-extra" ;;
         flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
         kiwi) echo "buildcrab:stage2-kiwi-tw" ;;
+        docker) echo "buildcrab:stage2-docker-tw" ;;
+        productcompose) echo "buildcrab:stage2-productcompose-tw" ;;
         *) return 1 ;;
     esac
 }
@@ -280,6 +283,10 @@ fixture_aux_project() {
     case "$1:$2" in
         kiwi:factory-aarch64)
             echo "buildcrab:stage2-kiwi-tw-aarch64" ;;
+        docker:factory-aarch64)
+            echo "buildcrab:stage2-docker-tw-aarch64" ;;
+        productcompose:factory-aarch64)
+            echo "buildcrab:stage2-productcompose-tw-aarch64" ;;
         rpm:factory-i586)
             echo "buildcrab:stage2-rpm-i586-kernel" ;;
         *) backend_aux_project "$1" ;;
@@ -343,6 +350,8 @@ backend_recipe() {
         apk) echo "APKBUILD" ;;
         kiwi) echo "$base.kiwi" ;;
         preinstallimage) echo "_preinstallimage" ;;
+        docker) echo "Dockerfile" ;;
+        productcompose) echo "$base.productcompose" ;;
         *) return 1 ;;
     esac
 }
@@ -554,6 +563,19 @@ package_files() {
             # Stock finds the recipe only as the package's
             # single file, so the upload is exactly it.
             FILES=(_preinstallimage)
+            ;;
+        docker)
+            case "$base" in
+                buildcrab-failing)
+                    FILES=(Dockerfile)
+                    ;;
+                *)
+                    FILES=(Dockerfile hello.txt)
+                    ;;
+            esac
+            ;;
+        productcompose)
+            FILES=("$base.productcompose")
             ;;
         *)
             return 1
@@ -768,7 +790,7 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64|rpm:factory-i586|rpm:factory-ppc64le|rpm:factory-s390x|rpm:factory-riscv64) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed|kiwi:tumbleweed|kiwi:factory-aarch64|preinstallimage:tumbleweed|preinstallimage:factory-aarch64|docker:tumbleweed|docker:factory-aarch64|productcompose:tumbleweed|productcompose:factory-aarch64) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -790,6 +812,10 @@ fixture_project() {
         kiwi:factory-aarch64) echo "buildcrab:stage2-kiwi-aarch64" ;;
         preinstallimage:factory-aarch64)
             echo "buildcrab:stage2-preinstallimage-aarch64" ;;
+        docker:factory-aarch64)
+            echo "buildcrab:stage2-docker-aarch64" ;;
+        productcompose:factory-aarch64)
+            echo "buildcrab:stage2-productcompose-aarch64" ;;
         *:tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac

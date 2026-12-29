@@ -1,0 +1,15 @@
+product_compose_schema: 0.2
+vendor: example
+name: buildcrab-failing
+version: 1.0
+architectures: [x86_64, aarch64]
+source: drop
+debug: drop
+content: [mainset]
+packagesets:
+- name: mainset
+  packages: [bash]
+iso:
+  publisher: Example
+  volume_id: BUILCRAB_FAILING
+  checksums: [sha256]

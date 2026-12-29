@@ -292,7 +292,7 @@ install_call_flatpak_builder_shim() {
     # $4 = shim, $5 = mountinfo to read.
     case "$1" in
         flatpak) ;;
-        rpm|deb|arch|apk|kiwi|preinstallimage)
+        rpm|deb|arch|apk|kiwi|preinstallimage|docker|productcompose)
             echo "worker-entry: call-flatpak-builder shim not needed for $1 backend"
             return 0
             ;;

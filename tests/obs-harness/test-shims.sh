@@ -7020,6 +7020,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status apk)" = ok ] || exit 1
     [ "$(backend_status kiwi)" = ok ] || exit 1
     [ "$(backend_status preinstallimage)" = ok ] || exit 1
+    [ "$(backend_status docker)" = ok ] || exit 1
+    [ "$(backend_status productcompose)" = ok ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1

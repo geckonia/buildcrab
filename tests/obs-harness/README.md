@@ -118,8 +118,9 @@ name beside it, report as differences, never
 waived host-compression choices.
 
 Backends: rpm, deb, arch, flatpak,
-apk, kiwi, and preinstallimage (kiwi and preinstallimage
-are unclaimed: smoke and full tiers
+apk, kiwi, preinstallimage, docker, and
+productcompose (kiwi, preinstallimage, docker, and
+productcompose are unclaimed: smoke and full tiers
 dual-run against stock and report differences, the
 engine refusing the unclaimed entry at init, and no CI
 leg gates them. Kiwi's real tier pins the upstream
@@ -246,7 +247,7 @@ warm between runs:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full rpm
-# deb/arch/flatpak/apk/kiwi/preinstallimage full tiers, one backend at a time:
+# deb/arch/flatpak/apk/kiwi/preinstallimage/docker/productcompose full tiers, one backend at a time:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb

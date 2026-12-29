@@ -140,7 +140,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose] [dual|engine|repro]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
@@ -149,7 +149,7 @@ MODE="${3:-dual}"
 case "$MODE" in
     dual|engine|repro) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
+        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose] [dual|engine|repro]" >&2
         exit 1
         ;;
 esac
@@ -162,10 +162,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" \
+    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose] [dual|engine|repro]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage] [dual|engine|repro]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk|kiwi|preinstallimage|docker|productcompose] [dual|engine|repro]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -868,7 +868,7 @@ classify_argv() {
         fi
     elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
         case "$RECIPE" in
-            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml|*.kiwi|_preinstallimage|*/_preinstallimage)
+            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml|*.kiwi|_preinstallimage|*/_preinstallimage|Dockerfile|*/Dockerfile|*.productcompose)
                 CLASS=build
                 ;;
             *) CLASS=bad ;;
@@ -917,10 +917,19 @@ recorded_recipe_identity() {
         || [ ! -s "$d/inputs/$want_recipe" ]; then
         return 1
     fi
+    # Docker recipes share the Dockerfile name and the
+    # extra recipe names the hello base in FROM, so a
+    # bare package grep would match another package's
+    # capture; identity is the anchored BuildName
+    # directive instead.
+    local identity_pattern="$pkg"
+    if [ "$BACKEND" = docker ]; then
+        identity_pattern="^#!BuildName:[[:space:]]*${pkg}[[:space:]]*$"
+    fi
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
-        'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-        _ "$pkg" "$d/inputs/$want_recipe" \
+        'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+        _ "$identity_pattern" "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?
     case "$grep_rc" in
         0) return 0 ;;
@@ -937,7 +946,7 @@ recorded_recipe_identity() {
     # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
     budget_run_bounded 10 sh -c \
         'grep -qE -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
-        _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]])|^[Nn][Aa][Mm][Ee][[:space:]]*:[[:space:]]*[^[:space:]]' \
+        _ '^[[:space:]]*(pkgname=[^[:space:]]|(app-)?id:[[:space:]]*[^[:space:]])|^[Nn][Aa][Mm][Ee][[:space:]]*:[[:space:]]*[^[:space:]]|^#!BuildName:[[:space:]]*[^[:space:]]' \
         "$d/inputs/$want_recipe" \
         2>/dev/null || grep_rc=$?
     case "$grep_rc" in
@@ -1231,7 +1240,7 @@ $quoted
             # refusal also returns 1 and must not read as
             # another package.
             case "$BACKEND" in
-                arch|flatpak|apk|preinstallimage)
+                arch|flatpak|apk|preinstallimage|docker)
                     grep_rc=0
                     recorded_recipe_identity "$d" "$want_recipe" "$pkg" \
                         || grep_rc=$?
@@ -1445,7 +1454,7 @@ $quoted
         case "$recipe" in
             */"$want_recipe"|"$want_recipe")
                 case "$BACKEND" in
-                    arch|flatpak|apk|preinstallimage)
+                    arch|flatpak|apk|preinstallimage|docker)
                         grep_rc=0
                         recorded_recipe_identity "$d" "$want_recipe" "$pkg" \
                             || grep_rc=$?
@@ -1890,6 +1899,36 @@ PYEOF
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a kiwi image artifact"
                     ;;
+                docker)
+                    # The stock container shape: the
+                    # saved archive beside its
+                    # containerinfo and packages
+                    # sidecars; exact names and
+                    # content compare cross-arm.
+                    budget_run_bounded 30 grep -qE \
+                        "^.+\.$ARCH-[^-]+\.tar$" \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a docker archive"
+                    budget_run_bounded 30 grep -q \
+                        '\.containerinfo$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a containerinfo"
+                    budget_run_bounded 30 grep -q \
+                        '\.packages$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a packages sidecar"
+                    ;;
+                productcompose)
+                    # The composer output shape: a
+                    # product report or tree artifact
+                    # beside the bookkeeping; exact
+                    # names and content compare
+                    # cross-arm.
+                    budget_run_bounded 30 grep -qE \
+                        '\.(report|iso|tar(\.(gz|xz|zst))?)$|/repodata/' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack a productcompose artifact"
+                    ;;
                 preinstallimage)
                     # The stock archive/info shape: the
                     # info file beside the
@@ -1913,7 +1952,9 @@ PYEOF
                 || stock_shape_fail "$arm $pkg empty build log"
             ;;
         failed)
-            if [ "$BACKEND" = kiwi ]; then
+            if [ "$BACKEND" = kiwi ] \
+                || [ "$BACKEND" = docker ] \
+                || [ "$BACKEND" = productcompose ]; then
                 # No deliberate-failure marker is
                 # modelled for kiwi-ng: the baseline
                 # asserts the failed result with a

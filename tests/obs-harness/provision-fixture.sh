@@ -21,7 +21,7 @@
 # project and no corpus/<backend>.conf of its own.
 # Claimed entries (the README status line) compare
 # clean on their smoke legs; the
-# full-tier corpus is local promotion evidence only. A wrong
+# full-tier corpus is local only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
 # geectl's tests/local_build_e2e/provision-fixture.sh; the

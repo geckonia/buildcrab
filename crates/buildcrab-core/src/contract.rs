@@ -86,7 +86,7 @@ impl std::fmt::Display for ContractError {
 impl std::error::Error for ContractError {}
 
 /// Identifier form for info-output vocabulary (backend ids,
-/// capabilities, formats, arches, evidence identifiers): bounded
+/// capabilities, formats, arches): bounded
 /// ASCII alphanumeric segments joined by `.`, `_`, or `-`. No
 /// URL, userinfo, query, or fragment shape can ride into
 /// published info output.
@@ -3659,7 +3659,7 @@ impl BuildRequest {
     /// values are shaped input, not a reproducible-build
     /// epoch, and refuse.
     pub fn with_source_date_epoch(mut self, epoch: u64) -> Result<Self, ContractError> {
-        // 2100-01-01 UTC, the plausible-evidence ceiling.
+        // 2100-01-01 UTC, the plausible-epoch ceiling.
         if epoch == 0 || epoch > 4_102_444_800 {
             return Err(ContractError::InvalidField {
                 field: "source_date_epoch",
@@ -4692,99 +4692,66 @@ impl Verdict {
     }
 }
 
-/// Comparator verdict recorded in claim evidence; only
-/// `Clean` claims.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ClaimEvidenceVerdict {
-    /// Dual-run corpus compared clean against stock, modulo
-    /// any waived differences the record names.
-    Clean,
-    /// Corpus ran with differences; does not claim.
-    Differences,
+/// Why a waived-differences list refuses, when it does.
+/// Waived differences are descriptive text in published info
+/// output, so they are bounded and credential-free: bounded
+/// count and length, trimmed non-blank, duplicate-free, and
+/// no URL/userinfo/query/fragment or label:secret shape can
+/// ride into info output.
+pub(crate) fn waived_differences_refusal(waived_differences: &[String]) -> Option<&'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    if waived_differences.len() > 16
+        || waived_differences.iter().any(|waived| {
+            waived.len() > 128
+                || waived.trim() != waived
+                || waived.is_empty()
+                || waived
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '@' | '?' | '#' | ':' | '/' | '\\'))
+                || !seen.insert(waived)
+        })
+    {
+        return Some("waived differences are blank, repeated, unbounded, or credential-shaped");
+    }
+    None
 }
 
-/// Dual-run evidence record carried by a claimed entry on the
-/// wire, bound to the entry tuple it proves. An entry without
-/// evidence, or whose evidence names another tuple, never
-/// matches: discovery consumers can audit the claim.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ClaimEvidenceRecord {
-    verdict: ClaimEvidenceVerdict,
-    packages: Vec<String>,
-    date: String,
-    contract_version: u32,
+/// One claimed backend entry: a format/distro/release/arch/mode
+/// tuple the engine builds. Distro and release are canonical
+/// ([`validate_canonical_distro`]) and match the request
+/// target by exact string. A declared but unclaimed entry is
+/// refused as a build target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "RawClaimedEntry")]
+pub struct ClaimedEntry {
     format: String,
     distro: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     release: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     arches: Vec<String>,
     mode: ExecutionMode,
-    /// Comparator normalizations the corpus run applied
-    /// that are not engine behaviour (scheduler
-    /// incarnation, worker timing and cache state), named
-    /// in full so the `Clean` verdict is auditable triage,
-    /// not a claim the arms compared verbatim. Empty only
-    /// when the comparison needed no normalization.
+    /// Intentional divergences from stock for this entry,
+    /// named in full; empty when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     waived_differences: Vec<String>,
 }
 
-/// Why an evidence date refuses, when it does: not a real
-/// calendar date in `YYYY-MM-DD` form, or future beyond one
-/// day of timezone slack (evidence records a corpus run that
-/// already ran). The two refusals name different operator
-/// errors, so they are not collapsed.
-pub(crate) fn calendar_date_refusal(date: &str) -> Option<&'static str> {
-    const NOT_CALENDAR: &str = "evidence date is not a calendar date";
-    let bytes = date.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Some(NOT_CALENDAR);
-    }
-    if !date
-        .bytes()
-        .enumerate()
-        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-    {
-        return Some(NOT_CALENDAR);
-    }
-    let year: i32 = date[0..4].parse().unwrap_or(0);
-    let month: u8 = date[5..7].parse().unwrap_or(0);
-    let day: u8 = date[8..10].parse().unwrap_or(0);
-    if year < 1 {
-        return Some(NOT_CALENDAR);
-    }
-    let Ok(month) = time::Month::try_from(month) else {
-        return Some(NOT_CALENDAR);
-    };
-    match time::Date::from_calendar_date(year, month, day) {
-        // One day of slack: a corpus completing on a UTC-ahead
-        // local date is not future evidence.
-        Ok(date) if date <= time::OffsetDateTime::now_utc().date() + time::Duration::days(1) => {
-            None
-        }
-        Ok(_) => Some("evidence date is in the future"),
-        Err(_) => Some(NOT_CALENDAR),
-    }
-}
-
-impl Serialize for ClaimEvidenceRecord {
+impl Serialize for ClaimedEntry {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         use serde::ser::{Error, SerializeStruct};
-        if let Some(reason) = self.intrinsic_refusal() {
+        if let Some(reason) = waived_differences_refusal(&self.waived_differences) {
             return Err(S::Error::custom(reason));
         }
         let mut state = serializer.serialize_struct(
-            "ClaimEvidenceRecord",
-            7 + usize::from(self.release.is_some())
+            "ClaimedEntry",
+            3 + usize::from(self.release.is_some())
                 + usize::from(!self.arches.is_empty())
                 + usize::from(!self.waived_differences.is_empty()),
         )?;
-        state.serialize_field("verdict", &self.verdict)?;
-        state.serialize_field("packages", &self.packages)?;
-        state.serialize_field("date", &self.date)?;
-        state.serialize_field("contract_version", &self.contract_version)?;
         state.serialize_field("format", &self.format)?;
         state.serialize_field("distro", &self.distro)?;
         if self.release.is_some() {
@@ -4801,298 +4768,6 @@ impl Serialize for ClaimEvidenceRecord {
     }
 }
 
-impl ClaimEvidenceRecord {
-    /// A validated evidence record. Every field is checked:
-    /// clean verdict, identifier packages, real
-    /// non-future date, current contract version, and a
-    /// well-formed entry tuple.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        verdict: ClaimEvidenceVerdict,
-        packages: Vec<String>,
-        date: impl Into<String>,
-        contract_version: u32,
-        format: impl Into<String>,
-        distro: impl Into<String>,
-        release: Option<String>,
-        arches: Vec<String>,
-        mode: ExecutionMode,
-    ) -> Result<Self, ContractError> {
-        let record = ClaimEvidenceRecord {
-            verdict,
-            packages,
-            date: date.into(),
-            contract_version,
-            format: format.into(),
-            distro: distro.into(),
-            release,
-            arches,
-            mode,
-            waived_differences: Vec::new(),
-        };
-        match record.intrinsic_refusal() {
-            Some(reason) => Err(ContractError::InvalidField {
-                field: "evidence",
-                reason,
-            }),
-            None => Ok(record),
-        }
-    }
-
-    /// Comparator verdict; only `Clean` claims.
-    pub fn verdict(&self) -> ClaimEvidenceVerdict {
-        self.verdict
-    }
-
-    /// Packages the corpus covered for this entry.
-    pub fn packages(&self) -> &[String] {
-        &self.packages
-    }
-
-    /// Date the corpus run completed, `YYYY-MM-DD`.
-    pub fn date(&self) -> &str {
-        &self.date
-    }
-
-    /// Contract version the evidence was proven under.
-    pub fn contract_version(&self) -> u32 {
-        self.contract_version
-    }
-
-    /// Entry format this evidence proves.
-    pub fn format(&self) -> &str {
-        &self.format
-    }
-
-    /// Entry distro this evidence proves.
-    pub fn distro(&self) -> &str {
-        &self.distro
-    }
-
-    /// Entry release this evidence proves, when narrowed.
-    pub fn release(&self) -> Option<&str> {
-        self.release.as_deref()
-    }
-
-    /// Entry arches this evidence proves; empty is any arch.
-    pub fn arches(&self) -> &[String] {
-        &self.arches
-    }
-
-    /// Entry execution mode this evidence proves.
-    pub fn mode(&self) -> ExecutionMode {
-        self.mode
-    }
-
-    /// Comparator normalizations waived as not engine
-    /// behaviour; see the field.
-    pub fn waived_differences(&self) -> &[String] {
-        &self.waived_differences
-    }
-
-    /// Record waived comparator differences, validated the
-    /// same way as construction.
-    pub fn with_waived_differences(
-        mut self,
-        waived_differences: Vec<String>,
-    ) -> Result<Self, ContractError> {
-        self.waived_differences = waived_differences;
-        match self.intrinsic_refusal() {
-            Some(reason) => Err(ContractError::InvalidField {
-                field: "evidence",
-                reason,
-            }),
-            None => Ok(self),
-        }
-    }
-
-    /// Why this record is not valid evidence at all, when it is
-    /// not: verdict, tokens, date, contract version, and the
-    /// entry tuple's own well-formedness. The one intrinsic
-    /// validator, shared by construction, wire deserialize,
-    /// entry binding, and the backend-side evidence type.
-    pub(crate) fn intrinsic_refusal(&self) -> Option<&'static str> {
-        if self.verdict != ClaimEvidenceVerdict::Clean {
-            return Some("dual-run comparator verdict is not clean");
-        }
-        if validate_identifier("format", &self.format).is_err() {
-            return Some("evidence format is not an identifier");
-        }
-        if validate_canonical_distro(&self.distro).is_err() {
-            return Some("evidence distro is not canonical");
-        }
-        if self
-            .release
-            .as_deref()
-            .is_some_and(|release| validate_canonical_release(release).is_err())
-        {
-            return Some("evidence release is not canonical");
-        }
-        let mut seen_arches = std::collections::BTreeSet::new();
-        if self.arches.iter().any(|arch| {
-            validate_identifier("arches", arch).is_err()
-                || arch.chars().any(|c| c.is_ascii_uppercase())
-                || matches!(arch.as_str(), "any" | "all" | "noarch")
-                || !seen_arches.insert(arch)
-        }) {
-            return Some("evidence arches are repeated or not identifiers");
-        }
-        // Waived differences are descriptive text in
-        // published info output, so they carry the same
-        // credential invariant as every other evidence
-        // field: bounded count and length, trimmed
-        // non-blank, and no URL/userinfo/query/fragment or
-        // label:secret shape can ride into info output.
-        let mut seen_waived = std::collections::BTreeSet::new();
-        if self.waived_differences.len() > 16
-            || self.waived_differences.iter().any(|waived| {
-                waived.len() > 128
-                    || waived.trim() != waived
-                    || waived.is_empty()
-                    || waived
-                        .chars()
-                        .any(|c| c.is_control() || matches!(c, '@' | '?' | '#' | ':' | '/' | '\\'))
-                    || !seen_waived.insert(waived)
-            })
-        {
-            return Some(
-                "evidence waived differences are blank, repeated, unbounded, or credential-shaped",
-            );
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        if self.packages.is_empty()
-            || self.packages.iter().any(|package| {
-                // A corpus package is an OBS build identity:
-                // a package name, or one multibuild flavor
-                // of it (package:flavor), each segment a
-                // package name.
-                let identity_ok = package.split(':').count() <= 2
-                    && package
-                        .split(':')
-                        .all(|segment| validate_package_name("packages", segment).is_ok());
-                !identity_ok || !seen.insert(package)
-            })
-        {
-            return Some("evidence packages are empty, repeated, or not package names");
-        }
-        if let Some(reason) = calendar_date_refusal(&self.date) {
-            return Some(reason);
-        }
-        if self.contract_version != BuildRequest::CONTRACT_VERSION {
-            return Some("proven under another contract version");
-        }
-        None
-    }
-
-    /// Why this record does not claim `entry`, when it does not.
-    fn refusal_for(&self, entry: &ClaimedEntry) -> Option<String> {
-        let mut evidence_arches = self.arches.clone();
-        evidence_arches.sort();
-        let mut entry_arches = entry.arches.clone();
-        entry_arches.sort();
-        if self.format != entry.format
-            || self.distro != entry.distro
-            || self.release != entry.release
-            || evidence_arches != entry_arches
-            || self.mode != entry.mode
-        {
-            return Some("claim evidence names another entry".into());
-        }
-        self.intrinsic_refusal().map(str::to_owned)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawClaimEvidenceRecord {
-    verdict: ClaimEvidenceVerdict,
-    packages: Vec<String>,
-    date: String,
-    contract_version: u32,
-    format: String,
-    distro: String,
-    #[serde(default)]
-    release: Option<String>,
-    #[serde(default)]
-    arches: Vec<String>,
-    mode: ExecutionMode,
-    #[serde(default)]
-    waived_differences: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for ClaimEvidenceRecord {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawClaimEvidenceRecord::deserialize(deserializer)?;
-        ClaimEvidenceRecord::new(
-            raw.verdict,
-            raw.packages,
-            raw.date,
-            raw.contract_version,
-            raw.format,
-            raw.distro,
-            raw.release,
-            raw.arches,
-            raw.mode,
-        )
-        .and_then(|record| record.with_waived_differences(raw.waived_differences))
-        .map_err(serde::de::Error::custom)
-    }
-}
-
-/// One claimed backend entry: a distro/release/arch/mode
-/// combination proven by the dual-run corpus. Distro and
-/// release are canonical ([`validate_canonical_distro`]) and
-/// match the request target by exact string. A declared but
-/// unclaimed entry is refused as a build target.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "RawClaimedEntry")]
-pub struct ClaimedEntry {
-    format: String,
-    distro: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    arches: Vec<String>,
-    mode: ExecutionMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evidence: Option<ClaimEvidenceRecord>,
-}
-
-impl Serialize for ClaimedEntry {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::{Error, SerializeStruct};
-        let Some(evidence) = &self.evidence else {
-            return Err(S::Error::custom(
-                "claimed entry without evidence does not serialize",
-            ));
-        };
-        if let Some(reason) = evidence.refusal_for(self) {
-            return Err(S::Error::custom(reason));
-        }
-        let mut state = serializer.serialize_struct(
-            "ClaimedEntry",
-            4 + usize::from(self.release.is_some()) + usize::from(!self.arches.is_empty()),
-        )?;
-        state.serialize_field("format", &self.format)?;
-        state.serialize_field("distro", &self.distro)?;
-        if self.release.is_some() {
-            state.serialize_field("release", &self.release)?;
-        }
-        if !self.arches.is_empty() {
-            state.serialize_field("arches", &self.arches)?;
-        }
-        state.serialize_field("mode", &self.mode)?;
-        state.serialize_field("evidence", evidence)?;
-        state.end()
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawClaimedEntry {
@@ -5105,9 +4780,8 @@ struct RawClaimedEntry {
     // No default: omitting the mode must not widen the claim to
     // the default execution mode.
     mode: ExecutionMode,
-    // No default: an entry without evidence does not claim and
-    // must not deserialize as a claimed entry.
-    evidence: ClaimEvidenceRecord,
+    #[serde(default)]
+    waived_differences: Vec<String>,
 }
 
 impl TryFrom<RawClaimedEntry> for ClaimedEntry {
@@ -5119,7 +4793,7 @@ impl TryFrom<RawClaimedEntry> for ClaimedEntry {
             entry = entry.with_release(release)?;
         }
         entry = entry.with_arches(raw.arches)?;
-        entry.with_evidence(raw.evidence)
+        entry.with_waived_differences(raw.waived_differences)
     }
 }
 
@@ -5141,7 +4815,7 @@ impl ClaimedEntry {
             release: None,
             arches: Vec::new(),
             mode,
-            evidence: None,
+            waived_differences: Vec::new(),
         })
     }
 
@@ -5150,20 +4824,6 @@ impl ClaimedEntry {
         let release = release.into();
         validate_canonical_release(&release)?;
         self.release = Some(release);
-        self.revalidate_evidence()
-    }
-
-    fn revalidate_evidence(self) -> Result<Self, ContractError> {
-        if self
-            .evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.refusal_for(&self).is_some())
-        {
-            return Err(ContractError::InvalidField {
-                field: "evidence",
-                reason: "must be clean, well-formed, current-contract evidence naming this entry",
-            });
-        }
         Ok(self)
     }
 
@@ -5188,26 +4848,28 @@ impl ClaimedEntry {
             }
         }
         self.arches = arches;
-        self.revalidate_evidence()
-    }
-
-    /// Attach the evidence record proving this entry. Evidence
-    /// naming another tuple, not clean, malformed, or proven
-    /// under another contract version refuses.
-    pub fn with_evidence(mut self, evidence: ClaimEvidenceRecord) -> Result<Self, ContractError> {
-        if evidence.refusal_for(&self).is_some() {
-            return Err(ContractError::InvalidField {
-                field: "evidence",
-                reason: "must be clean, well-formed, current-contract evidence naming this entry",
-            });
-        }
-        self.evidence = Some(evidence);
         Ok(self)
     }
 
-    /// Evidence record proving this entry, when attached.
-    pub fn evidence(&self) -> Option<&ClaimEvidenceRecord> {
-        self.evidence.as_ref()
+    /// Name the intentional divergences from stock for this
+    /// entry, validated as published info text.
+    pub fn with_waived_differences(
+        mut self,
+        waived_differences: Vec<String>,
+    ) -> Result<Self, ContractError> {
+        if let Some(reason) = waived_differences_refusal(&waived_differences) {
+            return Err(ContractError::InvalidField {
+                field: "waived_differences",
+                reason,
+            });
+        }
+        self.waived_differences = waived_differences;
+        Ok(self)
+    }
+
+    /// Intentional divergences from stock for this entry.
+    pub fn waived_differences(&self) -> &[String] {
+        &self.waived_differences
     }
 
     /// Whether this entry claims the given target. `format` is
@@ -5224,10 +4886,6 @@ impl ClaimedEntry {
         validate_identifier("arch", arch).is_ok()
             && !arch.chars().any(|c| c.is_ascii_uppercase())
             && !matches!(arch, "any" | "all" | "noarch")
-            && self
-                .evidence
-                .as_ref()
-                .is_some_and(|evidence| evidence.refusal_for(self).is_none())
             && self.format == format
             && self.distro == distro
             && self.mode == mode
@@ -5395,15 +5053,6 @@ impl BackendInfo {
                     reason: "claimed entry mode is not a declared execution mode",
                 });
             }
-            if entry
-                .evidence()
-                .is_none_or(|evidence| evidence.refusal_for(entry).is_some())
-            {
-                return Err(ContractError::InvalidField {
-                    field: "claimed",
-                    reason: "claimed entry must carry bound clean evidence",
-                });
-            }
             let mut arches = entry.arches().to_vec();
             arches.sort();
             let key = (
@@ -5459,7 +5108,7 @@ impl BackendInfo {
         &self.execution_modes
     }
 
-    /// Claimed entries proven by the dual-run corpus.
+    /// Claimed entries.
     pub fn claimed(&self) -> &[ClaimedEntry] {
         &self.claimed
     }
@@ -5537,16 +5186,6 @@ impl Info {
         let mut seen = std::collections::BTreeSet::new();
         for backend in &self.backends {
             backend.validate()?;
-            for entry in backend.claimed() {
-                if entry.evidence().is_some_and(|evidence| {
-                    !self.contract_range.contains(evidence.contract_version())
-                }) {
-                    return Err(ContractError::InvalidField {
-                        field: "contract_range",
-                        reason: "must cover claimed evidence contract versions",
-                    });
-                }
-            }
             if !seen.insert(backend.id().to_owned()) {
                 return Err(ContractError::InvalidField {
                     field: "backends",
@@ -6010,24 +5649,6 @@ mod tests {
             if let Some(release) = release {
                 entry = entry.with_release(release).unwrap();
             }
-            // No evidence attached: the entry does not claim.
-            assert!(!entry.matches("rpm", distro, release, "x86_64", ExecutionMode::EngineRoot));
-            let entry = entry
-                .with_evidence(
-                    ClaimEvidenceRecord::new(
-                        ClaimEvidenceVerdict::Clean,
-                        vec!["hello".into()],
-                        "2026-12-21",
-                        BuildRequest::CONTRACT_VERSION,
-                        "rpm",
-                        distro,
-                        release.map(str::to_owned),
-                        Vec::new(),
-                        ExecutionMode::EngineRoot,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
             assert!(entry.matches("rpm", distro, release, "x86_64", ExecutionMode::EngineRoot));
         }
         // Non-canonical forms refuse on construction and on the
@@ -6082,27 +5703,9 @@ mod tests {
             );
         }
         // Exact-string match: a different spelling of the same
-        // distro is a different target, never an alias. The
-        // entry carries valid evidence, so the negative cases
-        // exercise the spelling distinction, not the missing
-        // evidence short-circuit.
-        let entry = ClaimedEntry::new("rpm", "openSUSE:Factory", ExecutionMode::EngineRoot)
-            .unwrap()
-            .with_evidence(
-                ClaimEvidenceRecord::new(
-                    ClaimEvidenceVerdict::Clean,
-                    vec!["hello".into()],
-                    "2026-12-21",
-                    BuildRequest::CONTRACT_VERSION,
-                    "rpm",
-                    "openSUSE:Factory",
-                    None,
-                    Vec::new(),
-                    ExecutionMode::EngineRoot,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        // distro is a different target, never an alias.
+        let entry =
+            ClaimedEntry::new("rpm", "openSUSE:Factory", ExecutionMode::EngineRoot).unwrap();
         assert!(entry.matches(
             "rpm",
             "openSUSE:Factory",
@@ -6847,20 +6450,7 @@ mod tests {
                             .unwrap()
                             .with_arches(vec!["x86_64".into()])
                             .unwrap()
-                            .with_evidence(
-                                ClaimEvidenceRecord::new(
-                                    ClaimEvidenceVerdict::Clean,
-                                    vec!["hello".into()],
-                                    "2026-12-21",
-                                    BuildRequest::CONTRACT_VERSION,
-                                    "rpm",
-                                    "example",
-                                    Some("1".into()),
-                                    vec!["x86_64".into()],
-                                    ExecutionMode::EngineRoot,
-                                )
-                                .unwrap(),
-                            )
+                            .with_waived_differences(vec!["scheduler incarnation".into()])
                             .unwrap(),
                     ])
                     .unwrap(),
@@ -6868,8 +6458,10 @@ mod tests {
         )
         .unwrap();
         let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains("waived_differences"), "{json}");
         assert_eq!(serde_json::from_str::<Info>(&json).unwrap(), info);
         let claimed = &info.backends()[0].claimed()[0];
+        assert_eq!(claimed.waived_differences(), ["scheduler incarnation"]);
         assert!(claimed.matches(
             "rpm",
             "example",
@@ -6901,42 +6493,23 @@ mod tests {
         // Omitting mode on the wire must not widen the claim.
         let wire = r#"{"format":"rpm","distro":"example"}"#;
         assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
-        // Stale-contract and differences evidence refuse on the
-        // wire; unknown fields refuse instead of being ignored.
-        let evidence = |verdict: &str, version: u32| {
-            format!(
-                r#"{{"verdict":"{verdict}","packages":["hello"],"date":"2026-12-21","contract_version":{version},"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}}"#
-            )
-        };
-        let entry = |evidence: String| {
-            format!(
-                r#"{{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","evidence":{evidence}}}"#
-            )
-        };
-        // Waived differences round-trip when named, and
-        // blank, duplicate, or credential-shaped values
-        // refuse on construction and on the wire alike.
-        let record = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            BuildRequest::CONTRACT_VERSION,
-            "rpm",
-            "example",
-            None,
-            vec!["x86_64".into()],
-            ExecutionMode::EngineRoot,
-        )
-        .unwrap()
-        .with_waived_differences(vec!["scheduler incarnation".into()])
-        .unwrap();
-        assert_eq!(record.arches(), ["x86_64"]);
-        let json = serde_json::to_string(&record).unwrap();
-        assert!(json.contains("waived_differences"), "{json}");
-        assert_eq!(
-            serde_json::from_str::<ClaimEvidenceRecord>(&json).unwrap(),
-            record
-        );
+        // A claimed entry is the tuple plus waived differences:
+        // an evidence stamp is an unknown field and refuses
+        // like any other unknown field.
+        for stamped in [
+            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","evidence":{"verdict":"clean"}}"#,
+            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","corpus_run":"run-1"}"#,
+            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","date":"2026-12-21"}"#,
+            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","surprise":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ClaimedEntry>(stamped).is_err(),
+                "{stamped}"
+            );
+        }
+        // Waived differences round-trip when named, and blank,
+        // duplicate, or credential-shaped values refuse on
+        // construction and on the wire alike.
         for waived in [
             vec![" ".to_owned()],
             vec!["a".to_owned(), "a".to_owned()],
@@ -6945,144 +6518,18 @@ mod tests {
             vec!["x".repeat(129)],
         ] {
             assert!(
-                record.clone().with_waived_differences(waived).is_err(),
+                claimed.clone().with_waived_differences(waived).is_err(),
                 "waived difference must refuse"
             );
         }
-        let current = BuildRequest::CONTRACT_VERSION;
-        assert!(serde_json::from_str::<ClaimedEntry>(&entry(evidence("clean", current))).is_ok());
-        assert!(
-            serde_json::from_str::<ClaimedEntry>(&entry(evidence("clean", current + 1))).is_err()
-        );
-        assert!(
-            serde_json::from_str::<ClaimedEntry>(&entry(evidence("differences", current))).is_err()
-        );
-        // A future date and a non-calendar date refuse with
-        // distinct reasons.
-        let dated = |date: &str| entry(evidence("clean", current).replace("2026-12-21", date));
-        let future = serde_json::from_str::<ClaimedEntry>(&dated("2999-01-01")).unwrap_err();
-        assert!(future.to_string().contains("in the future"), "{future}");
-        // Year 1 is a real calendar date; year 0 is not.
-        assert_eq!(calendar_date_refusal("0001-01-01"), None);
-        assert_eq!(
-            calendar_date_refusal("0000-01-01"),
-            Some("evidence date is not a calendar date")
-        );
-        for date in [
-            "2026-12-2",
-            "2026/12-21",
-            "2026-12/21",
-            "2026-+1-21",
-            "2026-00-21",
-            "2026-12-00",
-        ] {
-            assert_eq!(
-                calendar_date_refusal(date),
-                Some("evidence date is not a calendar date"),
-                "{date}"
-            );
-        }
-        // One day of future slack, not two.
-        let stamp = |days: i64| {
-            let date = time::OffsetDateTime::now_utc().date() + time::Duration::days(days);
-            format!(
-                "{:04}-{:02}-{:02}",
-                date.year(),
-                u8::from(date.month()),
-                date.day()
-            )
-        };
-        assert_eq!(calendar_date_refusal(&stamp(1)), None);
-        assert_eq!(
-            calendar_date_refusal(&stamp(2)),
-            Some("evidence date is in the future")
-        );
-        let invalid = serde_json::from_str::<ClaimedEntry>(&dated("2026-02-30")).unwrap_err();
-        assert!(
-            invalid.to_string().contains("not a calendar date"),
-            "{invalid}"
-        );
-        // Evidence binds the exact tuple: every field mismatch
-        // refuses on the wire.
-        let clean = evidence("clean", current);
-        for mutated in [
-            clean.replace(r#""format":"rpm""#, r#""format":"deb""#),
-            clean.replace(r#""distro":"example""#, r#""distro":"other""#),
-            clean.replace(r#""arches":["x86_64"]"#, r#""arches":["aarch64"]"#),
-            clean.replace(r#""mode":"engine-root""#, r#""mode":"provider-owns-root""#),
-        ] {
-            assert!(
-                serde_json::from_str::<ClaimedEntry>(&entry(mutated)).is_err(),
-                "accepted tuple mismatch"
-            );
-        }
-        // Release mismatch: evidence without release on an
-        // entry narrowed to a release, and the reverse.
-        let released = entry(clean.clone()).replacen(r#""arches""#, r#""release":"1","arches""#, 1);
-        assert!(serde_json::from_str::<ClaimedEntry>(&released).is_err());
-        // Builder binding and post-evidence narrowing refuse
-        // the same mismatches.
-        assert!(claimed.clone().with_release("2").is_err());
-        assert!(claimed.clone().with_arches(vec!["aarch64".into()]).is_err());
-        let mismatched = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            current,
-            "deb",
-            "example",
-            Some("1".into()),
-            vec!["x86_64".into()],
-            ExecutionMode::EngineRoot,
-        )
-        .unwrap();
-        assert!(
-            ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
-                .unwrap()
-                .with_release("1")
-                .unwrap()
-                .with_arches(vec!["x86_64".into()])
-                .unwrap()
-                .with_evidence(mismatched)
-                .is_err()
-        );
-        let unknown_entry =
-            entry(evidence("clean", current)).replacen("{", r#"{"surprise":true,"#, 1);
-        assert!(serde_json::from_str::<ClaimedEntry>(&unknown_entry).is_err());
-        let unknown_evidence = evidence("clean", current).replacen("{", r#"{"surprise":true,"#, 1);
-        assert!(serde_json::from_str::<ClaimedEntry>(&entry(unknown_evidence)).is_err());
-        // Evidence is required on the wire, and a record
-        // validates intrinsically on deserialize.
-        let no_evidence =
-            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}"#;
-        assert!(serde_json::from_str::<ClaimedEntry>(no_evidence).is_err());
-        let null_evidence = r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","evidence":null}"#;
-        assert!(serde_json::from_str::<ClaimedEntry>(null_evidence).is_err());
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&evidence("clean", current)).is_ok());
-        assert!(
-            serde_json::from_str::<ClaimEvidenceRecord>(&evidence("differences", current)).is_err()
-        );
-        assert!(
-            serde_json::from_str::<ClaimEvidenceRecord>(&evidence("clean", current + 1)).is_err()
-        );
-        // Tuple fields validate intrinsically too: a record
-        // naming a non-canonical distro or repeated arches is
-        // not valid evidence standalone.
-        let bad_tuple = evidence("clean", current)
-            .replace(r#""distro":"example""#, r#""distro":"not canonical!!""#);
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&bad_tuple).is_err());
-        // A corpus-run stamp is not evidence: the field is
-        // unknown on the wire and refuses like any other.
-        let stamped = evidence("clean", current).replacen("{", r#"{"corpus_run":"run-1","#, 1);
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&stamped).is_err());
-        let bad_package = evidence("clean", current).replace(
-            r#""packages":["hello"]"#,
-            r#""packages":["https://user:secret@example.org/pkg"]"#,
-        );
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&bad_package).is_err());
-        let dup_arches = evidence("clean", current)
-            .replace(r#""arches":["x86_64"]"#, r#""arches":["x86_64","x86_64"]"#);
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&dup_arches).is_err());
+        let bad_waived = r#"{"format":"rpm","distro":"example","mode":"engine-root","waived_differences":["label:secret"]}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(bad_waived).is_err());
+        // Tuple fields validate on the wire: a non-canonical
+        // distro or repeated arches refuse.
+        let bad_distro = r#"{"format":"rpm","distro":"not canonical!!","mode":"engine-root"}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(bad_distro).is_err());
+        let dup_arches = r#"{"format":"rpm","distro":"example","arches":["x86_64","x86_64"],"mode":"engine-root"}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(dup_arches).is_err());
         // Unknown fields refuse in the claimed containers too.
         assert!(
             serde_json::from_str::<ContractRange>(r#"{"min":1,"max":1,"surprise":true}"#).is_err()
@@ -7094,17 +6541,6 @@ mod tests {
             )
             .is_err()
         );
-        // Arch order does not distinguish evidence binding.
-        let permuted = entry(evidence("clean", current))
-            .replace(
-                r#""arches":["x86_64"],"mode":"engine-root","evidence""#,
-                r#""arches":["x86_64","aarch64"],"mode":"engine-root","evidence""#,
-            )
-            .replace(
-                r#""arches":["x86_64"],"mode":"engine-root"}"#,
-                r#""arches":["aarch64","x86_64"],"mode":"engine-root"}"#,
-            );
-        assert!(serde_json::from_str::<ClaimedEntry>(&permuted).is_ok());
         // Unknown fields refuse in verdict-nested modelled types.
         assert!(
             serde_json::from_str::<ArtifactManifest>(
@@ -7113,37 +6549,9 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_str::<MetricCounter>(r#"{"name":"x","surprise":true}"#).is_err());
-        // Builder intermediates do not serialize to invalid wire.
-        assert!(
-            serde_json::to_string(
-                &ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap()
-            )
-            .is_err()
-        );
+        // A backend with no execution modes does not serialize
+        // to invalid wire.
         assert!(serde_json::to_string(&BackendInfo::new("rpm").unwrap()).is_err());
-        // Info range must cover claimed evidence versions.
-        let info_json = serde_json::to_string(&info).unwrap();
-        let bad_range = info_json.replace(
-            &format!(r#""contract_range":{{"min":{current},"max":{current}}}"#),
-            &format!(
-                r#""contract_range":{{"min":{},"max":{}}}"#,
-                current + 1,
-                current + 1
-            ),
-        );
-        assert_ne!(bad_range, info_json);
-        assert!(serde_json::from_str::<Info>(&bad_range).is_err());
-        // An evidence-less entry refuses in BackendInfo.
-        assert!(
-            BackendInfo::new("rpm")
-                .unwrap()
-                .with_execution_modes(vec![ExecutionMode::EngineRoot])
-                .unwrap()
-                .with_claimed(vec![
-                    ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap()
-                ])
-                .is_err()
-        );
     }
 
     #[test]
@@ -7161,25 +6569,8 @@ mod tests {
                 .with_execution_modes(vec![ExecutionMode::EngineRoot, ExecutionMode::EngineRoot])
                 .is_err()
         );
-        let entry = |format: &str, mode: ExecutionMode| {
-            ClaimedEntry::new(format, "example", mode)
-                .unwrap()
-                .with_evidence(
-                    ClaimEvidenceRecord::new(
-                        ClaimEvidenceVerdict::Clean,
-                        vec!["hello".into()],
-                        "2026-12-21",
-                        BuildRequest::CONTRACT_VERSION,
-                        format,
-                        "example",
-                        None,
-                        Vec::new(),
-                        mode,
-                    )
-                    .unwrap(),
-                )
-                .unwrap()
-        };
+        let entry =
+            |format: &str, mode: ExecutionMode| ClaimedEntry::new(format, "example", mode).unwrap();
         // Claimed before modes, a foreign format, an undeclared
         // mode, and a repeated entry all refuse in the builder.
         assert!(
@@ -7216,22 +6607,7 @@ mod tests {
         let permuted = |arches: Vec<String>| {
             ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
                 .unwrap()
-                .with_arches(arches.clone())
-                .unwrap()
-                .with_evidence(
-                    ClaimEvidenceRecord::new(
-                        ClaimEvidenceVerdict::Clean,
-                        vec!["hello".into()],
-                        "2026-12-21",
-                        BuildRequest::CONTRACT_VERSION,
-                        "rpm",
-                        "example",
-                        None,
-                        arches,
-                        ExecutionMode::EngineRoot,
-                    )
-                    .unwrap(),
-                )
+                .with_arches(arches)
                 .unwrap()
         };
         assert!(
@@ -7939,22 +7315,11 @@ mod tests {
             );
         }
         let entry = entry
-            .with_evidence(
-                ClaimEvidenceRecord::new(
-                    ClaimEvidenceVerdict::Clean,
-                    vec!["hello".into()],
-                    "2026-12-21",
-                    BuildRequest::CONTRACT_VERSION,
-                    "rpm",
-                    "openSUSE:Leap",
-                    Some("16.0".into()),
-                    vec!["x86_64".into(), "aarch64".into()],
-                    ExecutionMode::EngineRoot,
-                )
-                .unwrap(),
-            )
+            .with_waived_differences(vec!["scheduler incarnation".into()])
             .unwrap();
-        assert!(entry.evidence().is_some());
+        assert_eq!(entry.format(), "rpm");
+        assert_eq!(entry.mode(), ExecutionMode::EngineRoot);
+        assert_eq!(entry.waived_differences(), ["scheduler incarnation"]);
         let info = BackendInfo::new("rpm")
             .unwrap()
             .with_capabilities(vec!["sccache".into(), "baselibs".into()])
@@ -7973,27 +7338,6 @@ mod tests {
             [ExecutionMode::EngineRoot, ExecutionMode::DeclarationLess]
         );
         assert_eq!(info.claimed().len(), 1);
-    }
-
-    #[test]
-    fn evidence_packages_may_name_a_multibuild_flavor() {
-        let record = |packages: Vec<String>| {
-            ClaimEvidenceRecord::new(
-                ClaimEvidenceVerdict::Clean,
-                packages,
-                "2026-12-23",
-                BuildRequest::CONTRACT_VERSION,
-                "rpm",
-                "openSUSE:Factory",
-                None,
-                vec!["x86_64".into()],
-                ExecutionMode::EngineRoot,
-            )
-        };
-        assert!(record(vec!["demo:extra".into()]).is_ok());
-        assert!(record(vec!["demo:extra:more".into()]).is_err());
-        assert!(record(vec!["demo:".into()]).is_err());
-        assert!(record(vec![":extra".into()]).is_err());
     }
 
     #[test]
@@ -8080,29 +7424,17 @@ mod tests {
     }
 
     #[test]
-    fn evidence_record_getters_and_waived_bound_are_exact() {
-        let record = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            BuildRequest::CONTRACT_VERSION,
-            "rpm",
-            "example",
-            None,
-            Vec::new(),
-            ExecutionMode::ProviderOwnsRoot,
-        )
-        .unwrap();
-        assert_eq!(record.date(), "2026-12-21");
-        assert_eq!(record.mode(), ExecutionMode::ProviderOwnsRoot);
+    fn claimed_entry_getters_and_waived_bound_are_exact() {
+        let entry = ClaimedEntry::new("rpm", "example", ExecutionMode::ProviderOwnsRoot).unwrap();
+        assert_eq!(entry.mode(), ExecutionMode::ProviderOwnsRoot);
         // The waived-difference count bound is inclusive.
         let waived = |count: usize| {
             (0..count)
                 .map(|index| format!("waived-{index}"))
                 .collect::<Vec<_>>()
         };
-        assert!(record.clone().with_waived_differences(waived(16)).is_ok());
-        assert!(record.with_waived_differences(waived(17)).is_err());
+        assert!(entry.clone().with_waived_differences(waived(16)).is_ok());
+        assert!(entry.with_waived_differences(waived(17)).is_err());
     }
 
     #[test]
@@ -8123,29 +7455,13 @@ mod tests {
             .with_capabilities(vec!["sccache".into()])
             .unwrap();
         assert_eq!(with_capabilities.serialize(StructLen).unwrap(), (3, 3));
-        let entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
-            .unwrap()
-            .with_evidence(
-                ClaimEvidenceRecord::new(
-                    ClaimEvidenceVerdict::Clean,
-                    vec!["hello".into()],
-                    "2026-12-21",
-                    BuildRequest::CONTRACT_VERSION,
-                    "rpm",
-                    "example",
-                    None,
-                    Vec::new(),
-                    ExecutionMode::EngineRoot,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        let entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
         let with_claimed = with_capabilities.with_claimed(vec![entry]).unwrap();
         assert_eq!(with_claimed.serialize(StructLen).unwrap(), (4, 4));
     }
 
     #[test]
-    fn evidence_and_annotation_getters_and_serialize_len_are_exact() {
+    fn claimed_entry_and_annotation_getters_and_serialize_len_are_exact() {
         // The supported range is a single version today, so
         // the getter must return the stored field, not the
         // literal: a version bump must not silently lie.
@@ -8165,99 +7481,55 @@ mod tests {
         assert_eq!(annotation.registry_digest(), Some(digest.as_str()));
         assert_eq!(annotation.registry_fatdigest(), Some(fatdigest.as_str()));
 
-        let record = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            BuildRequest::CONTRACT_VERSION,
-            "rpm",
-            "example",
-            Some("16.0".into()),
-            vec!["x86_64".into()],
-            ExecutionMode::EngineRoot,
-        )
-        .unwrap()
-        .with_waived_differences(vec!["scheduler incarnation".into()])
-        .unwrap();
-        // Same stored-field pin for the evidence getter.
-        let mut versioned = record.clone();
-        versioned.contract_version = 7;
-        assert_eq!(versioned.contract_version(), 7);
-        assert_eq!(record.format(), "rpm");
-        assert_eq!(record.distro(), "example");
-        assert_eq!(
-            record.waived_differences(),
-            ["scheduler incarnation".to_string()].as_slice()
-        );
-        // Declared struct length counts the seven always
-        // fields plus release, arches, and waived
-        // differences when present; JSON ignores the hint,
-        // so pin it with the recording serializer.
-        assert_eq!(record.serialize(StructLen).unwrap(), (10, 10));
-        let bare = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            BuildRequest::CONTRACT_VERSION,
-            "rpm",
-            "example",
-            None,
-            Vec::new(),
-            ExecutionMode::EngineRoot,
-        )
-        .unwrap()
-        .with_waived_differences(vec!["scheduler incarnation".into()])
-        .unwrap();
-        assert_eq!(bare.serialize(StructLen).unwrap(), (8, 8));
-
         // Claimed-entry declared length counts format,
-        // distro, mode, and evidence always, plus release
-        // and arches only when present.
-        let claimed = |release: Option<&str>, arches: Vec<String>| {
+        // distro, and mode always, plus release, arches, and
+        // waived differences only when present.
+        let claimed = |release: Option<&str>, arches: Vec<String>, waived: Vec<String>| {
             let mut entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
             if let Some(release) = release {
                 entry = entry.with_release(release).unwrap();
             }
             entry
-                .with_arches(arches.clone())
+                .with_arches(arches)
                 .unwrap()
-                .with_evidence(
-                    ClaimEvidenceRecord::new(
-                        ClaimEvidenceVerdict::Clean,
-                        vec!["hello".into()],
-                        "2026-12-21",
-                        BuildRequest::CONTRACT_VERSION,
-                        "rpm",
-                        "example",
-                        release.map(str::to_owned),
-                        arches,
-                        ExecutionMode::EngineRoot,
-                    )
-                    .unwrap(),
-                )
+                .with_waived_differences(waived)
                 .unwrap()
         };
+        let full = claimed(
+            Some("16.0"),
+            vec!["x86_64".into()],
+            vec!["scheduler incarnation".into()],
+        );
+        assert_eq!(full.format(), "rpm");
+        assert_eq!(full.distro(), "example");
         assert_eq!(
-            claimed(None, Vec::new()).serialize(StructLen).unwrap(),
+            full.waived_differences(),
+            ["scheduler incarnation".to_string()].as_slice()
+        );
+        assert_eq!(full.serialize(StructLen).unwrap(), (6, 6));
+        assert_eq!(
+            claimed(None, Vec::new(), Vec::new())
+                .serialize(StructLen)
+                .unwrap(),
+            (3, 3)
+        );
+        assert_eq!(
+            claimed(Some("16.0"), Vec::new(), Vec::new())
+                .serialize(StructLen)
+                .unwrap(),
             (4, 4)
         );
         assert_eq!(
-            claimed(Some("16.0"), Vec::new())
+            claimed(None, vec!["x86_64".into()], Vec::new())
                 .serialize(StructLen)
                 .unwrap(),
-            (5, 5)
+            (4, 4)
         );
         assert_eq!(
-            claimed(None, vec!["x86_64".into()])
+            claimed(None, Vec::new(), vec!["scheduler incarnation".into()])
                 .serialize(StructLen)
                 .unwrap(),
-            (5, 5)
-        );
-        assert_eq!(
-            claimed(Some("16.0"), vec!["x86_64".into()])
-                .serialize(StructLen)
-                .unwrap(),
-            (6, 6)
+            (4, 4)
         );
 
         // Zero and past the 2100 ceiling refuse on their
@@ -8315,24 +7587,17 @@ mod tests {
             render_buildenv(&BuildMetadata::default(), Some("16.0")),
             "BUILD_RELEASE='16.0'\n"
         );
-        // Evidence getters return the stored release,
+        // Claimed-entry getters return the stored release,
         // narrowed and unnarrowed alike.
-        let record = |release: Option<String>| {
-            ClaimEvidenceRecord::new(
-                ClaimEvidenceVerdict::Clean,
-                vec!["hello".into()],
-                "2026-12-21",
-                BuildRequest::CONTRACT_VERSION,
-                "rpm",
-                "example",
-                release,
-                vec!["x86_64".into()],
-                ExecutionMode::EngineRoot,
-            )
-            .unwrap()
+        let entry = |release: Option<&str>| {
+            let mut entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
+            if let Some(release) = release {
+                entry = entry.with_release(release).unwrap();
+            }
+            entry
         };
-        assert_eq!(record(Some("16.0".into())).release(), Some("16.0"));
-        assert_eq!(record(None).release(), None);
+        assert_eq!(entry(Some("16.0")).release(), Some("16.0"));
+        assert_eq!(entry(None).release(), None);
         // A single underscore separates alnum runs; it does
         // not swallow the following character, and a
         // trailing single underscore refuses.
@@ -8394,26 +7659,15 @@ mod tests {
 
         // The waived-difference length bound is inclusive:
         // 128 bytes accepts, 129 refuses.
-        let record = ClaimEvidenceRecord::new(
-            ClaimEvidenceVerdict::Clean,
-            vec!["hello".into()],
-            "2026-12-21",
-            BuildRequest::CONTRACT_VERSION,
-            "rpm",
-            "example",
-            None,
-            vec!["x86_64".into()],
-            ExecutionMode::EngineRoot,
-        )
-        .unwrap();
+        let entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
         assert!(
-            record
+            entry
                 .clone()
                 .with_waived_differences(vec!["x".repeat(128)])
                 .is_ok()
         );
         assert!(
-            record
+            entry
                 .with_waived_differences(vec!["x".repeat(129)])
                 .is_err()
         );
@@ -8421,26 +7675,18 @@ mod tests {
 
     #[test]
     fn mutants_contract_shard10_pins() {
-        // Evidence arches refuse on either ground alone: an
+        // Claimed arches refuse on either ground alone: an
         // uppercase arch is a valid identifier but not a
         // canonical arch token, and a leading-dash arch has
         // no uppercase but is not an identifier.
-        let evidence = |arches: Vec<String>| {
-            ClaimEvidenceRecord::new(
-                ClaimEvidenceVerdict::Clean,
-                vec!["hello".into()],
-                "2026-12-21",
-                BuildRequest::CONTRACT_VERSION,
-                "rpm",
-                "example",
-                None,
-                arches,
-                ExecutionMode::EngineRoot,
-            )
+        let entry = |arches: Vec<String>| {
+            ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
+                .unwrap()
+                .with_arches(arches)
         };
-        assert!(evidence(vec!["x86_64".into()]).is_ok());
-        assert!(evidence(vec!["X86_64".into()]).is_err());
-        assert!(evidence(vec!["-x86_64".into()]).is_err());
+        assert!(entry(vec!["x86_64".into()]).is_ok());
+        assert!(entry(vec!["X86_64".into()]).is_err());
+        assert!(entry(vec!["-x86_64".into()]).is_err());
 
         // Info declared struct length counts engine_version
         // and contract_range always, plus backends only

@@ -258,10 +258,9 @@ use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
-    Declaration, Dependency, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
-    StagingSource, inside_sources, recipe_inside_sources, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency, Input,
+    InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
+    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -10024,20 +10023,10 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // Arch Linux x86_64, proven by the full dual-run
-        // corpus against stock obs-build. The evidence tuple
-        // is the entry tuple; a corpus difference or contract
-        // change unclaims it until re-proven.
-        static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &[
-                "buildcrab-hello",
-                "buildcrab-extra",
-                "buildcrab-failing",
-                "buildcrab-unresolvable",
-            ],
-            date: "2026-12-29",
-            contract_version: 1,
+        // Claimed entry: Arch Linux x86_64. The waived
+        // differences are the intentional divergences from
+        // stock for this entry.
+        static CLAIMED: &[Claimed] = &[Claimed {
             format: "arch",
             distro: "archlinux",
             release: None,
@@ -10054,14 +10043,6 @@ impl RecipeBackend for ArchBackend {
                 ".BUILDINFO pkgbuild_sha256sum, staged PKGBUILD pkgrel stamp; recipe identity pinned by srcmd5",
                 "payload mtimes",
             ],
-        };
-        static CLAIMED: &[Claimed] = &[Claimed {
-            format: "arch",
-            distro: "archlinux",
-            release: None,
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            evidence: &EVIDENCE,
         }];
         CLAIMED
     }

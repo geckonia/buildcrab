@@ -7,17 +7,17 @@
 //! orchestrates. There is one request type, the contract
 //! [`BuildRequest`]; backends receive it with the selected
 //! execution mode in a [`PlanContext`]. No backend is implemented
-//! in the core crate; a format is claimed only when its backend's
-//! dual-run corpus is clean, and unclaimed entries are refused.
+//! in the core crate; a format builds only on its backend's
+//! claimed entries, and unclaimed entries are refused.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::artifacts::ArtifactSpec;
 use crate::contract::{
-    BackendInfo, BuildRequest, ClaimEvidenceRecord, ClaimEvidenceVerdict, ClaimedEntry,
-    DependencyRef, ErrorKind, ExecutionMode, RootPreparation, Stage, is_system_tree_ancestor,
-    validate_declaration_constraint, validate_declaration_name,
+    BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode,
+    RootPreparation, Stage, is_system_tree_ancestor, validate_declaration_constraint,
+    validate_declaration_name,
 };
 use crate::declaration::{MediumDeclaration, RepositoryLayering, validate_media};
 use crate::install::{InstallPlan, Step, validate_steps};
@@ -195,81 +195,6 @@ impl<'a> PlanContext<'a> {
     }
 }
 
-/// Dual-run evidence backing one claimed entry. An entry
-/// without valid evidence never matches a request and fails
-/// info conversion: claiming is evidence-gated, not a bare
-/// declaration. `contract_version` pins the evidence to the
-/// contract it was proven under; evidence proven under another
-/// contract version is stale and refuses until re-proven.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClaimEvidence {
-    /// Comparator verdict for that run; only `Clean` claims.
-    pub verdict: ClaimVerdict,
-    /// Packages the corpus covered for this entry.
-    pub packages: &'static [&'static str],
-    /// Date the corpus run completed, `YYYY-MM-DD`.
-    pub date: &'static str,
-    /// Contract version the evidence was proven under.
-    pub contract_version: u32,
-    /// Entry tuple this evidence proves; an entry whose tuple
-    /// differs is not claimed by this evidence.
-    pub format: &'static str,
-    pub distro: &'static str,
-    pub release: Option<&'static str>,
-    pub arches: &'static [&'static str],
-    pub mode: ExecutionMode,
-    /// Comparator normalizations waived as not engine
-    /// behaviour, named in the record in full; empty only
-    /// when the comparison needed no normalization.
-    pub waived_differences: &'static [&'static str],
-}
-
-/// Comparator outcome recorded in [`ClaimEvidence`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClaimVerdict {
-    /// Dual-run corpus compared clean against stock, modulo
-    /// any waived differences the evidence names.
-    Clean,
-    /// Corpus ran with differences; does not claim.
-    Differences,
-}
-
-impl ClaimEvidence {
-    /// Why this evidence does not claim, when it does not.
-    pub fn refusal(&self) -> Option<String> {
-        self.record().err()
-    }
-
-    fn record(&self) -> Result<ClaimEvidenceRecord, String> {
-        ClaimEvidenceRecord::new(
-            match self.verdict {
-                ClaimVerdict::Clean => ClaimEvidenceVerdict::Clean,
-                ClaimVerdict::Differences => ClaimEvidenceVerdict::Differences,
-            },
-            self.packages
-                .iter()
-                .map(|package| (*package).to_owned())
-                .collect(),
-            self.date,
-            self.contract_version,
-            self.format,
-            self.distro,
-            self.release.map(str::to_owned),
-            self.arches.iter().map(|arch| (*arch).to_owned()).collect(),
-            self.mode,
-        )
-        .and_then(|record| {
-            record.with_waived_differences(
-                self.waived_differences
-                    .iter()
-                    .map(|waived| (*waived).to_owned())
-                    .collect(),
-            )
-        })
-        .map_err(|error| error.to_string())
-    }
-}
-
 /// One claimed entry as static backend data; converted to the
 /// contract [`ClaimedEntry`] for info output. `distro` and
 /// `release` are canonical
@@ -284,13 +209,13 @@ pub struct Claimed {
     pub release: Option<&'static str>,
     pub arches: &'static [&'static str],
     pub mode: ExecutionMode,
-    /// Evidence gating this claim; see [`ClaimEvidence`].
-    pub evidence: &'static ClaimEvidence,
+    /// Intentional divergences from stock for this entry,
+    /// named in full; empty when there are none.
+    pub waived_differences: &'static [&'static str],
 }
 
 impl Claimed {
-    /// Why this entry does not claim, when it does not: invalid
-    /// evidence, evidence naming another entry tuple, or an
+    /// Why this entry does not claim, when it does not: an
     /// entry the contract builders refuse. One validation path
     /// per entry: refusal is exactly this entry's
     /// info-conversion failure. Set-level failures (duplicates,
@@ -301,19 +226,6 @@ impl Claimed {
     }
 
     fn build_contract_entry(&self) -> Result<ClaimedEntry, String> {
-        let mut evidence_arches = self.evidence.arches.to_vec();
-        evidence_arches.sort_unstable();
-        let mut entry_arches = self.arches.to_vec();
-        entry_arches.sort_unstable();
-        if self.evidence.format != self.format
-            || self.evidence.distro != self.distro
-            || self.evidence.release != self.release
-            || evidence_arches != entry_arches
-            || self.evidence.mode != self.mode
-        {
-            return Err("claim evidence names another entry".into());
-        }
-        let evidence = self.evidence.record()?;
         let mut entry = ClaimedEntry::new(self.format, self.distro, self.mode)
             .map_err(|error| error.to_string())?;
         if let Some(release) = self.release {
@@ -325,7 +237,12 @@ impl Claimed {
             .with_arches(self.arches.iter().map(|arch| (*arch).to_owned()).collect())
             .map_err(|error| error.to_string())?;
         entry
-            .with_evidence(evidence)
+            .with_waived_differences(
+                self.waived_differences
+                    .iter()
+                    .map(|waived| (*waived).to_owned())
+                    .collect(),
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -1256,8 +1173,8 @@ pub trait RecipeBackend: Send + Sync {
             .unwrap_or(ExecutionMode::EngineRoot)
     }
 
-    /// Claimed entries proven by the dual-run corpus. Empty means
-    /// declared but unclaimed: refused as a build target.
+    /// Claimed entries. Empty means declared but unclaimed:
+    /// refused as a build target.
     fn claimed(&self) -> &'static [Claimed] {
         &[]
     }
@@ -2134,128 +2051,53 @@ mod tests {
     }
 
     #[test]
-    fn claim_evidence_gates_the_claim() {
-        const CLEAN: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &["hello", "failing"],
-            date: "2026-12-21",
-            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
-            format: "rpm",
-            distro: "openSUSE:Factory",
-            release: None,
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            waived_differences: &[],
-        };
-        assert_eq!(CLEAN.refusal(), None);
-        for evidence in [
-            ClaimEvidence {
-                verdict: ClaimVerdict::Differences,
-                ..CLEAN
-            },
-            ClaimEvidence {
-                packages: &[],
-                ..CLEAN
-            },
-            ClaimEvidence {
-                packages: &[""],
-                ..CLEAN
-            },
-            ClaimEvidence {
-                date: "21-12-2026",
-                ..CLEAN
-            },
-            ClaimEvidence {
-                date: "2026-13-01",
-                ..CLEAN
-            },
-            ClaimEvidence {
-                date: "2026-12-32",
-                ..CLEAN
-            },
-            ClaimEvidence {
-                contract_version: crate::contract::BuildRequest::CONTRACT_VERSION + 1,
-                ..CLEAN
-            },
-            ClaimEvidence {
-                date: "9999-12-31",
-                ..CLEAN
-            },
-        ] {
-            assert!(evidence.refusal().is_some(), "{evidence:?}");
-        }
-        // An entry whose evidence refuses never converts for info.
-        const STALE: ClaimEvidence = ClaimEvidence {
-            contract_version: 0,
-            ..CLEAN
-        };
+    fn claimed_entry_converts_and_malformed_entries_refuse() {
         let claimed = Claimed {
             format: "rpm",
             distro: "openSUSE:Factory",
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            evidence: &STALE,
+            waived_differences: &["scheduler incarnation"],
         };
-        assert!(claimed.contract_entry().is_err());
-        let claimed = Claimed {
-            evidence: &CLEAN,
-            ..claimed
-        };
-        assert!(claimed.contract_entry().is_ok());
         assert_eq!(claimed.refusal(), None);
-        // Evidence naming another tuple refuses, every field.
-        const OTHER_DISTRO: ClaimEvidence = ClaimEvidence {
-            distro: "openSUSE:Leap",
-            ..CLEAN
-        };
-        const OTHER_FORMAT: ClaimEvidence = ClaimEvidence {
-            format: "deb",
-            ..CLEAN
-        };
-        const OTHER_RELEASE: ClaimEvidence = ClaimEvidence {
-            release: Some("16.0"),
-            ..CLEAN
-        };
-        const OTHER_ARCHES: ClaimEvidence = ClaimEvidence {
-            arches: &["aarch64"],
-            ..CLEAN
-        };
-        const OTHER_MODE: ClaimEvidence = ClaimEvidence {
-            mode: ExecutionMode::ProviderOwnsRoot,
-            ..CLEAN
-        };
-        for other in [
-            &OTHER_DISTRO,
-            &OTHER_FORMAT,
-            &OTHER_RELEASE,
-            &OTHER_ARCHES,
-            &OTHER_MODE,
-        ] {
-            let claimed = Claimed {
-                evidence: other,
+        let entry = claimed.contract_entry().unwrap();
+        assert_eq!(entry.waived_differences(), ["scheduler incarnation"]);
+        // Malformed tuples and waived differences refuse info
+        // conversion, so they never claim.
+        for malformed in [
+            Claimed {
+                format: "not an identifier!",
                 ..claimed
-            };
-            assert!(claimed.refusal().is_some(), "{other:?}");
-            assert!(claimed.contract_entry().is_err(), "{other:?}");
+            },
+            Claimed {
+                distro: "not canonical!!",
+                ..claimed
+            },
+            Claimed {
+                release: Some("16..0"),
+                ..claimed
+            },
+            Claimed {
+                arches: &["x86_64", "x86_64"],
+                ..claimed
+            },
+            Claimed {
+                arches: &["any"],
+                ..claimed
+            },
+            Claimed {
+                waived_differences: &[""],
+                ..claimed
+            },
+            Claimed {
+                waived_differences: &["label:secret"],
+                ..claimed
+            },
+        ] {
+            assert!(malformed.refusal().is_some(), "{malformed:?}");
+            assert!(malformed.contract_entry().is_err(), "{malformed:?}");
         }
-        let claimed = Claimed {
-            evidence: &OTHER_DISTRO,
-            ..claimed
-        };
-        // Entry well-formedness is part of refusal: duplicate
-        // arches with bound clean evidence never claim.
-        const DUP_ARCH: ClaimEvidence = ClaimEvidence {
-            arches: &["x86_64", "x86_64"],
-            ..CLEAN
-        };
-        let claimed = Claimed {
-            arches: &["x86_64", "x86_64"],
-            evidence: &DUP_ARCH,
-            ..claimed
-        };
-        assert!(claimed.refusal().is_some());
-        assert!(claimed.contract_entry().is_err());
     }
 
     #[test]
@@ -2508,68 +2350,6 @@ mod tests {
                     .validate()
                     .is_ok(),
                 "{dedicated}"
-            );
-        }
-    }
-
-    #[test]
-    fn claim_tuple_mismatch_refuses_at_the_tuple_check() {
-        const CLEAN: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &["hello"],
-            date: "2026-12-21",
-            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
-            format: "rpm",
-            distro: "openSUSE:Factory",
-            release: None,
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            waived_differences: &[],
-        };
-        let claimed = Claimed {
-            format: "rpm",
-            distro: "openSUSE:Factory",
-            release: None,
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            evidence: &CLEAN,
-        };
-        assert!(claimed.build_contract_entry().is_ok());
-        const OTHER_FORMAT: ClaimEvidence = ClaimEvidence {
-            format: "deb",
-            ..CLEAN
-        };
-        const OTHER_DISTRO: ClaimEvidence = ClaimEvidence {
-            distro: "openSUSE:Leap",
-            ..CLEAN
-        };
-        const OTHER_RELEASE: ClaimEvidence = ClaimEvidence {
-            release: Some("16.0"),
-            ..CLEAN
-        };
-        const OTHER_ARCHES: ClaimEvidence = ClaimEvidence {
-            arches: &["aarch64"],
-            ..CLEAN
-        };
-        const OTHER_MODE: ClaimEvidence = ClaimEvidence {
-            mode: ExecutionMode::ProviderOwnsRoot,
-            ..CLEAN
-        };
-        for other in [
-            &OTHER_FORMAT,
-            &OTHER_DISTRO,
-            &OTHER_RELEASE,
-            &OTHER_ARCHES,
-            &OTHER_MODE,
-        ] {
-            let claimed = Claimed {
-                evidence: other,
-                ..claimed
-            };
-            assert_eq!(
-                claimed.build_contract_entry().unwrap_err(),
-                "claim evidence names another entry",
-                "{other:?}"
             );
         }
     }

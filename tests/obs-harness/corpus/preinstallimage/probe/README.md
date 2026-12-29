@@ -4,9 +4,7 @@ Stock shape probed from the installed obs-build
 (`Build/Rpm.pm` `parse`, `build-recipe-preinstallimage`,
 `init_buildsystem`, `build`, `build-vm`), not from
 documentation. No package is claimed: the fixtures are
-prep evidence until the backend archive/info shape
-reaches stock parity and a clean full dual-run claims
-the entry.
+unclaimed fixtures (#154).
 
 ## Stock recipe parsing
 
@@ -115,7 +113,7 @@ extra, projects, recipe, package files, tumbleweed
 x86_64 and factory-aarch64 aarch64 variants; the real
 tier pins the openSUSE:Factory `preinstallimage-base`
 recipe at revision 7, digest-pinned fetch, as unclaimed
-prep evidence -- its closure is the maintained
+unclaimed -- its closure is the maintained
 Tumbleweed config's preinstall set the fixture projects
 carry, and the recipe materialises byte-identical,
 `Name:` line absent as upstream), fixture

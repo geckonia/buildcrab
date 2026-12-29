@@ -62,7 +62,7 @@
 //! silently publishing the other name. Modelling the
 //! shape is not a claim: no entry is claimed and every
 //! preinstallimage target refuses at the claimed-entry
-//! check until a clean dual-run corpus leg claims it.
+//! check (#154).
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on

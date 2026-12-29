@@ -537,7 +537,7 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-flatpak",
         "aux_project": "buildcrab:stage2-flatpak-runtime",
     },
-    # Unclaimed prep evidence: kiwi image artifacts
+    # Unclaimed: kiwi image artifacts
     # carry the modelled stock suffix set
     # (parse_kiwi_artifact_name) and compare by content
     # digest; the -Build<release> stamp drops only when
@@ -548,7 +548,7 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-kiwi",
         "aux_project": "buildcrab:stage2-kiwi-tw",
     },
-    # Unclaimed prep evidence: the archive/info names are
+    # Unclaimed: the archive/info names are
     # the stock shape (host-compressed tar beside the
     # info file). The archive compares by root payload
     # rows and the info file by modelled line shape; a

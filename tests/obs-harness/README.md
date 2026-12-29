@@ -1,7 +1,7 @@
 # OBS harness
 
-A real OBS instance with one build worker, for proving the
-buildcrab engine against the normal OBS flow: scheduler dispatch,
+A real OBS instance with one build worker, for validating
+the buildcrab engine against the normal OBS flow: scheduler dispatch,
 `bs_worker`, the build engine invocation, and result collection
 through the API. It reuses geectl's live fixture
 (`tests/live/provision.sh` and its compose stack) for
@@ -13,8 +13,7 @@ buildcrab engine arm build the same packages sequentially on
 the same instance, each arm provisioning a fresh fixture
 project (a retained main project is deleted first, so the
 scheduler revision counter resets), and the recorded
-evidence is compared
-package by package. Both arms sit behind the capture shim,
+captures are compared package by package. Both arms sit behind the capture shim,
 which records the exact invocation `bs_worker` makes — argv,
 environment, `.build.*` inputs, exit code — and delegates
 verbatim to the arm's engine (`/usr/lib/build/build` for stock,
@@ -24,20 +23,16 @@ expose them. Lifecycle calls delegate the same way: an engine
 that refuses `--kill` or `--wipe` is recorded refusing, never
 masked by the stock engine.
 
-The claimed entries (the README status line) are claimed
-on this corpus, so their comparisons must stay clean: the
-assertions are the claim gate, they are not weakened to
-pass, and every package is attempted so all differences
-report together. A corpus difference unclaims the entry
-until it is re-proven. Full-tier packages beyond an
-entry's evidence tuple (the deb stock/debtransform
-shapes; the rpm modulemd package on the Leap and
-aarch64 entries) are corpus-modelled,
-not claim evidence, until a clean full dual-run updates
-the tuple; adding a package to the tier never claims it. An unclaimed entry is refused by
-the engine at init; its dual-run is local prep evidence
-under the same assertions, never proof, and it has no CI
-leg until claimed.
+The claimed entries are the README status line. Their
+comparisons must stay clean: the assertions are not
+weakened to pass, and every package is attempted so all
+differences report together. Full-tier packages beyond a
+claimed shape (the deb stock/debtransform shapes; the rpm
+modulemd package on the Leap and aarch64 entries) are
+corpus-modelled, not claimed; adding a package to the
+tier never claims it. An unclaimed entry is refused by
+the engine at init; its dual-run runs under the same
+assertions locally and has no CI leg.
 
 A corpus run records nothing in the code: a clean run
 changes nothing and needs no stamp update, and a run that
@@ -53,12 +48,11 @@ pins on factory-aarch64), deb `netbase`/`hostname`
 Kiwi's real tier pins `tumbleweed-container` and
 preinstallimage's pins the openSUSE:Factory
 `preinstallimage-base` recipe at a pinned revision, the
-same way as unclaimed prep evidence; they claim nothing
-until a clean dual-run reads it.
+same way; they claim nothing.
 The synthetic corpus cannot cover real recipe shapes --
 large dependency closures, scriptlets, `%check`,
-debuginfo, subpackages -- so a drop-in claim needs this
-tier clean beside the synthetic one. Sources are not
+debuginfo, subpackages -- so this tier runs beside the
+synthetic one. Sources are not
 checked in: `fetch-real-corpus.sh` downloads every
 pinned file into `REAL_CORPUS_CACHE` (under
 `HARNESS_STATE` by default, per backend and variant),
@@ -78,15 +72,15 @@ and materialises byte-identical to upstream.
 Each rpm package carries the checked-in fixed `.changes`
 entry under `corpus/real/`, so both arms build with the
 same `SOURCE_DATE_EPOCH`. The real tier is local
-dual-run evidence like the full tier; CI never runs it.
+like the full tier; CI never runs it.
 
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
 dimension: `tumbleweed`, `leap`, `factory-aarch64`, and
 `factory-i586` select the OBS project, download
 repository, project config, and fixture arch as one
 identity; the corpus packages and assertions are the
-same. The factory-i586 leg (the baselibs leg, unclaimed
-until its dual-run compares clean) builds i586 against
+same. The factory-i586 leg (the baselibs leg, not
+claimed, #158) builds i586 against
 the ports/i586 repository and paths to an auxiliary
 x86_64 Tumbleweed project
 (`buildcrab:stage2-rpm-i586-kernel`): the maintained
@@ -118,7 +112,7 @@ preinstallimage leg refuses by name.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, and preinstallimage (kiwi and preinstallimage
-are unclaimed prep evidence: smoke and full tiers
+are unclaimed: smoke and full tiers
 dual-run against stock and report differences, the
 engine refusing the unclaimed entry at init, and no CI
 leg gates them. Kiwi's real tier pins the upstream
@@ -142,13 +136,12 @@ for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
 upload files are single-sourced in `corpus.sh`. Apk on
-Alpine 3.20 x86_64 is claimed on this corpus like the
-other backends, with its own smoke CI leg; the engine-only
+Alpine 3.20 x86_64 is claimed like the other backends,
+with its own smoke CI leg; the engine-only
 repository index and ephemeral signing public key are named
 waived differences the comparator shape-checks.
 
-The claimed legs are the claimed entries' gates; an
-unclaimed backend's dual-run is prep, not proof. Their
+Only claimed entries have CI legs. Their
 repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project
 (`buildcrab:stage2-deb`) whose repository carries a
@@ -180,7 +173,7 @@ factory-aarch64 leg is the same shape as
 `buildcrab:stage2-kiwi-aarch64` pathing only to
 `buildcrab:stage2-kiwi-tw-aarch64`, whose download
 element carries the aarch64 ports Tumbleweed repository,
-so neither leg reuses the other's identity or evidence;
+so neither leg reuses the other's identity or captures;
 preinstallimage is one rpm-shaped project per leg
 (`buildcrab:stage2-preinstallimage`, and
 `buildcrab:stage2-preinstallimage-aarch64` for the
@@ -190,7 +183,7 @@ carries the download element under the maintained
 Tumbleweed config, because stock finds a single-file
 `_preinstallimage` package in a Tumbleweed project and
 derives the build type from the recipe name, so neither
-leg reuses the other's identity or evidence. The corpus
+leg reuses the other's identity or captures. The corpus
 kiwi recipes carry a repository element whose source is
 `obsrepositories:/`: the scheduler builds the kiwi image
 pool from the recipe repository elements, expanding that
@@ -211,39 +204,34 @@ carries the Alpine 3.20 `RepoURL`, the single source the
 download element must agree with); rpm and
 preinstallimage carry the maintained Tumbleweed config
 instead of a corpus config. The arch
-shape is live-proven by the full-tier corpus: hello, extra,
-failing, and unresolvable compare clean, as are the deb
-shape on Debian 13, the flatpak shape on the
-Freedesktop Platform 24.08 runtime, and the apk shape on
-Alpine 3.20: their full-tier
-dual-runs are clean on a local box and their smoke legs
-gate in CI. A wrong shape fails as a stock baseline
-failure with the evidence in the report, never as a
-silent pass. Promotion per backend is the same gate as
-rpm: the full-tier dual-run clean on a local box, then
-the claimed entry and its CI leg added in the same
-change that reads the report. No claimed entry is added
-by the harness itself.
+shape is in the full-tier corpus: hello, extra, failing,
+and unresolvable, as are the deb shape on Debian 13, the
+flatpak shape on the Freedesktop Platform 24.08 runtime,
+and the apk shape on Alpine 3.20; their smoke legs gate
+in CI. A wrong shape fails as a stock baseline failure
+with the captures in the report, never as a silent pass.
+Claiming a backend adds its claimed entry and CI leg in
+one change. No claimed entry is added by the harness
+itself.
 
 ## CI
 
 `.github/workflows/obs-harness.yml` runs the smoke tier
 engine-only (`run-harness.sh smoke <backend> engine`): the
 buildcrab arm alone, gated on the corpus shape (expected
-result and binaries per package). CI never dual-runs:
-parity against stock obs-build is the local dual-run proof
-that claims an entry, and a claimed entry does not re-run
-the stock arm on every change to re-prove it. Only claimed
+result and binaries per package). CI never dual-runs: the
+stock comparison is local, and a claimed entry does not
+re-run the stock arm on every change. Only claimed
 entries have a leg (rpm, rpm-leap, rpm-aarch64, deb,
-arch, flatpak, and apk; the claimed entries are
-the top-level README status line); claiming a backend adds its leg in the
-claiming change, with the local full-tier dual-run report
-as the evidence. The job runs weekly and on manual
+arch, flatpak, and apk; the claimed entries are the
+top-level README status line); claiming a backend adds
+its leg in the claiming change. The job runs weekly and
+on manual
 dispatch, and never runs the full corpus. Artifacts carry
 the engine-only report with the captures either way.
 
-The full corpus dual-run is local promotion evidence: run it
-weekly or on demand on a local box, where the cargo build is
+The full corpus dual-run is local: run it weekly or on
+demand on a local box, where the cargo build is
 parallel and the download-on-demand and container caches stay
 warm between runs:
 
@@ -261,12 +249,11 @@ Both tiers write `dualrun/dualrun-report.txt` (dual mode:
 per-package comparator verdicts, stock-shape and
 package-step failure counts; engine mode: corpus-shape and
 package-step failure counts; claimed-entry info alongside
-in `dualrun/buildcrab-info.json`): the report artifact a
-promotion decision reads. CI uploads it with the captures
+in `dualrun/buildcrab-info.json`). CI uploads it with the captures
 and snapshots either way. A per-package step failure (snapshot,
 rebuild, wait, capture, shape) is recorded and the corpus
-continues, so the report covers every package; malformed
-snapshot evidence is a comparator difference, never a pass
+continues, so the report covers every package; a malformed
+snapshot is a comparator difference, never a pass
 and never a crash hiding the rest. The tier package lists
 are single-sourced in `corpus.sh`, shared by the driver and
 the fixture provisioner.
@@ -296,9 +283,8 @@ FIXTURE_REPRO_EPOCH=1765972800 \
 It writes `dualrun/repro-report.txt`. In dual mode the
 same declaration (rpm only) shrinks the comparator
 buildhost/buildtime and payload-mtime waivers to exact
-profile values; without it the waivers stay. A clean gate
-run is evidence toward a reproducibility claim, not the
-claim itself. The build uid/gid perturbs through the
+profile values; without it the waivers stay. No tuple is
+reproducibility-claimed (#249). The build uid/gid perturbs through the
 capture shim rewriting the engine argv `--uid` on
 well-formed build invocations only (baseline 399:399,
 perturbed 1000:1000, `--norootforbuild` stripped,
@@ -337,7 +323,7 @@ all run in CI before the stack stand-up.
 
 ## Run
 
-Rootless podman on x86_64 is the proven local venue; CI uses
+Rootless podman on x86_64 is the local venue; CI uses
 docker (`COMPOSE="docker compose"`). State lives under
 `HARNESS_STATE`, never `/tmp`.
 
@@ -374,9 +360,8 @@ ENGINE_TARGET=/harness/buildcrab bash tests/obs-harness/stand-up.sh
 ```
 
 The dual-run is local: stock arm, engine arm, comparison.
-It is the default mode and the only mode that claims an
-entry; CI does not run it. Smoke is the three-package tier,
-`full` the whole corpus (local promotion evidence):
+It is the default mode; CI does not run it. Smoke is the
+three-package tier, `full` the whole corpus:
 
 ```sh
 # smoke dual-run, rpm (backend defaults to rpm)
@@ -393,7 +378,7 @@ HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
 
 `run-harness.sh <tier> <backend> engine` runs the buildcrab
 arm alone against the corpus shape; that is the CI gate
-for claimed entries, not claim proof.
+for claimed entries.
 
 Captures land in `tests/obs-harness/captures/<utc>-<pid>/`
 (gitignored): `argv`, `target`, `env` (secret-looking values
@@ -549,8 +534,8 @@ the stock-shape upload sets by `corpus/deb/make-stock.py`,
 the transform tarballs by `corpus/deb/make-transform.py`,
 and `--check` in CI catches a stale set; the control-form
 overlay and `build.origtar` export are not in the corpus,
-whose upload shape is flat files — both are claim
-evidence by the local dual-run route
+whose upload shape is flat files — both are claimed
+shapes compared by the local scripts
 (`scripts/deb-overlay-dualrun.sh`,
 `scripts/deb-origtar-dualrun.sh`, the origtar fixture
 mixing the gzip and pristine-tar delta forms), as are
@@ -563,8 +548,7 @@ unpack-over-tree steps), and baselibs generation in
 either form (`scripts/deb-baselibs-dualrun.sh`, against
 stock `mkbaselibs` with the global deb config; the
 corpus `buildcrab-baselibs` config generates nothing
-for its architecture, so generation has no corpus
-proof); arch `PKGBUILD`
+for its architecture); arch `PKGBUILD`
 plus sources (`.SRCINFO` stays in the corpus and the pair is
 drift-checked by `corpus/arch/check-srcinfo.py` in CI, but
 it is not uploaded: OBS rejects dotfile source names with
@@ -575,7 +559,7 @@ recipe content names the package.
 
 Per package, the comparison asserts: result code, job code,
 and recorded exit code (an unchanged job, exit 2, retains
-the previous build's evidence and diffs); the
+the previous build's captures and diffs); the
 binary list exactly, including SRPM, debuginfo, `_buildenv`,
 `_statistics`, and any `OTHER` entries; package metadata
 minus build-specific lines (rpm buildhost/buildtime, deb

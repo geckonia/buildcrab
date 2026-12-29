@@ -40,13 +40,13 @@ for b in rpm deb arch flatpak apk kiwi; do
     printf "%s\n" "${full[@]}" | grep -qx "$pkg"
   done
 done
-# Kiwi is unclaimed prep evidence: the loop above
+# Kiwi is unclaimed: the loop above
 # validates smoke/full/real (real pins the upstream
 # Tumbleweed container description); the aarch64
 # identity validates here too.
 validate_fixture_identity kiwi factory-aarch64 >/dev/null
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
-# Preinstallimage is unclaimed prep evidence with no
+# Preinstallimage is unclaimed with no
 # failing package: identity, smoke, full, and real tiers
 # validate (full strictly extends smoke; the real tier
 # pins the Factory preinstallimage-base recipe and

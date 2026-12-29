@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local dual-run proof for the stamped include-binaries
+# Local dual-run comparison for the stamped include-binaries
 # quilt rebuild and the 3.0 (git) bundle.
 #
 # Stock build-recipe-dsc prepares a .dsc source by
@@ -26,7 +26,7 @@
 # The git fixture comparison covers the rebuilt bundle
 # heads. Build-date-bearing content (.buildinfo and
 # .changes checksums and dates, Installed-Size) is not
-# compared, matching the claim evidence waived
+# compared, matching the claimed entry's waived
 # differences.
 set -eu
 cd "$(dirname "$0")/.."

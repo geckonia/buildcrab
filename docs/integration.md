@@ -5,8 +5,7 @@ Typed contract types, verdict and info output, and the engine
 orchestrator exist in `buildcrab-core`; the standalone binary
 carries both caller surfaces below. Recorded fixtures are not
 implemented. The claimed entries are the README status
-line, gated on their dual-run evidence; every other
-format/distro/arch refuses fail-closed. Scope is in
+line; every other format/distro/arch refuses fail-closed. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema
 detail belongs to the contract types and their tests, not here.
@@ -175,7 +174,7 @@ One engine, two caller surfaces:
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability. Baselibs targets are not
   claimed: the factory-i586 variant is the baselibs
-  dual-run leg, unclaimed until it compares clean.
+  corpus leg; baselibs targets stay unclaimed (#158).
   Lifecycle verbs are marker-safe: `--wipe` removes only a
   marked root with no tied processes, no mount under it, and
   the caller standing
@@ -215,17 +214,16 @@ Ownership follows the layer:
 geectl is the integration harness: its end-to-end local-build
 job provisions a local OBS instance, resolves dependencies from
 buildinfo, drives the container shape under test, and asserts
-the returned artifacts. That job is the only end-to-end proof of
-OBS + container + engine together; buildcrab does not copy the
-harness. freshcrab is not a direct engine caller — it consumes
+the returned artifacts. That job exercises OBS + container +
+engine together; buildcrab does not copy the harness. freshcrab is not a direct engine caller — it consumes
 the verdict JSON geectl surfaces, so there is no third contract.
 
 ## Data flow
 
 1. The caller reads the engine **info** output: engine version,
    supported contract range, and per backend its capabilities
-   and claimed entries (format, distro, release, arches, and the
-   dual-run evidence record proving each entry). Discovery never claims support: a
+   and claimed entries (format, distro, release, arches, mode,
+   and waived differences). Discovery never claims support: a
    declared but unclaimed backend or entry is refused as a
    build target.
 2. The caller resolves and downloads dependencies, materializes
@@ -272,15 +270,14 @@ marked incomplete); stage timings and counters; log location.
   before the claimed-entry check; on the OBS surface that
   refusal happens before the build root is adopted, laid out,
   or marked, so it deletes nothing.
-- **Claimed means proven.** A backend entry is claimed only
-  when bound dual-run evidence records a clean corpus against
-  obs-build for that exact entry; evidence-less or mismatched
-  entries never claim and refuse info conversion. An omitted
-  release or empty arch list in a claimed entry is a wildcard
-  over that axis, and the bound evidence records the same
-  wildcard tuple it proved. The evidence
-  date is an audit record; the contract-version pin is the
-  staleness gate. Distro
+- **Claimed is the tuple.** A backend entry builds only when
+  a claimed entry matches it exactly; unclaimed entries refuse
+  as build targets. An omitted release or empty arch list in a
+  claimed entry is a wildcard over that axis. The entry's
+  `waived_differences` name its intentional divergences from
+  stock in full. Validation runs record nothing in the code:
+  a clean run changes nothing, and a difference opens an
+  issue. Distro
   support is data-driven — config data plus declared backend
   capabilities, never code branches keyed by distro or release
   name.
@@ -300,8 +297,8 @@ marked incomplete); stage timings and counters; log location.
   target, and a non-canonical spelling (`openSUSE::Factory`,
   `Leap 16.0`) is refused at construction and on the wire. Each
   caller surface must send the claimed spelling; a surface that
-  names the same distro differently needs its own claimed entry,
-  proven the same way. A buildconfig `Release:` macro template
+  names the same distro differently needs its own claimed
+  entry. A buildconfig `Release:` macro template
   is not a distro release and travels as distro setting data.
 - **The engine never fetches.** Dependency solving, download,
   and URL materialization are caller-side, before the
@@ -377,7 +374,7 @@ engine can read the requested version and refuse cleanly.
   fields, stages, and error kinds do not bump it, and unknown
   top-level verdict fields are ignored. Info output is strict:
   unknown fields in info, backend info, claimed entries,
-  evidence records, and the contract range are rejected, so a
+  and the contract range are rejected, so a
   claim a caller cannot fully read never widens discovery. The engine
   is strict about what it is asked to build; the caller is
   tolerant about diagnostics it does not yet understand.
@@ -393,18 +390,19 @@ engine can read the requested version and refuse cleanly.
   fixtures updated in the same change; geectl consumes it only
   through a pin bump whose end-to-end job passes.
 
-## Proof
+## Validation
 
-Each layer is proved where it lives; no layer copies another
-layer's harness.
+Each layer is validated where it lives; no layer copies
+another layer's harness. A clean run records nothing in the
+code; a difference opens an issue carrying the report.
 
 - **buildcrab**: unit tests; the config corpus (every shipped
   distro config round-trips through the typed parser — corpus
   round-trip never licenses ignoring a directive at build
-  time); the dual-run corpus per claimed entry (obs-build as
-  test-only comparator, recorded buildinfo, no OBS
-  provisioning); contract tests replaying recorded geectl
-  requests against the standalone binary.
+  time); the corpus harness per claimed entry (obs-build as
+  comparator, recorded buildinfo, no OBS provisioning);
+  contract tests replaying recorded geectl requests against
+  the standalone binary.
 - **Recorded requests** are recorded from geectl, not
   hand-written: request, referenced inputs, expected normalized
   verdict and manifest, replayable offline. A fixture is

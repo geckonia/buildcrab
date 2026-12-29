@@ -2459,8 +2459,8 @@ fn copy_artifacts(
 mod tests {
     use super::*;
     use crate::backend::{
-        BuildCommand, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile, Declaration, Dependency,
-        FailureClassification, Input, Output, StagingEntry,
+        BuildCommand, Claimed, ConfigFile, Declaration, Dependency, FailureClassification, Input,
+        Output, StagingEntry,
     };
     use crate::contract::{
         BuildMetadata, BuildUserRef, DepSet, DependencyRef, DistroConfig, MaterializedInput,
@@ -2494,24 +2494,6 @@ mod tests {
         recipe_name: Option<&'static str>,
     }
 
-    const fn evidence(mode: ExecutionMode) -> ClaimEvidence {
-        ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: &["hello"],
-            date: "2026-12-21",
-            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
-            format: "fake",
-            distro: "example",
-            release: None,
-            arches: &["x86_64"],
-            mode,
-            waived_differences: &[],
-        }
-    }
-    const EVIDENCE_ROOT: &ClaimEvidence = &evidence(ExecutionMode::EngineRoot);
-    const EVIDENCE_PROVIDER: &ClaimEvidence = &evidence(ExecutionMode::ProviderOwnsRoot);
-    const EVIDENCE_DECLARATION: &ClaimEvidence = &evidence(ExecutionMode::DeclarationLess);
-
     const CLAIMED: &[Claimed] = &[
         Claimed {
             format: "fake",
@@ -2519,7 +2501,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            evidence: EVIDENCE_ROOT,
+            waived_differences: &[],
         },
         Claimed {
             format: "fake",
@@ -2527,7 +2509,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::ProviderOwnsRoot,
-            evidence: EVIDENCE_PROVIDER,
+            waived_differences: &[],
         },
         Claimed {
             format: "fake",
@@ -2535,7 +2517,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::DeclarationLess,
-            evidence: EVIDENCE_DECLARATION,
+            waived_differences: &[],
         },
     ];
 

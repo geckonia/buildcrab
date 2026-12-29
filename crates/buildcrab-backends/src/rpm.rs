@@ -28,10 +28,9 @@ use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
-    Declaration, Dependency, FailureClassification, Input, InputSource, Output, PlanContext,
-    RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources, validate_dependency_flags,
-    validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency,
+    FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
+    StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
 use buildcrab_core::install::{InstallPlan, Step};
@@ -40,7 +39,8 @@ use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
     BuildflagContext, BuildflagPolicy, claimed_tuple, package_identity, release_template_matches,
-    unproven_claimed_shape, validate_buildflags, validate_declared_source_url, validate_metadata,
+    unclaimed_shape_on_claimed_tuple, validate_buildflags, validate_declared_source_url,
+    validate_metadata,
 };
 
 pub use artifacts::{
@@ -574,7 +574,7 @@ impl RpmBackend {
                 "%package %{?!__debug_package:%{?_build_create_debug:%?_build_insert_debug_package}}%%package",
                 // Backslash-continued, as stock writes it:
                 // the single-line form does not declare the
-                // debuginfo subpackages (proven in the corpus:
+                // debuginfo subpackages (corpus shape:
                 // debug files generated, then unpackaged).
                 "%_build_insert_debug_package \\",
                 "%global __debug_package 1 \\",
@@ -2460,32 +2460,16 @@ impl RecipeBackend for RpmBackend {
     fn claimed(&self) -> &'static [Claimed] {
         // Claimed entries: rpm on Tumbleweed
         // (openSUSE:Factory) x86_64 and aarch64, and on
-        // Leap 16.0 x86_64, proven by the full dual-run
-        // corpus against stock obs-build. The evidence
-        // tuple is the entry tuple; a corpus difference or
-        // a contract_version change unclaims it until
-        // re-proven. The evidence scope is the plain spec
-        // shape, plus the modulemd stamp shape on Factory
-        // x86_64 only, whose full tier dual-ran
-        // `buildcrab-modulemd` clean: the modulemd stamp on
-        // the other entries and baselibs generation
-        // everywhere are a scope limitation of these
-        // claims, not a comparator normalization, so they
-        // stay out of `waived_differences` and refuse on a
-        // claimed tuple at init until a clean dual-run
-        // covers them. Hook
-        // order: finalize-system before the first rpmbuild
-        // command, post-mkbaselibs-checks after baselibs
-        // generation.
-        // Comparator normalizations on these runs that are
-        // not engine behaviour, named in full: the
-        // scheduler release incarnation, counter and bcnt,
-        // and everything it stamps, the worker timing/cache
-        // evidence compared by shape or presence, and the
-        // build-time fields the comparison drops.
-        // Everything else -- result, job, exit, binary
-        // list, metadata, payload digests, rpmlint
-        // findings, log markers -- compared exact.
+        // Leap 16.0 x86_64, plain spec shape, plus the
+        // modulemd stamp shape on Factory x86_64 only; the
+        // modulemd stamp on the other entries and baselibs
+        // generation everywhere are not claimed and refuse
+        // on a claimed tuple at init. The waived
+        // differences are the intentional divergences from
+        // stock for these entries: the scheduler release
+        // incarnation, counter and bcnt, and everything it
+        // stamps, worker timing/cache fields, and build-time
+        // fields. Everything else is compared exact.
         static WAIVED: &[&str] = &[
             "scheduler release incarnation (counter and bcnt) in binary names, log Wrote markers, and modelled meta fields",
             "SRPM spec payload digest and size stamped with the scheduler incarnation",
@@ -2496,65 +2480,6 @@ impl RecipeBackend for RpmBackend {
             "rpm buildhost and buildtime",
             "rpmlint run timing",
         ];
-        static PACKAGES: &[&str] = &[
-            "buildcrab-hello",
-            "buildcrab-flavor:extra",
-            "buildcrab-failing",
-            "buildcrab-unresolvable",
-            "buildcrab-genbuildreqs",
-        ];
-        // Factory x86_64 additionally dual-ran the real tier
-        // clean (cowsay, haveged, jq) beside the full tier,
-        // modulemd package included; Leap and aarch64 keep
-        // their earlier full-tier evidence until their own
-        // refresh.
-        static FACTORY_X86_64_PACKAGES: &[&str] = &[
-            "buildcrab-hello",
-            "buildcrab-flavor:extra",
-            "buildcrab-failing",
-            "buildcrab-unresolvable",
-            "buildcrab-genbuildreqs",
-            "buildcrab-modulemd",
-            "cowsay",
-            "haveged",
-            "jq",
-        ];
-        static FACTORY_X86_64: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: FACTORY_X86_64_PACKAGES,
-            date: "2026-12-28",
-            contract_version: 1,
-            format: "rpm",
-            distro: "openSUSE:Factory",
-            release: None,
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            waived_differences: WAIVED,
-        };
-        static LEAP_X86_64: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: PACKAGES,
-            date: "2026-12-24",
-            contract_version: 1,
-            format: "rpm",
-            distro: "openSUSE:Leap",
-            release: Some("16.0"),
-            arches: &["x86_64"],
-            mode: ExecutionMode::EngineRoot,
-            waived_differences: WAIVED,
-        };
-        static FACTORY_AARCH64: ClaimEvidence = ClaimEvidence {
-            verdict: ClaimVerdict::Clean,
-            packages: PACKAGES,
-            date: "2026-12-24",
-            contract_version: 1,
-            format: "rpm",
-            distro: "openSUSE:Factory",
-            release: None,
-            arches: &["aarch64"],
-            mode: ExecutionMode::EngineRoot,
-            waived_differences: WAIVED,
-        };
         static CLAIMED: &[Claimed] = &[
             Claimed {
                 format: "rpm",
@@ -2562,7 +2487,7 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
-                evidence: &FACTORY_X86_64,
+                waived_differences: WAIVED,
             },
             Claimed {
                 format: "rpm",
@@ -2570,7 +2495,7 @@ impl RecipeBackend for RpmBackend {
                 release: Some("16.0"),
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
-                evidence: &LEAP_X86_64,
+                waived_differences: WAIVED,
             },
             Claimed {
                 format: "rpm",
@@ -2578,7 +2503,7 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["aarch64"],
                 mode: ExecutionMode::EngineRoot,
-                evidence: &FACTORY_AARCH64,
+                waived_differences: WAIVED,
             },
         ];
         CLAIMED
@@ -2645,11 +2570,11 @@ impl RecipeBackend for RpmBackend {
         // and baselibs generation everywhere are enforced
         // here, at the claim boundary validate_init runs
         // on before that match: a request matching a
-        // claimed tuple in an unproven shape refuses by
-        // name instead of executing unproven. The shapes
+        // claimed tuple in an unclaimed shape refuses by
+        // name instead of executing as claimed. The shapes
         // are judged by the same declaration derivations
         // planning uses, so a config generating nothing is
-        // the proven no-op it plans as, and the shapes stay
+        // the claimed no-op it plans as, and the shapes stay
         // plannable for unclaimed tuples, which the engine
         // claim match refuses as targets.
         if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
@@ -2661,24 +2586,23 @@ impl RecipeBackend for RpmBackend {
             let (_declaration, derivation, sidecar) =
                 self.declaration_with_derivations(request, &summary)?;
             let mut shapes = Vec::new();
-            // The modulemd stamp is claim evidence on
-            // Factory x86_64 only (release wildcard, as
-            // the entry claims any release); Leap and
-            // aarch64 keep refusing it until their own
-            // clean dual-run.
-            let modulemd_proven =
+            // The modulemd stamp is claimed on Factory
+            // x86_64 only (release wildcard, as the entry
+            // claims any release); Leap and aarch64 refuse
+            // it as unclaimed.
+            let modulemd_claimed =
                 request.distro().id() == "openSUSE:Factory" && request.arch() == "x86_64";
-            if sidecar.is_some() && !modulemd_proven {
+            if sidecar.is_some() && !modulemd_claimed {
                 shapes.push("modulemd stamp");
             }
             if !derivation.packages.is_empty() {
                 shapes.push("baselibs generation");
             }
             if !shapes.is_empty() {
-                return Err(unproven_claimed_shape(
+                return Err(unclaimed_shape_on_claimed_tuple(
                     "rpm",
                     request,
-                    if modulemd_proven {
+                    if modulemd_claimed {
                         "the plain spec and modulemd stamp shapes"
                     } else {
                         "the plain spec shape"
@@ -5328,12 +5252,12 @@ stray prose
     }
 
     #[test]
-    fn claimed_tuple_refuses_unproven_modulemd_and_baselibs_shapes() {
+    fn claimed_tuple_refuses_unclaimed_modulemd_and_baselibs_shapes() {
         // The claimed entries' evidence covers the plain spec
         // shape, plus the modulemd stamp on Factory x86_64:
         // the stamp on the other claimed entries and baselibs
         // generation everywhere refuse at init naming the
-        // shape, instead of executing unproven. The same
+        // shape, instead of executing as claimed. The same
         // shapes on an unclaimed tuple stay plannable (the
         // engine claim match refuses them as targets), and a
         // claimed plain spec passes.
@@ -5397,7 +5321,7 @@ stray prose
             }
         }
         // A stream arch naming another architecture
-        // refuses on that judgement, not as an unproven
+        // refuses on that judgement, not as an unclaimed
         // claimed shape: the sidecar above names aarch64,
         // this request is x86_64.
         let error = backend.validate_init(&claimed_request).unwrap_err();
@@ -5413,7 +5337,7 @@ stray prose
         )
         .unwrap();
         // Without internal baselibs the config generates
-        // nothing and the claimed shape is the proven one.
+        // nothing and the claimed shape is the modelled one.
         assert!(backend.validate_init(&claimed_request).is_ok());
         let generating = claimed_request.clone().with_baselibs_internal(true);
         let error = backend.validate_init(&generating).unwrap_err();

@@ -24,15 +24,15 @@ Recipe formats are pluggable backends behind a core trait/registry
 (no rpm assumptions in core): rpm/spec, flatpak, kiwi, docker/podman,
 preinstallimage, and productcompose first for OBS, with deb, Arch
 (PKGBUILD), and apk as first-class backend slots. A format/distro is
-supported only when its dual-run corpus is clean; unsupported fails
-loudly, never silently.
+supported only on a claimed entry; unsupported fails loudly,
+never silently.
 
 Full scope — what is to be implemented and what is left behind as crust:
 [`docs/design.md`](docs/design.md).
 Integration with geectl and OBS:
 [`docs/integration.md`](docs/integration.md).
 
-Status: rpm on Tumbleweed (openSUSE:Factory) x86_64/aarch64 and Leap 16.0 x86_64 (plain spec shape, plus the modulemd stamp on Factory x86_64; modulemd on the other entries and baselibs generation refuse until dual-run proven), arch on Arch Linux (archlinux) x86_64, deb on Debian 13 x86_64 (plain control/native, control-form debian.control/debian.changelog overlay, control-form build.origtar export (gzip and pristine-tar delta), quilt, component, 1.0, clearsigned, build.script, debtransform diff/quilt/archive/zstd, stamped include-binaries quilt rebuild, 3.0 (git), debian.obscpio overlay, and baselibs generation shapes), flatpak against the Freedesktop Platform 24.08 runtime on x86_64 (OBS rpm-closure shape), and apk on Alpine 3.20 (alpine) x86_64 are claimed, proven by the dual-run corpus against stock obs-build; every other format/distro/arch refuses fail-closed.
+Status: rpm on Tumbleweed (openSUSE:Factory) x86_64/aarch64 and Leap 16.0 x86_64 (plain spec shape, plus the modulemd stamp on Factory x86_64; modulemd on the other entries and baselibs generation are not claimed and refuse), arch on Arch Linux (archlinux) x86_64, deb on Debian 13 x86_64 (plain control/native, control-form debian.control/debian.changelog overlay, control-form build.origtar export (gzip and pristine-tar delta), quilt, component, 1.0, clearsigned, build.script, debtransform diff/quilt/archive/zstd, stamped include-binaries quilt rebuild, 3.0 (git), debian.obscpio overlay, and baselibs generation shapes), flatpak against the Freedesktop Platform 24.08 runtime on x86_64 (OBS rpm-closure shape), and apk on Alpine 3.20 (alpine) x86_64 are claimed; every other format/distro/arch refuses fail-closed.
 
 ## Development
 

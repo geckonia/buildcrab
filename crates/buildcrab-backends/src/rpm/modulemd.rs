@@ -2042,7 +2042,7 @@ data:
     #[test]
     fn template_refuses_exotic_stream_identity() {
         // Stock writemodulemd stamps every shape below
-        // verbatim (probed on noisynator stock obs-build):
+        // verbatim (probed against stock obs-build):
         // a missing name/stream/version, a stream carrying
         // a space, slash, or colon, an overlong or
         // punctuated context, and an unknown arch all exit

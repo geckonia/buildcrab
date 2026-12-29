@@ -11767,12 +11767,38 @@ Source: demo
             count.display(),
             root.display()
         );
-        let mut supervisor = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .current_dir(dir.path())
-            .spawn()
-            .unwrap();
+        // A panic before the kill below (the start
+        // deadline, run_args) must not leak the supervisor
+        // or its tied child past the test.
+        struct SupervisorGuard {
+            supervisor: Option<std::process::Child>,
+            root: PathBuf,
+            dir: PathBuf,
+        }
+        impl Drop for SupervisorGuard {
+            fn drop(&mut self) {
+                if let Some(mut supervisor) = self.supervisor.take() {
+                    let _ = supervisor.kill();
+                    let _ = supervisor.wait();
+                    let _ = run_args(
+                        &["--kill", "--root", self.root.to_str().unwrap()],
+                        &self.dir,
+                    );
+                }
+            }
+        }
+        let mut guard = SupervisorGuard {
+            supervisor: Some(
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .current_dir(dir.path())
+                    .spawn()
+                    .unwrap(),
+            ),
+            root: root.clone(),
+            dir: dir.path().to_path_buf(),
+        };
         // Wait for the first tied child to start; a fixed
         // sleep flakes under load when the child has not
         // entered the root yet and kill finds nothing tied.
@@ -11785,8 +11811,10 @@ Source: demo
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let kill_code = run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path());
-        let _ = supervisor.kill();
-        let _ = supervisor.wait();
+        if let Some(mut supervisor) = guard.supervisor.take() {
+            let _ = supervisor.kill();
+            let _ = supervisor.wait();
+        }
         assert_eq!(kill_code, 0);
         assert!(count.exists(), "supervisor never respawned");
         assert_eq!(

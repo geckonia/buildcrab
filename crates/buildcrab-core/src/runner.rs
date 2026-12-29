@@ -1554,11 +1554,19 @@ impl<'a> AccountApply<'a> {
             if existed {
                 set_mode(&path, 0o644)?;
             }
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            // Rollback truncates through this handle. An
+            // append handle cannot do that on Windows, and
+            // std drops write access beside append there, so
+            // Windows opens for write and write_addition
+            // seeks to the end; elsewhere append keeps its
+            // atomic end-of-file writes.
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true);
+            #[cfg(windows)]
+            options.write(true);
+            #[cfg(not(windows))]
+            options.append(true);
+            match options.open(&path) {
                 Ok(handle) => Some(handle),
                 Err(error) => {
                     if let Some(mode) = original_mode {
@@ -1585,15 +1593,26 @@ impl<'a> AccountApply<'a> {
             return Ok(());
         };
         use std::io::Write;
+        #[cfg(windows)]
+        use std::io::{Seek, SeekFrom};
         let mut payload = String::new();
         if !self.plan.existing.is_empty() && !self.plan.existing.ends_with('\n') {
             payload.push('\n');
         }
         payload.push_str(line);
         payload.push('\n');
-        self.handle
+        let handle = self
+            .handle
             .as_mut()
-            .expect("addition implies an open handle")
+            .expect("addition implies an open handle");
+        // The Windows write handle (see open) starts at the
+        // beginning; appending means seeking to the end
+        // first.
+        #[cfg(windows)]
+        handle
+            .seek(SeekFrom::End(0))
+            .map_err(|e| PrepError::io(&self.path, &e))?;
+        handle
             .write_all(payload.as_bytes())
             .map_err(|e| PrepError::io(&self.path, &e))
     }
@@ -7639,5 +7658,166 @@ mod tests {
         std::os::unix::fs::symlink("/", &link).unwrap();
         assert!(resolved_sensitive_against(Path::new("."), &link, &[], true).unwrap());
         assert!(!resolved_sensitive_against(Path::new("."), &link, &[], false).unwrap());
+    }
+
+    #[test]
+    fn step_text_display_renders_root_relative_form() {
+        // Display renders the root-relative form: literal text
+        // as itself, a root path under the filesystem root,
+        // and an embedded path after its literal prefix.
+        assert_eq!(StepText::literal("-j8").to_string(), "-j8");
+        assert_eq!(
+            StepText::root_path(PosixPath::new("/OTHER").unwrap()).to_string(),
+            "/OTHER"
+        );
+        assert_eq!(
+            StepText::literal_then_root_path(
+                "apk --keys-dir ",
+                PosixPath::new("/home/.config/abuild").unwrap(),
+            )
+            .to_string(),
+            "apk --keys-dir /home/.config/abuild"
+        );
+    }
+
+    #[test]
+    fn container_error_display_names_invocation_and_process() {
+        // Each variant renders under its own prefix with the
+        // inner error carried through.
+        assert_eq!(
+            ContainerError::Invocation(RunnerError::Unsupported("no engine".to_owned()))
+                .to_string(),
+            "container invocation: unsupported: no engine"
+        );
+        assert_eq!(
+            ContainerError::Process(ProcessError {
+                kind: std::io::ErrorKind::NotFound,
+                message: "no such program".to_owned(),
+            })
+            .to_string(),
+            "container process: process error (NotFound): no such program"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_account_file_refuses_non_notfound_metadata_error() {
+        // Only a missing account file reads as empty; a
+        // metadata error of any other kind (here a regular
+        // file where the etc directory belongs) refuses as
+        // I/O instead of planning against empty contents.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("etc"), "x").unwrap();
+        assert!(matches!(
+            read_account_file(dir.path(), "etc/passwd"),
+            Err(PrepError::Io { path, kind, .. })
+                if path == dir.path().join("etc/passwd")
+                    && kind == std::io::ErrorKind::NotADirectory
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_dir_refuses_non_notfound_metadata_error() {
+        // Only a missing planned directory is created. The
+        // empty relative path under a regular file fails
+        // metadata with NotADirectory while a creation
+        // attempt there reports AlreadyExists, so the kind
+        // proves the error refused as itself.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut report = PrepReport {
+            created_dirs: 0,
+            existing_dirs: 0,
+            symlinked_dirs: 0,
+            written_files: 0,
+            user: AccountOutcome::Existing,
+            group: AccountOutcome::Existing,
+        };
+        let spec = DirSpec {
+            relative: String::new(),
+            mode: 0o755,
+        };
+        assert!(matches!(
+            prepare_dir(&blocker, &spec, &mut report),
+            Err(PrepError::Io { path, kind, .. })
+                if path == blocker && kind == std::io::ErrorKind::NotADirectory
+        ));
+        assert_eq!(report.created_dirs, 0);
+    }
+
+    #[test]
+    fn rollback_accounts_truncates_removes_and_restores_modes() {
+        // Rollback undoes every opened apply: an addition to
+        // an existing file truncates back to the prior
+        // length, a file the attempt created is removed,
+        // and prior modes return even where nothing was
+        // added.
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let existing_path = etc.join("passwd");
+        std::fs::write(&existing_path, "root:x:0:0::/root:/bin/sh\n").unwrap();
+        let created_path = etc.join("group");
+        let untouched_path = etc.join("shadow");
+        std::fs::write(&untouched_path, "root:*:1:::\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&existing_path, &untouched_path] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let plans = [
+            AccountPlan {
+                file: "etc/passwd",
+                existing: "root:x:0:0::/root:/bin/sh\n".to_owned(),
+                addition: Some("abuild:x:1000:1000::/home/abuild:/bin/sh".to_owned()),
+                original_mode: Some(0o640),
+            },
+            AccountPlan {
+                file: "etc/group",
+                existing: String::new(),
+                addition: Some("abuild:x:1000:".to_owned()),
+                original_mode: None,
+            },
+            AccountPlan {
+                file: "etc/shadow",
+                existing: "root:*:1:::\n".to_owned(),
+                addition: None,
+                original_mode: Some(0o600),
+            },
+        ];
+        let mut applies: Vec<AccountApply<'_>> = plans
+            .iter()
+            .map(|plan| AccountApply::open(dir.path(), plan).unwrap())
+            .collect();
+        for apply in &mut applies {
+            apply.write_addition().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&existing_path).unwrap(),
+            "root:x:0:0::/root:/bin/sh\nabuild:x:1000:1000::/home/abuild:/bin/sh\n"
+        );
+        assert!(created_path.exists());
+        rollback_accounts(&mut applies);
+        drop(applies);
+        assert_eq!(
+            std::fs::read_to_string(&existing_path).unwrap(),
+            "root:x:0:0::/root:/bin/sh\n"
+        );
+        assert!(!created_path.exists(), "created account file left behind");
+        assert_eq!(
+            std::fs::read_to_string(&untouched_path).unwrap(),
+            "root:*:1:::\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(&existing_path), 0o640);
+            assert_eq!(mode(&untouched_path), 0o600);
+        }
     }
 }

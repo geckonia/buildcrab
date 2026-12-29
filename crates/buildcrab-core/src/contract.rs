@@ -1173,6 +1173,33 @@ pub fn validate_disturl(value: &str) -> Result<(), ContractError> {
     validate_url_schemes(value, &["http", "https", "ftp", "obs"])
 }
 
+/// The raw authority as the URL parser reads it: after the
+/// scheme colon, with any leading slashes skipped. A special
+/// scheme needs no `//` for the parser to read an authority,
+/// so splitting on `://` would read a later authority than
+/// the parser's and miss userinfo the parser consumed. A
+/// backslash terminates the authority only for special
+/// schemes; elsewhere it is userinfo content.
+fn raw_url_authority(value: &str) -> &str {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return "";
+    };
+    if matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "file"
+    ) {
+        rest.trim_start_matches(['/', '\\'])
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default()
+    } else {
+        rest.trim_start_matches('/')
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+    }
+}
+
 fn validate_url_schemes(value: &str, schemes: &[&str]) -> Result<(), ContractError> {
     let invalid = |reason: &'static str| ContractError::InvalidField {
         field: "url",
@@ -1203,10 +1230,7 @@ fn validate_url_schemes(value: &str, schemes: &[&str]) -> Result<(), ContractErr
     }
     // Any userinfo, even empty, is credentials; the parser does not
     // surface empty userinfo, so the raw authority is checked.
-    let authority = value
-        .split_once("://")
-        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
-        .unwrap_or_default();
+    let authority = raw_url_authority(value);
     if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(invalid("must not carry credentials"));
     }
@@ -1750,10 +1774,7 @@ impl BuildMetadata {
         // credentials, empty userinfo included; the parser
         // does not surface empty userinfo, so the raw
         // authority is checked.
-        let authority = vcs
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
-            .unwrap_or_default();
+        let authority = raw_url_authority(&vcs);
         let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
         let credential_url = vcs.contains("://")
             && (userinfo.is_some_and(|userinfo| userinfo != "git")
@@ -8441,5 +8462,63 @@ mod tests {
                 .with_waived_differences(vec!["x".repeat(129)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mutants_contract_shard10_pins() {
+        // Evidence arches refuse on either ground alone: an
+        // uppercase arch is a valid identifier but not a
+        // canonical arch token, and a leading-dash arch has
+        // no uppercase but is not an identifier.
+        let evidence = |arches: Vec<String>| {
+            ClaimEvidenceRecord::new(
+                "run-10",
+                ClaimEvidenceVerdict::Clean,
+                vec!["hello".into()],
+                "2026-12-21",
+                BuildRequest::CONTRACT_VERSION,
+                "rpm",
+                "example",
+                None,
+                arches,
+                ExecutionMode::EngineRoot,
+            )
+        };
+        assert!(evidence(vec!["x86_64".into()]).is_ok());
+        assert!(evidence(vec!["X86_64".into()]).is_err());
+        assert!(evidence(vec!["-x86_64".into()]).is_err());
+
+        // Info declared struct length counts engine_version
+        // and contract_range always, plus backends only
+        // when present; JSON ignores the hint, so pin it
+        // with the recording serializer.
+        let bare = Info::new("1.0", Vec::new()).unwrap();
+        assert_eq!(bare.serialize(StructLen).unwrap(), (2, 2));
+        let backend = BackendInfo::new("rpm")
+            .unwrap()
+            .with_execution_modes(vec![ExecutionMode::EngineRoot])
+            .unwrap();
+        let with_backends = Info::new("1.0", vec![backend]).unwrap();
+        assert_eq!(with_backends.serialize(StructLen).unwrap(), (3, 3));
+
+        // A special scheme needs no // for the parser to
+        // read an authority, so credentials before a later
+        // :// refuse on either ground alone: a non-git
+        // username without a password, and a git username
+        // with one. Empty userinfo there refuses too, as
+        // it does in a disturl.
+        for vcs in [
+            "https:user@example.org://git@evil.example/repo.git",
+            "https:git:pass@example.org://git@evil.example/repo.git",
+            "https:@example.org://evil.example/repo.git",
+            r"git://git\@evil.example/repo.git",
+            r"git://git:pass\@evil.example/repo.git",
+        ] {
+            assert!(
+                BuildMetadata::default().with_vcs(vcs).is_err(),
+                "accepted vcs {vcs:?}"
+            );
+        }
+        assert!(validate_disturl("https:@example.org://evil.example/x").is_err());
     }
 }

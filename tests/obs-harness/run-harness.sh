@@ -435,7 +435,7 @@ if mode == "result-code":
             break
 elif mode == "latest-job":
     jobs = obs_model.job_history_modelled(
-        root, package, expect["arch"])
+        root, package, expect["arch"], backend)
     if type(jobs) is not list or not all(
             type(job) is tuple and len(job) == 2
             and type(job[0]) is int
@@ -1597,6 +1597,12 @@ PYEOF
 
 STOCK_SHAPE_FAILURES=0
 PACKAGE_FAILURES=0
+# The stock baseline was never attempted (stand-up or its
+# capture snapshot failed before any package ran). Its
+# shape-failure count is then vacuous, and the report must
+# say not-attempted instead of letting a zero count read
+# as a clean baseline the comparison measured against.
+STOCK_BASELINE_NOT_ATTEMPTED=0
 package_fail() {
     # A per-package step failed: record it and let the corpus
     # continue, so the report and comparison still cover
@@ -1923,6 +1929,9 @@ run_arm() {
     # a dispatch during stand-up or an earlier package cannot
     # hide behind a snapshot taken when its own turn comes.
     if ! snapshot_captures; then
+        if [ "$arm" = stock ]; then
+            STOCK_BASELINE_NOT_ATTEMPTED=1
+        fi
         package_fail "$arm arm capture snapshot failed; its packages are not attempted"
         return 0
     fi
@@ -1943,12 +1952,19 @@ run_arm() {
         bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
-        # missing snapshot in this arm.
+        # missing snapshot in this arm (one absent-snapshot
+        # diff per package, comparator-side).
+        if [ "$arm" = stock ]; then
+            STOCK_BASELINE_NOT_ATTEMPTED=1
+        fi
         package_fail "$arm arm stand-up failed; its packages are not attempted"
         return 0
     fi
     if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
         || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
+        if [ "$arm" = stock ]; then
+            STOCK_BASELINE_NOT_ATTEMPTED=1
+        fi
         package_fail "$arm arm capture snapshot failed after stand-up (captures directory unreadable); its packages are not attempted"
         return 0
     fi
@@ -2269,11 +2285,17 @@ for pkg in "${PACKAGES[@]}"; do
     fi
 done
 {
+    if [ "$STOCK_BASELINE_NOT_ATTEMPTED" -ne 0 ]; then
+        echo "stock baseline: not attempted"
+    fi
     echo "stock baseline shape failures: $STOCK_SHAPE_FAILURES"
     echo "package step failures: $PACKAGE_FAILURES"
     echo "packages with differences: $compare_failures"
 } >> "$REPORT"
 echo "diff report: $REPORT"
+if [ "$STOCK_BASELINE_NOT_ATTEMPTED" -ne 0 ]; then
+    echo "run-harness: stock baseline not attempted; no baseline shape was measured" >&2
+fi
 if [ "$STOCK_SHAPE_FAILURES" -ne 0 ]; then
     echo "run-harness: stock baseline shape failures: $STOCK_SHAPE_FAILURES" >&2
 fi

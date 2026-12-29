@@ -128,6 +128,29 @@ def evr_ok(text):
     return version_ok(text)
 
 
+def versrel_ok(text, backend):
+    """A versrel value for the expected backend.
+
+    Ordinarily an EVR. A versionless preinstallimage recipe
+    has no version for the scheduler to stamp, so stock
+    prints unknown-<vrev> (the source counter) instead;
+    that exact shape -- canonical counter, nothing else --
+    is modelled for preinstallimage only. evr_ok itself
+    does not relax: every other EVR surface, and every
+    other backend's versrel, stays strict.
+    """
+    if not isinstance(text, str):
+        return False
+    if evr_ok(text):
+        return True
+    return (
+        backend == "preinstallimage"
+        and text.startswith("unknown-")
+        and canonical_int(
+            text[len("unknown-"):], 1, 10**6) is not None
+    )
+
+
 def project_path_ok(text):
     """An OBS project path: colon-separated name segments."""
     return bool(text) and all(
@@ -208,7 +231,7 @@ def _dep_ok(text):
     )
 
 
-def _domain(kind, value, allow_hyphen=False):
+def _domain(kind, value, allow_hyphen=False, backend=None):
     if kind == "token":
         return len(value) <= 512 and bool(_TOKEN_RE.fullmatch(value))
     if kind == "package":
@@ -235,6 +258,8 @@ def _domain(kind, value, allow_hyphen=False):
         return version_ok(value, allow_hyphen=allow_hyphen)
     if kind == "evr":
         return evr_ok(value)
+    if kind == "versrel":
+        return versrel_ok(value, backend)
     if kind == "md5":
         return bool(_MD5_RE.fullmatch(value))
     if kind == "int":
@@ -259,13 +284,14 @@ def _domain(kind, value, allow_hyphen=False):
 
 
 def _attrs_modelled(element, modelled, required,
-                    allow_hyphen=False):
+                    allow_hyphen=False, backend=None):
     if not set(element.attrib) <= set(modelled):
         return False
     if not required <= set(element.attrib):
         return False
     return all(
-        _domain(modelled[name], value, allow_hyphen=allow_hyphen)
+        _domain(modelled[name], value,
+                allow_hyphen=allow_hyphen, backend=backend)
         for name, value in element.attrib.items())
 
 
@@ -452,7 +478,7 @@ _BI_SINGLETON = {
     "verifymd5": "md5", "rev": "int", "vcs": "token",
     "disturl": "token", "reason": "free", "needed": "int",
     "revtime": "int", "readytime": "int", "buildtime": "int",
-    "specfile": "file", "file": "file", "versrel": "evr",
+    "specfile": "file", "file": "file", "versrel": "versrel",
     "bcnt": "bcnt", "release": "version", "config": "free",
     "debuginfo": "bool", "ccache": "bool",
     "constraintsmd5": "md5", "nodbgpkgs": "bool",
@@ -542,12 +568,14 @@ def buildinfo_modelled(root, expect):
             if tag == "arch":
                 arch_value = (child.text or "").strip()
             kind = _BI_SINGLETON[tag]
-            if not _domain(kind, child.text or ""):
+            if not _domain(kind, child.text or "",
+                           backend=expect["backend"]):
                 # Token-like domains tolerate the pretty-print
                 # whitespace around a value; free text is
                 # judged as written.
                 if kind == "free" or not _domain(
-                        kind, (child.text or "").strip()):
+                        kind, (child.text or "").strip(),
+                        backend=expect["backend"]):
                     return False
         elif tag in _BI_REPEATABLE:
             if child.attrib or len(child):
@@ -639,6 +667,48 @@ def buildinfo_modelled(root, expect):
         else:
             return False
     return arch_value == expect["arch"]
+
+
+def buildinfo_problem(root, expect):
+    """Why buildinfo_modelled refuses, or None if modelled.
+
+    Diagnostics only: the verdict stays buildinfo_modelled.
+    The phrase names the first rejection a reader can act
+    on -- identity, then a versrel outside its backend
+    domain -- and falls back to the schema/domain refusal
+    rather than guessing a field. Callers preserve it
+    beside the HTTP status and body that carried it, so a
+    later empty poll cannot overwrite the reason.
+    """
+    if root is None:
+        return "buildinfo document is absent"
+    if buildinfo_modelled(root, expect) is True:
+        return None
+    if not _expect_ok(
+            expect, ("project", "repository", "arch", "package",
+                     "backend")):
+        return "buildinfo expectation is incomplete or unmodelled"
+    if root.tag != "buildinfo":
+        return f"buildinfo root is {root.tag!r}, not buildinfo"
+    for attr in ("project", "repository", "package"):
+        if root.get(attr) != expect[attr]:
+            return (
+                f"buildinfo {attr} is {root.get(attr)!r}, "
+                f"not {expect[attr]!r}")
+    for child in root:
+        if child.tag == "arch" and \
+                (child.text or "").strip() != expect["arch"]:
+            return (
+                f"buildinfo arch is "
+                f"{(child.text or '').strip()!r}, "
+                f"not {expect['arch']!r}")
+        if child.tag == "versrel":
+            value = (child.text or "").strip()
+            if not versrel_ok(value, expect["backend"]):
+                return (
+                    f"buildinfo versrel {value!r} is outside "
+                    f"the {expect['backend']} versrel domain")
+    return "buildinfo is not modelled (schema or value domain)"
 
 
 _RESULT_ATTRS = {
@@ -734,8 +804,13 @@ def result_modelled(root, expect):
     return results or None
 
 
-def job_history_modelled(root, package, arch):
+def job_history_modelled(root, package, arch, backend):
     """[(endtime, code)] for package, or None if unmodelled.
+
+    The backend is part of the expectation: a versrel is
+    judged in its backend domain (versrel_ok), so an
+    unmodelled backend fails closed instead of judging
+    the history unscoped.
 
     The per-repository endpoint's document carries no
     project/repository identity (either attribute is
@@ -750,7 +825,8 @@ def job_history_modelled(root, package, arch):
     job codes; a duplicate entry, or two codes for one
     endtime, is ambiguous evidence and refuses.
     """
-    if not package_name_ok(package) or arch not in ARCHES:
+    if not package_name_ok(package) or arch not in ARCHES \
+            or backend not in BACKENDS:
         return None
     if root.tag != "jobhistlist" or root.attrib \
             or (root.text or "").strip():
@@ -761,7 +837,7 @@ def job_history_modelled(root, package, arch):
     # either attribute is unmodelled here.
     modelled = {
         "package": "obs_package", "rev": "int", "srcmd5": "md5",
-        "versrel": "evr", "bcnt": "bcnt", "readytime": "int",
+        "versrel": "versrel", "bcnt": "bcnt", "readytime": "int",
         "starttime": "int", "endtime": "int", "code": "token",
         "uri": "token", "workerid": "token",
         "hostarch": "arch", "reason": "printable",
@@ -776,7 +852,8 @@ def job_history_modelled(root, package, arch):
             return None
         if not _attrs_modelled(
                 entry, modelled,
-                {"package", "endtime", "code", "hostarch"}):
+                {"package", "endtime", "code", "hostarch"},
+                backend=backend):
             return None
         if entry.get("package") != package \
                 or entry.get("hostarch") != arch \

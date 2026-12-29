@@ -10110,8 +10110,8 @@ mod tests {
             args.contains(&"/buildroot/usr/src/packages/SOURCES/debian.obscpio".to_owned()),
             "{args:?}"
         );
-        // The claimed tuple carries the shape; the
-        // unclaimed tuple stays plannable.
+        // A tuple with a claimed entry carries the shape;
+        // a tuple without one stays plannable.
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
             buildcrab_core::contract::DistroConfig::new("debian")
                 .unwrap()

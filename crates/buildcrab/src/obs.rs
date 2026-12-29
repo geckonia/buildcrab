@@ -5149,7 +5149,7 @@ fn classify_processes(
     }
     // Descendants of an unverifiable process are unverifiable
     // too: a custom-uid child of a root-owned build process
-    // whose links cannot be read is not proven untied by its
+    // whose links cannot be read is not shown untied by its
     // own unreadable links.
     let mut unverifiable_pids: std::collections::BTreeSet<u32> = processes
         .iter()
@@ -7094,8 +7094,8 @@ fn build_request(
     // triggering file sits in the sources (.changes,
     // baselibs.conf), which refuses naming the unmodelled
     // shape instead of dropping it -- flatpak included: its
-    // corpus carries no trigger file, so trigger-present is
-    // unproven, not proven-ignored. On apk they are stock
+    // corpus carries no trigger file, so trigger-present
+    // refuses instead of dropping silently. On apk they are stock
     // no-ops outright: abuild stamps no changelog and
     // generates no baselibs, so even a triggering file is
     // inert there.
@@ -13430,7 +13430,7 @@ mod tests {
         assert!(log.contains("ignored as stock"), "{log}");
         assert!(!log.contains("cannot read flatpak manifest"), "{log}");
         // Trigger files make the worker flags unmodelled
-        // shapes, not proven-ignored drops: a .changes or
+        // shapes, not silent drops: a .changes or
         // baselibs.conf beside the recipe refuses like the
         // sibling backends, and explicit --baselibs (not a
         // worker flag) refuses naming the capability.
@@ -14711,7 +14711,7 @@ mod tests {
                 true,
             ),
             // SLE/SLFO corpus identity fixtures: the worker
-            // spelling names the exact unclaimed tuple from
+            // spelling names the exact tuple from
             // the macro proof alone; a stem naming the tuple
             // requires the same proof, and the tuple beside
             // another stem disagrees.
@@ -14994,7 +14994,7 @@ mod tests {
             assert_eq!(distro.id(), "openSUSE:Leap", "{stem} {text:?}");
             assert_eq!(distro.release(), release, "{stem} {text:?}");
         }
-        // The SLE/SLFO tuples name their exact unclaimed
+        // The SLE/SLFO tuples name their exact
         // distro/release: SLE carries the service pack the
         // sle_version proves, SLFO carries no release, and a
         // stem release splits out of the id.

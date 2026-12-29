@@ -328,8 +328,8 @@ mod tests {
                 .map(|(distro, release, arches)| (*distro, *release, arches.to_vec()))
                 .collect();
             assert_eq!(actual, expected, "{}", backend.id());
-            // README status, reproducibility axis: no tuple
-            // is claimed. The pin and the README line move
+            // Reproducibility axis: every entry reads
+            // unclaimed; the pin and the README line move
             // together.
             for entry in backend.claimed() {
                 assert_eq!(

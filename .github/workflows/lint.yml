@@ -41,9 +41,7 @@ jobs:
       - uses: geckonia/shared-ci-actions/lint@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
         with:
           checks: actionlint,typos,narration,dependency-review
-          # Diff-scoped: the tree scan flips back on once
-          # the remaining tree-wide prose hits are cleaned.
-          narration-scan: diff
+          narration-scan: both
           narration-base: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD^' }}
           narration-allowlist-file: .narration-allowlist
           dependency-review-fail-on-severity: low

@@ -4688,8 +4688,7 @@ mod tests {
     #[test]
     fn corpus_fixtures_declare_modelled_shapes() {
         // The corpus fixtures stay modelled shapes the
-        // backend declares, Milestone included; no entry
-        // is claimed (#153). Reading the
+        // backend declares, Milestone included. Reading the
         // fixtures here also pins the containerinfo
         // module wiring: an orphaned module or a refused
         // fixture directive fails this test.

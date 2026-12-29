@@ -207,6 +207,10 @@ fn render_template(
     request_arch: &str,
     generated_target_arches: &[&str],
 ) -> Result<String, String> {
+    crate::judge_yaml_bounds(text, "modulemd YAML").map_err(|error| match error {
+        BackendError::InvalidRecipe(message) => message,
+        other => other.to_string(),
+    })?;
     let mut documents: Vec<Value> = Vec::new();
     for document in yaml_serde::Deserializer::from_str(text) {
         let value =
@@ -2037,6 +2041,19 @@ data:
             let error = render_template(text, "demo", None, "x86_64", &[]).unwrap_err();
             assert!(error.contains(needle), "{error} lacks {needle}");
         }
+    }
+
+    #[test]
+    fn template_refuses_yaml_past_the_bound() {
+        // Nesting past the YAML depth bound refuses
+        // naming the bound before the sidecar materialises.
+        let deep = format!(
+            "document: modulemd\nx: {}{}\n",
+            "[".repeat(100),
+            "]".repeat(100)
+        );
+        let error = render_template(&deep, "demo", None, "x86_64", &[]).unwrap_err();
+        assert!(error.contains("bound"), "{error}");
     }
 
     #[test]

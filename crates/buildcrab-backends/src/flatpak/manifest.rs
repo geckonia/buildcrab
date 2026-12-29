@@ -139,7 +139,17 @@ impl Source {
 /// line, so accepting it here would declare a bundle the builder
 /// cannot build.
 pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest, BackendError> {
+    if content.len() > crate::MAX_RECIPE_TEXT_BYTES {
+        return Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: {} bytes is over the {} byte recipe bound; refusing",
+            content.len(),
+            crate::MAX_RECIPE_TEXT_BYTES
+        )));
+    }
     let (build_version, body) = extract_build_version(format, content)?;
+    if format == ManifestFormat::Yaml {
+        crate::judge_yaml_bounds(&body, "flatpak manifest YAML")?;
+    }
     // Parser error text is never carried: serde errors embed
     // the offending value verbatim (an invalid type names the
     // string it saw), and a manifest value can carry
@@ -798,6 +808,28 @@ modules:
         assert_eq!(manifest.effective_branch(), "3.38.2");
         assert_eq!(manifest.modules.len(), 1);
         assert_eq!(manifest.modules[0].sources[0].kind, "archive");
+    }
+
+    #[test]
+    fn yaml_alias_expansion_refuses_at_the_bound() {
+        // Anchor/alias expansion past the node bound
+        // refuses naming the bound, without carrying any
+        // manifest value in the error.
+        let anchored = vec!["\"lol\""; 1000].join(", ");
+        let mut text = format!(
+            "#!BuildVersion: 1\napp-id: org.example.App\nruntime: org.gnome.Platform\n\
+             sdk: org.gnome.Sdk\nruntime-version: '1'\ncommand: app\nmodules: []\n\
+             xa: &a [{anchored}]\n"
+        );
+        let mut previous = "a";
+        for name in ["b", "c", "d"] {
+            let aliases = vec![format!("*{previous}"); 9].join(", ");
+            text.push_str(&format!("x{name}: &{name} [{aliases}]\n"));
+            previous = name;
+        }
+        let error = yaml(&text).unwrap_err();
+        assert!(error.to_string().contains("bound"), "{error}");
+        assert!(!error.to_string().contains("lol"), "{error}");
     }
 
     #[test]

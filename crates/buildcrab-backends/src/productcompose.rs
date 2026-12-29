@@ -1161,6 +1161,12 @@ fn valid_flavor_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// Packageset reference-chain bound: resolution recurses
+/// per `add`/`sub`/`intersect` hop, so a chain past the
+/// bound refuses naming it instead of recursing without
+/// limit. Cycles refuse separately, by name.
+const MAX_PACKAGESET_DEPTH: usize = 128;
+
 struct Resolver<'a> {
     sets: &'a [PackageSet],
 }
@@ -1273,6 +1279,12 @@ impl Resolver<'_> {
         // under a qualified architecture or flavor is
         // a different resolution, not a cycle.
         let key = (name.to_owned(), arch.to_owned(), flavor.map(str::to_owned));
+        if stack.len() >= MAX_PACKAGESET_DEPTH {
+            return Err(unsupported(format!(
+                "productcompose packageset chain is over the \
+                 {MAX_PACKAGESET_DEPTH} depth bound; refusing"
+            )));
+        }
         if stack.contains(&key) {
             return Err(unsupported(format!(
                 "productcompose packageset cycle through {name:?}; refusing"
@@ -1539,6 +1551,7 @@ fn parse_productcompose(
     arch: &str,
     variant: Option<&str>,
 ) -> Result<ProductRecipe, BackendError> {
+    super::judge_yaml_bounds(text, "productcompose YAML")?;
     let value: yaml_serde::Value = yaml_serde::from_str(text)
         .map_err(|error| BackendError::InvalidRecipe(format!("productcompose YAML: {error}")))?;
     let Some(mapping) = value.as_mapping() else {
@@ -2355,6 +2368,44 @@ packagesets:
             .declare(&request)
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn yaml_alias_expansion_and_depth_refuse_at_the_bound() {
+        // Anchor/alias expansion past the node bound
+        // refuses naming the bound instead of materialising
+        // the expanded value; nesting past the depth bound
+        // refuses the same way.
+        let anchored = vec!["\"lol\""; 1000].join(", ");
+        let mut text = format!("name: example\nxa: &a [{anchored}]\n");
+        let mut previous = "a";
+        for name in ["b", "c", "d"] {
+            let aliases = vec![format!("*{previous}"); 9].join(", ");
+            text.push_str(&format!("x{name}: &{name} [{aliases}]\n"));
+            previous = name;
+        }
+        let error = declare_error(&text, None);
+        assert!(error.contains("bound"), "{error}");
+        let deep = format!("name: example\nx: {}{}\n", "[".repeat(100), "]".repeat(100));
+        let error = declare_error(&deep, None);
+        assert!(error.contains("bound"), "{error}");
+    }
+
+    #[test]
+    fn packageset_chain_past_the_depth_bound_refuses() {
+        // A packageset reference chain past the resolver
+        // depth bound refuses naming the bound instead of
+        // recursing without limit.
+        let mut text = String::from(
+            "product_compose_schema: 0.2\nvendor: example\nname: example\n\
+             version: 1.0\narchitectures: [x86_64]\ncontent: [set0]\npackagesets:\n",
+        );
+        for index in 0..200 {
+            text.push_str(&format!("- name: set{index}\n  add: [set{}]\n", index + 1));
+        }
+        text.push_str("- name: set200\n  packages: [skelcd-example]\n");
+        let error = declare_error(&text, None);
+        assert!(error.contains("bound"), "{error}");
     }
 
     #[test]

@@ -533,14 +533,19 @@ pub const CANONICAL_PACKAGER: &str = "buildcrab <abuild@buildcrab>";
 /// set (a declared epoch wins over its git-commit and
 /// `APKBUILD`-mtime derivations) and stamps `packager` from
 /// `PACKAGER`, defaulting to `Unknown` only when neither the
-/// environment nor `abuild.conf` carries one. The bound is
-/// the root configuration: `abuild` reads `abuild.conf`
-/// after the step environment, so a root or user assignment
-/// of `PACKAGER` or `SOURCE_DATE_EPOCH` there wins over the
-/// stamped values (the stock file ships both commented, so
-/// stock roots use the declared epoch and fixed packager).
-/// The ephemeral signing key stays outside the unsigned
-/// boundary.
+/// environment nor `abuild.conf` carries one. `abuild`
+/// reads its configuration files after the step
+/// environment and prefers `pigz` over `gzip` when the
+/// root carries it, so the backend judges both shapes in
+/// the root before abuild runs: a configuration assignment
+/// overriding a judged profile value, or a pigz-carrying
+/// root, refuses naming the shape instead of building on
+/// a different epoch or varying package bytes with the
+/// CPU count. `PACKAGER` needs no judging: stock
+/// `readconfig` restores the environment value after
+/// every configuration file, so an assignment there
+/// never wins over the stamped identity. The ephemeral
+/// signing key stays outside the unsigned boundary.
 pub fn apk_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     let mut env = canonical_build_environment(epoch)?;
     env.insert("PACKAGER".to_owned(), CANONICAL_PACKAGER.to_owned());

@@ -302,27 +302,38 @@ stay executor-owned.
   profile have no spelling inside its chroot.
 - apk: the canonical environment and the fixed packager
   identity (`buildcrab <abuild@buildcrab>`) travel on the
-  abuild step, so on a stock root `.PKGINFO` builddate
-  derives from the declared epoch (winning over abuild's
-  git-commit and `APKBUILD`-mtime derivations) and
-  `packager` is the fixed identity. The ephemeral signing
-  key and its `.SIGN` member stay outside the unsigned
-  boundary. Provider-owns-root mode refuses a declared
-  epoch: abuild rootbld constructs the chroot environment
-  itself. Two bounds are not pinned. First, abuild reads
-  the root or user `abuild.conf` after the step
-  environment, so an assignment of `PACKAGER` or
-  `SOURCE_DATE_EPOCH` there wins over the stamped profile
-  values; the stock file ships both commented, and no
-  modelled spelling re-asserts them after that read, so
-  no claim covers a root configuration that assigns
-  either one (#258). Second, abuild prefers `pigz` over
-  `gzip` when the root carries it, and pigz threads over
-  every online processor with no environment spelling for
-  its process count, so a pigz-carrying root can still
-  vary package bytes with the CPU count until that shape
-  is modelled; the perturbed-rerun gate is what detects
-  it, and no claim covers it.
+  abuild step, so `.PKGINFO` builddate derives from the
+  declared epoch (winning over abuild's git-commit and
+  `APKBUILD`-mtime derivations) and `packager` is the
+  fixed identity. The ephemeral signing key and its
+  `.SIGN` member stay outside the unsigned boundary.
+  Provider-owns-root mode refuses a declared epoch:
+  abuild rootbld constructs the chroot environment
+  itself. Stock abuild reads its configuration files
+  (the default configuration, `/etc/abuild.conf`, the
+  user configuration, and an aports `.abuild` file)
+  after the step environment, so an assignment there
+  wins over the stamped profile values, and it prefers
+  `pigz` over `gzip` when the root carries it, while
+  pigz threads over every online processor with no
+  environment spelling for its process count. The one
+  exception is `PACKAGER`: stock `readconfig` restores
+  the environment value after every configuration file,
+  so an assignment there never wins over the stamped
+  identity and needs no judging. The profile diverges
+  from both stock behaviours: a judge step between
+  keygen and abuild mirrors the `readconfig` sequence
+  with the exact abuild step environment and refuses
+  naming the shape when a configuration assignment
+  leaves a judged profile value different from the
+  stamped one (a consistent assignment passes) or when
+  the post-configuration lookup finds `pigz`, by name,
+  through a configuration `PATH` assignment, as a
+  configuration function, or as the `gzip` symlink
+  target, or when the configuration defines a `gzip`
+  function. A root that would build on a different epoch,
+  or vary package bytes with the CPU count, refuses
+  instead of building.
 
 - docker: a declared `source_date_epoch` arms the
   profile with or without the `container-timestamp`

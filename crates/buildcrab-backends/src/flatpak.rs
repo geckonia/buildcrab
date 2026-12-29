@@ -71,8 +71,14 @@
 //! steps carry the canonical build environment, as do
 //! the rpm-closure install steps in the OBS closure
 //! shape, so closure install scriptlets see the declared
-//! epoch instead of ambient values. A manifest
-//! `build-options` env entry naming a canonical
+//! epoch instead of ambient values. Clean steps remove
+//! the OSTree repository and the builder state
+//! directory under the layout build directory before
+//! the builder runs, so a reused root carries no parent
+//! commit into the export and no cached module result
+//! past the epoch override; the closure shape cleans as
+//! root, as it builds. A manifest `build-options` env
+//! entry naming a canonical
 //! profile key with a non-profile value refuses naming
 //! the key, at top level and per module, in the flat
 //! mapping and in the `arch` entry for the request arch,
@@ -88,7 +94,14 @@
 //! `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
 //! canonical `C.UTF-8`, and step-environment inheritance
 //! into the sandbox (timezone, hash seeds) is not
-//! claimed (bound tracked with the other flatpak bounds, #268).
+//! claimed. Appstream composition runs in the builder
+//! process under the epoch override and the canonical
+//! step environment, with no screenshot-mirroring
+//! argument rewriting the declared screenshot
+//! references; release dates are declared metainfo
+//! content. The composition's own bytes (icon and
+//! screenshot re-encoding) stay flatpak-builder's,
+//! unclaimed with the sandbox bound (#268).
 //! `test-args` affect tests only, and `config-opts`,
 //! `secret-opts`, and `build-commands` are the recipe's
 //! own configure/build arguments, not judged env
@@ -1102,13 +1115,24 @@ impl FlatpakBackend {
         } else {
             Step::build("flatpak-bundle", bundle).with_env(profile_env)
         };
+        // The closure shape builds as root, so it cleans as
+        // root: a repository or state directory a previous
+        // closure build left root-owned is still removed.
+        let clean_run_as = if closure {
+            RunAs::Root
+        } else {
+            RunAs::BuildUser
+        };
+        let mut build_steps = reproducible_clean_steps(request, &paths, clean_run_as)?;
+        build_steps.push(builder_step);
+        build_steps.push(bundle_step);
         let mut plan = BuildPlan::new(declaration, context.mode())
             .with_install(install.map_or_else(
                 || InstallPlan::new(Vec::new()).expect("empty install plan is valid"),
                 |install| install.plan,
             ))
             .with_directories(directories)
-            .with_build_steps(vec![builder_step, bundle_step])
+            .with_build_steps(build_steps)
             .with_artifact_specs(vec![spec]);
         if closure {
             plan = plan.with_config_files(vec![ConfigFile {
@@ -1273,6 +1297,7 @@ fn provider_flatpak_plan(
         Step::build("flatpak-bundle", bundle).with_env(profile_env)
     };
     steps.insert(0, provider_dirs_step(&directories)?);
+    steps.extend(reproducible_clean_steps(request, &paths, RunAs::BuildUser)?);
     steps.push(builder_step);
     steps.push(bundle_step);
     let spec = ArtifactSpec::new(
@@ -2149,6 +2174,45 @@ fn reproducible_step_env(
         ),
         None => Ok(BTreeMap::new()),
     }
+}
+
+/// The reproducible-profile clean steps, when an epoch is
+/// declared: remove the OSTree repository and the builder
+/// state directory under the layout build directory before
+/// the builder runs. Stock flatpak-builder exports into
+/// the repository as found, so a reused root carries a
+/// parent commit into the export and the bundle bytes
+/// depend on root history, and its state-directory cache
+/// can return module results built under ambient values
+/// past the epoch override. Removing both trees makes
+/// the export and every module build derive from the
+/// declared inputs alone; `--force-clean` already wipes
+/// the build directory itself. The paths are the exact
+/// repository and state-directory paths the builder argv
+/// carries, layout-validated disjoint from the sources,
+/// other, home, rpms, and srpms directories. Without a
+/// declared epoch no clean step is invented and the plan
+/// is the stock shape exactly.
+fn reproducible_clean_steps(
+    request: &BuildRequest,
+    paths: &LayoutPaths,
+    run_as: RunAs,
+) -> Result<Vec<Step>, BackendError> {
+    if request.source_date_epoch().is_none() {
+        return Ok(Vec::new());
+    }
+    let repo = validate_argv_dir("repo directory", &paths.repo_dir)?;
+    let state = format!(
+        "{}/.flatpak-builder",
+        validate_argv_dir("build directory", request.root_layout().build())?
+    );
+    let mut steps = Vec::new();
+    for (id, path) in [("clean-ostree-repo", repo), ("clean-builder-state", state)] {
+        steps.push(
+            Step::build(id, BuildCommand::new("rm", vec!["-rf".into(), path])?).with_run_as(run_as),
+        );
+    }
+    Ok(steps)
 }
 
 /// Judge the manifest `build-options` env carriers
@@ -3267,7 +3331,11 @@ modules:
                 .with_source_date_epoch(1_767_225_600)
                 .unwrap();
             let built = plan(&backend, &request).unwrap();
-            let builder = &built.build_steps()[0];
+            let builder = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "flatpak-builder")
+                .unwrap();
             for key in [
                 "FLATPAK_SYSTEM_DIR",
                 "FLATPAK_USER_DIR",
@@ -3285,12 +3353,182 @@ modules:
         // Declared jobs are a declared input and stay honoured.
         let request = request.with_jobs(NonZeroU32::new(4).unwrap());
         let built = plan(&backend, &request).unwrap();
-        let args = built.build_steps()[0]
+        let args = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "flatpak-builder")
+            .unwrap()
             .command
             .resolved_args("/buildroot")
             .unwrap();
         assert!(args.contains(&"--jobs=4".to_owned()), "{args:?}");
         assert!(!args.contains(&"--jobs=1".to_owned()), "{args:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_cleans_repo_and_builder_state() {
+        let backend = FlatpakBackend::default();
+        // Epoch-less: stock shape, no clean steps invented; a
+        // reused root keeps its repository and builder cache.
+        let (dir, request) = write_manifest("repro-clean-epochless", LOCAL_YAML, bound_request());
+        for mode in [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot] {
+            let built = backend.plan(&PlanContext::new(&request, mode)).unwrap();
+            let ids: Vec<&str> = built
+                .build_steps()
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect();
+            assert!(
+                !ids.contains(&"clean-ostree-repo") && !ids.contains(&"clean-builder-state"),
+                "{mode:?} {ids:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Declared epoch: the OSTree repository and the builder
+        // state directory are removed before the builder runs,
+        // in both modes, so no parent commit or cached module
+        // result from a reused root reaches the export. The
+        // appstream carriers are pinned beside them: the epoch
+        // override and the canonical step environment reach the
+        // builder process that composes appstream data, and no
+        // screenshot-mirroring argument rewrites the declared
+        // screenshot references.
+        let (dir, request) = write_manifest("repro-clean-epoch", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        for mode in [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot] {
+            let built = backend.plan(&PlanContext::new(&request, mode)).unwrap();
+            let ids: Vec<&str> = built
+                .build_steps()
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect();
+            let builder_at = ids.iter().position(|id| *id == "flatpak-builder").unwrap();
+            assert_eq!(
+                &ids[builder_at - 2..=builder_at],
+                [
+                    "clean-ostree-repo",
+                    "clean-builder-state",
+                    "flatpak-builder"
+                ],
+                "{mode:?} {ids:?}"
+            );
+            for (id, path) in [
+                ("clean-ostree-repo", "BUILD/repo"),
+                ("clean-builder-state", "BUILD/.flatpak-builder"),
+            ] {
+                let step = built
+                    .build_steps()
+                    .iter()
+                    .find(|step| step.id == id)
+                    .unwrap();
+                assert_eq!(step.command.program(), "rm", "{mode:?} {id}");
+                assert_eq!(
+                    step.command.resolved_args("/buildroot").unwrap(),
+                    ["-rf", path],
+                    "{mode:?} {id}"
+                );
+                assert_eq!(step.run_as, RunAs::BuildUser, "{mode:?} {id}");
+            }
+            let builder = &built.build_steps()[builder_at];
+            let args = builder.command.resolved_args("/buildroot").unwrap();
+            assert!(
+                args.contains(&"--override-source-date-epoch=1767225600".to_owned()),
+                "{mode:?} {args:?}"
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("--mirror-screenshots-url")
+                        || arg.starts_with("--compose-")),
+                "{mode:?} {args:?}"
+            );
+            assert_eq!(
+                builder
+                    .env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("")),
+                Some("1767225600".to_owned()),
+                "{mode:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The rpm-closure shape builds as root, so its clean
+        // steps run as root too: a repository or state
+        // directory a previous closure build left root-owned
+        // is still removed.
+        let (dir, request) = write_manifest("repro-clean-closure", LOCAL_YAML, bound_request());
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let built = plan(&backend, &request).unwrap();
+        for id in ["clean-ostree-repo", "clean-builder-state"] {
+            let step = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == id)
+                .unwrap();
+            assert_eq!(step.run_as, RunAs::Root, "{id}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reproducible_clean_steps_remove_reused_root_state() {
+        // The clean steps as planned remove a pre-existing
+        // repository and builder cache from a reused root and
+        // leave sibling build content in place.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("repro-clean-run", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-flatpak-repro-clean-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for path in [
+            "BUILD/repo/refs/heads/app/org.example.App",
+            "BUILD/.flatpak-builder/cache",
+            "BUILD/build-dir/files",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join("BUILD/repo/refs/heads/app/org.example.App/commit"),
+            "parent",
+        )
+        .unwrap();
+        std::fs::write(root.join("BUILD/.flatpak-builder/cache/module"), "cached").unwrap();
+        std::fs::write(root.join("BUILD/build-dir/files/app"), "built").unwrap();
+        for id in ["clean-ostree-repo", "clean-builder-state"] {
+            let step = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == id)
+                .unwrap_or_else(|| panic!("{id} step"));
+            let status = std::process::Command::new(step.command.program())
+                .args(step.command.resolved_args("").unwrap())
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{id}");
+        }
+        assert!(!root.join("BUILD/repo").exists());
+        assert!(!root.join("BUILD/.flatpak-builder").exists());
+        assert!(root.join("BUILD/build-dir/files/app").exists());
+        std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

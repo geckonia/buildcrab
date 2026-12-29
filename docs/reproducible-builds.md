@@ -408,20 +408,29 @@ stay executor-owned.
   reach the build. `test-args` affect tests only, and
   `config-opts`, `secret-opts`, and `build-commands`
   are the recipe's own configure/build arguments, not
-  judged env carriers. Bounds not pinned (#268): the
-  step environment fixes the builder and bundle
-  processes, but only the epoch is carried into the
-  module sandbox, so sandbox defaults such as
+  judged env carriers. Clean steps remove the OSTree
+  repository and the builder state directory under the
+  layout build directory before the builder runs (as
+  root in the rpm-closure shape, as it builds), so a
+  reused root carries no parent commit into the export
+  and no cached module result past the epoch override;
+  stock exports into the repository as found and reuses
+  the cache. Appstream composition runs in the builder
+  process under the epoch override and the canonical
+  step environment, with no screenshot-mirroring
+  argument rewriting the declared screenshot
+  references; release dates are declared metainfo
+  content. Bounds not pinned (#268): the step
+  environment fixes the builder and bundle processes,
+  but only the epoch is carried into the module
+  sandbox, so sandbox defaults such as
   `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
   canonical `C.UTF-8`, and step-environment inheritance
-  into the sandbox (timezone, hash seeds) is not claimed;
-  the OSTree repository under the build directory is
-  not recreated per build, so a
-  reused root can carry a parent commit into the
-  export; the builder state-directory cache and
-  appstream composition are flatpak-builder's, judged
-  only by the perturbed-rerun gate. No claim covers
-  those shapes (#268).
+  into the sandbox (timezone, hash seeds) is not
+  claimed; the appstream composition's own bytes (icon
+  and screenshot re-encoding) stay flatpak-builder's,
+  judged only by the perturbed-rerun gate. No claim
+  covers those shapes (#268).
 
 - preinstallimage: the closure install steps and the
   records, tar, info, and compression steps carry the

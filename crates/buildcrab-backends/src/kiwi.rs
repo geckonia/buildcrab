@@ -70,14 +70,28 @@
 //! and every writer step beside them carry the canonical
 //! build environment (epoch, timezone, locale, hostname,
 //! hash seeds), and the containerinfo/SBOM buildtime
-//! stamps are the judged epoch. A declared epoch beside
-//! a mount-populated filesystem or disk type (`oem`,
-//! `iso`, `kis`, `pxe`, a filesystem type, or an
-//! unmodelled type) refuses by name: an epoch alone does
-//! not make a mounted filesystem image bit-identical,
+//! stamps are the judged epoch. Under the
+//! profile the writer-owned output shape pins after
+//! kiwi-ng: a docker/oci archive wrapper is retarred
+//! with sorted members, zeroed owners, pinned modes,
+//! and epoch member mtimes (member shape judged whole,
+//! GNU tar required, the sha256 sidecar regenerated
+//! over the retarred bytes, SBOM generation reading
+//! the retarred archive), and after every writer step
+//! every top-level regular artifact file, dotfiles
+//! included, pins mode 0644 and the epoch mtime; a
+//! non-container archive type pins its top-level
+//! regular artifact files and the SBOM sidecar the
+//! same way. A top-level special or hardlinked file
+//! refuses. The archive-internal bytes
+//! (image config, layer and root archives, zip member
+//! order and timestamps) stay kiwi-ng's own. A declared
+//! epoch beside a mount-populated filesystem or disk
+//! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
+//! or an unmodelled type) refuses by name: an epoch alone
+//! does not make a mounted filesystem image bit-identical,
 //! and no claim covers that shape. A judged
-//! `container-timestamp` buildflag (numeric epoch,
-//! `source_date_epoch`
+//! `container-timestamp` buildflag (numeric epoch, `source_date_epoch`
 //! through the typed request field, or `scm` through
 //! the sources `_scmsync.obsinfo` mtime) stamps the
 //! same environment, closure install steps included,
@@ -93,7 +107,8 @@
 //! no-op, unstamped and unrefused, where a typed epoch
 //! alone there refuses. Hash-exactness stays
 //! not claimed; the perturbed-rerun gate is the
-//! evidence bound. Product type, repository and
+//! evidence bound for the archive-internal bytes.
+//! Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
 //! included description is not a declared input),
@@ -1179,6 +1194,347 @@ fn container_postprocess_step(
     .with_host(true))
 }
 
+/// The container archive pin script under a judged
+/// epoch, run after the container postprocess (which
+/// uncompresses each archive to `.tar` and writes the
+/// containerinfo sidecars; SBOM generation defers past
+/// this pin so it reads the retarred bytes) and before
+/// the package summaries introspect the archive. The archive
+/// wrapper is writer-owned: each docker/oci archive is
+/// retarred with member order sorted bytewise, owners
+/// zeroed, directory/file modes pinned to 0755/0644,
+/// and member mtimes stamped at the epoch, so a
+/// kiwi-internal wrapper timestamp or ordering the
+/// environment and umask do not reach is normalized
+/// instead of published ambient. The member shape
+/// judges whole first (regular files and directories
+/// only, no duplicates, no absolute or escaping names;
+/// `manifest.json` for docker, the
+/// `blobs/sha256/<digest>` layout beside `index.json`
+/// and `oci-layout` for oci), extraction never follows
+/// a member the judge refused, a root without GNU tar
+/// fails the step naming it, and the sha256 sidecar
+/// regenerates over the retarred bytes when one
+/// travels (a sidecar that is not a regular file
+/// refuses). Every top-level regular artifact file,
+/// dotfiles included, then pins mode 0644 and the
+/// epoch mtime; top-level directories and symlinks
+/// (the image-root compat link) are not artifact
+/// files and stay, and a hardlinked artifact refuses
+/// instead of pinning the shared inode. The final
+/// output pin repeats the top-level pin after the
+/// SBOM and summaries writers. The
+/// archive-internal bytes (image config, layer tars)
+/// stay kiwi-ng's own. Values travel as positional
+/// parameters, never interpolated.
+const CONTAINER_ARCHIVE_PIN_SCRIPT: &str = "set -eu; LC_ALL=C; export LC_ALL; \
+    fail() { echo \"kiwi archive-pin: $1\" >&2; exit 1; }; \
+    dir=$1; epoch=$2; \
+    test -d \"$dir\" || fail \"target directory $dir is missing\"; \
+    case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) ;; \
+    *) fail 'GNU tar is not installed in the build root; refusing to publish an unpinned container archive wrapper' ;; esac; \
+    for file in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do \
+    test -e \"$file\" || test -L \"$file\" || continue; \
+    if test -L \"$file\" || test -d \"$file\"; then continue; fi; \
+    test -f \"$file\" \
+    || fail \"kiwi output $file is not a regular file; refusing\"; \
+    test -z \"$(find \"$file\" -maxdepth 0 -links +1 -print)\" \
+    || fail \"kiwi output $file is hardlinked; refusing to pin the shared inode\"; done; \
+    found=0; \
+    for archive in \"$dir\"/*.docker.tar \"$dir\"/*.oci.tar \
+    \"$dir\"/.*.docker.tar \"$dir\"/.*.oci.tar; do \
+    test -e \"$archive\" || test -L \"$archive\" || continue; \
+    if test -L \"$archive\" || test ! -f \"$archive\"; then \
+    fail \"container archive $archive is not a regular file; refusing\"; fi; \
+    test -s \"$archive\" || fail \"container archive $archive is empty\"; \
+    base=${archive##*/}; \
+    case \"$base\" in *[!A-Za-z0-9._+-]*) \
+    fail \"container archive name $base is not modelled\";; esac; \
+    if test -e \"$archive.sha256\" || test -L \"$archive.sha256\"; then \
+    if test -L \"$archive.sha256\" || test ! -f \"$archive.sha256\"; then \
+    fail \"sha256 sidecar $archive.sha256 is not a regular file; refusing\"; fi; fi; \
+    tmp=$(mktemp -d) || fail 'cannot create a temporary directory'; \
+    trap 'chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"' EXIT; \
+    tar -tf \"$archive\" > \"$tmp/members.raw\" \
+    || fail \"cannot list archive $archive\"; \
+    : > \"$tmp/members\"; \
+    while IFS= read -r member; do \
+    member=${member#./}; member=${member%/}; \
+    case \"$member\" in ''|.|./*|*/./*|*/.|/*|../*|*/../*|*/..|..|*//*|*[!A-Za-z0-9._/-]*) \
+    fail \"archive member $member is not a modelled container archive member; refusing\";; esac; \
+    printf '%s\n' \"$member\" >> \"$tmp/members\"; \
+    done < \"$tmp/members.raw\"; \
+    test -s \"$tmp/members\" || fail \"archive $archive carries no members; refusing\"; \
+    test -z \"$(sort \"$tmp/members\" | uniq -d)\" \
+    || fail \"archive $archive carries duplicate members; refusing\"; \
+    case \"$base\" in *.oci.tar) \
+    blobs=0; \
+    while IFS= read -r member; do \
+    case \"$member\" in \
+    blobs|blobs/sha256|index.json|oci-layout) ;; \
+    blobs/sha256/*) \
+    digest=${member#blobs/sha256/}; \
+    test \"${#digest}\" -eq 64 \
+    || fail \"archive member $member is not a sha256 blob; refusing\"; \
+    case \"$digest\" in *[!0-9a-f]*) \
+    fail \"archive member $member is not a sha256 blob; refusing\" ;; esac; \
+    blobs=$((blobs + 1)) ;; \
+    *) fail \"archive member $member is not a modelled OCI archive member; refusing\" ;; \
+    esac; done < \"$tmp/members\"; \
+    test \"$blobs\" -gt 0 \
+    || fail \"archive $archive carries no blobs; refusing\"; \
+    grep -qx 'index.json' \"$tmp/members\" \
+    || fail \"archive $archive carries no index.json; refusing\"; \
+    grep -qx 'oci-layout' \"$tmp/members\" \
+    || fail \"archive $archive carries no oci-layout; refusing\" ;; \
+    *) \
+    grep -qx 'manifest.json' \"$tmp/members\" \
+    || fail \"archive $archive carries no manifest.json; refusing\"; \
+    others=$(grep -vc '^manifest\\.json$' \"$tmp/members\" || true); \
+    test \"$others\" -gt 0 \
+    || fail \"archive $archive carries no image members; refusing\" ;; \
+    esac; \
+    tar -tvf \"$archive\" > \"$tmp/types\" \
+    || fail \"cannot list archive $archive\"; \
+    while IFS= read -r line; do \
+    case \"$line\" in d*|-*) ;; \
+    *) fail \"archive $archive carries a non-file member; refusing\" ;; \
+    esac; done < \"$tmp/types\"; \
+    mkdir \"$tmp/tree\"; \
+    tar --no-same-owner --no-same-permissions -xf \"$archive\" -C \"$tmp/tree\" \
+    || fail \"cannot extract archive $archive\"; \
+    test -z \"$(find \"$tmp/tree\" ! -type d ! -type f -print)\" \
+    || fail \"archive $archive carries a non-file member; refusing\"; \
+    case \"$base\" in *.oci.tar) \
+    test -f \"$tmp/tree/index.json\" && test -f \"$tmp/tree/oci-layout\" \
+    || fail \"archive $archive index members are not regular files; refusing\" ;; \
+    *) test -f \"$tmp/tree/manifest.json\" \
+    || fail \"archive $archive manifest.json is not a regular file; refusing\" ;; \
+    esac; \
+    find \"$tmp/tree\" -type d -exec chmod 0755 {} +; \
+    find \"$tmp/tree\" -type f -exec chmod 0644 {} +; \
+    cut -d/ -f1 \"$tmp/members\" | sort -u > \"$tmp/tops\"; \
+    tar --sort=name --numeric-owner --owner=0 --group=0 \
+    --mtime=@\"$epoch\" --pax-option=delete=atime,delete=ctime \
+    -cf \"$tmp/archive.tar\" -C \"$tmp/tree\" --files-from=\"$tmp/tops\" \
+    || fail \"cannot retar archive $archive\"; \
+    mv \"$tmp/archive.tar\" \"$archive\" \
+    || fail \"cannot write archive $archive\"; \
+    if test -e \"$archive.sha256\"; then \
+    sha_tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    if (cd \"$dir\" && sha256sum \"$base\") > \"$sha_tmp\" \
+    && test -s \"$sha_tmp\" && mv \"$sha_tmp\" \"$archive.sha256\"; then :; \
+    else rm -f \"$sha_tmp\"; \
+    fail \"regenerating sha256 for $archive failed\"; fi; fi; \
+    chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; trap - EXIT; \
+    found=1; done; \
+    test \"$found\" = 1 || fail \"no docker/oci container archive in $dir\"; \
+    pinned=0; \
+    for file in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do \
+    test -e \"$file\" || test -L \"$file\" || continue; \
+    if test -L \"$file\" || test -d \"$file\"; then continue; fi; \
+    test -f \"$file\" || fail \"kiwi output $file is not a regular file; refusing\"; \
+    chmod 0644 \"$file\" || fail \"cannot pin mode of $file\"; \
+    touch -d @\"$epoch\" -- \"$file\" || fail \"cannot pin mtime of $file\"; \
+    pinned=$((pinned + 1)); done; \
+    test \"$pinned\" -gt 0 || fail \"no kiwi output files in $dir\"";
+
+fn container_archive_pin_step(
+    target_dir: &std::path::Path,
+    epoch: u64,
+) -> Result<Step, BackendError> {
+    // Host execution beside the container postprocess:
+    // the target directory resolves against the root
+    // directory and GNU tar is the build host's.
+    Ok(Step::build(
+        "kiwi-archive-pin",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(CONTAINER_ARCHIVE_PIN_SCRIPT),
+                StepText::literal("buildcrab-kiwi-archive-pin"),
+                StepText::root_path(workdir(target_dir)?),
+                StepText::literal(epoch.to_string()),
+            ],
+        )?,
+    )
+    .with_host(true))
+}
+
+/// The container SBOM step under a judged epoch, run
+/// after the archive pin: generation reads the retarred
+/// archive bytes the bundle publishes, not the pre-pin
+/// wrapper kiwi-ng wrote, in the stock argv shape the
+/// container postprocess carries epoch-less
+/// (`--dist/--configdir/--arch/--format`, the metadata
+/// buildtime/vcs/disturl stamps, the
+/// `--container-<format>-archive` flag by suffix). A
+/// pre-existing sidecar, a missing `generate_sbom`, and
+/// any generation failure (empty included) fails the
+/// step and leaves no sidecar it did not generate.
+/// Values travel as positional parameters, the
+/// sorted-unique formats after the stamp arguments.
+const CONTAINER_SBOM_SCRIPT: &str = "dir=$1; dist=$2; configdir=$3; \
+    arch=$4; vcs=$5; disturl=$6; buildtime=$7; shift 7; formats=\"$*\"; made=''; \
+    fail() { if test -n \"$made\"; then \
+    printf '%s' \"$made\" | while IFS= read -r f; do rm -f \"$f\"; done; fi; \
+    echo \"kiwi container sbom: $1\" >&2; exit 1; }; \
+    test -d \"$dir\" || fail \"target directory $dir is missing\"; \
+    test -x /usr/lib/build/generate_sbom \
+    || fail 'generate_sbom is not installed on the build host'; \
+    found=0; \
+    for tar in \"$dir\"/*.docker.tar \"$dir\"/*.oci.tar \
+    \"$dir\"/.*.docker.tar \"$dir\"/.*.oci.tar; do \
+    test -e \"$tar\" || test -L \"$tar\" || continue; \
+    if test -L \"$tar\" || test ! -f \"$tar\"; then \
+    fail \"container archive $tar is not a regular file; refusing\"; fi; \
+    test -s \"$tar\" || fail \"container archive $tar is empty\"; \
+    base=${tar##*/}; \
+    case \"$base\" in *[!A-Za-z0-9._+-]*) \
+    fail \"container archive name $base is not modelled\";; esac; \
+    case \"$base\" in *.oci.tar) containerformat=oci;; \
+    *) containerformat=docker;; esac; \
+    for format in $formats; do \
+    case \"$format\" in cyclonedx) sbomsuffix=cdx;; \
+    spdx|spdx3) sbomsuffix=$format;; \
+    *) fail \"sbom format $format is not modelled\";; esac; \
+    out=${tar%.tar}.$sbomsuffix.json; \
+    if test -e \"$out\" || test -L \"$out\"; then \
+    fail \"sbom sidecar $out already exists; refusing to overwrite\"; fi; \
+    set -- --dist \"$dist\" --configdir \"$configdir\" \
+    --arch \"$arch\" --format \"$format\"; \
+    if test -n \"$buildtime\"; then set -- \"$@\" \"--buildtime=$buildtime\"; fi; \
+    if test -n \"$vcs\"; then set -- \"$@\" \"--vcs=$vcs\"; fi; \
+    if test -n \"$disturl\"; then set -- \"$@\" \"--disturl=$disturl\"; fi; \
+    tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    /usr/lib/build/generate_sbom \"$@\" \
+    \"--container-$containerformat-archive\" \"$tar\" > \"$tmp\" \
+    || { rm -f \"$tmp\"; \
+    fail \"generate_sbom failed for $format from $base\"; }; \
+    test -s \"$tmp\" \
+    || { rm -f \"$tmp\"; \
+    fail \"generate_sbom produced an empty $format SBOM from $base\"; }; \
+    if mv \"$tmp\" \"$out\"; then made=\"$made$out\n\"; \
+    else rm -f \"$tmp\"; fail \"cannot write $out\"; fi; \
+    done; found=1; done; \
+    test \"$found\" = 1 || fail \"no docker/oci container archive in $dir\"";
+
+fn container_sbom_step(
+    request: &BuildRequest,
+    recipe: &KiwiRecipe,
+    target_dir: &std::path::Path,
+    sbom_formats: &[String],
+) -> Result<Step, BackendError> {
+    // The caller judged the dist/configdir present
+    // exactly when formats are requested (`judge_sbom`).
+    let (dist, configdir) = match request.sbom() {
+        Some(sbom) => (
+            sbom.dist().to_owned(),
+            sbom.configdir().to_string_lossy().into_owned(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(CONTAINER_SBOM_SCRIPT),
+        StepText::literal("buildcrab-kiwi-container-sbom"),
+        StepText::root_path(workdir(target_dir)?),
+        StepText::literal(dist),
+        StepText::literal(configdir),
+        StepText::literal(request.arch()),
+        StepText::literal(request.metadata().vcs().unwrap_or_default()),
+        StepText::literal(request.metadata().disturl().unwrap_or_default()),
+        StepText::literal(
+            buildtime_stamp(request, recipe)?
+                .map(|buildtime| buildtime.to_string())
+                .unwrap_or_default(),
+        ),
+    ];
+    for format in sbom_formats {
+        args.push(StepText::literal(format.clone()));
+    }
+    Ok(Step::build("kiwi-container-sbom", BuildCommand::new_typed("sh", args)?).with_host(true))
+}
+
+/// The final output pin script under a declared epoch,
+/// run after every writer step (kiwi-ng, the SBOM
+/// writer, the package summaries): the
+/// archive-internal bytes of a `wsl`/`appx`/`tbz` image
+/// stay kiwi-ng's own, but the top-level regular
+/// artifact files in the target directory, dotfiles
+/// included, and the SBOM sidecar beside it on the
+/// non-container types are writer-owned shape, so each
+/// pins mode 0644 and the epoch mtime instead of the
+/// ambient umask and wall time. Top-level directories
+/// and symlinks (the image-root compat link) stay; a
+/// top-level special or hardlinked file or a target
+/// directory with no artifact file refuses instead of
+/// publishing an unpinned shape or pinning a shared
+/// inode. An empty second directory pins the target
+/// alone (the container shape, whose sidecars land in
+/// the target). GNU touch takes @epoch; BSD touch
+/// takes the ISO form BSD date derives, roundtrip-
+/// checked so a GNU date cannot pin a wrong time, as
+/// the productcompose milestone writer spells it.
+/// Values travel as positional parameters.
+const OUTPUT_PIN_SCRIPT: &str = "set -eu; \
+    fail() { echo \"kiwi output-pin: $1\" >&2; exit 1; }; \
+    dir=$1; other=$2; epoch=$3; \
+    test -d \"$dir\" || fail \"target directory $dir is missing\"; \
+    stamp_tmp=$(mktemp) || fail 'cannot create a temporary file'; \
+    if touch -d @\"$epoch\" \"$stamp_tmp\" 2>/dev/null; then stamp=@$epoch; \
+    else iso=$(date -u -r \"$epoch\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
+    && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
+    = \"$epoch\" && stamp=$iso \
+    || { rm -f \"$stamp_tmp\"; fail 'cannot derive the epoch stamp'; }; fi; \
+    rm -f \"$stamp_tmp\"; \
+    judge() { for file in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do \
+    test -e \"$file\" || test -L \"$file\" || continue; \
+    if test -L \"$file\" || test -d \"$file\"; then continue; fi; \
+    test -f \"$file\" \
+    || fail \"kiwi output $file is not a regular file; refusing\"; \
+    test -z \"$(find \"$file\" -maxdepth 0 -links +1 -print)\" \
+    || fail \"kiwi output $file is hardlinked; refusing to pin the shared inode\"; \
+    done; }; \
+    pin() { for file in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do \
+    test -e \"$file\" || test -L \"$file\" || continue; \
+    if test -L \"$file\" || test -d \"$file\"; then continue; fi; \
+    chmod 0644 \"$file\" || fail \"cannot pin mode of $file\"; \
+    touch -d \"$stamp\" -- \"$file\" || fail \"cannot pin mtime of $file\"; \
+    pinned=$((pinned + 1)); done; }; \
+    judge \"$dir\"; \
+    if test -n \"$other\"; then judge \"$other\"; fi; \
+    pinned=0; pin \"$dir\"; \
+    test \"$pinned\" -gt 0 || fail \"no kiwi output files in $dir\"; \
+    if test -n \"$other\"; then pin \"$other\"; fi";
+
+fn output_pin_step(
+    target_dir: &std::path::Path,
+    other: Option<&std::path::Path>,
+    epoch: u64,
+) -> Result<Step, BackendError> {
+    let other = match other {
+        Some(other) => StepText::root_path(workdir(other)?),
+        None => StepText::literal(""),
+    };
+    Ok(Step::build(
+        "kiwi-output-pin",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(OUTPUT_PIN_SCRIPT),
+                StepText::literal("buildcrab-kiwi-output-pin"),
+                StepText::root_path(workdir(target_dir)?),
+                other,
+                StepText::literal(epoch.to_string()),
+            ],
+        )?,
+    )
+    .with_host(true))
+}
+
 /// Whether a kiwi recipe text chooses a docker/oci
 /// container type for the target arch, judged through
 /// the same parse the backend plans from. The OBS
@@ -1772,10 +2128,33 @@ impl RecipeBackend for KiwiBackend {
             // containerinfo, and the SBOM from each named
             // archive before the summaries introspection,
             // which then pairs the uncompressed archive.
+            // Under the profile the SBOM generation
+            // defers past the archive pin so it reads the
+            // retarred bytes; epoch-less it rides the
+            // postprocess in the stock shape exactly.
+            let postprocess_formats: &[String] = if profile_armed { &[] } else { &formats };
             steps.push(
-                container_postprocess_step(request, &recipe, &target_dir, &formats)?
+                container_postprocess_step(request, &recipe, &target_dir, postprocess_formats)?
                     .with_env(profile_env.clone()),
             );
+            if profile_armed {
+                // The archive wrapper pins writer-owned
+                // shape before the SBOM generation and
+                // the summaries introspect the retarred
+                // archive; the epoch-less and
+                // explicit-zero shapes keep the stock
+                // invocation exactly.
+                steps.push(
+                    container_archive_pin_step(&target_dir, epoch.unwrap_or_default())?
+                        .with_env(profile_env.clone()),
+                );
+                if !formats.is_empty() {
+                    steps.push(
+                        container_sbom_step(request, &recipe, &target_dir, &formats)?
+                            .with_env(profile_env.clone()),
+                    );
+                }
+            }
             // Before the kiwi/** spec: the collector takes
             // the first matching kind, and the sidecar
             // must record containerinfo, not kiwi-image.
@@ -1828,6 +2207,24 @@ impl RecipeBackend for KiwiBackend {
             }
             steps.push(
                 sbom_step(request, &recipe, &image_root, &outputs)?.with_env(profile_env.clone()),
+            );
+        }
+        if profile_armed {
+            // The final top-level pin runs after every
+            // writer (the summaries and SBOM sidecars
+            // included), so no sidecar publishes the
+            // ambient mode or wall time it was written
+            // with. The non-container SBOM sidecar lands
+            // beside the target directory and pins with
+            // it; the container sidecars land inside it.
+            let beside = if container_type(&recipe) {
+                None
+            } else {
+                Some(other.as_path())
+            };
+            steps.push(
+                output_pin_step(&target_dir, beside, epoch.unwrap_or_default())?
+                    .with_env(profile_env.clone()),
             );
         }
         specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/**")?);
@@ -2128,7 +2525,8 @@ mod tests {
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         let plan = assert_canonical(&request);
-        assert_eq!(plan.build_steps().len(), 2);
+        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps()[2].id, "kiwi-output-pin");
         // Declared epoch, container type: postprocess and
         // summaries writers carry it too, and the
         // containerinfo/SBOM buildtime stamps are the
@@ -2145,7 +2543,37 @@ mod tests {
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         let plan = assert_canonical(&request);
-        assert_eq!(plan.build_steps().len(), 3);
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "kiwi-ng",
+                "kiwi-container-postprocess",
+                "kiwi-archive-pin",
+                "kiwi-container-sbom",
+                "kiwi-pkgsummaries",
+                "kiwi-output-pin"
+            ],
+            "container SBOM generates from the retarred archive and the pkgsummaries sidecar pins after it is written"
+        );
+        // The postprocess carries no SBOM format under the
+        // profile: generation waits for the retarred bytes.
+        assert!(
+            !plan.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.resolve("") == "spdx"),
+            "postprocess SBOM formats deferred past the archive pin"
+        );
+        assert!(
+            plan.build_steps()[3]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.resolve("") == "spdx"),
+            "container SBOM step carries the format"
+        );
         let postprocess = plan.build_steps()[1]
             .command
             .args()
@@ -2431,6 +2859,506 @@ mod tests {
             assert_eq!(env.get("SOURCE_DATE_EPOCH").map(String::as_str), Some("0"));
         }
         assert_eq!(plan_epoch(&request).as_deref(), Some("0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_archive_pin_retars_perturbed_wrappers_identical() {
+        use std::os::unix::fs::PermissionsExt;
+        // Plan shape: a judged epoch arms the archive pin
+        // between postprocess and summaries; the
+        // epoch-less and explicit-zero shapes carry no
+        // pin step and stay stock.
+        let docker = RECIPE.replace("oem", "docker");
+        let (_dir, request) = request_with(&docker);
+        let request = request
+            .clone()
+            .with_package_summaries(true)
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "kiwi-ng",
+                "kiwi-container-postprocess",
+                "kiwi-archive-pin",
+                "kiwi-pkgsummaries",
+                "kiwi-output-pin"
+            ]
+        );
+        for request in [
+            request_with(&docker).1,
+            with_buildflags(request_with(&docker).1, &["container-timestamp:0"]),
+        ] {
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert!(
+                !plan
+                    .build_steps()
+                    .iter()
+                    .any(|step| step.id == "kiwi-archive-pin"),
+                "no pin without a judged epoch"
+            );
+        }
+        // Writer-level perturbed rerun: two docker
+        // archives with the same members but differing
+        // member order, modes, and wall mtimes retar to
+        // identical bytes, the sha256 sidecar regenerates
+        // over the retarred bytes, and the top-level
+        // artifact files pin mode and mtime. Hosts
+        // without GNU tar take the fail-closed bound and
+        // skip the equality leg, as the docker archive
+        // pin test does.
+        let gnu_tar = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+            .unwrap_or(false);
+        if !gnu_tar {
+            return;
+        }
+        let script = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-archive-pin")
+            .expect("kiwi-archive-pin step")
+            .command
+            .args()[1]
+            .resolve("");
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-kiwi-pin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mtime = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let mut pinned = Vec::new();
+        for (index, members) in [
+            vec!["manifest.json", "abc123", "config.json"],
+            vec!["config.json", "abc123", "manifest.json"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let staging = base.join(format!("staging{index}"));
+            std::fs::create_dir_all(staging.join("abc123")).unwrap();
+            std::fs::write(staging.join("manifest.json"), "{}").unwrap();
+            std::fs::write(staging.join("config.json"), "{}").unwrap();
+            std::fs::write(staging.join("abc123/layer.tar"), "layer").unwrap();
+            std::fs::write(staging.join("abc123/VERSION"), "1.0").unwrap();
+            // Perturb the wrapper shape the pin erases:
+            // member modes and mtimes differ per arm.
+            let mode = if index == 0 { 0o600 } else { 0o644 };
+            for file in [
+                "manifest.json",
+                "config.json",
+                "abc123/layer.tar",
+                "abc123/VERSION",
+            ] {
+                std::fs::set_permissions(staging.join(file), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                let status = std::process::Command::new("touch")
+                    .arg("-d")
+                    .arg(format!("@{}", 1_700_000_000 + index * 1000))
+                    .arg(staging.join(file))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let target = base.join(format!("target{index}"));
+            std::fs::create_dir_all(&target).unwrap();
+            let archive = target.join("img.docker.tar");
+            let status = std::process::Command::new("tar")
+                .arg("-cf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&staging)
+                .args(members)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::write(target.join("img.docker.tar.sha256"), "stale\n").unwrap();
+            std::fs::write(target.join("img.docker.containerinfo"), "{}").unwrap();
+            std::fs::write(target.join("img.packages"), "bash\n").unwrap();
+            std::fs::write(target.join(".hidden"), "hidden\n").unwrap();
+            std::fs::set_permissions(
+                target.join(".hidden"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                target.join("img.docker.containerinfo"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("img.docker.tar", target.join("KIWIROOT-docker")).unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+                .arg(&target)
+                .arg("1767225600")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "pin run {index}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            pinned.push(std::fs::read(&archive).unwrap());
+            // The sha256 sidecar names the retarred bytes,
+            // not the stale pre-pin archive.
+            let sha = std::fs::read_to_string(target.join("img.docker.tar.sha256")).unwrap();
+            let digest = std::process::Command::new("sha256sum")
+                .arg(&archive)
+                .output()
+                .unwrap();
+            let digest = String::from_utf8_lossy(&digest.stdout);
+            assert_eq!(
+                sha.split_whitespace().next(),
+                digest.split_whitespace().next(),
+                "sha256 sidecar regenerated: {sha}"
+            );
+            assert!(sha.ends_with("  img.docker.tar\n"), "{sha}");
+            for file in [
+                "img.docker.tar",
+                "img.docker.tar.sha256",
+                "img.docker.containerinfo",
+                "img.packages",
+                ".hidden",
+            ] {
+                let path = target.join(file);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o644,
+                    "{file} mode"
+                );
+                assert_eq!(mtime(&path), 1_767_225_600, "{file} mtime");
+            }
+        }
+        assert_eq!(pinned[0], pinned[1], "perturbed wrappers retar identical");
+        let listing = std::process::Command::new("tar")
+            .arg("-tvf")
+            .arg(base.join("target0/img.docker.tar"))
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(listing.contains("2026-01-01"), "{listing}");
+        assert!(!listing.contains("2023"), "{listing}");
+        // The oci shape judges its modelled layout and
+        // retars the same way.
+        let staging = base.join("staging-oci");
+        let blob = "a".repeat(64);
+        std::fs::create_dir_all(staging.join("blobs/sha256")).unwrap();
+        std::fs::write(staging.join(format!("blobs/sha256/{blob}")), "blob").unwrap();
+        std::fs::write(staging.join("index.json"), "{}").unwrap();
+        std::fs::write(staging.join("oci-layout"), "{}").unwrap();
+        let target = base.join("target-oci");
+        std::fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(target.join("img.oci.tar"))
+            .arg("-C")
+            .arg(&staging)
+            .args(["oci-layout", "blobs", "index.json"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+            .arg(&target)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "oci pin: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Unmodelled shapes refuse instead of publishing
+        // a wrapper the judge never saw: a docker archive
+        // with no manifest, a member name outside the
+        // modelled charset, a symlink member, duplicate
+        // members, and an oci member outside the layout.
+        let refuse = |name: &str, staging: &std::path::Path, members: &[&str], archive: &str| {
+            let target = base.join(format!("target-{name}"));
+            std::fs::create_dir_all(&target).unwrap();
+            let status = std::process::Command::new("tar")
+                .arg("-cf")
+                .arg(target.join(archive))
+                .arg("-C")
+                .arg(staging)
+                .args(members)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name} fixture");
+            let before = std::fs::read(target.join(archive)).unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+                .arg(&target)
+                .arg("1767225600")
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{name} refuses");
+            assert_eq!(
+                std::fs::read(target.join(archive)).unwrap(),
+                before,
+                "{name} archive untouched on refusal"
+            );
+        };
+        let staging = base.join("staging-refuse");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("config.json"), "{}").unwrap();
+        std::fs::write(staging.join("manifest.json"), "{}").unwrap();
+        std::fs::write(staging.join("bad name.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("manifest.json", staging.join("link")).unwrap();
+        refuse("no-manifest", &staging, &["config.json"], "img.docker.tar");
+        refuse(
+            "bad-name",
+            &staging,
+            &["manifest.json", "bad name.json"],
+            "img.docker.tar",
+        );
+        refuse(
+            "symlink-member",
+            &staging,
+            &["manifest.json", "link"],
+            "img.docker.tar",
+        );
+        refuse("oci-extra", &staging, &["manifest.json"], "img.oci.tar");
+        refuse(
+            "dot-member",
+            &staging,
+            &[".", "manifest.json", "config.json"],
+            "img.docker.tar",
+        );
+        // A sha256 sidecar that is a directory refuses
+        // instead of the regenerated sidecar landing
+        // inside it and the directory publishing.
+        let target = base.join("target-sha-dir");
+        std::fs::create_dir_all(target.join("img.docker.tar.sha256")).unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(target.join("img.docker.tar"))
+            .arg("-C")
+            .arg(&staging)
+            .args(["manifest.json", "config.json"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "sha-dir fixture");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+            .arg(&target)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "sha256 sidecar directory refuses");
+        // A hardlinked top-level artifact refuses instead
+        // of pinning the shared inode.
+        let target = base.join("target-hardlink");
+        std::fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(target.join("img.docker.tar"))
+            .arg("-C")
+            .arg(&staging)
+            .args(["manifest.json", "config.json"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "hardlink fixture");
+        std::fs::write(base.join("pool-file"), "pool\n").unwrap();
+        std::fs::hard_link(base.join("pool-file"), target.join("img.packages")).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+            .arg(&target)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "hardlinked artifact refuses");
+        // Duplicate members refuse.
+        let target = base.join("target-duplicate");
+        std::fs::create_dir_all(&target).unwrap();
+        for flag in ["-cf", "-rf"] {
+            let status = std::process::Command::new("tar")
+                .arg(flag)
+                .arg(target.join("img.docker.tar"))
+                .arg("-C")
+                .arg(&staging)
+                .arg("manifest.json")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-archive-pin"])
+            .arg(&target)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "duplicate members refuse");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_output_pin_pins_top_level_files() {
+        use std::os::unix::fs::PermissionsExt;
+        // Writer-level proof for the non-container
+        // offline types: top-level regular artifact
+        // files and the SBOM sidecar pin mode 0644 and
+        // the epoch mtime, directories and symlinks stay,
+        // and an empty target or a special file refuses.
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["kiwi-ng", "kiwi-output-pin"]);
+        let script = plan.build_steps()[1].command.args()[1].resolve("");
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-kiwi-output-pin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("kiwi");
+        let other = base.join("other");
+        std::fs::create_dir_all(target.join("build")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(target.join("img.tbz"), "archive").unwrap();
+        std::fs::write(target.join("img.packages"), "bash\n").unwrap();
+        std::fs::write(target.join("build/keep"), "keep").unwrap();
+        std::fs::write(other.join("img.spdx.json"), "{}").unwrap();
+        std::fs::write(target.join(".hidden"), "hidden").unwrap();
+        std::fs::write(other.join(".hidden"), "hidden").unwrap();
+        for file in [target.join(".hidden"), other.join(".hidden")] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for file in [target.join("img.tbz"), other.join("img.spdx.json")] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        std::fs::set_permissions(
+            target.join("build/keep"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("img.tbz", target.join("KIWIROOT-tbz")).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-output-pin"])
+            .arg(&target)
+            .arg(&other)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "output pin: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for file in [
+            target.join("img.tbz"),
+            target.join("img.packages"),
+            target.join(".hidden"),
+            other.join("img.spdx.json"),
+            other.join(".hidden"),
+        ] {
+            let metadata = std::fs::metadata(&file).unwrap();
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o644,
+                "{file:?} mode"
+            );
+            assert_eq!(
+                metadata
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                1_767_225_600,
+                "{file:?} mtime"
+            );
+        }
+        // The build tree below the top level is not an
+        // artifact file and stays unpinned.
+        assert_eq!(
+            std::fs::metadata(target.join("build/keep"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // An empty target and a special file refuse.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-output-pin"])
+            .arg(&empty)
+            .arg(&other)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "empty target refuses");
+        let status = std::process::Command::new("mkfifo")
+            .arg(target.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-output-pin"])
+            .arg(&target)
+            .arg(&other)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "special file refuses");
+        std::fs::remove_file(target.join("pipe")).unwrap();
+        // A dotfile special file and a hardlinked
+        // artifact refuse the same way.
+        let status = std::process::Command::new("mkfifo")
+            .arg(target.join(".pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-output-pin"])
+            .arg(&target)
+            .arg(&other)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "dotfile special file refuses");
+        std::fs::remove_file(target.join(".pipe")).unwrap();
+        std::fs::write(base.join("pool-file"), "pool").unwrap();
+        std::fs::hard_link(base.join("pool-file"), target.join("img.linked")).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "buildcrab-kiwi-output-pin"])
+            .arg(&target)
+            .arg(&other)
+            .arg("1767225600")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "hardlinked artifact refuses");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3217,6 +4145,157 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!target.join("img.docker.containerinfo").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_sbom_script_generates_each_format_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        // Stub-tool execution of the epoch-deferred
+        // container SBOM step, like the postprocess
+        // shape: only the generate_sbom path is
+        // substituted, the planned script and arguments
+        // run as planned, every requested format
+        // generates beside the retarred archive, and a
+        // later failure removes the sidecars this run
+        // already wrote while a pre-existing sidecar
+        // stays untouched.
+        let (dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx"])
+            .with_sbom(sbom_config())
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-container-sbom")
+            .expect("epoch defers container SBOM generation past the archive pin");
+        assert!(step.host, "stock generate_sbom runs host-side");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert_eq!(&args[args.len() - 2..], ["cyclonedx", "spdx"]);
+        let bin = dir.join("bin");
+        let target = dir.join("kiwi");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let stub = |body: &str| {
+            let path = bin.join("generate_sbom");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let tool = stub("echo \"$*\" >> \"$SBOM_LOG\"; echo '{\"sbom\":true}'");
+        let log = dir.join("sbom.log");
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .arg(&target)
+                .args(&args[4..])
+                .env("SBOM_LOG", &log)
+                .output()
+                .unwrap()
+        };
+        // Quoted: the tempdir carries parentheses.
+        let script = args[1].replace(
+            "/usr/lib/build/generate_sbom",
+            &format!("'{}'", tool.display()),
+        );
+        // No archive fails closed before any sidecar.
+        let out = run(&script);
+        assert!(!out.status.success(), "missing archive must fail");
+        // Both formats generate beside the archive under
+        // the stock naming, in sorted-unique order, with
+        // the declared epoch as the buildtime stamp.
+        std::fs::write(target.join("img.docker.tar"), "archive").unwrap();
+        let out = run(&script);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in ["img.docker.cdx.json", "img.docker.spdx.json"] {
+            assert_eq!(
+                std::fs::read_to_string(target.join(name)).unwrap(),
+                "{\"sbom\":true}\n",
+                "{name}"
+            );
+            std::fs::remove_file(target.join(name)).unwrap();
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "sorted unique formats: {logged}");
+        assert!(
+            lines[0].contains("--format cyclonedx")
+                && lines[0].contains("--buildtime=1767225600")
+                && lines[0].contains("--container-docker-archive")
+                && lines[0].ends_with("img.docker.tar"),
+            "stock argv: {}",
+            lines[0]
+        );
+        assert!(lines[1].contains("--format spdx"), "{}", lines[1]);
+        // A later format failing removes the sidecar
+        // this run already wrote; the archive stays.
+        stub(
+            "case \"$*\" in *'--format spdx '*) exit 1;; \
+             *) echo '{\"sbom\":true}';; esac",
+        );
+        let out = run(&script);
+        assert!(!out.status.success(), "later format must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("generate_sbom failed for spdx"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert!(!target.join("img.docker.spdx.json").exists());
+        assert!(target.join("img.docker.tar").exists());
+        // A pre-existing later sidecar refuses instead
+        // of overwriting, stays untouched, and the
+        // earlier generated sidecar is removed.
+        stub("echo '{\"sbom\":true}'");
+        std::fs::write(target.join("img.docker.spdx.json"), "pre-existing\n").unwrap();
+        let out = run(&script);
+        assert!(!out.status.success(), "existing later sbom must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("already exists"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("img.docker.spdx.json")).unwrap(),
+            "pre-existing\n"
+        );
+        std::fs::remove_file(target.join("img.docker.spdx.json")).unwrap();
+        // Empty generation fails closed naming the
+        // format, leaving no sidecar.
+        stub("exit 0");
+        let out = run(&script);
+        assert!(!out.status.success(), "empty sbom must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("empty cyclonedx SBOM"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
+        // A missing tool fails before any sidecar.
+        let missing = args[1].replace("/usr/lib/build/generate_sbom", "/nonexistent/generate_sbom");
+        let out = run(&missing);
+        assert!(!out.status.success(), "missing tool must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not installed"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.join("img.docker.cdx.json").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

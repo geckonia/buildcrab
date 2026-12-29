@@ -620,14 +620,18 @@ pub fn preinstallimage_profile_environment(
 /// for a declared epoch: the canonical build environment.
 /// The backend stamps it on the closure install steps
 /// and the product-composer step (both under the
-/// canonical umask) and the milestone writer step, and
-/// the writer-owned milestone stamps pin mode 0644 and
-/// the epoch mtime. The bound is the composer itself:
-/// the tree, iso, and report bytes product-composer
-/// writes stay its own, so a composer-internal timestamp
-/// or ordering the environment and umask do not reach
-/// is detected by the perturbed-rerun gate, never
-/// claimed.
+/// canonical umask), the output pin step, and the
+/// milestone writer step, pins the writer-owned
+/// output shape (output mtimes at the epoch, top-level
+/// modes, special files and top-level symlinks and
+/// hardlinked regular files refused),
+/// and the writer-owned milestone stamps pin mode 0644
+/// and the epoch mtime. The bound is the composer
+/// itself: the tree file contents, iso, and report bytes
+/// product-composer writes stay its own, so a
+/// composer-internal timestamp or ordering inside them
+/// the environment and umask do not reach is detected by
+/// the perturbed-rerun gate, never claimed.
 pub fn productcompose_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -646,14 +650,18 @@ pub fn productcompose_profile_environment(
 /// canonical umask, so timezone, locale, hostname, and
 /// hash seeds travel beside `SOURCE_DATE_EPOCH` instead
 /// of leaking ambient host values into the image
-/// description build. The profile arms only on the
-/// offline archive types; a declared epoch beside a
-/// mount-populated filesystem or disk type refuses by
-/// name. The bound is kiwi-ng itself: the archive bytes
-/// it writes stay its own, so a kiwi-internal timestamp
-/// or ordering the environment and umask do not reach
-/// is detected by the perturbed-rerun gate, never
-/// claimed.
+/// description build, and pins the writer-owned output
+/// shape after kiwi-ng (the docker/oci archive wrapper
+/// retarred sorted with zeroed owners, pinned modes,
+/// and epoch member mtimes; top-level artifact files
+/// pinned mode 0644 and epoch mtime). The profile arms
+/// only on the offline archive types; a declared epoch
+/// beside a mount-populated filesystem or disk type
+/// refuses by name. The bound is kiwi-ng itself: the
+/// archive-internal bytes it writes stay its own, so a
+/// kiwi-internal timestamp or ordering inside them the
+/// environment and umask do not reach is detected by
+/// the perturbed-rerun gate, never claimed.
 pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

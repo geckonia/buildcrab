@@ -5959,6 +5959,20 @@ mod tests {
                 "{key:?}"
             );
         }
+        // The key bound is exact: 128 bytes is a setting
+        // name, 129 refuses even when every byte is valid.
+        assert!(
+            DistroConfig::new("legacy")
+                .unwrap()
+                .with_setting("k".repeat(128), vec![])
+                .is_ok()
+        );
+        assert!(
+            DistroConfig::new("legacy")
+                .unwrap()
+                .with_setting("k".repeat(129), vec![])
+                .is_err()
+        );
         let json = r#"{"id":"legacy","settings":{"Key":["a"],"Unknown":1}}"#;
         assert!(serde_json::from_str::<DistroConfig>(json).is_err());
         let json = r#"{"id":"legacy","surprise":true}"#;
@@ -7523,6 +7537,28 @@ mod tests {
         )
         .unwrap();
         assert!(annotation.has_registry_fields());
+        // Repositories alone carry no registry fields; each
+        // registry field on its own counts.
+        let repos_only = ContainerAnnotation::new(
+            vec![AnnotationRepo::new("https://example.invalid/anno/", None).unwrap()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!repos_only.has_registry_fields());
+        for single in [
+            ContainerAnnotation::new(
+                vec![],
+                Some("registry.example.invalid/base:1.2".into()),
+                None,
+                None,
+            ),
+            ContainerAnnotation::new(vec![], None, Some(digest.clone()), None),
+            ContainerAnnotation::new(vec![], None, None, Some(digest.clone())),
+        ] {
+            assert!(single.unwrap().has_registry_fields());
+        }
         assert_eq!(annotation.repos()[0].url(), "https://example.invalid/anno/");
         assert_eq!(annotation.repos()[0].priority(), Some(42));
         let metadata = BuildMetadata::default().with_container_annotation(annotation);

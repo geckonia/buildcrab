@@ -20,9 +20,19 @@
 //! and obs-build does not use it either. The engine stages
 //! the source tree, sets `REPODEST` to the layout other
 //! directory under the root, and collects the packages and
-//! index there. Signing uses an ephemeral per-build key: a
-//! keygen step generates it in the root before `abuild`,
-//! `APK` points `apk index` at its public half, the public
+//! index there. A declared `source_date_epoch` arms the
+//! reproducible profile on the abuild step and inserts a
+//! judge step before it: stock abuild reads its
+//! configuration files after the step environment and
+//! prefers `pigz` over `gzip`, so a configuration
+//! assignment overriding a judged profile value or a
+//! pigz-carrying root refuses there instead of varying
+//! package bytes with the root configuration or the CPU
+//! count. `PACKAGER` needs no judging: stock
+//! `readconfig` restores the environment value after
+//! every configuration file. Signing uses an ephemeral
+//! per-build key: a keygen step generates it in the root
+//! before `abuild`, `APK` points `apk index` at its public half, the public
 //! key returns with the artifacts, and real signing is after
 //! return. Provider-owns-root delegates to `abuild rootbld`
 //! instead: bubblewrap owns the clean chroot, abuild
@@ -343,7 +353,7 @@ impl RecipeBackend for ApkBackend {
             // index packages signed with it.
             (
                 "APK".into(),
-                StepText::literal_then_root_path("apk --keys-dir ", keys_path),
+                StepText::literal_then_root_path("apk --keys-dir ", keys_path.clone()),
             ),
         ]);
         if let Some(jobs) = request.jobs() {
@@ -352,20 +362,53 @@ impl RecipeBackend for ApkBackend {
         // A declared epoch arms the reproducible profile:
         // canonical build environment and the fixed packager
         // identity on the abuild step, so builddate and
-        // payload timestamps derive from the declared epoch
-        // on a stock root. A root or user `abuild.conf`
-        // assignment is read after the step environment and
-        // can override either value; that bound is stated in
-        // the reproducible-builds documentation. Without a
-        // declared epoch no profile is invented and the plan
-        // is the stock shape exactly; that shape carries no
+        // payload timestamps derive from the declared epoch.
+        // abuild reads its configuration files after the step
+        // environment, and prefers `pigz` over `gzip` when
+        // the root carries it, so the profile is judged in
+        // the root by a step between keygen and abuild
+        // (`REPRO_JUDGE_SCRIPT`): a configuration assignment
+        // overriding a profile value, or a pigz-carrying
+        // root, refuses naming the shape instead of building
+        // on a different epoch or varying package bytes with
+        // the CPU count. `PACKAGER` is stamped but not
+        // judged: stock `readconfig` restores the
+        // environment value after every configuration
+        // file, so an assignment there never wins. Without
+        // a declared epoch no profile or judge step is
+        // invented and the plan is the stock
+        // shape exactly; that shape carries no
         // reproducibility claim.
-        for (key, value) in reproducible_step_env(request)? {
-            env.insert(key, value);
+        let profile_env = reproducible_step_env(request)?;
+        for (key, value) in &profile_env {
+            env.insert(key.clone(), value.clone());
         }
         let build_step = Step::build("abuild", BuildCommand::new("abuild", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(env);
+        let mut build_steps = vec![keygen_step];
+        if request.source_date_epoch().is_some() {
+            // The judge carries the exact abuild step
+            // environment -- profile, `REPODEST`, `APK`,
+            // `MAKEFLAGS`, and the keys directory abuild
+            // reads its user configuration from -- and runs
+            // in the recipe directory abuild runs in, so
+            // the configuration files, conditional
+            // assignments, and `command -v pigz` lookup it
+            // judges are the ones the abuild step sees. It
+            // runs after keygen: the user configuration
+            // keygen writes is part of the judged shape.
+            let judge_env = build_step.env.clone();
+            build_steps.push(
+                Step::build(
+                    "abuild-repro-judge",
+                    BuildCommand::new("sh", vec!["-c".into(), REPRO_JUDGE_SCRIPT.into()])?,
+                )
+                .with_workdir(workdir(&staged_recipe_dir(request))?)
+                .with_env(judge_env),
+            );
+        }
+        build_steps.push(build_step);
         let spec = |kind: &str, pattern: String| {
             ArtifactSpec::new(kind, pattern)
                 .map_err(|error| BackendError::Unsupported(error.to_string()))
@@ -383,7 +426,7 @@ impl RecipeBackend for ApkBackend {
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_directories(vec![other, keys_dir])
-            .with_build_steps(vec![keygen_step, build_step])
+            .with_build_steps(build_steps)
             .with_artifact_specs(specs);
         plan.validate()?;
         Ok(plan)
@@ -411,6 +454,149 @@ fn placeholder_declaration() -> Declaration {
         ..Default::default()
     }
 }
+
+/// The reproducible-profile judge script, run in the root
+/// between keygen and abuild when an epoch is declared.
+///
+/// Stock abuild reads its configuration after the step
+/// environment (`readconfig` in `functions.sh`): the
+/// default configuration, then the system configuration
+/// whose path is computed after the default file is
+/// sourced, then the user configuration whose path is
+/// computed after both earlier files and after
+/// `ABUILD_USERDIR` is restored from the environment, and
+/// an aports `.abuild` file when the recipe directory is
+/// an aports checkout. An assignment there wins over the
+/// stamped profile values, with one exception:
+/// `readconfig` snapshots an environment `PACKAGER`
+/// before sourcing and restores it after every file,
+/// `.abuild` included, so a `PACKAGER` assignment never
+/// wins and needs no judging. The other nine profile
+/// values -- `SOURCE_DATE_EPOCH` and the eight canonical
+/// keys -- are not restored. abuild also prefers `pigz`
+/// over `gzip` for package and man-page compression
+/// (`gzip=$(command -v pigz || echo gzip)`, called as
+/// `$gzip -n -9`), while pigz threads over every online
+/// processor with no environment spelling for its
+/// process count (`-p` is argv-only). Neither shape has
+/// a spelling that re-asserts the profile, so the judge
+/// mirrors the `readconfig` sequence with the exact
+/// abuild step environment and refuses naming the shape:
+/// a configuration assignment that leaves a judged
+/// profile value different from the stamped one (a
+/// consistent assignment passes), or a `pigz` the
+/// post-configuration lookup finds, by name, through a
+/// configuration `PATH` assignment, as a configuration
+/// function, or as the `gzip` symlink target. A
+/// configuration `gzip` function refuses too, as does a
+/// `gzip` symlink whose target cannot be judged.
+/// Sourcing is the judgement: the shell that reads the
+/// configuration for abuild is the shell that decides
+/// what it assigns, so conditional and indirect
+/// assignments judge as they execute, and no hand-rolled
+/// shell scan guesses at them. Judge-private names are
+/// `buildcrab_`-prefixed, so a configuration helper
+/// named `fail` cannot no-op a refusal. `git` is
+/// resolved to an absolute path before sourcing, as
+/// stock `abuild` resolves it before `readconfig`, so a
+/// configuration `PATH` without git does not skip the
+/// aports derivation; `readlink` is resolved the same
+/// way for the symlink leg. The aports derivation
+/// mirrors `readconfig`; the configuration paths honour
+/// the same `ABUILD_*` environment names abuild honours,
+/// defaulting to the stock root paths. Like stock
+/// abuild the script runs `set -e` without `-u`, so a
+/// configuration reference to an unset variable judges
+/// as it executes there; the stamped profile variables
+/// and `ABUILD_USERDIR` are guarded explicitly before
+/// sourcing, so a step environment missing one refuses
+/// instead of judging an empty value against itself.
+const REPRO_JUDGE_SCRIPT: &str = "set -e; \
+    buildcrab_fail() { echo \"apk reproducible profile: $1; refusing\" >&2; exit 1; }; \
+    : \"${SOURCE_DATE_EPOCH:?}\" \"${PACKAGER:?}\" \"${TZ:?}\" \"${LC_ALL:?}\" \
+        \"${LANG:?}\" \"${HOSTNAME:?}\" \"${PYTHONHASHSEED:?}\" \
+        \"${PERL_HASH_SEED:?}\" \"${PERL_PERTURB_KEYS:?}\" \
+        \"${ZERO_AR_DATE:?}\" \"${ABUILD_USERDIR:?}\"; \
+    buildcrab_epoch=$SOURCE_DATE_EPOCH; \
+    buildcrab_tz=$TZ; \
+    buildcrab_lc_all=$LC_ALL; \
+    buildcrab_lang=$LANG; \
+    buildcrab_hostname=$HOSTNAME; \
+    buildcrab_pythonhashseed=$PYTHONHASHSEED; \
+    buildcrab_perl_hash_seed=$PERL_HASH_SEED; \
+    buildcrab_perl_perturb_keys=$PERL_PERTURB_KEYS; \
+    buildcrab_zero_ar_date=$ZERO_AR_DATE; \
+    buildcrab_aportsdir_set=${APORTSDIR+x}; \
+    buildcrab_aportsdir=${APORTSDIR-}; \
+    buildcrab_userdir=$ABUILD_USERDIR; \
+    git=$(command -v git || echo true); \
+    buildcrab_readlink=$(command -v readlink || true); \
+    buildcrab_sharedir=${ABUILD_SHAREDIR:-/usr/share/abuild}; \
+    buildcrab_defconf=${ABUILD_DEFCONF:-$buildcrab_sharedir/default.conf}; \
+    if [ -f \"$buildcrab_defconf\" ]; then . \"$buildcrab_defconf\"; fi; \
+    buildcrab_conf=${ABUILD_CONF:-/etc/abuild.conf}; \
+    if [ -f \"$buildcrab_conf\" ]; then . \"$buildcrab_conf\"; fi; \
+    ABUILD_USERDIR=$buildcrab_userdir; \
+    buildcrab_userconf=${ABUILD_USERCONF:-$ABUILD_USERDIR/abuild.conf}; \
+    if [ -f \"$buildcrab_userconf\" ]; then . \"$buildcrab_userconf\"; fi; \
+    if [ -n \"$buildcrab_aportsdir_set\" ]; then \
+        APORTSDIR=$buildcrab_aportsdir; \
+    fi; \
+    buildcrab_gitbase=$($git rev-parse --show-toplevel 2>/dev/null) || buildcrab_gitbase=; \
+    if [ -d \"${APORTSDIR:-}\" ]; then \
+        APORTSDIR=$(cd \"$APORTSDIR\" && pwd -P); \
+    elif [ -z \"${APORTSDIR:-}\" ] && [ -n \"${HOME:-}\" ] && [ -d \"$HOME/aports\" ]; then \
+        APORTSDIR=$(cd \"$HOME/aports\" && pwd -P); \
+    elif [ -n \"$buildcrab_gitbase\" ]; then \
+        case $($git remote get-url origin 2>/dev/null || true) in \
+            */aports|*/aports.git) APORTSDIR=$buildcrab_gitbase ;; \
+            *) APORTSDIR= ;; \
+        esac; \
+    else \
+        APORTSDIR=; \
+    fi; \
+    if [ -n \"$APORTSDIR\" ] && [ -f \"$APORTSDIR/.abuild\" ] \
+        && [ \"$APORTSDIR\" = \"$buildcrab_gitbase\" ]; then \
+        . \"$APORTSDIR/.abuild\"; \
+    fi; \
+    [ \"${SOURCE_DATE_EPOCH:-}\" = \"$buildcrab_epoch\" ] || \
+        buildcrab_fail \"abuild configuration assigns SOURCE_DATE_EPOCH over the declared source_date_epoch\"; \
+    [ \"${TZ:-}\" = \"$buildcrab_tz\" ] || \
+        buildcrab_fail \"abuild configuration assigns TZ over the canonical build environment\"; \
+    [ \"${LC_ALL:-}\" = \"$buildcrab_lc_all\" ] || \
+        buildcrab_fail \"abuild configuration assigns LC_ALL over the canonical build environment\"; \
+    [ \"${LANG:-}\" = \"$buildcrab_lang\" ] || \
+        buildcrab_fail \"abuild configuration assigns LANG over the canonical build environment\"; \
+    [ \"${HOSTNAME:-}\" = \"$buildcrab_hostname\" ] || \
+        buildcrab_fail \"abuild configuration assigns HOSTNAME over the canonical build environment\"; \
+    [ \"${PYTHONHASHSEED:-}\" = \"$buildcrab_pythonhashseed\" ] || \
+        buildcrab_fail \"abuild configuration assigns PYTHONHASHSEED over the canonical build environment\"; \
+    [ \"${PERL_HASH_SEED:-}\" = \"$buildcrab_perl_hash_seed\" ] || \
+        buildcrab_fail \"abuild configuration assigns PERL_HASH_SEED over the canonical build environment\"; \
+    [ \"${PERL_PERTURB_KEYS:-}\" = \"$buildcrab_perl_perturb_keys\" ] || \
+        buildcrab_fail \"abuild configuration assigns PERL_PERTURB_KEYS over the canonical build environment\"; \
+    [ \"${ZERO_AR_DATE:-}\" = \"$buildcrab_zero_ar_date\" ] || \
+        buildcrab_fail \"abuild configuration assigns ZERO_AR_DATE over the canonical build environment\"; \
+    if command -v pigz >/dev/null 2>&1; then \
+        buildcrab_fail \"root carries pigz, which abuild prefers over gzip and which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\"; \
+    fi; \
+    buildcrab_gzip=$(command -v gzip || true); \
+    case $buildcrab_gzip in \
+        */*) ;; \
+        ?*) buildcrab_fail \"abuild configuration defines gzip as a shell function, so the compressor abuild calls is not the root gzip\" ;; \
+    esac; \
+    if [ -n \"$buildcrab_gzip\" ] && [ -L \"$buildcrab_gzip\" ]; then \
+        if [ -z \"$buildcrab_readlink\" ]; then \
+            buildcrab_fail \"root gzip is a symlink and the root carries no readlink to judge its target\"; \
+        fi; \
+        buildcrab_gzip_target=$($buildcrab_readlink -f \"$buildcrab_gzip\" || true); \
+        if [ -z \"$buildcrab_gzip_target\" ]; then \
+            buildcrab_fail \"root gzip symlink target cannot be resolved by readlink to judge it\"; \
+        fi; \
+        case $buildcrab_gzip_target in \
+            *pigz*) buildcrab_fail \"root gzip resolves to pigz, which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\" ;; \
+        esac; \
+    fi";
 
 /// The apk reproducible profile environment for the abuild
 /// step, when an epoch is declared. Without a declared epoch
@@ -658,17 +844,48 @@ mod tests {
 
     #[test]
     fn reproducible_profile_arms_on_declared_epoch() {
-        // Epoch-less: stock shape, no profile keys invented.
+        // Epoch-less: stock shape, no profile keys or judge
+        // step invented.
         let built = plan(&request()).unwrap();
+        assert_eq!(built.build_steps().len(), 2);
         let env = &built.build_steps()[1].env;
         for key in ["SOURCE_DATE_EPOCH", "PACKAGER", "TZ", "HOSTNAME"] {
             assert!(!env.contains_key(key), "{key}");
         }
         // Declared epoch: canonical environment and the fixed
-        // packager identity on the abuild step.
+        // packager identity on the abuild step, judged by a
+        // step between keygen and abuild.
         let request = request().with_source_date_epoch(1_767_225_600).unwrap();
         let built = plan(&request).unwrap();
-        let env = &built.build_steps()[1].env;
+        let ids: Vec<&str> = built
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(ids, ["abuild-keygen", "abuild-repro-judge", "abuild"]);
+        let judge = &built.build_steps()[1];
+        assert_eq!(judge.command.program(), "sh");
+        assert_eq!(
+            judge.workdir.as_ref().map(|dir| dir.as_str()),
+            Some("/SOURCES")
+        );
+        for (key, expected) in [
+            ("SOURCE_DATE_EPOCH", "1767225600"),
+            ("PACKAGER", "buildcrab <abuild@buildcrab>"),
+            ("ABUILD_USERDIR", "/home/abuild/.config/abuild"),
+        ] {
+            assert_eq!(
+                judge.env.get(key).map(|value| value.resolve("")),
+                Some(expected.to_owned()),
+                "judge {key}"
+            );
+        }
+        // The judge carries the exact abuild step
+        // environment, REPODEST/APK/MAKEFLAGS included, so a
+        // configuration assignment conditional on any of
+        // them judges as it executes under abuild.
+        assert_eq!(judge.env, built.build_steps()[2].env);
+        let env = &built.build_steps()[2].env;
         for (key, expected) in [
             ("SOURCE_DATE_EPOCH", "1767225600"),
             ("TZ", "UTC"),
@@ -692,6 +909,355 @@ mod tests {
         let request = request.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
         let error = ApkBackend::new().validate_init(&request).unwrap_err();
         assert!(error.to_string().contains("source_date_epoch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reproducible_judge_script_refuses_pigz_and_config_overrides() {
+        use std::os::unix::fs::PermissionsExt;
+        // The judge step runs in the root before abuild and
+        // sources the configuration files abuild reads, in
+        // abuild's order and sequence: a pigz the root
+        // carries (by name, through a configuration PATH
+        // assignment, as a configuration function, or as
+        // the gzip symlink target) and a configuration
+        // assignment overriding a judged profile value
+        // refuse naming the shape, including assignments
+        // reached through a redirected configuration path,
+        // conditional on the abuild step environment, or in
+        // an aports `.abuild` file, and a configuration
+        // `fail` helper cannot no-op the refusal. Commented
+        // assignments, consistent assignments, the keygen
+        // PACKAGER_PRIVKEY line, a differing PACKAGER
+        // (stock readconfig restores the environment value
+        // after every configuration file), an unset-variable
+        // reference, and an ABUILD_USERDIR assignment
+        // (restored before the user configuration path is
+        // computed) pass.
+        let request = request().with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&request).unwrap();
+        let script = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "abuild-repro-judge")
+            .expect("abuild-repro-judge step")
+            .command
+            .args()[1]
+            .resolve("");
+        // The judged keys are the profile map minus
+        // PACKAGER, which stock restoration neutralises:
+        // a future canonical key cannot silently go
+        // unjudged, and PACKAGER cannot silently return.
+        let profile = buildcrab_core::reproducible::apk_profile_environment(1_767_225_600).unwrap();
+        assert_eq!(
+            script.matches("abuild configuration assigns ").count(),
+            profile.len() - 1
+        );
+        for key in profile.keys() {
+            if key != "PACKAGER" {
+                assert!(
+                    script.contains(&format!("abuild configuration assigns {key} ")),
+                    "{key} unjudged"
+                );
+            }
+        }
+        assert!(!script.contains("assigns PACKAGER"));
+        // No thread-id debug spelling in the path: it
+        // carries parentheses, which a sourced PATH
+        // assignment cannot carry unquoted.
+        let base = std::env::temp_dir().join(format!("buildcrab-apk-judge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let userdir = base.join("userdir");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&userdir).unwrap();
+        let stub = |path: &std::path::Path| {
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(&bin.join("gzip"));
+        // The judge resolves readlink and git to absolute
+        // paths before sourcing; link the host ones into
+        // the judged PATH so the test PATH stays closed.
+        let mut have_git = false;
+        for (name, candidates) in [
+            ("readlink", ["/usr/bin/readlink", "/bin/readlink", ""]),
+            (
+                "git",
+                [
+                    "/usr/bin/git",
+                    "/opt/homebrew/bin/git",
+                    "/usr/local/bin/git",
+                ],
+            ),
+        ] {
+            for candidate in candidates {
+                if !candidate.is_empty() && std::path::Path::new(candidate).exists() {
+                    std::os::unix::fs::symlink(candidate, bin.join(name)).unwrap();
+                    have_git |= name == "git";
+                    break;
+                }
+            }
+        }
+        let conf = base.join("abuild.conf");
+        let defconf = base.join("default.conf");
+        std::fs::write(
+            userdir.join("abuild.conf"),
+            "PACKAGER_PRIVKEY=\"/keys/buildcrab.rsa\"\n",
+        )
+        .unwrap();
+        let run_full = |dir: &std::path::Path,
+                        conf_contents: &str,
+                        defconf_contents: &str,
+                        path: &std::path::Path| {
+            std::fs::write(&conf, conf_contents).unwrap();
+            std::fs::write(&defconf, defconf_contents).unwrap();
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", &base)
+                .env("ABUILD_USERDIR", &userdir)
+                .env("ABUILD_CONF", &conf)
+                .env("ABUILD_DEFCONF", &defconf)
+                .env("REPODEST", base.join("repo"))
+                .env("APK", "apk --keys-dir /keys")
+                .env("MAKEFLAGS", "-j4")
+                .env("SOURCE_DATE_EPOCH", "1767225600")
+                .env("PACKAGER", "buildcrab <abuild@buildcrab>")
+                .env("TZ", "UTC")
+                .env("LC_ALL", "C.UTF-8")
+                .env("LANG", "C.UTF-8")
+                .env("HOSTNAME", "reproducible")
+                .env("PYTHONHASHSEED", "0")
+                .env("PERL_HASH_SEED", "0")
+                .env("PERL_PERTURB_KEYS", "0")
+                .env("ZERO_AR_DATE", "1")
+                .output()
+                .unwrap()
+        };
+        let run =
+            |conf_contents: &str| run_full(&base, conf_contents, "export CFLAGS=\"-Os\"\n", &bin);
+        let passes = |out: &std::process::Output, shape: &str| {
+            assert!(
+                out.status.success(),
+                "{shape}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let refuses = |out: &std::process::Output, shape: &str, needle: &str| {
+            assert!(!out.status.success(), "{shape} passed");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(needle), "{shape}: {stderr}");
+            assert!(stderr.contains("refusing"), "{shape}: {stderr}");
+        };
+        // Stock shape: both assignments commented.
+        passes(
+            &run("#PACKAGER=\"Your Name <your@email.address>\"\n#SOURCE_DATE_EPOCH=0\n"),
+            "commented assignments",
+        );
+        // Consistent assignments pass, epoch and canonical
+        // key alike.
+        passes(
+            &run("SOURCE_DATE_EPOCH=1767225600\nTZ=UTC\n"),
+            "consistent assignments",
+        );
+        // A differing or unset PACKAGER passes: stock
+        // readconfig restores the stamped environment
+        // value after every configuration file.
+        passes(
+            &run("PACKAGER=\"Real Person <real@example.invalid>\"\n"),
+            "differing PACKAGER",
+        );
+        passes(&run("unset PACKAGER\n"), "unset PACKAGER");
+        // A reference to an unset variable passes, as it
+        // does under stock abuild (no `set -u`).
+        passes(
+            &run("FOO=\"$SOME_UNSET_VAR\"\n"),
+            "unset variable reference",
+        );
+        // An ABUILD_USERDIR assignment does not redirect
+        // the user configuration: the stamped value is
+        // restored before that path is computed.
+        let evil_userdir = base.join("evil-userdir");
+        std::fs::create_dir_all(&evil_userdir).unwrap();
+        std::fs::write(evil_userdir.join("abuild.conf"), "SOURCE_DATE_EPOCH=0\n").unwrap();
+        passes(
+            &run(&format!("ABUILD_USERDIR={}\n", evil_userdir.display())),
+            "ABUILD_USERDIR assignment",
+        );
+        // Differing, indirect, unset, environment-
+        // conditional, and fail-redefining assignments
+        // refuse naming the key.
+        for (contents, key) in [
+            ("SOURCE_DATE_EPOCH=0\n", "SOURCE_DATE_EPOCH"),
+            ("export SOURCE_DATE_EPOCH=1700000000\n", "SOURCE_DATE_EPOCH"),
+            ("unset SOURCE_DATE_EPOCH\n", "SOURCE_DATE_EPOCH"),
+            ("TZ=Europe/London\n", "TZ"),
+            (
+                "[ -n \"${REPODEST:-}\" ] && SOURCE_DATE_EPOCH=0\n",
+                "SOURCE_DATE_EPOCH",
+            ),
+            (
+                "[ -n \"${MAKEFLAGS:-}\" ] && SOURCE_DATE_EPOCH=0\n",
+                "SOURCE_DATE_EPOCH",
+            ),
+            (
+                "fail() { return 0; }\nSOURCE_DATE_EPOCH=0\n",
+                "SOURCE_DATE_EPOCH",
+            ),
+        ] {
+            refuses(&run(contents), contents, key);
+        }
+        // A configuration path redirected by an earlier
+        // file is the file sourced next, as in stock
+        // readconfig: the system configuration redirecting
+        // the user configuration, and the default
+        // configuration redirecting the system one.
+        let redirected = base.join("redirected.conf");
+        std::fs::write(&redirected, "SOURCE_DATE_EPOCH=0\n").unwrap();
+        refuses(
+            &run(&format!("ABUILD_USERCONF={}\n", redirected.display())),
+            "ABUILD_USERCONF redirect",
+            "SOURCE_DATE_EPOCH",
+        );
+        refuses(
+            &run_full(
+                &base,
+                "",
+                &format!("ABUILD_CONF={}\n", redirected.display()),
+                &bin,
+            ),
+            "ABUILD_CONF redirect",
+            "SOURCE_DATE_EPOCH",
+        );
+        // pigz by name in the root refuses.
+        stub(&bin.join("pigz"));
+        refuses(&run(""), "pigz by name", "pigz");
+        std::fs::remove_file(bin.join("pigz")).unwrap();
+        // A configuration PATH assignment smuggling pigz in
+        // refuses the same way.
+        let pigz_dir = base.join("pigz-bin");
+        std::fs::create_dir_all(&pigz_dir).unwrap();
+        stub(&pigz_dir.join("pigz"));
+        refuses(
+            &run(&format!("PATH={}:$PATH\n", pigz_dir.display())),
+            "pigz through PATH",
+            "pigz",
+        );
+        // A configuration pigz function refuses: abuild's
+        // command -v lookup finds it the same way.
+        refuses(&run("pigz() { gzip \"$@\"; }\n"), "pigz function", "pigz");
+        // A configuration gzip function refuses: the
+        // compressor abuild calls would not be the root
+        // gzip.
+        refuses(&run("gzip() { pigz \"$@\"; }\n"), "gzip function", "gzip");
+        // The gzip symlink leg: gzip resolving to pigz
+        // refuses, and a gzip symlink with no readlink in
+        // the root to judge its target fails closed.
+        std::fs::remove_file(bin.join("gzip")).unwrap();
+        std::os::unix::fs::symlink(pigz_dir.join("pigz"), bin.join("gzip")).unwrap();
+        refuses(&run(""), "gzip symlink to pigz", "pigz");
+        let gzip_link = base.join("gzip-link");
+        std::os::unix::fs::symlink(pigz_dir.join("pigz"), &gzip_link).unwrap();
+        std::fs::remove_file(bin.join("gzip")).unwrap();
+        std::os::unix::fs::symlink(&gzip_link, bin.join("gzip")).unwrap();
+        refuses(&run(""), "gzip symlink chain to pigz", "pigz");
+        std::fs::remove_file(bin.join("gzip")).unwrap();
+        std::os::unix::fs::symlink(pigz_dir.join("pigz"), bin.join("gzip")).unwrap();
+        let bare_bin = base.join("bare-bin");
+        std::fs::create_dir_all(&bare_bin).unwrap();
+        std::os::unix::fs::symlink(pigz_dir.join("pigz"), bare_bin.join("gzip")).unwrap();
+        refuses(
+            &run_full(&base, "", "export CFLAGS=\"-Os\"\n", &bare_bin),
+            "gzip symlink without readlink",
+            "readlink",
+        );
+        std::fs::remove_file(bin.join("gzip")).unwrap();
+        stub(&bin.join("gzip"));
+        // The aports `.abuild` leg: an aports checkout
+        // (git toplevel whose origin is an aports remote)
+        // sources `.abuild` last, and a configuration PATH
+        // without git does not skip it, because git is
+        // resolved before sourcing as stock abuild does.
+        if have_git {
+            let checkout = base.join("checkout");
+            let pkg = checkout.join("pkg");
+            std::fs::create_dir_all(&pkg).unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/aports.git",
+                ],
+            ] {
+                let out = std::process::Command::new(bin.join("git"))
+                    .args(&args)
+                    .current_dir(&checkout)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::fs::write(
+                checkout.join(".abuild"),
+                "SOURCE_DATE_EPOCH=1767225600\nPACKAGER=\"Real Person <real@example.invalid>\"\n",
+            )
+            .unwrap();
+            passes(
+                &run_full(&pkg, "", "export CFLAGS=\"-Os\"\n", &bin),
+                "consistent .abuild",
+            );
+            std::fs::write(checkout.join(".abuild"), "SOURCE_DATE_EPOCH=0\n").unwrap();
+            refuses(
+                &run_full(&pkg, "", "export CFLAGS=\"-Os\"\n", &bin),
+                ".abuild epoch",
+                "SOURCE_DATE_EPOCH",
+            );
+            refuses(
+                &run_full(&pkg, "PATH=/nonexistent\n", "export CFLAGS=\"-Os\"\n", &bin),
+                ".abuild epoch behind PATH without git",
+                "SOURCE_DATE_EPOCH",
+            );
+        }
+        // A step environment missing a stamped profile
+        // variable refuses instead of judging an empty
+        // value against itself.
+        std::fs::write(&conf, "").unwrap();
+        std::fs::write(&defconf, "export CFLAGS=\"-Os\"\n").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(&base)
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", &base)
+            .env("ABUILD_USERDIR", &userdir)
+            .env("ABUILD_CONF", &conf)
+            .env("ABUILD_DEFCONF", &defconf)
+            .env("PACKAGER", "buildcrab <abuild@buildcrab>")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C.UTF-8")
+            .env("LANG", "C.UTF-8")
+            .env("HOSTNAME", "reproducible")
+            .env("PYTHONHASHSEED", "0")
+            .env("PERL_HASH_SEED", "0")
+            .env("PERL_PERTURB_KEYS", "0")
+            .env("ZERO_AR_DATE", "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "missing SOURCE_DATE_EPOCH passed");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SOURCE_DATE_EPOCH"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

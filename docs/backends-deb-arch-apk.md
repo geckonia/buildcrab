@@ -562,7 +562,17 @@ generates the ephemeral signing key in the root before
 `abuild`, sets `REPODEST` to the layout other directory
 under the root and `APK` to a keys directory holding the
 public key, and declares the packages, the index, and the
-public key as required outputs. The OBS adapter derives the
+public key as required outputs. A declared
+`source_date_epoch` arms the reproducible profile on the
+abuild step and inserts a judge step between keygen and
+abuild: a root configuration assignment overriding a
+judged profile value (`PACKAGER` needs no judging:
+stock `readconfig` restores the environment value after
+every configuration file), or a root carrying `pigz`
+(which abuild prefers over `gzip` and which threads
+over every online processor), refuses naming the shape
+instead of building on a different epoch or varying
+package bytes with the CPU count. The OBS adapter derives the
 Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves
@@ -645,6 +655,10 @@ claimed.
   release selection), the release stamp refuses (it stages a
   rewritten recipe copy engine-side), and a declared URL
   source refuses (makepkg never fetches inside the chroot).
+  A declared `source_date_epoch` refuses too: makechrootpkg
+  passes the epoch itself through, but the canonical
+  environment and single-threaded compressor profile have
+  no spelling inside its chroot.
 - apk: `abuild -m rootbld` builds in its bubblewrap chroot,
   resolving dependencies from the host Alpine repositories.
   The ephemeral signing key is generated as in the
@@ -658,7 +672,10 @@ claimed.
   dependency refuses naming it; a non-Alpine distro id or a
   distro release refuses (the host repositories decide the
   release, with no selection), and `checks=false` refuses as
-  in the declaration-less plan.
+  in the declaration-less plan. A declared
+  `source_date_epoch` refuses too: rootbld constructs the
+  chroot environment itself, so the reproducible profile
+  cannot be stamped on the build inside.
 - flatpak: `flatpak-builder` owns the bubblewrap sandbox
   and the same builder/bundle steps run with no engine root
   preparation. With no resolved dependencies the declared

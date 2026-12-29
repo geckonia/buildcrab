@@ -13,7 +13,7 @@ flavors:
     content: [extraset]
 packagesets:
 - name: mainset
-  packages: [bash]
+  packages: [buildcrab-content]
 - name: extraset
   add: [mainset]
-  packages: [coreutils]
+  packages: [buildcrab-extra-content]

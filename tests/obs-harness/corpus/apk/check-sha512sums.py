@@ -2,7 +2,9 @@
 """Check the apk corpus APKBUILD sha512sums for drift.
 
 Each corpus/apk/<package>/APKBUILD embeds a SHA512 for
-every local source and install script beside it. Editing
+every local source beside it; install scripts are sources
+too, as abuild refuses a sha512sums entry missing from
+$source. Editing
 a file without refreshing its digest provisions a corpus
 abuild refuses at checksum verification, discovered only
 by a live build; this catches the stale digest locally,
@@ -59,9 +61,9 @@ def check(package):
             ok = False
     if not ok:
         return False
-    named = fields["source"].split() + fields.get(
-        "install", "").split()
-    for name in named:
+    named = fields["source"].split()
+    install = fields.get("install", "").split()
+    for name in named + install:
         if "://" in name or "/" in name or name in (".", ".."):
             print(
                 f"check-sha512sums: {package}: unmodelled "
@@ -69,6 +71,22 @@ def check(package):
                 file=sys.stderr,
             )
             ok = False
+    for name in sorted(
+        {name for name in named if named.count(name) > 1}
+    ):
+        print(
+            f"check-sha512sums: {package}: duplicate "
+            f"source entry {name}",
+            file=sys.stderr,
+        )
+        ok = False
+    for name in sorted(set(install) - set(named)):
+        print(
+            f"check-sha512sums: {package}: install "
+            f"script {name} is not in source",
+            file=sys.stderr,
+        )
+        ok = False
     entries = {}
     for line in fields["sha512sums"].splitlines():
         if not line.strip():
@@ -101,7 +119,7 @@ def check(package):
     for name in sorted(set(entries) - set(named)):
         print(
             f"check-sha512sums: {package}: sha512sums "
-            f"entry {name} is not a source/install file",
+            f"entry {name} is not a source file",
             file=sys.stderr,
         )
         ok = False

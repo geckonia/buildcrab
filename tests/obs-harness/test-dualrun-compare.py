@@ -6383,6 +6383,149 @@ try:
         pre_aarch64_stock, pre_aarch64_engine,
         arch="aarch64", backend="preinstallimage")
     assert diffs, "preinstallimage aarch64 identity compared clean"
+
+    # A versionless preinstallimage recipe stamps versrel
+    # unknown-<vrev> in stock buildinfo, job history and
+    # _buildenv. That exact shape is modelled for
+    # preinstallimage only: evr_ok itself does not relax,
+    # another backend carrying it diffs, and a
+    # non-canonical vrev (zero, leading zero, suffix, past
+    # the counter bound) is shaped garbage everywhere.
+    import obs_model as _pre_obs_model
+
+    assert not _pre_obs_model.evr_ok("unknown-1")
+    assert not compare_mod.evr_ok("unknown-1")
+    assert _pre_obs_model.versrel_ok("unknown-1", "preinstallimage")
+    assert _pre_obs_model.versrel_ok("1.0-1", "preinstallimage")
+    assert _pre_obs_model.versrel_ok("1.0-1", "rpm")
+    for _bad in ("unknown-0", "unknown-01", "unknown-",
+                 "unknown-1a", "unknown-1.1", "unknown-1000001",
+                 "Unknown-1"):
+        assert not _pre_obs_model.versrel_ok(
+            _bad, "preinstallimage"), _bad
+    for _backend in ("rpm", "deb", "arch", "flatpak", "apk",
+                     "kiwi", None, ""):
+        assert not _pre_obs_model.versrel_ok(
+            "unknown-1", _backend), _backend
+
+    def _pre_buildinfo(versrel):
+        root, problem = _pre_obs_model.parse_xml_document((
+            '<buildinfo project="buildcrab:stage2-preinstallimage" '
+            'repository="standard" package="buildcrab-hello">'
+            "<arch>x86_64</arch>"
+            f"<versrel>{versrel}</versrel><bcnt>1</bcnt>"
+            "<release>1.1</release>"
+            '<bdep name="bash" version="5.3.20" release="11.1" '
+            'arch="x86_64" hdrmd5="' + "c" * 32 + '" '
+            'project="buildcrab:stage2-preinstallimage" '
+            'repository="standard"/></buildinfo>').encode())
+        assert problem is None, problem
+        return root
+
+    def _pre_expect(backend):
+        return dict(
+            project="buildcrab:stage2-preinstallimage",
+            repository="standard", arch="x86_64",
+            package="buildcrab-hello", backend=backend)
+
+    assert _pre_obs_model.buildinfo_modelled(
+        _pre_buildinfo("unknown-1"),
+        _pre_expect("preinstallimage")) is True
+    assert _pre_obs_model.buildinfo_problem(
+        _pre_buildinfo("unknown-1"),
+        _pre_expect("preinstallimage")) is None
+    for _backend in ("rpm", "kiwi"):
+        assert _pre_obs_model.buildinfo_modelled(
+            _pre_buildinfo("unknown-1"),
+            _pre_expect(_backend)) is False, _backend
+    _problem = _pre_obs_model.buildinfo_problem(
+        _pre_buildinfo("unknown-01"),
+        _pre_expect("preinstallimage"))
+    assert _problem and "versrel" in _problem, _problem
+    assert "unknown-01" in _problem, _problem
+
+    def _pre_job_history(versrel):
+        root, problem = _pre_obs_model.parse_xml_document((
+            "<jobhistlist>"
+            '<jobhist package="buildcrab-hello" '
+            f'versrel="{versrel}" bcnt="1" '
+            'endtime="1766000000" code="succeeded" '
+            'hostarch="x86_64"/></jobhistlist>').encode())
+        assert problem is None, problem
+        return root
+
+    assert _pre_obs_model.job_history_modelled(
+        _pre_job_history("unknown-1"), "buildcrab-hello",
+        "x86_64", "preinstallimage") == [(1766000000, "succeeded")]
+    for _backend in ("rpm", "kiwi", None, ""):
+        assert _pre_obs_model.job_history_modelled(
+            _pre_job_history("unknown-1"), "buildcrab-hello",
+            "x86_64", _backend) is None, _backend
+    assert _pre_obs_model.job_history_modelled(
+        _pre_job_history("unknown-01"), "buildcrab-hello",
+        "x86_64", "preinstallimage") is None
+
+    def _pre_versrel_kwargs(versrel):
+        kwargs = pre_kwargs(
+            "preinstallimage.tar.gz", engine_gz, engine_info)
+        kwargs["buildenv"] = kwargs["buildenv"].replace(
+            "<release>1</release>",
+            f"<versrel>{versrel}</versrel><bcnt>1</bcnt>"
+            "<release>1.1</release>")
+        return kwargs
+
+    pre_versrel = write_snapshot(
+        pre_tmp / "versrel-stock",
+        **_pre_versrel_kwargs("unknown-1"))
+    pre_versrel2 = write_snapshot(
+        pre_tmp / "versrel-engine",
+        **_pre_versrel_kwargs("unknown-1"))
+    _package, diffs = compare_mod.compare(
+        pre_versrel, pre_versrel2, backend="preinstallimage")
+    assert not diffs, diffs
+    for _bad in ("unknown-0", "unknown-01", "unknown-1a"):
+        pre_bad_versrel = write_snapshot(
+            pre_tmp / f"versrel-{_bad}",
+            **_pre_versrel_kwargs(_bad))
+        _package, diffs = compare_mod.compare(
+            pre_bad_versrel, pre_bad_versrel,
+            backend="preinstallimage")
+        assert any(
+            "_buildenv versrel value is implausible" in d
+            for d in diffs), (_bad, diffs)
+    rpm_versrel = write_snapshot(
+        pre_tmp / "versrel-rpm",
+        buildenv=BUILDENV.replace(
+            "<release>1</release>",
+            "<versrel>unknown-1</versrel><bcnt>1</bcnt>"
+            "<release>1.1</release>"))
+    _package, diffs = compare_mod.compare(
+        rpm_versrel, rpm_versrel, backend="rpm")
+    assert any(
+        "_buildenv versrel value is implausible" in d
+        for d in diffs), diffs
+
+    # An absent snapshot is one diff per arm/package, not
+    # the cascade of unreadable-evidence diffs a missing
+    # directory otherwise produces.
+    _package, diffs = compare_mod.compare(
+        pre_tmp / "absent-stock", pre_engine,
+        backend="preinstallimage")
+    assert _package == "buildcrab-hello", _package
+    assert diffs == ["stock snapshot is absent"], diffs
+    _package, diffs = compare_mod.compare(
+        pre_engine, pre_tmp / "absent-engine",
+        backend="preinstallimage")
+    assert diffs == ["engine snapshot is absent"], diffs
+    _package, diffs = compare_mod.compare(
+        pre_tmp / "absent-a" / "buildcrab-hello",
+        pre_tmp / "absent-b" / "buildcrab-hello",
+        backend="preinstallimage")
+    assert _package == "buildcrab-hello", _package
+    assert diffs == [
+        "stock snapshot is absent",
+        "engine snapshot is absent",
+    ], diffs
 finally:
     shutil.rmtree(pre_tmp, ignore_errors=True)
 

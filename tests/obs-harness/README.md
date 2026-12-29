@@ -108,7 +108,11 @@ Preinstallimage dual-runs on `tumbleweed` (x86_64) and
 `factory-aarch64` (aarch64, detached scheduler start)
 the same way, each leg with its own project and
 repository identity; a foreign arch on either
-preinstallimage leg refuses by name.
+preinstallimage leg refuses by name. The modelled
+engine archive is `preinstallimage.tar.zst` only:
+a stock gzip fallback name, and an engine gzip
+name beside it, report as differences, never
+waived host-compression choices.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, and preinstallimage (kiwi and preinstallimage

@@ -446,7 +446,9 @@ Target supported set (not yet supported):
   `<hdrmd5>  <package>` info lines from the
   solver-recorded header digests, and pinned
   `zstd -19` compression to the stock
-  `preinstallimage.tar.zst` name), unclaimed
+  `preinstallimage.tar.zst` name; the claim scope
+  is the zstd shape only, the stock gzip fallback
+  name neither claimed nor waived), unclaimed
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
   with flavor/architecture-filtered set resolution,

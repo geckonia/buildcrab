@@ -550,10 +550,12 @@ BACKEND_DESCRIPTORS = {
     },
     # Unclaimed: the archive/info names are
     # the stock shape (host-compressed tar beside the
-    # info file). The archive compares by root payload
-    # rows and the info file by modelled line shape; a
-    # name, payload, or shape difference reports, never
-    # normalizes away.
+    # info file). The modelled engine shape is the
+    # zstd name only; the stock gzip fallback name is
+    # not claimed or waived. The archive compares by
+    # root payload rows and the info file by modelled
+    # line shape; a name, payload, or shape difference
+    # reports, never normalizes away.
     "preinstallimage": {
         "recipe": "_preinstallimage",
         "buildtype": "preinstallimage",
@@ -9262,6 +9264,17 @@ def compare(
             "preinstallimage.tar")
         engine_archive = normalized["engine"].get(
             "preinstallimage.tar")
+        if engine_archive is not None \
+                and engine_archive != \
+                "preinstallimage.tar.zst":
+            # The claim scope is the zstd shape only:
+            # an engine gzip name is a difference even
+            # beside a stock gzip name, never a waived
+            # host-compression choice.
+            diffs.append(
+                "engine preinstallimage archive name is "
+                "not the modelled zstd shape: "
+                f"{engine_archive!r}")
         if stock_archive is not None \
                 and engine_archive is not None \
                 and stock_archive != engine_archive:

@@ -59,10 +59,12 @@
 //! core pins the stock-preferred zstd shape so the
 //! declared output name is static, and a root closure
 //! without zstd fails the compression step instead of
-//! silently publishing the other name. Modelling the
-//! shape is not a claim: no entry is claimed and every
-//! preinstallimage target refuses at the claimed-entry
-//! check (#154).
+//! silently publishing the other name. The claim
+//! scope is that zstd shape only: the gzip name is
+//! not claimed and never waived as a difference.
+//! Modelling the shape is not a claim: no entry is
+//! claimed and every preinstallimage target refuses
+//! at the claimed-entry check (#154).
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
@@ -1225,6 +1227,12 @@ mod tests {
                 .ends_with("preinstallimage.tar.zst"),
             "publisher artifact is the stock zstd name: {}",
             plan.artifact_specs()[0].pattern()
+        );
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .all(|spec| !spec.pattern().contains(".tar.gz")),
+            "the gzip fallback name is outside the claim scope"
         );
     }
 

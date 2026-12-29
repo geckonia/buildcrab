@@ -2585,8 +2585,10 @@ def buildenv_problems_and_stamp(snap, expected):
     # the _buildenv release (rpm/arch release, flatpak
     # suffix, deb +stamp), its incarnation is
     # counter.bcnt, and versrel is the recipe
-    # version-counter. An engine rendering a stamp of
-    # its own choosing diffs here even though a verified
+    # version-counter (unknown-<counter> for a
+    # versionless preinstallimage recipe). An engine
+    # rendering a stamp of its own choosing diffs here
+    # even though a verified
     # stamp drops out of the cross-arm comparison. A
     # format whose name always carries the stamp but
     # lists none beside an incarnation release is the
@@ -2662,6 +2664,25 @@ def buildenv_problems_and_stamp(snap, expected):
                     f"_buildenv versrel {values['versrel']!r} "
                     f"does not match version-counter "
                     f"{sorted(versrels)!r}"
+                )
+        # A versionless preinstallimage versrel carries
+        # the source counter itself, so the release
+        # incarnation counter must be that counter:
+        # unknown-2 beside release 1.1 is two counters
+        # for one build, not a modelled shape, even when
+        # both arms agree on the mismatch. A release with
+        # no incarnation counter cannot satisfy it either.
+        versrel = values.get("versrel", "")
+        if expected.get("backend") == "preinstallimage" \
+                and versrel.startswith("unknown-"):
+            unknown_counter = canonical_int(
+                versrel[len("unknown-"):], 1, 10**6)
+            if unknown_counter is not None \
+                    and counter != unknown_counter:
+                problems.append(
+                    f"_buildenv versrel {versrel!r} does not "
+                    f"match release {values['release']!r} "
+                    f"incarnation counter"
                 )
         if counter is not None and not problems:
             stamp = values["release"]
@@ -8710,7 +8731,8 @@ def compare(
     # snapshot never landed), and the cascade of
     # unreadable-evidence diffs a missing directory
     # otherwise produces only buries that fact. A present
-    # but malformed snapshot still diffs in full below.
+    # arm still reports its own malformation beside the
+    # absent diff; only the cross-arm cascade is skipped.
     absent = []
     for label, snap_dir in (("stock", stock_dir),
                             ("engine", engine_dir)):
@@ -8719,14 +8741,18 @@ def compare(
             absent.append(label)
     if absent:
         package = None
+        present_problems = []
         for label, snap_dir in (("stock", stock_dir),
                                 ("engine", engine_dir)):
             if label in absent:
                 continue
-            snap, _problems = load_snapshot(snap_dir)
-            package = snap["result"].get("package")
-            if package:
-                break
+            snap, problems = load_snapshot(snap_dir)
+            present_problems += [
+                f"{label} snapshot: {problem}"
+                for problem in problems
+            ]
+            if not package:
+                package = snap["result"].get("package")
         if not package:
             for snap_dir in (stock_dir, engine_dir):
                 if IDENTITY_RE.fullmatch(Path(snap_dir).name):
@@ -8736,7 +8762,7 @@ def compare(
                 package = "?"
         return package, [
             f"{label} snapshot is absent" for label in absent
-        ]
+        ] + present_problems
     stock, stock_problems = load_snapshot(stock_dir)
     engine, engine_problems = load_snapshot(engine_dir)
     package = stock["result"].get("package") or engine["result"].get("package")

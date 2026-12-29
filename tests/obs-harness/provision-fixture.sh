@@ -2886,10 +2886,11 @@ body_file="$(mktemp)"
 reason_file="$(mktemp)"
 # Removed by the cleanup_temp_files EXIT trap above.
 # The last judged evidence, preserved across polls: a
-# later 404/transport-empty poll must not overwrite the
-# HTTP status, body and rejection reason of the buildinfo
-# that actually refused, or the timeout diagnostic reports
-# an empty body and no reason for a shaped refusal.
+# later 404/transport-empty poll, or an empty judged 200,
+# must not overwrite the HTTP status, body and rejection
+# reason of the buildinfo that actually refused, or the
+# timeout diagnostic reports an empty body and no reason
+# for a shaped refusal.
 preserved_http=""
 preserved_body=""
 preserved_reason=""
@@ -2913,10 +2914,12 @@ while true; do
             echo "Buildinfo resolved after $attempt poll(s): $deps deps."
             break
         fi
-        preserved_http="$http_code"
-        preserved_body="$last_body"
-        preserved_reason="$(budget_run_bounded 30 \
-            head -c 500 "$reason_file")" || preserved_reason=""
+        if [ -n "$last_body" ] || [ -z "$preserved_body" ]; then
+            preserved_http="$http_code"
+            preserved_body="$last_body"
+            preserved_reason="$(budget_run_bounded 30 \
+                head -c 500 "$reason_file")" || preserved_reason=""
+        fi
     elif [ -n "$last_body" ] && [ -z "$preserved_body" ]; then
         # No judged buildinfo yet: keep the first non-empty
         # error body as the diagnostic, not whichever empty

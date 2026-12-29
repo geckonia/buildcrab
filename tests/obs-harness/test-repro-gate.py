@@ -78,6 +78,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "dir_order": "sorted",
             "hostname": "repro-baseline",
             "uid_gid": "399:399",
+            "payload_dir_order": "stock",
         }
         if arm == "baseline"
         else {
@@ -93,6 +94,7 @@ def snapshot(root, arm, artifacts=None, result="succeeded", **overrides):
             "dir_order": "reverse",
             "hostname": "repro-perturbed",
             "uid_gid": "1000:1000",
+            "payload_dir_order": "reverse",
         }
     )
     record = {
@@ -205,6 +207,38 @@ check(
     "one unperturbed dimension refuses",
     problems
     == ["outer timezone is not perturbed: 'UTC' in both arms"],
+    problems,
+)
+
+
+def payload_dir_order_same(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["payload_dir_order"] = "stock"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(payload_dir_order_same)
+check(
+    "unperturbed payload directory order refuses",
+    problems
+    == [
+        "outer payload_dir_order is not perturbed: "
+        "'stock' in both arms"
+    ],
+    problems,
+)
+
+
+def payload_dir_order_unmodelled(_baseline, perturbed):
+    record = json.loads((perturbed / "repro-env.json").read_text())
+    record["outer"]["payload_dir_order"] = "shuffled"
+    (perturbed / "repro-env.json").write_text(json.dumps(record) + "\n")
+
+
+_package, problems = run_pair(payload_dir_order_unmodelled)
+check(
+    "unmodelled payload directory order refuses",
+    any("payload_dir_order is not modelled" in problem for problem in problems),
     problems,
 )
 

@@ -17,7 +17,7 @@ writes per arm in repro mode:
                "junk_env": ..., "home": ...,
                "cpu_affinity": ..., "build_path": ...,
                "dir_order": ..., "hostname": ...,
-               "uid_gid": ...}}
+               "uid_gid": ..., "payload_dir_order": ...}}
 
 The gate builds one canonical manifest per snapshot --
 package, backend, epoch, profile, result, and every
@@ -53,9 +53,16 @@ statedir/build symlink creation order (readdir order of
 that directory), and the worker hostname (the worker id
 is held stable across arms, so no stale registration
 remains) are perturbed and judged like the other
-dimensions. Directory order is claimed only
-for that worker directory listing, not for payload
-directory order inside the build root. The
+dimensions. Payload directory order inside the
+build root perturbs through the engine executor
+(BUILDCRAB_PAYLOAD_DIR_ORDER=reverse recreates every
+payload directory's entries in reverse readdir order
+before the first build step, refusing when no
+directory actually reorders); the driver verifies
+each build capture's recorded environment carries
+exactly the declared value before this gate judges
+the snapshots, so that declaration is observed
+evidence too. The
 matched-profile comparator judges buildhost/buildtime/
 payload mtimes exact instead. The declared epoch/profile
 are operator assertions, so for rpm they are also verified
@@ -101,6 +108,7 @@ OUTER_DIMENSIONS = (
     "dir_order",
     "hostname",
     "uid_gid",
+    "payload_dir_order",
 )
 # One modelled epoch window with the comparator and
 # run-harness: a declared epoch or wall time outside
@@ -247,6 +255,12 @@ def _declared(snapshot, label, problems):
         problems.append(
             f"{label} repro outer uid_gid is not a "
             f"uid:gid pair: {outer['uid_gid']!r}"
+        )
+        return None
+    if outer["payload_dir_order"] not in ("stock", "reverse"):
+        problems.append(
+            f"{label} repro outer payload_dir_order is not modelled: "
+            f"{outer['payload_dir_order']!r}"
         )
         return None
     if outer["dir_order"] not in ("sorted", "reverse"):

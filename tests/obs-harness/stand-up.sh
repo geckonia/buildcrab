@@ -496,6 +496,7 @@ export REPRO_BUILD_PATH="${REPRO_BUILD_PATH:-}"
 export REPRO_DIR_ORDER="${REPRO_DIR_ORDER:-}"
 export REPRO_HOSTNAME="${REPRO_HOSTNAME:-}"
 export REPRO_UID_GID="${REPRO_UID_GID:-}"
+export REPRO_PAYLOAD_DIR_ORDER="${REPRO_PAYLOAD_DIR_ORDER:-}"
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2

@@ -239,6 +239,55 @@ if verify_delegated_uid_gid \
     fail_test "verify_delegated_uid_gid accepted a symlinked argv-delegated"
 fi
 
+# The payload directory order declaration is judged
+# against the capture's recorded engine environment:
+# exactly one BUILDCRAB_PAYLOAD_DIR_ORDER line carrying
+# exactly the declared value.
+sed -n '/^verify_capture_payload_dir_order() {/,/^}/p' \
+    "$HARNESS_DIR/run-harness.sh" > "$tmp/verify-payload-order.sh"
+[ -s "$tmp/verify-payload-order.sh" ] \
+    || fail_test "run-harness lacks verify_capture_payload_dir_order"
+# shellcheck disable=SC1091
+. "$tmp/verify-payload-order.sh"
+payload_order_case() {
+    # $1 = label, $2 = want (0 accept, 1 refuse),
+    # $3 = declared value, rest = recorded env lines.
+    local label="$1" want="$2" declared="$3" got
+    shift 3
+    printf '%s\n' "$@" > "$tmp/capture-env-case"
+    if verify_capture_payload_dir_order \
+        "$tmp/capture-env-case" "$declared"; then
+        got=0
+    else
+        got=1
+    fi
+    [ "$got" -eq "$want" ] \
+        || fail_test "verify_capture_payload_dir_order $label: got $got, want $want"
+}
+payload_order_case declared-carried 0 reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=reverse HOME=/root
+payload_order_case stock-carried 0 stock \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=stock
+payload_order_case declared-differs 1 reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=stock
+payload_order_case absent 1 reverse HOME=/root
+payload_order_case duplicated 1 reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=reverse
+payload_order_case empty-value 1 reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER=
+payload_order_case prefix-only 1 reverse \
+    BUILDCRAB_PAYLOAD_DIR_ORDER_EXTRA=reverse
+if verify_capture_payload_dir_order \
+    "$tmp/capture-env-absent" reverse; then
+    fail_test "verify_capture_payload_dir_order accepted a missing env"
+fi
+ln -s "$tmp/capture-env-case" "$tmp/capture-env-link"
+if verify_capture_payload_dir_order \
+    "$tmp/capture-env-link" reverse; then
+    fail_test "verify_capture_payload_dir_order accepted a symlinked env"
+fi
+
 # The rewrite touches only a well-formed build shape:
 # no lifecycle verb and exactly one recipe. A verb
 # beside a recipe, no recipe, and two recipes all
@@ -1878,6 +1927,16 @@ grep -q 'REPRO_UID_GID=399:399' "$HARNESS_DIR/run-harness.sh" \
     || fail_test "run-harness lacks baseline repro uid/gid"
 grep -q 'REPRO_UID_GID=1000:1000' "$HARNESS_DIR/run-harness.sh" \
     || fail_test "run-harness lacks perturbed repro uid/gid"
+grep -q 'REPRO_PAYLOAD_DIR_ORDER' "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose lacks repro payload directory order"
+grep -q 'BUILDCRAB_PAYLOAD_DIR_ORDER' "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose lacks engine payload directory order"
+grep -q 'BUILDCRAB_PAYLOAD_DIR_ORDER' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry lacks payload directory order validation"
+grep -q 'REPRO_PAYLOAD_DIR_ORDER=stock' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness lacks baseline repro payload directory order"
+grep -q 'REPRO_PAYLOAD_DIR_ORDER=reverse' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness lacks perturbed repro payload directory order"
 
 # The deb dual-run scripts judge producer status
 # before sorting: a pipeline reports only its last

@@ -17,7 +17,8 @@
 # twice, the second under a perturbed outer environment
 # (timezone, locale, TMPDIR, umask, junk environment, HOME,
 # CPU affinity, build-root path, directory order, hostname,
-# build uid/gid, later wall time), and gates each package
+# build uid/gid, payload directory order, later wall
+# time), and gates each package
 # on repro-gate.py:
 # byte-identical artifact manifest, zero normalization, no
 # parity waivers. FIXTURE_REPRO_EPOCH declares the matched
@@ -33,8 +34,15 @@
 # no --norootforbuild outside a --kiwi-parameter
 # value, or the package fails in that arm, and
 # directory
-# order is perturbed only as the worker statedir/build
-# listing order, and the worker id is held stable across
+# order perturbs as the worker statedir/build listing
+# order and, inside the build root, as payload
+# directory order (the engine executor recreates
+# payload entries in reverse readdir order before the
+# first build step under BUILDCRAB_PAYLOAD_DIR_ORDER=
+# reverse, refusing when nothing reorders; every build
+# capture's recorded environment is verified to carry
+# exactly the declared value, or the package fails in
+# that arm), and the worker id is held stable across
 # arms so the perturbed hostname leaves no stale worker
 # registration.
 #
@@ -1024,6 +1032,34 @@ verify_delegated_uid_gid() {
     [ "$uid_seen" -eq 1 ]
 }
 
+# verify_capture_payload_dir_order: $1 = a build
+# capture's env file, $2 = the arm's declared repro
+# payload directory order. The declaration in
+# repro-env.json is an assertion until the recorded
+# engine environment proves it: exactly one
+# BUILDCRAB_PAYLOAD_DIR_ORDER line carrying exactly
+# the declared value, no duplicate or differing line.
+# A missing, symlinked, non-regular, unreadable, or
+# empty file refuses.
+verify_capture_payload_dir_order() {
+    local file="$1" declared="$2" line seen=0
+    if [ -L "$file" ] || [ ! -f "$file" ] \
+        || [ ! -r "$file" ] || [ ! -s "$file" ]; then
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            BUILDCRAB_PAYLOAD_DIR_ORDER=*)
+                [ "$seen" -eq 0 ] || return 1
+                [ "${line#BUILDCRAB_PAYLOAD_DIR_ORDER=}" \
+                    = "$declared" ] || return 1
+                seen=1
+                ;;
+        esac
+    done < "$file" || return 1
+    [ "$seen" -eq 1 ]
+}
+
 find_capture() {
     # $1 = package, $2 = expected engine target. Sets
     # CAPTURE_DIR to the newest complete capture recorded
@@ -1045,6 +1081,9 @@ find_capture() {
     # CAPTURE_UID_GID_BAD and still counts, so the caller
     # fails the package in that arm on observed evidence
     # instead of the declaration passing as assertion.
+    # The recorded environment's payload directory order
+    # is judged the same way into
+    # CAPTURE_PAYLOAD_DIR_ORDER_BAD.
     # Unreadable evidence beside a complete
     # capture gets the same grace to settle (a same-package
     # retry or lifecycle call still being written) before
@@ -1073,6 +1112,7 @@ find_capture() {
     CAPTURE_WRONG_TARGET=0
     CAPTURE_UNREADABLE=0
     CAPTURE_UID_GID_BAD=0
+    CAPTURE_PAYLOAD_DIR_ORDER_BAD=0
     if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
         || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         # Capture evidence that cannot be enumerated proves
@@ -1290,6 +1330,14 @@ $quoted
                     echo "run-harness: $pkg capture $d delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID, or carries --norootforbuild" >&2
                 fi
                 CAPTURE_UID_GID_BAD=1
+            fi
+            if [ "$MODE" = repro ] \
+                && ! verify_capture_payload_dir_order \
+                    "$d/env" "$REPRO_PAYLOAD_DIR_ORDER"; then
+                if [ "$CAPTURE_PAYLOAD_DIR_ORDER_BAD" -eq 0 ]; then
+                    echo "run-harness: $pkg capture $d recorded environment does not carry exactly the declared repro payload directory order $REPRO_PAYLOAD_DIR_ORDER" >&2
+                fi
+                CAPTURE_PAYLOAD_DIR_ORDER_BAD=1
             fi
             CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
             if [ -z "$CAPTURE_DIR" ] || [ "$d" -nt "$CAPTURE_DIR" ]; then
@@ -1626,6 +1674,7 @@ PYEOF
         REPRO_DIR_ORDER="${REPRO_DIR_ORDER:-}" \
         REPRO_HOSTNAME="${REPRO_HOSTNAME:-}" \
         REPRO_UID_GID="${REPRO_UID_GID:-}" \
+        REPRO_PAYLOAD_DIR_ORDER="${REPRO_PAYLOAD_DIR_ORDER:-}" \
         budget_run_bounded 30 python3 - <<'PYEOF' || return 1
 import json
 import os
@@ -1662,6 +1711,7 @@ record = {
         "dir_order": os.environ["REPRO_DIR_ORDER"],
         "hostname": os.environ["REPRO_HOSTNAME"],
         "uid_gid": os.environ["REPRO_UID_GID"],
+        "payload_dir_order": os.environ["REPRO_PAYLOAD_DIR_ORDER"],
     },
 }
 with open(
@@ -1987,7 +2037,7 @@ run_arm() {
             REPRO_HOME=/root REPRO_CPU_AFFINITY="${repro_cpus%%,*}"
             REPRO_BUILD_PATH=/var/cache/obs/worker/root_1
             REPRO_DIR_ORDER=sorted REPRO_HOSTNAME=repro-baseline
-            REPRO_UID_GID=399:399
+            REPRO_UID_GID=399:399 REPRO_PAYLOAD_DIR_ORDER=stock
             ;;
         perturbed)
             REPRO_TZ=Pacific/Kiritimati REPRO_LC_ALL=C
@@ -1996,14 +2046,14 @@ run_arm() {
             REPRO_HOME=/tmp/repro-home REPRO_CPU_AFFINITY="$repro_cpus"
             REPRO_BUILD_PATH=/var/cache/obs/worker-perturbed/root_1
             REPRO_DIR_ORDER=reverse REPRO_HOSTNAME=repro-perturbed
-            REPRO_UID_GID=1000:1000
+            REPRO_UID_GID=1000:1000 REPRO_PAYLOAD_DIR_ORDER=reverse
             ;;
         '')
             REPRO_TZ='' REPRO_LC_ALL='' REPRO_TMPDIR=''
             REPRO_UMASK='' REPRO_JUNK=''
             REPRO_HOME='' REPRO_CPU_AFFINITY=''
             REPRO_BUILD_PATH='' REPRO_DIR_ORDER='' REPRO_HOSTNAME=''
-            REPRO_UID_GID=''
+            REPRO_UID_GID='' REPRO_PAYLOAD_DIR_ORDER=''
             ;;
         *)
             package_fail "$arm arm perturbation is not modelled: ${3:-}"
@@ -2012,7 +2062,7 @@ run_arm() {
     esac
     export REPRO_TZ REPRO_LC_ALL REPRO_TMPDIR REPRO_UMASK REPRO_JUNK
     export REPRO_HOME REPRO_CPU_AFFINITY REPRO_BUILD_PATH REPRO_DIR_ORDER
-    export REPRO_HOSTNAME REPRO_UID_GID
+    export REPRO_HOSTNAME REPRO_UID_GID REPRO_PAYLOAD_DIR_ORDER
     local arm_captures_before
     echo "=== $arm arm ($BACKEND $TIER tier, engine $target) ==="
     # Arm-start capture baseline, before stand-up: the
@@ -2041,6 +2091,7 @@ run_arm() {
         REPRO_DIR_ORDER="$REPRO_DIR_ORDER" \
         REPRO_HOSTNAME="$REPRO_HOSTNAME" \
         REPRO_UID_GID="$REPRO_UID_GID" \
+        REPRO_PAYLOAD_DIR_ORDER="$REPRO_PAYLOAD_DIR_ORDER" \
         bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
@@ -2132,6 +2183,9 @@ run_arm() {
             if [ "$CAPTURE_UID_GID_BAD" -ne 0 ]; then
                 package_fail "$arm/$pkg: a build capture delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID"
             fi
+            if [ "$CAPTURE_PAYLOAD_DIR_ORDER_BAD" -ne 0 ]; then
+                package_fail "$arm/$pkg: a build capture recorded environment does not carry exactly the declared repro payload directory order $REPRO_PAYLOAD_DIR_ORDER"
+            fi
         else
             if [ "$CAPTURE_WRONG_TARGET" -ne 0 ]; then
                 package_fail "$arm/$pkg: a capture delegated to the wrong engine"
@@ -2141,6 +2195,9 @@ run_arm() {
             fi
             if [ "$CAPTURE_UID_GID_BAD" -ne 0 ]; then
                 package_fail "$arm/$pkg: a build capture delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID"
+            fi
+            if [ "$CAPTURE_PAYLOAD_DIR_ORDER_BAD" -ne 0 ]; then
+                package_fail "$arm/$pkg: a build capture recorded environment does not carry exactly the declared repro payload directory order $REPRO_PAYLOAD_DIR_ORDER"
             fi
             # find_capture already judged the exit code
             # and recorded inputs of every capture that

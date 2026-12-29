@@ -268,7 +268,8 @@ second under a perturbed outer environment (timezone,
 locale, `TMPDIR`, umask, junk environment, `HOME`, CPU
 affinity pinned with `taskset` so the CPU count differs,
 worker build-root path, statedir/build symlink creation
-order, worker hostname, build uid/gid, later wall time),
+order, worker hostname, build uid/gid, payload
+directory order, later wall time),
 and requires
 a byte-identical
 artifact manifest
@@ -301,10 +302,14 @@ value, failing the package in that arm otherwise.
 The worker id is held
 stable across arms so the perturbed hostname leaves no
 stale registration (worker-entry verifies it with
-`uname -n`), and directory
-order is perturbed only as the
-worker statedir/build listing order, not payload
-directory order inside the build root.
+`uname -n`). Payload directory order inside the build
+root perturbs through the engine executor
+(`BUILDCRAB_PAYLOAD_DIR_ORDER=reverse` recreates
+payload entries in reverse readdir order before the
+first build step, refusing when nothing reorders);
+the driver verifies every build capture's recorded
+environment carries exactly the declared value,
+failing the package in that arm otherwise.
 
 CI runs the stack under docker compose on the GitHub runner,
 where the privileged worker container is genuinely privileged;

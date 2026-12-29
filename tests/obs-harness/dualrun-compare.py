@@ -4837,7 +4837,7 @@ def framed_meta(fmt, text):
 
     The extractor frames the primary metadata file (deb
     control, arch .PKGINFO) behind a header line carrying
-    its byte length, mode, and sha256. The segment is
+    its byte length, mode, uid/gid, and sha256. The segment is
     sliced out by length and digest-verified, so primary
     content cannot forge, swallow, or collide with the
     evidence lines after it, and an unframed or misframed
@@ -4845,9 +4845,12 @@ def framed_meta(fmt, text):
     either arm, or both.
     """
     header_re = {
-        "deb": r"Control-Meta: ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
-        "arch": r"pkginfo = ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
-        "apk": r"pkginfo = ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
+        "deb": r"Control-Meta: ([0-9]+) ([0-7]{4}) "
+               r"([0-9]+) ([0-9]+) ([0-9a-f]{64})",
+        "arch": r"pkginfo = ([0-9]+) ([0-7]{4}) "
+                r"([0-9]+) ([0-9]+) ([0-9a-f]{64})",
+        "apk": r"pkginfo = ([0-9]+) ([0-7]{4}) "
+               r"([0-9]+) ([0-9]+) ([0-9a-f]{64})",
     }[fmt]
     first, separator, rest = text.partition("\n")
     match = re.fullmatch(header_re, first)
@@ -4855,7 +4858,12 @@ def framed_meta(fmt, text):
         return "", [], [
             f"{fmt} meta identity framing header malformed: {first!r}"
         ]
-    length_text, _mode, digest = match.groups()
+    length_text, _mode, uid, gid, digest = match.groups()
+    if canonical_int(uid, 0, 2**32 - 1) is None \
+            or canonical_int(gid, 0, 2**32 - 1) is None:
+        return "", [], [
+            f"{fmt} meta identity framing owner malformed: {first!r}"
+        ]
     if canonical_int(length_text, 1, MAX_SIZE) is None:
         return "", [], [
             f"{fmt} meta identity framing length malformed: {first!r}"
@@ -4900,7 +4908,8 @@ def deb_evidence_problems(extra):
     Ar-Member lines (one per ar member, mode evidence)
     precede Control-File lines (one per control member
     but the framed control file itself, percent-encoded
-    name, mode, digest; `-` only for the root directory).
+    name, mode, uid/gid, digest; `-` only for the root
+    directory).
     Each group is sorted by encoded name as the extractor
     emits it; anything else is malformed evidence.
     """
@@ -4921,14 +4930,20 @@ def deb_evidence_problems(extra):
             ar_members.append(match.group(1))
             continue
         match = re.fullmatch(
-            r"Control-File: (\S+) ([0-7]{4}) ([0-9a-f]{64}|-)",
+            r"Control-File: (\S+) ([0-7]{4}) ([0-9]+) "
+            r"([0-9]+) ([0-9a-f]{64}|-)",
             line,
         )
         if match is None:
             problems.append(f"deb meta evidence line malformed: {line!r}")
             continue
         seen_control_file = True
-        name_token, _mode, digest = match.groups()
+        name_token, _mode, uid, gid, digest = match.groups()
+        if canonical_int(uid, 0, 2**32 - 1) is None \
+                or canonical_int(gid, 0, 2**32 - 1) is None:
+            problems.append(
+                f"deb meta Control-File owner malformed: {line!r}"
+            )
         decoded = canonical_encoded_token(name_token)
         if decoded is None or decoded == b"control":
             problems.append(
@@ -4968,25 +4983,41 @@ def deb_evidence_problems(extra):
 def arch_evidence_problems(extra):
     """Evidence-line problems for the arch extra block.
 
-    At most one install-script line (mode and digest) and
-    exactly one mtree and one buildinfo line (mode and
-    normalized-content digest; both members are required
-    makepkg output), sorted as the extractor emits them.
+    At most one install-script line (mode, uid/gid, and
+    digest) and exactly one mtree and one buildinfo line
+    (mode, uid/gid, and normalized-content digest; both
+    members are required makepkg output), sorted as the
+    extractor emits them.
     """
     problems = []
     install_scripts = 0
     metadata = []
     for line in extra:
-        if re.fullmatch(
-            r"install-script = [0-7]{4} [0-9a-f]{64}", line
-        ):
+        match = re.fullmatch(
+            r"install-script = [0-7]{4} ([0-9]+) ([0-9]+) "
+            r"[0-9a-f]{64}", line
+        )
+        if match is not None:
             install_scripts += 1
+            if canonical_int(match.group(1), 0, 2**32 - 1) is None \
+                    or canonical_int(
+                        match.group(2), 0, 2**32 - 1) is None:
+                problems.append(
+                    f"arch meta install-script owner malformed: "
+                    f"{line!r}")
             continue
         match = re.fullmatch(
-            r"(mtree|buildinfo) = [0-7]{4} [0-9a-f]{64}", line
+            r"(mtree|buildinfo) = [0-7]{4} ([0-9]+) ([0-9]+) "
+            r"[0-9a-f]{64}", line
         )
         if match is not None:
             metadata.append(match.group(1))
+            if canonical_int(match.group(2), 0, 2**32 - 1) is None \
+                    or canonical_int(
+                        match.group(3), 0, 2**32 - 1) is None:
+                problems.append(
+                    f"arch meta {match.group(1)} owner malformed: "
+                    f"{line!r}")
             continue
         problems.append(f"arch meta evidence line malformed: {line!r}")
     if install_scripts > 1:
@@ -5003,23 +5034,36 @@ def arch_evidence_problems(extra):
 def apk_evidence_problems(extra):
     """Evidence-line problems for the apk extra block.
 
-    Exactly one signature line (mode only; the ephemeral
-    key name and signature content are waived by name)
-    and one script line per install script (encoded
-    name, mode, digest), sorted as the extractor emits
-    them.
+    Exactly one signature line (mode and uid/gid only; the
+    ephemeral key name and signature content are waived by
+    name) and one script line per install script (encoded
+    name, mode, uid/gid, digest), sorted as the extractor
+    emits them.
     """
     problems = []
     signatures = 0
     scripts = []
     for line in extra:
-        if re.fullmatch(r"signature = [0-7]{4}", line):
+        match = re.fullmatch(
+            r"signature = [0-7]{4} ([0-9]+) ([0-9]+)", line)
+        if match is not None:
             signatures += 1
+            if canonical_int(match.group(1), 0, 2**32 - 1) is None \
+                    or canonical_int(
+                        match.group(2), 0, 2**32 - 1) is None:
+                problems.append(
+                    f"apk meta signature owner malformed: {line!r}")
             continue
         match = re.fullmatch(
-            r"script = (\S+) [0-7]{4} [0-9a-f]{64}", line
+            r"script = (\S+) [0-7]{4} ([0-9]+) ([0-9]+) "
+            r"[0-9a-f]{64}", line
         )
         if match is not None:
+            if canonical_int(match.group(2), 0, 2**32 - 1) is None \
+                    or canonical_int(
+                        match.group(3), 0, 2**32 - 1) is None:
+                problems.append(
+                    f"apk meta script owner malformed: {line!r}")
             decoded = canonical_encoded_token(match.group(1))
             if decoded not in (
                 b".pre-install",
@@ -5323,9 +5367,10 @@ def _meta_drop_key(fmt, line):
 def normalized_format_meta(fmt, text, stamp=None, own_names=None):
     """Meta text minus build-specific lines and stamp.
 
-    The deb/arch/apk framing header reduces to its mode: its
-    length and digest cover the primary segment including
-    the build-specific lines dropped here (deb
+    The deb/arch/apk framing header reduces to its mode and
+    uid/gid: its length and digest cover the primary
+    segment including the build-specific lines dropped
+    here (deb
     Installed-Size, arch/apk builddate/packager, apk
     datahash/Generated-by), so keeping
     them would diff exactly what the drop allows. The
@@ -5341,11 +5386,14 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
     if fmt in ("deb", "arch", "apk"):
         first, separator, rest = text.partition("\n")
         header_re = {
-            "deb": (r"Control-Meta: [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+            "deb": (r"Control-Meta: [0-9]+ ([0-7]{4} [0-9]+ [0-9]+) "
+                    r"[0-9a-f]{64}",
                     "Control-Meta: {}"),
-            "arch": (r"pkginfo = [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+            "arch": (r"pkginfo = [0-9]+ ([0-7]{4} [0-9]+ [0-9]+) "
+                     r"[0-9a-f]{64}",
                      "pkginfo = {}"),
-            "apk": (r"pkginfo = [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+            "apk": (r"pkginfo = [0-9]+ ([0-7]{4} [0-9]+ [0-9]+) "
+                    r"[0-9a-f]{64}",
                     "pkginfo = {}"),
         }[fmt]
         match = re.fullmatch(header_re[0], first)
@@ -7058,7 +7106,8 @@ def normalized_deb_meta_changelog(text, path, raw_name, stamp,
     matches = [
         match for match in (
             re.fullmatch(
-                r"Control-File: md5sums ([0-7]{4}) ([0-9a-f]{64})",
+                r"Control-File: md5sums "
+                r"([0-7]{4} [0-9]+ [0-9]+) ([0-9a-f]{64})",
                 line)
             for line in text.split("\n"))
         if match is not None
@@ -7087,7 +7136,8 @@ def normalized_deb_meta_changelog(text, path, raw_name, stamp,
     lines = []
     for line in text.split("\n"):
         match = re.fullmatch(
-            r"Control-File: md5sums ([0-7]{4}) ([0-9a-f]{64})",
+            r"Control-File: md5sums "
+            r"([0-7]{4} [0-9]+ [0-9]+) ([0-9a-f]{64})",
             line)
         if match is not None:
             line = f"Control-File: md5sums {match.group(1)} {digest}"

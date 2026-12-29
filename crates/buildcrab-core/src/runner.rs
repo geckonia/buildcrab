@@ -7394,4 +7394,250 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f final-id\n");
     }
+    #[test]
+    fn prepare_root_counts_existing_directories_on_reprepare() {
+        // A second prepare over a prepared root counts every
+        // planned directory as existing and creates none.
+        let temp = TempRoot::new("prep-existing");
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let planned = RootLayoutPlan::new(&root).unwrap().dirs.len();
+        assert!(planned > 0);
+        prepare_root(&root, &Metrics::new()).unwrap();
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.existing_dirs, planned);
+        assert_eq!(report.created_dirs, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_apply_open_refuses_non_notfound_metadata_error() {
+        // Only a missing account file counts as not existing; a
+        // metadata error of any other kind (here a regular file
+        // where the etc directory belongs) refuses as I/O.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("etc"), "x").unwrap();
+        let plan = AccountPlan {
+            file: "etc/passwd",
+            existing: String::new(),
+            addition: None,
+            original_mode: None,
+        };
+        assert!(matches!(
+            AccountApply::open(dir.path(), &plan),
+            Err(PrepError::Io { path, kind, .. })
+                if path == dir.path().join("etc/passwd")
+                    && kind == std::io::ErrorKind::NotADirectory
+        ));
+    }
+
+    #[test]
+    fn sensitive_tree_touches_strictly_under_and_above() {
+        // Touching a protected tree is strict containment in
+        // either direction: a child under it and an ancestor
+        // above it are both sensitive, a sibling is not.
+        let dir = tempfile::tempdir().unwrap();
+        let protected = vec![dir.path().join("tree")];
+        assert!(
+            resolved_sensitive_against(
+                &dir.path().join("tree/child"),
+                dir.path(),
+                &protected,
+                false,
+            )
+            .unwrap()
+        );
+        assert!(resolved_sensitive_against(dir.path(), dir.path(), &protected, false).unwrap());
+        assert!(
+            !resolved_sensitive_against(&dir.path().join("other"), dir.path(), &protected, false,)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_resolved_symlink_chain_hits_depth_bound() {
+        // A chain of dangling symlinks deeper than the walk
+        // depth bound records the resolution failure instead
+        // of following the chain to its absent target.
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..45 {
+            let target = if index == 44 {
+                "absent-target".to_owned()
+            } else {
+                format!("link{}", index + 1)
+            };
+            std::os::unix::fs::symlink(target, dir.path().join(format!("link{index}"))).unwrap();
+        }
+        let mut resolved = dir.path().to_path_buf();
+        let mut failure = None;
+        let mut budget = WALK_BUDGET;
+        walk_resolved(
+            &mut resolved,
+            Path::new("link0"),
+            &mut failure,
+            0,
+            &mut budget,
+        );
+        assert!(failure.is_some());
+        assert_eq!(resolved, dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_remove_waits_for_late_cidfile() {
+        // Cleanup waiting on the cidfile outlasts a runtime
+        // that writes it well after one drain grace, and
+        // removes by the id it eventually writes.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rm.log");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cidfile = dir.path().join("cidfile");
+        let writer = {
+            let cidfile = cidfile.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::fs::write(&cidfile, "late-id\n").unwrap();
+            })
+        };
+        let run = ContainerRun {
+            program: script.display().to_string(),
+            cidfile: cidfile.display().to_string(),
+            owned_cidfile: false,
+            fallback_name: None,
+        };
+        run.remove(true);
+        writer.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f late-id\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_remove_kills_rm_child_past_bounded_wait() {
+        // An rm child still running at the bounded-wait
+        // deadline is killed there, not waited out to its
+        // own completion.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("rm-done");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 3\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cidfile = dir.path().join("cidfile");
+        std::fs::write(&cidfile, "real-id").unwrap();
+        let run = ContainerRun {
+            program: script.display().to_string(),
+            cidfile: cidfile.display().to_string(),
+            owned_cidfile: false,
+            fallback_name: None,
+        };
+        let started = std::time::Instant::now();
+        run.remove(false);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(2900),
+            "rm child waited out past the bounded wait"
+        );
+        assert!(!marker.exists(), "rm child ran to completion");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_collects_late_pipe_output_within_grace() {
+        // Output a background process writes to the step pipes
+        // inside the drain grace is collected, not cut off at
+        // the step's own exit.
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "(sleep 0.15; echo late) & echo early".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("early"), "{outcome:?}");
+        assert!(outcome.output.contains("late"), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_drained_pipes_do_not_kill_background() {
+        // When both step pipes reach EOF the drain is done:
+        // a background process that detached from the pipes
+        // is left running, not killed with the process group.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("background-ran");
+        let script = format!(
+            "(sleep 0.8; touch {}) >/dev/null 2>&1 & echo hi",
+            marker.display()
+        );
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("hi"), "{outcome:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "background process was killed");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_refuses_root_under_regular_file_as_io() {
+        // A host root under a regular file fails metadata with
+        // NotADirectory; only a missing root is created, so
+        // the refusal carries that I/O kind, not a creation
+        // attempt's AlreadyExists.
+        let temp = TempRoot::new("root-under-file");
+        std::fs::write(temp.0.join("blocker"), "x").unwrap();
+        let host_root = temp.0.join("blocker/root");
+        let root = RootSpec::new(
+            host_root.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::Io { path, kind, .. })
+                if path == host_root && kind == std::io::ErrorKind::NotADirectory
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_filesystem_root_alone_is_sensitive() {
+        // A working directory symlink to the filesystem root
+        // resolves to the root while its named spelling does
+        // not; the resolved root alone is sensitive when the
+        // root is protected.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("root-link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        assert!(resolved_sensitive_against(Path::new("."), &link, &[], true).unwrap());
+        assert!(!resolved_sensitive_against(Path::new("."), &link, &[], false).unwrap());
+    }
 }

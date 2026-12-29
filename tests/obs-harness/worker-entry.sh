@@ -168,6 +168,8 @@ FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
 FIXTURE_ARCH="$(validate_worker_identity "$FIXTURE_BACKEND" \
     "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")" || exit 1
+require_fixture_host_arch worker-entry "$FIXTURE_ARCH" \
+    "$(uname -m)" || exit 1
 
 # WORKER_STATEDIR is supported only under /srv/obs/run:
 # that is the tree the ownership adjustment below
@@ -303,12 +305,13 @@ install_call_flatpak_builder_shim \
     /harness/call-flatpak-builder-shim.sh \
     /proc/self/mountinfo
 
-# An aarch64 fixture builds aarch64 on this worker:
-# bs_worker registers the aarch64 hostarch so the scheduler
-# dispatches the aarch64 repository here, and the build root
-# executes through the host qemu-aarch64 binfmt registration
-# (native on an aarch64 host). Without either, the root
-# binaries cannot execute, so refuse by name instead of
+# A qemu-emulation fixture builds its arch on this
+# worker: bs_worker registers the fixture hostarch so
+# the scheduler dispatches that repository here, and
+# the build root executes through the host
+# qemu-<arch> binfmt registration (native on a host of
+# the same arch). Without either, the root binaries
+# cannot execute, so refuse by name instead of
 # dispatching jobs that fail inside the root.
 # binfmt_registration_ok <registration-file>: enabled,
 # binfmt_misc itself enabled (the sibling status file:
@@ -333,18 +336,23 @@ binfmt_registration_ok() {
 }
 
 # The variant/arch pair already validated above; only
-# the aarch64 hostarch registration and its binfmt
-# prerequisite remain here.
+# the fixture hostarch registration and its binfmt
+# prerequisite remain here. i586 keeps the worker's
+# native-compat registration; x86_64 registers
+# explicitly so a foreign host dispatches it through
+# qemu-x86_64 instead of hanging undispatchable.
 worker_arch_args=()
-if [ "$FIXTURE_ARCH" = aarch64 ]; then
-    if [ "$(uname -m)" != aarch64 ] \
-        && ! binfmt_registration_ok \
-            /host-binfmt-misc/qemu-aarch64; then
-        echo "worker-entry: aarch64 fixture needs an aarch64 host or an enabled F-pinned qemu-aarch64 binfmt registration with binfmt_misc enabled" >&2
-        exit 1
-    fi
-    worker_arch_args=(--arch aarch64)
-fi
+case "$FIXTURE_ARCH" in
+    aarch64|ppc64le|s390x|riscv64|x86_64)
+        if [ "$(uname -m)" != "$FIXTURE_ARCH" ] \
+            && ! binfmt_registration_ok \
+                "/host-binfmt-misc/qemu-$FIXTURE_ARCH"; then
+            echo "worker-entry: $FIXTURE_ARCH fixture needs a $FIXTURE_ARCH host or an enabled F-pinned qemu-$FIXTURE_ARCH binfmt registration with binfmt_misc enabled" >&2
+            exit 1
+        fi
+        worker_arch_args=(--arch "$FIXTURE_ARCH")
+        ;;
+esac
 
 chown -R obsrun:obsrun /srv/obs/run/
 # The worker id is stable across repro arms: the hostname

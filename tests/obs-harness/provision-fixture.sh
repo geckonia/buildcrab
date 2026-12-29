@@ -70,6 +70,8 @@ export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 validate_tier_variant provision-fixture "$FIXTURE_BACKEND" \
     "$FIXTURE_TIER" "$FIXTURE_VARIANT" || exit 1
+require_fixture_host_arch provision-fixture "$ARCH" \
+    "$(uname -m)" || exit 1
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 REPO="standard"
 ENGINE="${ENGINE:-podman}"

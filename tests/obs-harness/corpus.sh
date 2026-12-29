@@ -829,17 +829,35 @@ variant_arch_allowed() {
 # bs_sched for the arch. The fixture backend starts its
 # own i586/x86_64 schedulers (backend-managed: waited
 # for, never started detached beside the backend while
-# it is still starting); aarch64 gets a detached
-# scheduler. Every other modelled arch has no start
+# it is still starting); the qemu-emulation arches get
+# a detached scheduler. Every other modelled arch has no start
 # mode and stand-up refuses it by name. This table is
 # the one decision; stand-up consumes it and test-shims
 # pins it over the modelled arches.
 scheduler_start_mode() {
     case "$1" in
         x86_64|i586) echo backend-managed ;;
-        aarch64) echo detached ;;
+        aarch64|ppc64le|s390x|riscv64) echo detached ;;
         *) return 1 ;;
     esac
+}
+
+# require_fixture_host_arch <caller> <fixture-arch>
+# <host-arch>: i586 is native compat on x86_64 only.
+# It has no qemu-emulation shape in the harness (no
+# binfmt overlay, worker hostarch registration, or
+# detached scheduler), so a foreign host refuses by
+# name instead of standing up a leg that cannot
+# dispatch. The emulation arches are judged by the
+# overlay/worker binfmt guard; other modelled arches
+# have no scheduler start mode and refuse there.
+require_fixture_host_arch() {
+    local caller="$1" fixture_arch="$2" host_arch="$3"
+    if [ "$fixture_arch" = i586 ] \
+        && [ "$host_arch" != x86_64 ]; then
+        echo "$caller: i586 fixture requires an x86_64 host (host is $host_arch); refusing" >&2
+        return 1
+    fi
 }
 
 # validate_fixture_identity <backend> <variant> [arch]:

@@ -114,38 +114,49 @@ pub(crate) fn unclaimed_shape_on_claimed_tuple(
     ))
 }
 
-/// Whether installing a `target` root on a `host` engine
-/// needs rpm's `--ignorearch`: the modelled qemu-user
-/// emulation pairs from x86_64 (aarch64, ppc64le, s390x,
-/// riscv64), as stock init_buildsystem passes it for a
-/// foreign-arch root under binfmt. i586/i686 targets are
-/// native compat on x86_64 and keep RPM's architecture
-/// check, as do native installs generally: Rust target
-/// names and RPM arches differ even natively (i586/i686
-/// vs x86, ppc64le vs powerpc64). Modelling a pair is not
-/// claiming it: only the claimed entries in the README
-/// status line build; cross targets are not claimed
-/// (#157).
-pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
-    matches!(
-        (host, target),
-        ("x86_64", "aarch64" | "ppc64le" | "s390x" | "riscv64")
-    )
+/// The arches between which qemu-user binfmt emulation
+/// is modelled: any distinct pair builds foreign-arch
+/// roots through the host binfmt registration (slow, but
+/// riscv64/s390x/ppc64le have no native fleet at scale).
+/// Modelling a pair is not claiming it: only the claimed
+/// entries in the README status line build, and each
+/// cross target claims only on its own clean dual-run
+/// leg (issue #157).
+const QEMU_EMULATION_ARCHES: &[&str] = &["x86_64", "aarch64", "ppc64le", "s390x", "riscv64"];
+
+/// Engine host arch in RPM spelling: Rust target names
+/// and RPM arches differ even natively (a little-endian
+/// powerpc64 engine is the ppc64le host; a big-endian
+/// one stays unmodelled and refuses cross pairs).
+fn rpm_host_arch(host: &str) -> &str {
+    match host {
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        other => other,
+    }
 }
 
-/// The modelled qemu-user cross pairs from an x86_64 host,
-/// plus the i586/i686 native-compat targets. A pair
+/// Whether installing a `target` root on a `host` engine
+/// needs rpm's `--ignorearch`: a modelled qemu-user
+/// emulation pair, as stock init_buildsystem passes it
+/// for a foreign-arch root under binfmt. i586/i686
+/// targets are native compat on x86_64 and keep RPM's
+/// architecture check, as do native installs generally.
+pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
+    let host = rpm_host_arch(host);
+    host != target
+        && QEMU_EMULATION_ARCHES.contains(&host)
+        && QEMU_EMULATION_ARCHES.contains(&target)
+}
+
+/// The modelled qemu-user cross pairs, plus the
+/// i586/i686 native-compat targets from x86_64. A pair
 /// outside this set is not modelled and a cross request
 /// naming it refuses instead of building native silently.
 pub(crate) fn modelled_cross_target(host: &str, target: &str) -> bool {
+    let host = rpm_host_arch(host);
     host == target
-        || matches!(
-            (host, target),
-            (
-                "x86_64",
-                "aarch64" | "ppc64le" | "s390x" | "riscv64" | "i586" | "i686"
-            )
-        )
+        || ignorearch_needed(host, target)
+        || matches!((host, target), ("x86_64", "i586" | "i686"))
 }
 
 /// Install steps for a resolved rpm closure staged under

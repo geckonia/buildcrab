@@ -86,6 +86,8 @@ export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 # through the shared corpus.sh decision.
 validate_tier_variant stand-up "$FIXTURE_BACKEND" \
     "$FIXTURE_TIER" "$FIXTURE_VARIANT" || exit 1
+require_fixture_host_arch stand-up "$ARCH" "$(uname -m)" \
+    || exit 1
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
@@ -127,9 +129,14 @@ WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"
 
 worker_binfmt_overlay() {
     # $1 = fixture arch, $2 = host arch; prints the overlay
-    # path only for the emulated leg (aarch64 fixture on a
-    # non-aarch64 host), nothing for native legs.
-    if [ "$1" = aarch64 ] && [ "$2" != aarch64 ]; then
+    # path only for an emulated leg (a qemu-emulation
+    # fixture arch on a foreign host), nothing for native
+    # legs.
+    case "$1" in
+        aarch64|ppc64le|s390x|riscv64|x86_64) ;;
+        *) return 0 ;;
+    esac
+    if [ "$1" != "$2" ]; then
         echo "$HARNESS_DIR/docker-compose.worker-binfmt.yml"
     fi
 }

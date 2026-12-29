@@ -173,6 +173,8 @@ PROJECT="$(fixture_project "$BACKEND" "$FIXTURE_VARIANT")"
 # corpus.sh decision.
 validate_tier_variant run-harness "$BACKEND" "$TIER" \
     "$FIXTURE_VARIANT" || exit 1
+require_fixture_host_arch run-harness "$ARCH" "$(uname -m)" \
+    || exit 1
 # The resolved identity propagates to stand-up, provision,
 # and the comparator, which validate the same triple
 # instead of re-defaulting variant or arch on their own.

@@ -68,8 +68,11 @@
 //! modification time before flatpak-builder 1.5, the
 //! fixed epoch 1321009871 since), jobs pin to one when
 //! the request declares none, and the builder and bundle
-//! steps carry the canonical build environment. A
-//! manifest `build-options` env entry naming a canonical
+//! steps carry the canonical build environment, as do
+//! the rpm-closure install steps in the OBS closure
+//! shape, so closure install scriptlets see the declared
+//! epoch instead of ambient values. A manifest
+//! `build-options` env entry naming a canonical
 //! profile key with a non-profile value refuses naming
 //! the key, at top level and per module, in the flat
 //! mapping and in the `arch` entry for the request arch,
@@ -2729,7 +2732,7 @@ fn rpm_closure_install_plan(
     request: &BuildRequest,
 ) -> Result<RuntimeInstall, BackendError> {
     validate_closure_pair(manifest, request)?;
-    let mut steps = super::rpm_closure_install_steps(request)?;
+    let mut steps = super::rpm_closure_install_steps(request, request.source_date_epoch())?;
     // Clean pre-held refs and extra-installation config
     // before unpacking: tar merges over a stale runtime
     // tree, and a user/extra installation could shadow the

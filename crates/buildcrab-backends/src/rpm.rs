@@ -682,7 +682,7 @@ impl RpmBackend {
 
         // Install: rpm into the root, the shared cumulated
         // closure shape (see rpm_closure_install_steps).
-        let install_steps = super::rpm_closure_install_steps(request)?;
+        let install_steps = super::rpm_closure_install_steps(request, request.source_date_epoch())?;
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
 

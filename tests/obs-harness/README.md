@@ -71,13 +71,21 @@ same `SOURCE_DATE_EPOCH`. The real tier is local
 like the full tier; CI never runs it.
 
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
-dimension: `tumbleweed`, `leap`, `factory-aarch64`,
-`factory-i586`, `factory-ppc64le`, `factory-s390x`, and
-`factory-riscv64` select the OBS project, download
-repository, project config, and fixture arch as one
-identity; the corpus packages and assertions are the
-same. The factory-i586 leg (the baselibs leg) builds
-i586 against
+dimension: `tumbleweed`, `leap`, `leap-aarch64`,
+`factory-aarch64`, `factory-i586`, `factory-ppc64le`,
+`factory-s390x`, and `factory-riscv64` select the OBS
+project, download repository, project config, and
+fixture arch as one identity; the corpus packages and
+assertions are the same. The `leap` leg builds x86_64
+and the `leap-aarch64` leg builds aarch64 against the
+Leap 16.0 aarch64 repository with the same project
+config, in its own project. The deb corpus dual-runs on `tumbleweed`
+(Debian trixie main), `debian12` (Debian bookworm
+main), and `debian-unstable` (Debian sid main) the
+same way, each in its own project with its release deb project
+config; the debian12 and debian-unstable legs default
+to aarch64 and allow x86_64. The factory-i586 leg
+(the baselibs leg) builds i586 against
 the ports/i586 repository and paths to an auxiliary
 x86_64 Tumbleweed project
 (`buildcrab:stage2-rpm-i586-kernel`): the maintained
@@ -130,8 +138,11 @@ full adds extra),
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-<variant>` for the other rpm
-variants (leap, aarch64, i586, ppc64le, s390x, riscv64),
-`buildcrab:stage2-kiwi-aarch64` for the kiwi aarch64 leg,
+variants (leap, leap-aarch64, aarch64, i586, ppc64le,
+s390x, riscv64), `buildcrab:stage2-deb-debian12` and
+`buildcrab:stage2-deb-debian-unstable` for the deb
+release legs, `buildcrab:stage2-kiwi-aarch64` for the
+kiwi aarch64 leg,
 `buildcrab:stage2-preinstallimage-aarch64` for the
 preinstallimage aarch64 leg, `buildcrab:stage2-<backend>`
 for the rest)
@@ -143,10 +154,12 @@ public key are named waived differences the comparator
 shape-checks.
 
 Repository shapes, as provisioned by
-`provision-fixture.sh`: deb is one project
-(`buildcrab:stage2-deb`) whose repository carries a
-download-on-demand element (repotype deb against Debian
-trixie main); arch is two projects -- the main
+`provision-fixture.sh`: deb is one project per leg
+(`buildcrab:stage2-deb`, `buildcrab:stage2-deb-debian12`,
+`buildcrab:stage2-deb-debian-unstable`) whose repository
+carries a download-on-demand element (repotype deb
+against the leg's Debian release main: trixie,
+bookworm, sid); arch is two projects -- the main
 `buildcrab:stage2-arch` repository carries the Arch core
 download element and paths to the auxiliary
 `buildcrab:stage2-arch-extra` project, whose repository

@@ -60,10 +60,15 @@ for b in docker productcompose; do
     printf "%s\n" "${full[@]}" | grep -qx "$pkg"
   done
 done
-# Rpm variant identities validate: leap, the qemu cross
-# legs, and the i586 baselibs leg.
-for v in leap factory-aarch64 factory-i586 factory-ppc64le factory-s390x factory-riscv64; do
+# Rpm variant identities validate: leap, leap-aarch64,
+# the qemu cross legs, and the i586 baselibs leg. The
+# deb release legs validate the same way.
+for v in leap leap-aarch64 factory-aarch64 factory-i586 factory-ppc64le factory-s390x factory-riscv64; do
   validate_fixture_identity rpm "$v" >/dev/null
+done
+for v in debian12 debian-unstable; do
+  validate_fixture_identity deb "$v" >/dev/null
+  validate_fixture_identity deb "$v" x86_64 >/dev/null
 done
 # Preinstallimage has no failing package: identity,
 # smoke, full, and real tiers validate (full strictly

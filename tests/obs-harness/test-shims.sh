@@ -1675,7 +1675,11 @@ for rpm_case in \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-global.conf" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-undefine.conf" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-paren.conf" \
-    "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf"; do
+    "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf" \
+    "FIXTURE_VARIANT=leap-aarch64 DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
+    "FIXTURE_VARIANT=leap-aarch64 DOD_URL=https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/" \
+    "FIXTURE_VARIANT=leap-aarch64 FIXTURE_CONF=$tmp/tw.conf" \
+    "FIXTURE_VARIANT=leap-aarch64 FIXTURE_ARCH=x86_64"; do
     # shellcheck disable=SC2086 # rpm_case is env assignments
     if env -u HARNESS_DEADLINE_EPOCH \
         GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
@@ -1711,10 +1715,11 @@ for pre_case in \
         || fail_test "preinstallimage identity refusal unnamed ($pre_case): $(cat "$tmp/pre-identity.out")"
 done
 # Non-rpm provisioning identity is the repository
-# segment: deb pins the trixie release segment
-# (bookworm and trixie-backports are other
-# identities), and flatpak pins the tumbleweed
-# segment (the Leap repository carries none).
+# segment: deb pins the variant's release segment
+# (bookworm on the trixie leg and trixie-backports
+# are other identities), and flatpak pins the
+# tumbleweed segment (the Leap repository carries
+# none).
 for nonrpm_case in \
     "deb DOD_URL=https://deb.debian.org/debian/bookworm/main" \
     "deb DOD_URL=https://deb.debian.org/debian/trixie-backports/main" \
@@ -1732,11 +1737,47 @@ for nonrpm_case in \
         "$tmp/nonrpm-identity.out" \
         || fail_test "non-rpm identity refusal unnamed ($nonrpm_case): $(cat "$tmp/nonrpm-identity.out")"
 done
+# The deb release legs pin their own segment exactly:
+# another release, a backports suffix, an alias suite,
+# and a path naming two releases each refuse on every
+# leg, never provision one release under another
+# leg's project.
+for deb_variant_case in \
+    "debian12 https://deb.debian.org/debian/trixie/main" \
+    "debian12 https://deb.debian.org/debian/sid/main" \
+    "debian12 https://deb.debian.org/debian/bookworm-backports/main" \
+    "debian12 https://deb.debian.org/debian/trixie/bookworm/main" \
+    "debian-unstable https://deb.debian.org/debian/bookworm/main" \
+    "debian-unstable https://deb.debian.org/debian/trixie/main" \
+    "debian-unstable https://deb.debian.org/debian/unstable/main" \
+    "debian-unstable https://deb.debian.org/debian/sid-backports/main" \
+    "debian-unstable https://deb.debian.org/debian/bookworm/sid/main" \
+    "tumbleweed https://deb.debian.org/debian/sid/main" \
+    "tumbleweed https://deb.debian.org/debian/bookworm/trixie/main" \
+    "debian12 https://deb.debian.org/debian/buster/main" \
+    "debian12 https://deb.debian.org/debian/bookworm/bookworm-backports/main" \
+    "debian12 https://deb.debian.org/debian/bookworm/contrib" \
+    "debian-unstable https://deb.debian.org/debian/sid/sid-updates/main" \
+    "debian-unstable https://deb.debian.org/debian/sid/non-free-firmware"; do
+    read -r deb_variant dod_url_case <<<"$deb_variant_case"
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb FIXTURE_VARIANT="$deb_variant" \
+        DOD_URL="$dod_url_case" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/deb-variant-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted deb variant case $deb_variant_case"
+    fi
+    grep -q "does not name the deb fixture repository" \
+        "$tmp/deb-variant-identity.out" \
+        || fail_test "deb variant identity refusal unnamed ($deb_variant_case): $(cat "$tmp/deb-variant-identity.out")"
+done
 # Deb provisioning identity: a config override without
 # the Debian tuple refuses before any provisioning.
-# (Foreign arch is not a case: deb is arch-orthogonal
-# over the modelled arches, corpus.sh; a foreign
-# DOD_URL is the non-rpm identity loop above.)
+# (Foreign arch is not a case on the default leg: deb
+# tumbleweed is arch-orthogonal over the modelled
+# arches, corpus.sh; a foreign DOD_URL is the non-rpm
+# identity loop above.)
 if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
     FIXTURE_BACKEND=deb \
     FIXTURE_CONF="$HARNESS_DIR/corpus/arch.conf" \
@@ -1818,6 +1859,29 @@ for deb_case in deb-second deb-undefine deb-global \
     fi
     grep -q "Debian 13 dsc tuple" "$tmp/deb-tuple.out" \
         || fail_test "deb tuple refusal unnamed ($deb_case): $(cat "$tmp/deb-tuple.out")"
+done
+# The config tuple is the variant's release: another
+# leg's config copy refuses on each release leg, never
+# provisions one release's macros under another leg.
+for deb_leg_case in \
+    "debian12 $HARNESS_DIR/corpus/deb.conf 12" \
+    "debian12 $HARNESS_DIR/corpus/deb-unstable.conf 12" \
+    "debian-unstable $HARNESS_DIR/corpus/deb.conf 14" \
+    "debian-unstable $HARNESS_DIR/corpus/deb12.conf 14" \
+    "tumbleweed $HARNESS_DIR/corpus/deb12.conf 13"; do
+    read -r deb_leg deb_leg_conf deb_leg_release \
+        <<<"$deb_leg_case"
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb FIXTURE_VARIANT="$deb_leg" \
+        FIXTURE_CONF="$deb_leg_conf" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/deb-leg.out" 2>&1; then
+        fail_test "provision-fixture accepted deb leg case $deb_leg_case"
+    fi
+    grep -q "Debian $deb_leg_release dsc tuple" \
+        "$tmp/deb-leg.out" \
+        || fail_test "deb leg refusal unnamed ($deb_leg_case): $(cat "$tmp/deb-leg.out")"
 done
 # Flatpak provisioning identity: a foreign arch, a
 # DOD_URL naming another repository, and a config
@@ -3259,6 +3323,50 @@ aarch64_config="$(provision_body "$tmp/prov-aarch64" /source/buildcrab:stage2-rp
     || fail_test "factory-aarch64 provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$aarch64_config" \
     || fail_test "factory-aarch64 _config is not the Tumbleweed config"
+# Leap aarch64 and the deb release legs provisioned
+# stubbed end to end: own project, the variant
+# repository as the download element, aarch64, and the
+# variant config body -- leap-aarch64 the carried Leap
+# config plus local additions, each deb leg its own
+# release config copy.
+for stub_case in \
+    "rpm leap-aarch64 buildcrab:stage2-rpm-leap-aarch64 distribution/leap/16.0/repo/oss/aarch64/" \
+    "deb debian12 buildcrab:stage2-deb-debian12 deb.debian.org/debian/bookworm/main" \
+    "deb debian-unstable buildcrab:stage2-deb-debian-unstable deb.debian.org/debian/sid/main"; do
+    read -r stub_backend stub_variant stub_project stub_url \
+        <<<"$stub_case"
+    stub_result="<resultlist><result project='$stub_project' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+    set +e
+    run_provision_stub_raw smoke "$stub_result" \
+        "$tmp/prov-$stub_variant" "$HARNESS_DIR" \
+        "$tmp/tumbleweed.conf" aarch64 \
+        "$stub_backend" "$stub_variant"
+    stub_code=$?
+    set -e
+    [ "$stub_code" -eq 0 ] \
+        || fail_test "stubbed $stub_variant provision failed: $(cat "$tmp/prov-$stub_variant.out")"
+    stub_meta="$(provision_body "$tmp/prov-$stub_variant" "/source/$stub_project/_meta")" \
+        || fail_test "$stub_variant provision sent no project _meta"
+    grep -q "<project name=\"$stub_project\">" "$stub_meta" \
+        || fail_test "$stub_variant _meta names the wrong project: $(cat "$stub_meta")"
+    grep -q "$stub_url" "$stub_meta" \
+        || fail_test "$stub_variant _meta carries the wrong DOD URL: $(cat "$stub_meta")"
+    grep -q '<arch>aarch64</arch>' "$stub_meta" \
+        || fail_test "$stub_variant _meta carries the wrong arch: $(cat "$stub_meta")"
+    stub_config="$(provision_body "$tmp/prov-$stub_variant" "/source/$stub_project/_config")" \
+        || fail_test "$stub_variant provision sent no _config"
+    if [ "$stub_backend" = rpm ]; then
+        cmp "$tmp/leap-config-want" "$stub_config" \
+            || fail_test "$stub_variant _config is not carried config plus local additions"
+    elif [ "$stub_variant" = debian12 ]; then
+        cmp "$HARNESS_DIR/corpus/deb12.conf" "$stub_config" \
+            || fail_test "$stub_variant _config is not deb12.conf"
+    else
+        cmp "$HARNESS_DIR/corpus/deb-unstable.conf" \
+            "$stub_config" \
+            || fail_test "$stub_variant _config is not deb-unstable.conf"
+    fi
+done
 # Kiwi factory-aarch64 provisioned stubbed: own main
 # and auxiliary projects, the auxiliary download
 # element carrying the aarch64 ports repository, the
@@ -7031,8 +7139,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # every rpm variant: the .yaml spelling is an OBS
     # module-definition package and never dispatches, and
     # the leap list omitting it would build unshaped.
-    for variant in tumbleweed leap factory-aarch64 factory-i586 \
-            factory-ppc64le factory-s390x factory-riscv64; do
+    for variant in tumbleweed leap leap-aarch64 factory-aarch64 \
+            factory-i586 factory-ppc64le factory-s390x \
+            factory-riscv64; do
         export FIXTURE_VARIANT="$variant"
         FILES=()
         package_files rpm buildcrab-modulemd || exit 1
@@ -7131,6 +7240,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # backend without a variant row refuses it.
     [ "$(fixture_variant_status rpm tumbleweed)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
+    [ "$(fixture_variant_status rpm leap-aarch64)" = ok ] || exit 1
+    [ "$(fixture_variant_status deb leap-aarch64)" = unknown ] || exit 1
+    [ "$(fixture_variant_status deb debian12)" = ok ] || exit 1
+    [ "$(fixture_variant_status deb debian-unstable)" = ok ] || exit 1
+    [ "$(fixture_variant_status rpm debian12)" = unknown ] || exit 1
+    [ "$(fixture_variant_status rpm debian-unstable)" = unknown ] || exit 1
     [ "$(fixture_variant_status rpm factory-aarch64)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm factory-i586)" = ok ] || exit 1
     for variant in factory-ppc64le factory-s390x factory-riscv64; do
@@ -7142,6 +7257,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(fixture_variant_status rpm bogus)" = unknown ] || exit 1
     [ "$(fixture_project rpm tumbleweed)" = "buildcrab:stage2" ] || exit 1
     [ "$(fixture_project rpm leap)" = "buildcrab:stage2-rpm-leap" ] || exit 1
+    [ "$(fixture_project rpm leap-aarch64)" = "buildcrab:stage2-rpm-leap-aarch64" ] || exit 1
+    [ "$(fixture_project deb debian12)" = "buildcrab:stage2-deb-debian12" ] || exit 1
+    [ "$(fixture_project deb debian-unstable)" = "buildcrab:stage2-deb-debian-unstable" ] || exit 1
+    [ "$(fixture_aux_project rpm leap-aarch64)" = "" ] || exit 1
+    [ "$(fixture_aux_project deb debian12)" = "" ] || exit 1
+    [ "$(fixture_aux_project deb debian-unstable)" = "" ] || exit 1
     [ "$(fixture_project rpm factory-aarch64)" = "buildcrab:stage2-rpm-aarch64" ] || exit 1
     [ "$(fixture_project rpm factory-i586)" = "buildcrab:stage2-rpm-i586" ] || exit 1
     [ "$(fixture_project rpm factory-ppc64le)" = "buildcrab:stage2-rpm-ppc64le" ] || exit 1
@@ -7182,6 +7303,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! validate_fixture_identity kiwi factory-aarch64 x86_64 2>/dev/null || exit 1
     [ "$(variant_arch tumbleweed)" = x86_64 ] || exit 1
     [ "$(variant_arch leap)" = x86_64 ] || exit 1
+    [ "$(variant_arch leap-aarch64)" = aarch64 ] || exit 1
+    [ "$(variant_arch debian12)" = aarch64 ] || exit 1
+    [ "$(variant_arch debian-unstable)" = aarch64 ] || exit 1
     [ "$(variant_arch factory-aarch64)" = aarch64 ] || exit 1
     [ "$(variant_arch factory-i586)" = i586 ] || exit 1
     [ "$(variant_arch factory-ppc64le)" = ppc64le ] || exit 1
@@ -7194,6 +7318,16 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     # and a variant/arch mismatch all refuse.
     [ "$(validate_fixture_identity rpm leap '')" = x86_64 ] \
         || exit 1
+    [ "$(validate_fixture_identity rpm leap-aarch64 '')" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity deb debian12 '')" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity deb debian12 x86_64)" \
+        = x86_64 ] || exit 1
+    [ "$(validate_fixture_identity deb debian-unstable '')" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity deb debian-unstable x86_64)" \
+        = x86_64 ] || exit 1
     [ "$(validate_fixture_identity rpm factory-aarch64 '')" \
         = aarch64 ] || exit 1
     [ "$(validate_fixture_identity rpm factory-i586 '')" \
@@ -7231,6 +7365,16 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         = aarch64 ] || exit 1
     ! validate_fixture_identity rpm leap aarch64 \
         2>/dev/null || exit 1
+    ! validate_fixture_identity rpm leap-aarch64 x86_64 \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity deb debian12 ppc64le \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity deb debian-unstable ppc64le \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm debian12 aarch64 \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity deb leap-aarch64 aarch64 \
+        2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-aarch64 x86_64 \
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-i586 x86_64 \
@@ -7248,6 +7392,15 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         || exit 1
     [ "$(variant_dod_url leap)" = \
         "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url leap-aarch64)" = \
+        "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/aarch64/" ] \
+        || exit 1
+    [ "$(variant_dod_url debian12)" = \
+        "https://deb.debian.org/debian/bookworm/main" ] \
+        || exit 1
+    [ "$(variant_dod_url debian-unstable)" = \
+        "https://deb.debian.org/debian/sid/main" ] \
         || exit 1
     [ "$(variant_dod_url factory-aarch64)" = \
         "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" ] \
@@ -7310,6 +7463,14 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     done
     variant_arch_allowed leap x86_64 || exit 1
     ! variant_arch_allowed leap aarch64 || exit 1
+    variant_arch_allowed leap-aarch64 aarch64 || exit 1
+    ! variant_arch_allowed leap-aarch64 x86_64 || exit 1
+    variant_arch_allowed debian12 aarch64 || exit 1
+    variant_arch_allowed debian12 x86_64 || exit 1
+    ! variant_arch_allowed debian12 ppc64le || exit 1
+    variant_arch_allowed debian-unstable aarch64 || exit 1
+    variant_arch_allowed debian-unstable x86_64 || exit 1
+    ! variant_arch_allowed debian-unstable ppc64le || exit 1
     variant_arch_allowed factory-aarch64 aarch64 || exit 1
     ! variant_arch_allowed factory-aarch64 x86_64 || exit 1
     variant_arch_allowed factory-i586 i586 || exit 1
@@ -7400,13 +7561,28 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         factory-aarch64 || exit 1
     ! validate_tier_variant test rpm real factory-i586 \
         2>/dev/null || exit 1
+    # The Leap aarch64 and deb release legs carry no
+    # real-tier pins: the real tier refuses by name on
+    # each, the synthetic tiers run.
+    ! validate_tier_variant test rpm real leap-aarch64 \
+        2>/dev/null || exit 1
+    ! validate_tier_variant test deb real debian12 \
+        2>/dev/null || exit 1
+    ! validate_tier_variant test deb real debian-unstable \
+        2>/dev/null || exit 1
+    validate_tier_variant test rpm smoke leap-aarch64 \
+        || exit 1
+    validate_tier_variant test deb smoke debian12 || exit 1
+    validate_tier_variant test deb full debian-unstable \
+        || exit 1
     # Exhaustive over the modelled pairs: the real tier
     # accepts exactly where every real package carries
     # pins for the variant, and the synthetic tiers
     # accept every modelled variant.
     for backend in rpm deb arch flatpak apk kiwi \
             preinstallimage; do
-        for variant in tumbleweed leap factory-aarch64 \
+        for variant in tumbleweed leap leap-aarch64 \
+                debian12 debian-unstable factory-aarch64 \
                 factory-i586 factory-ppc64le factory-s390x \
                 factory-riscv64; do
             [ "$(fixture_variant_status "$backend" \

@@ -8033,6 +8033,24 @@ try:
             "deb", _variant, "")[0] is None
     assert compare_mod.resolve_fixture_arch(
         "deb", "tumbleweed", "") == ("x86_64", None)
+    # The Leap aarch64 leg is rpm-only and aarch64-fixed;
+    # the deb release legs default to aarch64, allow
+    # x86_64, and refuse every other arch and backend.
+    assert compare_mod.resolve_fixture_arch(
+        "rpm", "leap-aarch64", "") == ("aarch64", None)
+    assert compare_mod.resolve_fixture_arch(
+        "rpm", "leap-aarch64", "x86_64")[0] is None
+    assert compare_mod.resolve_fixture_arch(
+        "deb", "leap-aarch64", "")[0] is None
+    for _variant in ("debian12", "debian-unstable"):
+        assert compare_mod.resolve_fixture_arch(
+            "deb", _variant, "") == ("aarch64", None)
+        assert compare_mod.resolve_fixture_arch(
+            "deb", _variant, "x86_64") == ("x86_64", None)
+        assert compare_mod.resolve_fixture_arch(
+            "deb", _variant, "ppc64le")[0] is None
+        assert compare_mod.resolve_fixture_arch(
+            "rpm", _variant, "")[0] is None
     assert compare_mod.resolve_fixture_arch(
         "deb", "banana", "")[0] is None
     assert compare_mod.resolve_fixture_arch(
@@ -8641,6 +8659,27 @@ def normalize(text, containing="foo_1.0_amd64.changes"):
     return compare_mod.normalized_deb_bookkeeping(
         text, "foo", containing)
 digest64 = "a" * 64
+# Canonical locale Environment lines in a .buildinfo are
+# profile state: present or absent compares clean, any
+# other locale value is evidence.
+buildinfo_env = (
+    "Format: 1.0\nEnvironment:\n"
+    ' DEB_BUILD_OPTIONS="parallel=1"\n')
+assert normalize(
+    buildinfo_env
+    + ' LANG="C.UTF-8"\n LC_ALL="C.UTF-8"\n TZ="UTC"\n',
+    "foo_1.0_amd64.buildinfo") == normalize(
+        buildinfo_env, "foo_1.0_amd64.buildinfo")
+assert ' TZ="Europe/London"' in normalize(
+    buildinfo_env + ' TZ="Europe/London"\n',
+    "foo_1.0_amd64.buildinfo")
+assert ' LANG="en_US.UTF-8"' in normalize(
+    buildinfo_env + ' LANG="en_US.UTF-8"\n',
+    "foo_1.0_amd64.buildinfo")
+assert normalize(
+    buildinfo_env + ' LANG="C.UTF-8"\n LANG="C.UTF-8"\n',
+    "foo_1.0_amd64.buildinfo") != normalize(
+        buildinfo_env, "foo_1.0_amd64.buildinfo")
 changes_rebuild = normalize(
     "Format: 1.8\nChanges:\n  * Rebuild foo.dsc\n"
     f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.xz\n"

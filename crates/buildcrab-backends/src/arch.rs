@@ -10052,6 +10052,7 @@ impl RecipeBackend for ArchBackend {
                 "build log text beyond canonical stage markers",
                 "makepkg.conf PACKAGER worker hostname",
                 "arch builddate and packager meta fields",
+                ".BUILDINFO pkgbuild_sha256sum, staged PKGBUILD pkgrel stamp; recipe identity pinned by srcmd5",
                 "payload mtimes",
             ],
         };

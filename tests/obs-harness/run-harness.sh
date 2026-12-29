@@ -1420,8 +1420,8 @@ snapshot_package() {
             *.apk) fmt=apk ;;
             *) fmt="" ;;
         esac
-        mkdir -p "$dir/files/$(dirname "$name")" \
-            ${fmt:+"$dir/$fmt/$(dirname "$name")"} \
+        mkdir -p "$dir/files/$(dirname -- "$name")" \
+            ${fmt:+"$dir/$fmt/$(dirname -- "$name")"} \
             || { echo "$arm/$pkg: cannot create snapshot dirs for $name" >&2; continue; }
         # A listed binary that does not download, or an rpm
         # query that fails on it, is missing evidence for this

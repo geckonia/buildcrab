@@ -475,10 +475,11 @@ stay executor-owned.
   declared one refuses instead of picking a winner, a
   `source_date_epoch` flag with no declared epoch
   refuses, an explicit zero flag pin stays the stock
-  stamp alone with no profile armed, and a numeric,
-  `scm`, or `source_date_epoch` flag on a
-  mount-populated type passes judged and unstamped as
-  stock does. Bounds not pinned: the archive bytes stay
+  stamp alone with no profile armed, and a numeric or
+  `scm` flag on a mount-populated type passes judged
+  and unstamped as stock does, as does a
+  `source_date_epoch` flag naming the declared epoch
+  there. Bounds not pinned: the archive bytes stay
   kiwi-ng's own, so a kiwi-internal timestamp or
   ordering the environment and umask do not reach
   varies until that shape is modelled. An explicit

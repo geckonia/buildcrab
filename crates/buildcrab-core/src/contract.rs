@@ -8315,4 +8315,69 @@ mod tests {
         assert_eq!(info.engine_version(), "1.0");
         assert_eq!(info.backends().len(), 1);
     }
+
+    #[test]
+    fn mutants_contract_shard8_pins() {
+        // render_buildenv renders every set stamp in stock
+        // order, shell-quoting string values; unset stamps
+        // render nothing, and an explicit incarnation 0 is
+        // recorded rather than dropped.
+        let metadata = BuildMetadata::default()
+            .with_incarnation(0)
+            .with_disturl("https://example.org/dist")
+            .unwrap()
+            .with_buildtime(1_700_000_000);
+        assert_eq!(
+            render_buildenv(&metadata, Some("1'2")),
+            "BUILD_INCARNATION=0\nBUILD_DISTURL='https://example.org/dist'\nBUILD_RELEASE='1'\\''2'\nBUILD_BUILDTIME=1700000000\n"
+        );
+        assert_eq!(render_buildenv(&BuildMetadata::default(), None), "");
+        assert_eq!(
+            render_buildenv(&BuildMetadata::default(), Some("16.0")),
+            "BUILD_RELEASE='16.0'\n"
+        );
+        // Evidence getters return the stored corpus run and
+        // release, narrowed and unnarrowed alike.
+        let record = |release: Option<String>| {
+            ClaimEvidenceRecord::new(
+                "run-8",
+                ClaimEvidenceVerdict::Clean,
+                vec!["hello".into()],
+                "2026-12-21",
+                BuildRequest::CONTRACT_VERSION,
+                "rpm",
+                "example",
+                release,
+                vec!["x86_64".into()],
+                ExecutionMode::EngineRoot,
+            )
+            .unwrap()
+        };
+        assert_eq!(record(Some("16.0".into())).corpus_run(), "run-8");
+        assert_eq!(record(Some("16.0".into())).release(), Some("16.0"));
+        assert_eq!(record(None).release(), None);
+        // A single underscore separates alnum runs; it does
+        // not swallow the following character, and a
+        // trailing single underscore refuses.
+        for good in ["a_b", "a__b", "registry.example.invalid/a_b:1"] {
+            assert!(
+                ContainerAnnotation::new(vec![], Some(good.into()), None, None).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in ["a_.b", "a_", "a_-b", "registry.example.invalid/a_"] {
+            assert!(
+                ContainerAnnotation::new(vec![], Some(bad.into()), None, None).is_err(),
+                "{bad}"
+            );
+        }
+        // The refname length bound is exact: 512 bytes
+        // accepts, 513 refuses.
+        let exact = format!("{}/{}:t", "a".repeat(255), "b".repeat(254));
+        assert_eq!(exact.len(), 512);
+        assert!(ContainerAnnotation::new(vec![], Some(exact), None, None).is_ok());
+        let past = format!("{}/{}:t", "a".repeat(255), "b".repeat(255));
+        assert_eq!(past.len(), 513);
+        assert!(ContainerAnnotation::new(vec![], Some(past), None, None).is_err());
+    }
 }

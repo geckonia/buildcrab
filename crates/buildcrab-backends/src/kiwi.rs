@@ -52,7 +52,7 @@
 //! `sbom:<format>` buildflag (spdx/cyclonedx/spdx3,
 //! sorted unique as stock) generates its sidecar from
 //! the built image root through the stock
-//! `generate_sbom` in the root with metadata
+//! `generate_sbom` host-side, as stock runs it, with metadata
 //! vcs/disturl/buildtime stamps; stock copies the
 //! result beside each bundle `.packages` file under
 //! that file's stem and silently drops it when the
@@ -1051,7 +1051,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     test -d \"$dir\" || fail \"target directory $dir is missing\"; \
     if test $# -gt 0; then \
     test -x /usr/lib/build/generate_sbom \
-    || fail 'generate_sbom is not installed in the build root'; fi; \
+    || fail 'generate_sbom is not installed on the build host'; fi; \
     for xz in \"$dir\"/*.docker.tar.xz \"$dir\"/*.oci.tar.xz; do \
     test -e \"$xz\" || test -L \"$xz\" || continue; \
     tar=${xz%.xz}; \
@@ -1151,10 +1151,16 @@ fn container_postprocess_step(
     for format in sbom_formats {
         args.push(StepText::literal(format.clone()));
     }
+    // Stock `postprocess_kiwi_containers` runs
+    // host-side over the bundle artifacts; the step
+    // declares host execution, so `generate_sbom` and
+    // the dist config are host inputs and the target
+    // directory resolves against the root directory.
     Ok(Step::build(
         "kiwi-container-postprocess",
         BuildCommand::new_typed("sh", args)?,
-    ))
+    )
+    .with_host(true))
 }
 
 /// Whether a kiwi recipe text chooses a docker/oci
@@ -1269,7 +1275,7 @@ fn sbom_step(
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"kiwi sbom: $1\" >&2; exit 1; }; \
         test -x /usr/lib/build/generate_sbom \
-        || fail 'generate_sbom is not installed in the build root'; \
+        || fail 'generate_sbom is not installed on the build host'; \
         root=$1; vcs=$2; disturl=$3; buildtime=$4; \
         shift 4; \
         test -d \"$root\" || fail \"image root $root is missing\"; \
@@ -1307,10 +1313,7 @@ fn sbom_step(
         args.push(StepText::literal(format.clone()));
         args.push(StepText::root_path(workdir(out)?));
     }
-    Ok(Step::build(
-        "kiwi-sbom",
-        BuildCommand::new_typed("/bin/sh", args)?,
-    ))
+    Ok(Step::build("kiwi-sbom", BuildCommand::new_typed("/bin/sh", args)?).with_host(true))
 }
 
 /// The declared kind of a container SBOM sidecar: the
@@ -2254,6 +2257,7 @@ mod tests {
             .iter()
             .find(|step| step.id == "kiwi-sbom")
             .expect("sbom generation step");
+        assert!(step.host, "stock generate_sbom runs host-side");
         let args: Vec<String> = step
             .command
             .args()
@@ -2359,6 +2363,10 @@ mod tests {
                 ids,
                 ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"],
                 "{image_type} stock postprocess order"
+            );
+            assert!(
+                plan.build_steps()[1].host,
+                "{image_type} stock postprocess runs host-side"
             );
             let kinds: Vec<&str> = plan.artifact_specs().iter().map(|s| s.kind()).collect();
             assert_eq!(

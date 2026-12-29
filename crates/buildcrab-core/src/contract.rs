@@ -1871,8 +1871,9 @@ impl BuildMetadata {
 /// absolute buildconfig file path, the two shapes stock
 /// `BUILD_DIST` carries; the config directory is an
 /// absolute path. Both resolve where generation runs:
-/// the docker backend generates in the prepared root, so
-/// the tool and the named config must be present there.
+/// host-side, as stock runs it, so the tool and the
+/// named config are host inputs and a host-only
+/// buildconfig path resolves as given.
 /// A backend that does not model SBOM generation refuses
 /// the request field naming it, never dropping it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

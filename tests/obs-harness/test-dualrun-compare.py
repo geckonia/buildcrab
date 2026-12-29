@@ -7098,6 +7098,65 @@ try:
         _package, diffs = compare_mod.compare(
             snaps[0], snaps[1], arch="aarch64", backend="deb")
         assert bool(diffs) != want_clean, (bdep_arch, diffs)
+    # The factory-i586 kernel vminstall crosses arches:
+    # kernel-obs-build on x86_64 from the kernel
+    # auxiliary is the one cross-arch bdep the i586
+    # closure carries. Any other x86_64 bdep, the kernel
+    # from the main project, the kernel on another arch,
+    # or the kernel auxiliary unnamed in the comparison
+    # identity is another cell's closure and diffs,
+    # however identical both arms are.
+    i586_project = compare_mod.FIXTURE_PROJECTS[
+        ("rpm", "factory-i586")]
+    i586_aux = compare_mod.FIXTURE_AUX_PROJECTS[
+        ("rpm", "factory-i586")]
+
+    def i586_buildenv(name, arch, project):
+        return (
+            f'<buildinfo project="{i586_project}" '
+            'repository="standard" '
+            'package="buildcrab-hello"><arch>i586</arch>'
+            "<srcmd5>" + "b" * 32 + "</srcmd5>"
+            "<release>1</release>"
+            f"<config>%define _project {i586_project}</config>"
+            '<bdep name="bash" version="5.3.20" '
+            'release="11.1" arch="i586" hdrmd5="'
+            + "c" * 32
+            + f'" project="{i586_project}" '
+            'repository="standard"/>'
+            f'<bdep name="{name}" version="6.12.0" '
+            f'release="1.1" arch="{arch}" hdrmd5="'
+            + "d" * 32
+            + f'" project="{project}" '
+            'repository="standard"/></buildinfo>\n'
+        )
+
+    for label, name, arch, project, aux, want_clean in (
+        ("kernel-aux", "kernel-obs-build", "x86_64",
+         i586_aux, i586_aux, True),
+        ("other-x86-64", "gcc", "x86_64",
+         i586_aux, i586_aux, False),
+        ("kernel-main", "kernel-obs-build", "x86_64",
+         i586_project, i586_aux, False),
+        ("kernel-other-arch", "kernel-obs-build",
+         "aarch64", i586_aux, i586_aux, False),
+        ("kernel-aux-unnamed", "kernel-obs-build",
+         "x86_64", i586_aux, None, False),
+    ):
+        snaps = [
+            write_snapshot(
+                tmp / f"i586-{label}-{arm}",
+                buildenv=i586_buildenv(name, arch, project))
+            for arm in ("stock", "engine")
+        ]
+        _package, diffs = compare_mod.compare(
+            snaps[0], snaps[1], project=i586_project,
+            arch="i586", backend="rpm", aux_project=aux)
+        assert bool(diffs) != want_clean, (label, diffs)
+        if not want_clean:
+            assert any(
+                "bdep is implausible" in diff
+                for diff in diffs), (label, diffs)
     # The flatpak bundle release suffix is the scheduler
     # incarnation: arms at differing releases pair clean,
     # and the bare <app-id>.flatpak shape is unmodelled.

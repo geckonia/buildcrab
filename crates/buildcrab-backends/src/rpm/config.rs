@@ -80,7 +80,7 @@ impl MacroDefine {
 enum MacroEntry {
     Define(MacroDefine),
     /// A `.rpmmacros` line kept as written: comment, blank,
-    /// parametric definition, or `%undefine`.
+    /// parametric definition, or `%undefine`/`%undef`.
     Verbatim(String),
 }
 
@@ -225,7 +225,14 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
                 define(name_opts, value, head == "global")
             }
         }
-        "undefine" => {
+        // The prjconf spelling `%undef name` is the same
+        // undefine, inside a Macros: block as much as
+        // outside one; reading it as a definition of a
+        // macro named `undef` would leave the seeded or
+        // earlier value in place for conditionals and
+        // staging. A malformed tail is Other, refusing
+        // in parse/validate instead of defining `undef`.
+        "undefine" | "undef" => {
             if validate_macro_name(tail).is_ok() {
                 VerbatimKind::Undefine(tail.to_owned())
             } else {
@@ -499,7 +506,8 @@ impl MacroSet {
 
     /// Parse `.rpmmacros` content into a macro set. Definitions
     /// become defines; comments, blank lines, parametric
-    /// definitions, and `%undefine` stay verbatim in position.
+    /// definitions, and `%undefine`/`%undef` stay verbatim in
+    /// position.
     /// Anything else is an error with its line number.
     pub fn parse_rpmmacros(text: &str) -> Result<Self, BackendError> {
         let mut set = Self::new();
@@ -781,9 +789,9 @@ impl MacroSet {
                     let continued_line = line_continues(line);
                     if continued_line {
                         continuation.advance(line);
-                        // A continued %define/%global/%undefine
-                        // directive staged verbatim is rejected
-                        // by rpm in a macro file and the macro
+                        // A continued %define/%global/%undefine/
+                        // %undef directive staged verbatim is
+                        // rejected by rpm in a macro file and the macro
                         // silently ends up unset. Refuse; the
                         // single-line forms normalize or travel
                         // as argv instead.
@@ -794,8 +802,10 @@ impl MacroSet {
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
-                        if matches!(head.as_str(), "define" | "global" | "undefine" | "dnl")
-                            || matches!(classify_verbatim(line), VerbatimKind::Other)
+                        if matches!(
+                            head.as_str(),
+                            "define" | "global" | "undefine" | "undef" | "dnl"
+                        ) || matches!(classify_verbatim(line), VerbatimKind::Other)
                         {
                             return Err(BackendError::Unsupported(
                                 "continued macro directive cannot be staged in rpmmacros faithfully; refusing"
@@ -1472,6 +1482,22 @@ mod tests {
         // Redefined after undefine: no argv undefine.
         let set = MacroSet::parse_rpmmacros("%undefine foo\n%foo bar\n").unwrap();
         assert!(set.undefines().is_empty());
+        // The prjconf %undef spelling (a Macros: block line)
+        // is the same undefine, never a definition of a
+        // macro named undef: it forgets the earlier value,
+        // travels as --undefine argv, and renders in the
+        // %undefine spelling for line transport.
+        let set = MacroSet::parse_rpmmacros("%foo bar\n%undef foo\n").unwrap();
+        assert_eq!(set.undefines(), ["foo"]);
+        assert_eq!(set.get("foo"), None);
+        assert!(!set.is_defined("foo"));
+        assert!(!set.is_defined("undef"));
+        assert!(!set.render_rpmmacros().contains("undef"));
+        assert!(set.render_macro_lines().contains("%undefine foo"));
+        // Malformed %undef refuses instead of defining undef.
+        for text in ["%undef\n", "%undef foo bar\n", "%undef 1\n"] {
+            assert!(MacroSet::parse_rpmmacros(text).is_err(), "{text:?}");
+        }
     }
 
     #[test]
@@ -1504,12 +1530,13 @@ mod tests {
 
     #[test]
     fn continued_directives_refuse() {
-        // rpm rejects %define/%global/%undefine in a macro
-        // file and the macro silently ends up unset.
+        // rpm rejects %define/%global/%undefine/%undef in a
+        // macro file and the macro silently ends up unset.
         for text in [
             "%global foo \\\n%{bar}\n",
             "%define foo first \\\nsecond\n",
             "%undefine foo \\\nbar\n",
+            "%undef foo \\\nbar\n",
         ] {
             let set = MacroSet::parse_rpmmacros(text).unwrap();
             assert!(set.validate_rpmmacros().is_err(), "{text}");
@@ -1525,6 +1552,13 @@ mod tests {
         assert!(set.validate_rpmmacros().is_ok());
         assert!(set.undefines().is_empty());
         assert!(set.render_rpmmacros().contains("%undefine foo"));
+        assert_eq!(set.get("bar"), Some("x"));
+        // The %undef spelling in a continued body is body
+        // text the same way, never an undefine.
+        let set = MacroSet::parse_rpmmacros("%foo first \\\n%undef foo\n%bar x\n").unwrap();
+        assert!(set.validate_rpmmacros().is_ok());
+        assert!(set.undefines().is_empty());
+        assert!(set.render_rpmmacros().contains("%undef foo"));
         assert_eq!(set.get("bar"), Some("x"));
         // Standalone %dnl does not continue: platform
         // undefine after it still refuses.
@@ -1657,13 +1691,18 @@ mod tests {
             // refuses instead.
             "%if 0\n%undefine foo\n%endif\n",
             "%if 1\n%else\n%undefine foo\n%endif\n",
+            "%if 0\n%undef foo\n%endif\n",
         ] {
             let set = verbatim(text);
             assert!(set.validate_rpmmacros().is_err(), "{text}");
         }
-        // An unconditional undefine still transports.
+        // An unconditional undefine still transports, in
+        // either spelling.
         let set = verbatim("%if 1\n%foo bar\n%endif\n%undefine foo\n");
         assert!(set.validate_rpmmacros().is_ok());
+        let set = verbatim("%if 1\n%foo bar\n%endif\n%undef foo\n");
+        assert!(set.validate_rpmmacros().is_ok());
+        assert_eq!(set.undefines(), ["foo"]);
     }
 
     #[test]

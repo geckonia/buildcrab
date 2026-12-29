@@ -468,14 +468,25 @@ stay executor-owned.
   the profile instead of refusing at the request-field
   check: the closure install steps and the
   product-composer step (both under the canonical
-  umask) and the milestone writer step carry the
-  canonical build environment, and the writer-owned
-  milestone stamps pin mode 0644 and the epoch mtime,
-  removing any pre-existing stamp first. Bounds not
-  pinned: the tree, iso, and report bytes stay
-  product-composer's own, so a composer-internal
-  timestamp or ordering the environment and umask do
-  not reach varies until that shape is modelled. No
+  umask), the output pin step, and the milestone
+  writer step carry the canonical build environment,
+  and the writer-owned milestone
+  stamps pin mode 0644 and the epoch mtime, removing
+  any pre-existing stamp first. Between the composer
+  and the milestone writer the output shape pins:
+  every output file, directory, and symlink mtime
+  stamps at the epoch (a tree file hardlinked to the
+  package pool keeps the pool mtime), top-level
+  iso/report/checksum files pin mode 0644 and the
+  product directory 0755, and a special file in the
+  output or a top-level symlink or hardlinked regular
+  file refuses. Bounds not
+  pinned: the tree file contents, iso, and report
+  bytes stay product-composer's own, so a
+  composer-internal timestamp or ordering inside them
+  (repodata, iso volume and file timestamps, report
+  stamps) the environment and umask do not reach
+  varies until that shape is modelled (#206). No
   claim covers those shapes.
 
 - kiwi: a declared `source_date_epoch` arms the profile
@@ -503,15 +514,31 @@ stay executor-owned.
   `scm` flag on a mount-populated type passes judged
   and unstamped as stock does, as does a
   `source_date_epoch` flag naming the declared epoch
-  there. The closure install steps carry the canonical
+  there. Under the profile the writer-owned output
+  shape pins after kiwi-ng: a docker/oci archive
+  wrapper retars with sorted members, zeroed owners,
+  pinned modes, and epoch member mtimes (member shape
+  judged whole, GNU tar required, the sha256 sidecar
+  regenerated over the retarred bytes, SBOM
+  generation reading the retarred archive), and after
+  every writer step every top-level regular artifact
+  file, dotfiles included, pins mode 0644 and the
+  epoch mtime; a non-container archive type pins its
+  top-level regular artifact files and the SBOM
+  sidecar the same way. A top-level special or
+  hardlinked file refuses. Bounds not pinned: the
+  archive-internal bytes (image config, layer and
+  root archives, zip member order and timestamps)
+  stay kiwi-ng's own, so a kiwi-internal timestamp or
+  ordering inside them the environment and umask do
+  not reach varies until that shape is modelled
+  (#206). The closure install steps carry the canonical
   build environment under the canonical umask and the
   judged epoch, declared or flag-only alike; an
   explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
-  alone there, as on the build steps. Bounds not
-  pinned: the archive bytes stay kiwi-ng's own, so a
-  kiwi-internal timestamp or ordering the environment
-  and umask do not reach varies until that shape is
-  modelled. No claim covers the kiwi-internal shapes.
+  alone there, as on the build steps, and arms no pin.
+  No
+  claim covers the kiwi-internal shapes.
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under

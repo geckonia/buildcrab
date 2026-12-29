@@ -1518,7 +1518,6 @@ impl RecipeBackend for FlatpakBackend {
         // `waived_differences` and are not corpus-proven by
         // this entry.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-flatpak-2026-12-24",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",

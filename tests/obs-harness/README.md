@@ -39,6 +39,10 @@ the engine at init; its dual-run is local prep evidence
 under the same assertions, never proof, and it has no CI
 leg until claimed.
 
+A corpus run records nothing in the code: a clean run
+changes nothing and needs no stamp update, and a run that
+produces a difference opens an issue carrying the report.
+
 The real tier (`run-harness.sh real <backend>`) dual-runs
 pinned real source packages per entry under the
 same assertions: rpm `cowsay`/`haveged`/`jq` (Factory

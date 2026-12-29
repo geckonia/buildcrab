@@ -203,8 +203,6 @@ impl<'a> PlanContext<'a> {
 /// contract version is stale and refuses until re-proven.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimEvidence {
-    /// Corpus run identifier (CI run or local run record).
-    pub corpus_run: &'static str,
     /// Comparator verdict for that run; only `Clean` claims.
     pub verdict: ClaimVerdict,
     /// Packages the corpus covered for this entry.
@@ -244,7 +242,6 @@ impl ClaimEvidence {
 
     fn record(&self) -> Result<ClaimEvidenceRecord, String> {
         ClaimEvidenceRecord::new(
-            self.corpus_run,
             match self.verdict {
                 ClaimVerdict::Clean => ClaimEvidenceVerdict::Clean,
                 ClaimVerdict::Differences => ClaimEvidenceVerdict::Differences,
@@ -2139,7 +2136,6 @@ mod tests {
     #[test]
     fn claim_evidence_gates_the_claim() {
         const CLEAN: ClaimEvidence = ClaimEvidence {
-            corpus_run: "run-1",
             verdict: ClaimVerdict::Clean,
             packages: &["hello", "failing"],
             date: "2026-12-21",
@@ -2155,10 +2151,6 @@ mod tests {
         for evidence in [
             ClaimEvidence {
                 verdict: ClaimVerdict::Differences,
-                ..CLEAN
-            },
-            ClaimEvidence {
-                corpus_run: "",
                 ..CLEAN
             },
             ClaimEvidence {
@@ -2523,7 +2515,6 @@ mod tests {
     #[test]
     fn claim_tuple_mismatch_refuses_at_the_tuple_check() {
         const CLEAN: ClaimEvidence = ClaimEvidence {
-            corpus_run: "run-1",
             verdict: ClaimVerdict::Clean,
             packages: &["hello"],
             date: "2026-12-21",

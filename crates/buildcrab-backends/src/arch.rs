@@ -10029,7 +10029,6 @@ impl RecipeBackend for ArchBackend {
         // is the entry tuple; a corpus difference or contract
         // change unclaims it until re-proven.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-arch-2026-12-29",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",

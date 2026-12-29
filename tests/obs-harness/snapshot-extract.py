@@ -7,20 +7,21 @@ Format dispatch is by filename suffix, the same dispatch
 dualrun-compare.py applies to the snapshot layout:
 
     .deb             ar archive; meta is the framed control
-                     file plus a mode/digest line per other
-                     control member (maintainer scripts,
-                     conffiles, md5sums) and a mode line per
-                     ar member, payload rows from the data tar
+                     file plus a mode/owner/digest line per
+                     other control member (maintainer
+                     scripts, conffiles, md5sums) and a mode
+                     line per ar member, payload rows from
+                     the data tar
     .pkg.tar.zst     meta is the framed .PKGINFO plus a
-    .pkg.tar.xz      mode/digest line for .INSTALL when
-    .pkg.tar.gz      present and a mode/digest line per
-                     .MTREE/.BUILDINFO member over its
-                     normalized content (mtree mtimes
+    .pkg.tar.xz      mode/owner/digest line for .INSTALL
+    .pkg.tar.gz      when present and a mode/owner/digest
+                     line per .MTREE/.BUILDINFO member over
+                     its normalized content (mtree mtimes
                      and uname/gname dropped, uid/gid
                      compared exact, the
-                     .PKGINFO/.BUILDINFO rows whose
-                     digests carry build-specific
-                     lines dropped; buildinfo build date,
+                     .PKGINFO/.BUILDINFO rows kept minus
+                     the digest that carries build-specific
+                     lines; buildinfo build date,
                      directories, packager, and installed
                      list dropped, pkgver incarnation
                      normalized), payload rows from the tar
@@ -28,13 +29,13 @@ dualrun-compare.py applies to the snapshot layout:
                      members are required makepkg output.
     .apk             concatenated gzip tars (signature,
                      control, data); meta is the framed
-                     .PKGINFO plus a mode line for the
+                     .PKGINFO plus a mode/owner line for the
                      ephemeral signature member (its key
                      name and content are per-build signing
                      evidence, waived by name in the
-                     comparator) and a mode/digest line per
-                     install script, payload rows from the
-                     data members
+                     comparator) and a mode/owner/digest
+                     line per install script, payload rows
+                     from the data members
     .flatpak         bundle imported into a throwaway ostree
                      repository; meta is the ref plus the app
                      metadata file, payload rows from
@@ -64,13 +65,15 @@ does not carry cannot compare clean.
 Meta encoding is total at the boundary, shared by deb and
 arch: the primary metadata file (control, .PKGINFO) is
 framed by a header line carrying its byte length, mode,
-and sha256, then its exact bytes (strict UTF-8; invalid
-bytes refuse instead of collapsing through replacement
-characters), then one evidence line per other member with
-its percent-encoded name, mode, and digest. The length
-and digest anchor the boundary, so a member name or a
-metadata line crafted to look like an evidence line
-cannot collide with a different artifact's meta: names
+uid/gid, and sha256, then its exact bytes (strict UTF-8;
+invalid bytes refuse instead of collapsing through
+replacement characters), then one evidence line per other
+member with its percent-encoded name, mode, uid/gid, and
+digest: metadata tar members carry ownership exact like
+payload rows, so a build-user-owned control file is not
+root-owned evidence. The length and digest anchor the
+boundary, so a member name or a metadata line crafted
+to look like an evidence line cannot collide with a different artifact's meta: names
 with spaces or newlines percent-encode, and the primary
 content cannot forge the lines after it. Flatpak meta is
 the ref line plus the strict-UTF-8 app metadata; the
@@ -195,6 +198,22 @@ def mode_text(info):
     return f"{info.mode & 0o7777:04o}"
 
 
+def owner_text(info, context):
+    """uid/gid for a metadata tar member, bounds-checked.
+
+    Payload rows refuse an out-of-range owner; a metadata
+    member is the same evidence and refuses the same way
+    instead of writing an owner the comparator rejects.
+    """
+    if not (0 <= info.uid <= 2**32 - 1
+            and 0 <= info.gid <= 2**32 - 1):
+        raise ExtractError(
+            f"{context} member has invalid owner "
+            f"{info.uid!r},{info.gid!r}"
+        )
+    return f"{info.uid} {info.gid}"
+
+
 def decode_meta(data, context):
     """Primary meta text: strict UTF-8, non-empty, or refusal.
 
@@ -216,11 +235,12 @@ def decode_meta(data, context):
 def meta_evidence(header, primary, context, extra):
     """Framed meta: header line, exact primary, evidence lines.
 
-    The header carries the primary byte length, mode, and
-    digest (built by the caller in the format's line
-    syntax); the comparator slices the primary back out by
-    length and verifies the digest, so primary content
-    cannot forge or swallow the evidence lines after it.
+    The header carries the primary byte length, mode,
+    uid/gid, and digest (built by the caller in the
+    format's line syntax); the comparator slices the
+    primary back out by length and verifies the digest,
+    so primary content cannot forge or swallow the
+    evidence lines after it.
     """
     text = decode_meta(primary, context)
     meta = header + "\n" + text
@@ -805,7 +825,8 @@ def extract_deb(path):
             # The control tar root directory: mode evidence,
             # no content digest.
             control_lines.append(
-                f"Control-File: . {mode_text(info)} -"
+                f"Control-File: . {mode_text(info)} "
+                f"{owner_text(info, context)} -"
             )
             continue
         if not info.isfile():
@@ -818,11 +839,14 @@ def extract_deb(path):
         digest = hashlib.sha256(content or b"").hexdigest()
         control_lines.append(
             f"Control-File: {encode_field(name)} "
-            f"{mode_text(info)} {digest}"
+            f"{mode_text(info)} {owner_text(info, context)} "
+            f"{digest}"
         )
     extra += sorted(control_lines)
     header = (
-        f"Control-Meta: {len(control_bytes)} {mode_text(control_info)} "
+        f"Control-Meta: {len(control_bytes)} "
+        f"{mode_text(control_info)} "
+        f"{owner_text(control_info, context)} "
         f"{hashlib.sha256(control_bytes).hexdigest()}"
     )
     meta = meta_evidence(
@@ -844,15 +868,20 @@ def normalized_mtree_digest(content, context):
 
     makepkg gzips the mtree; plain text is the same shape
     uncompressed. Mtimes name the build clock and
-    uname/gname are name resolution, and the
-    .PKGINFO/.BUILDINFO rows digest files carrying
-    build-specific lines, so those fields and rows drop.
+    uname/gname are name resolution, so those fields
+    drop. The .PKGINFO/.BUILDINFO rows digest files
+    carrying build-specific lines, so only their digest
+    drops with them: the row itself -- path, type, mode,
+    size, uid/gid -- is installed-database evidence like
+    every other row, and dropping it whole waived a
+    metadata file the mtree names build-user-owned,
+    differently moded, or differently sized than stock.
     uid/gid compare exact here as in the payload rows:
-    the mtree is installed-database evidence and can
-    disagree with the tar payload ownership, so dropping
-    it would waive that divergence. Every other row --
-    path, type, mode, size, sha256, link target -- is
-    checksum evidence and compares.
+    the mtree can disagree with the tar payload
+    ownership, so dropping it would waive that
+    divergence. Every other row -- path, type, mode,
+    size, sha256, link target -- is checksum evidence
+    and compares.
     Garbage, an empty member, or a row shape this does
     not model refuses instead of waiving by mode alone.
     """
@@ -943,6 +972,14 @@ def normalized_mtree_digest(content, context):
                 raise ExtractError(
                     f"{context} .MTREE repeats {tokens[0]!r}")
             dropped_rows.add(tokens[0])
+            # Only the digest names build-specific content
+            # (and the clock/name fields drop as on payload
+            # rows); type/mode/size/uid/gid stay evidence.
+            kept = [token for token in tokens
+                    if not token.startswith(
+                        ("sha256digest=", "time=",
+                         "uname=", "gname="))]
+            lines.append(" ".join(kept))
             continue
         if tokens[0] in payload_rows:
             raise ExtractError(
@@ -1065,7 +1102,8 @@ def extract_arch(path):
         install_info, install_bytes = install
         digest = hashlib.sha256(install_bytes).hexdigest()
         extra.append(
-            f"install-script = {mode_text(install_info)} {digest}"
+            f"install-script = {mode_text(install_info)} "
+            f"{owner_text(install_info, context)} {digest}"
         )
     payload = []
     seen_metadata = set()
@@ -1082,12 +1120,14 @@ def extract_arch(path):
                 digest = normalized_mtree_digest(
                     content or b"", context)
                 extra.append(
-                    f"mtree = {mode_text(info)} {digest}")
+                    f"mtree = {mode_text(info)} "
+                    f"{owner_text(info, context)} {digest}")
             else:
                 digest = normalized_buildinfo_digest(
                     content or b"", context)
                 extra.append(
-                    f"buildinfo = {mode_text(info)} {digest}")
+                    f"buildinfo = {mode_text(info)} "
+                    f"{owner_text(info, context)} {digest}")
             continue
         if name.startswith(".") and name != ".":
             # Any other dotfile member (.CHANGELOG, a second
@@ -1105,7 +1145,9 @@ def extract_arch(path):
             f"{sorted(seen_metadata)!r}"
         )
     header = (
-        f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
+        f"pkginfo = {len(pkginfo_bytes)} "
+        f"{mode_text(pkginfo_info)} "
+        f"{owner_text(pkginfo_info, context)} "
         f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"
     )
     meta = meta_evidence(
@@ -1161,8 +1203,8 @@ def extract_apk(path):
             # The ephemeral per-build signing key names and
             # signs this member: its name and content differ
             # per arm by design and are waived by name in
-            # the comparator. Presence and mode are
-            # evidence; a second signature member is not
+            # the comparator. Presence, mode, and ownership
+            # are evidence; a second signature member is not
             # the modelled shape.
             if not info.isfile() or not content:
                 raise ExtractError(
@@ -1170,11 +1212,14 @@ def extract_apk(path):
                     "non-empty regular file"
                 )
             signatures += 1
-            extra.append(f"signature = {mode_text(info)}")
+            extra.append(
+                f"signature = {mode_text(info)} "
+                f"{owner_text(info, context)}")
             continue
         if name.startswith(".") and name != ".":
-            # Install scripts are package content: mode and
-            # digest evidence, like the arch .INSTALL line.
+            # Install scripts are package content: mode,
+            # ownership, and digest evidence, like the arch
+            # .INSTALL line.
             # Only the modelled abuild script names; any
             # other dot member is unmodelled control
             # content and refuses, like the arch sibling.
@@ -1198,7 +1243,8 @@ def extract_apk(path):
             digest = hashlib.sha256(content or b"").hexdigest()
             extra.append(
                 f"script = {encode_field(name)} "
-                f"{mode_text(info)} {digest}"
+                f"{mode_text(info)} {owner_text(info, context)} "
+                f"{digest}"
             )
             continue
         payload.append((name, info, content))
@@ -1208,7 +1254,9 @@ def extract_apk(path):
             "members, expected exactly one"
         )
     header = (
-        f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
+        f"pkginfo = {len(pkginfo_bytes)} "
+        f"{mode_text(pkginfo_info)} "
+        f"{owner_text(pkginfo_info, context)} "
         f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"
     )
     meta = meta_evidence(

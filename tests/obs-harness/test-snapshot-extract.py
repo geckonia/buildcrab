@@ -197,9 +197,9 @@ try:
     meta, rows = extract_bytes("clean.deb", deb())
     assert "Package: buildcrab-hello" in meta, meta
     digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
-    assert f"Control-File: postinst 0644 {digest}" in meta, meta
+    assert f"Control-File: postinst 0644 0 0 {digest}" in meta, meta
     assert meta.startswith(
-        f"Control-Meta: {len(CTRL)} 0644 "
+        f"Control-Meta: {len(CTRL)} 0644 0 0 "
         f"{hashlib.sha256(CTRL).hexdigest()}\n"
     ), meta
     for ar_name in ("control.tar.xz", "data.tar.xz", "debian-binary"):
@@ -226,6 +226,22 @@ try:
         "- hello.txt",
     ], rows
 
+    # Metadata tar members carry ownership exact in the
+    # meta lines, like payload rows: a build-user-owned
+    # control file, maintainer script, or control root is
+    # not root-owned evidence.
+    owner_meta, _ = extract_bytes("owner.deb", deb(control=[
+        member("./", b"", tarfile.DIRTYPE, uid=399, gid=100),
+        member("./control", CTRL, uid=399, gid=100),
+        member("./postinst", b"#!/bin/sh\n", uid=1000, gid=1000),
+    ]))
+    assert owner_meta.startswith(
+        f"Control-Meta: {len(CTRL)} 0644 399 100 "), owner_meta
+    assert "Control-File: . 0755 399 100 -" in owner_meta, owner_meta
+    assert f"Control-File: postinst 0644 1000 1000 {digest}" \
+        in owner_meta, owner_meta
+    assert owner_meta != meta, owner_meta
+
     # A second control archive is a duplicate ar member,
     # never a choice between two control files.
     refuses("dup.deb",
@@ -240,14 +256,14 @@ try:
         member("./postinst", b"#!/bin/sh\n", mode=0o755),
     ]))
     assert meta_755 != meta, meta_755
-    assert "Control-File: postinst 0755" in meta_755, meta_755
+    assert "Control-File: postinst 0755 0 0" in meta_755, meta_755
     meta_ctrl_755, _ = extract_bytes("m.deb", deb(control=[
         member("./control", CTRL, mode=0o755),
         member("./postinst", b"#!/bin/sh\n"),
     ]))
     assert meta_ctrl_755 != meta, meta_ctrl_755
     assert meta_ctrl_755.startswith(
-        f"Control-Meta: {len(CTRL)} 0755 "
+        f"Control-Meta: {len(CTRL)} 0755 0 0 "
     ), meta_ctrl_755
     ar_mode_meta, _ = extract_bytes("m.deb", ar([
         ("debian-binary", b"2.0\n", 0o100755),
@@ -288,7 +304,7 @@ try:
         data=[member("./", b"", tarfile.DIRTYPE),
               member("./usr/x", b"hi\n")],
     ))
-    assert "Control-File: . 0700 -" in root_meta, root_meta
+    assert "Control-File: . 0700 0 0 -" in root_meta, root_meta
     assert "/ d 0 0755 0 0 -" in root_rows, root_rows
     # A non-directory control root refuses during
     # extraction, as for the payload root: digesting it
@@ -436,15 +452,15 @@ try:
     )
     assert "pkgname = buildcrab-hello" in meta, meta
     assert meta.startswith(
-        f"pkginfo = {len(PKGINFO)} 0644 "
+        f"pkginfo = {len(PKGINFO)} 0644 0 0 "
         f"{hashlib.sha256(PKGINFO).hexdigest()}\n"
     ), meta
     install_digest = hashlib.sha256(
         b"post_install() { :; }\n"
     ).hexdigest()
-    assert f"install-script = 0644 {install_digest}" in meta, meta
-    assert "buildinfo = 0644 " in meta, meta
-    assert "mtree = 0644 " in meta, meta
+    assert f"install-script = 0644 0 0 {install_digest}" in meta, meta
+    assert "buildinfo = 0644 0 0 " in meta, meta
+    assert "mtree = 0644 0 0 " in meta, meta
     # Mode evidence: .INSTALL, .PKGINFO, and mtree/buildinfo
     # modes diff; invalid UTF-8 .PKGINFO refuses.
     meta_install_755, _ = extract_bytes(
@@ -453,21 +469,40 @@ try:
               member(".INSTALL", b"post_install() { :; }\n",
                      mode=0o755)] + payload),
     )
-    assert "install-script = 0755" in meta_install_755
+    assert "install-script = 0755 0 0" in meta_install_755
     assert meta_install_755 != meta
     meta_pkginfo_755, _ = extract_bytes(
         "m.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO, mode=0o755)] + payload),
     )
     assert meta_pkginfo_755.startswith(
-        f"pkginfo = {len(PKGINFO)} 0755 "
+        f"pkginfo = {len(PKGINFO)} 0755 0 0 "
     ), meta_pkginfo_755
     meta_mtree_755, _ = extract_bytes(
         "m.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO),
               member(".MTREE", MTREE, mode=0o755)] + payload),
     )
-    assert "mtree = 0755 " in meta_mtree_755
+    assert "mtree = 0755 0 0 " in meta_mtree_755
+    # Metadata member ownership diffs like mode: .PKGINFO,
+    # .INSTALL, .MTREE, and .BUILDINFO tar owners reach
+    # their meta lines exact.
+    meta_owner, _ = extract_bytes(
+        "m.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO, uid=399, gid=100),
+              member(".INSTALL", b"post_install() { :; }\n",
+                     uid=1000, gid=1000),
+              member(".MTREE", MTREE, uid=399, gid=100),
+              member(".BUILDINFO", BUILDINFO,
+                     uid=1000, gid=100)] + payload),
+    )
+    assert meta_owner.startswith(
+        f"pkginfo = {len(PKGINFO)} 0644 399 100 "), meta_owner
+    assert f"install-script = 0644 1000 1000 {install_digest}" \
+        in meta_owner, meta_owner
+    assert "mtree = 0644 399 100 " in meta_owner, meta_owner
+    assert "buildinfo = 0644 1000 100 " in meta_owner, meta_owner
+    assert meta_owner != meta, meta_owner
     refuses("m.pkg.tar.gz",
             arch([member(".PKGINFO", PKGINFO + b"pkgdesc = \xff\n")]
                  + payload),
@@ -544,23 +579,26 @@ try:
     assert meta_c != meta_a, (meta_a, meta_c)
 
     # Apk: concatenated signature/control/data gzip tars.
-    # The ephemeral signature member is mode evidence only
-    # (key name/content waived); install scripts carry
-    # mode/digest; a missing or second signature refuses.
+    # The ephemeral signature member is mode/owner evidence
+    # only (key name/content waived); install scripts carry
+    # mode/owner/digest; a missing or second signature
+    # refuses.
     apk_pkginfo = (
         b"pkgname = buildcrab-hello\npkgver = 1.0-r0\n"
         b"arch = noarch\n"
     )
 
-    def apk(signatures=1, scripts=()):
+    def apk(signatures=1, scripts=(), uid=0, gid=0):
         parts = []
         for index in range(signatures):
             parts.append(tar_bytes(
-                [member(f".SIGN.RSA.key{index}.rsa.pub", b"sig")],
+                [member(f".SIGN.RSA.key{index}.rsa.pub", b"sig",
+                        uid=uid, gid=gid)],
                 mode="w:gz"))
         parts.append(tar_bytes(
-            [member(".PKGINFO", apk_pkginfo)]
-            + [member(name, b"#!/bin/sh\n") for name in scripts],
+            [member(".PKGINFO", apk_pkginfo, uid=uid, gid=gid)]
+            + [member(name, b"#!/bin/sh\n", uid=uid, gid=gid)
+               for name in scripts],
             mode="w:gz"))
         parts.append(tar_bytes(payload, mode="w:gz"))
         return b"".join(parts)
@@ -570,10 +608,23 @@ try:
         apk(scripts=(".pre-install",)),
     )
     assert "pkgname = buildcrab-hello" in meta, meta
-    assert "signature = 0644" in meta, meta
+    assert "signature = 0644 0 0" in meta, meta
     script_digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
-    assert f"script = .pre-install 0644 {script_digest}" in meta, meta
+    assert f"script = .pre-install 0644 0 0 {script_digest}" in meta, meta
     assert rows and rows[0].split()[1] == "f", rows
+    # Metadata member ownership diffs like mode: .PKGINFO,
+    # signature, and script tar owners reach their meta
+    # lines exact (the signature name/content stay waived).
+    owner_meta, _ = extract_bytes(
+        "buildcrab-hello-1.0-r0.apk",
+        apk(scripts=(".pre-install",), uid=399, gid=100),
+    )
+    assert owner_meta.startswith(
+        f"pkginfo = {len(apk_pkginfo)} 0644 399 100 "), owner_meta
+    assert "signature = 0644 399 100" in owner_meta, owner_meta
+    assert f"script = .pre-install 0644 399 100 {script_digest}" \
+        in owner_meta, owner_meta
+    assert owner_meta != meta, owner_meta
     # apk-tools per-file SHA1 pax keyword: verified against
     # content, a mismatch refuses.
     def apk_checksum(checksum):
@@ -2164,7 +2215,8 @@ try:
     assert extract_mod.normalized_mtree_digest(
         good_mtree.replace(
             b"./usr/a type=file",
-            b"./usr/a type=file uid=0 gid=0"), "t") !=         extract_mod.normalized_mtree_digest(
+            b"./usr/a type=file uid=0 gid=0"), "t") != \
+        extract_mod.normalized_mtree_digest(
             good_mtree.replace(
                 b"./usr/a type=file",
                 b"./usr/a type=file uid=399 gid=100"), "t")
@@ -2177,6 +2229,40 @@ try:
             b"./usr/a type=file",
             b"./usr/a type=file uname=abuild gname=users"),
         "t") == mtree_digest
+    # The .PKGINFO/.BUILDINFO rows keep type/mode/size and
+    # uid/gid: only the digest (build-specific content),
+    # time, and uname/gname drop, so a metadata row naming
+    # a build-user-owned, differently moded, or differently
+    # sized file diffs instead of waiving whole.
+    for variant in (
+            good_mtree.replace(
+                b"./.PKGINFO type=file",
+                b"./.PKGINFO type=file uid=399 gid=100"),
+            good_mtree.replace(
+                b"./.BUILDINFO type=file",
+                b"./.BUILDINFO type=file uid=399"),
+            good_mtree.replace(
+                b"./.PKGINFO type=file mode=0644",
+                b"./.PKGINFO type=file mode=0755"),
+            good_mtree.replace(
+                b"./.BUILDINFO type=file mode=0644 size=2",
+                b"./.BUILDINFO type=file mode=0644 size=9"),
+            good_mtree.replace(
+                b"./.PKGINFO type=file",
+                b"./.PKGINFO type=link"),
+    ):
+        assert extract_mod.normalized_mtree_digest(
+            variant, "t") != mtree_digest, variant
+    for variant in (
+            good_mtree.replace(b"b" * 64, b"e" * 64),
+            good_mtree.replace(b"c" * 64, b"f" * 64),
+            good_mtree.replace(
+                b"./.PKGINFO type=file",
+                b"./.PKGINFO type=file time=99 "
+                b"uname=abuild gname=users"),
+    ):
+        assert extract_mod.normalized_mtree_digest(
+            variant, "t") == mtree_digest, variant
     for bad in (
             good_mtree.replace(b"time=1.5", b"time=garbage"),
             good_mtree + b"./.PKGINFO GARBAGE TOKENS\n",

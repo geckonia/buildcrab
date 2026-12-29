@@ -5026,7 +5026,7 @@ def frame_deb(segment, extra=None):
         ]
     data = segment.encode()
     header = (
-        f"Control-Meta: {len(data)} 0644 "
+        f"Control-Meta: {len(data)} 0644 0 0 "
         f"{hashlib.sha256(data).hexdigest()}"
     )
     return header + "\n" + segment + "".join(
@@ -5038,12 +5038,12 @@ def frame_arch(segment, extra=None):
     """Framed arch meta as snapshot-extract.py writes it."""
     if extra is None:
         extra = [
-            "buildinfo = 0644 " + "c" * 64,
-            "mtree = 0644 " + "d" * 64,
+            "buildinfo = 0644 0 0 " + "c" * 64,
+            "mtree = 0644 0 0 " + "d" * 64,
         ]
     data = segment.encode()
     header = (
-        f"pkginfo = {len(data)} 0644 "
+        f"pkginfo = {len(data)} 0644 0 0 "
         f"{hashlib.sha256(data).hexdigest()}"
     )
     return header + "\n" + segment + "".join(
@@ -5051,11 +5051,11 @@ def frame_arch(segment, extra=None):
     )
 
 
-def frame_apk(segment, extra=("signature = 0644",)):
+def frame_apk(segment, extra=("signature = 0644 0 0",)):
     """Framed apk meta as snapshot-extract.py writes it."""
     data = segment.encode()
     header = (
-        f"pkginfo = {len(data)} 0644 "
+        f"pkginfo = {len(data)} 0644 0 0 "
         f"{hashlib.sha256(data).hexdigest()}"
     )
     return header + "\n" + segment + "".join(
@@ -7498,25 +7498,25 @@ try:
                 "Control-File: postinst nothex",
             ]),
             frame_deb(good_segment["deb"], ar_extra + [
-                "Control-File: postinst 0644 " + "a" * 64,
-                "Control-File: postinst 0755 " + "b" * 64,
+                "Control-File: postinst 0644 0 0 " + "a" * 64,
+                "Control-File: postinst 0755 0 0 " + "b" * 64,
             ]),
             frame_deb(good_segment["deb"], ar_extra + [
-                "Control-File: prerm 0644 " + "a" * 64,
-                "Control-File: postinst 0644 " + "b" * 64,
+                "Control-File: prerm 0644 0 0 " + "a" * 64,
+                "Control-File: postinst 0644 0 0 " + "b" * 64,
             ]),
             frame_deb(good_segment["deb"], ar_extra + [
-                "Control-File: post%69nst 0644 " + "a" * 64,
+                "Control-File: post%69nst 0644 0 0 " + "a" * 64,
             ]),
             frame_deb(good_segment["deb"], ar_extra + [
-                "Control-File: control 0644 " + "a" * 64,
+                "Control-File: control 0644 0 0 " + "a" * 64,
             ]),
             frame_deb(
                 good_segment["deb"]
-                + "Control-File: postinst 0644 " + "a" * 64 + "\n"
+                + "Control-File: postinst 0644 0 0 " + "a" * 64 + "\n"
             ),
             good_segment["deb"],
-            "Control-Meta: " + "9" * 5000 + " 0644 " + "a" * 64
+            "Control-Meta: " + "9" * 5000 + " 0644 0 0 " + "a" * 64
             + "\n" + good_segment["deb"],
             good_meta["deb"].replace(
                 hashlib.sha256(
@@ -7526,6 +7526,13 @@ try:
             ),
             frame_deb(good_segment["deb"], [
                 "Ar-Member: debian-binary 0644",
+            ]),
+            # Metadata owner is canonical bounded uid/gid,
+            # in the framing header and evidence lines.
+            good_meta["deb"].replace("0644 0 0", "0644 0399 0", 1),
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: postinst 0644 4294967296 0 "
+                + "a" * 64,
             ]),
         ],
         "arch": [
@@ -7544,20 +7551,29 @@ try:
                 "install-script = nothex",
             ]),
             frame_arch(good_segment["arch"], [
-                "install-script = 0644 " + "a" * 64,
-                "install-script = 0755 " + "b" * 64,
+                "install-script = 0644 0 0 " + "a" * 64,
+                "install-script = 0755 0 0 " + "b" * 64,
             ]),
             frame_arch(good_segment["arch"], [
-                "mtree = 0644 " + "a" * 64,
-                "mtree = 0755 " + "b" * 64,
+                "mtree = 0644 0 0 " + "a" * 64,
+                "mtree = 0755 0 0 " + "b" * 64,
             ]),
             frame_arch(
                 good_segment["arch"]
-                + "install-script = 0644 " + "a" * 64 + "\n"
+                + "install-script = 0644 0 0 " + "a" * 64 + "\n"
             ),
             good_segment["arch"],
-            "pkginfo = " + "9" * 5000 + " 0644 " + "a" * 64
+            "pkginfo = " + "9" * 5000 + " 0644 0 0 " + "a" * 64
             + "\n" + good_segment["arch"],
+            frame_arch(good_segment["arch"], [
+                "buildinfo = 0644 0 0 " + "c" * 64,
+                "mtree = 0644 0399 100 " + "d" * 64,
+            ]),
+            frame_arch(good_segment["arch"], [
+                "buildinfo = 0644 0 0 " + "c" * 64,
+                "install-script = 0644 0 4294967296 " + "a" * 64,
+                "mtree = 0644 0 0 " + "d" * 64,
+            ]),
         ],
         "apk": [
             frame_apk(
@@ -7577,30 +7593,38 @@ try:
             # unsorted script evidence.
             frame_apk(good_segment["apk"], ()),
             frame_apk(good_segment["apk"], [
-                "signature = 0644",
-                "signature = 0644",
+                "signature = 0644 0 0",
+                "signature = 0644 0 0",
             ]),
             frame_apk(good_segment["apk"], [
                 "script = .pre-install nothex",
-                "signature = 0644",
+                "signature = 0644 0 0",
             ]),
             frame_apk(good_segment["apk"], [
-                "script = .pre-install 0644 " + "a" * 64,
-                "script = .pre-install 0755 " + "b" * 64,
-                "signature = 0644",
+                "script = .pre-install 0644 0 0 " + "a" * 64,
+                "script = .pre-install 0755 0 0 " + "b" * 64,
+                "signature = 0644 0 0",
             ]),
             frame_apk(good_segment["apk"], [
-                "script = .bogus 0644 " + "a" * 64,
-                "signature = 0644",
+                "script = .bogus 0644 0 0 " + "a" * 64,
+                "signature = 0644 0 0",
             ]),
             frame_apk(good_segment["apk"], [
-                "signature = 0644",
-                "script = .pre-install 0644 " + "a" * 64,
+                "signature = 0644 0 0",
+                "script = .pre-install 0644 0 0 " + "a" * 64,
             ]),
             # Reserved evidence line inside .PKGINFO and a
             # malformed identity line.
             frame_apk(
-                good_segment["apk"] + "signature = 0644\n"),
+                good_segment["apk"] + "signature = 0644 0 0\n"),
+            frame_apk(good_segment["apk"], [
+                "signature = 0644 4294967296 0",
+            ]),
+            frame_apk(good_segment["apk"], [
+                "script = .pre-install 0644 0399 100 "
+                + "a" * 64,
+                "signature = 0644 0 0",
+            ]),
             frame_apk(
                 good_segment["apk"] + "bogus line\n"),
             good_segment["apk"],
@@ -7635,8 +7659,20 @@ try:
                 or "reserved" in d or "Ar-Member" in d
                 or "mtree/buildinfo" in d
                 or "skipped-member" in d or "apk meta" in d
+                or "owner malformed" in d
                 for d in diffs
             ), (fmt, meta, diffs)
+    # The framing header reduces to mode and uid/gid: a
+    # build-user-owned primary metadata file diffs even
+    # though its length/digest (build-specific lines) drop.
+    for fmt in ("deb", "arch", "apk"):
+        owned = good_meta[fmt].replace(
+            "0644 0 0", "0644 399 100", 1)
+        assert compare_mod.normalized_format_meta(
+            fmt, owned) != compare_mod.normalized_format_meta(
+                fmt, good_meta[fmt]), fmt
+        assert "0644 399 100" in \
+            compare_mod.normalized_format_meta(fmt, owned), fmt
     bad_payloads = [
         "",                                            # empty payload
         "/../../etc/passwd f 0 0644 0 0 " + "a" * 64 + "\n",
@@ -7734,15 +7770,15 @@ try:
         "unneeded snapshot directory 'flatpak/'" in d for d in diffs
     ), diffs
     # Framed primary mode diffs through normalization: the
-    # header length/digest reduce away, the mode does not.
+    # header length/digest reduce away, mode/owner do not.
     stock = write_format_snapshot(tmp / "mode-stock", "deb")
     engine = write_format_snapshot(
         tmp / "mode-engine", "deb",
         meta=frame_deb(good_segment["deb"]).replace(
-            " 0644 " + hashlib.sha256(
+            " 0644 0 0 " + hashlib.sha256(
                 good_segment["deb"].encode()
             ).hexdigest(),
-            " 0755 " + hashlib.sha256(
+            " 0755 0 0 " + hashlib.sha256(
                 good_segment["deb"].encode()
             ).hexdigest(),
             1,
@@ -8090,15 +8126,15 @@ try:
     # between arms diffs (the corpus extra hook's shape).
     script_stock = frame_apk(
         format_meta("apk", 9).split("\n", 1)[1].rsplit(
-            "signature = 0644\n", 1)[0],
-        ["script = .post-install 0644 " + "a" * 64,
-         "signature = 0644"],
+            "signature = 0644 0 0\n", 1)[0],
+        ["script = .post-install 0644 0 0 " + "a" * 64,
+         "signature = 0644 0 0"],
     )
     script_engine = frame_apk(
         format_meta("apk", 9).split("\n", 1)[1].rsplit(
-            "signature = 0644\n", 1)[0],
-        ["script = .post-install 0644 " + "b" * 64,
-         "signature = 0644"],
+            "signature = 0644 0 0\n", 1)[0],
+        ["script = .post-install 0644 0 0 " + "b" * 64,
+         "signature = 0644 0 0"],
     )
     stock = write_format_snapshot(
         tmp / "apk-script-stock", "apk", meta=script_stock)
@@ -8110,8 +8146,8 @@ try:
     # The verdict names the differing normalized lines, not
     # an opaque differs: both arms' script lines are in it.
     assert any(
-        "script = .post-install 0644 " + "a" * 64 in d
-        and "script = .post-install 0644 " + "b" * 64 in d
+        "script = .post-install 0644 0 0 " + "a" * 64 in d
+        and "script = .post-install 0644 0 0 " + "b" * 64 in d
         for d in diffs), diffs
     # Differing-line detail is capped per side, with the
     # overflow counted, and a pure reorder still names
@@ -10413,7 +10449,7 @@ try:
                 "Ar-Member: control.tar.xz 0644",
                 "Ar-Member: data.tar.xz 0644",
                 "Ar-Member: debian-binary 0644",
-                "Control-File: md5sums 0644 "
+                "Control-File: md5sums 0644 0 0 "
                 f"{hashlib.sha256(md5sums).hexdigest()}",
             ],
         )

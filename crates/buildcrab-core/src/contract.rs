@@ -6247,6 +6247,10 @@ mod tests {
             "%3Asecret",
             "token:SECRET",
             ">= a:b",
+            ">= 1:x",
+            ">= a:2",
+            ":2.0",
+            ">= 1:",
             ">= 1.0#fragment",
             ">= 1.0@host",
             ">= 1.0?x",
@@ -8163,6 +8167,7 @@ mod tests {
         versioned.contract_version = 7;
         assert_eq!(versioned.contract_version(), 7);
         assert_eq!(record.format(), "rpm");
+        assert_eq!(record.distro(), "example");
         assert_eq!(
             record.waived_differences(),
             ["scheduler incarnation".to_string()].as_slice()
@@ -8188,6 +8193,57 @@ mod tests {
         .with_waived_differences(vec!["scheduler incarnation".into()])
         .unwrap();
         assert_eq!(bare.serialize(StructLen).unwrap(), (9, 9));
+
+        // Claimed-entry declared length counts format,
+        // distro, mode, and evidence always, plus release
+        // and arches only when present.
+        let claimed = |release: Option<&str>, arches: Vec<String>| {
+            let mut entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
+            if let Some(release) = release {
+                entry = entry.with_release(release).unwrap();
+            }
+            entry
+                .with_arches(arches.clone())
+                .unwrap()
+                .with_evidence(
+                    ClaimEvidenceRecord::new(
+                        "run-1",
+                        ClaimEvidenceVerdict::Clean,
+                        vec!["hello".into()],
+                        "2026-12-21",
+                        BuildRequest::CONTRACT_VERSION,
+                        "rpm",
+                        "example",
+                        release.map(str::to_owned),
+                        arches,
+                        ExecutionMode::EngineRoot,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            claimed(None, Vec::new()).serialize(StructLen).unwrap(),
+            (4, 4)
+        );
+        assert_eq!(
+            claimed(Some("16.0"), Vec::new())
+                .serialize(StructLen)
+                .unwrap(),
+            (5, 5)
+        );
+        assert_eq!(
+            claimed(None, vec!["x86_64".into()])
+                .serialize(StructLen)
+                .unwrap(),
+            (5, 5)
+        );
+        assert_eq!(
+            claimed(Some("16.0"), vec!["x86_64".into()])
+                .serialize(StructLen)
+                .unwrap(),
+            (6, 6)
+        );
 
         // Zero and past the 2100 ceiling refuse on their
         // own; the ceiling itself is a plausible epoch.

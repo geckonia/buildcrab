@@ -2874,6 +2874,30 @@ pub struct SystemExecutor;
 /// pipe must not hang the executor.
 const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Bound on each container-cleanup phase: waiting for the
+/// runtime to write the cidfile, spawning the `rm -f`
+/// child, and waiting for it to finish.
+const CONTAINER_REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bounds the system executor runs under. Production uses
+/// `Default`; tests widen individual fields so they do not
+/// race host scheduling delay against production values.
+struct ExecutorBounds {
+    spawn_wait: std::time::Duration,
+    remove_wait: std::time::Duration,
+    drain_grace: std::time::Duration,
+}
+
+impl Default for ExecutorBounds {
+    fn default() -> Self {
+        Self {
+            spawn_wait: CONTAINER_REMOVE_WAIT,
+            remove_wait: CONTAINER_REMOVE_WAIT,
+            drain_grace: PIPE_DRAIN_GRACE,
+        }
+    }
+}
+
 /// A container run the executor can remove on timeout. Cleanup
 /// identity is the runtime-written container id in a cidfile:
 /// the caller's `--cidfile` when the invocation carries one
@@ -3231,10 +3255,40 @@ fn container_run(
     )))
 }
 
+/// Spawn, retrying `ExecutableFileBusy` until `bound`
+/// expires: a program file another process still holds
+/// open for writing (a just-written script whose write fd
+/// a forked sibling inherited, an engine binary being
+/// replaced) refuses exec transiently, and under load the
+/// holder can take a while to release it. Other spawn
+/// errors return at once.
+fn spawn_retry_busy(
+    mut command: impl FnMut() -> std::process::Command,
+    bound: std::time::Duration,
+) -> std::io::Result<std::process::Child> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match command().spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl ContainerRun {
-    /// Remove the container (`rm -f`), bounded: a hung engine
-    /// client is killed after the drain grace.
-    fn remove(&self, wait_for_cidfile: bool) {
+    /// Remove the container (`rm -f`); each phase (cidfile
+    /// wait, spawn, rm wait) is bounded by `bound`, and a
+    /// hung engine client is killed when its phase expires.
+    /// Production passes `CONTAINER_REMOVE_WAIT`; tests pass
+    /// explicit bounds so they widen the margin between a
+    /// slow fake runtime and the bound instead of racing
+    /// host scheduling delay against the production value.
+    fn remove(&self, wait_for_cidfile: bool, bound: std::time::Duration) {
         // The runtime may not have written the cidfile yet when
         // a short timeout fires under load; wait bounded for it
         // before falling back to a guessed name, or cleanup
@@ -3242,7 +3296,7 @@ impl ContainerRun {
         // one is created behind it.
         let deadline = std::time::Instant::now()
             + if wait_for_cidfile {
-                PIPE_DRAIN_GRACE * 4
+                bound
             } else {
                 std::time::Duration::ZERO
             };
@@ -3266,16 +3320,21 @@ impl ContainerRun {
         let Some(name) = id else {
             return;
         };
-        let mut command = std::process::Command::new(&self.program);
-        command
-            .args(["rm", "-f", &name])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let Ok(mut child) = command.spawn() else {
+        let Ok(mut child) = spawn_retry_busy(
+            || {
+                let mut command = std::process::Command::new(&self.program);
+                command
+                    .args(["rm", "-f", &name])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                command
+            },
+            bound,
+        ) else {
             return;
         };
-        let deadline = std::time::Instant::now() + PIPE_DRAIN_GRACE * 4;
+        let deadline = std::time::Instant::now() + bound;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => return,
@@ -3317,6 +3376,21 @@ impl ProcessExecutor for SystemExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
     ) -> Result<ProcessOutcome, ProcessError> {
+        self.execute_within(invocation, timeout, ExecutorBounds::default())
+    }
+}
+
+impl SystemExecutor {
+    /// `execute` with explicit bounds, so tests can widen
+    /// the margin between a slow fake runtime and the
+    /// bounds instead of racing host scheduling delay
+    /// against the production values.
+    fn execute_within(
+        &self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+        bounds: ExecutorBounds,
+    ) -> Result<ProcessOutcome, ProcessError> {
         use std::io::Read;
         use std::process::Stdio;
         let process_error = |error: std::io::Error| ProcessError {
@@ -3327,17 +3401,28 @@ impl ProcessExecutor for SystemExecutor {
             Some((container, invocation)) => (Some(container), invocation),
             None => (None, invocation.clone()),
         };
-        let mut command = invocation.to_command();
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command.spawn().map_err(process_error)?;
+        // The timeout clock starts before spawning, so time
+        // spent retrying a busy executable counts against it.
+        // A timeout too large to represent as an instant never
+        // expires; checked_add refuses the overflow panic.
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        let mut child = spawn_retry_busy(
+            || {
+                let mut command = invocation.to_command();
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    command.process_group(0);
+                }
+                command
+            },
+            bounds.spawn_wait,
+        )
+        .map_err(process_error)?;
         let pid = child.id();
         // Drain both pipes concurrently in chunks so a chatty
         // process cannot deadlock on a full pipe buffer, and the
@@ -3415,9 +3500,6 @@ impl ProcessExecutor for SystemExecutor {
                 }
             }
         };
-        // A timeout too large to represent as an instant never
-        // expires; checked_add refuses the overflow panic.
-        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
         let mut timed_out = false;
         let status = loop {
             // Keep draining while the process runs so output is
@@ -3437,7 +3519,7 @@ impl ProcessExecutor for SystemExecutor {
                         // the container running; remove it, then
                         // kill the client process group.
                         if let Some(container) = &container {
-                            container.remove(true);
+                            container.remove(true, bounds.remove_wait);
                         }
                         kill_process_group(pid);
                         let _ = child.kill();
@@ -3448,7 +3530,7 @@ impl ProcessExecutor for SystemExecutor {
                                     &receiver,
                                     &mut output,
                                     &mut readers_done,
-                                    PIPE_DRAIN_GRACE,
+                                    bounds.drain_grace,
                                 );
                                 return Err(process_error(error));
                             }
@@ -3460,12 +3542,17 @@ impl ProcessExecutor for SystemExecutor {
                     // container, kill the group, and reap before
                     // reporting, never leaving either running.
                     if let Some(container) = &container {
-                        container.remove(true);
+                        container.remove(true, bounds.remove_wait);
                     }
                     kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE);
+                    collect(
+                        &receiver,
+                        &mut output,
+                        &mut readers_done,
+                        bounds.drain_grace,
+                    );
                     return Err(process_error(error));
                 }
             }
@@ -3474,12 +3561,22 @@ impl ProcessExecutor for SystemExecutor {
         // a background process holding the pipes gets the grace,
         // then the group/container is killed and the drain is
         // abandoned rather than hanging on read_to_end.
-        if !collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE) {
+        if !collect(
+            &receiver,
+            &mut output,
+            &mut readers_done,
+            bounds.drain_grace,
+        ) {
             if let Some(container) = &container {
-                container.remove(false);
+                container.remove(false, bounds.remove_wait);
             }
             kill_process_group(pid);
-            collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE);
+            collect(
+                &receiver,
+                &mut output,
+                &mut readers_done,
+                bounds.drain_grace,
+            );
         }
         #[cfg(unix)]
         let signal = {
@@ -6716,7 +6813,7 @@ mod tests {
                     program: "sh".into(),
                     args: vec!["-c".into(), "sleep 30 & echo started; wait".into()],
                 },
-                Some(std::time::Duration::from_millis(200)),
+                Some(std::time::Duration::from_secs(2)),
             )
             .unwrap();
         assert!(outcome.timed_out);
@@ -6752,7 +6849,18 @@ mod tests {
     fn system_executor_step_exit_leaving_background_process_does_not_hang() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("grandchild-ran");
-        let script = format!("(sleep 1; touch {}) & echo hi", marker.display());
+        let pidfile = dir.path().join("grandchild-pid");
+        // The step waits for the grandchild to record its pid
+        // before exiting, so the kill assertion synchronises
+        // on the pid instead of racing the grandchild's sleep
+        // against the drain grace.
+        let script = format!(
+            "sh -c 'echo $$ > {pid}; sleep 30; touch {marker}' & \
+             n=0; while [ ! -s {pid} ] && [ $n -lt 3000 ]; do \
+             sleep 0.01; n=$((n+1)); done; echo hi",
+            pid = pidfile.display(),
+            marker = marker.display()
+        );
         let started = std::time::Instant::now();
         let outcome = SystemExecutor
             .execute(
@@ -6769,9 +6877,33 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(10),
             "executor hung on background grandchild pipes"
         );
-        // The process group was killed, so the grandchild never
-        // reaches its touch.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // The process group was killed, so the grandchild is
+        // gone long before its sleep could reach the touch.
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "grandchild never recorded its pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            // A zombie orphan not yet reaped still answers
+            // kill -0; its ps state gives it away.
+            let alive = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && !String::from_utf8_lossy(&output.stdout)
+                            .trim()
+                            .starts_with('Z')
+                });
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background grandchild {pid} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!marker.exists(), "background grandchild survived");
     }
 
@@ -6793,13 +6925,22 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Wide cleanup bound: the cidfile lands after the
+        // timeout, and host scheduling delay must not eat
+        // the margin before cleanup reads it or the rm
+        // child logs.
         let outcome = SystemExecutor
-            .execute(
+            .execute_within(
                 &Invocation {
                     program: script.display().to_string(),
                     args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 },
                 Some(std::time::Duration::from_millis(200)),
+                ExecutorBounds {
+                    spawn_wait: std::time::Duration::from_secs(30),
+                    remove_wait: std::time::Duration::from_secs(30),
+                    ..ExecutorBounds::default()
+                },
             )
             .unwrap();
         assert!(outcome.timed_out);
@@ -7291,12 +7432,76 @@ mod tests {
         assert!(caller.exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_retry_busy_retries_only_busy_until_bound() {
+        // Holding a write fd on a script makes exec refuse
+        // with ExecutableFileBusy deterministically.
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+
+        // Busy first, then a runnable program: retried.
+        let attempts = AtomicUsize::new(0);
+        let mut child = spawn_retry_busy(
+            || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::process::Command::new(&script)
+                } else {
+                    std::process::Command::new("true")
+                }
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+
+        // Busy past the bound: the busy error surfaces.
+        let attempts = AtomicUsize::new(0);
+        let error = spawn_retry_busy(
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::process::Command::new(&script)
+            },
+            std::time::Duration::from_millis(600),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        drop(held);
+
+        // A non-busy spawn error returns at once.
+        let attempts = AtomicUsize::new(0);
+        let error = spawn_retry_busy(
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::process::Command::new(dir.path().join("missing"))
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn container_remove_waits_for_slow_rm_child() {
         // An rm child slower than one drain grace but well
         // inside the bounded wait must finish, not be killed
-        // at the first grace expiry.
+        // at the first grace expiry. The test bound is wide
+        // so host scheduling delay cannot eat the margin;
+        // the production bound is pinned by value.
+        assert_eq!(PIPE_DRAIN_GRACE, std::time::Duration::from_millis(500));
+        assert_eq!(CONTAINER_REMOVE_WAIT, std::time::Duration::from_secs(2));
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("rm-done");
@@ -7315,7 +7520,7 @@ mod tests {
             owned_cidfile: false,
             fallback_name: None,
         };
-        run.remove(false);
+        run.remove(false, std::time::Duration::from_secs(30));
         assert!(marker.exists(), "rm child killed before finishing");
     }
 
@@ -7493,7 +7698,7 @@ mod tests {
             owned_cidfile: false,
             fallback_name: None,
         };
-        run.remove(true);
+        run.remove(true, std::time::Duration::from_secs(30));
         stop.store(true, Ordering::SeqCst);
         writer.join().unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f final-id\n");
@@ -7621,7 +7826,7 @@ mod tests {
             owned_cidfile: false,
             fallback_name: None,
         };
-        run.remove(true);
+        run.remove(true, std::time::Duration::from_secs(30));
         writer.join().unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f late-id\n");
     }
@@ -7638,7 +7843,7 @@ mod tests {
         let script = dir.path().join("podman");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nsleep 3\ntouch {}\n", marker.display()),
+            format!("#!/bin/sh\nsleep 30\ntouch {}\n", marker.display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7651,9 +7856,9 @@ mod tests {
             fallback_name: None,
         };
         let started = std::time::Instant::now();
-        run.remove(false);
+        run.remove(false, std::time::Duration::from_millis(600));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(2900),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "rm child waited out past the bounded wait"
         );
         assert!(!marker.exists(), "rm child ran to completion");
@@ -7665,13 +7870,20 @@ mod tests {
         // Output a background process writes to the step pipes
         // inside the drain grace is collected, not cut off at
         // the step's own exit.
+        // Wide drain grace so host scheduling delay cannot
+        // push the late write past it; the production grace
+        // is pinned by value in the slow-rm test.
         let outcome = SystemExecutor
-            .execute(
+            .execute_within(
                 &Invocation {
                     program: "sh".into(),
                     args: vec!["-c".into(), "(sleep 0.15; echo late) & echo early".into()],
                 },
                 None,
+                ExecutorBounds {
+                    drain_grace: std::time::Duration::from_secs(30),
+                    ..ExecutorBounds::default()
+                },
             )
             .unwrap();
         assert_eq!(outcome.exit_code, Some(0));
@@ -7702,7 +7914,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.exit_code, Some(0));
         assert!(outcome.output.contains("hi"), "{outcome:?}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

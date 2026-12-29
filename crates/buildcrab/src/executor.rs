@@ -1995,7 +1995,7 @@ mod tests {
         let outcome = executor
             .run_step(
                 &step("sh", &["-c", "sleep 30 & echo started; wait"]),
-                Some(Duration::from_millis(200)),
+                Some(Duration::from_secs(2)),
             )
             .unwrap();
         assert!(outcome.timed_out);

@@ -977,16 +977,45 @@ def apk_waived_artifact(name):
     )
 
 
-def apk_index_shape(content):
-    """Exactly the signed modelled index members.
+def _apk_description_shape(content):
+    """abuild's DESCRIPTION: a printable repository line.
 
-    One non-empty `.SIGN.RSA.<key>.rsa.pub` signature
-    member and one non-empty `APKINDEX` regular file,
-    judged through tar_model: an empty, duplicated, or
-    extra member, a missing or empty signature, or a
-    non-regular member is not the waived engine index.
-    Decompression is capped at the evidence cap: a gzip
-    bomb is malformed evidence, never an OOM.
+    abuild defaults the index description to
+    "$repo $(git describe)", so the member is one
+    printable ASCII line of repository/version tokens
+    (a trailing space where git describe is empty, one
+    optional final newline), judged by that shape and
+    never by exact text: the repository name and the
+    describe stamp are build state, not engine output.
+    """
+    try:
+        text = content.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    if text.endswith("\n"):
+        text = text[:-1]
+    return bool(re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._+~:/@-]{0,127}"
+        r"( [A-Za-z0-9][A-Za-z0-9._+~:/@-]{0,127}){0,3} ?",
+        text,
+    ))
+
+
+def apk_index_shape(content):
+    """Exactly the signed modelled index members, in order.
+
+    abuild's APKINDEX.tar.gz is the signature segment
+    concatenated ahead of the index segment: one
+    non-empty `.SIGN.RSA.<key>.rsa.pub` signature member,
+    then `DESCRIPTION`, then `APKINDEX`, each a non-empty
+    regular file, judged through tar_model. The
+    two-member shape, an empty, duplicated, or extra
+    member, a wrong order, a missing or empty signature,
+    a DESCRIPTION outside its printable repository
+    shape, or a non-regular member is not the waived
+    engine index. Decompression is capped at the
+    evidence cap: a gzip bomb is malformed evidence,
+    never an OOM.
     """
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
@@ -997,21 +1026,19 @@ def apk_index_shape(content):
         members = tar_model.tar_members(tar, "APKINDEX.tar.gz")
     except Exception:
         return False
-    if len(members) != 2:
+    if len(members) != 3:
         return False
-    index = [m for m in members if m[0] == "APKINDEX"]
-    signature = [
-        m for m in members
-        if re.fullmatch(
-            r"\.SIGN\.RSA\.(?:[A-Za-z0-9][A-Za-z0-9._@+-]*"
-            r"|-[0-9a-f]+)\.rsa\.pub",
-            m[0],
-        )
-    ]
+    names = [name for name, _info, _content in members]
+    if names[1:] != ["DESCRIPTION", "APKINDEX"] or not re.fullmatch(
+        r"\.SIGN\.RSA\.(?:[A-Za-z0-9][A-Za-z0-9._@+-]*"
+        r"|-[0-9a-f]+)\.rsa\.pub",
+        names[0],
+    ):
+        return False
     return (
-        len(index) == 1
-        and len(signature) == 1
-        and all(info.isfile() and content for _n, info, content in members)
+        all(info.isfile() and member_content
+            for _n, info, member_content in members)
+        and _apk_description_shape(members[1][2])
     )
 
 
@@ -8579,6 +8606,59 @@ def source_tarball_rows(path, name=None, stamp=None, root=False):
         return None, f"{what} is not readable evidence: {error!r}"
 
 
+def differing_lines_detail(stock_lines, engine_lines):
+    """Capped differing normalized lines for a verdict.
+
+    An opaque "meta differs" sends the reader back to the
+    snapshots to find which line moved; the verdict names
+    the stock-only and engine-only lines instead, capped
+    per side with the overflow counted and long lines
+    truncated, so a wholesale meta change cannot flood
+    the verdict. A pure reorder has no stock/engine-only
+    lines, so it names the first position that moved.
+    """
+    def capped(lines):
+        shown = [
+            line if len(line) <= 160 else line[:157] + "..."
+            for line in lines[:6]
+        ]
+        detail = repr(shown)
+        if len(lines) > 6:
+            detail += f" (+{len(lines) - 6} more)"
+        return detail
+
+    def only(lines, other):
+        remaining = {}
+        for line in other:
+            remaining[line] = remaining.get(line, 0) + 1
+        out = []
+        for line in lines:
+            if remaining.get(line):
+                remaining[line] -= 1
+            else:
+                out.append(line)
+        return out
+
+    stock_only = only(stock_lines, engine_lines)
+    engine_only = only(engine_lines, stock_lines)
+    if stock_only or engine_only:
+        return (
+            f"stock-only {capped(stock_only)} "
+            f"engine-only {capped(engine_only)}"
+        )
+    for position, (stock_line, engine_line) in enumerate(
+            zip(stock_lines, engine_lines)):
+        if stock_line != engine_line:
+            return (
+                "same lines in different order at "
+                f"{position}: stock "
+                f"{capped(stock_lines[position:position + 6])} "
+                f"engine "
+                f"{capped(engine_lines[position:position + 6])}"
+            )
+    return "same lines in different order"
+
+
 def compare(
     stock_dir,
     engine_dir,
@@ -9237,6 +9317,7 @@ def compare(
                                 f"for {raw_names[label]!r}"
                             )
                     same = parsed["stock"] == parsed["engine"]
+                    detail_lines = parsed
                 else:
                     own_names = {
                         parsed["name"]
@@ -9268,8 +9349,18 @@ def compare(
                             buildenv_by_label[label][1], own_names,
                         )
                     same = meta_texts["stock"] == meta_texts["engine"]
+                    detail_lines = {
+                        label: meta_texts[label].splitlines()
+                        for label in ("stock", "engine")
+                    }
                 if not same:
-                    diffs.append(f"{fmt} {kind} differs for {identity!r}")
+                    diffs.append(
+                        f"{fmt} {kind} differs for {identity!r}: "
+                        + differing_lines_detail(
+                            detail_lines["stock"],
+                            detail_lines["engine"],
+                        )
+                    )
         else:
             contents = {}
             reported = set()

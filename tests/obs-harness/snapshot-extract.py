@@ -949,15 +949,20 @@ def normalized_buildinfo_digest(content, context):
     Build date, build/start directories, and packager name
     the build; the installed list is the build
     environment closure, which the arms legitimately
-    resolve differently. Format, package identity (pkgver
-    with its incarnation slot normalized), architecture,
-    build tool, and buildenv/options are evidence and
-    compare. A malformed or identity-less member refuses
-    instead of waiving by mode alone.
+    resolve differently. pkgbuild_sha256sum hashes the
+    staged PKGBUILD: the engine stamps the scheduler
+    pkgrel into its staged copy while stock builds the
+    plain recipe, so the hash necessarily differs between
+    arms and recipe identity is pinned instead by the
+    _buildenv srcmd5 comparison. Format, package identity
+    (pkgver with its incarnation slot normalized),
+    architecture, build tool, and buildenv/options are
+    evidence and compare. A malformed or identity-less
+    member refuses instead of waiving by mode alone.
     """
     text = decode_meta(content, f"{context} .BUILDINFO")
     drop = {"builddate", "builddir", "startdir", "packager",
-            "installed"}
+            "installed", "pkgbuild_sha256sum"}
     repeatable = {"buildenv", "options", "installed"}
     seen = set()
     lines = []
@@ -996,6 +1001,11 @@ def normalized_buildinfo_digest(content, context):
                 raise ExtractError(
                     f"{context} .BUILDINFO installed is "
                     f"malformed: {line!r}")
+            if key == "pkgbuild_sha256sum" and not re.fullmatch(
+                    r"[0-9a-f]{64}", value):
+                raise ExtractError(
+                    f"{context} .BUILDINFO pkgbuild_sha256sum "
+                    f"is malformed: {line!r}")
             if key in ("builddir", "startdir") and (
                     not value.startswith("/")
                     or any(ord(char) < 0x20

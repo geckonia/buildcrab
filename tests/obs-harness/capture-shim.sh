@@ -12,14 +12,16 @@
 # --wipe is recorded refusing, never masked by the stock engine.
 # The one exception is the repro uid/gid dimension: with
 # REPRO_UID_GID set (run-harness.sh repro mode only), a
-# well-formed build invocation delegates with --uid rewritten
+# well-formed build invocation (no lifecycle verb,
+# exactly one recipe) delegates with --uid rewritten
 # to that pair -- added before the recipe when bs_worker
 # passed none, with --norootforbuild stripped so the pair is
 # not refused as disagreeing with the abuild identity.
-# Lifecycle and malformed argv delegate verbatim, as does
-# every invocation with REPRO_UID_GID unset; a malformed
-# REPRO_UID_GID delegates verbatim and fails recording
-# closed on an accepted build instead of perturbing by
+# Lifecycle, malformed, and every other argv shape
+# delegate verbatim, as does every invocation with
+# REPRO_UID_GID unset; a malformed REPRO_UID_GID
+# delegates verbatim and fails recording closed on an
+# accepted well-formed build instead of perturbing by
 # accident.
 # STOCK_ENGINE remains as a fallback spelling for the target.
 #
@@ -144,13 +146,17 @@ elif [ "$lifecycle" -eq 0 ]; then
     rec_fail=1
 fi
 
-# Repro uid/gid rewrite (see header): build argv only,
-# well-formed only, REPRO_UID_GID modelled only. The
+# Repro uid/gid rewrite (see header): well-formed
+# build argv only -- no lifecycle verb, exactly one
+# recipe -- and REPRO_UID_GID modelled only. A verb
+# beside a recipe, no recipe, or several recipes is
+# not a build shape the rewrite may touch. The
 # delegated argv is recorded beside the received argv
 # either way, so the evidence shows both shapes.
 delegated=("$@")
 if [ -n "${REPRO_UID_GID:-}" ] && [ "$lifecycle" -eq 0 ] \
-    && [ "$grammar_ok" -eq 1 ] && [ "$EG_BAD" -eq 0 ]; then
+    && [ "$grammar_ok" -eq 1 ] && [ "$EG_BAD" -eq 0 ] \
+    && [ "$EG_VERBS" -eq 0 ] && [ "$EG_RECIPES" -eq 1 ]; then
     if [[ $REPRO_UID_GID =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]; then
         rewritten=()
         argv_copy=("$@")
@@ -185,31 +191,27 @@ if [ -n "${REPRO_UID_GID:-}" ] && [ "$lifecycle" -eq 0 ] \
             esac
         done
         if [ "$uid_seen" -eq 0 ]; then
-            if [ "$EG_RECIPE_INDEX" -ge 0 ]; then
-                # Insert before the recipe, counting the
-                # tokens the rewrite dropped before it.
-                insert_at=0
-                j=0
-                while [ "$j" -lt "$EG_RECIPE_INDEX" ]; do
-                    case "${argv_copy[j]}" in
-                        --norootforbuild|-norootforbuild) ;;
-                        --kiwi-parameter|-kiwi-parameter)
-                            # Flag plus its verbatim value.
-                            insert_at=$((insert_at + 2))
-                            j=$((j + 1))
-                            ;;
-                        *) insert_at=$((insert_at + 1)) ;;
-                    esac
-                    j=$((j + 1))
-                done
-                delegated=(
-                    "${rewritten[@]:0:insert_at}"
-                    --uid "$REPRO_UID_GID"
-                    "${rewritten[@]:insert_at}"
-                )
-            else
-                delegated=("${rewritten[@]}" --uid "$REPRO_UID_GID")
-            fi
+            # Insert before the one recipe, counting the
+            # tokens the rewrite dropped before it.
+            insert_at=0
+            j=0
+            while [ "$j" -lt "$EG_RECIPE_INDEX" ]; do
+                case "${argv_copy[j]}" in
+                    --norootforbuild|-norootforbuild) ;;
+                    --kiwi-parameter|-kiwi-parameter)
+                        # Flag plus its verbatim value.
+                        insert_at=$((insert_at + 2))
+                        j=$((j + 1))
+                        ;;
+                    *) insert_at=$((insert_at + 1)) ;;
+                esac
+                j=$((j + 1))
+            done
+            delegated=(
+                "${rewritten[@]:0:insert_at}"
+                --uid "$REPRO_UID_GID"
+                "${rewritten[@]:insert_at}"
+            )
         else
             delegated=("${rewritten[@]}")
         fi

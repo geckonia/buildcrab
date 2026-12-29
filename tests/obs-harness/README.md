@@ -282,10 +282,16 @@ buildhost/buildtime and payload-mtime waivers to exact
 profile values; without it the waivers stay. A clean gate
 run is evidence toward a reproducibility claim, not the
 claim itself. The build uid/gid perturbs through the
-capture shim rewriting the engine argv `--uid` (baseline
-399:399, perturbed 1000:1000, `--norootforbuild`
-stripped, lifecycle verbatim, `argv` and
-`argv-delegated` both recorded), the worker id is held
+capture shim rewriting the engine argv `--uid` on
+well-formed build invocations only (baseline 399:399,
+perturbed 1000:1000, `--norootforbuild` stripped,
+lifecycle and every other shape verbatim, `argv` and
+`argv-delegated` both recorded); the driver verifies
+every build capture's delegated argv carries exactly
+the declared pair on every `--uid` token and no
+`--norootforbuild` outside a `--kiwi-parameter`
+value, failing the package in that arm otherwise.
+The worker id is held
 stable across arms so the perturbed hostname leaves no
 stale registration (worker-entry verifies it with
 `uname -n`), and directory

@@ -28,7 +28,11 @@
 # reproducibility by itself: the claim needs a clean gate
 # run recorded as evidence; the build uid/gid perturbs
 # through the capture shim rewriting the engine argv
-# --uid (baseline 399:399, perturbed 1000:1000), and
+# --uid (baseline 399:399, perturbed 1000:1000); every
+# build capture's delegated argv is verified to carry
+# exactly the declared pair on every --uid token and
+# no --norootforbuild outside a --kiwi-parameter
+# value, or the package fails in that arm, and
 # directory
 # order is perturbed only as the worker statedir/build
 # listing order, and the worker id is held stable across
@@ -965,6 +969,60 @@ recorded_recipe_identity() {
     esac
 }
 
+# verify_delegated_uid_gid: $1 = a build capture's
+# argv-delegated file, $2 = the arm's declared repro
+# uid:gid pair. The declaration in repro-env.json is
+# an assertion until the delegated argv proves it:
+# at least one --uid token (every spelling) must be
+# present, every --uid token must carry exactly the
+# declared pair, and no --norootforbuild may survive
+# outside a --kiwi-parameter value, whose token is
+# verbatim kiwi-ng spelling, never an engine flag
+# (the one value the grammar takes dash-prefixed, so
+# no other flag value can spell either token in a
+# well-formed build argv). A missing, symlinked,
+# non-regular, unreadable, or empty file refuses.
+verify_delegated_uid_gid() {
+    local file="$1" pair="$2" token uid_seen=0
+    local -a tokens=()
+    if [ -L "$file" ] || [ ! -f "$file" ] \
+        || [ ! -r "$file" ] || [ ! -s "$file" ]; then
+        return 1
+    fi
+    while IFS= read -r token || [ -n "$token" ]; do
+        tokens+=("$token")
+    done < "$file" || return 1
+    local i=0 n=${#tokens[@]}
+    while [ "$i" -lt "$n" ]; do
+        token="${tokens[i]}"
+        i=$((i + 1))
+        case "$token" in
+            --kiwi-parameter|-kiwi-parameter)
+                [ "$i" -lt "$n" ] || return 1
+                i=$((i + 1))
+                ;;
+            --kiwi-parameter=*|-kiwi-parameter=*)
+                [ -n "${token#*=}" ] || return 1
+                ;;
+            --norootforbuild|-norootforbuild|\
+            --norootforbuild=*|-norootforbuild=*)
+                return 1
+                ;;
+            --uid|-uid)
+                [ "$i" -lt "$n" ] || return 1
+                [ "${tokens[i]}" = "$pair" ] || return 1
+                i=$((i + 1))
+                uid_seen=1
+                ;;
+            --uid=*|-uid=*)
+                [ "${token#*=}" = "$pair" ] || return 1
+                uid_seen=1
+                ;;
+        esac
+    done
+    [ "$uid_seen" -eq 1 ]
+}
+
 find_capture() {
     # $1 = package, $2 = expected engine target. Sets
     # CAPTURE_DIR to the newest complete capture recorded
@@ -980,7 +1038,13 @@ find_capture() {
     # is another package's dispatch is skipped however
     # incomplete it is, since a concurrent build of another
     # package is still being recorded while this package
-    # is judged. Unreadable evidence beside a complete
+    # is judged. In repro mode a complete capture
+    # whose delegated argv does not carry exactly the
+    # declared --uid pair (verify_delegated_uid_gid) sets
+    # CAPTURE_UID_GID_BAD and still counts, so the caller
+    # fails the package in that arm on observed evidence
+    # instead of the declaration passing as assertion.
+    # Unreadable evidence beside a complete
     # capture gets the same grace to settle (a same-package
     # retry or lifecycle call still being written) before
     # the caller fails on it. Fails when no complete
@@ -1007,6 +1071,7 @@ find_capture() {
     CAPTURE_COUNT=0
     CAPTURE_WRONG_TARGET=0
     CAPTURE_UNREADABLE=0
+    CAPTURE_UID_GID_BAD=0
     if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
         || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         # Capture evidence that cannot be enumerated proves
@@ -1216,6 +1281,14 @@ $quoted
                 fi
                 CAPTURE_UNREADABLE=1
                 continue
+            fi
+            if [ "$MODE" = repro ] \
+                && ! verify_delegated_uid_gid \
+                    "$d/argv-delegated" "$REPRO_UID_GID"; then
+                if [ "$CAPTURE_UID_GID_BAD" -eq 0 ]; then
+                    echo "run-harness: $pkg capture $d delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID, or carries --norootforbuild" >&2
+                fi
+                CAPTURE_UID_GID_BAD=1
             fi
             CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
             if [ -z "$CAPTURE_DIR" ] || [ "$d" -nt "$CAPTURE_DIR" ]; then
@@ -2046,12 +2119,18 @@ run_arm() {
             if [ "$CAPTURE_UNREADABLE" -ne 0 ]; then
                 package_fail "$arm/$pkg: a new capture is unreadable or symlinked; capture evidence cannot be enumerated"
             fi
+            if [ "$CAPTURE_UID_GID_BAD" -ne 0 ]; then
+                package_fail "$arm/$pkg: a build capture delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID"
+            fi
         else
             if [ "$CAPTURE_WRONG_TARGET" -ne 0 ]; then
                 package_fail "$arm/$pkg: a capture delegated to the wrong engine"
             fi
             if [ "$CAPTURE_UNREADABLE" -ne 0 ]; then
                 package_fail "$arm/$pkg: a new capture is unreadable or symlinked; capture evidence cannot be enumerated"
+            fi
+            if [ "$CAPTURE_UID_GID_BAD" -ne 0 ]; then
+                package_fail "$arm/$pkg: a build capture delegated argv does not carry exactly the declared repro --uid $REPRO_UID_GID"
             fi
             # find_capture already judged the exit code
             # and recorded inputs of every capture that

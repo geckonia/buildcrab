@@ -128,11 +128,17 @@ byte-identical artifact manifest, naming the first
 differing artifact; an unperturbed rerun, a differing
 declared epoch/profile, or malformed evidence refuses.
 The build uid/gid perturbs through the capture shim,
-which rewrites the engine argv `--uid` on build
-invocations (baseline 399:399, the abuild identity,
-perturbed 1000:1000; `--norootforbuild` stripped so the
-pair is not refused as disagreeing, lifecycle calls
-delegated verbatim, both argv shapes recorded). The
+which rewrites the engine argv `--uid` on well-formed
+build invocations only (baseline 399:399, the abuild
+identity, perturbed 1000:1000; `--norootforbuild`
+stripped so the pair is not refused as disagreeing,
+lifecycle and every other shape delegated verbatim,
+both argv shapes recorded). The declared pair is not
+taken on assertion: the driver verifies every build
+capture's delegated argv carries exactly that pair on
+every `--uid` token and no `--norootforbuild` outside
+a `--kiwi-parameter` value, failing the package in
+that arm otherwise. The
 worker id is held stable across arms so the perturbed
 hostname leaves no stale registration, and worker-entry
 verifies the container hostname with `uname -n` before

@@ -19,9 +19,8 @@
 # recipe name, so its project carries the Tumbleweed
 # config and download element directly, with no auxiliary
 # project and no corpus/<backend>.conf of its own.
-# Claimed entries (the README status line) compare
-# clean on their smoke legs; the
-# full-tier corpus is local only. A wrong
+# Smoke legs compare clean in CI; the full-tier corpus
+# is local only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
 # geectl's tests/local_build_e2e/provision-fixture.sh; the

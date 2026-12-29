@@ -23,16 +23,12 @@ expose them. Lifecycle calls delegate the same way: an engine
 that refuses `--kill` or `--wipe` is recorded refusing, never
 masked by the stock engine.
 
-The claimed entries are the README status line. Their
-comparisons must stay clean: the assertions are not
-weakened to pass, and every package is attempted so all
-differences report together. Full-tier packages beyond a
-claimed shape (the deb stock/debtransform shapes; the rpm
-modulemd package on the Leap and aarch64 entries) are
-corpus-modelled, not claimed; adding a package to the
-tier never claims it. An unclaimed entry is refused by
-the engine at init; its dual-run runs under the same
-assertions locally and has no CI leg.
+Comparisons must stay clean on every leg: the
+assertions are not weakened to pass, and every package
+is attempted so all differences report together.
+Modelled semantics execute on every tuple; a leg with
+no CI entry dual-runs under the same assertions
+locally.
 
 A corpus run records nothing in the code: a clean run
 changes nothing and needs no stamp update, and a run that
@@ -48,7 +44,7 @@ pins on the factory cross variants), deb `netbase`/`hostname`
 Kiwi's real tier pins `tumbleweed-container` and
 preinstallimage's pins the openSUSE:Factory
 `preinstallimage-base` recipe at a pinned revision, the
-same way; they claim nothing.
+same way.
 The synthetic corpus cannot cover real recipe shapes --
 large dependency closures, scriptlets, `%check`,
 debuginfo, subpackages -- so this tier runs beside the
@@ -80,8 +76,8 @@ dimension: `tumbleweed`, `leap`, `factory-aarch64`,
 `factory-riscv64` select the OBS project, download
 repository, project config, and fixture arch as one
 identity; the corpus packages and assertions are the
-same. The factory-i586 leg (the baselibs leg, not
-claimed, #158) builds i586 against
+same. The factory-i586 leg (the baselibs leg) builds
+i586 against
 the ports/i586 repository and paths to an auxiliary
 x86_64 Tumbleweed project
 (`buildcrab:stage2-rpm-i586-kernel`): the maintained
@@ -93,7 +89,7 @@ export-target arch under an ExportFilter-only config --
 the stock Factory shape (both arches in one project,
 kernel exported across) split so the corpus builds
 i586 only. The factory-ppc64le, factory-s390x, and
-factory-riscv64 legs (not claimed, #157) build against
+factory-riscv64 legs build against
 the ports/ppc, ports/zsystems, and ports/riscv
 repositories. The cross legs run the worker with
 `--arch <arch>` and execute the build root through the
@@ -119,11 +115,9 @@ waived host-compression choices.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, preinstallimage, docker, and
-productcompose (kiwi, preinstallimage, docker, and
-productcompose are unclaimed: smoke and full tiers
-dual-run against stock and report differences, the
-engine refusing the unclaimed entry at init, and no CI
-leg gates them. Kiwi's real tier pins the upstream
+productcompose (smoke and full tiers dual-run against
+stock and report differences on every leg. Kiwi's real
+tier pins the upstream
 kiwi-descriptions Tumbleweed container description, its
 network repository dropped at fetch since the OBS project
 path supplies the fixture repository, and
@@ -143,14 +137,12 @@ preinstallimage aarch64 leg, `buildcrab:stage2-<backend>`
 for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
-upload files are single-sourced in `corpus.sh`. Apk on
-Alpine 3.20 x86_64 is claimed like the other backends,
-with its own smoke CI leg; the engine-only
-repository index and ephemeral signing public key are named
-waived differences the comparator shape-checks.
+upload files are single-sourced in `corpus.sh`. The apk
+engine-only repository index and ephemeral signing
+public key are named waived differences the comparator
+shape-checks.
 
-Only claimed entries have CI legs. Their
-repository shapes, as provisioned by
+Repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project
 (`buildcrab:stage2-deb`) whose repository carries a
 download-on-demand element (repotype deb against Debian
@@ -228,12 +220,9 @@ itself.
 engine-only (`run-harness.sh smoke <backend> engine`): the
 buildcrab arm alone, gated on the corpus shape (expected
 result and binaries per package). CI never dual-runs: the
-stock comparison is local, and a claimed entry does not
-re-run the stock arm on every change. Only claimed
-entries have a leg (rpm, rpm-leap, rpm-aarch64, deb,
-arch, flatpak, and apk; the claimed entries are the
-top-level README status line); claiming a backend adds
-its leg in the claiming change. The job runs weekly and
+stock comparison is local, and CI does not re-run the
+stock arm on every change. The workflow file lists the
+CI legs. The job runs weekly and
 on manual
 dispatch, and never runs the full corpus. Artifacts carry
 the engine-only report with the captures either way.

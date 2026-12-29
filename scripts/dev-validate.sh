@@ -40,17 +40,35 @@ for b in rpm deb arch flatpak apk kiwi; do
     printf "%s\n" "${full[@]}" | grep -qx "$pkg"
   done
 done
-# Kiwi is unclaimed: the loop above
-# validates smoke/full/real (real pins the upstream
-# Tumbleweed container description); the aarch64
-# identity validates here too.
+# Kiwi: the loop above validates smoke/full/real (real
+# pins the upstream Tumbleweed container description);
+# the aarch64 identity validates here too.
 validate_fixture_identity kiwi factory-aarch64 >/dev/null
 tier_packages kiwi full; [ "${#PACKAGES[@]}" -gt 3 ]
-# Preinstallimage is unclaimed with no
-# failing package: identity, smoke, full, and real tiers
-# validate (full strictly extends smoke; the real tier
-# pins the Factory preinstallimage-base recipe and
-# claims nothing).
+# Docker and productcompose identities and tiers
+# validate on both legs the same way.
+for b in docker productcompose; do
+  validate_fixture_identity "$b" tumbleweed >/dev/null
+  validate_fixture_identity "$b" factory-aarch64 >/dev/null
+  tier_packages "$b" smoke; smoke=("${PACKAGES[@]}")
+  tier_packages "$b" full; full=("${PACKAGES[@]}")
+  [ "${#smoke[@]}" -gt 0 ]
+  [ "${#full[@]}" -gt "${#smoke[@]}" ]
+  unique "${smoke[@]}"
+  unique "${full[@]}"
+  for pkg in "${smoke[@]}"; do
+    printf "%s\n" "${full[@]}" | grep -qx "$pkg"
+  done
+done
+# Rpm variant identities validate: leap, the qemu cross
+# legs, and the i586 baselibs leg.
+for v in leap factory-aarch64 factory-i586 factory-ppc64le factory-s390x factory-riscv64; do
+  validate_fixture_identity rpm "$v" >/dev/null
+done
+# Preinstallimage has no failing package: identity,
+# smoke, full, and real tiers validate (full strictly
+# extends smoke; the real tier pins the Factory
+# preinstallimage-base recipe).
 validate_fixture_identity preinstallimage tumbleweed >/dev/null
 validate_fixture_identity preinstallimage factory-aarch64 >/dev/null
 tier_packages preinstallimage smoke; smoke=("${PACKAGES[@]}")

@@ -22,6 +22,7 @@
 #   EG_HAS_ROOT   a root flag was seen
 #   EG_ROOT       last root value
 #   EG_RECIPE     last positional
+#   EG_RECIPE_INDEX  argv index of the last positional (-1)
 # EG_* are the parse result, read by the callers.
 # shellcheck disable=SC2034
 engine_grammar_parse() {
@@ -34,6 +35,7 @@ engine_grammar_parse() {
     EG_HAS_ROOT=0
     EG_ROOT=""
     EG_RECIPE=""
+    EG_RECIPE_INDEX=-1
     local i=0 n=${#args[@]}
     while [ "$i" -lt "$n" ]; do
         token="${args[$i]}"
@@ -43,6 +45,7 @@ engine_grammar_parse() {
             *)
                 EG_RECIPES=$((EG_RECIPES + 1))
                 EG_RECIPE="$token"
+                EG_RECIPE_INDEX=$((i - 1))
                 continue
                 ;;
         esac

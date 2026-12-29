@@ -142,6 +142,19 @@ case "${REPRO_DIR_ORDER:-sorted}" in
         exit 1
         ;;
 esac
+# The repro build uid/gid (capture-shim rewrites the
+# engine argv --uid to it): modelled pair or refuse
+# before setup, never perturb by accident.
+if [ -n "${REPRO_UID_GID:-}" ] \
+    && ! [[ $REPRO_UID_GID =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]; then
+    echo "worker-entry: REPRO_UID_GID is not a uid:gid pair: $REPRO_UID_GID" >&2
+    exit 1
+fi
+# The repro hostname is the container hostname compose
+# set; the kernel name itself (uname -n), not the
+# shell's possibly stale $HOSTNAME, is what the worker
+# id check below verifies it against.
+actual_hostname="$(uname -n)"
 worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$worker_dir/corpus.sh"
@@ -234,7 +247,7 @@ setup_build_dir() {
 }
 
 mkdir -p "$build_root" /var/cache/obs/worker/cache
-echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted} hostname=$HOSTNAME"
+echo "worker-entry: repro outer home=$HOME build_path=$build_root cpu_affinity=${REPRO_CPU_AFFINITY:-unpinned} dir_order=${REPRO_DIR_ORDER:-sorted} hostname=$actual_hostname uid_gid=${REPRO_UID_GID:-stock}"
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"
@@ -339,10 +352,10 @@ chown -R obsrun:obsrun /srv/obs/run/
 # id would leave the baseline worker registered stale.
 # Outside repro mode REPRO_HOSTNAME is empty and the id
 # keeps its hostname-derived shape.
-worker_id="$HOSTNAME:1"
+worker_id="$actual_hostname:1"
 if [ -n "${REPRO_HOSTNAME:-}" ]; then
-    if [ "$HOSTNAME" != "$REPRO_HOSTNAME" ]; then
-        echo "worker-entry: repro hostname $REPRO_HOSTNAME is not effective (HOSTNAME=$HOSTNAME)" >&2
+    if [ "$actual_hostname" != "$REPRO_HOSTNAME" ]; then
+        echo "worker-entry: repro hostname $REPRO_HOSTNAME is not effective (uname -n=$actual_hostname)" >&2
         exit 1
     fi
     worker_id="repro-worker:1"

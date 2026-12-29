@@ -83,6 +83,101 @@ grep -qx 'PLAIN_MULTILINE=visible-first\\nvisible-second' "$capture/env"
 [ "$(cat "$capture/inputs/.build.config")" = "config" ]
 [ "$(cat "$capture/inputs/recipe.spec")" = "recipe" ]
 
+
+# Repro uid/gid rewrite: verbatim without REPRO_UID_GID
+# (argv-delegated equals argv above), rewritten build argv
+# with it, lifecycle and malformed values untouched.
+cmp -s "$capture/argv" "$capture/argv-delegated" \
+    || fail_test "capture-shim delegated argv differs without repro"
+set +e
+CAPTURE_DIR="$tmp/captures-uid-add" STOCK_ENGINE="$tmp/stock" \
+    REPRO_UID_GID=1000:1000 \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" --norootforbuild "$tmp/recipe.spec" \
+        > "$tmp/out-uid-add"
+code=$?
+set -e
+[ "$code" -eq 7 ] || fail_test "capture-shim uid-add exit $code, want 7"
+grep -qx "stock:--root $tmp/root --uid 1000:1000 $tmp/recipe.spec" \
+    "$tmp/out-uid-add" \
+    || fail_test "capture-shim did not add --uid and strip --norootforbuild"
+capture_uid="$(echo "$tmp"/captures-uid-add/*)"
+printf '%s\n' --root "$tmp/root" --norootforbuild "$tmp/recipe.spec" \
+    > "$tmp/argv-want"
+cmp -s "$tmp/argv-want" "$capture_uid/argv" \
+    || fail_test "capture-shim argv is not the received argv verbatim"
+printf '%s\n' --root "$tmp/root" --uid 1000:1000 "$tmp/recipe.spec" \
+    > "$tmp/argv-delegated-want"
+cmp -s "$tmp/argv-delegated-want" "$capture_uid/argv-delegated" \
+    || fail_test "capture-shim argv-delegated is not the rewritten argv"
+for uid_form in "--uid 399:399" "--uid=399:399" "-uid 399:399"; do
+    set +e
+    # shellcheck disable=SC2086 # uid_form is two tokens by design
+    CAPTURE_DIR="$tmp/captures-uid-rewrite" STOCK_ENGINE="$tmp/stock" \
+        REPRO_UID_GID=1000:1000 \
+        bash "$HARNESS_DIR/capture-shim.sh" \
+            --root "$tmp/root" $uid_form "$tmp/recipe.spec" \
+            > "$tmp/out-uid-rewrite"
+    code=$?
+    set -e
+    [ "$code" -eq 7 ] \
+        || fail_test "capture-shim uid-rewrite exit $code, want 7"
+    case "$uid_form" in
+        *=*) want="stock:--root $tmp/root --uid=1000:1000 $tmp/recipe.spec" ;;
+        -uid*) want="stock:--root $tmp/root -uid 1000:1000 $tmp/recipe.spec" ;;
+        *) want="stock:--root $tmp/root --uid 1000:1000 $tmp/recipe.spec" ;;
+    esac
+    grep -qx "$want" "$tmp/out-uid-rewrite" \
+        || fail_test "capture-shim did not rewrite $uid_form"
+    rm -rf "$tmp/captures-uid-rewrite"
+done
+# A --kiwi-parameter value is verbatim, never stripped as
+# the flag it spells.
+set +e
+CAPTURE_DIR="$tmp/captures-uid-kiwi" STOCK_ENGINE="$tmp/stock" \
+    REPRO_UID_GID=1000:1000 \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" --kiwi-parameter --norootforbuild \
+        "$tmp/recipe.spec" > "$tmp/out-uid-kiwi"
+code=$?
+set -e
+[ "$code" -eq 7 ] || fail_test "capture-shim uid-kiwi exit $code, want 7"
+grep -qx "stock:--root $tmp/root --kiwi-parameter --norootforbuild --uid 1000:1000 $tmp/recipe.spec" \
+    "$tmp/out-uid-kiwi" \
+    || fail_test "capture-shim stripped a kiwi-parameter value"
+set +e
+CAPTURE_DIR="$tmp/captures-uid-lifecycle" STOCK_ENGINE="$tmp/stock" \
+    REPRO_UID_GID=1000:1000 \
+    bash "$HARNESS_DIR/capture-shim.sh" --kill \
+        > "$tmp/out-uid-lifecycle"
+code=$?
+set -e
+[ "$code" -eq 7 ] \
+    || fail_test "capture-shim uid-lifecycle exit $code, want 7"
+grep -qx "stock:--kill" "$tmp/out-uid-lifecycle" \
+    || fail_test "capture-shim rewrote a lifecycle call"
+capture_uid_lifecycle="$(echo "$tmp"/captures-uid-lifecycle/*)"
+cmp -s "$capture_uid_lifecycle/argv" \
+    "$capture_uid_lifecycle/argv-delegated" \
+    || fail_test "capture-shim lifecycle argv-delegated differs"
+# Malformed REPRO_UID_GID delegates verbatim and fails
+# recording closed on an accepted build.
+sed 's/exit 7/exit 0/' "$tmp/stock" > "$tmp/stock-uid0"
+chmod +x "$tmp/stock-uid0"
+set +e
+CAPTURE_DIR="$tmp/captures-uid-bad" STOCK_ENGINE="$tmp/stock-uid0" \
+    REPRO_UID_GID=0:0 \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" --norootforbuild "$tmp/recipe.spec" \
+        > "$tmp/out-uid-bad" 2>/dev/null
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim malformed REPRO_UID_GID exited $code, want 1"
+grep -qx "stock:--root $tmp/root --norootforbuild $tmp/recipe.spec" \
+    "$tmp/out-uid-bad" \
+    || fail_test "capture-shim malformed REPRO_UID_GID did not delegate verbatim"
+
 # Capture recording failure fails closed on a build the stock
 # engine accepted, preserves a stock failure verbatim, and
 # never blocks lifecycle cleanup. CAPTURE_DIR under a regular
@@ -1609,8 +1704,17 @@ grep -q 'REPRO_HOSTNAME' "$HARNESS_DIR/docker-compose.worker.yml" \
 grep -q 'repro-worker:1' "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry lacks stable repro worker id"
 # shellcheck disable=SC2016 # literal worker-entry line
-grep -q 'HOSTNAME" != "$REPRO_HOSTNAME' "$HARNESS_DIR/worker-entry.sh" \
+grep -q 'actual_hostname="$(uname -n)"' "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not read the kernel hostname"
+# shellcheck disable=SC2016 # literal worker-entry line
+grep -q 'actual_hostname" != "$REPRO_HOSTNAME' "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry does not verify effective repro hostname"
+grep -q 'REPRO_UID_GID' "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose lacks repro uid/gid"
+grep -q 'REPRO_UID_GID=399:399' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness lacks baseline repro uid/gid"
+grep -q 'REPRO_UID_GID=1000:1000' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run-harness lacks perturbed repro uid/gid"
 
 # The deb dual-run proof scripts judge producer status
 # before sorting: a pipeline reports only its last
@@ -7190,7 +7294,7 @@ assert 'fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT"' in provision
 # its awk reduction is byte-bounded, never truncated into
 # the upload.
 assert "trap cleanup_temp_files EXIT" in provision
-assert 'rm -f "$aux_conf" "$body_file" "$config_tmp"' in provision
+assert 'rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp"' in provision
 assert "trap - EXIT" not in provision
 assert "bytes > 16777216" in provision
 assert 'validate_config_file "$aux_conf"' in provision

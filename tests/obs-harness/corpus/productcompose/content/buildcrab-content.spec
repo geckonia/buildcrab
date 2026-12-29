@@ -4,6 +4,12 @@ Release:        0
 Summary:        Minimal corpus product content
 License:        MIT
 BuildRequires:  bash coreutils
+# The composer requires a linked package providing the
+# product cpeid (vendor:name:version from the recipe),
+# URL-quoted as release packages spell it.
+Provides:       product-cpeid() = cpe%3A%2Fo%3Aexample%3Abuildcrab-hello%3A1.0
+Provides:       product-cpeid() = cpe%3A%2Fo%3Aexample%3Abuildcrab-extra%3A1.0
+Provides:       product-cpeid() = cpe%3A%2Fo%3Aexample%3Abuildcrab-failing%3A1.0
 
 %description
 Fixture-local minimal product content package for the

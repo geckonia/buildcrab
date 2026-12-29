@@ -73,7 +73,7 @@ use buildcrab_core::contract::{
 use buildcrab_core::engine;
 use buildcrab_core::{named_symlink_metadata, physical_path};
 
-use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
+use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, PayloadDirOrder, RootExecutor};
 
 /// Marker file proving a root was created by this engine; `--wipe`
 /// refuses a root without it. The content is validated, not just
@@ -123,6 +123,10 @@ const SUPPORTED_ENV: &[&str] = &[
     "HOST",
     "BUILD_RPMS",
     "BUILD_DEBUG",
+    // Reproducibility perturbed-rerun dimension: the
+    // payload directory order inside the root (stock or
+    // reverse, judged in Env::payload_dir_order).
+    "BUILDCRAB_PAYLOAD_DIR_ORDER",
     "BUILD_RPM_BUILD_STAGE",
     // Read only when a docker/kiwi container-timestamp
     // buildflag names it, as the stock recipes read the
@@ -209,7 +213,8 @@ impl Env {
                     .to_owned(),
             );
         }
-        self.build_debug().map(|_| ())
+        self.build_debug()?;
+        self.payload_dir_order().map(|_| ())
     }
 
     /// `BUILD_DEBUG` as a boolean: `1`/`true`/`yes`/`on` enable,
@@ -231,6 +236,29 @@ impl Env {
                         .to_owned(),
                 ),
             },
+        }
+    }
+
+    /// `BUILDCRAB_PAYLOAD_DIR_ORDER`: the payload
+    /// directory order perturbation for the
+    /// reproducibility perturbed rerun. Unset, empty, or
+    /// `stock` keeps the installed order; `reverse`
+    /// recreates payload directory entries in reverse
+    /// readdir order before the first build step.
+    /// Anything else refuses naming the variable instead
+    /// of perturbing by accident or silently not
+    /// perturbing.
+    fn payload_dir_order(&self) -> Result<PayloadDirOrder, String> {
+        match self
+            .vars
+            .get("BUILDCRAB_PAYLOAD_DIR_ORDER")
+            .map(String::as_str)
+        {
+            None | Some("" | "stock") => Ok(PayloadDirOrder::Stock),
+            Some("reverse") => Ok(PayloadDirOrder::Reverse),
+            Some(_) => {
+                Err("BUILDCRAB_PAYLOAD_DIR_ORDER must be stock or reverse; refusing".to_owned())
+            }
         }
     }
 }
@@ -6311,8 +6339,21 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // Engine Clean deletes the marker with the old root
     // content; the executor replants it before the first step
     // so --kill during the build finds a marked root.
+    let payload_dir_order = match env.payload_dir_order() {
+        Ok(order) => order,
+        Err(message) => {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &message,
+            );
+        }
+    };
     let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid)
         .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content())
+        .with_payload_dir_order(payload_dir_order)
         .with_chroot_build_steps(vec![root.join(TOPDIR), root.join(RPM_TOPDIR)]);
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
@@ -9181,6 +9222,26 @@ mod tests {
         env.vars
             .insert("BUILD_DEBUG".to_owned(), "maybe".to_owned());
         assert!(env.validate().unwrap_err().contains("BUILD_DEBUG"));
+        env.vars.remove("BUILD_DEBUG");
+        for (value, expected) in [
+            ("", PayloadDirOrder::Stock),
+            ("stock", PayloadDirOrder::Stock),
+            ("reverse", PayloadDirOrder::Reverse),
+        ] {
+            env.vars
+                .insert("BUILDCRAB_PAYLOAD_DIR_ORDER".to_owned(), value.to_owned());
+            assert_eq!(env.payload_dir_order().unwrap(), expected, "{value}");
+            assert!(env.validate().is_ok(), "{value}");
+        }
+        env.vars.insert(
+            "BUILDCRAB_PAYLOAD_DIR_ORDER".to_owned(),
+            "shuffled".to_owned(),
+        );
+        assert!(
+            env.validate()
+                .unwrap_err()
+                .contains("BUILDCRAB_PAYLOAD_DIR_ORDER")
+        );
     }
 
     #[test]

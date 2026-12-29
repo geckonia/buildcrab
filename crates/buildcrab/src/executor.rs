@@ -75,6 +75,26 @@ pub(crate) const DEFAULT_BUILD_UID: u32 = 399;
 /// Default build group identity inside the root.
 pub(crate) const DEFAULT_BUILD_GID: u32 = 399;
 
+/// Payload directory entry order inside the prepared root.
+///
+/// `Stock` is the order dependency installation created.
+/// `Reverse` is the reproducibility perturbed-rerun
+/// dimension: before the first build step the executor
+/// recreates every payload directory's entries in reverse
+/// readdir order, so a recipe that observes directory
+/// order builds under a different one. It is a
+/// perturbation, never a canonicalization: the stock arm
+/// keeps the installed order, and a root where no
+/// directory actually reorders refuses the build step
+/// instead of recording a perturbation that did not
+/// happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PayloadDirOrder {
+    #[default]
+    Stock,
+    Reverse,
+}
+
 /// Grace for output readers to reach EOF after the step process
 /// exits before the process group is killed to release the pipes.
 const READER_GRACE: Duration = Duration::from_millis(500);
@@ -134,6 +154,12 @@ pub struct RootExecutor {
     /// The ownership hand-over ran; it runs once, not before
     /// every build step.
     ownership_prepared: bool,
+    /// Payload directory order for the first build step.
+    payload_dir_order: PayloadDirOrder,
+    /// The reverse perturbation ran; it runs once, not
+    /// before every build step (a second reversal would
+    /// restore the stock order mid-build).
+    payload_order_perturbed: bool,
     /// This binary, re-executed as the identity-drop helper.
     /// Linux-only, like the identity drop itself.
     #[cfg(target_os = "linux")]
@@ -460,18 +486,17 @@ fn prepare_dev_proc_sys(root: &std::path::Path) -> Result<(), String> {
 /// Unix platforms have no mount table here; the
 /// device-change check in the walk still applies.
 #[cfg(unix)]
-fn mount_points() -> Result<std::collections::BTreeSet<PathBuf>, ExecutorError> {
+fn mount_points(context: &str) -> Result<std::collections::BTreeSet<PathBuf>, ExecutorError> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
             ExecutorError::other(format!(
-                "build ownership hand-over cannot read /proc/self/mountinfo \
+                "{context} cannot read /proc/self/mountinfo \
                  to verify no mount crossing: {error}"
             ))
         })?;
-        let entries = crate::obs::mountinfo_entries(&text).map_err(|message| {
-            ExecutorError::other(format!("build ownership hand-over refuses: {message}"))
-        })?;
+        let entries = crate::obs::mountinfo_entries(&text)
+            .map_err(|message| ExecutorError::other(format!("{context} refuses: {message}")))?;
         Ok(entries
             .into_iter()
             .map(|(mountpoint, _)| mountpoint)
@@ -479,6 +504,7 @@ fn mount_points() -> Result<std::collections::BTreeSet<PathBuf>, ExecutorError> 
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = context;
         Ok(std::collections::BTreeSet::new())
     }
 }
@@ -614,6 +640,462 @@ fn refuse_unaccounted_hard_links(entries: &[PathBuf]) -> Result<(), ExecutorErro
     Ok(())
 }
 
+/// Staging name prefix for the payload directory order
+/// reversal: entries rename to `<prefix><index>` inside
+/// their own directory, then back in reverse order. A
+/// payload entry already carrying the prefix refuses the
+/// perturbation before any entry moves.
+#[cfg(unix)]
+const PAYLOAD_ORDER_STAGING_PREFIX: &str = ".buildcrab-payload-order-";
+
+/// One directory in the payload order reversal plan: the
+/// full readdir order observed, the entries that may move
+/// (mount points stay), and the directory timestamps the
+/// renames must not perturb beside the order.
+#[cfg(unix)]
+struct PayloadDirPlan {
+    dir: PathBuf,
+    depth: usize,
+    before: Vec<OsString>,
+    movable: Vec<OsString>,
+    /// A mount-point entry stays in place; the directory
+    /// cannot be recreated around it.
+    has_mountpoint: bool,
+    /// Extended attributes (name, value) that must
+    /// survive directory
+    /// recreation; captured at plan time and carried
+    /// onto the recreated directory.
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    atime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+/// Reverse payload directory entry order under `root`,
+/// returning how many directories actually reordered.
+/// The walk never follows symlinks, never descends into
+/// a mount crossing or a device change, and never
+/// descends into the root's `dev`/`proc`/`sys` (the
+/// helper bind-mounts host nodes there per step; their
+/// payload entries are not recipe-observed directory
+/// order). Mount-point entries stay in place while the
+/// entries around them reverse. A subdirectory without
+/// mount-point entries is recreated (renamed aside,
+/// recreated with its mode, ownership, and extended
+/// attributes, entries moved back in reverse order):
+/// renaming entries in place does not move them in
+/// every filesystem's readdir order (tmpfs keeps the
+/// dentry position), while moving into a fresh
+/// directory appends in move order. The root itself
+/// and a directory holding a mount point rename
+/// entries in place instead. Every directory is planned and
+/// judged (staging-name collisions refuse) before the
+/// first rename, a failed move rolls its directory
+/// back to the original names and directory, and each
+/// directory's mode, ownership, and atime/mtime are
+/// preserved so the order is the only perturbed
+/// property. A filesystem whose readdir order is a
+/// hash of the entry names reorders nothing; the
+/// caller refuses that instead of recording a
+/// perturbation that did not happen.
+#[cfg(unix)]
+fn reverse_payload_dir_order(root: &std::path::Path) -> Result<usize, ExecutorError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    fn refuse(message: String) -> ExecutorError {
+        ExecutorError::other(format!("payload directory order perturbation {message}"))
+    }
+
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|error| refuse(format!("cannot stat root {}: {error}", root.display())))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(refuse(format!(
+            "refuses root {}: not a plain directory",
+            root.display()
+        )));
+    }
+    let root_dev = root_meta.dev();
+    let mounts = mount_points("payload directory order perturbation")?;
+
+    // Plan the whole root before moving anything.
+    let mut plans: Vec<PayloadDirPlan> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_owned(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|error| refuse(format!("cannot stat {}: {error}", dir.display())))?;
+        let atime = (meta.atime(), meta.atime_nsec());
+        let mtime = (meta.mtime(), meta.mtime_nsec());
+        let reader = std::fs::read_dir(&dir)
+            .map_err(|error| refuse(format!("cannot read {}: {error}", dir.display())))?;
+        let mut before = Vec::new();
+        let mut movable = Vec::new();
+        let mut has_mountpoint = false;
+        for entry in reader {
+            let entry =
+                entry.map_err(|error| refuse(format!("cannot read {}: {error}", dir.display())))?;
+            let name = entry.file_name();
+            if name
+                .as_bytes()
+                .starts_with(PAYLOAD_ORDER_STAGING_PREFIX.as_bytes())
+            {
+                return Err(refuse(format!(
+                    "refuses {}: entry {} carries the staging name prefix",
+                    dir.display(),
+                    name.to_string_lossy()
+                )));
+            }
+            before.push(name.clone());
+            let path = entry.path();
+            let entry_meta = std::fs::symlink_metadata(&path)
+                .map_err(|error| refuse(format!("cannot stat {}: {error}", path.display())))?;
+            if entry_meta.file_type().is_symlink() {
+                movable.push(name);
+                continue;
+            }
+            let canonical = path
+                .canonicalize()
+                .map_err(|error| refuse(format!("cannot resolve {}: {error}", path.display())))?;
+            if mounts.contains(&canonical) {
+                // A mount point stays: renaming it would
+                // fail or move the mount, and its subtree
+                // is not payload on the root filesystem.
+                has_mountpoint = true;
+                continue;
+            }
+            movable.push(name.clone());
+            if entry_meta.is_dir() && entry_meta.dev() == root_dev {
+                let top_system =
+                    depth == 0 && matches!(name.to_str(), Some("dev" | "proc" | "sys"));
+                if !top_system {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+        if movable.len() >= 2 {
+            // Directory recreation must carry extended
+            // attributes (an SELinux label rides every
+            // directory in a container); capture them at
+            // plan time for recreation candidates. An
+            // unreadable attribute refuses rather than
+            // silently dropping it.
+            let mut xattrs = Vec::new();
+            if depth > 0 && !has_mountpoint {
+                let list_size = match rustix::fs::listxattr_query(&dir) {
+                    Ok(size) => size,
+                    Err(rustix::io::Errno::NOTSUP) => 0,
+                    Err(error) => {
+                        return Err(refuse(format!(
+                            "cannot list extended attributes on {}: {error}",
+                            dir.display()
+                        )));
+                    }
+                };
+                if list_size > 0 {
+                    let mut list = vec![0u8; list_size];
+                    let listed = rustix::fs::listxattr(&dir, &mut list[..]).map_err(|error| {
+                        refuse(format!(
+                            "cannot list extended attributes on {}: {error}",
+                            dir.display()
+                        ))
+                    })?;
+                    list.truncate(listed);
+                    for name in list.split(|byte| *byte == 0) {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let value_size =
+                            rustix::fs::getxattr_query(&dir, name).map_err(|error| {
+                                refuse(format!(
+                                    "cannot read extended attribute {} on {}: {error}",
+                                    String::from_utf8_lossy(name),
+                                    dir.display()
+                                ))
+                            })?;
+                        let mut value = vec![0u8; value_size];
+                        let read = if value_size == 0 {
+                            0
+                        } else {
+                            rustix::fs::getxattr(&dir, name, &mut value[..]).map_err(|error| {
+                                refuse(format!(
+                                    "cannot read extended attribute {} on {}: {error}",
+                                    String::from_utf8_lossy(name),
+                                    dir.display()
+                                ))
+                            })?
+                        };
+                        value.truncate(read);
+                        xattrs.push((name.to_vec(), value));
+                    }
+                }
+            }
+            plans.push(PayloadDirPlan {
+                dir,
+                depth,
+                before,
+                movable,
+                has_mountpoint,
+                xattrs,
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                atime,
+                mtime,
+            });
+        }
+    }
+
+    // Deepest first: recreating a parent moves the
+    // child directory entry whole, so child plans must
+    // run while their paths still name the planned
+    // directories; the root renames in place last.
+    plans.sort_by_key(|plan| std::cmp::Reverse(plan.depth));
+    let mut reordered = 0;
+    for (plan_index, plan) in plans.iter().enumerate() {
+        let recreate = plan.depth > 0 && !plan.has_mountpoint;
+        let mut failure: Option<ExecutorError> = None;
+        if recreate {
+            // Filesystems disagree on move order versus
+            // readdir order: creation-ordered directories
+            // display the move order, tmpfs displays its
+            // reverse. Recreate moving in reverse first;
+            // if the order did not change, recreate again
+            // moving forward, which reverses it there. A
+            // hash-ordered directory changes under
+            // neither and is counted unreordered.
+            for reverse_move in [true, false] {
+                failure = None;
+                // Rename the directory aside, recreate it
+                // with its ownership and mode, and move the
+                // entries back in reverse order. Any failure
+                // rolls back to the original directory and
+                // names before refusing, so a half-reversed
+                // directory never reaches the recipe.
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let parent = plan.dir.parent().expect("subdirectory has a parent");
+                let old = parent.join(format!("{PAYLOAD_ORDER_STAGING_PREFIX}dir-{plan_index}"));
+                if let Err(error) = std::fs::rename(&plan.dir, &old) {
+                    failure = Some(refuse(format!(
+                        "cannot stage directory {}: {error}",
+                        plan.dir.display()
+                    )));
+                }
+                if failure.is_none() {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    if let Err(error) = builder.create(&plan.dir) {
+                        failure = Some(refuse(format!(
+                            "cannot recreate directory {}: {error}",
+                            plan.dir.display()
+                        )));
+                    }
+                }
+                if failure.is_none()
+                    && rustix::process::geteuid().as_raw() == 0
+                    && let Err(error) = rustix::fs::chown(
+                        &plan.dir,
+                        Some(rustix::process::Uid::from_raw(plan.uid)),
+                        Some(rustix::process::Gid::from_raw(plan.gid)),
+                    )
+                {
+                    failure = Some(refuse(format!(
+                        "cannot restore ownership on {}: {error}",
+                        plan.dir.display()
+                    )));
+                }
+                if failure.is_none() {
+                    // Carry the planned extended attributes
+                    // onto the recreation. A value the new
+                    // directory already carries (an inherited
+                    // SELinux label) needs no set, which an
+                    // unprivileged engine could not perform.
+                    for (name, value) in &plan.xattrs {
+                        let current_size = rustix::fs::getxattr_query(&plan.dir, name.as_slice())
+                            .unwrap_or(usize::MAX);
+                        let mut current = vec![0u8; current_size.min(65536)];
+                        let already = current_size == value.len()
+                            && (value.is_empty()
+                                || rustix::fs::getxattr(
+                                    &plan.dir,
+                                    name.as_slice(),
+                                    &mut current[..],
+                                )
+                                .map(|read| &current[..read] == value.as_slice())
+                                .unwrap_or(false));
+                        if !already
+                            && let Err(error) = rustix::fs::setxattr(
+                                &plan.dir,
+                                name.as_slice(),
+                                value,
+                                rustix::fs::XattrFlags::empty(),
+                            )
+                        {
+                            failure = Some(refuse(format!(
+                                "cannot restore extended attribute {} on {}: {error}",
+                                String::from_utf8_lossy(name),
+                                plan.dir.display()
+                            )));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() {
+                    let move_order: Vec<&OsString> = if reverse_move {
+                        plan.movable.iter().rev().collect()
+                    } else {
+                        plan.movable.iter().collect()
+                    };
+                    for name in move_order {
+                        if let Err(error) = std::fs::rename(old.join(name), plan.dir.join(name)) {
+                            failure = Some(refuse(format!(
+                                "cannot move {} back into {}: {error}",
+                                name.to_string_lossy(),
+                                plan.dir.display()
+                            )));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none()
+                    && let Err(error) = std::fs::set_permissions(
+                        &plan.dir,
+                        std::fs::Permissions::from_mode(plan.mode),
+                    )
+                {
+                    failure = Some(refuse(format!(
+                        "cannot restore mode on {}: {error}",
+                        plan.dir.display()
+                    )));
+                }
+                if failure.is_none()
+                    && let Err(error) = std::fs::remove_dir(&old)
+                {
+                    failure = Some(refuse(format!(
+                        "cannot remove staged directory {}: {error}",
+                        old.display()
+                    )));
+                }
+                if let Some(error) = failure {
+                    // Roll back: entries back into the staged
+                    // directory, the recreation removed, the
+                    // original directory renamed home.
+                    if std::fs::symlink_metadata(&old).is_ok() {
+                        for name in &plan.movable {
+                            let moved = plan.dir.join(name);
+                            let original = old.join(name);
+                            if std::fs::symlink_metadata(&moved).is_ok()
+                                && std::fs::symlink_metadata(&original).is_err()
+                            {
+                                let _ = std::fs::rename(&moved, &original);
+                            }
+                        }
+                        let _ = std::fs::remove_dir(&plan.dir);
+                        if std::fs::symlink_metadata(&plan.dir).is_err() {
+                            let _ = std::fs::rename(&old, &plan.dir);
+                        }
+                    }
+                    return Err(error);
+                }
+                let after: Vec<OsString> = std::fs::read_dir(&plan.dir)
+                    .map_err(|error| {
+                        refuse(format!("cannot re-read {}: {error}", plan.dir.display()))
+                    })?
+                    .map(|entry| {
+                        entry.map(|entry| entry.file_name()).map_err(|error| {
+                            refuse(format!("cannot re-read {}: {error}", plan.dir.display()))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                if after != plan.before {
+                    break;
+                }
+            }
+        } else {
+            // Stage every movable entry, then recreate
+            // the names in reverse order. Any failure
+            // rolls the directory back to its original
+            // names before refusing.
+            let staging = |index: usize| {
+                plan.dir
+                    .join(format!("{PAYLOAD_ORDER_STAGING_PREFIX}{index}"))
+            };
+            for (index, name) in plan.movable.iter().enumerate() {
+                if let Err(error) = std::fs::rename(plan.dir.join(name), staging(index)) {
+                    failure = Some(refuse(format!(
+                        "cannot stage {} in {}: {error}",
+                        name.to_string_lossy(),
+                        plan.dir.display()
+                    )));
+                    break;
+                }
+            }
+            if failure.is_none() {
+                for (index, name) in plan.movable.iter().enumerate().rev() {
+                    if let Err(error) = std::fs::rename(staging(index), plan.dir.join(name)) {
+                        failure = Some(refuse(format!(
+                            "cannot restore {} in {}: {error}",
+                            name.to_string_lossy(),
+                            plan.dir.display()
+                        )));
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                for (index, name) in plan.movable.iter().enumerate() {
+                    let staged = staging(index);
+                    let original = plan.dir.join(name);
+                    if std::fs::symlink_metadata(&staged).is_ok()
+                        && std::fs::symlink_metadata(&original).is_err()
+                    {
+                        let _ = std::fs::rename(&staged, &original);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        // Renames bump the directory timestamps to wall
+        // time; restore them so only the order differs
+        // from the stock arm.
+        let times = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: plan.atime.0,
+                tv_nsec: plan.atime.1,
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: plan.mtime.0,
+                tv_nsec: plan.mtime.1,
+            },
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &plan.dir,
+            &times,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| {
+            refuse(format!(
+                "cannot restore timestamps on {}: {error}",
+                plan.dir.display()
+            ))
+        })?;
+        let after: Vec<OsString> = std::fs::read_dir(&plan.dir)
+            .map_err(|error| refuse(format!("cannot re-read {}: {error}", plan.dir.display())))?
+            .map(|entry| {
+                entry.map(|entry| entry.file_name()).map_err(|error| {
+                    refuse(format!("cannot re-read {}: {error}", plan.dir.display()))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if after != plan.before {
+            reordered += 1;
+        }
+    }
+    Ok(reordered)
+}
+
 impl RootExecutor {
     /// Executor over `root`, with `home` as the build user's home
     /// directory and `build_uid`/`build_gid` as its identity.
@@ -626,6 +1108,8 @@ impl RootExecutor {
             engine_marker: None,
             chroot_build_steps: None,
             ownership_prepared: false,
+            payload_dir_order: PayloadDirOrder::Stock,
+            payload_order_perturbed: false,
             #[cfg(target_os = "linux")]
             helper: std::env::current_exe().ok(),
         }
@@ -640,6 +1124,15 @@ impl RootExecutor {
     /// dedicated build directories below it.
     pub fn with_chroot_build_steps(mut self, trees: Vec<PathBuf>) -> Self {
         self.chroot_build_steps = Some(trees);
+        self
+    }
+
+    /// Reverse payload directory entry order inside the
+    /// root before the first build step (see
+    /// [`PayloadDirOrder`]). The default is
+    /// [`PayloadDirOrder::Stock`].
+    pub fn with_payload_dir_order(mut self, order: PayloadDirOrder) -> Self {
+        self.payload_dir_order = order;
         self
     }
 
@@ -726,7 +1219,7 @@ impl RootExecutor {
             for tree in &all_trees {
                 validate_tree_components(&self.root, tree).map_err(ExecutorError::other)?;
             }
-            let mounts = mount_points()?;
+            let mounts = mount_points("build ownership hand-over")?;
             let mut entries = Vec::new();
             for tree in &all_trees {
                 collect_ownership_tree(tree, &mounts, &mut entries)?;
@@ -753,6 +1246,44 @@ impl RootExecutor {
         // a failed attempt retries on the next build step
         // instead of silently skipping the hand-over.
         self.ownership_prepared = true;
+        Ok(())
+    }
+
+    /// Run the payload directory order perturbation once,
+    /// before the first build step: install steps create
+    /// the payload in stock order, the recipe then
+    /// observes the reversed order. A root where no
+    /// directory actually reorders refuses the step
+    /// instead of recording a perturbation that did not
+    /// happen.
+    // Non-unix returns inside the cfg block below; the
+    // success tail is unreachable there by construction.
+    #[cfg_attr(not(unix), allow(unreachable_code))]
+    fn perturb_payload_dir_order(&mut self) -> Result<(), ExecutorError> {
+        if self.payload_dir_order != PayloadDirOrder::Reverse || self.payload_order_perturbed {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let reordered = reverse_payload_dir_order(&self.root)?;
+            if reordered == 0 {
+                return Err(ExecutorError::other(format!(
+                    "payload directory order perturbation reordered no \
+                     directory in {}; refusing a perturbation that did \
+                     not happen",
+                    self.root.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(ExecutorError::unsupported(
+                "unsupported: payload directory order perturbation is not \
+                 supported on this platform"
+                    .to_owned(),
+            ));
+        }
+        self.payload_order_perturbed = true;
         Ok(())
     }
 
@@ -948,6 +1479,9 @@ impl StepExecutor for RootExecutor {
                  sys-chroot), which has no host meaning; refusing",
                 step.id
             )));
+        }
+        if step.phase.is_none() {
+            self.perturb_payload_dir_order()?;
         }
         // `None` is the root itself, per the core definition
         // every executor shares. A host step never
@@ -1773,6 +2307,163 @@ mod tests {
         assert!(mounts_root_for_phase(Some(InstallPhase::Scriptlet)));
         assert!(mounts_root_for_phase(Some(InstallPhase::Finalize)));
         assert!(!mounts_root_for_phase(None));
+    }
+
+    fn readdir_names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn payload_root(dir: &std::path::Path) {
+        for (sub, names) in [
+            ("usr/lib", ["alpha", "beta", "gamma", "delta"]),
+            ("etc", ["one", "two", "three", "four"]),
+        ] {
+            let sub = dir.join(sub);
+            std::fs::create_dir_all(&sub).unwrap();
+            for name in names {
+                std::fs::write(sub.join(name), name).unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn payload_dir_order_reverse_reorders_before_first_build_step() {
+        // The perturbed arm reverses payload directory
+        // entry order inside the root once, after install
+        // steps and before the first build step, so the
+        // recipe observes a different readdir order.
+        // Contents and directory timestamps are preserved:
+        // only the order is perturbed.
+        let dir = tempfile::tempdir().unwrap();
+        payload_root(dir.path());
+        let lib = dir.path().join("usr/lib");
+        let etc = dir.path().join("etc");
+        let lib_before = readdir_names(&lib);
+        let etc_before = readdir_names(&etc);
+        let lib_mtime = std::fs::metadata(&lib).unwrap().modified().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let mut executor = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Reverse);
+        let install = Step::install(
+            "install",
+            InstallPhase::Bulk,
+            BuildCommand::new("true", Vec::new()).unwrap(),
+        );
+        executor.run_step(&install, None).unwrap();
+        assert_eq!(readdir_names(&lib), lib_before, "install step reordered");
+        // A hash-ordered filesystem reorders under no
+        // move order; probe this filesystem with a
+        // manual recreation first, so the expectation
+        // is reversal where reordering is possible and
+        // the named refusal where it is not.
+        let probe = tempfile::tempdir().unwrap();
+        let probe_dir = probe.path().join("dir");
+        std::fs::create_dir(&probe_dir).unwrap();
+        for name in ["one", "two", "three", "four"] {
+            std::fs::write(probe_dir.join(name), name).unwrap();
+        }
+        let probe_before = readdir_names(&probe_dir);
+        let mut can_reorder = false;
+        for reverse_move in [true, false] {
+            let staged = probe.path().join("staged");
+            std::fs::rename(&probe_dir, &staged).unwrap();
+            std::fs::create_dir(&probe_dir).unwrap();
+            let order: Vec<_> = if reverse_move {
+                probe_before.iter().rev().collect()
+            } else {
+                probe_before.iter().collect()
+            };
+            for name in order {
+                std::fs::rename(staged.join(name), probe_dir.join(name)).unwrap();
+            }
+            std::fs::remove_dir(&staged).unwrap();
+            if readdir_names(&probe_dir) != probe_before {
+                can_reorder = true;
+                break;
+            }
+        }
+        if !can_reorder {
+            let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+            assert!(error.message.contains("reordered no directory"), "{error}");
+            return;
+        }
+        executor.run_step(&step("true", &[]), None).unwrap();
+        let lib_after = readdir_names(&lib);
+        let etc_after = readdir_names(&etc);
+        assert_ne!(lib_after, lib_before, "payload order not perturbed");
+        assert_ne!(etc_after, etc_before, "payload order not perturbed");
+        let mut lib_sorted = lib_after.clone();
+        lib_sorted.sort();
+        let mut lib_before_sorted = lib_before.clone();
+        lib_before_sorted.sort();
+        assert_eq!(lib_sorted, lib_before_sorted);
+        assert_eq!(std::fs::read_to_string(lib.join("beta")).unwrap(), "beta");
+        assert_eq!(
+            std::fs::metadata(&lib).unwrap().modified().unwrap(),
+            lib_mtime,
+            "directory mtime perturbed beside order"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&etc).unwrap().permissions().mode() & 0o7777,
+                0o750,
+                "directory mode perturbed beside order"
+            );
+        }
+        // Once only: a second build step must not reverse
+        // the order back to stock.
+        executor.run_step(&step("true", &[]), None).unwrap();
+        assert_eq!(readdir_names(&lib), lib_after);
+    }
+
+    #[test]
+    fn payload_dir_order_stock_leaves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        payload_root(dir.path());
+        let lib = dir.path().join("usr/lib");
+        let before = readdir_names(&lib);
+        let mut executor = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Stock);
+        executor.run_step(&step("true", &[]), None).unwrap();
+        assert_eq!(readdir_names(&lib), before);
+    }
+
+    #[test]
+    fn payload_dir_order_reverse_refuses_when_nothing_reorders() {
+        // A root whose directories hold at most one entry
+        // cannot be perturbed; the build step refuses
+        // instead of recording a perturbation that did
+        // not happen, and never runs.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("usr/lib")).unwrap();
+        std::fs::write(dir.path().join("usr/lib/only"), "x").unwrap();
+        let mut executor = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Reverse);
+        let error = executor
+            .run_step(&step("sh", &["-c", "touch ran-marker"]), None)
+            .unwrap_err();
+        assert!(error.message.contains("payload directory order"), "{error}");
+        assert!(!dir.path().join("ran-marker").exists());
+    }
+
+    #[test]
+    fn payload_dir_order_reverse_refuses_temp_name_collision() {
+        // A payload entry already carrying the rename
+        // staging name refuses before any entry moves.
+        let dir = tempfile::tempdir().unwrap();
+        payload_root(dir.path());
+        let lib = dir.path().join("usr/lib");
+        std::fs::write(lib.join(".buildcrab-payload-order-0"), "planted").unwrap();
+        let before = readdir_names(&lib);
+        let mut executor = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Reverse);
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("payload directory order"), "{error}");
+        assert_eq!(readdir_names(&lib), before);
     }
 
     #[test]

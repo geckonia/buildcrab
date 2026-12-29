@@ -5376,6 +5376,8 @@ try:
             ".packages",
             f"buildcrab-hello.x86_64-1.0.0-Build{release}"
             ".verified",
+            f"buildcrab-hello.x86_64-1.0.0-Build{release}"
+            ".report",
         ]
     def kiwi_contents(release):
         primary, names = kiwi_names(release)
@@ -5385,6 +5387,7 @@ try:
                 f"{digest}  {primary}\n".encode(),
             names[2]: b"pkg-a\npkg-b\n",
             names[3]: b"verified\n",
+            names[4]: b"report\n",
         }
     stock_names = kiwi_names("1.1")[1]
     engine_names = kiwi_names("1.2")[1]

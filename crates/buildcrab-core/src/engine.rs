@@ -1,13 +1,13 @@
 //! Engine orchestration: one request in, one verdict out.
 //!
 //! The engine selects a backend, checks the request against its
-//! declared capabilities, execution modes, distro-setting keys, and
-//! claimed entries, obtains the backend's [`BuildPlan`], prepares
+//! declared capabilities, execution modes, and distro-setting
+//! keys, obtains the backend's [`BuildPlan`], prepares
 //! and stages the root (unless the provider owns it), runs install
 //! and build steps through the caller's [`StepExecutor`], collects
 //! artifacts with a partial manifest on failure, and reports every
-//! stage structurally. Unsupported or unclaimed targets are refused
-//! at `init`, naming what is unsupported; nothing is silently
+//! stage structurally. Unmodelled semantics are refused
+//! at `init`, naming the construct; nothing is silently
 //! ignored, approximated, or fetched.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1075,35 +1075,15 @@ fn validate_and_plan<'a>(
         )));
     }
     // Refused fields, flags, capabilities, and settings name
-    // themselves before the claimed-entry check, so an unclaimed
-    // target cannot mask them.
+    // themselves at init.
     let mode = validate_backend_init_snapshot(request, &snapshot).map_err(backend_failure)?;
     // The backend's own init validation runs on every
     // surface, not only through adapters that call
     // validate_backend_init: the trait contract is engine
     // enforced.
     backend.validate_init(request).map_err(backend_failure)?;
-    let info = snapshot.info().map_err(backend_failure)?;
-    let info = &info;
-    if !info.claimed().iter().any(|claimed| {
-        claimed.matches(
-            info.id(),
-            request.distro().id(),
-            request.distro().release(),
-            request.arch(),
-            mode,
-        )
-    }) {
-        return Err(Failure::unsupported(format!(
-            "backend {:?} does not claim distro {:?} release {:?} arch {:?} mode {}",
-            info.id(),
-            request.distro().id(),
-            request.distro().release(),
-            request.arch(),
-            mode.name()
-        )));
-    }
-
+    // The parity registry shape validates whole.
+    snapshot.info().map_err(backend_failure)?;
     let plan = backend
         .plan(&PlanContext::new(request, mode))
         .map_err(backend_failure)?;
@@ -2841,19 +2821,16 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_and_unknown_targets_refuse_at_init() {
+    fn unclaimed_targets_execute_and_unknown_refuses_at_init() {
+        // Claimed entries record parity; execution attempts
+        // every modelled target, claimed or not.
         let fixture = make_fixture();
         let mut backend = FakeBackend::new(Behavior::Success);
         backend.claimed = &[];
         let mut executor = make_executor(&fixture, Behavior::Success);
         let verdict = run(&fixture.request, &registry(backend), &mut executor);
-        assert_eq!(verdict.stage().known(), Some(Stage::Init));
-        assert_eq!(
-            verdict.error_kind().and_then(|kind| kind.known()),
-            Some(ErrorKind::Unsupported)
-        );
-        assert!(verdict.diagnostic().unwrap().contains("does not claim"));
-        assert!(executor.ran.is_empty());
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        assert!(!executor.ran.is_empty());
 
         // A duplicate claimed sibling refuses the whole set at
         // init, even though one entry matches the request.
@@ -3572,7 +3549,7 @@ mod tests {
     #[test]
     fn refused_fields_name_the_field_even_when_unclaimed() {
         // Every field no layer honours refuses naming the field,
-        // before the claimed-entry check can mask it with an
+        // before a later refusal can mask it with an
         // unclaimed-target diagnostic.
         let fixture = make_fixture();
         let base = fixture.request.clone();

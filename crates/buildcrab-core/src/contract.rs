@@ -4742,11 +4742,10 @@ impl ReproducibilityClaim {
     }
 }
 
-/// One claimed backend entry: a format/distro/release/arch/mode
-/// tuple the engine builds. Distro and release are canonical
+/// One parity record: a format/distro/release/arch/mode
+/// tuple. Distro and release are canonical
 /// ([`validate_canonical_distro`]) and match the request
-/// target by exact string. A declared but unclaimed entry is
-/// refused as a build target.
+/// target by exact string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "RawClaimedEntry")]
 pub struct ClaimedEntry {
@@ -4970,8 +4969,7 @@ impl ClaimedEntry {
 }
 
 /// One backend as reported in engine info: identity, capabilities,
-/// execution modes, and claimed entries. Discovery never claims
-/// support beyond the claimed entries.
+/// execution modes, and claimed entries.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawBackendInfo")]
 pub struct BackendInfo {

@@ -2321,9 +2321,22 @@ build_engine_binary() {
     fi
     chmod +x "$HARNESS_DIR/buildcrab" \
         || fail "cannot make copied buildcrab executable: $HARNESS_DIR/buildcrab"
-    budget_run_bounded 60 "$HARNESS_DIR/buildcrab" info \
-        "$HARNESS_DIR/dualrun/buildcrab-info.json" \
-        || fail "copied buildcrab binary does not answer the info surface"
+    if [ "$(uname -s)" = Darwin ]; then
+        # The worker is a Linux container; a host-built
+        # engine is Mach-O and cannot run there. The
+        # prebuilt binary is Linux, so its info surface
+        # is answered inside a Linux container too.
+        budget_run_bounded 120 podman run --rm \
+            -v "$HARNESS_DIR:/harness:z" \
+            docker.io/library/rust:latest \
+            /harness/buildcrab info \
+            /harness/dualrun/buildcrab-info.json \
+            || fail "copied buildcrab binary does not answer the info surface"
+    else
+        budget_run_bounded 60 "$HARNESS_DIR/buildcrab" info \
+            "$HARNESS_DIR/dualrun/buildcrab-info.json" \
+            || fail "copied buildcrab binary does not answer the info surface"
+    fi
     budget_run_bounded 30 python3 - "$HARNESS_DIR/dualrun/buildcrab-info.json" <<'PYEOF' \
         || fail "buildcrab info output is not valid discovery JSON"
 import json

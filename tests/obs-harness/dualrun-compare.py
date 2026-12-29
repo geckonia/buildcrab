@@ -1189,13 +1189,13 @@ def normalized_modulemd(text, stamp=None):
 # the -vmx/-raw/-xen/-pxe/-<imgtype> tar bundles, the
 # .sha256 sidecar beside a primary/bundle, and the
 # bundle meta: modern kiwi-ng result bundle
-# .channel/.packages/.verified/.milestone, the
+# .channel/.packages/.verified/.milestone/.report, the
 # container postprocess .pkgsummaries/.basepackages
 # beside the .packages stem, or the legacy bundler
 # -<imgtype> meta fallback. SBOM sidecars sit beside
 # the bundle stem (container types beside the archive
 # stem, .docker/.oci infix); the engine writes its
-# sidecar under the recipe-name stem instead, a stated
+# sidecar under the bundle stem, a stated
 # divergence that diffs by name, never normalizes.
 # Anything else is unmodelled evidence and diffs by
 # name, never digest parity. Stock writes no Wrote
@@ -1236,7 +1236,7 @@ KIWI_META_SUFFIXES = tuple(
 ) + (
     ".docker.containerinfo", ".oci.containerinfo",
     ".channel", ".packages", ".verified", ".milestone",
-    ".pkgsummaries", ".basepackages",
+    ".pkgsummaries", ".basepackages", ".report",
 )
 # SBOM sidecar tails: beside the bundle stem, or beside
 # the container archive stem with its .docker/.oci
@@ -1259,7 +1259,7 @@ def parse_kiwi_artifact_name(name, package=None):
     the corpus; a foreign base, an unmodelled
     arch/version, a second -Build stamp, or an
     unmodelled tail does not parse. The engine SBOM
-    sidecar under the recipe-name stem parses only
+    sidecar under the bundle stem parses only
     beside its package, with arch/version/release None:
     it carries no stamp slot and never pairs with the
     stock bundle-stem name.

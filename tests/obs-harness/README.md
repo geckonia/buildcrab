@@ -253,6 +253,25 @@ HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb
 ```
 
+The kiwi oem leg needs a worker venue with a usable
+loop device: `losetup` on the raw image, `partx --add`
+partition registration, partition device nodes in the
+chroot `/dev` (the init shim mounts devtmpfs on the
+kiwi leg where mounting is permitted), and mounting
+the root partition. A rootless worker cannot register
+partitions or mount the image filesystem, so the oem
+build refuses there; a rootful privileged worker can.
+The loop driver must not auto-scan partitions
+(`max_part=0`): with partscan on, `partx --add` fails
+on the already-registered partitions. On a macOS host
+the worker is a Linux container, so the engine binary
+is a Linux build supplied through `BUILDCRAB_BIN`
+(its info surface is answered in a Linux container),
+the OBS source checkout sits on a case-sensitive
+filesystem (`src/backend/build/Build.pm` collides with
+`Build/` otherwise), and the OBS images are the
+host-arch builds of the upstream recipes.
+
 Both tiers write `dualrun/dualrun-report.txt` (dual mode:
 per-package comparator verdicts, stock-shape and
 package-step failure counts; engine mode: corpus-shape and

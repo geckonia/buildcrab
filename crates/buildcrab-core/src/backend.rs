@@ -7,8 +7,7 @@
 //! orchestrates. There is one request type, the contract
 //! [`BuildRequest`]; backends receive it with the selected
 //! execution mode in a [`PlanContext`]. No backend is implemented
-//! in the core crate; a format builds only on its backend's
-//! claimed entries, and unclaimed entries are refused.
+//! in the core crate.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -942,7 +941,7 @@ pub fn validate_recipe_name(request: &BuildRequest, expected: &str) -> Result<()
 /// a fixed recipe name, and an execution mode or root
 /// preparation the backend cannot plan. This is
 /// the shared init validation: the engine runs it before the
-/// claimed-entry check, so an unclaimed target cannot mask a
+/// plan, so a later refusal cannot mask a
 /// refused field, and caller adapters run it before touching a
 /// build root. Returns the selected execution mode. The
 /// selection carries the registry key the caller selected by;
@@ -1177,8 +1176,7 @@ pub trait RecipeBackend: Send + Sync {
             .unwrap_or(ExecutionMode::EngineRoot)
     }
 
-    /// Claimed entries. Empty means declared but unclaimed:
-    /// refused as a build target.
+    /// Parity records per tuple, reported in engine info.
     fn claimed(&self) -> &'static [Claimed] {
         &[]
     }

@@ -268,12 +268,13 @@ marked incomplete); stage timings and counters; log location.
   ignored or approximated. A request field or dependency flag
   no layer honours (for example `preinstall_image` or
   `metadata`) refuses naming the field,
-  before the claimed-entry check; on the OBS surface that
+  at init; on the OBS surface that
   refusal happens before the build root is adopted, laid out,
   or marked, so it deletes nothing.
-- **Claimed is the tuple.** A backend entry builds only when
-  a claimed entry matches it exactly; unclaimed entries refuse
-  as build targets. An omitted release or empty arch list in a
+- **Parity records are data.** Engine info carries each
+  backend's parity record machine-readably; modelled
+  semantics execute on every tuple. An omitted release or
+  empty arch list in a
   claimed entry is a wildcard over that axis. The entry's
   `waived_differences` name its intentional divergences from
   stock in full, and `reproducibility` is `claimed` only
@@ -297,11 +298,9 @@ marked incomplete); stage timings and counters; log location.
   (`org.freedesktop.Platform` / `24.08`). Claimed entries match
   the request target by exact string: no case folding, aliasing,
   or normalization — `opensuse:factory` is a different, unclaimed
-  target, and a non-canonical spelling (`openSUSE::Factory`,
-  `Leap 16.0`) is refused at construction and on the wire. Each
-  caller surface must send the claimed spelling; a surface that
-  names the same distro differently needs its own claimed
-  entry. A buildconfig `Release:` macro template
+  target for parity purposes, and a non-canonical spelling
+  (`openSUSE::Factory`, `Leap 16.0`) is refused at
+  construction and on the wire. A buildconfig `Release:` macro template
   is not a distro release and travels as distro setting data.
 - **The engine never fetches.** Dependency solving, download,
   and URL materialization are caller-side, before the

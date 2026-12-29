@@ -49,4 +49,17 @@ jobs:
           podman --version
           podman info --format '{{.Host.Security.Rootless}}'
       - name: e2e full corpus
+        env:
+          BUILDCRAB_E2E_EXCLUDE: kiwi_hello_builds,kiwi_broken_fails_closed
         run: scripts/e2e-live.sh
+      - name: e2e kiwi corpus
+        if: always()
+        # Rootful podman: the kiwi oem case mounts devtmpfs
+        # for loop partition nodes, which a rootless user
+        # namespace denies. Loop partscan stays off so
+        # partx adds partitions exactly once.
+        run: |
+          sudo modprobe -r loop 2>/dev/null || true
+          sudo modprobe loop max_part=0 || true
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" \
+            scripts/e2e-live.sh kiwi_hello_builds kiwi_broken_fails_closed

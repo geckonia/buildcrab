@@ -1,7 +1,7 @@
 # Rust build engine replacing obs-build
 
-Design scope only. A format/distro is supported only on a
-claimed entry; unsupported fails loudly, never silently.
+Design scope only. Modelled semantics execute on every
+tuple; unmodelled semantics fail loudly, never silently.
 Integration with geectl and OBS is specified in
 [`integration.md`](integration.md). Reproducible builds are
 specified in [`reproducible-builds.md`](reproducible-builds.md).
@@ -76,14 +76,13 @@ Kubernetes non-goals — mapped, not magicked:
 ## Implemented core and remaining scope
 
 The contract, backend plan trait, execution modes, claimed-entry
-refusal, and engine orchestrator (init, root preparation, install,
+registry, and engine orchestrator (init, root preparation, install,
 scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
 adapters (OBS-compat argv and the JSON info/run argv) are
 implemented in the standalone binary. The container isolation
 shape is exercised by the live e2e cases; the claimed
-entries are the README status line, every other
-format/distro/arch refuses fail-closed. The
+entries are reported in engine info. The
 table below is remaining scope.
 
 ### Engine core
@@ -131,7 +130,7 @@ and provides a
 build plan — install steps, config files, staging, build steps,
 and artifact specs — for the engine orchestrator. Execution modes
 are engine-root, provider-owns-root, and declaration-less; a mode
-or target is refused at init unless a claimed entry covers it.
+the backend does not model refuses at init by name.
 All backends live in one `buildcrab-backends` crate, one module
 per format; the `buildcrab` crate carries only the CLI. One
 backends crate is the cheaper shape: no per-format version
@@ -143,8 +142,7 @@ productcompose are the OBS-first backends; deb, Arch (PKGBUILD), and
 apk plug in through the same trait without core changes. That
 pluggability is a requirement, not a nicety: an engine that only
 builds rpm will not be picked up by OBS or anyone else. Backends are
-not implemented in the core crate, and a backend's format builds
-only on its claimed entries. A claimed entry is the tuple
+not implemented in the core crate. A claimed entry is the tuple
 (format, distro, release, arches, mode) plus its
 `waived_differences`: intentional divergences from stock
 (scheduler incarnation, worker timing and cache state) named
@@ -202,8 +200,7 @@ Target supported set (not yet supported):
   module document no repository metadata can select on;
   the shape is corpus-modelled in the rpm full tier and
   fixture-tested at detect/declare/plan; it is claimed
-  on Factory x86_64 and refuses on the other claimed
-  tuples as unclaimed;
+  on Factory x86_64;
   the stream arch must name the request arch or a
   modelled baselibs target the request generates, and
   every non-rpm backend refuses a non-empty sidecar by
@@ -263,10 +260,14 @@ Target supported set (not yet supported):
   vcs/disturl/buildtime stamps; stock copies the
   result beside each bundle `.packages` file under
   that file's stem and silently drops it when the
-  bundle carries none, so the modelled step writes one
-  sidecar under the recipe-name stem beside the image
-  artifacts (no bundle step is modelled) and fails on
-  an empty or failed generation instead, and no
+  bundle carries none; the modelled bundle step
+  (`kiwi-ng result bundle` with the scheduler release
+  stamp, unbundled result files replaced, the bundle
+  changes.xz stock does not export dropped) runs
+  before it, and the SBOM step writes beside the
+  bundle `.packages` stem, failing closed on a
+  missing `.packages` or an empty or failed
+  generation instead, and no
   `--dist`/`--configdir` is passed, as stock passes
   none for the non-container types. A container type
   (docker/oci) generates each requested format from
@@ -313,7 +314,7 @@ Target supported set (not yet supported):
   empty or failed container SBOM result and
   succeeds); a failed step removes the containerinfo
   and SBOM sidecars it already wrote.
-  Unclaimed
+
 - docker/podman container recipes — narrow core modelled
   (single-stage `FROM scratch` or `FROM <image>` with
   build tags; the base image loads offline from the one
@@ -571,7 +572,7 @@ stage, naming the capability.
 | `build` package install inside geectl container | Engine is geectl itself locally / standalone binary on workers. No distro-version drift, no script patching. |
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks. |
-| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Unclaimed targets refuse loudly rather than build wrong. |
+| Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Unmodelled semantics refuse loudly rather than build wrong. |
 | `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |

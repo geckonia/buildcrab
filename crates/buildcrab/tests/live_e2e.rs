@@ -551,6 +551,53 @@ const FLATPAK_BROKEN: Case = Case {
     ..FLATPAK_HELLO
 };
 
+// The claimed kiwi oem shape: kiwi-ng runs as root over
+// the staged offline repository (the image's cached rpms
+// plus the staged dependency, copied into the sources
+// repos tree by prep), config.sh runs the dependency
+// payload in the image root as root (kiwi-ng does not
+// log its output, so the build identity is the
+// config.sh call line), and the bundle step owns the
+// primary artifact as root.
+const KIWI_HELLO: Case = Case {
+    key: "kiwi_hello_builds",
+    backend: "kiwi",
+    fixture: "kiwi/hello",
+    image: "localhost/buildcrab-e2e-kiwi:latest",
+    recipe: "buildcrab-e2e-hello.kiwi",
+    arch: "x86_64",
+    distro: "openSUSE:Factory",
+    distro_release: None,
+    release: Some("1.1"),
+    deps: DEP,
+    primary_kind: "kiwi-image",
+    artifact_names: &[
+        "buildcrab-e2e-hello.x86_64-1.2.3-Build1.1.raw.xz",
+        "buildcrab-e2e-hello.x86_64-1.2.3-Build1.1.raw.xz.sha256",
+        "buildcrab-e2e-hello.x86_64-1.2.3-Build1.1.packages",
+        "buildcrab-e2e-hello.x86_64-1.2.3-Build1.1.verified",
+    ],
+    metadata: None,
+    metadata_expect: &[],
+    broken: false,
+    log_marker: "Creating raw disk image",
+    build_identity: "Calling config.sh script",
+    install_identity: INSTALL_IDENTITY,
+};
+
+const KIWI_BROKEN: Case = Case {
+    key: "kiwi_broken_fails_closed",
+    fixture: "kiwi/broken",
+    artifact_names: &[],
+    broken: true,
+    log_marker: "buildcrab-e2e-missing",
+    // The missing package refuses during kiwi-ng's
+    // install phase, before config.sh could run the
+    // dependency payload.
+    build_identity: "No provider of 'buildcrab-e2e-missing' found.",
+    ..KIWI_HELLO
+};
+
 const ALL_CASES: &[&Case] = &[
     &RPM_HELLO,
     &RPM_BROKEN,
@@ -573,6 +620,8 @@ const ALL_CASES: &[&Case] = &[
     &APK_BROKEN,
     &FLATPAK_HELLO,
     &FLATPAK_BROKEN,
+    &KIWI_HELLO,
+    &KIWI_BROKEN,
 ];
 
 fn corpus_dir() -> PathBuf {
@@ -931,6 +980,34 @@ fn prep_script(case: &Case) -> String {
              su abuild -s /bin/sh -c 'cd /tmp/dep-src && HOME=/tmp/dep-home ABUILD_USERDIR=/tmp/dep-home/.config/abuild REPODEST=/tmp/dep-repo abuild-keygen -a -n && HOME=/tmp/dep-home ABUILD_USERDIR=/tmp/dep-home/.config/abuild REPODEST=/tmp/dep-repo APK=\"apk --keys-dir /tmp/dep-home/.config/abuild\" abuild -m'\n\
              cp /tmp/dep-repo/*/*/buildcrab-e2e-dep-1.0-r0.apk /deps-src/\n"
         )),
+        "kiwi" => script.push_str(&format!(
+            "test ! -e /buildroot/usr/bin/buildcrab-e2e-dep\n\
+             mkdir -p /tmp/dep/SPECS /tmp/dep/SOURCES\n\
+             cat > /tmp/dep/SPECS/dep.spec <<'SPEC'\n\
+             Name: buildcrab-e2e-dep\n\
+             Version: 1.0\n\
+             Release: 1\n\
+             Summary: Live e2e staged dependency\n\
+             License: Apache-2.0\n\
+             BuildArch: noarch\n\
+             %description\n\
+             Staged dependency payload for the live e2e corpus.\n\
+             %install\n\
+             mkdir -p %{{buildroot}}/usr/bin\n\
+             cat > %{{buildroot}}/usr/bin/buildcrab-e2e-dep <<'SH'\n\
+             {DEP_PAYLOAD}SH\n\
+             chmod 0755 %{{buildroot}}/usr/bin/buildcrab-e2e-dep\n\
+             %post\n\
+             {DEP_INSTALL_LINE}\n\
+             %files\n\
+             /usr/bin/buildcrab-e2e-dep\n\
+             SPEC\n\
+             rpmbuild --define \"_topdir /tmp/dep\" -bb /tmp/dep/SPECS/dep.spec\n\
+             cp /tmp/dep/RPMS/noarch/buildcrab-e2e-dep-1.0-1.noarch.rpm /deps-src/\n\
+             mkdir -p '/buildroot/usr/src/packages/SOURCES/repos/buildcrab:e2e/standard'\n\
+             cp /tmp/dep/RPMS/noarch/buildcrab-e2e-dep-1.0-1.noarch.rpm '/buildroot/usr/src/packages/SOURCES/repos/buildcrab:e2e/standard/'\n\
+             find /var/cache/zypp/packages -name '*.rpm' -exec cp {{}} '/buildroot/usr/src/packages/SOURCES/repos/buildcrab:e2e/standard/' ';'\n"
+        )),
         "flatpak" => script.push_str(&format!(
             "test ! -e /buildroot/var/lib/flatpak/runtime/org.freedesktop.Platform\n\
              mkdir -p /tmp/dep/SPECS /tmp/dep/SOURCES\n\
@@ -985,14 +1062,14 @@ fn run_case(case: &Case) {
 /// through the buildcrab helper binary. The binary surface
 /// itself (argv, layout construction) is not what runs here.
 fn run_case_engine(case: &Case) {
-    // Deb artifacts land beside the source root, so its
+    // Deb and kiwi artifacts land beside the source root, so its
     // layout carries the OBS topdir and the artifact
     // directory is usr/src/packages, writable after the
     // ownership hand-over. Other backends use root-level
     // layout directories; flatpak's sandbox reserves /usr,
     // so its build directory must not sit under it.
     let layout = RootLayout::new("/buildroot").expect("root layout");
-    let layout = if case.backend == "deb" {
+    let layout = if case.backend == "deb" || case.backend == "kiwi" {
         layout
             .with_sources("usr/src/packages/SOURCES")
             .expect("layout sources")
@@ -1009,12 +1086,30 @@ fn run_case_engine(case: &Case) {
     }
     .with_home("home/abuild")
     .expect("layout home");
-    let distro = match case.distro_release {
-        Some(release) => DistroConfig::new(case.distro)
+    let distro = if case.backend == "kiwi" {
+        DistroConfig::new(case.distro)
             .expect("distro config")
-            .with_release(release)
-            .expect("distro release"),
-        None => DistroConfig::new(case.distro).expect("distro config"),
+            .with_setting(
+                "kiwi-parameters".to_owned(),
+                vec![
+                    "--ignore-repos".to_owned(),
+                    "--add-repo".to_owned(),
+                    "dir:///./repos/buildcrab:/e2e/standard".to_owned(),
+                    "--add-repotype".to_owned(),
+                    "rpm-md".to_owned(),
+                    "--add-repoprio".to_owned(),
+                    "1".to_owned(),
+                ],
+            )
+            .expect("kiwi parameters")
+    } else {
+        match case.distro_release {
+            Some(release) => DistroConfig::new(case.distro)
+                .expect("distro config")
+                .with_release(release)
+                .expect("distro release"),
+            None => DistroConfig::new(case.distro).expect("distro config"),
+        }
     };
     let dependencies = case
         .deps
@@ -1217,7 +1312,7 @@ fn run_case_host(case: &Case) {
         .collect();
     assert!(
         artifact_names_match(&names, case.artifact_names),
-        "manifest artifacts {names:?} must match {:?}: {verdict:?}",
+        "manifest artifacts {names:?} must match {:?}: {verdict:?}\n{log}",
         case.artifact_names
     );
     assert!(
@@ -1275,7 +1370,9 @@ fn run_case_host(case: &Case) {
     let artifact_in_container = format!("/buildroot/{}", primary.path().display());
 
     // The primary artifact is written by a build-user step
-    // in every claimed plan shape (flatpak: the bundle step).
+    // in every claimed plan shape (flatpak: the bundle step),
+    // except kiwi, whose bundle step runs as root like
+    // kiwi-ng itself.
     let stat = Command::new("podman")
         .args([
             "run",
@@ -1293,8 +1390,12 @@ fn run_case_host(case: &Case) {
         .expect("stat primary artifact");
     assert_eq!(
         String::from_utf8_lossy(&stat.stdout).trim(),
-        BUILD_UID.to_string(),
-        "primary artifact owner must be the build user: {}",
+        if case.backend == "kiwi" {
+            "0".to_owned()
+        } else {
+            BUILD_UID.to_string()
+        },
+        "primary artifact owner mismatch: {}",
         String::from_utf8_lossy(&stat.stderr)
     );
 
@@ -1480,6 +1581,8 @@ fn corpus_cases_are_claimed_with_staged_deps() {
         ("apk_broken_fails_closed", apk_broken_fails_closed),
         ("flatpak_hello_builds", flatpak_hello_builds),
         ("flatpak_broken_fails_closed", flatpak_broken_fails_closed),
+        ("kiwi_hello_builds", kiwi_hello_builds),
+        ("kiwi_broken_fails_closed", kiwi_broken_fails_closed),
     ];
     let mut keys: Vec<&str> = ALL_CASES.iter().map(|case| case.key).collect();
     keys.sort_unstable();
@@ -1618,6 +1721,18 @@ fn flatpak_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn flatpak_broken_fails_closed() {
     run_case(&FLATPAK_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn kiwi_hello_builds() {
+    run_case(&KIWI_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn kiwi_broken_fails_closed() {
+    run_case(&KIWI_BROKEN);
 }
 
 /// Engine-owned identity drop, proven against the real binary:

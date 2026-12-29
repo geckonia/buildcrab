@@ -52,67 +52,12 @@ use std::path::{Component, Path, PathBuf};
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Claimed, Declaration, InputSource,
-    recipe_inside_sources, staged_dependencies,
+    BackendError, BuildCommand, BuildPlan, Declaration, InputSource, recipe_inside_sources,
+    staged_dependencies,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, RootPreparation};
 use buildcrab_core::install::{InstallPhase, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
-
-/// Whether a request matches one of a backend's claimed
-/// entries by tuple: format, distro, release, arch, and
-/// mode (the backend's `default_mode` when the request
-/// names none). The field judgements mirror engine claim
-/// matching (`ClaimedEntry::matches`): a claimed release
-/// of `None` and an empty claimed arch list claim any
-/// value, every other field matches by equality. Engine
-/// claim matching judges the tuple only, so a shape
-/// outside the claimed scope is enforced by the backend
-/// at the claim boundary `validate_init` runs on before
-/// that match, through this one judgement. One `matches`
-/// judgement is deliberately not mirrored: arch-token
-/// validity. It can only make this gate refuse a shape
-/// on a tuple the engine would not claim, never let an
-/// unclaimed shape through on a claimed tuple, and every
-/// claimed entry names concrete architectures.
-pub(crate) fn claimed_tuple(
-    claimed: &[Claimed],
-    format: &str,
-    default_mode: ExecutionMode,
-    request: &BuildRequest,
-) -> bool {
-    let mode = request.execution_mode().unwrap_or(default_mode);
-    claimed.iter().any(|claimed| {
-        claimed.format == format
-            && claimed.distro == request.distro().id()
-            && claimed
-                .release
-                .is_none_or(|release| Some(release) == request.distro().release())
-            && (claimed.arches.is_empty() || claimed.arches.contains(&request.arch()))
-            && claimed.mode == mode
-    })
-}
-
-/// The refusal for a modelled shape matching a claimed
-/// tuple but outside the claimed scope: it refuses by
-/// name instead of executing as claimed. The shape stays
-/// plannable for unclaimed tuples, which the engine
-/// claim match refuses as targets. `claimed_scope` names
-/// the entry's scope limitation.
-pub(crate) fn unclaimed_shape_on_claimed_tuple(
-    format: &str,
-    request: &BuildRequest,
-    claimed_scope: &str,
-    shapes: &[&str],
-) -> BackendError {
-    BackendError::Unsupported(format!(
-        "{format} claimed entry {} {} covers only {claimed_scope}; \
-         the {} shape is not claimed",
-        request.distro().id(),
-        request.distro().release().unwrap_or_default(),
-        shapes.join(", ")
-    ))
-}
 
 /// The arches between which qemu-user binfmt emulation
 /// is modelled: any distinct pair builds foreign-arch
@@ -370,9 +315,7 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
 /// target arch the modelled cross pairs do not cover. A
 /// host_arch differing from the target is a cross build;
 /// it plans only for a modelled pair and refuses by name
-/// otherwise, instead of silently building native. The
-/// claimed-entry check still refuses every image target:
-/// no image entry is claimed.
+/// otherwise, instead of silently building native.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
     if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(

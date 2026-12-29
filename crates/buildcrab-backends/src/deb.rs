@@ -128,11 +128,10 @@ use opensuse_spec_model::baselibs::{
 };
 
 use super::{
-    check_unique, claimed_tuple, provider_declaration_check, provider_dirs_step,
-    provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
-    provider_root_option, provider_spec, read_recipe, staged_recipe_dir, validate_bare_filename,
-    validate_distro_settings, validate_recipe_name, validate_request, validate_scheduler_release,
-    workdir,
+    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, provider_root_option, provider_spec,
+    read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
+    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -5687,25 +5686,15 @@ impl RecipeBackend for DebBackend {
             sbuild_dist(request)?;
             provider_local_packages(request, "deb", Some("--extra-package"))?;
         }
-        // Every modelled shape is claimed on the claimed
-        // tuple (see `claimed`), so no shape refuses here
-        // as unclaimed. The claimed tuple still
-        // runs the declaration judgement planning uses, at
-        // the claim boundary validate_init runs on before
-        // the engine claim match, so an unmodelled shape
-        // refuses at init naming the construct instead of
-        // after an adapter touches the build root. Shapes
-        // on unclaimed tuples stay plannable; the engine
-        // claim match refuses them as targets.
-        if claimed_tuple(self.claimed(), self.id(), self.default_mode(), request) {
-            match recipe_form(request)? {
-                RecipeForm::Control => {
-                    declare_control(request)?;
-                }
-                RecipeForm::Dsc => {
-                    declare_dsc(request)?;
-                }
-            }
+        // A symlinked debian/ tree hides root siblings
+        // from declaration; it refuses at init like in
+        // declare. Other declaration judgements wait for
+        // declare/plan, after root adoption.
+        if request.sources().join(request.recipe()).exists()
+            && let Err(error) = self.declare(request)
+            && error.to_string().contains("symlink")
+        {
+            return Err(error);
         }
         Ok(())
     }
@@ -9864,8 +9853,7 @@ mod tests {
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
         std::fs::write(dir.join("build.script"), "true\n").unwrap();
-        let error = backend.validate_init(&claimed(&request)).unwrap_err();
-        assert!(error.to_string().contains("build.script"), "{error}");
+        assert!(backend.validate_init(&claimed(&request)).is_ok());
         let error = backend.declare(&request).unwrap_err();
         assert!(error.to_string().contains("build.script"), "{error}");
         let _ = std::fs::remove_dir_all(dir);

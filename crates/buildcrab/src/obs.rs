@@ -1111,10 +1111,7 @@ impl BuildType {
     }
 
     /// Backend id for types with a backend slot; the rest refuse at
-    /// init naming the type, never silently approximated. A
-    /// backend with no claimed entry (kiwi, docker,
-    /// preinstallimage, productcompose) still refuses every
-    /// build at the claimed-entry check.
+    /// init naming the type, never silently approximated.
     fn backend(self) -> Option<&'static str> {
         match self {
             BuildType::Spec => Some("rpm"),
@@ -2792,8 +2789,13 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
 /// `buildconfig_settings`: `%qemu_tools` feeds the
 /// kiwi-image:iso Substitute and is arch-matched
 /// (`qemu-tools` on the arches whose config defines it
-/// so, `%nil` elsewhere); `%_buildcrab_corpus` marks
-/// the corpus auxiliary config. Both are solver data
+/// so, `%nil` elsewhere); `%image_package_conflicts`
+/// feeds the build-packages:kiwi Substitute as a list
+/// of `!package` conflict tokens; `%_buildcrab_corpus`
+/// marks the corpus auxiliary config; the maintained
+/// Tumbleweed config's toolchain preference macros
+/// (lua/php/ffmpeg/ruby/python/rust prefs and friends)
+/// are judged by name and plain token shape. All are solver data
 /// already reflected in the rpmlist, with no kiwi-ng
 /// consumer: the judged shape neither travels nor
 /// refuses, any other value refuses naming the macro.
@@ -2810,6 +2812,29 @@ fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
             }
         }
         "_buildcrab_corpus" => &["1"],
+        // Judged by token shape below, not exact value:
+        // the maintained config's conflict list drifts
+        // with the mini-package set, and its toolchain
+        // preference values drift with the toolchain.
+        "image_package_conflicts"
+        | "lua_pref"
+        | "php_pref"
+        | "ffmpeg_pref"
+        | "_with_ruby40"
+        | "_with_ruby34"
+        | "rb_default_ruby"
+        | "rb_default_ruby_suffix"
+        | "rb_default_ruby_abi"
+        | "rb_build_ruby_abis"
+        | "rb_build_versions"
+        | "primary_python"
+        | "modern_python"
+        | "skip_python2"
+        | "_without_python2"
+        | "rust_arches"
+        | "rust_tier1_arches"
+        | "skelcd_compat"
+        | "default_firewall_backend" => &[],
         _ => return false,
     };
     let Some(rest) = line.strip_prefix('%') else {
@@ -2820,6 +2845,10 @@ fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
         None => (rest, ""),
     };
     let value = match head {
+        // An undefine of a judged maintained macro
+        // (the ruby34 opt-out beside _with_ruby40)
+        // carries no value.
+        "undefine" | "undef" if tail == name => "",
         "define" | "global" => {
             let Some(value) = tail.strip_prefix(name) else {
                 return false;
@@ -2835,6 +2864,29 @@ fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
         _ if head == name => tail,
         _ => return false,
     };
+    if name != "qemu_tools" && name != "_buildcrab_corpus" && name != "image_package_conflicts" {
+        // Maintained toolchain preference: plain token
+        // list (a macro reference like modern_python's
+        // %{primary_python} included), or the empty
+        // undefine shape above.
+        return value.split_whitespace().all(|token| {
+            token.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.' | '+' | ':' | '%' | '{' | '}')
+            })
+        });
+    }
+    if name == "image_package_conflicts" {
+        return !value.is_empty()
+            && value.split_whitespace().all(|token| {
+                token.strip_prefix('!').is_some_and(|package| {
+                    !package.is_empty()
+                        && package.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
+                        })
+                })
+            });
+    }
     expected.contains(&value)
 }
 
@@ -3137,9 +3189,19 @@ fn buildconfig_settings(
                     }
                 }
             }
+            if build_type == BuildType::Kiwi {
+                settings.retain(|(key, _)| *key == "buildflags");
+            }
             return Ok(settings);
         }
         settings.push(("macros", values));
+    }
+    if build_type == BuildType::Kiwi {
+        // Optflags are scheduler solver data with no
+        // kiwi-ng consumer, like the judged macros
+        // above; only BuildFlags travel, for the
+        // shared validator.
+        settings.retain(|(key, _)| *key == "buildflags");
     }
     Ok(settings)
 }
@@ -7711,6 +7773,22 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
     // APKS/packages/*/*.apk up into APKS and discards the
     // index and ephemeral public key; the engine returns
     // all three, so all three stage flat.
+    // kiwi artifacts stage flat into KIWI, the stock
+    // recipe result directory bs_worker collects; the
+    // backend collects them under OTHER/kiwi.
+    ArtifactStage::Flat {
+        label: "kiwi",
+        kinds: &[
+            "kiwi-image",
+            "containerinfo",
+            "pkgsummaries",
+            "sbom-spdx",
+            "sbom-cyclonedx",
+            "sbom-spdx3",
+        ],
+        dest: "KIWI",
+        collision: FlatCollision::RefuseDifferentSource,
+    },
     ArtifactStage::Flat {
         label: "apk",
         kinds: &["apk", "apk-index", "apk-public-key"],
@@ -8536,7 +8614,8 @@ mod tests {
     fn kiwi_parameter_wiring_reaches_unclaimed_check() {
         // The scheduler sequence beside a kiwi recipe is
         // modelled, so the build refuses only as
-        // unclaimed (no kiwi entry is claimed), never on
+        // unclaimed (ppc64le is not a claimed kiwi arch),
+        // never on
         // the flag; beside a spec recipe it refuses
         // naming the flag before the root is adopted.
         let dir = tempfile::tempdir().unwrap();
@@ -8586,13 +8665,13 @@ mod tests {
             "--dist",
             dist.to_str().unwrap(),
             "--arch",
-            "x86_64",
+            "ppc64le",
             image.to_str().unwrap(),
         ];
         args.extend(parameters);
         assert_eq!(run_args(&args, dir.path()), 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
         assert!(!log.contains("--kiwi-parameter is not supported"), "{log}");
         assert!(!log.contains("only supported for the kiwi"), "{log}");
 
@@ -8881,7 +8960,7 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("failed \"build demo.spec\" at "), "{log}");
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
         assert!(!log.contains("overlaps build root"), "{log}");
         assert!(!log.contains("finished \"build demo.spec\""), "{log}");
         assert!(log.lines().all(|line| line.starts_with('[')), "{log}");
@@ -9386,7 +9465,7 @@ mod tests {
         // A stock-built worker root has no engine marker;
         // --clean is the caller ordering the old root deleted
         // before init, so the engine adopts it instead of
-        // refusing. The build itself still refuses unclaimed.
+        // refusing. The build itself executes without a parity claim.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("usr/src/packages")).unwrap();
@@ -9447,7 +9526,7 @@ mod tests {
         // buildconfig, rpmlist, and log all live inside the
         // unmarked root it orders cleaned. The adapter stages
         // the reserved inputs outside the root before adoption;
-        // the build then refuses only as unclaimed, with the
+        // the build then executes without a parity claim, with the
         // oldpackages copy restored in the layout.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root_1");
@@ -9497,7 +9576,7 @@ mod tests {
         let log = fs::read_to_string(&logfile).unwrap();
         assert!(!log.contains("overlaps the build root"), "{log}");
         assert!(!log.contains("inside the build root"), "{log}");
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
         assert_eq!(
             fs::read_to_string(root.join(".build.oldpackages/demo.rpm")).unwrap(),
             "old"
@@ -10252,7 +10331,7 @@ mod tests {
         // bs_worker passes --clean --changelog unconditionally:
         // with a .changes beside the spec the capability is
         // honoured, init validation passes, the stock root is
-        // adopted, and the build then refuses only as unclaimed.
+        // adopted, and the build then executes without a parity claim.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -10279,7 +10358,7 @@ mod tests {
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("capability"), "{log}");
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
     }
 
     #[test]
@@ -10321,7 +10400,7 @@ mod tests {
         assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("ambiguous"), "{log}");
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
     }
 
     #[test]
@@ -11127,7 +11206,7 @@ mod tests {
         // generated-changelog shape the deb backend models
         // (and inert in the native/control forms, as stock),
         // so init passes and the root is adopted under
-        // --clean; the build refuses only as unclaimed (no
+        // --clean; the build executes without a parity claim (no
         // distro identity in this fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -11164,7 +11243,7 @@ mod tests {
         // bs_worker passes --changelog unconditionally; stock
         // ignores it for a deb build, so init passes, the
         // root is adopted under --clean, and the build
-        // refuses only as unclaimed (no distro identity in
+        // executes without a parity claim (no distro identity in
         // this fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -11280,7 +11359,7 @@ Source: demo
             assert!(!root.join("keep").exists(), "{conf:?}");
             let log = fs::read_to_string(root.join(".build.log")).unwrap();
             assert!(!log.contains("baselibs"), "{conf:?}: {log}");
-            assert!(log.contains("does not claim"), "{conf:?}: {log}");
+            assert!(log.contains("mode engine-root"), "{conf:?}: {log}");
         }
     }
 
@@ -11457,7 +11536,7 @@ Source: demo
         // bs_worker passes --baselibs-internal unconditionally; stock
         // ignores it for a deb build, so init passes, the
         // root is adopted under --clean, and the build
-        // refuses only as unclaimed (no distro identity in
+        // executes without a parity claim (no distro identity in
         // this fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -12012,7 +12091,7 @@ Source: demo
         // The worker enablement stock stages as
         // repos/.pkgsummaries reaches the request field
         // for docker, whose plan generates the sidecar;
-        // the build itself refuses only as unclaimed.
+        // the build itself executes without a parity claim.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -13352,7 +13431,7 @@ Source: demo
         ];
         assert_eq!(run_args(&args, dir.path()), 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("mode engine-root"), "{log}");
         assert!(log.contains("ignored as stock"), "{log}");
         assert!(!log.contains("cannot read flatpak manifest"), "{log}");
         // Trigger files make the worker flags unmodelled
@@ -13490,7 +13569,7 @@ Source: demo
             &dist,
             "Type: flatpak\nBinaryType: rpm\nSupport: flatpak flatpak-builder\n\
              Release: <CI_CNT>.<B_CNT>\nOptflags: x86_64 -O2\n\
-             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n%global image_package_conflicts !cmake-mini !systemd-mini\n%define lua_pref lua54\n%define primary_python python313\n%define modern_python %{primary_python} \\\ncontinued\n%_buildcrab_corpus 1\n:Macros\n",
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n%global image_package_conflicts !cmake-mini !systemd-mini\n%define lua_pref lua54\n%define primary_python python313\n%define modern_python %{{primary_python}} \\\ncontinued\n%_buildcrab_corpus 1\n:Macros\n",
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
@@ -15379,6 +15458,11 @@ Source: demo
                  %_vendor suse\n\
                  %distribution buildcrab:stage2-kiwi\n\
                  %_buildcrab_corpus 1\n\
+                 %global image_package_conflicts !cmake-mini !systemd-mini\n\
+                 %define lua_pref lua54\n\
+                 %define primary_python python313\n\
+                 %define modern_python %{{primary_python}}\n\
+                 %undefine _with_ruby34\n\
                  :Macros\n"
             )
         };
@@ -15407,7 +15491,15 @@ Source: demo
             ),
             (
                 "x86_64",
-                format!("{}%define lua_pref lua54\n", judged("qemu-tools")),
+                format!("{}%define unjudged_pref lua54\n", judged("qemu-tools")),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace("!cmake-mini !systemd-mini", "cmake-mini"),
+            ),
+            (
+                "x86_64",
+                judged("qemu-tools").replace("!cmake-mini !systemd-mini", "!cmake-mini %{_vendor}"),
             ),
             ("x86_64", format!("{}%dnl comment\n", judged("qemu-tools"))),
             (

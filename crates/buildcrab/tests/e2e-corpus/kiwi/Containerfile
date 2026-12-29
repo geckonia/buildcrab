@@ -1,0 +1,31 @@
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+# keep-packages retains the installed rpms in the zypp
+# cache: prep copies them into the staged offline
+# repository kiwi-ng builds the image from. The grub2
+# efi package is arch-specific, matching the recipe's
+# arch-filtered package list. The recipe closure is
+# downloaded into an empty root as well: packages the
+# base image preinstalls (filesystem, zypper, bash and
+# their dependencies) never enter the cache through
+# the install above, and kiwi-ng's bootstrap phase
+# installs them from the staged repository alone.
+RUN zypper --non-interactive --gpg-auto-import-keys refresh \
+    && zypper --non-interactive modifyrepo --keep-packages --all \
+    && case "$(uname -m)" in \
+         x86_64) grub='grub2-x86_64-efi grub2-i386-pc' ;; \
+         aarch64) grub=grub2-arm64-efi ;; \
+         *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && zypper --non-interactive install --download-in-advance \
+        python3-kiwi createrepo_c rpm-build xz parted e2fsprogs dosfstools \
+        kernel-default shim dracut-kiwi-oem-repart dracut $grub \
+    && mkdir -p /tmp/closure/etc/zypp /var/cache/zypp/packages/closure \
+    && cp -a /etc/zypp/repos.d /tmp/closure/etc/zypp/ \
+    && zypper --root /tmp/closure --non-interactive --gpg-auto-import-keys refresh \
+    && zypper --root /tmp/closure --non-interactive modifyrepo --keep-packages --all \
+    && zypper --root /tmp/closure --non-interactive install --download-only \
+        filesystem zypper bash kernel-default shim \
+        dracut-kiwi-oem-repart dracut $grub \
+    && find /tmp/closure/var/cache/zypp/packages -name '*.rpm' \
+        -exec cp {} /var/cache/zypp/packages/closure/ ';' \
+    && rm -rf /tmp/closure

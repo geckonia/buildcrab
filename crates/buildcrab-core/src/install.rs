@@ -155,6 +155,15 @@ pub struct Step {
     /// root or a container as a substitute. Undeclared
     /// steps run inside the root.
     pub host: bool,
+    /// The step's chroot `/dev` is a devtmpfs mount, so
+    /// kernel-created device nodes (kiwi oem loop
+    /// partitions) appear with their real major/minor
+    /// instead of pre-created nodes guessing them. Root
+    /// steps only: host devices are exposed in the
+    /// chroot, so a build-user or host step declaring
+    /// it refuses at plan validation. Undeclared steps
+    /// keep the bind-mounted node set alone.
+    pub devtmpfs: bool,
 }
 
 impl Step {
@@ -175,6 +184,7 @@ impl Step {
             login_shell: false,
             host: false,
             normalize_tar_xattrs: None,
+            devtmpfs: false,
         }
     }
 
@@ -250,6 +260,11 @@ impl Step {
 
     pub fn with_normalize_tar_xattrs(mut self, archive: PosixPath) -> Self {
         self.normalize_tar_xattrs = Some(archive);
+        self
+    }
+
+    pub fn with_devtmpfs(mut self, devtmpfs: bool) -> Self {
+        self.devtmpfs = devtmpfs;
         self
     }
 
@@ -365,6 +380,18 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 /// combination refuses instead of one side being
 /// silently dropped.
 fn validate_host_step(step: &Step) -> Result<(), PlanError> {
+    if step.devtmpfs && step.phase.is_some() {
+        return Err(PlanError::InvalidHostStep {
+            step_id: step.id.clone(),
+            detail: "devtmpfs on an install phase",
+        });
+    }
+    if step.devtmpfs && step.run_as != RunAs::Root {
+        return Err(PlanError::InvalidHostStep {
+            step_id: step.id.clone(),
+            detail: "devtmpfs as the build user",
+        });
+    }
     if !step.host {
         return Ok(());
     }
@@ -378,6 +405,8 @@ fn validate_host_step(step: &Step) -> Result<(), PlanError> {
         "sys-chroot"
     } else if step.normalize_tar_xattrs.is_some() {
         "tar xattr ordering"
+    } else if step.devtmpfs {
+        "devtmpfs"
     } else {
         return Ok(());
     };

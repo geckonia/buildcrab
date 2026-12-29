@@ -875,7 +875,7 @@ PACKAGES=("${selected_packages[@]}")
 # Runtime aggregate packages live in the main project
 # beside the corpus; they are known fixture packages, not
 # non-corpus noise in the payload result.
-for pkg in "${AUX_PACKAGES[@]}"; do
+for pkg in ${AUX_PACKAGES[@]+"${AUX_PACKAGES[@]}"}; do
     if [ "$FIXTURE_BACKEND" = flatpak ]; then
         DOD_ALLOWED_PACKAGES="${DOD_ALLOWED_PACKAGES:+$DOD_ALLOWED_PACKAGES }$pkg"
     fi

@@ -117,4 +117,16 @@ for name in "$@"; do
 "
 done
 
+if [ "$#" -eq 0 ] && [ -n "${BUILDCRAB_E2E_EXCLUDE:-}" ]; then
+    # Excluded cases run in a separate venue step; every
+    # other listed case still runs by exact name.
+    set --
+    for name in $tests; do
+        case ",$BUILDCRAB_E2E_EXCLUDE," in
+            *",$name,"*) ;;
+            *) set -- "$@" "$name" ;;
+        esac
+    done
+fi
+
 "$test_binary" --ignored --nocapture --test-threads=1 --exact "$@"

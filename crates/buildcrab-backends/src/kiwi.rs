@@ -56,10 +56,14 @@
 //! vcs/disturl/buildtime stamps; stock copies the
 //! result beside each bundle `.packages` file under
 //! that file's stem and silently drops it when the
-//! bundle carries none, so the modelled step writes
-//! one sidecar under the recipe-name stem beside the
-//! image artifacts (no bundle step is modelled) and
-//! fails on an empty or failed generation instead.
+//! bundle carries none; the modelled bundle step
+//! (`kiwi-ng result bundle` with the scheduler release
+//! stamp, unbundled result files replaced, the bundle
+//! changes.xz stock does not export dropped) runs
+//! before it, and the SBOM step writes beside the
+//! bundle `.packages` stem, failing closed on a
+//! missing `.packages` or an empty or failed
+//! generation instead.
 //! Container image types (docker/oci) generate theirs
 //! from the saved container archive in the container
 //! postprocess below, as stock does. A declared
@@ -187,18 +191,16 @@
 //! engine never fetches: a repository element naming
 //! anything but `obsrepositories:/` would make kiwi-ng
 //! resolve outside the offline closure, so it refuses.
-//! No entry is claimed: every kiwi target refuses at
-//! the claimed-entry check (#152).
 
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, recipe_inside_sources,
+    BackendError, BuildCommand, BuildPlan, Claimed, Declaration, Dependency, Input, InputSource,
+    Output, PlanContext, RecipeBackend, recipe_inside_sources,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
 use buildcrab_core::install::Step;
-use buildcrab_core::runner::StepText;
+use buildcrab_core::runner::{RunAs, StepText};
 
-use super::docker_containerinfo::{ContainerInfo, Repo, sbom_file_name};
+use super::docker_containerinfo::{ContainerInfo, Repo};
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
     IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, other_artifact_spec, package_identity,
@@ -939,6 +941,67 @@ fn summaries_for(request: &BuildRequest, recipe: &KiwiRecipe) -> Result<bool, Ba
     Ok(package_summaries_enabled(request, "kiwi")? && container_type(recipe))
 }
 
+/// Stock `build-recipe-kiwi` repository preparation:
+/// link the staged `SOURCES/repos` tree at `/repos`
+/// (the `dir:///./repos/...` sources kiwi-ng translates
+/// against the root) and create rpm-md repodata in each
+/// judged repository, so kiwi-ng resolves bootstrap and
+/// image packages from the offline closure. Without it
+/// kiwi-ng skips the missing repository and bootstrap
+/// finds no provider. The oem loop and partition
+/// device nodes come from the kiwi-ng step's devtmpfs
+/// chroot `/dev` (kernel-created, real major/minor);
+/// pre-creating them would guess the dynamically
+/// allocated blkext minors and can alias host devices.
+const REPOS_PREP_SCRIPT: &str = "set -eu; sources=$1; shift; \
+if test -e /repos && test ! -L /repos; then \
+  echo 'kiwi repos prep: /repos exists and is not a symlink' >&2; exit 1; \
+fi; \
+ln -sfn \"$sources/repos\" /repos; \
+for repo in \"$@\"; do \
+  dir=\"$sources/repos/$repo\"; \
+  if test ! -d \"$dir\"; then \
+    alt=$(printf %s \"$repo\" | sed \"s|:/|:|g\"); \
+    if test -d \"$sources/repos/$alt\"; then \
+      mkdir -p \"$(dirname \"$dir\")\"; \
+      ln -sfn \"$sources/repos/$alt\" \"$dir\"; \
+    fi; \
+  fi; \
+  test -d \"$dir\" || { echo \"kiwi repository $repo is not staged\" >&2; exit 1; }; \
+  if createrepo --no-database --simple-md-filenames --help >/dev/null 2>&1; then \
+    createrepo --no-database --simple-md-filenames \"$dir\"; \
+  else \
+    createrepo \"$dir\"; \
+  fi; \
+done";
+
+fn repos_prep_step(
+    request: &BuildRequest,
+    repositories: &[KiwiRepository],
+) -> Result<Option<Step>, BackendError> {
+    if repositories.is_empty() {
+        return Ok(None);
+    }
+    let sources = request.root_layout().sources().to_owned();
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(REPOS_PREP_SCRIPT),
+        StepText::literal("sh"),
+        StepText::root_path(workdir(&sources)?),
+    ];
+    for repository in repositories {
+        let rest = repository
+            .source()
+            .strip_prefix("dir:///./repos/")
+            .expect("judged staged repository");
+        args.push(StepText::literal(rest.to_owned()));
+    }
+    Ok(Some(
+        Step::build("kiwi-repos-prep", BuildCommand::new_typed("sh", args)?)
+            .with_run_as(RunAs::Root),
+    ))
+}
+
 fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError> {
     Ok(Step::build(
         "kiwi-pkgsummaries",
@@ -1031,7 +1094,7 @@ fn containerinfo_parts(
 
 /// Judge the container postprocess fields whole at
 /// declare/init, so an unmodelled containerinfo field
-/// refuses before the claimed-entry check, not only at
+/// refuses at init, not only at
 /// plan. A non-container type writes no containerinfo,
 /// as stock postprocesses containers only.
 fn judge_container_postprocess(
@@ -1641,22 +1704,92 @@ fn judge_sbom(
 /// the container postprocess step). Values travel as positional
 /// parameters, format/output pairs after the image root
 /// and the stamp arguments, never interpolated.
+/// Stock `perform_image_bundle`: `kiwi-ng result
+/// bundle` stamps the result files with the scheduler
+/// release (`-Build<release>`), compresses the image
+/// and writes the sha256/report/packages/verified
+/// sidecars into a bundle directory; the bundle files
+/// then move beside the target directory top level for
+/// collection, replacing the unbundled result files
+/// kiwi-ng left there; the bundle `.changes.xz` stock
+/// does not export is dropped. Without it the target
+/// directory carries
+/// the uncompressed image, the `.changes` file and the
+/// whole `build/image-root` tree, none of which stock
+/// exports.
+fn bundle_step(request: &BuildRequest, target_dir: &std::path::Path) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        target=$1; bundle_id=$2; \
+        bundle=\"$target.bundle\"; \
+        rm -rf \"$bundle\"; mkdir -p \"$bundle\"; \
+        LANG=en_US.UTF-8 kiwi-ng result bundle \
+          --target-dir \"$target\" --id \"$bundle_id\" \
+          --bundle-dir \"$bundle\"; \
+        for file in \"$target\"/*; do \
+          test -f \"$file\" && rm -f \"$file\"; \
+        done; \
+        found=0; \
+        for file in \"$bundle\"/*; do \
+          test -e \"$file\" || continue; \
+          case \"$file\" in *.changes.xz) rm -f \"$file\";; \
+            *) found=1; mv \"$file\" \"$target\"/;; \
+          esac; \
+        done; \
+        test \"$found\" = 1 || { echo 'kiwi bundle produced no files' >&2; exit 1; }; \
+        rmdir \"$bundle\"";
+    let release = request.release().unwrap_or_default();
+    if !release
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        return Err(unsupported(format!(
+            "kiwi bundle release {release:?} is not a plain release stamp; refusing"
+        )));
+    }
+    Ok(Step::build(
+        "kiwi-bundle",
+        BuildCommand::new_typed(
+            "/bin/sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(SCRIPT),
+                StepText::literal("buildcrab-kiwi-bundle"),
+                StepText::root_path(workdir(target_dir)?),
+                StepText::literal(format!("Build{release}")),
+            ],
+        )?,
+    )
+    .with_run_as(RunAs::Root))
+}
+
 fn sbom_step(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
     image_root: &std::path::Path,
-    outputs: &[(String, std::path::PathBuf)],
+    target_dir: &std::path::Path,
+    formats: &[String],
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"kiwi sbom: $1\" >&2; exit 1; }; \
         mode=$(umask); mode=$(printf %o $((0666 & ~0$mode))); \
         test -x /usr/lib/build/generate_sbom \
         || fail 'generate_sbom is not installed on the build host'; \
-        root=$1; vcs=$2; disturl=$3; buildtime=$4; \
-        shift 4; \
+        root=$1; target=$2; vcs=$3; disturl=$4; buildtime=$5; \
+        shift 5; \
+        packages=; \
+        for file in \"$target\"/*.packages; do \
+          test -e \"$file\" || continue; \
+          test -z \"$packages\" || fail 'multiple bundle .packages files'; \
+          packages=$file; \
+        done; \
+        test -n \"$packages\" || fail 'bundle carries no .packages file'; \
+        stem=${packages%.packages}; \
         test -d \"$root\" || fail \"image root $root is missing\"; \
         gen() { \
-        format=$1; out=$2; \
+        format=$1; \
+        case \"$format\" in cyclonedx) suffix=cdx;; *) suffix=$format;; esac; \
+        out=\"$stem.$suffix.json\"; \
+        test ! -e \"$out\" || fail \"sbom sidecar $out already exists\"; \
         set -- --format \"$format\"; \
         if test -n \"$vcs\"; then set -- \"$@\" \"--vcs=$vcs\"; fi; \
         if test -n \"$disturl\"; then set -- \"$@\" \"--disturl=$disturl\"; fi; \
@@ -1669,14 +1802,13 @@ fn sbom_step(
         || { rm -f \"$tmp\"; fail \"generate_sbom produced an empty $format SBOM\"; }; \
         mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; } \
         || { rm -f \"$tmp\"; fail \"cannot write $out\"; }; }; \
-        while test $# -ge 2; do \
-        format=$1; out=$2; shift 2; gen \"$format\" \"$out\"; done; \
-        test $# -eq 0 || fail 'unpaired sbom format/output argument'";
+        for format in \"$@\"; do gen \"$format\"; done";
     let mut args = vec![
         StepText::literal("-c"),
         StepText::literal(SCRIPT),
         StepText::literal("buildcrab-kiwi-sbom"),
         StepText::root_path(workdir(image_root)?),
+        StepText::root_path(workdir(target_dir)?),
         StepText::literal(request.metadata().vcs().unwrap_or_default()),
         StepText::literal(request.metadata().disturl().unwrap_or_default()),
         StepText::literal(
@@ -1685,9 +1817,8 @@ fn sbom_step(
                 .unwrap_or_default(),
         ),
     ];
-    for (format, out) in outputs {
+    for format in formats {
         args.push(StepText::literal(format.clone()));
-        args.push(StepText::root_path(workdir(out)?));
     }
     Ok(Step::build("kiwi-sbom", BuildCommand::new_typed("/bin/sh", args)?).with_host(true))
 }
@@ -1741,25 +1872,15 @@ fn declaration(
         });
     }
     for format in sbom_formats {
-        // A container SBOM lands beside the archive
-        // under its versioned stem
-        // (`<name>.x86_64-1.2.3.docker.spdx.json`),
+        // An SBOM lands beside the bundle archive or
+        // `.packages` file under its versioned stem
+        // (`<name>.x86_64-1.2.3-Build1.1.spdx.json`),
         // unknown until kiwi-ng runs; declared under
         // the stable recipe-name prefix with the sbom
         // kind, like the containerinfo, so output
         // validation matches the versioned sidecar and
-        // the format-suffix spec glob collects it. A
-        // non-container SBOM is written by the modelled
-        // step under the exact recipe-name stem.
-        let (name, kind) = if container_type(recipe) {
-            (recipe.name.clone(), container_sbom_kind(format))
-        } else {
-            (
-                sbom_file_name(&recipe.name, format)
-                    .map_err(|error| unsupported(error.to_string()))?,
-                "sbom".into(),
-            )
-        };
+        // the format-suffix spec glob collects it.
+        let (name, kind) = (recipe.name.clone(), container_sbom_kind(format));
         outputs.push(Output {
             name,
             kind,
@@ -1924,6 +2045,26 @@ impl RecipeBackend for KiwiBackend {
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
         &[ExecutionMode::EngineRoot]
+    }
+
+    fn claimed(&self) -> &'static [Claimed] {
+        // The
+        // waived differences are the intentional
+        // divergences from stock for this entry.
+        static CLAIMED: &[Claimed] = &[Claimed {
+            format: "kiwi",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64", "aarch64"],
+            mode: ExecutionMode::EngineRoot,
+            reproducibility: ReproducibilityClaim::NotClaimed,
+            waived_differences: &[
+                "scheduler release incarnation in bundle artifact names",
+                "bundle changes.xz dropped as stock does not export it",
+                "sbom generation fails closed instead of stock drop-and-succeed",
+            ],
+        }];
+        CLAIMED
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
@@ -2118,10 +2259,17 @@ impl RecipeBackend for KiwiBackend {
             BuildCommand::new_typed("kiwi-ng", args)?
         };
         let step = Step::build("kiwi-ng", command)
+            .with_run_as(RunAs::Root)
+            .with_devtmpfs(!offline_archive_type(&recipe))
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(profile_env.clone());
         let summaries = summaries_for(request, &recipe)?;
-        let mut steps = vec![step];
+        let mut steps = Vec::new();
+        if let Some(prep) = repos_prep_step(request, &repositories)? {
+            steps.push(prep);
+        }
+        steps.push(step);
+        steps.push(bundle_step(request, &target_dir)?.with_env(profile_env.clone()));
         let mut specs = Vec::new();
         if container_type(&recipe) {
             // Stock postprocess order: uncompress,
@@ -2155,7 +2303,7 @@ impl RecipeBackend for KiwiBackend {
                     );
                 }
             }
-            // Before the kiwi/** spec: the collector takes
+            // Before the kiwi/* spec: the collector takes
             // the first matching kind, and the sidecar
             // must record containerinfo, not kiwi-image.
             specs.push(other_artifact_spec(
@@ -2165,7 +2313,7 @@ impl RecipeBackend for KiwiBackend {
             )?);
             // The SBOM sidecars land beside each archive
             // under its stem; collected by format suffix
-            // ahead of kiwi/** so they record the format
+            // ahead of kiwi/* so they record the format
             // kind, not kiwi-image.
             for format in &formats {
                 let suffix = match format.as_str() {
@@ -2181,7 +2329,7 @@ impl RecipeBackend for KiwiBackend {
         }
         if summaries {
             steps.push(pkgsummaries_step(&target_dir)?.with_env(profile_env.clone()));
-            // Before the kiwi/** spec: the collector takes
+            // Before the kiwi/* spec: the collector takes
             // the first matching kind, and the sidecar
             // must record pkgsummaries, not kiwi-image.
             specs.push(other_artifact_spec(
@@ -2198,15 +2346,20 @@ impl RecipeBackend for KiwiBackend {
             // sidecar lands beside the image artifacts
             // under the stock format suffix.
             let image_root = target_dir.join("build/image-root");
-            let mut outputs = Vec::new();
             for format in &formats {
-                let name = sbom_file_name(&recipe.name, format)
-                    .map_err(|error| unsupported(error.to_string()))?;
-                specs.push(other_artifact_spec(request, "sbom", &name)?);
-                outputs.push((format.clone(), other.join(name)));
+                let suffix = match format.as_str() {
+                    "cyclonedx" => "cdx",
+                    other => other,
+                };
+                specs.push(other_artifact_spec(
+                    request,
+                    &container_sbom_kind(format),
+                    &format!("kiwi/*.{suffix}.json"),
+                )?);
             }
             steps.push(
-                sbom_step(request, &recipe, &image_root, &outputs)?.with_env(profile_env.clone()),
+                sbom_step(request, &recipe, &image_root, &target_dir, &formats)?
+                    .with_env(profile_env.clone()),
             );
         }
         if profile_armed {
@@ -2227,7 +2380,7 @@ impl RecipeBackend for KiwiBackend {
                     .with_env(profile_env.clone()),
             );
         }
-        specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/**")?);
+        specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/*")?);
         let plan = BuildPlan::new(
             declaration(request, &recipe, summaries, &formats)?,
             context.mode(),
@@ -2263,6 +2416,11 @@ mod tests {
 
     fn request_with(text: &str) -> (PathBuf, BuildRequest) {
         request_with_arch(text, "x86_64", None)
+    }
+
+    fn request_other_arch(text: &str) -> (PathBuf, BuildRequest) {
+        // Unit tests for non-oem shapes run on ppc64le.
+        request_with_arch(text, "ppc64le", None)
     }
 
     fn request_with_arch(
@@ -2315,7 +2473,9 @@ mod tests {
     fn declare_and_plan_model_one_type_and_package_sets() {
         let (_dir, request) = request_with(RECIPE);
         let backend = KiwiBackend::new();
-        assert!(backend.claimed().is_empty());
+        assert_eq!(backend.claimed().len(), 1);
+        assert_eq!(backend.claimed()[0].distro, "openSUSE:Factory");
+        assert_eq!(backend.claimed()[0].arches, ["x86_64", "aarch64"]);
         let declared = backend.declare(&request).unwrap();
         let deps: Vec<&str> = declared
             .dependencies
@@ -2337,6 +2497,34 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "kiwi-ng");
         assert_eq!(plan.artifact_specs()[0].kind(), "kiwi-image");
+    }
+
+    #[test]
+    fn non_oem_types_plan_on_every_tuple() {
+        for arch in ["x86_64", "aarch64"] {
+            let (_dir, request) = request_with_arch(&RECIPE.replace("oem", "docker"), arch, None);
+            let backend = KiwiBackend::new();
+            backend.validate_init(&request).unwrap();
+            backend.declare(&request).unwrap();
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+        }
+        // The oem shape plans with a
+        // devtmpfs kiwi-ng step and no guessed loop nodes
+        // in repos prep.
+        let (_dir, request) = request_with(RECIPE);
+        let plan = KiwiBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let kiwi_ng = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-ng")
+            .unwrap();
+        assert!(kiwi_ng.devtmpfs);
+        assert!(!REPOS_PREP_SCRIPT.contains("mknod"));
+        assert!(REPOS_PREP_SCRIPT.contains("s|:/|:|g"));
     }
 
     fn with_buildflags(request: BuildRequest, flags: &[&str]) -> BuildRequest {
@@ -2365,7 +2553,7 @@ mod tests {
     fn plan_stamps_judged_container_timestamp_for_container_types() {
         for image_type in ["docker", "oci"] {
             let text = RECIPE.replace("oem", image_type);
-            let (_dir, request) = request_with(&text);
+            let (_dir, request) = request_other_arch(&text);
             let request = with_buildflags(request, &["container-timestamp:1767225600"]);
             assert_eq!(
                 plan_epoch(&request).as_deref(),
@@ -2376,31 +2564,32 @@ mod tests {
         // source_date_epoch through the typed field, scm
         // through the sources obsinfo.
         let text = RECIPE.replace("oem", "docker");
-        let (_dir, request) = request_with(&text);
+        let (_dir, request) = request_other_arch(&text);
         let request = with_buildflags(request, &["container-timestamp:source_date_epoch"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
-        let (dir, request) = request_with(&text);
+        let (dir, request) = request_other_arch(&text);
         std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 1767225600\n").unwrap();
         let request = with_buildflags(request, &["container-timestamp:scm"]);
         assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
         let _ = std::fs::remove_dir_all(dir);
         // A non-container type passes the judged flag
         // unstamped, as stock does; no flag, no stamp.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let request = with_buildflags(request, &["container-timestamp:1767225600"]);
         assert_eq!(plan_epoch(&request), None);
-        let (_dir, request) = request_with(&text);
+        let (_dir, request) = request_other_arch(&text);
         assert_eq!(plan_epoch(&request), None);
         // Engine init accepts the retained buildflags
         // setting the adapter carries.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let request = with_buildflags(request, &["genmetaalgo:1"]);
         let mut registry = buildcrab_core::backend::Registry::new();
         registry.register(Box::new(KiwiBackend::new())).unwrap();
         let selected = registry.select("kiwi").unwrap();
-        assert!(buildcrab_core::backend::validate_backend_init(&request, &selected).is_ok());
+        let init = buildcrab_core::backend::validate_backend_init(&request, &selected);
+        assert!(init.is_ok(), "{init:?}");
     }
 
     #[test]
@@ -2520,20 +2709,20 @@ mod tests {
         };
         // Declared epoch, offline archive non-container
         // type, SBOM writer step beside kiwi-ng.
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "tbz"));
         let request = flagged(&request, &["sbom:spdx"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         let plan = assert_canonical(&request);
-        assert_eq!(plan.build_steps().len(), 3);
-        assert_eq!(plan.build_steps()[2].id, "kiwi-output-pin");
+        assert_eq!(plan.build_steps().len(), 4);
+        assert_eq!(plan.build_steps()[3].id, "kiwi-output-pin");
         // Declared epoch, container type: postprocess and
         // summaries writers carry it too, and the
         // containerinfo/SBOM buildtime stamps are the
         // declared epoch, not wall time or a differing
         // metadata stamp.
         let docker = RECIPE.replace("oem", "docker");
-        let (_dir, request) = request_with(&docker);
+        let (_dir, request) = request_other_arch(&docker);
         let request = flagged(&request, &["sbom:spdx"])
             .with_sbom(sbom_config())
             .with_package_summaries(true)
@@ -2548,6 +2737,7 @@ mod tests {
             ids,
             [
                 "kiwi-ng",
+                "kiwi-bundle",
                 "kiwi-container-postprocess",
                 "kiwi-archive-pin",
                 "kiwi-container-sbom",
@@ -2559,7 +2749,7 @@ mod tests {
         // The postprocess carries no SBOM format under the
         // profile: generation waits for the retarred bytes.
         assert!(
-            !plan.build_steps()[1]
+            !plan.build_steps()[2]
                 .command
                 .args()
                 .iter()
@@ -2567,14 +2757,14 @@ mod tests {
             "postprocess SBOM formats deferred past the archive pin"
         );
         assert!(
-            plan.build_steps()[3]
+            plan.build_steps()[4]
                 .command
                 .args()
                 .iter()
                 .any(|arg| arg.resolve("") == "spdx"),
             "container SBOM step carries the format"
         );
-        let postprocess = plan.build_steps()[1]
+        let postprocess = plan.build_steps()[2]
             .command
             .args()
             .iter()
@@ -2596,13 +2786,13 @@ mod tests {
         // are the flagged epoch, not wall time or a
         // differing metadata stamp.
         for flag in ["container-timestamp:1767225600", "container-timestamp:scm"] {
-            let (dir, request) = request_with(&docker);
+            let (dir, request) = request_other_arch(&docker);
             std::fs::write(dir.join("_scmsync.obsinfo"), "mtime: 1767225600\n").unwrap();
             let request = with_buildflags(request, &[flag]).with_metadata(
                 buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
             );
             let plan = assert_canonical(&request);
-            let postprocess = plan.build_steps()[1]
+            let postprocess = plan.build_steps()[2]
                 .command
                 .args()
                 .iter()
@@ -2618,7 +2808,7 @@ mod tests {
                 "{flag} metadata buildtime does not win: {postprocess}"
             );
             assert!(
-                plan.build_steps()[1]
+                plan.build_steps()[2]
                     .command
                     .args()
                     .iter()
@@ -2630,7 +2820,7 @@ mod tests {
         // The same flag on a non-container type is the
         // stock no-op: no profile, and the SBOM buildtime
         // stays the metadata stamp, never the flag epoch.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let request = flagged(&request, &["sbom:spdx", "container-timestamp:1767225600"])
             .with_metadata(
                 buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
@@ -2643,7 +2833,7 @@ mod tests {
         for step in plan.install().steps() {
             assert!(step.env.is_empty(), "install {} env", step.id);
         }
-        let sbom = plan.build_steps()[1]
+        let sbom = plan.build_steps()[2]
             .command
             .args()
             .iter()
@@ -2654,10 +2844,10 @@ mod tests {
             sbom.contains("1700000000") && !sbom.contains("1767225600"),
             "non-container flag unstamped in sbom buildtime: {sbom}"
         );
-        assert!(plan.build_steps()[1].env.is_empty());
+        assert!(plan.build_steps()[2].env.is_empty());
         // An explicit zero flag pin stays the stock stamp
         // alone: no profile is armed on epoch zero.
-        let (_dir, request) = request_with(&docker);
+        let (_dir, request) = request_other_arch(&docker);
         let request = with_buildflags(request, &["container-timestamp:0"]);
         let request = with_closure_deps(&request);
         let plan = KiwiBackend::new()
@@ -2683,7 +2873,7 @@ mod tests {
             );
             assert!(!step.env.contains_key("TZ"), "install {} env", step.id);
         }
-        let postprocess = plan.build_steps()[1]
+        let postprocess = plan.build_steps()[2]
             .command
             .args()
             .iter()
@@ -2699,18 +2889,18 @@ mod tests {
         // instead of picking a winner; the same flag on
         // an offline archive type is the stock no-op and
         // the declared epoch arms the profile.
-        let (_dir, request) = request_with(&docker);
+        let (_dir, request) = request_other_arch(&docker);
         let request = with_buildflags(request, &["container-timestamp:1700000000"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert!(KiwiBackend::new().declare(&request).is_err());
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "tbz"));
         let request = with_buildflags(request, &["container-timestamp:1700000000"])
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         assert_eq!(plan_epoch(&request).as_deref(), Some("1767225600"));
         // No epoch at all: no stamp, no profile.
-        let (_dir, request) = request_with(&docker);
+        let (_dir, request) = request_other_arch(&docker);
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -2725,7 +2915,7 @@ mod tests {
         // stock.
         for image_type in ["oem", "iso", "kis", "pxe", "ext4", "squashfs", "banana"] {
             let text = RECIPE.replace("oem", image_type);
-            let (_dir, request) = request_with(&text);
+            let (_dir, request) = request_other_arch(&text);
             assert!(
                 KiwiBackend::new()
                     .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -2747,7 +2937,7 @@ mod tests {
         // epoch-less invocation is the stock shape.
         for image_type in ["docker", "oci", "wsl", "appx", "tbz"] {
             let text = RECIPE.replace("oem", image_type);
-            let (_dir, request) = request_with(&text);
+            let (_dir, request) = request_other_arch(&text);
             let plan = KiwiBackend::new()
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap();
@@ -2817,7 +3007,7 @@ mod tests {
         };
         // Mount-populated flag no-op: declared epoch and
         // flag together stamp nothing anywhere.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let request = with_deps(
             with_buildflags(request, &["container-timestamp:source_date_epoch"])
                 .with_source_date_epoch(1_767_225_600)
@@ -2829,7 +3019,7 @@ mod tests {
         // Declared epoch on an offline archive type and
         // a consumed flag epoch on a container type
         // stamp the canonical environment.
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "tbz"));
         let request = with_deps(request.with_source_date_epoch(1_767_225_600).unwrap());
         for env in install_envs(&request) {
             assert_eq!(
@@ -2838,7 +3028,7 @@ mod tests {
             );
             assert_eq!(env.get("TZ").map(String::as_str), Some("UTC"));
         }
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "docker"));
         let request = with_deps(with_buildflags(
             request,
             &["container-timestamp:1767225600"],
@@ -2852,7 +3042,7 @@ mod tests {
         }
         // Explicit zero pin: the stock stamp alone on
         // kiwi-ng and the install steps, no profile.
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "docker"));
         let request = with_deps(with_buildflags(request, &["container-timestamp:0"]));
         for env in install_envs(&request) {
             assert_eq!(env.len(), 1, "{env:?}");
@@ -2870,7 +3060,7 @@ mod tests {
         // epoch-less and explicit-zero shapes carry no
         // pin step and stay stock.
         let docker = RECIPE.replace("oem", "docker");
-        let (_dir, request) = request_with(&docker);
+        let (_dir, request) = request_other_arch(&docker);
         let request = request
             .clone()
             .with_package_summaries(true)
@@ -2884,6 +3074,7 @@ mod tests {
             ids,
             [
                 "kiwi-ng",
+                "kiwi-bundle",
                 "kiwi-container-postprocess",
                 "kiwi-archive-pin",
                 "kiwi-pkgsummaries",
@@ -2891,8 +3082,8 @@ mod tests {
             ]
         );
         for request in [
-            request_with(&docker).1,
-            with_buildflags(request_with(&docker).1, &["container-timestamp:0"]),
+            request_other_arch(&docker).1,
+            with_buildflags(request_other_arch(&docker).1, &["container-timestamp:0"]),
         ] {
             let plan = KiwiBackend::new()
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -3219,14 +3410,14 @@ mod tests {
         // files and the SBOM sidecar pin mode 0644 and
         // the epoch mtime, directories and symlinks stay,
         // and an empty target or a special file refuses.
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "tbz"));
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["kiwi-ng", "kiwi-output-pin"]);
-        let script = plan.build_steps()[1].command.args()[1].resolve("");
+        assert_eq!(ids, ["kiwi-ng", "kiwi-bundle", "kiwi-output-pin"]);
+        let script = plan.build_steps()[2].command.args()[1].resolve("");
         let base = std::env::temp_dir().join(format!(
             "buildcrab-kiwi-output-pin-{}-{:?}",
             std::process::id(),
@@ -3367,7 +3558,7 @@ mod tests {
         // Container type: the field alone, no marker,
         // declares and plans the sidecar step.
         let docker = RECIPE.replace("oem", "docker");
-        let (dir, request) = request_with(&docker);
+        let (dir, request) = request_other_arch(&docker);
         let enabled = request.clone().with_package_summaries(true);
         backend.validate_init(&enabled).unwrap();
         let declared = backend.declare(&enabled).unwrap();
@@ -3382,7 +3573,12 @@ mod tests {
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"]
+            [
+                "kiwi-ng",
+                "kiwi-bundle",
+                "kiwi-container-postprocess",
+                "kiwi-pkgsummaries"
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
         // Non-container type: enablement is scheduler
@@ -3391,7 +3587,7 @@ mod tests {
         // sidecar declared or planned, no refusal. The
         // adapter carries a staged marker into the field,
         // so refusing here would break that stock shape.
-        let (dir, request) = request_with(RECIPE);
+        let (dir, request) = request_other_arch(RECIPE);
         let enabled = request.clone().with_package_summaries(true);
         backend.validate_init(&enabled).unwrap();
         let declared = backend.declare(&enabled).unwrap();
@@ -3403,7 +3599,7 @@ mod tests {
         let plan = backend
             .plan(&PlanContext::new(&enabled, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps().len(), 2);
         assert_eq!(plan.artifact_specs().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3415,11 +3611,11 @@ mod tests {
         // (sort -u) and copies it beside each bundle
         // .packages file, silently dropping it when the
         // bundle carries none; the modelled step writes
-        // the named sidecar beside the image artifacts
-        // and fails closed on an empty or failed
+        // beside the bundle .packages stem and fails
+        // closed on a missing .packages, an empty or failed
         // generation. A container type generates from
         // the saved archive in the postprocess below.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let request = flagged(
             &request,
             &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx3", "sbom:spdx"],
@@ -3434,13 +3630,13 @@ mod tests {
         );
         let backend = KiwiBackend::new();
         let declared = backend.declare(&request).unwrap();
-        for suffix in [".spdx.json", ".cdx.json", ".spdx3.json"] {
+        for kind in ["sbom-spdx", "sbom-cyclonedx", "sbom-spdx3"] {
             assert!(
                 declared
                     .outputs
                     .iter()
-                    .any(|output| output.name.ends_with(suffix)),
-                "sbom output {suffix} declared: {:?}",
+                    .any(|output| output.kind == kind && output.name == "buildcrab-kiwi"),
+                "sbom output {kind} declared: {:?}",
                 declared.outputs
             );
         }
@@ -3484,6 +3680,8 @@ mod tests {
                 std::env::temp_dir().join(format!("buildcrab-kiwi-sbom-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("root")).unwrap();
+            std::fs::create_dir_all(dir.join("target")).unwrap();
+            std::fs::write(dir.join("target/img.packages"), "bash\n").unwrap();
             let stub = dir.join("generate_sbom");
             std::fs::write(&stub, "#!/bin/sh\necho '{\"sbom\":true}'\n").unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3498,16 +3696,12 @@ mod tests {
             command
                 .args(["-c", &script, "buildcrab-kiwi-sbom"])
                 .arg(dir.join("root"))
-                .args(&args[4..7]);
-            let mut sidecars = Vec::new();
-            for pair in args[7..].chunks(2) {
-                let name = std::path::Path::new(&pair[1])
-                    .file_name()
-                    .unwrap()
-                    .to_owned();
-                sidecars.push(dir.join(&name));
-                command.arg(&pair[0]).arg(dir.join(name));
-            }
+                .arg(dir.join("target"))
+                .args(&args[5..]);
+            let sidecars: Vec<std::path::PathBuf> = ["cdx", "spdx", "spdx3"]
+                .iter()
+                .map(|suffix| dir.join(format!("target/img.{suffix}.json")))
+                .collect();
             command.env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
@@ -3546,7 +3740,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         // An unmodelled format refuses naming the flag.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         let error = backend
             .declare(&flagged(&request, &["sbom:banana"]))
             .unwrap_err();
@@ -3555,7 +3749,7 @@ mod tests {
         // archive: with the dist/configdir stock passes,
         // the SBOM sidecar declares beside the archive.
         for image_type in ["docker", "oci"] {
-            let (_dir, request) = request_with(&RECIPE.replace("oem", image_type));
+            let (_dir, request) = request_other_arch(&RECIPE.replace("oem", image_type));
             let declared = backend
                 .declare(
                     &flagged(&request, &["sbom:spdx"]).with_sbom(
@@ -3578,7 +3772,7 @@ mod tests {
         // Scheduler flags beside the SBOM request pass on a
         // direct request; an unknown flag refuses whole-set
         // naming it instead of dropping beside the SBOM.
-        let (_dir, request) = request_with(RECIPE);
+        let (_dir, request) = request_other_arch(RECIPE);
         assert!(
             backend
                 .declare(&flagged(&request, &["genmetaalgo:1", "sbom:spdx"]))
@@ -3601,12 +3795,12 @@ mod tests {
         // archive beside it with --dist/--configdir/
         // --arch; the declaration names the sidecars
         // under the recipe-name prefix, the specs collect
-        // them by format suffix ahead of kiwi/**, and
+        // them by format suffix ahead of kiwi/*, and
         // generation rides the postprocess step (no
         // separate image-root step).
         let backend = KiwiBackend::new();
         for image_type in ["docker", "oci"] {
-            let (dir, request) = request_with(&RECIPE.replace("oem", image_type));
+            let (dir, request) = request_other_arch(&RECIPE.replace("oem", image_type));
             let request = flagged(
                 &request,
                 &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx", "sbom:spdx3"],
@@ -3633,11 +3827,16 @@ mod tests {
             let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
             assert_eq!(
                 ids,
-                ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"],
+                [
+                    "kiwi-ng",
+                    "kiwi-bundle",
+                    "kiwi-container-postprocess",
+                    "kiwi-pkgsummaries"
+                ],
                 "{image_type} stock postprocess order"
             );
             assert!(
-                plan.build_steps()[1].host,
+                plan.build_steps()[2].host,
                 "{image_type} stock postprocess runs host-side"
             );
             let kinds: Vec<&str> = plan.artifact_specs().iter().map(|s| s.kind()).collect();
@@ -3661,7 +3860,7 @@ mod tests {
                 "{image_type} sbom spec patterns sorted: {patterns:?}"
             );
             // Formats travel sorted unique as stock sort -u.
-            let args: Vec<String> = plan.build_steps()[1]
+            let args: Vec<String> = plan.build_steps()[2]
                 .command
                 .args()
                 .iter()
@@ -3670,13 +3869,13 @@ mod tests {
             assert_eq!(&args[args.len() - 3..], ["cyclonedx", "spdx", "spdx3"]);
             assert_eq!(args[6], "tumbleweed");
             assert_eq!(args[7], "/usr/lib/build/configs");
-            assert_eq!(args[8], "x86_64");
+            assert_eq!(args[8], "ppc64le");
             let _ = std::fs::remove_dir_all(dir);
         }
         // A container SBOM request without the
         // dist/configdir refuses at init, declare, and
         // plan instead of guessing a config.
-        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "docker"));
         let request = flagged(&request, &["sbom:spdx"]);
         for error in [
             backend.validate_init(&request).unwrap_err(),
@@ -3696,7 +3895,7 @@ mod tests {
             (RECIPE.replace("oem", "docker"), &[][..]),
             (RECIPE.to_owned(), &[][..]),
         ] {
-            let (_dir, request) = request_with(&text);
+            let (_dir, request) = request_other_arch(&text);
             let request = flagged(&request, flags).with_sbom(sbom_config());
             assert!(backend.validate_init(&request).is_err(), "{flags:?}");
             let error = backend.declare(&request).unwrap_err();
@@ -3718,7 +3917,7 @@ mod tests {
         // step: only the generate_sbom path is
         // substituted, the planned script and arguments
         // run as planned.
-        let (dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let (dir, request) = request_other_arch(&RECIPE.replace("oem", "docker"));
         let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx"])
             .with_sbom(sbom_config())
             .with_metadata(
@@ -3732,7 +3931,11 @@ mod tests {
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let args: Vec<String> = plan.build_steps()[1]
+        let args: Vec<String> = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-container-postprocess")
+            .unwrap()
             .command
             .args()
             .iter()
@@ -3818,7 +4021,7 @@ mod tests {
         assert!(
             lines[0].starts_with(
                 "--dist tumbleweed --configdir /usr/lib/build/configs \
-                 --arch x86_64 --format cyclonedx --buildtime=1700000000 \
+                 --arch ppc64le --format cyclonedx --buildtime=1700000000 \
                  --vcs=https://example.invalid/demo.git \
                  --disturl=obs://example.invalid/demo/buildcrab-kiwi \
                  --container-docker-archive "
@@ -4161,7 +4364,7 @@ mod tests {
         // later failure removes the sidecars this run
         // already wrote while a pre-existing sidecar
         // stays untouched.
-        let (dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let (dir, request) = request_other_arch(&RECIPE.replace("oem", "docker"));
         let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx", "sbom:spdx"])
             .with_sbom(sbom_config())
             .with_source_date_epoch(1_767_225_600)
@@ -4693,7 +4896,9 @@ mod tests {
             let plan = backend
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap();
-            let args: Vec<String> = plan.build_steps()[0]
+            assert_eq!(plan.build_steps()[0].id, "kiwi-repos-prep");
+            assert_eq!(plan.build_steps()[0].run_as, RunAs::Root);
+            let args: Vec<String> = plan.build_steps()[1]
                 .command
                 .args()
                 .iter()
@@ -4923,7 +5128,7 @@ mod tests {
                 "buildcrab-nonexistent-dependency"
             ]
         );
-        assert!(KiwiBackend::new().claimed().is_empty());
+        assert_eq!(KiwiBackend::new().claimed().len(), 1);
     }
 
     #[test]
@@ -5002,7 +5207,7 @@ mod tests {
     fn container_postprocess_declared_and_planned_for_container_types() {
         for image_type in ["docker", "oci"] {
             let text = RECIPE.replace("oem", image_type);
-            let (dir, request) = request_with(&text);
+            let (dir, request) = request_other_arch(&text);
             let backend = KiwiBackend::new();
             let declared = backend.declare(&request).unwrap();
             assert!(
@@ -5016,21 +5221,21 @@ mod tests {
             let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
             assert_eq!(
                 ids,
-                ["kiwi-ng", "kiwi-container-postprocess"],
+                ["kiwi-ng", "kiwi-bundle", "kiwi-container-postprocess"],
                 "{image_type}"
             );
             assert_eq!(plan.artifact_specs()[0].kind(), "containerinfo");
             let _ = std::fs::remove_dir_all(dir);
         }
         // Non-container: no postprocess step or output.
-        let (dir, request) = request_with(RECIPE);
+        let (dir, request) = request_other_arch(RECIPE);
         let backend = KiwiBackend::new();
         let declared = backend.declare(&request).unwrap();
         assert!(!declared.outputs.iter().any(|o| o.kind == "containerinfo"));
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5047,7 +5252,7 @@ mod tests {
         use buildcrab_core::contract::{ArtifactManifest, ArtifactRef};
         for image_type in ["docker", "oci"] {
             let text = RECIPE.replace("oem", image_type);
-            let (dir, request) = request_with(&text);
+            let (dir, request) = request_other_arch(&text);
             let request = flagged(&request, &["sbom:spdx", "sbom:cyclonedx"])
                 .with_package_summaries(true)
                 .with_sbom(sbom_config());
@@ -5130,7 +5335,7 @@ mod tests {
                  <!-- OBS-Imagerepo: https://example.com/repo -->\n<image ",
             )
             .replace("</preferences>", "<version>1.2.3</version></preferences>");
-        let (dir, request) = request_with(&text);
+        let (dir, request) = request_other_arch(&text);
         let request = request.with_release("7").unwrap().with_metadata(
             buildcrab_core::contract::BuildMetadata::default()
                 .with_buildtime(1_234_567_890)
@@ -5140,7 +5345,11 @@ mod tests {
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let args: Vec<String> = plan.build_steps()[1]
+        let args: Vec<String> = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-container-postprocess")
+            .unwrap()
             .command
             .args()
             .iter()
@@ -5273,7 +5482,7 @@ mod tests {
                 "containerinfo",
             ),
         ] {
-            let (dir, request) = request_with(&text);
+            let (dir, request) = request_other_arch(&text);
             let backend = KiwiBackend::new();
             let error = backend.declare(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{error}");
@@ -5283,7 +5492,7 @@ mod tests {
         // A non-container type writes no containerinfo,
         // as stock postprocesses containers only.
         let text = RECIPE.replace("<image ", "<!-- OBS-Profiles: x -->\n<image ");
-        let (dir, request) = request_with(&text);
+        let (dir, request) = request_other_arch(&text);
         assert!(KiwiBackend::new().declare(&request).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5291,7 +5500,7 @@ mod tests {
     #[test]
     fn pkgsummaries_sidecar_only_with_stock_marker() {
         let docker = RECIPE.replace("oem", "docker");
-        let (dir, request) = request_with(&docker);
+        let (dir, request) = request_other_arch(&docker);
         let backend = KiwiBackend::new();
         let declared = backend.declare(&request).unwrap();
         assert!(
@@ -5313,19 +5522,24 @@ mod tests {
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["kiwi-ng", "kiwi-container-postprocess", "kiwi-pkgsummaries"]
+            [
+                "kiwi-ng",
+                "kiwi-bundle",
+                "kiwi-container-postprocess",
+                "kiwi-pkgsummaries"
+            ]
         );
         assert_eq!(
             plan.artifact_specs()[0].kind(),
             "containerinfo",
-            "containerinfo spec first, kind not shadowed by kiwi/**"
+            "containerinfo spec first, kind not shadowed by kiwi/*"
         );
         assert_eq!(
             plan.artifact_specs()[1].kind(),
             "pkgsummaries",
-            "sidecar spec before kiwi/**, kind not shadowed"
+            "sidecar spec before kiwi/*, kind not shadowed"
         );
-        let args = plan.build_steps()[2]
+        let args = plan.build_steps()[3]
             .command
             .args()
             .iter()
@@ -5345,7 +5559,7 @@ mod tests {
 
         // Non-container type with marker: stock writes no
         // sidecar, so no output, spec, or step either.
-        let (dir, request) = request_with(RECIPE);
+        let (dir, request) = request_other_arch(RECIPE);
         std::fs::create_dir_all(dir.join("repos")).unwrap();
         std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
         let declared = backend.declare(&request).unwrap();
@@ -5357,7 +5571,7 @@ mod tests {
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps().len(), 2);
         assert_eq!(plan.artifact_specs().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5483,7 +5697,7 @@ mod tests {
         // repos as a regular file: stock test -e on
         // repos/.pkgsummaries is false, summaries off.
         let docker = RECIPE.replace("oem", "docker");
-        let (dir, request) = request_with(&docker);
+        let (dir, request) = request_other_arch(&docker);
         std::fs::write(dir.join("repos"), "not a directory").unwrap();
         let declared = KiwiBackend::new().declare(&request).unwrap();
         assert!(
@@ -5500,7 +5714,7 @@ mod tests {
         // Stock judges the marker with test -e: a dangling
         // marker disables summaries, no sidecar declared.
         let docker = RECIPE.replace("oem", "docker");
-        let (dir, request) = request_with(&docker);
+        let (dir, request) = request_other_arch(&docker);
         std::fs::create_dir_all(dir.join("repos")).unwrap();
         std::os::unix::fs::symlink("missing", dir.join("repos/.pkgsummaries")).unwrap();
         let declared = KiwiBackend::new().declare(&request).unwrap();

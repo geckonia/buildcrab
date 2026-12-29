@@ -326,11 +326,12 @@ stay executor-owned.
   pigz threads over every online processor with no
   environment spelling for its process count. The one
   exception is `PACKAGER`: stock `readconfig` restores
-  the environment value after every configuration file,
-  so an assignment there never wins over the stamped
-  identity and needs no judging. The profile diverges
-  from both stock behaviours: a judge step between
-  keygen and abuild mirrors the `readconfig` sequence
+  the environment value after the configuration
+  sequence, so an assignment there never wins over the
+  stamped identity and needs no judging. The profile
+  diverges from both stock behaviours: a judge step
+  between keygen and abuild mirrors the `readconfig`
+  sequence
   with the exact abuild step environment and refuses
   naming the shape when a configuration assignment
   leaves a judged profile value different from the
@@ -341,7 +342,11 @@ stay executor-owned.
   target, or when the configuration defines a `gzip`
   function. A root that would build on a different epoch,
   or vary package bytes with the CPU count, refuses
-  instead of building.
+  instead of building. Root configuration is trusted
+  code abuild executes in any case: a deliberately
+  evasive configuration that distinguishes the judge
+  from abuild, and a renamed or script-wrapped pigz as
+  `gzip`, are outside this bound.
 
 - docker: a declared `source_date_epoch` arms the
   profile with or without the `container-timestamp`

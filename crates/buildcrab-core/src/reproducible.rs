@@ -543,7 +543,7 @@ pub const CANONICAL_PACKAGER: &str = "buildcrab <abuild@buildcrab>";
 /// a different epoch or varying package bytes with the
 /// CPU count. `PACKAGER` needs no judging: stock
 /// `readconfig` restores the environment value after
-/// every configuration file, so an assignment there
+/// the configuration sequence, so an assignment there
 /// never wins over the stamped identity. The ephemeral
 /// signing key stays outside the unsigned boundary.
 pub fn apk_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {

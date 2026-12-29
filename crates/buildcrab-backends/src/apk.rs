@@ -30,7 +30,7 @@
 //! package bytes with the root configuration or the CPU
 //! count. `PACKAGER` needs no judging: stock
 //! `readconfig` restores the environment value after
-//! every configuration file. Signing uses an ephemeral
+//! the configuration sequence. Signing uses an ephemeral
 //! per-build key: a keygen step generates it in the root
 //! before `abuild`, `APK` points `apk index` at its public half, the public
 //! key returns with the artifacts, and real signing is after
@@ -373,10 +373,10 @@ impl RecipeBackend for ApkBackend {
         // on a different epoch or varying package bytes with
         // the CPU count. `PACKAGER` is stamped but not
         // judged: stock `readconfig` restores the
-        // environment value after every configuration
-        // file, so an assignment there never wins. Without
-        // a declared epoch no profile or judge step is
-        // invented and the plan is the stock
+        // environment value after the configuration
+        // sequence, so an assignment there never wins.
+        // Without a declared epoch no profile or judge
+        // step is invented and the plan is the stock
         // shape exactly; that shape carries no
         // reproducibility claim.
         let profile_env = reproducible_step_env(request)?;
@@ -469,12 +469,13 @@ fn placeholder_declaration() -> Declaration {
 /// an aports checkout. An assignment there wins over the
 /// stamped profile values, with one exception:
 /// `readconfig` snapshots an environment `PACKAGER`
-/// before sourcing and restores it after every file,
-/// `.abuild` included, so a `PACKAGER` assignment never
-/// wins and needs no judging. The other nine profile
-/// values -- `SOURCE_DATE_EPOCH` and the eight canonical
-/// keys -- are not restored. abuild also prefers `pigz`
-/// over `gzip` for package and man-page compression
+/// before sourcing and restores it after the
+/// configuration sequence, so a `PACKAGER` assignment
+/// never wins and needs no judging. The other nine
+/// profile values -- `SOURCE_DATE_EPOCH` and the eight
+/// canonical keys -- are not restored. abuild also
+/// prefers `pigz` over `gzip` for package and man-page
+/// compression
 /// (`gzip=$(command -v pigz || echo gzip)`, called as
 /// `$gzip -n -9`), while pigz threads over every online
 /// processor with no environment spelling for its
@@ -494,14 +495,29 @@ fn placeholder_declaration() -> Declaration {
 /// configuration for abuild is the shell that decides
 /// what it assigns, so conditional and indirect
 /// assignments judge as they execute, and no hand-rolled
-/// shell scan guesses at them. Judge-private names are
-/// `buildcrab_`-prefixed, so a configuration helper
-/// named `fail` cannot no-op a refusal. `git` is
-/// resolved to an absolute path before sourcing, as
-/// stock `abuild` resolves it before `readconfig`, so a
-/// configuration `PATH` without git does not skip the
-/// aports derivation; `readlink` is resolved the same
-/// way for the symlink leg. The aports derivation
+/// shell scan guesses at them. The stamped snapshots
+/// and the pre-sourcing state (`git`, `readlink`, the
+/// user directory, the aports directory) are readonly,
+/// and sourcing runs in a subshell that reports the
+/// post-configuration values and compressor lookups in
+/// a fixed order; the expected values and the refusal
+/// live in the outer shell, which never sources
+/// configuration, so a configuration redefining the
+/// refusal helper, overwriting or unsetting a snapshot,
+/// or shadowing `echo`, `exit`, or `command` cannot
+/// no-op a refusal, and a sourcing failure or a
+/// malformed report refuses instead of passing. Root
+/// configuration is trusted code abuild executes in
+/// any case: a deliberately evasive configuration that
+/// distinguishes the judge from abuild (an `EXIT` trap,
+/// `$0`, a stateful `command` function, a crafted
+/// report) is outside this bound, as is a renamed or
+/// script-wrapped pigz as `gzip`. `git` is resolved to
+/// an absolute path before sourcing, as stock `abuild`
+/// resolves it before `readconfig`, so a configuration
+/// `PATH` without git does not skip the aports
+/// derivation; `readlink` is resolved the same way for
+/// the symlink leg. The aports derivation
 /// mirrors `readconfig`; the configuration paths honour
 /// the same `ABUILD_*` environment names abuild honours,
 /// defaulting to the stock root paths. Like stock
@@ -533,70 +549,109 @@ const REPRO_JUDGE_SCRIPT: &str = "set -e; \
     buildcrab_readlink=$(command -v readlink || true); \
     buildcrab_sharedir=${ABUILD_SHAREDIR:-/usr/share/abuild}; \
     buildcrab_defconf=${ABUILD_DEFCONF:-$buildcrab_sharedir/default.conf}; \
-    if [ -f \"$buildcrab_defconf\" ]; then . \"$buildcrab_defconf\"; fi; \
-    buildcrab_conf=${ABUILD_CONF:-/etc/abuild.conf}; \
-    if [ -f \"$buildcrab_conf\" ]; then . \"$buildcrab_conf\"; fi; \
-    ABUILD_USERDIR=$buildcrab_userdir; \
-    buildcrab_userconf=${ABUILD_USERCONF:-$ABUILD_USERDIR/abuild.conf}; \
-    if [ -f \"$buildcrab_userconf\" ]; then . \"$buildcrab_userconf\"; fi; \
-    if [ -n \"$buildcrab_aportsdir_set\" ]; then \
-        APORTSDIR=$buildcrab_aportsdir; \
-    fi; \
-    buildcrab_gitbase=$($git rev-parse --show-toplevel 2>/dev/null) || buildcrab_gitbase=; \
-    if [ -d \"${APORTSDIR:-}\" ]; then \
-        APORTSDIR=$(cd \"$APORTSDIR\" && pwd -P); \
-    elif [ -z \"${APORTSDIR:-}\" ] && [ -n \"${HOME:-}\" ] && [ -d \"$HOME/aports\" ]; then \
-        APORTSDIR=$(cd \"$HOME/aports\" && pwd -P); \
-    elif [ -n \"$buildcrab_gitbase\" ]; then \
-        case $($git remote get-url origin 2>/dev/null || true) in \
-            */aports|*/aports.git) APORTSDIR=$buildcrab_gitbase ;; \
-            *) APORTSDIR= ;; \
-        esac; \
-    else \
-        APORTSDIR=; \
-    fi; \
-    if [ -n \"$APORTSDIR\" ] && [ -f \"$APORTSDIR/.abuild\" ] \
-        && [ \"$APORTSDIR\" = \"$buildcrab_gitbase\" ]; then \
-        . \"$APORTSDIR/.abuild\"; \
-    fi; \
-    [ \"${SOURCE_DATE_EPOCH:-}\" = \"$buildcrab_epoch\" ] || \
-        buildcrab_fail \"abuild configuration assigns SOURCE_DATE_EPOCH over the declared source_date_epoch\"; \
-    [ \"${TZ:-}\" = \"$buildcrab_tz\" ] || \
-        buildcrab_fail \"abuild configuration assigns TZ over the canonical build environment\"; \
-    [ \"${LC_ALL:-}\" = \"$buildcrab_lc_all\" ] || \
-        buildcrab_fail \"abuild configuration assigns LC_ALL over the canonical build environment\"; \
-    [ \"${LANG:-}\" = \"$buildcrab_lang\" ] || \
-        buildcrab_fail \"abuild configuration assigns LANG over the canonical build environment\"; \
-    [ \"${HOSTNAME:-}\" = \"$buildcrab_hostname\" ] || \
-        buildcrab_fail \"abuild configuration assigns HOSTNAME over the canonical build environment\"; \
-    [ \"${PYTHONHASHSEED:-}\" = \"$buildcrab_pythonhashseed\" ] || \
-        buildcrab_fail \"abuild configuration assigns PYTHONHASHSEED over the canonical build environment\"; \
-    [ \"${PERL_HASH_SEED:-}\" = \"$buildcrab_perl_hash_seed\" ] || \
-        buildcrab_fail \"abuild configuration assigns PERL_HASH_SEED over the canonical build environment\"; \
-    [ \"${PERL_PERTURB_KEYS:-}\" = \"$buildcrab_perl_perturb_keys\" ] || \
-        buildcrab_fail \"abuild configuration assigns PERL_PERTURB_KEYS over the canonical build environment\"; \
-    [ \"${ZERO_AR_DATE:-}\" = \"$buildcrab_zero_ar_date\" ] || \
-        buildcrab_fail \"abuild configuration assigns ZERO_AR_DATE over the canonical build environment\"; \
-    if command -v pigz >/dev/null 2>&1; then \
-        buildcrab_fail \"root carries pigz, which abuild prefers over gzip and which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\"; \
-    fi; \
-    buildcrab_gzip=$(command -v gzip || true); \
-    case $buildcrab_gzip in \
-        */*) ;; \
-        ?*) buildcrab_fail \"abuild configuration defines gzip as a shell function, so the compressor abuild calls is not the root gzip\" ;; \
-    esac; \
-    if [ -n \"$buildcrab_gzip\" ] && [ -L \"$buildcrab_gzip\" ]; then \
-        if [ -z \"$buildcrab_readlink\" ]; then \
-            buildcrab_fail \"root gzip is a symlink and the root carries no readlink to judge its target\"; \
+    readonly buildcrab_epoch buildcrab_tz buildcrab_lc_all buildcrab_lang \
+        buildcrab_hostname buildcrab_pythonhashseed buildcrab_perl_hash_seed \
+        buildcrab_perl_perturb_keys buildcrab_zero_ar_date \
+        buildcrab_aportsdir_set buildcrab_aportsdir buildcrab_userdir \
+        git buildcrab_readlink buildcrab_sharedir buildcrab_defconf; \
+    buildcrab_report=$( \
+        { \
+            if [ -f \"$buildcrab_defconf\" ]; then . \"$buildcrab_defconf\"; fi; \
+            buildcrab_conf=${ABUILD_CONF:-/etc/abuild.conf}; \
+            if [ -f \"$buildcrab_conf\" ]; then . \"$buildcrab_conf\"; fi; \
+            ABUILD_USERDIR=$buildcrab_userdir; \
+            buildcrab_userconf=${ABUILD_USERCONF:-$ABUILD_USERDIR/abuild.conf}; \
+            if [ -f \"$buildcrab_userconf\" ]; then . \"$buildcrab_userconf\"; fi; \
+            if [ -n \"$buildcrab_aportsdir_set\" ]; then \
+                APORTSDIR=$buildcrab_aportsdir; \
+            fi; \
+            buildcrab_gitbase=$($git rev-parse --show-toplevel 2>/dev/null) || buildcrab_gitbase=; \
+            if [ -d \"${APORTSDIR:-}\" ]; then \
+                APORTSDIR=$(cd \"$APORTSDIR\" && pwd -P); \
+            elif [ -z \"${APORTSDIR:-}\" ] && [ -n \"${HOME:-}\" ] && [ -d \"$HOME/aports\" ]; then \
+                APORTSDIR=$(cd \"$HOME/aports\" && pwd -P); \
+            elif [ -n \"$buildcrab_gitbase\" ]; then \
+                case $($git remote get-url origin 2>/dev/null || true) in \
+                    (*/aports|*/aports.git) APORTSDIR=$buildcrab_gitbase ;; \
+                    (*) APORTSDIR= ;; \
+                esac; \
+            else \
+                APORTSDIR=; \
+            fi; \
+            if [ -n \"$APORTSDIR\" ] && [ -f \"$APORTSDIR/.abuild\" ] \
+                && [ \"$APORTSDIR\" = \"$buildcrab_gitbase\" ]; then \
+                . \"$APORTSDIR/.abuild\"; \
+            fi; \
+        } >&2; \
+        buildcrab_pigz=$(command -v pigz || true); \
+        buildcrab_gzip=$(command -v gzip || true); \
+        command printf \"%s\\n\" \
+            \"SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH-}\" \
+            \"TZ=${TZ-}\" \
+            \"LC_ALL=${LC_ALL-}\" \
+            \"LANG=${LANG-}\" \
+            \"HOSTNAME=${HOSTNAME-}\" \
+            \"PYTHONHASHSEED=${PYTHONHASHSEED-}\" \
+            \"PERL_HASH_SEED=${PERL_HASH_SEED-}\" \
+            \"PERL_PERTURB_KEYS=${PERL_PERTURB_KEYS-}\" \
+            \"ZERO_AR_DATE=${ZERO_AR_DATE-}\" \
+            \"pigz=$buildcrab_pigz\" \
+            \"gzip=$buildcrab_gzip\" \
+    ) || buildcrab_fail \"abuild configuration could not be sourced to judge the reproducible profile\"; \
+    case $buildcrab_report in SOURCE_DATE_EPOCH=*) ;; *) buildcrab_fail \"abuild configuration judge report is malformed\" ;; esac; \
+    if ! command printf \"%s\\n\" \"$buildcrab_report\" | { \
+        buildcrab_step=0; \
+        buildcrab_gzip=; \
+        while IFS= read -r buildcrab_line; do \
+            buildcrab_step=$((buildcrab_step + 1)); \
+            case $buildcrab_step in \
+                1) [ \"$buildcrab_line\" = \"SOURCE_DATE_EPOCH=$buildcrab_epoch\" ] || \
+                    buildcrab_fail \"abuild configuration assigns SOURCE_DATE_EPOCH over the declared source_date_epoch\" ;; \
+                2) [ \"$buildcrab_line\" = \"TZ=$buildcrab_tz\" ] || \
+                    buildcrab_fail \"abuild configuration assigns TZ over the canonical build environment\" ;; \
+                3) [ \"$buildcrab_line\" = \"LC_ALL=$buildcrab_lc_all\" ] || \
+                    buildcrab_fail \"abuild configuration assigns LC_ALL over the canonical build environment\" ;; \
+                4) [ \"$buildcrab_line\" = \"LANG=$buildcrab_lang\" ] || \
+                    buildcrab_fail \"abuild configuration assigns LANG over the canonical build environment\" ;; \
+                5) [ \"$buildcrab_line\" = \"HOSTNAME=$buildcrab_hostname\" ] || \
+                    buildcrab_fail \"abuild configuration assigns HOSTNAME over the canonical build environment\" ;; \
+                6) [ \"$buildcrab_line\" = \"PYTHONHASHSEED=$buildcrab_pythonhashseed\" ] || \
+                    buildcrab_fail \"abuild configuration assigns PYTHONHASHSEED over the canonical build environment\" ;; \
+                7) [ \"$buildcrab_line\" = \"PERL_HASH_SEED=$buildcrab_perl_hash_seed\" ] || \
+                    buildcrab_fail \"abuild configuration assigns PERL_HASH_SEED over the canonical build environment\" ;; \
+                8) [ \"$buildcrab_line\" = \"PERL_PERTURB_KEYS=$buildcrab_perl_perturb_keys\" ] || \
+                    buildcrab_fail \"abuild configuration assigns PERL_PERTURB_KEYS over the canonical build environment\" ;; \
+                9) [ \"$buildcrab_line\" = \"ZERO_AR_DATE=$buildcrab_zero_ar_date\" ] || \
+                    buildcrab_fail \"abuild configuration assigns ZERO_AR_DATE over the canonical build environment\" ;; \
+                10) case $buildcrab_line in \
+                        pigz=) ;; \
+                        pigz=?*) buildcrab_fail \"root carries pigz, which abuild prefers over gzip and which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\" ;; \
+                        *) buildcrab_fail \"abuild configuration judge report is malformed\" ;; \
+                    esac ;; \
+                11) case $buildcrab_line in \
+                        gzip=) ;; \
+                        gzip=*/*) buildcrab_gzip=${buildcrab_line#gzip=} ;; \
+                        gzip=?*) buildcrab_fail \"abuild configuration defines gzip as a shell function, so the compressor abuild calls is not the root gzip\" ;; \
+                        *) buildcrab_fail \"abuild configuration judge report is malformed\" ;; \
+                    esac ;; \
+                *) buildcrab_fail \"abuild configuration judge report is malformed\" ;; \
+            esac; \
+        done; \
+        [ \"$buildcrab_step\" = 11 ] || \
+            buildcrab_fail \"abuild configuration judge report is malformed\"; \
+        if [ -n \"$buildcrab_gzip\" ] && [ -L \"$buildcrab_gzip\" ]; then \
+            if [ -z \"$buildcrab_readlink\" ]; then \
+                buildcrab_fail \"root gzip is a symlink and the root carries no readlink to judge its target\"; \
+            fi; \
+            buildcrab_gzip_target=$($buildcrab_readlink -f \"$buildcrab_gzip\" || true); \
+            if [ -z \"$buildcrab_gzip_target\" ]; then \
+                buildcrab_fail \"root gzip symlink target cannot be resolved by readlink to judge it\"; \
+            fi; \
+            case $buildcrab_gzip_target in \
+                *pigz*) buildcrab_fail \"root gzip resolves to pigz, which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\" ;; \
+            esac; \
         fi; \
-        buildcrab_gzip_target=$($buildcrab_readlink -f \"$buildcrab_gzip\" || true); \
-        if [ -z \"$buildcrab_gzip_target\" ]; then \
-            buildcrab_fail \"root gzip symlink target cannot be resolved by readlink to judge it\"; \
-        fi; \
-        case $buildcrab_gzip_target in \
-            *pigz*) buildcrab_fail \"root gzip resolves to pigz, which threads over every online processor with no environment spelling for its process count, so package bytes can vary with the CPU count\" ;; \
-        esac; \
-    fi";
+    }; then exit 1; fi";
 
 /// The apk reproducible profile environment for the abuild
 /// step, when an epoch is declared. Without a declared epoch
@@ -925,15 +980,16 @@ mod tests {
         // refuse naming the shape, including assignments
         // reached through a redirected configuration path,
         // conditional on the abuild step environment, or in
-        // an aports `.abuild` file, and a configuration
-        // `fail` helper cannot no-op the refusal. Commented
+        // an aports `.abuild` file, and configuration
+        // tampering with judge-private names or shell
+        // helpers cannot no-op the refusal. Commented
         // assignments, consistent assignments, the keygen
         // PACKAGER_PRIVKEY line, a differing PACKAGER
         // (stock readconfig restores the environment value
-        // after every configuration file), an unset-variable
-        // reference, and an ABUILD_USERDIR assignment
-        // (restored before the user configuration path is
-        // computed) pass.
+        // after the configuration sequence), an unset-
+        // variable reference, and an ABUILD_USERDIR
+        // assignment (restored before the user
+        // configuration path is computed) pass.
         let request = request().with_source_date_epoch(1_767_225_600).unwrap();
         let built = plan(&request).unwrap();
         let script = built
@@ -1065,7 +1121,7 @@ mod tests {
         );
         // A differing or unset PACKAGER passes: stock
         // readconfig restores the stamped environment
-        // value after every configuration file.
+        // value after the configuration sequence.
         passes(
             &run("PACKAGER=\"Real Person <real@example.invalid>\"\n"),
             "differing PACKAGER",
@@ -1110,6 +1166,51 @@ mod tests {
         ] {
             refuses(&run(contents), contents, key);
         }
+        // Judge-private tampering refuses: redefining the
+        // refusal helper, overwriting or unsetting a
+        // readonly snapshot, overwriting readonly state,
+        // and shadowing echo, exit, or command cannot
+        // no-op the refusal. A printf function and
+        // configuration output on stdout pass: the report
+        // bypasses the function and sourcing output is
+        // redirected to stderr.
+        refuses(
+            &run("buildcrab_fail() { return 0; }\nSOURCE_DATE_EPOCH=0\n"),
+            "buildcrab_fail redefinition",
+            "SOURCE_DATE_EPOCH",
+        );
+        refuses(
+            &run("buildcrab_epoch=0\nSOURCE_DATE_EPOCH=0\n"),
+            "snapshot overwrite",
+            "buildcrab_epoch",
+        );
+        refuses(
+            &run("unset buildcrab_epoch SOURCE_DATE_EPOCH\n"),
+            "snapshot and epoch unset",
+            "buildcrab_epoch",
+        );
+        refuses(
+            &run("buildcrab_userdir=/nonexistent\n"),
+            "state overwrite",
+            "buildcrab_userdir",
+        );
+        refuses(
+            &run("echo() { return 0; }\nSOURCE_DATE_EPOCH=0\n"),
+            "echo shadow",
+            "SOURCE_DATE_EPOCH",
+        );
+        refuses(
+            &run("exit() { return 0; }\nSOURCE_DATE_EPOCH=0\n"),
+            "exit shadow",
+            "refusing",
+        );
+        refuses(
+            &run("command() { return 0; }\nSOURCE_DATE_EPOCH=0\n"),
+            "command shadow",
+            "refusing",
+        );
+        passes(&run("printf() { return 0; }\n"), "printf function");
+        passes(&run("echo hello from config\n"), "configuration output");
         // A configuration path redirected by an earlier
         // file is the file sourced next, as in stock
         // readconfig: the system configuration redirecting

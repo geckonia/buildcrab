@@ -11759,9 +11759,11 @@ Source: demo
         let dir = tempfile::tempdir().unwrap();
         let root = marked_root(dir.path());
         let count = dir.path().join("respawned");
+        let started = dir.path().join("started");
         let script = format!(
-            "(cd {} && sleep 30); echo x >> {}; (cd {} && sleep 30)",
+            "(cd {} && touch {} && sleep 30); echo x >> {}; (cd {} && sleep 30)",
             root.display(),
+            started.display(),
             count.display(),
             root.display()
         );
@@ -11771,8 +11773,17 @@ Source: demo
             .current_dir(dir.path())
             .spawn()
             .unwrap();
-        // Let the first tied child start.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Wait for the first tied child to start; a fixed
+        // sleep flakes under load when the child has not
+        // entered the root yet and kill finds nothing tied.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first tied child never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let kill_code = run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path());
         let _ = supervisor.kill();
         let _ = supervisor.wait();

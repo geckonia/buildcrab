@@ -158,13 +158,15 @@
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
-//! the closure install steps, the product-composer step,
-//! and the milestone writer step, and the writer-owned
-//! milestone stamps pin mode 0644 and the epoch mtime,
-//! removing any pre-existing stamp first so no ambient
-//! mode or symlink target survives the write. The tree, iso, and report bytes
-//! stay product-composer's own: a composer-internal
-//! timestamp, ordering, or umask the environment does
+//! the product-composer step, the milestone writer
+//! step, and the closure install transactions, the
+//! composer step runs under the canonical umask, and
+//! the writer-owned milestone stamps pin mode 0644 and
+//! the epoch mtime, removing any pre-existing stamp
+//! first so no ambient mode or symlink target survives
+//! the write. The tree, iso, and report bytes stay
+//! product-composer's own: a composer-internal
+//! timestamp or ordering the environment and umask do
 //! not reach is a bound the perturbed-rerun gate
 //! detects, and no claim covers it. An epoch-less plan
 //! is the stock shape exactly; no epoch is invented and
@@ -2240,14 +2242,28 @@ impl RecipeBackend for ProductComposeBackend {
             RunAs::BuildUser
         };
         let profile_env = reproducible_step_env(request)?;
+        // Under the profile the composer runs under the
+        // canonical umask, so tree, iso, and report modes
+        // follow the profile instead of the ambient
+        // umask; the epoch-less invocation is the stock
+        // shape exactly.
+        let command = if profile_env.contains_key("TZ") {
+            let mut wrapped = vec![
+                StepText::literal("-c"),
+                StepText::literal("umask 0022; exec \"$@\""),
+                StepText::literal("product-composer"),
+                StepText::literal("product-composer"),
+            ];
+            wrapped.extend(args);
+            BuildCommand::new_typed("sh", wrapped)?
+        } else {
+            BuildCommand::new_typed("product-composer", args)?
+        };
         let mut steps = vec![
-            Step::build(
-                "product-composer",
-                BuildCommand::new_typed("product-composer", args)?,
-            )
-            .with_workdir(workdir(&staged_recipe_dir(request))?)
-            .with_run_as(run_as)
-            .with_env(profile_env.clone()),
+            Step::build("product-composer", command)
+                .with_workdir(workdir(&staged_recipe_dir(request))?)
+                .with_run_as(run_as)
+                .with_env(profile_env.clone()),
         ];
         if let Some(milestone) = &recipe.milestone {
             // Stock stamps the milestone beside every iso,
@@ -2645,6 +2661,7 @@ packagesets:
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(plan.build_steps().len(), 2);
+        assert_eq!(plan.build_steps()[0].command.program(), "product-composer");
         for step in plan.build_steps() {
             assert!(step.env.is_empty(), "{} env", step.id);
         }
@@ -2695,6 +2712,19 @@ packagesets:
                 );
             }
         }
+        // The composer step runs under the canonical
+        // umask, argv carried verbatim after it.
+        let composer = &plan.build_steps()[0];
+        assert_eq!(composer.command.program(), "sh");
+        let composer_args: Vec<String> = composer
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert_eq!(composer_args[1], "umask 0022; exec \"$@\"");
+        assert_eq!(composer_args[3], "product-composer");
+        assert_eq!(composer_args[4], "build");
         let milestone = script(&plan);
         for needle in [
             "rm -f --",

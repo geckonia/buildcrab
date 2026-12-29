@@ -2496,7 +2496,6 @@ mod tests {
 
     const fn evidence(mode: ExecutionMode) -> ClaimEvidence {
         ClaimEvidence {
-            corpus_run: "test-corpus",
             verdict: ClaimVerdict::Clean,
             packages: &["hello"],
             date: "2026-12-21",

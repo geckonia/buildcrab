@@ -5778,7 +5778,6 @@ impl RecipeBackend for DebBackend {
         // global-target spellings rest on the same judged
         // generation at unit level).
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-deb-2026-12-28-local-overlay-origtar-delta-stampinc-git-obscpio-baselibs",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",

@@ -2520,7 +2520,6 @@ impl RecipeBackend for RpmBackend {
             "jq",
         ];
         static FACTORY_X86_64: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-real-rpm-tumbleweed-2026-12-28",
             verdict: ClaimVerdict::Clean,
             packages: FACTORY_X86_64_PACKAGES,
             date: "2026-12-28",
@@ -2533,7 +2532,6 @@ impl RecipeBackend for RpmBackend {
             waived_differences: WAIVED,
         };
         static LEAP_X86_64: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-rpm-leap-2026-12-24",
             verdict: ClaimVerdict::Clean,
             packages: PACKAGES,
             date: "2026-12-24",
@@ -2546,7 +2544,6 @@ impl RecipeBackend for RpmBackend {
             waived_differences: WAIVED,
         };
         static FACTORY_AARCH64: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-rpm-factory-aarch64-2026-12-24",
             verdict: ClaimVerdict::Clean,
             packages: PACKAGES,
             date: "2026-12-24",

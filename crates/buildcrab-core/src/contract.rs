@@ -4710,7 +4710,6 @@ pub enum ClaimEvidenceVerdict {
 /// matches: discovery consumers can audit the claim.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClaimEvidenceRecord {
-    corpus_run: String,
     verdict: ClaimEvidenceVerdict,
     packages: Vec<String>,
     date: String,
@@ -4778,11 +4777,10 @@ impl Serialize for ClaimEvidenceRecord {
         }
         let mut state = serializer.serialize_struct(
             "ClaimEvidenceRecord",
-            8 + usize::from(self.release.is_some())
+            7 + usize::from(self.release.is_some())
                 + usize::from(!self.arches.is_empty())
                 + usize::from(!self.waived_differences.is_empty()),
         )?;
-        state.serialize_field("corpus_run", &self.corpus_run)?;
         state.serialize_field("verdict", &self.verdict)?;
         state.serialize_field("packages", &self.packages)?;
         state.serialize_field("date", &self.date)?;
@@ -4805,12 +4803,11 @@ impl Serialize for ClaimEvidenceRecord {
 
 impl ClaimEvidenceRecord {
     /// A validated evidence record. Every field is checked:
-    /// clean verdict, identifier corpus run and packages, real
+    /// clean verdict, identifier packages, real
     /// non-future date, current contract version, and a
     /// well-formed entry tuple.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        corpus_run: impl Into<String>,
         verdict: ClaimEvidenceVerdict,
         packages: Vec<String>,
         date: impl Into<String>,
@@ -4822,7 +4819,6 @@ impl ClaimEvidenceRecord {
         mode: ExecutionMode,
     ) -> Result<Self, ContractError> {
         let record = ClaimEvidenceRecord {
-            corpus_run: corpus_run.into(),
             verdict,
             packages,
             date: date.into(),
@@ -4841,11 +4837,6 @@ impl ClaimEvidenceRecord {
             }),
             None => Ok(record),
         }
-    }
-
-    /// Corpus run identifier.
-    pub fn corpus_run(&self) -> &str {
-        &self.corpus_run
     }
 
     /// Comparator verdict; only `Clean` claims.
@@ -4968,9 +4959,6 @@ impl ClaimEvidenceRecord {
                 "evidence waived differences are blank, repeated, unbounded, or credential-shaped",
             );
         }
-        if validate_identifier("corpus_run", &self.corpus_run).is_err() {
-            return Some("evidence corpus run is not an identifier");
-        }
         let mut seen = std::collections::BTreeSet::new();
         if self.packages.is_empty()
             || self.packages.iter().any(|package| {
@@ -5017,7 +5005,6 @@ impl ClaimEvidenceRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawClaimEvidenceRecord {
-    corpus_run: String,
     verdict: ClaimEvidenceVerdict,
     packages: Vec<String>,
     date: String,
@@ -5040,7 +5027,6 @@ impl<'de> Deserialize<'de> for ClaimEvidenceRecord {
     {
         let raw = RawClaimEvidenceRecord::deserialize(deserializer)?;
         ClaimEvidenceRecord::new(
-            raw.corpus_run,
             raw.verdict,
             raw.packages,
             raw.date,
@@ -6029,7 +6015,6 @@ mod tests {
             let entry = entry
                 .with_evidence(
                     ClaimEvidenceRecord::new(
-                        "run-1",
                         ClaimEvidenceVerdict::Clean,
                         vec!["hello".into()],
                         "2026-12-21",
@@ -6105,7 +6090,6 @@ mod tests {
             .unwrap()
             .with_evidence(
                 ClaimEvidenceRecord::new(
-                    "run-1",
                     ClaimEvidenceVerdict::Clean,
                     vec!["hello".into()],
                     "2026-12-21",
@@ -6865,7 +6849,6 @@ mod tests {
                             .unwrap()
                             .with_evidence(
                                 ClaimEvidenceRecord::new(
-                                    "run-1",
                                     ClaimEvidenceVerdict::Clean,
                                     vec!["hello".into()],
                                     "2026-12-21",
@@ -6922,7 +6905,7 @@ mod tests {
         // wire; unknown fields refuse instead of being ignored.
         let evidence = |verdict: &str, version: u32| {
             format!(
-                r#"{{"corpus_run":"run-1","verdict":"{verdict}","packages":["hello"],"date":"2026-12-21","contract_version":{version},"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}}"#
+                r#"{{"verdict":"{verdict}","packages":["hello"],"date":"2026-12-21","contract_version":{version},"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}}"#
             )
         };
         let entry = |evidence: String| {
@@ -6934,7 +6917,6 @@ mod tests {
         // blank, duplicate, or credential-shaped values
         // refuse on construction and on the wire alike.
         let record = ClaimEvidenceRecord::new(
-            "run-1",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -7042,7 +7024,6 @@ mod tests {
         assert!(claimed.clone().with_release("2").is_err());
         assert!(claimed.clone().with_arches(vec!["aarch64".into()]).is_err());
         let mismatched = ClaimEvidenceRecord::new(
-            "run-1",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -7089,25 +7070,10 @@ mod tests {
         let bad_tuple = evidence("clean", current)
             .replace(r#""distro":"example""#, r#""distro":"not canonical!!""#);
         assert!(serde_json::from_str::<ClaimEvidenceRecord>(&bad_tuple).is_err());
-        let credential_url = evidence("clean", current).replace(
-            r#""corpus_run":"run-1""#,
-            r#""corpus_run":"https://user:secret@example.org/run/1""#,
-        );
-        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&credential_url).is_err());
-        for bad in [
-            "https://@example.org/run/1",
-            "https://example.org/run/1?token=secret",
-            "//user:secret@example.org/run/1",
-        ] {
-            let wire = evidence("clean", current).replace(
-                r#""corpus_run":"run-1""#,
-                &format!(r#""corpus_run":"{bad}""#),
-            );
-            assert!(
-                serde_json::from_str::<ClaimEvidenceRecord>(&wire).is_err(),
-                "{bad}"
-            );
-        }
+        // A corpus-run stamp is not evidence: the field is
+        // unknown on the wire and refuses like any other.
+        let stamped = evidence("clean", current).replacen("{", r#"{"corpus_run":"run-1","#, 1);
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&stamped).is_err());
         let bad_package = evidence("clean", current).replace(
             r#""packages":["hello"]"#,
             r#""packages":["https://user:secret@example.org/pkg"]"#,
@@ -7199,7 +7165,6 @@ mod tests {
                 .unwrap()
                 .with_evidence(
                     ClaimEvidenceRecord::new(
-                        "run-1",
                         ClaimEvidenceVerdict::Clean,
                         vec!["hello".into()],
                         "2026-12-21",
@@ -7254,7 +7219,6 @@ mod tests {
                 .unwrap()
                 .with_evidence(
                     ClaimEvidenceRecord::new(
-                        "run-1",
                         ClaimEvidenceVerdict::Clean,
                         vec!["hello".into()],
                         "2026-12-21",
@@ -7976,7 +7940,6 @@ mod tests {
         let entry = entry
             .with_evidence(
                 ClaimEvidenceRecord::new(
-                    "run-1",
                     ClaimEvidenceVerdict::Clean,
                     vec!["hello".into()],
                     "2026-12-21",
@@ -8015,7 +7978,6 @@ mod tests {
     fn evidence_packages_may_name_a_multibuild_flavor() {
         let record = |packages: Vec<String>| {
             ClaimEvidenceRecord::new(
-                "run-1",
                 ClaimEvidenceVerdict::Clean,
                 packages,
                 "2026-12-23",
@@ -8119,7 +8081,6 @@ mod tests {
     #[test]
     fn evidence_record_getters_and_waived_bound_are_exact() {
         let record = ClaimEvidenceRecord::new(
-            "run-1",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -8165,7 +8126,6 @@ mod tests {
             .unwrap()
             .with_evidence(
                 ClaimEvidenceRecord::new(
-                    "run-1",
                     ClaimEvidenceVerdict::Clean,
                     vec!["hello".into()],
                     "2026-12-21",
@@ -8205,7 +8165,6 @@ mod tests {
         assert_eq!(annotation.registry_fatdigest(), Some(fatdigest.as_str()));
 
         let record = ClaimEvidenceRecord::new(
-            "run-1",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -8229,13 +8188,12 @@ mod tests {
             record.waived_differences(),
             ["scheduler incarnation".to_string()].as_slice()
         );
-        // Declared struct length counts the eight always
+        // Declared struct length counts the seven always
         // fields plus release, arches, and waived
         // differences when present; JSON ignores the hint,
         // so pin it with the recording serializer.
-        assert_eq!(record.serialize(StructLen).unwrap(), (11, 11));
+        assert_eq!(record.serialize(StructLen).unwrap(), (10, 10));
         let bare = ClaimEvidenceRecord::new(
-            "run-1",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -8249,7 +8207,7 @@ mod tests {
         .unwrap()
         .with_waived_differences(vec!["scheduler incarnation".into()])
         .unwrap();
-        assert_eq!(bare.serialize(StructLen).unwrap(), (9, 9));
+        assert_eq!(bare.serialize(StructLen).unwrap(), (8, 8));
 
         // Claimed-entry declared length counts format,
         // distro, mode, and evidence always, plus release
@@ -8264,7 +8222,6 @@ mod tests {
                 .unwrap()
                 .with_evidence(
                     ClaimEvidenceRecord::new(
-                        "run-1",
                         ClaimEvidenceVerdict::Clean,
                         vec!["hello".into()],
                         "2026-12-21",
@@ -8357,11 +8314,10 @@ mod tests {
             render_buildenv(&BuildMetadata::default(), Some("16.0")),
             "BUILD_RELEASE='16.0'\n"
         );
-        // Evidence getters return the stored corpus run and
-        // release, narrowed and unnarrowed alike.
+        // Evidence getters return the stored release,
+        // narrowed and unnarrowed alike.
         let record = |release: Option<String>| {
             ClaimEvidenceRecord::new(
-                "run-8",
                 ClaimEvidenceVerdict::Clean,
                 vec!["hello".into()],
                 "2026-12-21",
@@ -8374,7 +8330,6 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(record(Some("16.0".into())).corpus_run(), "run-8");
         assert_eq!(record(Some("16.0".into())).release(), Some("16.0"));
         assert_eq!(record(None).release(), None);
         // A single underscore separates alnum runs; it does
@@ -8439,7 +8394,6 @@ mod tests {
         // The waived-difference length bound is inclusive:
         // 128 bytes accepts, 129 refuses.
         let record = ClaimEvidenceRecord::new(
-            "run-9",
             ClaimEvidenceVerdict::Clean,
             vec!["hello".into()],
             "2026-12-21",
@@ -8472,7 +8426,6 @@ mod tests {
         // no uppercase but is not an identifier.
         let evidence = |arches: Vec<String>| {
             ClaimEvidenceRecord::new(
-                "run-10",
                 ClaimEvidenceVerdict::Clean,
                 vec!["hello".into()],
                 "2026-12-21",

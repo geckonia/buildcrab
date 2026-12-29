@@ -179,14 +179,18 @@ pub(crate) fn modelled_cross_target(host: &str, target: &str) -> bool {
 /// every rpm-closure image backend through
 /// [`rpm_install_plan`]. The backend's judged epoch
 /// stamps the canonical build environment on both install
-/// steps, so install scriptlets see the judged epoch,
-/// timezone, locale, and hostname instead of ambient
-/// values: the declared `source_date_epoch` where that
-/// is the epoch the backend stamps, or a consumed
+/// steps and pins the canonical umask around the rpm
+/// transaction, so install scriptlets see the judged
+/// epoch, timezone, locale, and hostname instead of
+/// ambient values and scriptlet-created file modes
+/// follow the profile, not the ambient umask: the
+/// declared `source_date_epoch` where that is the epoch
+/// the backend stamps, or a consumed
 /// `container-timestamp` flag epoch with no declared
 /// epoch beside it (kiwi). An explicit zero epoch stamps
 /// `SOURCE_DATE_EPOCH=0` alone, arming no profile, and
-/// no judged epoch carries no step environment.
+/// no judged epoch carries no step environment; both
+/// keep the stock command shape.
 pub(crate) fn rpm_closure_install_steps(
     request: &BuildRequest,
     epoch: Option<u64>,
@@ -252,9 +256,24 @@ pub(crate) fn rpm_closure_install_steps(
         }
         args.extend(files);
         // rpm --root chroots into the root for the
-        // transaction and its scriptlets.
-        let mut step =
-            Step::install(id, phase, BuildCommand::new_typed("rpm", args)?).with_sys_chroot(true);
+        // transaction and its scriptlets. Under a nonzero
+        // judged epoch the transaction runs under the
+        // canonical umask, so modes scriptlets create by
+        // redirection follow the profile; the epoch-less
+        // and explicit-zero shapes stay stock exactly.
+        let command = if matches!(epoch, Some(epoch) if epoch > 0) {
+            let mut wrapped = vec![
+                StepText::literal("-c"),
+                StepText::literal("umask 0022; exec \"$@\""),
+                StepText::literal("rpm-install"),
+                StepText::literal("rpm"),
+            ];
+            wrapped.extend(args);
+            BuildCommand::new_typed("sh", wrapped)?
+        } else {
+            BuildCommand::new_typed("rpm", args)?
+        };
+        let mut step = Step::install(id, phase, command).with_sys_chroot(true);
         if let Some(env) = &epoch_env {
             step = step.with_env(env.clone());
         }
@@ -1904,12 +1923,13 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        // No judged epoch: no step environment on either
-        // phase.
+        // No judged epoch: no step environment and the
+        // stock rpm command shape on either phase.
         let steps = rpm_closure_install_steps(&request, None).unwrap();
         assert_eq!(steps.len(), 2);
         for step in &steps {
             assert!(step.env.is_empty(), "{} env", step.id);
+            assert_eq!(step.command.program(), "rpm", "{}", step.id);
         }
         // Judged epoch with no declared epoch beside it
         // (the kiwi container-timestamp flag shape): both
@@ -1920,6 +1940,18 @@ mod tests {
         let steps = rpm_closure_install_steps(&request, Some(1_767_225_600)).unwrap();
         assert_eq!(steps.len(), 2);
         for step in &steps {
+            // The transaction runs under the canonical
+            // umask, so scriptlet-created modes follow
+            // the profile, not the ambient umask.
+            assert_eq!(step.command.program(), "sh", "{}", step.id);
+            let args: Vec<String> = step
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            assert_eq!(args[1], "umask 0022; exec \"$@\"", "{} args", step.id);
+            assert_eq!(args[3], "rpm", "{} args", step.id);
             for (key, expected) in [
                 ("SOURCE_DATE_EPOCH", "1767225600"),
                 ("TZ", "UTC"),
@@ -1936,10 +1968,11 @@ mod tests {
             }
         }
         // Explicit zero epoch: the stock stamp alone on
-        // both phases, no profile armed.
+        // both phases, no profile armed and no umask pin.
         let steps = rpm_closure_install_steps(&request, Some(0)).unwrap();
         assert_eq!(steps.len(), 2);
         for step in &steps {
+            assert_eq!(step.command.program(), "rpm", "{}", step.id);
             assert_eq!(
                 step.env
                     .get("SOURCE_DATE_EPOCH")

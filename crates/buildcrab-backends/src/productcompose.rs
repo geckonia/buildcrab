@@ -158,16 +158,16 @@
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
-//! the product-composer step, the milestone writer
-//! step, and the closure install transactions, the
-//! composer step runs under the canonical umask, and
-//! the writer-owned milestone stamps pin mode 0644 and
-//! the epoch mtime, removing any pre-existing stamp
-//! first so no ambient mode or symlink target survives
-//! the write. The tree, iso, and report bytes stay
-//! product-composer's own: a composer-internal
-//! timestamp or ordering the environment and umask do
-//! not reach is a bound the perturbed-rerun gate
+//! the closure install steps and the product-composer
+//! step (both under the canonical umask) and the
+//! milestone writer step, and the writer-owned
+//! milestone stamps pin mode 0644 and the epoch mtime,
+//! removing any pre-existing stamp first so no ambient
+//! mode or symlink target survives the write. The tree,
+//! iso, and report bytes stay product-composer's own: a
+//! composer-internal timestamp or ordering the
+//! environment and umask do not reach is a bound the
+//! perturbed-rerun gate
 //! detects, and no claim covers it. An epoch-less plan
 //! is the stock shape exactly; no epoch is invented and
 //! no tuple gains a claim.
@@ -2655,8 +2655,24 @@ packagesets:
         let text = format!("{RECIPE}milestone: Beta1\n");
         // Epoch-less: the stock shape exactly, no step
         // environment and no writer pin on the milestone
-        // stamp.
+        // stamp. Closure dependencies so both install
+        // phases exist beside the composer steps.
         let (_dir, request) = request_with(&text);
+        let request = {
+            use buildcrab_core::contract::DependencyRef;
+            let dependency = |name: &str, preinstall: bool| {
+                DependencyRef::new(name)
+                    .unwrap()
+                    .with_location(format!("deps/{name}.rpm"))
+                    .unwrap()
+                    .with_preinstall(preinstall)
+            };
+            request.with_dependencies(
+                [dependency("bash", true), dependency("coreutils", false)]
+                    .into_iter()
+                    .collect(),
+            )
+        };
         let plan = ProductComposeBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -2664,6 +2680,11 @@ packagesets:
         assert_eq!(plan.build_steps()[0].command.program(), "product-composer");
         for step in plan.build_steps() {
             assert!(step.env.is_empty(), "{} env", step.id);
+        }
+        assert_eq!(plan.install().steps().len(), 2);
+        for step in plan.install().steps() {
+            assert!(step.env.is_empty(), "install {} env", step.id);
+            assert_eq!(step.command.program(), "rpm", "install {}", step.id);
         }
         let script = |plan: &BuildPlan| {
             plan.build_steps()[1]
@@ -2678,8 +2699,9 @@ packagesets:
         assert!(!script(&plan).contains("touch"), "{}", script(&plan));
 
         // Declared epoch: the field is honoured instead of
-        // refusing, every composer step carries the
-        // canonical environment, and the writer-owned
+        // refusing, the closure install steps and every
+        // composer step carry the canonical environment,
+        // and the writer-owned
         // milestone stamp pins mode 0644 and the epoch
         // mtime after removing any pre-existing output.
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
@@ -2725,6 +2747,20 @@ packagesets:
         assert_eq!(composer_args[1], "umask 0022; exec \"$@\"");
         assert_eq!(composer_args[3], "product-composer");
         assert_eq!(composer_args[4], "build");
+        // The closure install steps carry the canonical
+        // environment under the canonical umask.
+        assert_eq!(plan.install().steps().len(), 2);
+        for step in plan.install().steps() {
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("")),
+                Some("1767225600".to_owned()),
+                "install {} env",
+                step.id
+            );
+            assert_eq!(step.command.program(), "sh", "install {}", step.id);
+        }
         let milestone = script(&plan);
         for needle in [
             "rm -f --",

@@ -2873,12 +2873,25 @@ stray prose
             "document: modulemd\nversion: 2\ndata:\n  name: demo\n  stream: stable\n  version: 1\n  context: abc\n  arch: x86_64\n  summary: Demo\n  license:\n    module: [MIT]\n  components:\n    rpms:\n      demo:\n        rationale: demo\n",
         )
         .unwrap();
+        let dependency = |name: &str, preinstall: bool| {
+            use buildcrab_core::contract::DependencyRef;
+            DependencyRef::new(name)
+                .unwrap()
+                .with_location(format!("deps/{name}.rpm"))
+                .unwrap()
+                .with_preinstall(preinstall)
+        };
         let request = request()
             .with_sources(dir.clone())
             .unwrap()
             .with_arch("i586")
             .unwrap()
-            .with_baselibs_internal(true);
+            .with_baselibs_internal(true)
+            .with_dependencies(
+                [dependency("bash", true), dependency("coreutils", false)]
+                    .into_iter()
+                    .collect(),
+            );
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -2936,7 +2949,14 @@ stray prose
             format!("{:?}", mkbaselibs.command.args())
                 .contains("/usr/lib/build/post-mkbaselibs-checks")
         );
-        // No epoch declared: no step invents one.
+        // No epoch declared: no step invents one, install
+        // steps included, and the install steps keep the
+        // stock rpm shape.
+        assert!(!plan.install().steps().is_empty());
+        for step in plan.install().steps() {
+            assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
+            assert_eq!(step.command.program(), "rpm", "{}", step.id);
+        }
         for step in plan.build_steps() {
             assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
             assert!(
@@ -2963,6 +2983,26 @@ stray prose
         let epoch_plan = RpmBackend::new()
             .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
             .unwrap();
+        // The closure install steps carry the canonical
+        // environment under the canonical umask, without
+        // the rpmbuild mtime stamp beside it.
+        assert!(!epoch_plan.install().steps().is_empty());
+        for step in epoch_plan.install().steps() {
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("/")),
+                Some("1765972800".to_owned()),
+                "install {}",
+                step.id
+            );
+            assert!(
+                !step.env.contains_key("SOURCE_DATE_EPOCH_MTIME"),
+                "install {}",
+                step.id
+            );
+            assert_eq!(step.command.program(), "sh", "install {}", step.id);
+        }
         for step in epoch_plan.build_steps() {
             assert_eq!(
                 step.env

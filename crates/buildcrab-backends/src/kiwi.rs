@@ -65,18 +65,19 @@
 //! postprocess below, as stock does. A declared
 //! `source_date_epoch` arms the reproducible profile on
 //! the offline archive types (`docker`, `oci`, `wsl`,
-//! `appx`, `tbz`): the kiwi-ng step runs under the
-//! canonical umask and it, every writer step beside it,
-//! and the closure install transactions carry the
-//! canonical build environment (epoch, timezone, locale,
-//! hostname, hash seeds), and the containerinfo/SBOM
-//! buildtime stamps are the judged epoch. A declared
-//! epoch beside a mount-populated filesystem or disk
-//! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
-//! or an unmodelled type) refuses by name: an epoch alone
-//! does not make a mounted filesystem image bit-identical,
-//! and no claim covers that shape. A judged `container-timestamp`
-//! buildflag (numeric epoch, `source_date_epoch`
+//! `appx`, `tbz`): the closure install steps and the
+//! kiwi-ng step run under the canonical umask, and they
+//! and every writer step beside them carry the canonical
+//! build environment (epoch, timezone, locale, hostname,
+//! hash seeds), and the containerinfo/SBOM buildtime
+//! stamps are the judged epoch. A declared epoch beside
+//! a mount-populated filesystem or disk type (`oem`,
+//! `iso`, `kis`, `pxe`, a filesystem type, or an
+//! unmodelled type) refuses by name: an epoch alone does
+//! not make a mounted filesystem image bit-identical,
+//! and no claim covers that shape. A judged
+//! `container-timestamp` buildflag (numeric epoch,
+//! `source_date_epoch`
 //! through the typed request field, or `scm` through
 //! the sources `_scmsync.obsinfo` mtime) stamps the
 //! same environment, closure install steps included,

@@ -11894,7 +11894,8 @@ SNAP_PY_EOF
                     "buildcrab-hello-1.0-1-x86_64.pkg.tar.zst" \
                     "buildcrab-hello-1.0-r0.apk" \
                     "buildcrab-hello.flatpak" \
-                    "buildcrab-hello_1.0_amd64.deb"
+                    "buildcrab-hello_1.0_amd64.deb" \
+                    "-1a2b3c4d.rsa.pub"
                 ;;
             *) printf 'binary-bytes' ;;
         esac
@@ -11920,6 +11921,12 @@ done
 snap_extracts="$(wc -l < "$tmp/snap-dispatch/extract.log")"
 [ "$snap_extracts" -eq 4 ] \
     || fail_test "snapshot extractor ran $snap_extracts times, want 4"
+# The ephemeral apk signing key is dash-leading
+# (-<hex>.rsa.pub when no packager is configured): the
+# snapshot download must not feed it to dirname as an
+# option, or the listed key silently never downloads.
+[ -f "$snap_dir/files/-1a2b3c4d.rsa.pub" ] \
+    || fail_test "snapshot dispatch dropped the dash-leading key"
 # The evidence extractor fails closed on fabricated
 # binaries: container-member validation, payload type
 # encoding, and the named-error/no-partial-pair contract.

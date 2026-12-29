@@ -2146,6 +2146,47 @@ try:
         b"packager = Builder\nbuilddir = /build\n")
     extract_mod.normalized_buildinfo_digest(
         good_buildinfo, "t")
+    # Real makepkg format=2 .BUILDINFO: pkgbuild_sha256sum
+    # hashes the staged PKGBUILD, which the engine stamps
+    # with the scheduler pkgrel while stock builds the plain
+    # recipe, so a hash-only difference is the named waiver
+    # (recipe identity is pinned by the _buildenv srcmd5
+    # comparison); buildenv still compares, and a malformed
+    # or repeated hash refuses instead of dropping by name.
+    real_buildinfo = (
+        b"format = 2\npkgname = buildcrab-hello\n"
+        b"pkgbase = buildcrab-hello\npkgver = 1.0-1\n"
+        b"pkgarch = x86_64\npkgbuild_sha256sum = "
+        + b"a" * 64 + b"\n"
+        b"packager = Builder\nbuilddate = 1766000000\n"
+        b"builddir = /build\nstartdir = /start\n"
+        b"buildtool = devtools\nbuildtoolver = 1\n"
+        b"buildenv = !distcc\nbuildenv = color\n"
+        b"options = strip\noptions = !libtool\n"
+        b"installed = bash-5.2-1\n"
+        b"installed = glibc-2.40-1\n")
+    assert extract_mod.normalized_buildinfo_digest(
+        real_buildinfo, "t") == \
+        extract_mod.normalized_buildinfo_digest(
+            real_buildinfo.replace(b"a" * 64, b"b" * 64), "t")
+    assert extract_mod.normalized_buildinfo_digest(
+        real_buildinfo, "t") != \
+        extract_mod.normalized_buildinfo_digest(
+            real_buildinfo.replace(
+                b"buildenv = color", b"buildenv = !color"), "t")
+    for bad in (
+            real_buildinfo.replace(b"a" * 64, b"garbage"),
+            real_buildinfo.replace(b"a" * 64, b"A" * 64),
+            real_buildinfo.replace(b"a" * 64, b"a" * 63),
+            real_buildinfo
+            + b"pkgbuild_sha256sum = " + b"c" * 64 + b"\n"):
+        try:
+            extract_mod.normalized_buildinfo_digest(bad, "t")
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(
+                f"bad pkgbuild_sha256sum accepted: {bad!r}")
     for bad in (
             good_buildinfo.replace(
                 b"builddate = 1766000000",

@@ -5127,23 +5127,56 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None,
     return snap
 
 
-def add_apk_waived(engine):
-    """Engine-arm waived artifacts: index and public key."""
+def apk_index_bytes(members):
+    """Real abuild APKINDEX.tar.gz bytes for `members`.
+
+    The signature member rides its own concatenated gzip
+    segment whose tar record carries no end-of-archive
+    blocks (abuild-sign cuts them); DESCRIPTION and
+    APKINDEX ride the second segment with the standard
+    end blocks. A member list not starting with the
+    signature is one plain segment, so refusal cases keep
+    the shape they name.
+    """
     import gzip as _gzip
     import io as _io
     import tarfile as _tarfile
 
-    _buf = _io.BytesIO()
-    with _tarfile.open(fileobj=_buf, mode="w") as _tar:
-        for _name, _data in [
-            (".SIGN.RSA.buildcrab-1a2b3c4d.rsa.pub", b"waived-signature\n"),
-            ("APKINDEX", b"C:Q1waived\n"),
-        ]:
-            _info = _tarfile.TarInfo(_name)
-            _info.size = len(_data)
-            _tar.addfile(_info, _io.BytesIO(_data))
+    def _segment(segment_members, end_blocks=True):
+        _buf = _io.BytesIO()
+        with _tarfile.open(fileobj=_buf, mode="w") as _tar:
+            for _member in segment_members:
+                _name, _data = _member[0], _member[1]
+                _info = _tarfile.TarInfo(_name)
+                if len(_member) > 2:
+                    _info.type = _member[2]
+                if _info.isfile():
+                    _info.size = len(_data)
+                    _tar.addfile(_info, _io.BytesIO(_data))
+                else:
+                    _tar.addfile(_info)
+        _raw = _buf.getvalue()
+        if not end_blocks:
+            _raw = _raw[:sum(
+                512 + -(-len(_member[1]) // 512) * 512
+                for _member in segment_members)]
+        return _gzip.compress(_raw)
+
+    if members and members[0][0].startswith(".SIGN.RSA."):
+        return _segment(members[:1], end_blocks=False) \
+            + _segment(members[1:])
+    return _segment(members)
+
+
+def add_apk_waived(engine):
+    """Engine-arm waived artifacts: index and public key."""
     (engine / "files" / "APKINDEX.tar.gz").write_bytes(
-        _gzip.compress(_buf.getvalue()))
+        apk_index_bytes([
+            (".SIGN.RSA.buildcrab-1a2b3c4d.rsa.pub",
+             b"waived-signature\n"),
+            ("DESCRIPTION", b"buildcrab v20261229-1-g0123456\n"),
+            ("APKINDEX", b"C:Q1waived\n"),
+        ]))
     (engine / "files" / "buildcrab-1a2b3c4d.rsa.pub").write_bytes(
         b"-----BEGIN PUBLIC KEY-----\nd2FpdmVk\n"
         b"-----END PUBLIC KEY-----\n")
@@ -7789,6 +7822,24 @@ try:
     add_apk_waived(engine)
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")
     assert any("apk meta differs" in d for d in diffs), diffs
+    # The verdict names the differing normalized lines, not
+    # an opaque differs: both arms' script lines are in it.
+    assert any(
+        "script = .post-install 0644 " + "a" * 64 in d
+        and "script = .post-install 0644 " + "b" * 64 in d
+        for d in diffs), diffs
+    # Differing-line detail is capped per side, with the
+    # overflow counted, and a pure reorder still names
+    # lines instead of two empty sides.
+    _detail = compare_mod.differing_lines_detail(
+        [f"stock-{_n}" for _n in range(20)],
+        [f"engine-{_n}" for _n in range(20)])
+    assert "stock-0" in _detail and "stock-19" not in _detail, _detail
+    assert "engine-0" in _detail and "engine-19" not in _detail, _detail
+    assert "+14 more" in _detail, _detail
+    _detail = compare_mod.differing_lines_detail(
+        ["a", "b", "c"], ["a", "c", "b"])
+    assert "'b'" in _detail and "'c'" in _detail, _detail
     # A succeeded engine arm missing or emptying the
     # required waived artifacts diffs.
     stock = write_format_snapshot(tmp / "apk-missing-stock", "apk")
@@ -7796,33 +7847,45 @@ try:
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")
     assert any("without exactly one" in d for d in diffs), diffs
     # The waived index shape is exactly the signed
-    # modelled members: empty/duplicate/extra members
-    # and a missing or empty signature all refuse.
-    import gzip as _gzip
-    import io as _io
-    import tarfile as _tarfile
-
-    def _index(members):
-        _buf = _io.BytesIO()
-        with _tarfile.open(fileobj=_buf, mode="w") as _tar:
-            for _name, _data in members:
-                _info = _tarfile.TarInfo(_name)
-                _info.size = len(_data)
-                _tar.addfile(_info, _io.BytesIO(_data))
-        return _gzip.compress(_buf.getvalue())
-
+    # modelled members in abuild order -- signature,
+    # DESCRIPTION, APKINDEX -- each regular and non-empty:
+    # the two-member shape, empty/duplicate/extra members,
+    # a wrong order, and a missing or empty signature all
+    # refuse. DESCRIPTION is judged by its printable
+    # repository shape (abuild's "$repo $(git describe)"),
+    # never by exact text.
     _sig = (".SIGN.RSA.-1a2b.rsa.pub", b"sig")
+    _desc = ("DESCRIPTION", b"buildcrab v20261229-1-g0123456\n")
     _idx = ("APKINDEX", b"idx")
-    assert compare_mod.apk_index_shape(_index([_sig, _idx]))
+    assert compare_mod.apk_index_shape(
+        apk_index_bytes([_sig, _desc, _idx]))
+    assert compare_mod.apk_index_shape(apk_index_bytes([
+        _sig,
+        ("DESCRIPTION",
+         b"community v20210212-7170-g5c9853dc69\n"),
+        _idx]))
+    assert compare_mod.apk_index_shape(apk_index_bytes([
+        _sig, ("DESCRIPTION", b"buildcrab\n"), _idx]))
     for _members in [
         [_idx],
-        [_sig, ("APKINDEX", b"")],
-        [(".SIGN.RSA.-1a2b.rsa.pub", b""), _idx],
-        [_sig, _idx, ("extra", b"x")],
-        [_sig, _idx, _idx],
-        [_sig, _sig, _idx],
+        [_sig, _idx],
+        [_desc, _idx],
+        [_sig, _idx, _desc],
+        [_desc, _sig, _idx],
+        [_sig, _desc, ("APKINDEX", b"")],
+        [(".SIGN.RSA.-1a2b.rsa.pub", b""), _desc, _idx],
+        [_sig, ("DESCRIPTION", b""), _idx],
+        [_sig, ("DESCRIPTION", b"\x01\x02\n"), _idx],
+        [_sig, ("DESCRIPTION", b"one\ntwo\n"), _idx],
+        [_sig, ("DESCRIPTION", b" \n"), _idx],
+        [_sig, _desc, _idx, ("extra", b"x")],
+        [_sig, _desc, _idx, _idx],
+        [_sig, _desc, _desc, _idx],
+        [_sig, _sig, _desc, _idx],
+        [_sig, ("DESCRIPTION", b"", tarfile.DIRTYPE), _idx],
     ]:
-        assert not compare_mod.apk_index_shape(_index(_members)), _members
+        assert not compare_mod.apk_index_shape(
+            apk_index_bytes(_members)), _members
     def sparse_record(keyword, value):
         record = f"{keyword}={value}\n".encode()
         length = len(record) + 2

@@ -24,8 +24,8 @@ required-features = ["gen"]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
 
 [dependencies]
-buildcrab-backends = { version = "0.1.0", path = "../buildcrab-backends" }
-buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
+buildcrab-backends = { version = "0.1.1", path = "../buildcrab-backends" }
+buildcrab-core = { version = "0.1.1", path = "../buildcrab-core" }
 opensuse-source-validator = "0.5.7"
 serde = "1"
 serde_json = "1"

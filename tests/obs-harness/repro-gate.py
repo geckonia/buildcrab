@@ -38,9 +38,15 @@ and refuses instead of passing. The build uid/gid is
 perturbed through the capture shim, which rewrites the
 engine argv --uid (adding it and stripping
 --norootforbuild when bs_worker passed only that) on
-build invocations in repro mode; lifecycle calls and
-every non-repro arm delegate verbatim, and the capture
-records both argv and argv-delegated. HOME, CPU
+well-formed build invocations in repro mode; lifecycle
+calls, every other shape, and every non-repro arm
+delegate verbatim, and the capture records both argv
+and argv-delegated. The driver verifies each build
+capture's delegated argv carries exactly the declared
+pair on every --uid token and no --norootforbuild
+outside a --kiwi-parameter value before this gate
+judges the snapshots, so the declared pair is observed
+evidence, not assertion. HOME, CPU
 affinity (the pinned CPU count must differ, not
 only which CPUs), the worker build-root path, the
 statedir/build symlink creation order (readdir order of

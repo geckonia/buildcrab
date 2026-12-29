@@ -178,6 +178,111 @@ grep -qx "stock:--root $tmp/root --norootforbuild $tmp/recipe.spec" \
     "$tmp/out-uid-bad" \
     || fail_test "capture-shim malformed REPRO_UID_GID did not delegate verbatim"
 
+# The declared pair is verified against the delegated
+# argv, not asserted: run-harness judges every build
+# capture in repro mode with verify_delegated_uid_gid.
+# Every --uid token (all spellings) must carry exactly
+# the declared pair, at least one must be present, and
+# no --norootforbuild may survive outside a
+# --kiwi-parameter value, which is verbatim kiwi-ng
+# spelling and never an engine flag.
+sed -n '/^verify_delegated_uid_gid() {/,/^}/p' \
+    "$HARNESS_DIR/run-harness.sh" > "$tmp/verify-delegated.sh"
+[ -s "$tmp/verify-delegated.sh" ] \
+    || fail_test "run-harness lacks verify_delegated_uid_gid"
+# shellcheck disable=SC1091
+. "$tmp/verify-delegated.sh"
+delegated_case() {
+    # $1 = label, $2 = want (0 accept, 1 refuse),
+    # $3 = declared pair, rest = delegated tokens.
+    local label="$1" want="$2" declared="$3" got
+    shift 3
+    printf '%s\n' "$@" > "$tmp/argv-delegated-case"
+    if verify_delegated_uid_gid \
+        "$tmp/argv-delegated-case" "$declared"; then
+        got=0
+    else
+        got=1
+    fi
+    [ "$got" -eq "$want" ] \
+        || fail_test "verify_delegated_uid_gid $label: got $got, want $want"
+}
+delegated_case declared-differs-from-delegated 1 1000:1000 \
+    --root /root --uid 399:399 recipe.spec
+delegated_case declared-carried 0 1000:1000 \
+    --root /root --uid 1000:1000 recipe.spec
+delegated_case inline-carried 0 1000:1000 \
+    --root /root --uid=1000:1000 recipe.spec
+delegated_case single-dash-carried 0 1000:1000 \
+    --root /root -uid 1000:1000 recipe.spec
+delegated_case uid-absent 1 1000:1000 \
+    --root /root recipe.spec
+delegated_case second-uid-differs 1 1000:1000 \
+    --root /root --uid 1000:1000 --uid=399:399 recipe.spec
+delegated_case noroot-beside-uid 1 1000:1000 \
+    --root /root --norootforbuild --uid 1000:1000 recipe.spec
+delegated_case noroot-kiwi-value 0 1000:1000 \
+    --root /root --kiwi-parameter --norootforbuild \
+    --uid 1000:1000 image.kiwi
+delegated_case uid-kiwi-value 0 1000:1000 \
+    --root /root --kiwi-parameter --uid=399:399 \
+    --uid 1000:1000 image.kiwi
+delegated_case kiwi-value-missing 1 1000:1000 \
+    --root /root --uid 1000:1000 --kiwi-parameter
+if verify_delegated_uid_gid \
+    "$tmp/argv-delegated-absent" 1000:1000; then
+    fail_test "verify_delegated_uid_gid accepted a missing argv-delegated"
+fi
+ln -s "$tmp/argv-delegated-case" "$tmp/argv-delegated-link"
+if verify_delegated_uid_gid \
+    "$tmp/argv-delegated-link" 1000:1000; then
+    fail_test "verify_delegated_uid_gid accepted a symlinked argv-delegated"
+fi
+
+# The rewrite touches only a well-formed build shape:
+# no lifecycle verb and exactly one recipe. A verb
+# beside a recipe, no recipe, and two recipes all
+# delegate verbatim, and a malformed pair beside such
+# a shape does not fail its recording either.
+uid_verbatim_case() {
+    # $1 = label, rest = received argv.
+    local label="$1" capture_verbatim
+    shift
+    set +e
+    CAPTURE_DIR="$tmp/captures-uid-verbatim" \
+        STOCK_ENGINE="$tmp/stock" REPRO_UID_GID=1000:1000 \
+        bash "$HARNESS_DIR/capture-shim.sh" "$@" \
+        > "$tmp/out-uid-verbatim" 2>/dev/null
+    code=$?
+    set -e
+    [ "$code" -eq 7 ] \
+        || fail_test "capture-shim $label exit $code, want 7"
+    capture_verbatim="$(echo "$tmp"/captures-uid-verbatim/*)"
+    cmp -s "$capture_verbatim/argv" \
+        "$capture_verbatim/argv-delegated" \
+        || fail_test "capture-shim rewrote $label argv"
+    rm -rf "$tmp/captures-uid-verbatim"
+}
+uid_verbatim_case verb-beside-recipe \
+    --root "$tmp/root" --kill "$tmp/recipe.spec"
+uid_verbatim_case no-recipe \
+    --root "$tmp/root" --norootforbuild
+uid_verbatim_case two-recipes \
+    --root "$tmp/root" "$tmp/other.spec" "$tmp/recipe.spec"
+set +e
+CAPTURE_DIR="$tmp/captures-uid-bad-shape" \
+    STOCK_ENGINE="$tmp/stock-uid0" REPRO_UID_GID=0:0 \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" --kill "$tmp/recipe.spec" \
+        > "$tmp/out-uid-bad-shape" 2>/dev/null
+code=$?
+set -e
+[ "$code" -eq 0 ] \
+    || fail_test "capture-shim malformed REPRO_UID_GID failed a verb-beside-recipe invocation with $code"
+grep -qx "stock:--root $tmp/root --kill $tmp/recipe.spec" \
+    "$tmp/out-uid-bad-shape" \
+    || fail_test "capture-shim malformed REPRO_UID_GID rewrote a verb-beside-recipe invocation"
+
 # Capture recording failure fails closed on a build the stock
 # engine accepted, preserves a stock failure verbatim, and
 # never blocks lifecycle cleanup. CAPTURE_DIR under a regular

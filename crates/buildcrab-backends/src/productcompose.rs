@@ -2247,7 +2247,7 @@ impl RecipeBackend for ProductComposeBackend {
         // follow the profile instead of the ambient
         // umask; the epoch-less invocation is the stock
         // shape exactly.
-        let command = if profile_env.contains_key("TZ") {
+        let command = if request.source_date_epoch().is_some() {
             let mut wrapped = vec![
                 StepText::literal("-c"),
                 StepText::literal("umask 0022; exec \"$@\""),

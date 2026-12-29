@@ -1741,7 +1741,8 @@ impl RecipeBackend for KiwiBackend {
         // exactly.
         let epoch = kiwi_epoch(request, &recipe)?;
         let profile_env = reproducible_step_env(epoch)?;
-        let command = if profile_env.contains_key("TZ") {
+        let profile_armed = matches!(epoch, Some(epoch) if epoch > 0);
+        let command = if profile_armed {
             let mut wrapped = vec![
                 StepText::literal("-c"),
                 StepText::literal("umask 0022; exec \"$@\""),
@@ -2336,6 +2337,93 @@ mod tests {
                 "{image_type}"
             );
         }
+    }
+
+    #[test]
+    fn install_environment_follows_the_judged_epoch() {
+        // The closure install transactions carry the
+        // profile environment exactly when the judged
+        // epoch arms the profile: a declared epoch on an
+        // offline archive type and a consumed
+        // container-timestamp flag stamp it, the
+        // mount-populated flag no-op leaves the install
+        // steps unstamped as stock, and the explicit zero
+        // pin stamps SOURCE_DATE_EPOCH=0 alone.
+        use buildcrab_core::contract::DependencyRef;
+        let with_deps = |request: BuildRequest| {
+            let deps = vec![
+                DependencyRef::new("filesystem")
+                    .unwrap()
+                    .with_location("deps/filesystem.rpm")
+                    .unwrap()
+                    .with_preinstall(true),
+                DependencyRef::new("bash")
+                    .unwrap()
+                    .with_location("deps/bash.rpm")
+                    .unwrap(),
+            ];
+            request.with_dependencies(deps.into_iter().collect())
+        };
+        let install_envs = |request: &BuildRequest| {
+            let plan = KiwiBackend::new()
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert_eq!(plan.install().steps().len(), 2);
+            plan.install()
+                .steps()
+                .iter()
+                .map(|step| {
+                    step.env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.resolve("")))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Mount-populated flag no-op: declared epoch and
+        // flag together stamp nothing anywhere.
+        let (_dir, request) = request_with(RECIPE);
+        let request = with_deps(
+            with_buildflags(request, &["container-timestamp:source_date_epoch"])
+                .with_source_date_epoch(1_767_225_600)
+                .unwrap(),
+        );
+        for env in install_envs(&request) {
+            assert!(env.is_empty(), "{env:?}");
+        }
+        // Declared epoch on an offline archive type and
+        // a consumed flag epoch on a container type
+        // stamp the canonical environment.
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "tbz"));
+        let request = with_deps(request.with_source_date_epoch(1_767_225_600).unwrap());
+        for env in install_envs(&request) {
+            assert_eq!(
+                env.get("SOURCE_DATE_EPOCH").map(String::as_str),
+                Some("1767225600")
+            );
+            assert_eq!(env.get("TZ").map(String::as_str), Some("UTC"));
+        }
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let request = with_deps(with_buildflags(
+            request,
+            &["container-timestamp:1767225600"],
+        ));
+        for env in install_envs(&request) {
+            assert_eq!(
+                env.get("SOURCE_DATE_EPOCH").map(String::as_str),
+                Some("1767225600")
+            );
+            assert_eq!(env.get("TZ").map(String::as_str), Some("UTC"));
+        }
+        // Explicit zero pin: the stock stamp alone on
+        // kiwi-ng and the install steps, no profile.
+        let (_dir, request) = request_with(&RECIPE.replace("oem", "docker"));
+        let request = with_deps(with_buildflags(request, &["container-timestamp:0"]));
+        for env in install_envs(&request) {
+            assert_eq!(env.len(), 1, "{env:?}");
+            assert_eq!(env.get("SOURCE_DATE_EPOCH").map(String::as_str), Some("0"));
+        }
+        assert_eq!(plan_epoch(&request).as_deref(), Some("0"));
     }
 
     #[test]

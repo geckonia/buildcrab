@@ -574,7 +574,9 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
 /// the module sandbox and the stamped `manifest.json`
 /// `source-date-epoch`; this environment fixes the
 /// builder and bundle steps themselves (timezone,
-/// locale, hostname, hash seeds) around it. The bound
+/// locale, hostname, hash seeds) around it, and the
+/// backend stamps it on the rpm-closure install steps
+/// in the OBS closure shape. The bound
 /// is the sandbox: only the epoch reaches it, so
 /// sandbox defaults such as `LC_ALL=en_US.utf8` stay
 /// flatpak-builder's, not the canonical `C.UTF-8`, and
@@ -586,18 +588,17 @@ pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String
 
 /// The preinstallimage reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the records, tar, info, and compression
-/// steps, clamps tar member mtimes to the epoch (older
-/// intentional mtimes preserved), sorts members bytewise
-/// and drops owner names on the GNU tar spelling, pins
-/// zstd to one thread, and pins the writer-owned
-/// artifacts' mode and mtime. The bound is the bsdtar
-/// spelling a root without GNU tar falls back to: its pax
-/// headers carry ambient atime/ctime and extended
-/// attributes and its nested directory order is readdir
-/// order, none of which libarchive spells a pin for, so
-/// that shape is detected by the perturbed-rerun gate,
-/// never claimed.
+/// The backend stamps it on the closure install steps and
+/// the records, tar, info, and compression steps, clamps
+/// tar member mtimes to the epoch (older intentional
+/// mtimes preserved), sorts members bytewise, drops owner
+/// names, and archives POSIX ACLs with the `user.*` and
+/// `security.capability` extended attributes on the GNU
+/// tar spelling, pins zstd to one thread, and pins the
+/// writer-owned artifacts' mode and mtime. A root without
+/// GNU tar refuses under the profile instead of falling
+/// back to a spelling whose pax headers and member order
+/// carry ambient values.
 pub fn preinstallimage_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -606,9 +607,10 @@ pub fn preinstallimage_profile_environment(
 
 /// The productcompose reproducible profile environment
 /// for a declared epoch: the canonical build environment.
-/// The backend stamps it on the product-composer step and
-/// the milestone writer step, and the writer-owned
-/// milestone stamps pin mode 0644 and the epoch mtime.
+/// The backend stamps it on the closure install steps,
+/// the product-composer step, and the milestone writer
+/// step, and the writer-owned milestone stamps pin mode
+/// 0644 and the epoch mtime.
 /// The bound is the composer itself: the tree, iso, and
 /// report bytes product-composer writes stay its own, so
 /// a composer-internal timestamp, ordering, or umask the
@@ -621,8 +623,10 @@ pub fn productcompose_profile_environment(
 }
 
 /// The kiwi reproducible profile environment for a
-/// declared epoch: the canonical build environment.
-/// The backend stamps it on the kiwi-ng step and every
+/// judged epoch (declared, or a consumed
+/// `container-timestamp` flag epoch): the canonical
+/// build environment. The backend stamps it on the
+/// closure install steps, the kiwi-ng step, and every
 /// writer step beside it (container postprocess,
 /// package summaries, SBOM generation), so timezone,
 /// locale, hostname, and hash seeds travel beside

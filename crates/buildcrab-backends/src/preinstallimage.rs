@@ -68,20 +68,21 @@
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
-//! the records, tar, info, and compression steps, tar member
-//! mtimes clamp to the epoch (older intentional mtimes
-//! preserved) with numeric owners, compression pins to
-//! one zstd thread instead of every core, and the
-//! writer-owned artifacts pin mode 0644 and the epoch
-//! mtime. The GNU tar spelling is preferred under the
-//! profile (bytewise member sort, pax atime/ctime
-//! deleted) because it pins what the bsdtar spelling
-//! cannot: a root without GNU tar falls back to bsdtar,
-//! whose pax headers carry ambient atime/ctime and
-//! extended attributes in readdir nested order, a bound
-//! the perturbed-rerun gate detects and no claim covers.
-//! An epoch-less plan is the stock shape exactly; no
-//! epoch is invented and no tuple gains a claim.
+//! the closure install steps and the records, tar, info,
+//! and compression steps, tar member mtimes clamp to the
+//! epoch (older intentional mtimes preserved) with
+//! numeric owners, compression pins to one zstd thread
+//! instead of every core, and the writer-owned artifacts
+//! pin mode 0644 and the epoch mtime. The profile tar
+//! spelling is GNU tar only (bytewise member sort, pax
+//! atime/ctime deleted, POSIX ACLs and the `user.*` and
+//! `security.capability` extended attributes archived;
+//! host-label attribute namespaces are not archived): a
+//! root without GNU tar refuses instead of falling back
+//! to a spelling whose pax headers and member order carry
+//! ambient values. An epoch-less plan is the stock shape
+//! exactly; no epoch is invented and no tuple gains a
+//! claim.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -1006,24 +1007,22 @@ impl RecipeBackend for PreinstallImageBackend {
         .with_env(profile_env.clone());
         // Under a declared epoch the tar spelling pins
         // member mtimes to the clamp, drops owner names,
-        // and prefers GNU tar (bytewise sort, pax
-        // atime/ctime deleted) over the bsdtar spelling
-        // whose pax headers and nested order stay ambient
-        // (module doc bound); a root with neither spelling
-        // fails the step instead of publishing unpinned.
+        // sorts members bytewise, deletes pax atime/ctime,
+        // and archives POSIX ACLs with the `user.*` and
+        // `security.capability` extended attributes. GNU
+        // tar is the only spelling carrying those pins: a
+        // root without it refuses instead of publishing
+        // ambient pax headers and readdir member order.
         let tar_tail = match request.source_date_epoch() {
             Some(epoch) => format!(
                 "excludes=; \
-                 gnu_tar=; case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) gnu_tar=1 ;; esac; \
-                 if test -n \"$gnu_tar\" || ! test -x /usr/bin/bsdtar; then \
+                 case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) ;; \
+                 *) echo \"preinstallimage root carries no GNU tar; refusing to tar under a declared source_date_epoch\" >&2; exit 1 ;; esac; \
                  for path in \"$@\"; do excludes=\"$excludes --exclude=$path\"; done; \
                  exec tar --anchored --sort=name --numeric-owner --mtime=@{epoch} --clamp-mtime \
-                 --pax-option=delete=atime,delete=ctime -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
-                 else \
-                 for path in \"$@\"; do excludes=\"$excludes --exclude=^$path\"; done; \
-                 exec /usr/bin/bsdtar --format pax --chroot --numeric-owner --mtime @{epoch} --clamp-mtime \
-                 -cf \"$archive\" --one-file-system $excludes -- $topdirs; \
-                 fi"
+                 --pax-option=delete=atime,delete=ctime --acls --xattrs \
+                 --xattrs-include='user.*' --xattrs-include=security.capability \
+                 -cf \"$archive\" --one-file-system $excludes -- $topdirs"
             ),
             None => "excludes=; \
                  if test -x /usr/bin/bsdtar; then \
@@ -1132,7 +1131,7 @@ impl RecipeBackend for PreinstallImageBackend {
         .with_sys_chroot(true)
         .with_env(profile_env);
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
-            .with_install(rpm_install_plan(request)?)
+            .with_install(rpm_install_plan(request, request.source_date_epoch())?)
             .with_directories(vec![other])
             .with_build_steps(vec![records_step, tar_step, info_step, compress_step])
             .with_artifact_specs(vec![
@@ -1960,6 +1959,9 @@ mod tests {
         for step in plan.build_steps() {
             assert!(step.env.is_empty(), "{} env", step.id);
         }
+        for step in plan.install().steps() {
+            assert!(step.env.is_empty(), "install {} env", step.id);
+        }
         let script = |plan: &BuildPlan, id: &str| {
             plan.build_steps()
                 .iter()
@@ -1980,17 +1982,18 @@ mod tests {
         );
 
         // Declared epoch: every step carries the canonical
-        // environment, the tar spelling clamps member
-        // mtimes with numeric owners (GNU preferred, with
-        // bytewise sort and pax atime/ctime deleted;
-        // bsdtar fallback clamped), compression pins to
-        // one thread, and the writer-owned artifacts pin
-        // mode and epoch mtime.
+        // environment, install steps included, the tar
+        // spelling clamps member mtimes with numeric
+        // owners under GNU tar only (bytewise sort, pax
+        // atime/ctime deleted, ACLs and payload extended
+        // attributes archived, no bsdtar fallback),
+        // compression pins to one thread, and the
+        // writer-owned artifacts pin mode and epoch mtime.
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        for step in plan.build_steps() {
+        for step in plan.install().steps().iter().chain(plan.build_steps()) {
             for (key, expected) in [
                 ("SOURCE_DATE_EPOCH", "1767225600"),
                 ("TZ", "UTC"),
@@ -2017,10 +2020,18 @@ mod tests {
             "--mtime=@1767225600",
             "--clamp-mtime",
             "--pax-option=delete=atime,delete=ctime",
-            "bsdtar --format pax --chroot --numeric-owner --mtime @1767225600 --clamp-mtime",
+            "--acls",
+            "--xattrs",
+            "--xattrs-include='user.*'",
+            "--xattrs-include=security.capability",
+            "preinstallimage root carries no GNU tar; refusing to tar under a declared source_date_epoch",
         ] {
             assert!(tar.contains(needle), "tar script carries {needle}: {tar}");
         }
+        assert!(
+            !tar.contains("bsdtar"),
+            "profile tar carries no bsdtar fallback: {tar}"
+        );
         let info = script(&plan, "preinstallimage-info");
         assert!(info.contains("chmod 0644"), "{info}");
         assert!(info.contains("touch -d @1767225600"), "{info}");
@@ -2042,10 +2053,11 @@ mod tests {
         // order, with differing newer mtimes, directory
         // mtimes, timezone, and locale, tar to identical
         // bytes under the profile (older intentional
-        // mtimes preserved by the clamp). The GNU spelling
-        // is the pinned one; hosts without GNU tar take
-        // the bsdtar bound and skip the equality leg, as
-        // the stock-set test does.
+        // mtimes preserved by the clamp), payload
+        // extended attributes included where the host
+        // filesystem carries them. Hosts without GNU tar
+        // skip the equality leg and cover the refusal
+        // below instead.
         let gnu_tar = std::process::Command::new("tar")
             .arg("--version")
             .output()
@@ -2098,6 +2110,10 @@ mod tests {
                 std::fs::write(root.join("usr/bin").join(name), name).unwrap();
             }
             std::fs::write(root.join("etcfile"), "etc").unwrap();
+            // Payload extended attributes archive under the
+            // profile; a host filesystem without user
+            // attributes skips this leg on both sides alike.
+            set_user_xattr(&root.join("usr/bin/alpha"), "user.payload", b"declared");
             let touch = |when: &str, path: &std::path::Path| {
                 let status = std::process::Command::new("touch")
                     .args(["-d", &format!("@{when}"), path.to_str().unwrap()])
@@ -2134,6 +2150,114 @@ mod tests {
             archives.push(std::fs::read(root.join("OTHER/preinstallimage.tar")).unwrap());
         }
         assert_eq!(archives[0], archives[1], "perturbed rerun tar bytes differ");
+        if archives[0]
+            .windows(b"user.payload".len())
+            .any(|window| window == b"user.payload")
+        {
+            assert!(
+                archives[0]
+                    .windows(b"declared".len())
+                    .any(|window| window == b"declared"),
+                "payload extended attribute value archives"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn set_user_xattr(path: &std::path::Path, name: &str, value: &[u8]) {
+        // Best effort through python3: a host without
+        // python3 or user extended attributes skips the
+        // attribute leg on both perturbed sides alike.
+        let _ = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os,sys; os.setxattr(sys.argv[1], sys.argv[2], sys.argv[3].encode())",
+                path.to_str().unwrap_or_default(),
+                name,
+                std::str::from_utf8(value).unwrap_or_default(),
+            ])
+            .output();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_tar_script_refuses_a_root_without_gnu_tar() {
+        // A root whose `tar` is not GNU tar refuses under a
+        // declared epoch instead of falling back to an
+        // ambient spelling; no archive is written.
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "preinstallimage-tar")
+            .expect("tar step")
+            .command
+            .args()
+            .iter()
+            .find(|arg| arg.contains("topdirs"))
+            .expect("tar step carries the enumeration script")
+            .resolve("");
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-preinstallimage-nognu-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(root.join("usr")).unwrap();
+        std::fs::create_dir_all(root.join("OTHER")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("usr/file"), "x").unwrap();
+        std::fs::write(
+            bin.join("tar"),
+            "#!/bin/sh\necho 'bsdtar 3.8.10 - libarchive 3.8.10'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("tar"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &script,
+                "sh",
+                "OTHER/preinstallimage.tar",
+                root.to_str().unwrap(),
+                "OTHER",
+                "SOURCES",
+                "usr/src/packages",
+                "home/abuild",
+            ])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "non-GNU tar root must refuse under a declared epoch"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("preinstallimage root carries no GNU tar; refusing"),
+            "refusal message: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !root.join("OTHER/preinstallimage.tar").exists(),
+            "no archive is written on refusal"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

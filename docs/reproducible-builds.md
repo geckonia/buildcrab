@@ -200,10 +200,13 @@ stay executor-owned.
   strips payload compression thread flags at the same type
   and level, and pins the declared epoch as the
   `source_date_epoch` macro. Every step in the rpm plan
-  carries that epoch environment (rpmbuild, baselibs
+  carries the canonical epoch environment (the closure
+  install steps) or that environment plus
+  `SOURCE_DATE_EPOCH_MTIME` (rpmbuild, baselibs
   generation, the genbuildreqs probe, the rpmlint log
   writer, the modulemd stamp, and the finalize-system /
-  post-mkbaselibs-checks / post-build-checks hook steps),
+  post-mkbaselibs-checks / post-build-checks hook
+  steps),
   so no stock script or check stamps ambient time,
   hostname, or locale into the root or the artifact list;
   the writer-owned artifacts stamped directly
@@ -381,8 +384,11 @@ stay executor-owned.
   the request contract already refuses), an undeclared
   job count pins to `--jobs=1` instead of following the
   CPU count, and the builder and bundle steps carry the
-  canonical build environment in both execution modes.
-  A manifest `build-options` env entry naming a
+  canonical build environment in both execution modes,
+  as do the rpm-closure install steps in the OBS
+  closure shape, so closure install scriptlets see the
+  declared epoch instead of ambient values. A manifest
+  `build-options` env entry naming a
   canonical profile key with a non-profile value
   refuses naming the key, at top level and in every
   module active for the arch, in the flat mapping and
@@ -412,24 +418,22 @@ stay executor-owned.
   only by the perturbed-rerun gate. No claim covers
   those shapes (#268).
 
-- preinstallimage: the records, tar, info, and compression
-  steps carry the canonical build environment, tar
-  member mtimes clamp to the declared epoch (older
-  intentional mtimes preserved) with numeric owners,
-  compression pins to one zstd thread instead of the
-  stock `-T0` core count, and `preinstallimage.info`
-  and `preinstallimage.tar.zst` pin mode 0644 and the
-  epoch mtime. The GNU tar spelling is preferred under
-  the profile (bytewise member sort, pax atime/ctime
-  deleted) because it pins what the bsdtar spelling
-  cannot; a root without GNU tar falls back to bsdtar,
-  whose pax headers carry ambient atime/ctime and
-  extended attributes in readdir nested order. No
-  claim covers that fallback, the closure install
-  scriptlets (no backend stamps the canonical
-  environment on install steps yet), or a root whose
-  payload carries extended attributes the GNU spelling
-  does not archive.
+- preinstallimage: the closure install steps and the
+  records, tar, info, and compression steps carry the
+  canonical build environment, tar member mtimes clamp
+  to the declared epoch (older intentional mtimes
+  preserved) with numeric owners, compression pins to
+  one zstd thread instead of the stock `-T0` core
+  count, and `preinstallimage.info` and
+  `preinstallimage.tar.zst` pin mode 0644 and the epoch
+  mtime. The profile tar spelling is GNU tar only:
+  bytewise member sort, pax atime/ctime deleted, POSIX
+  ACLs and the `user.*` and `security.capability`
+  extended attributes archived, host-label attribute
+  namespaces not archived. A root without GNU tar
+  refuses under a declared epoch instead of falling
+  back to a spelling whose pax headers and member order
+  carry ambient values.
 
 - productcompose: a declared `source_date_epoch` arms
   the profile instead of refusing at the request-field
@@ -441,9 +445,9 @@ stay executor-owned.
   bytes stay product-composer's own, so a
   composer-internal timestamp, ordering, or umask the
   environment does not reach varies until that shape is
-  modelled, and the closure install scriptlets carry no
-  canonical environment. No claim covers those shapes
-  (#303).
+  modelled. The closure install steps carry the
+  canonical build environment. No claim covers the
+  composer-internal shapes (#303).
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on every appliance type instead of refusing or
@@ -465,11 +469,14 @@ stay executor-owned.
   unstamped as stock does. Bounds not pinned: the image
   bytes stay kiwi-ng's own, so a kiwi-internal
   timestamp, ordering, or umask the environment does
-  not reach, the mount-populated filesystem shapes an
-  epoch alone does not make bit-identical, and the
-  closure install scriptlets (no canonical environment)
-  vary until those shapes are modelled. No claim covers
-  them (#303).
+  not reach and the mount-populated filesystem shapes
+  an epoch alone does not make bit-identical vary until
+  those shapes are modelled. The closure install steps
+  carry the canonical build environment under the
+  judged epoch, declared or flag-only alike; an
+  explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
+  alone there, as on the build steps. No claim covers
+  the kiwi-internal shapes (#303).
 
 The corpus repro gate (perturbed-environment rerun on the
 smoke and full tiers) and comparator waiver shrink under

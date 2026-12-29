@@ -64,15 +64,17 @@
 //! from the saved container archive in the container
 //! postprocess below, as stock does. A declared
 //! `source_date_epoch` arms the reproducible profile on
-//! every type: the kiwi-ng step and every writer step
-//! beside it carry the canonical build environment
-//! (epoch, timezone, locale, hostname, hash seeds), and
+//! every type: the closure install steps, the kiwi-ng
+//! step, and every writer step beside it carry the
+//! canonical build environment (epoch, timezone,
+//! locale, hostname, hash seeds), and
 //! the containerinfo/SBOM buildtime stamps are the
 //! judged epoch. A judged `container-timestamp`
 //! buildflag (numeric epoch, `source_date_epoch`
 //! through the typed request field, or `scm` through
 //! the sources `_scmsync.obsinfo` mtime) stamps the
-//! same environment for the docker/oci container types
+//! same environment, closure install steps included,
+//! for the docker/oci container types
 //! stock stamps (docker only in stock; oci is the same
 //! container build); garbage and a missing named input
 //! refuse instead of stock warn-and-continue, a flag
@@ -1677,12 +1679,14 @@ impl RecipeBackend for KiwiBackend {
             )));
         }
         // The judged epoch and the canonical build
-        // environment beside it, on kiwi-ng and every
-        // writer step: a declared epoch arms the profile
-        // on every type, a consumed container-timestamp
-        // flag stamps the same environment, and no epoch
-        // stamps nothing.
-        let profile_env = reproducible_step_env(kiwi_epoch(request, container_type(&recipe))?)?;
+        // environment beside it, on the closure install
+        // steps, kiwi-ng, and every writer step: a
+        // declared epoch arms the profile on every type,
+        // a consumed container-timestamp flag stamps the
+        // same environment with no declared epoch beside
+        // it, and no epoch stamps nothing.
+        let epoch = kiwi_epoch(request, container_type(&recipe))?;
+        let profile_env = reproducible_step_env(epoch)?;
         let step = Step::build("kiwi-ng", BuildCommand::new_typed("kiwi-ng", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(profile_env.clone());
@@ -1755,7 +1759,7 @@ impl RecipeBackend for KiwiBackend {
             declaration(request, &recipe, summaries, &formats)?,
             context.mode(),
         )
-        .with_install(rpm_install_plan(request)?)
+        .with_install(rpm_install_plan(request, epoch)?)
         .with_directories(vec![other, target_dir])
         .with_build_steps(steps)
         .with_artifact_specs(specs);
@@ -1972,10 +1976,11 @@ mod tests {
     #[test]
     fn declared_epoch_arms_canonical_environment_on_every_step() {
         // The canonical build environment travels beside
-        // SOURCE_DATE_EPOCH on the kiwi-ng step and every
-        // writer step, for a declared epoch on any type
-        // and for a container-timestamp flag epoch alike;
-        // no epoch, no invented profile.
+        // SOURCE_DATE_EPOCH on the closure install steps,
+        // the kiwi-ng step, and every writer step, for a
+        // declared epoch on any type and for a
+        // container-timestamp flag epoch alike; no epoch,
+        // no invented profile.
         let canonical = [
             ("SOURCE_DATE_EPOCH", "1767225600"),
             ("TZ", "UTC"),
@@ -1987,12 +1992,34 @@ mod tests {
             ("PERL_PERTURB_KEYS", "0"),
             ("ZERO_AR_DATE", "1"),
         ];
+        // Closure dependencies so both install phases
+        // exist: install scriptlets see the same judged
+        // epoch environment as the build steps, including
+        // when the epoch arrives by flag alone with no
+        // declared source_date_epoch.
+        let with_closure_deps = |request: &BuildRequest| {
+            use buildcrab_core::contract::DependencyRef;
+            let dependency = |name: &str, preinstall: bool| {
+                DependencyRef::new(name)
+                    .unwrap()
+                    .with_location(format!("deps/{name}.rpm"))
+                    .unwrap()
+                    .with_preinstall(preinstall)
+            };
+            request.clone().with_dependencies(
+                [dependency("bash", true), dependency("coreutils", false)]
+                    .into_iter()
+                    .collect(),
+            )
+        };
         let assert_canonical = |request: &BuildRequest| {
+            let request = with_closure_deps(request);
             let plan = KiwiBackend::new()
-                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap();
             assert!(!plan.build_steps().is_empty());
-            for step in plan.build_steps() {
+            assert_eq!(plan.install().steps().len(), 2);
+            for step in plan.install().steps().iter().chain(plan.build_steps()) {
                 for (key, expected) in canonical {
                     assert_eq!(
                         step.env.get(key).map(|value| value.resolve("")),
@@ -2093,9 +2120,14 @@ mod tests {
             .with_metadata(
                 buildcrab_core::contract::BuildMetadata::default().with_buildtime(1_700_000_000),
             );
+        let request = with_closure_deps(&request);
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
+        assert_eq!(plan.install().steps().len(), 2);
+        for step in plan.install().steps() {
+            assert!(step.env.is_empty(), "install {} env", step.id);
+        }
         let sbom = plan.build_steps()[1]
             .command
             .args()
@@ -2112,6 +2144,7 @@ mod tests {
         // alone: no profile is armed on epoch zero.
         let (_dir, request) = request_with(&docker);
         let request = with_buildflags(request, &["container-timestamp:0"]);
+        let request = with_closure_deps(&request);
         let plan = KiwiBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -2123,6 +2156,18 @@ mod tests {
             Some("0".to_owned())
         );
         assert!(!plan.build_steps()[0].env.contains_key("TZ"));
+        assert_eq!(plan.install().steps().len(), 2);
+        for step in plan.install().steps() {
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("")),
+                Some("0".to_owned()),
+                "install {} env",
+                step.id
+            );
+            assert!(!step.env.contains_key("TZ"), "install {} env", step.id);
+        }
         let postprocess = plan.build_steps()[1]
             .command
             .args()

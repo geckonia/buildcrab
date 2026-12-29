@@ -158,11 +158,11 @@
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
-//! the product-composer step and the milestone writer
-//! step, and the writer-owned milestone stamps pin mode
-//! 0644 and the epoch mtime, removing any pre-existing
-//! stamp first so no ambient mode or symlink target
-//! survives the write. The tree, iso, and report bytes
+//! the closure install steps, the product-composer step,
+//! and the milestone writer step, and the writer-owned
+//! milestone stamps pin mode 0644 and the epoch mtime,
+//! removing any pre-existing stamp first so no ambient
+//! mode or symlink target survives the write. The tree, iso, and report bytes
 //! stay product-composer's own: a composer-internal
 //! timestamp, ordering, or umask the environment does
 //! not reach is a bound the perturbed-rerun gate
@@ -2257,7 +2257,7 @@ impl RecipeBackend for ProductComposeBackend {
             );
         }
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
-            .with_install(rpm_install_plan(request)?)
+            .with_install(rpm_install_plan(request, request.source_date_epoch())?)
             .with_directories(vec![other])
             .with_build_steps(steps)
             .with_artifact_specs(vec![other_artifact_spec(request, "productcompose", "**")?]);

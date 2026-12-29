@@ -175,9 +175,37 @@ pub(crate) fn modelled_cross_target(host: &str, target: &str) -> bool {
 /// every cumulated package's scriptlets in the chroot
 /// transaction, so the flag is redundant here. Shared by the
 /// rpm backend and the flatpak backend's OBS closure shape,
-/// whose base system is the same cumulated rpm set.
-pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<Step>, BackendError> {
+/// whose base system is the same cumulated rpm set, and by
+/// every rpm-closure image backend through
+/// [`rpm_install_plan`]. The backend's judged epoch
+/// stamps the canonical build environment on both install
+/// steps, so install scriptlets see the judged epoch,
+/// timezone, locale, and hostname instead of ambient
+/// values: the declared `source_date_epoch` where that
+/// is the epoch the backend stamps, or a consumed
+/// `container-timestamp` flag epoch with no declared
+/// epoch beside it (kiwi). An explicit zero epoch stamps
+/// `SOURCE_DATE_EPOCH=0` alone, arming no profile, and
+/// no judged epoch carries no step environment.
+pub(crate) fn rpm_closure_install_steps(
+    request: &BuildRequest,
+    epoch: Option<u64>,
+) -> Result<Vec<Step>, BackendError> {
     let staged = staged_dependencies(request)?;
+    let epoch_env = match epoch {
+        Some(0) => Some(std::collections::BTreeMap::from([(
+            "SOURCE_DATE_EPOCH".to_owned(),
+            StepText::literal("0"),
+        )])),
+        Some(epoch) => Some(
+            buildcrab_core::reproducible::canonical_build_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .into_iter()
+                .map(|(key, value)| (key, StepText::literal(value)))
+                .collect::<std::collections::BTreeMap<String, StepText>>(),
+        ),
+        None => None,
+    };
     let mut install_steps = Vec::new();
     for (id, phase, select) in [
         ("preinstall", InstallPhase::Prepare, 0),
@@ -225,9 +253,12 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
         args.extend(files);
         // rpm --root chroots into the root for the
         // transaction and its scriptlets.
-        install_steps.push(
-            Step::install(id, phase, BuildCommand::new_typed("rpm", args)?).with_sys_chroot(true),
-        );
+        let mut step =
+            Step::install(id, phase, BuildCommand::new_typed("rpm", args)?).with_sys_chroot(true);
+        if let Some(env) = &epoch_env {
+            step = step.with_env(env.clone());
+        }
+        install_steps.push(step);
     }
     Ok(install_steps)
 }
@@ -262,11 +293,12 @@ pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
 /// declaration carries), the variant where the format
 /// names one, and the typed `source_date_epoch` arming
 /// each backend's reproducible profile (preinstallimage:
-/// canonical step environment, tar mtime clamp and
-/// member order, single-threaded compression, artifact
-/// mode/mtime pins; productcompose: canonical composer
-/// and milestone-writer environment, milestone mode/mtime
-/// pins). Neither backend honours the SBOM generation
+/// canonical install and step environment, GNU-tar mtime
+/// clamp, member order, ACLs and payload extended
+/// attributes, single-threaded compression, artifact
+/// mode/mtime pins; productcompose: canonical install,
+/// composer, and milestone-writer environment, milestone
+/// mode/mtime pins). Neither backend honours the SBOM generation
 /// inputs: `sbom` rides the list only so
 /// [`validate_image_init`] refuses that dist/configdir
 /// field by name for these backends instead of the
@@ -367,11 +399,13 @@ pub(crate) fn validate_image_plan(
 }
 
 /// Install plan for an image backend over the resolved
-/// rpm closure.
+/// rpm closure, stamping the backend's judged epoch on
+/// the install steps (see [`rpm_closure_install_steps`]).
 pub(crate) fn rpm_install_plan(
     request: &BuildRequest,
+    epoch: Option<u64>,
 ) -> Result<buildcrab_core::install::InstallPlan, BackendError> {
-    buildcrab_core::install::InstallPlan::new(rpm_closure_install_steps(request)?)
+    buildcrab_core::install::InstallPlan::new(rpm_closure_install_steps(request, epoch)?)
         .map_err(|error| BackendError::Unsupported(error.to_string()))
 }
 
@@ -1796,6 +1830,69 @@ mod tests {
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
         test_request("recipe", PathBuf::from("."), arch, distro)
+    }
+
+    #[test]
+    fn rpm_closure_install_steps_carry_the_canonical_epoch_environment() {
+        use buildcrab_core::contract::DependencyRef;
+        let dependency = |name: &str, preinstall: bool| {
+            DependencyRef::new(name)
+                .unwrap()
+                .with_location(format!("deps/{name}.rpm"))
+                .unwrap()
+                .with_preinstall(preinstall)
+        };
+        let request = request("x86_64", "openSUSE:Factory").with_dependencies(
+            [dependency("bash", true), dependency("coreutils", false)]
+                .into_iter()
+                .collect(),
+        );
+        // No judged epoch: no step environment on either
+        // phase.
+        let steps = rpm_closure_install_steps(&request, None).unwrap();
+        assert_eq!(steps.len(), 2);
+        for step in &steps {
+            assert!(step.env.is_empty(), "{} env", step.id);
+        }
+        // Judged epoch with no declared epoch beside it
+        // (the kiwi container-timestamp flag shape): both
+        // phases carry the canonical environment, so
+        // scriptlets in the bulk transaction see judged
+        // values, not ambient. A declared epoch judged
+        // the same way stamps identically.
+        let steps = rpm_closure_install_steps(&request, Some(1_767_225_600)).unwrap();
+        assert_eq!(steps.len(), 2);
+        for step in &steps {
+            for (key, expected) in [
+                ("SOURCE_DATE_EPOCH", "1767225600"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("HOSTNAME", "reproducible"),
+                ("PYTHONHASHSEED", "0"),
+            ] {
+                assert_eq!(
+                    step.env.get(key).map(|value| value.resolve("")),
+                    Some(expected.to_owned()),
+                    "{} {key}",
+                    step.id
+                );
+            }
+        }
+        // Explicit zero epoch: the stock stamp alone on
+        // both phases, no profile armed.
+        let steps = rpm_closure_install_steps(&request, Some(0)).unwrap();
+        assert_eq!(steps.len(), 2);
+        for step in &steps {
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("")),
+                Some("0".to_owned()),
+                "{} env",
+                step.id
+            );
+            assert!(!step.env.contains_key("TZ"), "{} env", step.id);
+        }
     }
 
     #[test]

@@ -3,8 +3,7 @@
 Stock shape probed from the installed obs-build
 (`Build/Rpm.pm` `parse`, `build-recipe-preinstallimage`,
 `init_buildsystem`, `build`, `build-vm`), not from
-documentation. No package is claimed: the fixtures are
-unclaimed fixtures (#154).
+documentation.
 
 ## Stock recipe parsing
 

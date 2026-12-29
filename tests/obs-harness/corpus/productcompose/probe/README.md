@@ -1,7 +1,7 @@
 # Productcompose corpus
 
-Synthetic corpus for the unclaimed productcompose
-dual-run leg (#155): hello (packageset + milestone),
+Synthetic corpus for the productcompose dual-run
+leg: hello (packageset + milestone),
 extra (flavor declaration in the recipe, coreutils
 set), failing (iso shape), and unresolvable (a
 dependency nothing provides). Recipes name both

@@ -74,7 +74,7 @@ Per case, in order:
    artifact's own metadata (name, version, arch) is read
    back inside the container. The primary artifact's owner
    is the build user in every claimed plan shape.
-5. A deliberately broken recipe per backend fails closed:
+5. A broken recipe per backend fails closed:
    install succeeds, the build stage fails with the failure
    marker in the log, artifacts are skipped, and the
    manifest is the incomplete partial set.

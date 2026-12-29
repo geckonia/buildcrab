@@ -311,9 +311,8 @@ FIXTURE_REPRO_EPOCH=1765972800 \
 It writes `dualrun/repro-report.txt`. In dual mode the
 same declaration (rpm only) shrinks the comparator
 buildhost/buildtime and payload-mtime waivers to exact
-profile values; without it the waivers stay. No tuple is
-reproducibility-claimed (#249). The build uid/gid perturbs through the
-capture shim rewriting the engine argv `--uid` on
+profile values; without it the waivers stay. The build
+uid/gid perturbs through the capture shim rewriting the engine argv `--uid` on
 well-formed build invocations only (baseline 399:399,
 perturbed 1000:1000, `--norootforbuild` stripped,
 lifecycle and every other shape verbatim, `argv` and

@@ -173,7 +173,7 @@ aux_spec_path() {
             printf '%s\n' "$SCRIPT_DIR/corpus/flatpak/runtime/$1.spec"
             ;;
         productcompose)
-            printf '%s\n' "$SCRIPT_DIR/corpus/productcompose/aux/$1.spec"
+            printf '%s\n' "$SCRIPT_DIR/corpus/productcompose/content/$1.spec"
             ;;
         *)
             echo "auxiliary packages are not modelled for $FIXTURE_BACKEND; refusing" >&2

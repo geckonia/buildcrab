@@ -160,7 +160,9 @@
 //! the format, removes the containerinfo and SBOM
 //! sidecars this run already wrote, and leaves any
 //! pre-existing sidecar untouched — a deliberate
-//! fail-closed divergence.
+//! fail-closed divergence. Artifacts the step writes
+//! carry the stock redirect mode (`0666 & ~umask`),
+//! not the temporary file's `0600`.
 //! Deliberate
 //! divergence: stock ignores the introspection exit
 //! status and the shell redirection leaves an empty
@@ -1060,6 +1062,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     fail() { if test -n \"$made\"; then \
     printf '%s' \"$made\" | while IFS= read -r f; do rm -f \"$f\"; done; fi; \
     echo \"kiwi container postprocess: $1\" >&2; exit 1; }; \
+    mode=$(umask); mode=$(printf %o $((0666 & ~0$mode))); \
     test -d \"$dir\" || fail \"target directory $dir is missing\"; \
     if test $# -gt 0; then \
     test -x /usr/lib/build/generate_sbom \
@@ -1074,12 +1077,12 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     if test -e \"$tar\" || test -L \"$tar\"; then \
     fail \"both $tar and $xz exist; refusing to overwrite\"; fi; \
     tmp=$(mktemp) || fail 'cannot create a temporary file'; \
-    if xzdec < \"$xz\" > \"$tmp\" && test -s \"$tmp\" && mv \"$tmp\" \"$tar\"; then :; \
+    if xzdec < \"$xz\" > \"$tmp\" && test -s \"$tmp\" && mv \"$tmp\" \"$tar\" && { chmod \"$mode\" \"$tar\" || { rm -f \"$tar\"; fail \"cannot set mode $mode on $tar\"; }; }; then :; \
     else rm -f \"$tmp\"; fail \"uncompressing $xz failed\"; fi; \
     if test -e \"$xz.sha256\"; then \
     tmp=$(mktemp) || fail 'cannot create a temporary file'; \
     if (cd \"$dir\" && sha256sum \"${tar##*/}\") > \"$tmp\" && test -s \"$tmp\" && \
-    mv \"$tmp\" \"$tar.sha256\"; then rm -f \"$xz\" \"$xz.sha256\"; \
+    mv \"$tmp\" \"$tar.sha256\" && { chmod \"$mode\" \"$tar.sha256\" || { rm -f \"$tar.sha256\"; fail \"cannot set mode $mode on $tar.sha256\"; }; }; then rm -f \"$xz\" \"$xz.sha256\"; \
     else rm -f \"$tmp\"; fail \"regenerating sha256 for $tar failed\"; fi; \
     else rm -f \"$xz\"; fi; done; \
     for tar in \"$dir\"/*.docker.tar \"$dir\"/*.oci.tar; do \
@@ -1094,7 +1097,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     fail \"containerinfo $info already exists; refusing to overwrite\"; fi; \
     tmp=$(mktemp) || fail 'cannot create a temporary file'; \
     if printf '%s%s%s' \"$prefix\" \"$base\" \"$suffix\" > \"$tmp\" && \
-    test -s \"$tmp\" && mv \"$tmp\" \"$info\"; then found=1; \
+    test -s \"$tmp\" && mv \"$tmp\" \"$info\" && { chmod \"$mode\" \"$info\" || { rm -f \"$info\"; fail \"cannot set mode $mode on $info\"; }; }; then found=1; \
     made=\"$made$info\n\"; \
     else rm -f \"$tmp\"; fail \"writing containerinfo for $tar failed\"; fi; \
     case \"$base\" in *.oci.tar) containerformat=oci;; \
@@ -1119,7 +1122,7 @@ const CONTAINER_POSTPROCESS_SCRIPT: &str = "dir=$1; prefix=$2; suffix=$3; \
     test -s \"$tmp\" \
     || { rm -f \"$tmp\"; \
     fail \"generate_sbom produced an empty $format SBOM from $base\"; }; \
-    if mv \"$tmp\" \"$out\"; then \
+    if mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; }; then \
     made=\"$made$out\n\"; \
     else rm -f \"$tmp\"; fail \"cannot write $out\"; fi; \
     done; \
@@ -1272,7 +1275,9 @@ fn judge_sbom(
 /// image artifacts is written directly and an empty or
 /// failed generation, or a missing tool or image root,
 /// fails the step naming the format instead — a
-/// deliberate fail-closed divergence. No
+/// deliberate fail-closed divergence. The sidecar
+/// carries the stock redirect mode (`0666 & ~umask`),
+/// not the temporary file's `0600`. No
 /// `--dist`/`--configdir` is passed, as stock passes
 /// none for the non-container types modelled here
 /// (the container generation that passes them rides
@@ -1287,6 +1292,7 @@ fn sbom_step(
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"kiwi sbom: $1\" >&2; exit 1; }; \
+        mode=$(umask); mode=$(printf %o $((0666 & ~0$mode))); \
         test -x /usr/lib/build/generate_sbom \
         || fail 'generate_sbom is not installed on the build host'; \
         root=$1; vcs=$2; disturl=$3; buildtime=$4; \
@@ -1304,7 +1310,7 @@ fn sbom_step(
         || { rm -f \"$tmp\"; fail \"generate_sbom failed for $format\"; }; \
         test -s \"$tmp\" \
         || { rm -f \"$tmp\"; fail \"generate_sbom produced an empty $format SBOM\"; }; \
-        mv \"$tmp\" \"$out\" \
+        mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; } \
         || { rm -f \"$tmp\"; fail \"cannot write $out\"; }; }; \
         while test $# -ge 2; do \
         format=$1; out=$2; shift 2; gen \"$format\" \"$out\"; done; \
@@ -2542,6 +2548,74 @@ mod tests {
             .filter(|arg| ["spdx", "cyclonedx", "spdx3"].contains(&arg.as_str()))
             .collect();
         assert_eq!(formats, ["cyclonedx", "spdx", "spdx3"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir =
+                std::env::temp_dir().join(format!("buildcrab-kiwi-sbom-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("root")).unwrap();
+            let stub = dir.join("generate_sbom");
+            std::fs::write(&stub, "#!/bin/sh\necho '{\"sbom\":true}'\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!(
+                "umask 027; {}",
+                args[1].replace(
+                    "/usr/lib/build/generate_sbom",
+                    &format!("'{}'", stub.display()),
+                )
+            );
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", &script, "buildcrab-kiwi-sbom"])
+                .arg(dir.join("root"))
+                .args(&args[4..7]);
+            let mut sidecars = Vec::new();
+            for pair in args[7..].chunks(2) {
+                let name = std::path::Path::new(&pair[1])
+                    .file_name()
+                    .unwrap()
+                    .to_owned();
+                sidecars.push(dir.join(&name));
+                command.arg(&pair[0]).arg(dir.join(name));
+            }
+            command.env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            );
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(sidecars.len(), 3, "{args:?}");
+            for sidecar in &sidecars {
+                assert_eq!(
+                    std::fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
+                    0o640,
+                    "{sidecar:?} mode"
+                );
+            }
+            // A mode-setting failure names the mode and
+            // sidecar, not the write step.
+            for sidecar in &sidecars {
+                std::fs::remove_file(sidecar).unwrap();
+            }
+            let chmod = dir.join("chmod");
+            std::fs::write(&chmod, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&chmod, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = command.output().unwrap();
+            assert!(!out.status.success(), "chmod failure must fail");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("cannot set mode 640 on {}", sidecars[0].display())),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("cannot write"), "{stderr}");
+            assert!(!sidecars[0].exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         // An unmodelled format refuses naming the flag.
         let (_dir, request) = request_with(RECIPE);
         let error = backend
@@ -2765,14 +2839,18 @@ mod tests {
                 .unwrap()
         };
         // Quoted: the tempdir carries parentheses.
-        let script = args[1].replace(
-            "/usr/lib/build/generate_sbom",
-            &format!("'{}'", tool.display()),
+        let script = format!(
+            "umask 027; {}",
+            args[1].replace(
+                "/usr/lib/build/generate_sbom",
+                &format!("'{}'", tool.display()),
+            )
         );
         // Compressed docker archive: uncompressed,
         // containerinfo, then both SBOM formats beside
         // the archive under the stock naming.
         std::fs::write(target.join("img.docker.tar.xz"), "archive").unwrap();
+        std::fs::write(target.join("img.docker.tar.xz.sha256"), "stale\n").unwrap();
         let out = run(&script, &target);
         assert!(
             out.status.success(),
@@ -2784,6 +2862,25 @@ mod tests {
                 std::fs::read_to_string(target.join(name)).unwrap(),
                 "{\"sbom\":true}\n",
                 "{name}"
+            );
+        }
+        // mktemp creates 0600; artifacts carry the
+        // stock redirect mode (0666 & ~umask).
+        for name in [
+            "img.docker.tar",
+            "img.docker.containerinfo",
+            "img.docker.cdx.json",
+            "img.docker.spdx.json",
+            "img.docker.tar.sha256",
+        ] {
+            assert_eq!(
+                std::fs::metadata(target.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640,
+                "{name} mode"
             );
         }
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2821,6 +2918,7 @@ mod tests {
             "img.docker.tar",
             "img.docker.cdx.json",
             "img.docker.spdx.json",
+            "img.docker.tar.sha256",
         ] {
             std::fs::remove_file(target.join(name)).unwrap();
         }
@@ -2936,6 +3034,62 @@ mod tests {
             "pre-existing\n"
         );
         std::fs::remove_file(target.join("img.docker.spdx.json")).unwrap();
+        // A mode-setting failure at each artifact site
+        // names the mode and artifact, not the step that
+        // produced it, and removes the artifact.
+        for (name, pattern, files, artifact, misleading) in [
+            (
+                "chmod-archive",
+                "*",
+                &["img.docker.tar.xz"][..],
+                "img.docker.tar",
+                "uncompressing",
+            ),
+            (
+                "chmod-sha256",
+                "*.sha256",
+                &["img.docker.tar.xz", "img.docker.tar.xz.sha256"][..],
+                "img.docker.tar.sha256",
+                "regenerating sha256",
+            ),
+            (
+                "chmod-info",
+                "*.containerinfo",
+                &["img.docker.tar"][..],
+                "img.docker.containerinfo",
+                "writing containerinfo",
+            ),
+            (
+                "chmod-sbom",
+                "*.json",
+                &["img.docker.tar"][..],
+                "img.docker.cdx.json",
+                "cannot write",
+            ),
+        ] {
+            stub(
+                "chmod",
+                &format!("case \"$2\" in {pattern}) exit 1;; *) exec /bin/chmod \"$@\";; esac"),
+            );
+            let case_dir = dir.join(name);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            for file in files {
+                std::fs::write(case_dir.join(file), "archive").unwrap();
+            }
+            let out = run(&script, &case_dir);
+            assert!(!out.status.success(), "{name} chmod failure must fail");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "cannot set mode 640 on {}",
+                    case_dir.join(artifact).display()
+                )),
+                "{name}: {stderr}"
+            );
+            assert!(!stderr.contains(misleading), "{name}: {stderr}");
+            assert!(!case_dir.join(artifact).exists(), "{name} artifact removed");
+        }
+        std::fs::remove_file(bin.join("chmod")).unwrap();
         // A missing tool fails before any sidecar.
         let missing = args[1].replace("/usr/lib/build/generate_sbom", "/nonexistent/generate_sbom");
         let out = run(&missing, &target);

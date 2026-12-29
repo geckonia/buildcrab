@@ -67,7 +67,9 @@
 //! diverges fail-closed here: an empty result fails
 //! the step naming the format and the artifact is
 //! required, so a requested SBOM never drops
-//! silently. Generation runs host-side, as stock
+//! silently. The sidecar carries the stock redirect
+//! mode (`0666 & ~umask`), not the temporary file's
+//! `0600`. Generation runs host-side, as stock
 //! runs it: the step declares host execution, so the
 //! tool and the named dist config are host inputs and
 //! a host-only buildconfig path resolves as given,
@@ -1376,6 +1378,7 @@ fn sbom_step(
 ) -> Result<Step, BackendError> {
     const SCRIPT: &str = "set -eu; \
         fail() { echo \"docker sbom: $1\" >&2; exit 1; }; \
+        mode=$(umask); mode=$(printf %o $((0666 & ~0$mode))); \
         test -x /usr/lib/build/generate_sbom \
         || fail 'generate_sbom is not installed on the build host'; \
         archive=$1; dist=$2; configdir=$3; arch=$4; \
@@ -1398,7 +1401,7 @@ fn sbom_step(
         /usr/lib/build/generate_sbom \"$@\" \"$archive\" > \"$tmp\" \
         || { rm -f \"$tmp\" \"$out\"; fail \"generate_sbom failed for $format\"; }; \
         if test -s \"$tmp\"; then \
-        mv \"$tmp\" \"$out\" \
+        mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; } \
         || { rm -f \"$tmp\" \"$out\"; fail \"cannot write $out\"; }; \
         else rm -f \"$tmp\" \"$out\"; \
         fail \"generate_sbom produced an empty $format SBOM\"; fi; }; \
@@ -4569,9 +4572,12 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(args.len(), 16, "{args:?}");
-        let script = args[1].replace(
-            "/usr/lib/build/generate_sbom",
-            &format!("'{}'", stub.display()),
+        let script = format!(
+            "umask 027; {}",
+            args[1].replace(
+                "/usr/lib/build/generate_sbom",
+                &format!("'{}'", stub.display()),
+            )
         );
         assert!(!script.contains("/usr/lib/build/generate_sbom"), "{script}");
         let archive = dir.join("image.tar");
@@ -4591,6 +4597,10 @@ mod tests {
                 command.arg(&pair[0]).arg(dir.join(name));
             }
             command
+                .env(
+                    "PATH",
+                    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+                )
                 .env("SBOM_STUB_LOG", &log)
                 .env("SBOM_STUB_MODE", mode)
                 .output()
@@ -4612,6 +4622,13 @@ mod tests {
                 std::fs::read_to_string(sidecar).unwrap(),
                 format!("{{\"format\":\"{format}\"}}\n"),
                 "{sidecar:?}"
+            );
+            // mktemp creates 0600; the sidecar carries
+            // the stock redirect mode (0666 & ~umask).
+            assert_eq!(
+                std::fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "{sidecar:?} mode"
             );
         }
         let argv = std::fs::read_to_string(&log).unwrap();
@@ -4649,6 +4666,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(!sidecars[0].exists());
+        // A mode-setting failure names the mode and
+        // sidecar, not the generation or write step.
+        let chmod = dir.join("chmod");
+        std::fs::write(&chmod, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&chmod, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run("ok");
+        assert!(!out.status.success(), "chmod failure must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("cannot set mode 640 on {}", sidecars[0].display())),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("cannot write"), "{stderr}");
         assert!(!sidecars[0].exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

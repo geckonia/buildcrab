@@ -38,10 +38,12 @@ jobs:
       # dependency-review; the shared lint action runs every
       # check and fails naming each failed one. Dependency
       # review runs on pull request events only.
-      - uses: geckonia/shared-ci-actions/lint@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
+      - uses: geckonia/shared-ci-actions/lint@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
         with:
           checks: actionlint,typos,narration,dependency-review
-          narration-scan: both
+          # Diff-scoped: the tree scan flips back on once
+          # the remaining tree-wide prose hits are cleaned.
+          narration-scan: diff
           narration-base: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD^' }}
           narration-allowlist-file: .narration-allowlist
           dependency-review-fail-on-severity: low

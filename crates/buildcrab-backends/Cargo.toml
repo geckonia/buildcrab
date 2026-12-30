@@ -21,7 +21,7 @@ alpm-types-srcinfo = { package = "alpm-types", version = "0.13" }
 cpio = "0.5"
 deb822-lossless = { version = "0.5", default-features = false }
 debversion = { version = "0.5", default-features = false }
-opensuse-spec-model = "0.5.8"
+opensuse-spec-model = "0.5.10"
 regex = "1"
 rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }
 roxmltree = "0.20"

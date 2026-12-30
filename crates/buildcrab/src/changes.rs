@@ -1,7 +1,7 @@
 //! SUSE `.changes` to rpm changelog conversion for the
 //! OBS-compat surface (`--changelog`).
 //!
-//! Narrow logical core over the shared stock heading grammar
+//! Narrow logical core over the shared stock heading/date grammar
 //! (`opensuse-source-validator`): entries separated by a dashed rule, each
 //! headed by `Www Mmm D [HH:MM:SS TZ] YYYY [-] who@host` (the
 //! `* Www Mmm D YYYY Name <mail>` spelling is also accepted),
@@ -25,13 +25,9 @@
 use buildcrab_backends::deb::{valid_debian_version, valid_package_name};
 use buildcrab_backends::rpm::escape_changelog_percent;
 use opensuse_source_validator::changelog::stock::{
-    StockHeading, is_stock_rule, parse_stock_heading, stock_zone_offset_seconds,
+    StockHeading, is_stock_rule, is_stock_weekday, parse_stock_heading, parse_stock_time,
+    render_stock_date, stock_date_epoch, stock_month_number, stock_zone_offset_seconds,
 };
-
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 
 /// Convert SUSE `.changes` text to rpm `%changelog` body text.
 /// With `email_only`, a `Name <mail>` heading keeps only the
@@ -165,7 +161,7 @@ pub(crate) fn convert_suse_changes_with_epoch(
         };
         out.push_str(&format!(
             "* {} {}\n",
-            render_date(heading.epoch + render_offset.unwrap_or(0)),
+            render_stock_date(heading.epoch, render_offset.unwrap_or(0)),
             escape_changelog_percent(&who)
         ));
         for (index, line) in body.iter().enumerate() {
@@ -375,7 +371,7 @@ fn convert_debian_changes_with_epoch(
         };
         out.push_str(&format!(
             "* {} {}\n",
-            render_date(entry.epoch + render_offset.unwrap_or(0)),
+            render_stock_date(entry.epoch, render_offset.unwrap_or(0)),
             escape_changelog_percent(&who)
         ));
         // Stock heads the converted body with the version
@@ -430,23 +426,16 @@ fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
             ".changes Debian trailer date {date:?} is not Www, D Mmm YYYY HH:MM:SS +HHMM; refusing"
         ));
     };
-    if !WEEKDAYS
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(weekday.trim_end_matches(',')))
-    {
+    if !is_stock_weekday(weekday.trim_end_matches(',')) {
         return Err(format!(
             ".changes Debian trailer weekday {weekday:?} is not a weekday; refusing"
         ));
     }
-    let Some(month_index) = MONTHS
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(month))
-    else {
+    let Some(month) = stock_month_number(month) else {
         return Err(format!(
             ".changes Debian trailer month {month:?} is not a month name; refusing"
         ));
     };
-    let month = u8::try_from(month_index + 1).expect("month index fits");
     let (Ok(day), Ok(year)) = (day.parse::<u8>(), year.parse::<i32>()) else {
         return Err(format!(
             ".changes Debian trailer date {date:?} has no day/year number; refusing"
@@ -457,13 +446,12 @@ fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
             ".changes Debian trailer year {year} is outside 1900-9999; refusing"
         ));
     }
-    let month_enum = time::Month::try_from(month).expect("month in range");
-    if time::Date::from_calendar_date(year, month_enum, day).is_err() {
+    if stock_date_epoch(year, month, day, 0, 0).is_none() {
         return Err(format!(
             ".changes Debian trailer date {year}-{month:02}-{day:02} does not exist; refusing"
         ));
     }
-    let Some(seconds) = parse_time(time) else {
+    let Some(seconds) = parse_stock_time(time) else {
         return Err(format!(
             ".changes Debian trailer time {time:?} is not HH:MM:SS; refusing"
         ));
@@ -473,7 +461,8 @@ fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
             ".changes Debian trailer time zone {zone:?} has no modelled offset; refusing"
         ));
     };
-    let epoch = days_from_civil(year, month, day) * 86_400 + seconds - offset;
+    let epoch =
+        stock_date_epoch(year, month, day, seconds, offset).expect("date existence checked above");
     Ok((epoch, Some(offset)))
 }
 
@@ -490,82 +479,6 @@ fn looks_like_debian_heading(line: &str) -> bool {
                 && version.starts_with('(')
                 && version.ends_with(')')
                 && line.contains(';')
-    )
-}
-
-/// `HH:MM:SS` as seconds of day; a leap second folds to the
-/// minute's end, as stock's date parser reads it.
-fn parse_time(token: &str) -> Option<i64> {
-    let mut parts = token.split(':');
-    let (Some(hour), Some(minute), Some(second), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    let field = |value: &str, max: u8| -> Option<i64> {
-        (value.len() == 2)
-            .then(|| value.parse::<u8>().ok())
-            .flatten()
-            .filter(|number| *number <= max)
-            .map(i64::from)
-    };
-    Some(field(hour, 23)? * 3600 + field(minute, 59)? * 60 + field(second, 60)?.min(59))
-}
-
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's
-/// algorithm), exact over the accepted year range.
-fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month = i64::from(month);
-    let day_of_year =
-        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// Civil date for days since 1970-01-01, the inverse of
-/// [`days_from_civil`].
-fn civil_from_days(days: i64) -> (i32, u8, u8) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    };
-    (
-        i32::try_from(year + i64::from(month <= 2)).expect("year in accepted range"),
-        u8::try_from(month).expect("month in range"),
-        u8::try_from(day).expect("day in range"),
-    )
-}
-
-/// `Www Mmm D YYYY` for an instant already shifted into the
-/// render zone, weekday recomputed and day space-padded to
-/// width two, as rpm changelog headings are written. Dates
-/// before 1997-01-02 fold to Thu Jan  2 1997: rpm cannot
-/// represent earlier changelog dates, and the stock converter
-/// folds the same way.
-fn render_date(shifted_epoch: i64) -> String {
-    let days = shifted_epoch.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    if (year, month, day) <= (1997, 1, 1) {
-        return "Thu Jan  2 1997".to_owned();
-    }
-    // 1970-01-01 was a Thursday.
-    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).expect("weekday in range")];
-    format!(
-        "{weekday} {} {day:2} {year}",
-        MONTHS[usize::from(month - 1)]
     )
 }
 
@@ -996,20 +909,6 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             let out = convert_suse_changes(text, false).unwrap();
             assert!(out.contains(heading), "{out}");
         }
-        assert_eq!(civil_from_days(days_from_civil(2025, 1, 15)), (2025, 1, 15));
-        assert_eq!(civil_from_days(days_from_civil(2025, 2, 15)), (2025, 2, 15));
-        assert_eq!(civil_from_days(days_from_civil(2025, 12, 1)), (2025, 12, 1));
-    }
-
-    #[test]
-    fn parse_time_is_seconds_of_day() {
-        assert_eq!(parse_time("00:00:00"), Some(0));
-        assert_eq!(parse_time("01:02:03"), Some(3600 + 2 * 60 + 3));
-        assert_eq!(parse_time("23:59:59"), Some(23 * 3600 + 59 * 60 + 59));
-        assert_eq!(parse_time("23:59:60"), Some(23 * 3600 + 59 * 60 + 59));
-        assert_eq!(parse_time("24:00:00"), None);
-        assert_eq!(parse_time("12:60:00"), None);
-        assert_eq!(parse_time("12:00:61"), None);
     }
 
     #[test]
@@ -1060,47 +959,6 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
         let out = convert_suse_changes(text, false).unwrap();
         assert!(out.contains("- first\n"), "{out}");
         assert!(out.contains("- second\n"), "{out}");
-    }
-
-    #[test]
-    fn civil_date_conversion_is_exact() {
-        for ((year, month, day), days) in [
-            ((1900, 1, 1), -25_567),
-            ((1900, 3, 1), -25_508),
-            ((1970, 1, 1), 0),
-            ((1997, 1, 2), 9_863),
-            ((2000, 1, 1), 10_957),
-            ((2000, 2, 29), 11_016),
-            ((2025, 1, 15), 20_103),
-            ((2100, 3, 1), 47_541),
-            ((2400, 2, 29), 157_113),
-        ] {
-            assert_eq!(
-                days_from_civil(year, month, day),
-                days,
-                "{year}-{month}-{day}"
-            );
-            assert_eq!(civil_from_days(days), (year, month, day), "{days}");
-        }
-        for year in 1900..=2500 {
-            for month in 1..=12_u8 {
-                for day in [1_u8, 15, 28] {
-                    assert_eq!(
-                        civil_from_days(days_from_civil(year, month, day)),
-                        (year, month, day),
-                        "{year}-{month}-{day}"
-                    );
-                }
-            }
-            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-            if leap {
-                assert_eq!(
-                    civil_from_days(days_from_civil(year, 2, 29)),
-                    (year, 2, 29),
-                    "{year}-2-29"
-                );
-            }
-        }
     }
 
     #[test]

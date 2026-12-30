@@ -5335,6 +5335,8 @@ def _apk_tar_segment(members, end_blocks=True):
             info = _tarfile.TarInfo(name)
             if len(member) > 2:
                 info.type = member[2]
+            if len(member) > 3:
+                info.mode = member[3]
             if info.isfile():
                 info.size = len(data)
                 tar.addfile(info, _io.BytesIO(data))
@@ -5442,14 +5444,21 @@ def _apk_data_segment():
     ])
 
 
-def _apk_package_bytes(pkginfo, sign_data=None):
+def _apk_package_bytes(pkginfo, sign_data=None, scripts=(),
+                       pkginfo_mode=0o644,
+                       signature_mode=0o644):
     """Signed three-segment .apk bytes for a .PKGINFO."""
+    import tarfile as _tarfile
+
     control = _apk_tar_segment(
-        [(".PKGINFO", pkginfo)], end_blocks=False)
+        [(".PKGINFO", pkginfo, _tarfile.REGTYPE,
+          pkginfo_mode)] + list(scripts),
+        end_blocks=False)
     data = _apk_data_segment()
     signature = _apk_tar_segment(
         [(f".SIGN.RSA.{APK_TEST_KEY_NAME}",
-          _apk_sign(control if sign_data is None else sign_data))],
+          _apk_sign(control if sign_data is None else sign_data),
+          _tarfile.REGTYPE, signature_mode)],
         end_blocks=False,
     )
     return signature + control + data, control
@@ -5458,7 +5467,11 @@ def _apk_package_bytes(pkginfo, sign_data=None):
 def add_apk_waived(engine, mutate_entries=None,
                    public_key=APK_TEST_PUBLIC_KEY,
                    package_sign_data=None,
-                   mutate_pkginfo=None):
+                   mutate_pkginfo=None,
+                   mutate_package_pkginfo=None,
+                   package_scripts=(),
+                   package_pkginfo_mode=0o644,
+                   package_signature_mode=0o644):
     """Engine-arm waived artifacts: index and public key.
 
     The engine .apk files are rewritten as real signed
@@ -5472,6 +5485,13 @@ def add_apk_waived(engine, mutate_entries=None,
     mutate_pkginfo may rewrite the .PKGINFO text the
     package and its meta evidence carry, for the
     datahash and builddate refusal cases.
+    mutate_package_pkginfo rewrites only the .PKGINFO
+    inside the package control segment, leaving the
+    meta evidence and index record naming the original:
+    the control segment is then signed and checksummed
+    as written, so only a control-to-meta comparison
+    can refuse it. package_scripts rides in the control
+    segment beside .PKGINFO.
     """
     import base64 as _base64
 
@@ -5516,8 +5536,14 @@ def add_apk_waived(engine, mutate_entries=None,
                 multi.setdefault(key, []).append(value)
             else:
                 single[key] = value
+        package_segment = segment
+        if mutate_package_pkginfo is not None:
+            package_segment = mutate_package_pkginfo(segment)
         content, control = _apk_package_bytes(
-            segment.encode(), package_sign_data)
+            package_segment.encode(), package_sign_data,
+            scripts=package_scripts,
+            pkginfo_mode=package_pkginfo_mode,
+            signature_mode=package_signature_mode)
         (engine / "files" / name).write_bytes(content)
         rows[name] = f"{len(content)}\t1766000000"
         entry = {
@@ -8741,6 +8767,31 @@ try:
              r"builddate = [0-9]+", "builddate = garbage",
              text)},
          "builddate"),
+        # The control segment is signed and its checksum
+        # is the index C, so a .PKGINFO inside the package
+        # that differs from the framed meta evidence --
+        # content or mode -- waives clean unless the
+        # comparator compares the two. The index record
+        # still names the meta fields.
+        ("control-pkginfo-mismatch",
+         {"mutate_package_pkginfo": lambda text: text.replace(
+             "pkgdesc = Corpus package",
+             "pkgdesc = Other package")},
+         "control .PKGINFO does not match"),
+        ("control-pkginfo-mode",
+         {"package_pkginfo_mode": 0o755},
+         "control .PKGINFO does not match"),
+        # A control script the meta evidence does not
+        # carry, and a signature member whose mode the
+        # evidence line does not name, are the same
+        # unbound-evidence shape.
+        ("control-script-unlisted",
+         {"package_scripts": [
+             (".post-install", b"#!/bin/sh\nexit 0\n")]},
+         "control evidence does not match"),
+        ("signature-mode",
+         {"package_signature_mode": 0o755},
+         "control evidence does not match"),
     ]:
         stock = write_format_snapshot(
             tmp / f"apk-{_label}-stock", "apk")
@@ -8875,6 +8926,63 @@ try:
         "script = .post-install 0644 0 0 " + "a" * 64 in d
         and "script = .post-install 0644 0 0 " + "b" * 64 in d
         for d in diffs), diffs
+    # A script the evidence carries and the control
+    # segment carries byte-for-byte compares clean: the
+    # control-to-evidence binding refuses divergence,
+    # not the modelled script shape.
+    _script = b"#!/bin/sh\nexit 0\n"
+    _script_meta = frame_apk(
+        format_meta("apk", 9).split("\n", 1)[1].rsplit(
+            "signature = 0644 0 0\n", 1)[0],
+        ["script = .post-install 0644 0 0 "
+         + hashlib.sha256(_script).hexdigest(),
+         "signature = 0644 0 0"],
+    )
+    stock = write_format_snapshot(
+        tmp / "apk-script-clean-stock", "apk",
+        meta=_script_meta)
+    engine = write_format_snapshot(
+        tmp / "apk-script-clean-engine", "apk",
+        meta=_script_meta)
+    add_apk_waived(
+        engine,
+        package_scripts=[(".post-install", _script)])
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="apk")
+    assert not diffs, diffs
+    # Duplicate name/version binaries, one meta missing
+    # its arch, beside an index record naming another
+    # arch: a named arch problem, never a TypeError from
+    # sorting a None arch beside a string arch.
+    engine = write_format_snapshot(
+        tmp / "apk-noarch-engine", "apk")
+    add_apk_waived(
+        engine,
+        mutate_entries=lambda entries: [
+            {**entries[0], "A": "x86_64"}])
+    _apk_name = "buildcrab-hello-1.0-r0.apk"
+    _apk_content = (engine / "files" / _apk_name).read_bytes()
+    _apk_meta = (
+        engine / "apk" / f"{_apk_name}.meta").read_text()
+    _segment, _extra, _framing = compare_mod.framed_meta(
+        "apk", _apk_meta)
+    assert not _framing, _framing
+    _noarch_meta = frame_apk(
+        _segment.replace("arch = noarch\n", ""), _extra)
+    _problems = compare_mod.apk_index_problems(
+        (engine / "files" / "APKINDEX.tar.gz").read_bytes(),
+        APK_TEST_KEY_NAME,
+        (engine / "files" / APK_TEST_KEY_NAME).read_bytes(),
+        [
+            {"filename": _apk_name,
+             "size": len(_apk_content),
+             "content": _apk_content, "meta": _apk_meta},
+            {"filename": _apk_name,
+             "size": len(_apk_content),
+             "content": _apk_content, "meta": _noarch_meta},
+        ],
+    )
+    assert any("arch" in _p for _p in _problems), _problems
     # Differing-line detail is capped per side, with the
     # overflow counted, and a pure reorder still names
     # lines instead of two empty sides.

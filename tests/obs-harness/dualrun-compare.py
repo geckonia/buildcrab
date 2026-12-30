@@ -1278,18 +1278,30 @@ def rsa_sha1_signature_ok(key, signature, data):
         + b"\x00" + digest_info
 
 
+# Apk members carry apk-tools' per-file SHA1 as a pax
+# keyword, modelled like the extractor models it: the
+# keyword is accepted and verified against the member
+# content, never dropped.
+APK_PAX_MEMBER_KEYWORDS = tar_model.PAX_MEMBER_KEYWORDS | {
+    "APK-TOOLS.checksum.SHA1",
+}
+
+
 def _apk_signature_member(segment):
-    """(key name, signature) for a signature segment.
+    """(key name, signature, TarInfo) for a signature segment.
 
     The segment tar carries exactly the one
     `.SIGN.RSA.<key>.rsa.pub` regular file abuild-sign
     writes, without its end-of-archive blocks; padding
     those blocks back judges the member through
-    tar_model like every other tar evidence.
+    tar_model like every other tar evidence. The TarInfo
+    rides along so a package signature's mode and owner
+    can be judged against the meta evidence line.
     """
     try:
         tar = tar_model.open_tar(
-            "apk signature", segment + b"\0" * 1024)
+            "apk signature", segment + b"\0" * 1024,
+            APK_PAX_MEMBER_KEYWORDS)
         members = tar_model.tar_members(tar, "apk signature")
     except tar_model.TarError:
         return None
@@ -1303,7 +1315,11 @@ def _apk_signature_member(segment):
     )
     if match is None or not info.isfile() or not content:
         return None
-    return match.group(1), content
+    checksum = info.pax_headers.get("APK-TOOLS.checksum.SHA1")
+    if checksum is not None and checksum != hashlib.sha1(
+            content).hexdigest():
+        return None
+    return match.group(1), content, info
 
 
 def apk_index_members(content):
@@ -1385,16 +1401,30 @@ def _apk_index_entries(index_bytes):
 
 
 def _apk_pkginfo_fields(meta_text):
-    """(single fields, multi fields, problem) from .PKGINFO.
+    """(single, multi, problem, segment, extra, header).
 
     The framed meta segment is the package's own
     metadata evidence; the index record must agree with
-    it field for field, so the fields are read here
-    exactly as the identity check frames them.
+    it field for field, and the package control segment
+    must agree with the segment, the evidence lines
+    after it, and the framing header's mode and owner,
+    so all of it is read here exactly as the identity
+    check frames it. `header` is (mode, uid, gid) as
+    the framing line spells them.
     """
-    segment, _extra, framing = framed_meta("apk", meta_text)
+    segment, extra, framing = framed_meta("apk", meta_text)
     if framing:
-        return None, None, framing[0]
+        return None, None, framing[0], None, None, None
+    evidence = apk_evidence_problems(extra)
+    if evidence:
+        return None, None, evidence[0], None, None, None
+    # framed_meta already judged this header line's
+    # shape; read its mode and owner back out.
+    header = re.fullmatch(
+        r"pkginfo = [0-9]+ ([0-7]{4}) ([0-9]+) ([0-9]+) "
+        r"[0-9a-f]{64}",
+        meta_text.split("\n", 1)[0],
+    ).groups()
     single = {}
     multi = {}
     for line in segment.splitlines():
@@ -1403,12 +1433,16 @@ def _apk_pkginfo_fields(meta_text):
             continue
         match = re.fullmatch(r"([a-z][a-z0-9_]*) = (.*)", line)
         if match is None:
-            return None, None, f"apk meta line malformed: {line!r}"
+            return (None, None,
+                    f"apk meta line malformed: {line!r}",
+                    None, None, None)
         key, value = match.group(1), match.group(2).strip()
         if key in ("depend", "provides", "install_if", "replaces"):
             multi.setdefault(key, []).append(value)
         elif key in single:
-            return None, None, f"apk meta duplicate field {key!r}"
+            return (None, None,
+                    f"apk meta duplicate field {key!r}",
+                    None, None, None)
         else:
             single[key] = value
     # builddate/provider_priority/size are integers
@@ -1421,18 +1455,105 @@ def _apk_pkginfo_fields(meta_text):
             single["builddate"], 0, EPOCH_MAX) is None:
         return None, None, (
             f"apk meta builddate is not a canonical epoch: "
-            f"{single['builddate']!r}")
+            f"{single['builddate']!r}"), None, None, None
     if "provider_priority" in single and canonical_int(
             single["provider_priority"], 0, 1000000) is None:
         return None, None, (
             f"apk meta provider_priority is not a canonical "
-            f"integer: {single['provider_priority']!r}")
+            f"integer: {single['provider_priority']!r}"), \
+            None, None, None
     if "size" in single and canonical_int(
             single["size"], 0, MAX_SIZE) is None:
         return None, None, (
             f"apk meta size is not a canonical integer: "
-            f"{single['size']!r}")
-    return single, multi, None
+            f"{single['size']!r}"), None, None, None
+    return single, multi, None, segment, extra, header
+
+
+def _apk_control_problems(filename, control, segment, extra,
+                          header, signature_info):
+    """Problems binding a package to its meta evidence.
+
+    The signature covers the control segment and the
+    index checksum names it, but neither compares its
+    content with the framed meta evidence the index
+    record is judged against: a .PKGINFO inside the
+    package differing from the framed segment, a script
+    the evidence does not carry (or carrying another
+    digest, mode, or owner), an unmodelled control
+    member, or a signature member whose mode or owner
+    the evidence line does not name would otherwise
+    waive clean behind a record agreeing with the meta.
+    The control tar carries exactly .PKGINFO and the
+    modelled install scripts, without its
+    end-of-archive blocks like the signature segment.
+    """
+    problems = []
+    try:
+        tar = tar_model.open_tar(
+            "apk control", control + b"\0" * 1024,
+            APK_PAX_MEMBER_KEYWORDS)
+        members = tar_model.tar_members(tar, "apk control")
+    except tar_model.TarError:
+        return [
+            f"engine apk {filename!r} control segment is "
+            "not a readable tar"
+        ]
+    pkginfo = None
+    actual = []
+    for name, info, content in members:
+        checksum = info.pax_headers.get(
+            "APK-TOOLS.checksum.SHA1")
+        if checksum is not None and (
+                not info.isfile()
+                or checksum != hashlib.sha1(
+                    content or b"").hexdigest()):
+            problems.append(
+                f"engine apk {filename!r} control member "
+                f"{name!r} APK-TOOLS checksum does not "
+                "match its content")
+        if name == ".PKGINFO":
+            pkginfo = (info, content)
+            continue
+        if name in (
+                ".pre-install", ".post-install",
+                ".pre-upgrade", ".post-upgrade",
+                ".pre-deinstall", ".post-deinstall",
+                ".trigger") and info.isfile():
+            actual.append(
+                f"script = {name} "
+                f"{info.mode & 0o7777:04o} "
+                f"{info.uid} {info.gid} "
+                f"{hashlib.sha256(content or b'').hexdigest()}")
+            continue
+        problems.append(
+            f"engine apk {filename!r} control segment "
+            f"member {name!r} is not a modelled regular "
+            "file")
+    if pkginfo is None or not pkginfo[0].isfile() \
+            or pkginfo[1] != segment.encode("utf-8") \
+            or f"{pkginfo[0].mode & 0o7777:04o}" != header[0] \
+            or str(pkginfo[0].uid) != header[1] \
+            or str(pkginfo[0].gid) != header[2]:
+        problems.append(
+            f"engine apk {filename!r} control .PKGINFO "
+            "does not match the framed meta evidence")
+    expected = [
+        line for line in extra
+        if line.startswith("script = ")
+    ]
+    if signature_info is not None:
+        actual.append(
+            f"signature = "
+            f"{signature_info.mode & 0o7777:04o} "
+            f"{signature_info.uid} {signature_info.gid}")
+        expected = list(extra)
+    if sorted(actual) != sorted(expected):
+        problems.append(
+            f"engine apk {filename!r} control evidence "
+            f"does not match the framed meta evidence: "
+            f"{sorted(actual)!r} not {sorted(expected)!r}")
+    return problems
 
 
 def apk_index_problems(index_content, key_name, key_content,
@@ -1446,8 +1567,13 @@ def apk_index_problems(index_content, key_name, key_content,
     key, and the records must name exactly the engine
     arm's .apk set, each record agreeing with the
     package file (control-segment checksum, size, and
-    its own signature under the same key) and with the
-    package's .PKGINFO evidence. A wrong package set,
+    its own signature under the same key), with the
+    package's .PKGINFO evidence, and the control
+    segment itself must carry that evidence: the
+    .PKGINFO and scripts inside the package and the
+    signature member's mode and owner are the framed
+    meta, not merely a segment the signature and
+    checksum agree on. A wrong package set,
     a stale record, or an unverifiable shape diffs
     instead of waiving clean. `packages` rows carry
     filename, size, content, and meta text per .apk.
@@ -1494,22 +1620,44 @@ def apk_index_problems(index_content, key_name, key_content,
                 f"engine apk binary {package['filename']!r} "
                 "does not name an apk identity")
             continue
-        single, multi, problem = _apk_pkginfo_fields(
-            package["meta"] or "")
+        single, multi, problem, segment, extra, header = \
+            _apk_pkginfo_fields(package["meta"] or "")
         if problem is not None:
             problems.append(
                 f"engine apk {package['filename']!r} meta "
                 f"cannot judge its index record: {problem}")
             continue
+        # The identity arch is read from the meta: a
+        # missing or unmodelled arch cannot judge the
+        # record, and a None arch beside a duplicate
+        # name/version must never reach the set sorts
+        # below. The meta pkgname/pkgver must name the
+        # filename identity the record is judged by.
+        if single.get("arch") not in APK_ARCHES:
+            problems.append(
+                f"engine apk {package['filename']!r} meta "
+                f"arch is not modelled: "
+                f"{single.get('arch')!r}; cannot judge its "
+                "index record")
+            continue
+        if single.get("pkgname") != parsed["name"] or \
+                single.get("pkgver") != \
+                f"{parsed['version']}-r{parsed['release']}":
+            problems.append(
+                f"engine apk {package['filename']!r} meta "
+                "identity does not name the binary; cannot "
+                "judge its index record")
+            continue
         identity = (
             parsed["name"],
             f"{parsed['version']}-r{parsed['release']}",
-            single.get("arch"),
+            single["arch"],
         )
         if identity in expected:
             problems.append(
                 f"engine apk binaries repeat {identity!r}")
-        expected[identity] = (package, single, multi)
+        expected[identity] = (
+            package, single, multi, segment, extra, header)
     if set(by_identity) != set(expected):
         problems.append(
             "engine apk APKINDEX package set differs from "
@@ -1519,7 +1667,8 @@ def apk_index_problems(index_content, key_name, key_content,
             f"{sorted(set(expected) - set(by_identity))!r}")
     for identity in sorted(set(by_identity) & set(expected)):
         entry = by_identity[identity]
-        package, single, multi = expected[identity]
+        package, single, multi, segment, extra, header = \
+            expected[identity]
         filename = package["filename"]
         content = package["content"]
         segments = _gzip_members(content) \
@@ -1547,6 +1696,10 @@ def apk_index_problems(index_content, key_name, key_content,
                 problems.append(
                     f"engine apk {filename!r} signature does "
                     "not verify against the carried public key")
+        problems.extend(_apk_control_problems(
+            filename, segments[1][1], segment, extra,
+            header,
+            pkg_signature[2] if pkg_signature else None))
         if "datahash" in single:
             # The datahash binds the data segment the
             # control-only signature does not cover: any

@@ -2949,6 +2949,31 @@ XML
             fi
             path="$arch_tmp"
         fi
+        if [ "$FIXTURE_BACKEND" = rpm ] \
+            && [ "$file" = "_modulemd.yml" ]; then
+            # The corpus sidecar names the x86_64 stream;
+            # the stream arch is the leg arch the module
+            # publishes for, so the uploaded sidecar names
+            # it. Any other arch shape refuses instead of
+            # uploading a stream for another leg.
+            local arch_tmp
+            arch_tmp="$(mktemp)"
+            if ! budget_run_bounded 30 awk \
+                -v arch="$ARCH" '
+                /^  arch: x86_64$/ {
+                    print "  arch: " arch
+                    seen++
+                    next
+                }
+                { print }
+                END { if (seen != 1) exit 1 }
+            ' "$path" > "$arch_tmp"; then
+                rm -f "$arch_tmp"
+                echo "modulemd corpus sidecar $path does not carry the modelled arch line; refusing" >&2
+                exit 1
+            fi
+            path="$arch_tmp"
+        fi
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
             --data-binary @"$path" \
             "$BASE_URL/source/$PROJECT/$base/$file"

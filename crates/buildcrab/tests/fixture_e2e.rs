@@ -484,20 +484,22 @@ fn fixture_cases_detect_declare_and_plan() {
             // a package no pool carries still fails against
             // a real pool.
             let request = match case.resolved {
-                Some(resolved) => request.with_dependencies(
-                    resolved
-                        .iter()
-                        .enumerate()
-                        .map(|(index, name)| {
-                            DependencyRef::new(*name)
-                                .expect("resolved name")
-                                .with_location(format!("deps/{name}.rpm"))
-                                .expect("resolved location")
-                                .with_hdrmd5(format!("{:032x}", index + 1))
-                                .expect("resolved hdrmd5")
-                        })
-                        .collect(),
-                ),
+                Some(resolved) => request
+                    .with_dependencies(
+                        resolved
+                            .iter()
+                            .enumerate()
+                            .map(|(index, name)| {
+                                DependencyRef::new(*name)
+                                    .expect("resolved name")
+                                    .with_location(format!("deps/{name}.rpm"))
+                                    .expect("resolved location")
+                                    .with_hdrmd5(format!("{:032x}", index + 1))
+                                    .expect("resolved hdrmd5")
+                            })
+                            .collect(),
+                    )
+                    .unwrap(),
                 None => request,
             };
             let registry = registry();

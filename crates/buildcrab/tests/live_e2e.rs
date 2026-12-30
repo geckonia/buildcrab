@@ -1129,6 +1129,7 @@ fn run_case_engine(case: &Case) {
     let request = BuildRequest::new(None, case.recipe, "/src", case.arch, distro, layout.clone())
         .expect("build request")
         .with_dependencies(dependencies)
+        .unwrap()
         .with_log_path("/out/build.log")
         .expect("log path");
     let request = match case.release {

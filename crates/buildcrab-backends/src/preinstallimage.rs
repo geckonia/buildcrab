@@ -1239,7 +1239,12 @@ mod tests {
         deps: Vec<buildcrab_core::contract::DependencyRef>,
     ) -> (PathBuf, BuildRequest) {
         let (dir, request) = request_with(text);
-        (dir, request.with_dependencies(deps.into_iter().collect()))
+        (
+            dir,
+            request
+                .with_dependencies(deps.into_iter().collect())
+                .unwrap(),
+        )
     }
 
     const BASH_MD5: &str = "0123456789abcdef0123456789abcdef";

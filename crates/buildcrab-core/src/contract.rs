@@ -85,6 +85,9 @@ impl std::fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
+/// Longest identifier [`validate_identifier`] accepts.
+pub(crate) const MAX_IDENTIFIER_LEN: usize = 128;
+
 /// Identifier form for info-output vocabulary (backend ids,
 /// capabilities, formats, arches): bounded
 /// ASCII alphanumeric segments joined by `.`, `_`, or `-`. No
@@ -94,7 +97,7 @@ pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<()
     if value.is_empty() {
         return Err(ContractError::EmptyField { field });
     }
-    let valid = value.len() <= 128
+    let valid = value.len() <= MAX_IDENTIFIER_LEN
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -2658,12 +2661,7 @@ impl TryFrom<Vec<DependencyRef>> for DepSet {
     type Error = ContractError;
 
     fn try_from(dependencies: Vec<DependencyRef>) -> Result<Self, ContractError> {
-        validate_count(
-            "dependencies",
-            dependencies.len(),
-            MAX_DEPENDENCIES,
-            "must carry at most 65536 dependencies",
-        )?;
+        Self::validate_len(dependencies.len())?;
         Ok(dependencies.into_iter().collect())
     }
 }
@@ -2706,9 +2704,22 @@ impl DepSet {
         DepSet::default()
     }
 
+    /// The request dependency bound, judged wherever a
+    /// closure enters a request or crosses the wire.
+    fn validate_len(len: usize) -> Result<(), ContractError> {
+        validate_count(
+            "dependencies",
+            len,
+            MAX_DEPENDENCIES,
+            "must carry at most 65536 dependencies",
+        )
+    }
+
     /// Insert a dependency at the end of the install order. Returns
     /// `false` when an exact duplicate is already present and the
-    /// set is unchanged.
+    /// set is unchanged. Building a whole closure goes through
+    /// `collect`/`extend`, which dedup hash-indexed; `insert`
+    /// scans the set and suits single additions.
     pub fn insert(&mut self, dependency: DependencyRef) -> bool {
         if self.dependencies.contains(&dependency) {
             return false;
@@ -3527,7 +3538,7 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
             raw.distro,
             raw.root_layout,
         )?;
-        request.dependencies = raw.dependencies;
+        request = request.with_dependencies(raw.dependencies)?;
         if let Some(variant) = raw.variant {
             request = request.with_variant(variant)?;
         }
@@ -3682,9 +3693,12 @@ impl BuildRequest {
     }
 
     /// Set the declared dependencies, in install order.
-    pub fn with_dependencies(mut self, dependencies: DepSet) -> Self {
+    /// The closure bound holds however the set was built,
+    /// not only on deserialize.
+    pub fn with_dependencies(mut self, dependencies: DepSet) -> Result<Self, ContractError> {
+        DepSet::validate_len(dependencies.len())?;
         self.dependencies = dependencies;
-        self
+        Ok(self)
     }
 
     /// Set the opaque build variant (flavor) name.
@@ -5668,6 +5682,7 @@ mod tests {
         )
         .unwrap()
         .with_dependencies(dependencies)
+        .unwrap()
         .with_variant("legacy-variant")
         .unwrap()
         .with_jobs(NonZeroU32::new(4).unwrap())
@@ -5807,6 +5822,23 @@ mod tests {
         };
         assert_eq!(DepSet::try_from(deps(65536)).unwrap().len(), 65536);
         let error = DepSet::try_from(deps(65537)).unwrap_err();
+        assert!(error.to_string().contains("dependencies"), "{error}");
+        // The bound also holds for a programmatically
+        // built closure attached to a request: at the
+        // bound passes, one inserted past it refuses
+        // naming the field instead of riding in unchecked.
+        let at_bound: DepSet = deps(65536).into_iter().collect();
+        assert_eq!(
+            request()
+                .with_dependencies(at_bound)
+                .unwrap()
+                .dependencies()
+                .len(),
+            65536
+        );
+        let mut oversized: DepSet = deps(65536).into_iter().collect();
+        assert!(oversized.insert(DependencyRef::new("one-more").unwrap()));
+        let error = request().with_dependencies(oversized).unwrap_err();
         assert!(error.to_string().contains("dependencies"), "{error}");
         // Distro settings are request lists too.
         assert!(

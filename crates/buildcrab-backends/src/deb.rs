@@ -7245,7 +7245,9 @@ mod tests {
             .unwrap()
             .with_location("gcc.deb")
             .unwrap();
-        let request = request.with_dependencies([preinstall, bulk].into_iter().collect());
+        let request = request
+            .with_dependencies([preinstall, bulk].into_iter().collect())
+            .unwrap();
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -7354,6 +7356,7 @@ mod tests {
             .unwrap();
         let request = request
             .with_dependencies([local].into_iter().collect())
+            .unwrap()
             .with_jobs(NonZeroU32::new(4).unwrap());
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
@@ -7603,7 +7606,8 @@ mod tests {
         ] {
             let flagged = request
                 .clone()
-                .with_dependencies([dependency].into_iter().collect());
+                .with_dependencies([dependency].into_iter().collect())
+                .unwrap();
             let error = provider(&flagged).unwrap_err();
             assert!(error.to_string().contains("provider-owns-root"), "{error}");
         }
@@ -7619,7 +7623,8 @@ mod tests {
         ] {
             let resolved = request
                 .clone()
-                .with_dependencies([dependency].into_iter().collect());
+                .with_dependencies([dependency].into_iter().collect())
+                .unwrap();
             let error = provider(&resolved).unwrap_err();
             assert!(error.to_string().contains("--extra-package"), "{error}");
         }
@@ -7712,7 +7717,9 @@ mod tests {
             .with_vminstall(true)
             .with_location("libc6.deb")
             .unwrap();
-        let request = request.with_dependencies([dependency].into_iter().collect());
+        let request = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();

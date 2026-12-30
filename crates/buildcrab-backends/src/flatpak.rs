@@ -3773,6 +3773,7 @@ modules:
             let (dir, request) = write_manifest(label, LOCAL_YAML, bound_request());
             let request = request
                 .with_dependencies(deps.into_iter().collect())
+                .unwrap()
                 .with_source_date_epoch(1_767_225_600)
                 .unwrap();
             let built = plan(&backend, &request).unwrap();
@@ -4551,14 +4552,16 @@ modules:
     fn provider_owns_root_staged_bundle_pair_installs_as_build_steps() {
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("provider-pair", LOCAL_YAML, bound_request());
-        let request = request.with_dependencies(
-            [
-                dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
-                dependency("org.example.Platform-v1", Some("bundles/platform.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
+                    dependency("org.example.Platform-v1", Some("bundles/platform.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = backend
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
             .unwrap();
@@ -4634,15 +4637,18 @@ modules:
         };
         // The rpm closure refuses in provider mode, at plan
         // and at init, naming the shape.
-        let closure = base.clone().with_dependencies(
-            [
-                dependency("bash", Some("bash.rpm")).with_preinstall(true),
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let closure = base
+            .clone()
+            .with_dependencies(
+                [
+                    dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&closure).unwrap_err();
         assert!(error.to_string().contains("rpm-closure"), "{error}");
         assert!(error.to_string().contains("provider-owns-root"), "{error}");
@@ -4650,26 +4656,31 @@ modules:
         let error = backend.validate_init(&closure).unwrap_err();
         assert!(error.to_string().contains("rpm-closure"), "{error}");
         // A flagged staged pair refuses naming the flag.
-        let flagged = base.clone().with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("bundles/platform.flatpak"))
-                    .with_noinstall(true),
-                dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let flagged = base
+            .clone()
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("bundles/platform.flatpak"))
+                        .with_noinstall(true),
+                    dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&flagged).unwrap_err();
         assert!(error.to_string().contains("noinstall"), "{error}");
         // A lone SDK bundle refuses naming the missing runtime.
-        let lone = base.with_dependencies(
-            [dependency(
-                "org.example.Sdk-v1",
-                Some("bundles/sdk.flatpak"),
-            )]
-            .into_iter()
-            .collect(),
-        );
+        let lone = base
+            .with_dependencies(
+                [dependency(
+                    "org.example.Sdk-v1",
+                    Some("bundles/sdk.flatpak"),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&lone).unwrap_err();
         assert!(
             error
@@ -5588,7 +5599,9 @@ modules:
             .unwrap()
             .with_location("sdk.flatpak")
             .unwrap();
-        let with_deps = request.with_dependencies([dependency].into_iter().collect());
+        let with_deps = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let error = plan(&backend, &with_deps).unwrap_err();
         assert!(
             error
@@ -5772,14 +5785,16 @@ modules:
         // split or macro-expanded installation directory.
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("unsafe-mount-deps", LOCAL_YAML, bound_request());
-        let request = request.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.flatpak")),
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = plan(&backend, &request).unwrap();
 
         #[derive(Clone, Default)]
@@ -5848,14 +5863,16 @@ modules:
         // container image happens to hold.
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("bundle-install", LOCAL_YAML, bound_request());
-        let request = request.with_dependencies(
-            [
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-                dependency("org.example.Platform-v1", Some("platform.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = plan(&backend, &request).unwrap();
         let steps = built.install().steps();
         assert_eq!(steps.len(), 5);
@@ -5982,15 +5999,17 @@ modules:
         // a noinstall pair must refuse, not install anyway.
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("bundle-flags", LOCAL_YAML, bound_request());
-        let request = request.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.flatpak"))
-                    .with_noinstall(true),
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                        .with_noinstall(true),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = plan(&backend, &request).unwrap_err();
         assert!(error.to_string().contains("noinstall"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -6007,14 +6026,16 @@ modules:
         let backend = FlatpakBackend::default();
         let (dir, base) = write_manifest("init-shape", LOCAL_YAML, bound_request());
         let pair = |flagged: buildcrab_core::contract::DependencyRef| {
-            base.clone().with_dependencies(
-                [
-                    flagged,
-                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-                ]
-                .into_iter()
-                .collect(),
-            )
+            base.clone()
+                .with_dependencies(
+                    [
+                        flagged,
+                        dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+                .unwrap()
         };
         for (flag, flagged) in [
             (
@@ -6051,37 +6072,46 @@ modules:
             Some("platform.flatpak"),
         ));
         assert!(backend.validate_init(&unflagged).is_ok());
-        let mixed = base.clone().with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let mixed = base
+            .clone()
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = backend.validate_init(&mixed).unwrap_err();
         assert!(error.to_string().contains("mix"), "{error}");
-        let closure = base.clone().with_dependencies(
-            [
-                dependency("bash", Some("bash.rpm"))
-                    .with_preinstall(true)
-                    .with_runscripts(true),
-                dependency("docs", Some("docs.rpm")).with_noinstall(true),
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let closure = base
+            .clone()
+            .with_dependencies(
+                [
+                    dependency("bash", Some("bash.rpm"))
+                        .with_preinstall(true)
+                        .with_runscripts(true),
+                    dependency("docs", Some("docs.rpm")).with_noinstall(true),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         assert!(backend.validate_init(&closure).is_ok());
-        let closure_noinstall_pair = base.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.rpm")).with_noinstall(true),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let closure_noinstall_pair = base
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.rpm"))
+                        .with_noinstall(true),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = backend.validate_init(&closure_noinstall_pair).unwrap_err();
         assert!(error.to_string().contains("noinstall"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -6100,16 +6130,18 @@ modules:
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("rpm-closure", LOCAL_YAML, bound_request());
         let preinstall = dependency("bash", Some("bash.rpm")).with_preinstall(true);
-        let request = request.with_dependencies(
-            [
-                preinstall,
-                dependency("flatpak-builder", Some("flatpak-builder.rpm")),
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    preinstall,
+                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = plan(&backend, &request).unwrap();
         let steps = built.install().steps();
         let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
@@ -6219,16 +6251,18 @@ modules:
             "  - type: archive\n    url: https://example.org/app.tar.gz\n",
         );
         let (dir, request) = write_manifest("closure-url", &content, bound_request());
-        let request = request.with_dependencies(
-            [
-                dependency("bash", Some("bash.rpm")).with_preinstall(true),
-                dependency("flatpak-builder", Some("flatpak-builder.rpm")),
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = plan(&backend, &request).unwrap();
         assert_eq!(built.staging().len(), 1);
         let config = built.config_files();
@@ -6279,11 +6313,13 @@ modules:
     fn rpm_closure_without_the_declared_pair_refuses() {
         let backend = FlatpakBackend::default();
         let (dir, request) = write_manifest("closure-missing-pair", LOCAL_YAML, bound_request());
-        let request = request.with_dependencies(
-            [dependency("flatpak-builder", Some("flatpak-builder.rpm"))]
-                .into_iter()
-                .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [dependency("flatpak-builder", Some("flatpak-builder.rpm"))]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
         let error = plan(&backend, &request).unwrap_err();
         assert!(
             error.to_string().contains("org.example.Platform-v1"),
@@ -6361,7 +6397,9 @@ modules:
             ),
         ] {
             let (dir, request) = write_manifest(label, LOCAL_YAML, bound_request());
-            let request = request.with_dependencies(dependencies.into_iter().collect());
+            let request = request
+                .with_dependencies(dependencies.into_iter().collect())
+                .unwrap();
             let err = plan(&backend, &request).unwrap_err();
             assert!(
                 matches!(err, BackendError::Unsupported(_)),
@@ -6386,14 +6424,16 @@ modules:
         let request =
             BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout).unwrap();
         let (dir, request) = write_manifest("system-overlap", LOCAL_YAML, request);
-        let request = request.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.flatpak")),
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let request = request
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let err = plan(&backend, &request).unwrap_err();
         assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("overlaps"), "{err}");
@@ -6421,15 +6461,17 @@ modules:
                 BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout)
                     .unwrap();
             let (dir, request) = write_manifest(label, LOCAL_YAML, request);
-            let request = request.with_dependencies(
-                [
-                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
-                    dependency("org.example.Platform-v1", Some("platform.rpm")),
-                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-                ]
-                .into_iter()
-                .collect(),
-            );
+            let request = request
+                .with_dependencies(
+                    [
+                        dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                        dependency("org.example.Platform-v1", Some("platform.rpm")),
+                        dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+                .unwrap();
             let err = plan(&backend, &request).unwrap_err();
             assert!(
                 matches!(err, BackendError::Unsupported(_)),
@@ -6941,28 +6983,32 @@ modules:
         )
         .unwrap();
         let (dir, staged) = write_manifest("shim-dir-staged", LOCAL_YAML, request.clone());
-        let staged = staged.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.flatpak")),
-                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let staged = staged
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         assert!(plan(&backend, &staged).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
         let (dir, empty) = write_manifest("shim-dir-empty", LOCAL_YAML, request.clone());
         assert!(plan(&backend, &empty).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
         let (dir, closure) = write_manifest("shim-dir-closure", LOCAL_YAML, request);
-        let closure = closure.with_dependencies(
-            [
-                dependency("org.example.Platform-v1", Some("platform.rpm")),
-                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let closure = closure
+            .with_dependencies(
+                [
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let err = plan(&backend, &closure).unwrap_err();
         assert!(err.to_string().contains("bwrap shim directory"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -7015,7 +7061,8 @@ modules:
         ] {
             let request = base
                 .clone()
-                .with_dependencies(dependencies.into_iter().collect());
+                .with_dependencies(dependencies.into_iter().collect())
+                .unwrap();
             let error = backend.validate_init(&request).unwrap_err();
             assert!(error.to_string().contains(needle), "{label}: {error}");
             let plan_error = plan(&backend, &request).unwrap_err();
@@ -7061,7 +7108,8 @@ modules:
         ] {
             let request = base
                 .clone()
-                .with_dependencies(dependencies.into_iter().collect());
+                .with_dependencies(dependencies.into_iter().collect())
+                .unwrap();
             assert!(backend.validate_init(&request).is_ok(), "{label}");
             assert!(plan(&backend, &request).is_ok(), "{label}");
         }

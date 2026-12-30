@@ -3900,6 +3900,60 @@ fn refuse_shadowed_tar_xattr_archive(
 }
 
 impl StepExecutor for ContainerExecutor {
+    /// Settle the SELinux relabel before the first build
+    /// step: podman applies the relabel to the root and
+    /// extra binds at container start, moving inode change
+    /// times where the label actually changes, so a first
+    /// start inside the first build step — the reused-root
+    /// shape, install skipped — would resurrect a stale
+    /// artifact the relabel touched as produced. One no-op
+    /// invocation carrying the same binds and relabel as a
+    /// step moves that touch into preparation, before the
+    /// engine's freshness snapshot. With `Relabel::None`
+    /// nothing touches the binds and no invocation runs. A
+    /// private relabel still re-labels per container (each
+    /// carries its own MCS categories), so it touches at
+    /// every step start by design; the shared relabel this
+    /// settles is the stable one. A docker spec asking for
+    /// a relabel refuses here exactly as it would at the
+    /// first step, naming the construct.
+    fn prepare_build_steps(&mut self) -> Result<(), ExecutorError> {
+        if self.relabel == Relabel::None {
+            return Ok(());
+        }
+        let spec = ContainerSpec::new(
+            self.engine,
+            self.image.clone(),
+            self.root.clone(),
+            BuildCommand::new("/bin/true", Vec::new())
+                .map_err(|error| ExecutorError::invocation(error.to_string()))?,
+        )
+        .map_err(|error| ExecutorError::invocation(error.to_string()))?
+        .with_relabel(self.relabel)
+        .with_limits(self.limits)
+        .with_read_only_rootfs(self.read_only_rootfs)
+        .with_allow_image_volumes(self.allow_image_volumes)
+        .with_extra_binds(self.extra_binds.clone());
+        check_canonical_bind_sources(&spec)
+            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        let invocation = build_invocation(&spec)
+            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        let outcome = self
+            .executor
+            .execute(&invocation, None)
+            .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+        if outcome.timed_out || outcome.exit_code != Some(0) {
+            return Err(ExecutorError::invocation(format!(
+                "build preparation could not settle the SELinux relabel: \
+                 the no-op container exited {:?} (signal {:?}): {}",
+                outcome.exit_code,
+                outcome.signal,
+                outcome.output.trim()
+            )));
+        }
+        Ok(())
+    }
+
     fn run_step(
         &mut self,
         step: &Step,
@@ -6386,6 +6440,151 @@ mod tests {
         let error = executor.run_step(&step, None).unwrap_err();
         assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
         assert!(error.message.contains("host"), "{error}");
+    }
+
+    #[test]
+    fn container_executor_preparation_settles_the_relabel() {
+        // Podman applies the relabel at container start,
+        // moving inode change times where the label
+        // changes. Preparation runs one no-op invocation
+        // with the step binds and relabel, so that touch
+        // lands before the engine's freshness snapshot
+        // instead of inside the first build step over a
+        // reused root. No relabel, no invocation; a failed
+        // no-op fails preparation instead of letting the
+        // first step relabel silently after the snapshot.
+        struct Shared {
+            recorded: std::rc::Rc<std::cell::RefCell<Vec<Invocation>>>,
+            outcome: ProcessOutcome,
+        }
+        impl ProcessExecutor for Shared {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.recorded.borrow_mut().push(invocation.clone());
+                Ok(self.outcome.clone())
+            }
+        }
+        let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared {
+                recorded: recorded.clone(),
+                outcome: ProcessOutcome::exited(0),
+            }),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new("/srv/cache", PosixPath::new("/cache").unwrap(), false).unwrap(),
+        ]);
+        executor.prepare_build_steps().unwrap();
+        {
+            let invocations = recorded.borrow();
+            assert_eq!(invocations.len(), 1);
+            assert_eq!(invocations[0].program, "podman");
+            assert!(
+                invocations[0].args.contains(
+                    &"--mount=type=bind,source=/srv/root,target=/buildroot,relabel=shared"
+                        .to_owned()
+                ),
+                "{:?}",
+                invocations[0].args
+            );
+            assert!(
+                invocations[0].args.contains(
+                    &"--mount=type=bind,source=/srv/cache,target=/cache,relabel=shared".to_owned()
+                ),
+                "{:?}",
+                invocations[0].args
+            );
+            assert_eq!(
+                invocations[0].args.last().map(String::as_str),
+                Some("/bin/true")
+            );
+        }
+
+        // Relabel::None touches nothing: no invocation.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared {
+                recorded: recorded.clone(),
+                outcome: ProcessOutcome::exited(0),
+            }),
+        )
+        .unwrap()
+        .with_relabel(Relabel::None);
+        executor.prepare_build_steps().unwrap();
+        assert_eq!(recorded.borrow().len(), 1);
+
+        // A private relabel rides the preparation
+        // invocation in its own spelling.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared {
+                recorded: recorded.clone(),
+                outcome: ProcessOutcome::exited(0),
+            }),
+        )
+        .unwrap()
+        .with_relabel(Relabel::Private);
+        executor.prepare_build_steps().unwrap();
+        assert!(
+            recorded.borrow()[1]
+                .args
+                .iter()
+                .any(|arg| arg.contains("relabel=private")),
+            "{:?}",
+            recorded.borrow()[1].args
+        );
+
+        // A failed no-op is a preparation failure, never a
+        // silent pass into a first step that relabels
+        // after the snapshot.
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared {
+                recorded: recorded.clone(),
+                outcome: ProcessOutcome {
+                    exit_code: Some(125),
+                    output: "relabel failed\n".into(),
+                    ..ProcessOutcome::default()
+                },
+            }),
+        )
+        .unwrap();
+        let error = executor.prepare_build_steps().unwrap_err();
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Invocation);
+        assert!(error.message.contains("relabel"), "{error}");
+        assert!(error.message.contains("125"), "{error}");
+
+        // Docker has no relabel form: preparation refuses
+        // naming it, before any invocation runs, exactly
+        // as the first step would.
+        let before = recorded.borrow().len();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared {
+                recorded: recorded.clone(),
+                outcome: ProcessOutcome::exited(0),
+            }),
+        )
+        .unwrap()
+        .with_allow_image_volumes(true);
+        let error = executor.prepare_build_steps().unwrap_err();
+        assert!(error.message.contains("relabel"), "{error}");
+        assert_eq!(recorded.borrow().len(), before);
     }
 
     #[test]

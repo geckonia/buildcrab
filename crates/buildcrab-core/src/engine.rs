@@ -195,10 +195,21 @@ pub fn run(
     // the build. A preparation failure still refreshes the
     // snapshot before the partial collection, for the same
     // reason: a half-finished hand-over must not resurrect
-    // stale artifacts into the partial manifest.
-    if !plan.build_steps().is_empty()
-        && let Err(error) = executor.prepare_build_steps()
-    {
+    // stale artifacts into the partial manifest. The
+    // preparation time counts in the Build stage duration on
+    // both paths: it is build work between the deadline
+    // check and the first step, and a long recursive chown
+    // must not be invisible in the stage metrics merely
+    // because it produces no step report.
+    let prepare_result = if plan.build_steps().is_empty() {
+        Ok(())
+    } else {
+        let prepare_started = Instant::now();
+        let result = executor.prepare_build_steps();
+        state.add_duration(Stage::Build, prepare_started.elapsed());
+        result
+    };
+    if let Err(error) = prepare_result {
         state.artifact_snapshot =
             snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
         if let Err(failure) = validate_created_sccache_archive(request) {
@@ -3344,11 +3355,15 @@ mod tests {
         prepared: bool,
         hand_over_touches_stale: bool,
         prepare_fails: bool,
+        prepare_sleep: Duration,
     }
 
     impl StepExecutor for FakeExecutor {
         fn prepare_build_steps(&mut self) -> Result<(), crate::install::ExecutorError> {
             self.prepared = true;
+            if !self.prepare_sleep.is_zero() {
+                std::thread::sleep(self.prepare_sleep);
+            }
             if self.hand_over_touches_stale {
                 // The ownership hand-over in root mode: a
                 // recursive chown of the build trees moves
@@ -3478,6 +3493,7 @@ mod tests {
             prepared: false,
             hand_over_touches_stale: false,
             prepare_fails: false,
+            prepare_sleep: Duration::ZERO,
         }
     }
 
@@ -3692,6 +3708,59 @@ mod tests {
         );
         assert!(verdict.manifest().artifacts().is_empty(), "{verdict:?}");
         assert!(!executor.ran.iter().any(|id| id == "build"));
+    }
+
+    #[test]
+    fn preparation_time_counts_in_the_build_stage_duration() {
+        // Preparation (the recursive hand-over chown) runs
+        // between the Build deadline check and the first
+        // step and produces no step report; its time still
+        // belongs to the Build stage duration, on the
+        // success path and on the preparation-failure path
+        // alike, or a long chown is invisible in the stage
+        // metrics.
+        let fixture = make_fixture();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        executor.prepare_sleep = Duration::from_millis(40);
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        let build = verdict
+            .stages()
+            .iter()
+            .find(|stage| stage.stage().known() == Some(Stage::Build))
+            .unwrap();
+        assert!(
+            build.duration_ms() >= 40,
+            "preparation time missing from the Build stage: {build:?}"
+        );
+
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::BuildProducesNothing);
+        executor.prepare_sleep = Duration::from_millis(40);
+        executor.prepare_fails = true;
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::BuildProducesNothing)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Build));
+        let build = verdict
+            .stages()
+            .iter()
+            .find(|stage| stage.stage().known() == Some(Stage::Build))
+            .unwrap();
+        assert!(
+            build.duration_ms() >= 40,
+            "failed preparation time missing from the Build stage: {build:?}"
+        );
     }
 
     #[test]

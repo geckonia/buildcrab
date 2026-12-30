@@ -2481,7 +2481,7 @@ config_tmp=""
 cleanup_temp_files() {
     rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp"
     if [ -n "$aux_conf" ]; then
-        rm -f "$aux_conf.qemu"
+        rm -f "$aux_conf.qemu" "$aux_conf.stripped"
     fi
 }
 trap cleanup_temp_files EXIT
@@ -2726,9 +2726,21 @@ if [ -n "$AUX_PROJECT" ]; then
         # config carries that the main config also
         # carries; concatenated through the path it would
         # duplicate, and the engine refuses a duplicate
-        # RegistryURL instead of dropping a URL.
-        budget_run_bounded 30 sed -i \
-            '/^RegistryURL:/d' "$aux_conf"
+        # RegistryURL instead of dropping a URL. The
+        # buildconfig parser reads directive names
+        # case-insensitively with leading whitespace
+        # trimmed, so every spelling of the singleton
+        # goes, not only the exact RegistryURL: form.
+        # shellcheck disable=SC2016 # awk program, not shell
+        budget_run_bounded 30 awk '
+            {
+                trimmed = $0
+                sub(/^[[:space:]]+/, "", trimmed)
+                if (index(tolower(trimmed), "registryurl:") != 1) {
+                    print $0
+                }
+            }' "$aux_conf" > "$aux_conf.stripped"
+        mv "$aux_conf.stripped" "$aux_conf"
         printf '%s\n' \
             'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
             >> "$aux_conf"

@@ -2525,6 +2525,28 @@ if [ -n "$AUX_PROJECT" ]; then
         # shape; identity under a conditional, inside
         # the section or around it, does not travel.
         aux_conf="$(mktemp)"
+        # The factory-i586 kernel auxiliary config is this
+        # reduction plus the stock export line appended
+        # below. RegistryURL is the one singleton the
+        # reduction carries that the main config also
+        # carries; concatenated through the repository
+        # path it would duplicate, and the engine refuses
+        # a duplicate RegistryURL instead of dropping a
+        # URL. The buildconfig parser reads directive
+        # names case-insensitively with leading whitespace
+        # trimmed, so every spelling of the singleton
+        # goes, not only the exact RegistryURL: form. The
+        # drop is a whole logical directive here in the
+        # reduction, where continuation bodies are already
+        # judged: a continued RegistryURL drops its body
+        # with it, and a body line spelling RegistryURL:
+        # under another directive is that directive's
+        # body, never a singleton to strip.
+        strip_registryurl=0
+        if [ "$FIXTURE_BACKEND" = rpm ] \
+            && [ "$FIXTURE_VARIANT" = factory-i586 ]; then
+            strip_registryurl=1
+        fi
         # Output is byte-bounded inside awk: the config is
         # a maintained text file far under the cap, and an
         # unbounded reduction would fill the temp file (and
@@ -2533,7 +2555,8 @@ if [ -n "$AUX_PROJECT" ]; then
         # awk refuses by name and the EXIT trap removes
         # the partial file; truncation is never uploaded.
         # shellcheck disable=SC2016 # awk field, no shell expansion
-        budget_run_bounded 30 awk '
+        budget_run_bounded 30 awk \
+            -v strip_registryurl="$strip_registryurl" '
             function continues(line,   trimmed) {
                 # The fixture model reading: trailing
                 # whitespace after the backslash still
@@ -2551,6 +2574,12 @@ if [ -n "$AUX_PROJECT" ]; then
                     exit 1
                 }
                 print line
+            }
+            function is_registryurl(line,   trimmed) {
+                trimmed = line
+                sub(/^[[:space:]]+/, "", trimmed)
+                return index(tolower(trimmed), \
+                    "registryurl:") == 1
             }
             function collect(line) {
                 bytes += length(line) + 1
@@ -2571,12 +2600,19 @@ if [ -n "$AUX_PROJECT" ]; then
             # its body verbatim. Blank and # lines do not
             # continue.
             body {
-                if (inmacro && collecting)
+                if (dropping) {
+                    # Body of a dropped logical directive:
+                    # it goes with its head, whatever it
+                    # spells.
+                } else if (inmacro && collecting)
                     collect($0)
                 else if (!inmacro && depth == 0)
                     emit($0)
                 body = (continues($0))
-                if (!body) collecting = 0
+                if (!body) {
+                    collecting = 0
+                    dropping = 0
+                }
                 next
             }
             /^[[:space:]]*Macros:/ {
@@ -2631,6 +2667,12 @@ if [ -n "$AUX_PROJECT" ]; then
             depth > 0 {
                 body = (continues($0) && \
                     $0 !~ /^[[:space:]]*(#|$)/)
+                next
+            }
+            strip_registryurl && is_registryurl($0) {
+                body = (continues($0) && \
+                    $0 !~ /^[[:space:]]*(#|$)/)
+                dropping = body
                 next
             }
             {
@@ -2718,29 +2760,12 @@ if [ -n "$AUX_PROJECT" ]; then
         # The kernel auxiliary config is the reduced
         # Tumbleweed config above (choice resolution and
         # closure that build the stub kernel in the
-        # auxiliary) plus the stock export line: a built
-        # x86_64 binary crosses to the i586 export target
-        # the repository names, download-on-demand
-        # binaries do not cross, and nothing else crosses.
-        # RegistryURL is the one singleton the reduced
-        # config carries that the main config also
-        # carries; concatenated through the path it would
-        # duplicate, and the engine refuses a duplicate
-        # RegistryURL instead of dropping a URL. The
-        # buildconfig parser reads directive names
-        # case-insensitively with leading whitespace
-        # trimmed, so every spelling of the singleton
-        # goes, not only the exact RegistryURL: form.
-        # shellcheck disable=SC2016 # awk program, not shell
-        budget_run_bounded 30 awk '
-            {
-                trimmed = $0
-                sub(/^[[:space:]]+/, "", trimmed)
-                if (index(tolower(trimmed), "registryurl:") != 1) {
-                    print $0
-                }
-            }' "$aux_conf" > "$aux_conf.stripped"
-        mv "$aux_conf.stripped" "$aux_conf"
+        # auxiliary, RegistryURL singleton already dropped
+        # as a logical directive in the reduction) plus
+        # the stock export line: a built x86_64 binary
+        # crosses to the i586 export target the repository
+        # names, download-on-demand binaries do not cross,
+        # and nothing else crosses.
         printf '%s\n' \
             'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
             >> "$aux_conf"

@@ -19,6 +19,7 @@ models, caught before any upload.
 
 import datetime
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -382,12 +383,32 @@ def _rpmspec_packages(text):
     on stderr and the second identity parsed, so stderr
     is evidence, not noise. A missing rpmspec fails
     closed; the harness installs rpm before judging."""
+    # Identity judgement is host-independent: a corpus
+    # spec naming BuildArch: x86_64 (the flatpak runtime
+    # pair) must parse on an aarch64/arm64 validator host
+    # exactly as on x86_64, or stubbed provision success
+    # depends on the machine running the suite. The
+    # rcfile grants the host build arch compatibility
+    # with every modelled arch and nothing else; the
+    # grant is one line from the host arch, never a cycle
+    # among modelled arches (rpmspec does not terminate
+    # on cyclic compat). Arch legality for a leg is
+    # judged by the fixture identity and host guards,
+    # not by this parse.
+    host_arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(
+        platform.machine(), platform.machine())
     handle, path = tempfile.mkstemp(suffix=".spec")
+    rc_handle, rc_path = tempfile.mkstemp(suffix=".rpmrc")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as spec:
             spec.write(text)
+        with os.fdopen(rc_handle, "w", encoding="utf-8") as rc:
+            rc.write(
+                f"buildarch_compat: {host_arch}: "
+                f"{' '.join(sorted(MODELLED_ARCHES))}\n")
         result = subprocess.run(
-            ["rpmspec", "-q", "--queryformat",
+            ["rpmspec", "-q", "--rcfile", rc_path,
+             "--queryformat",
              "%{NAME}\x1f%{VERSION}\x1f%{RELEASE}\x1f"
              "%{EPOCH}\x1f%{SUMMARY}\n", path],
             capture_output=True, text=True, timeout=10,
@@ -395,10 +416,11 @@ def _rpmspec_packages(text):
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"rpmspec cannot parse spec: {error}"
     finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        for temp_path in (path, rc_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
     diagnostic = result.stderr.strip()
     if result.returncode or (
             diagnostic and not all(

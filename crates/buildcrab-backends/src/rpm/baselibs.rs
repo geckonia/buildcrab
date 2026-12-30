@@ -850,13 +850,11 @@ while [ $# -gt 0 ]; do
   # stock mkbaselibs (no -32bit-debugsource is produced);
   # a surviving debuginfo rpm is, and that transformation
   # is not modelled.
-  for variant in debuginfo; do
-    for sibling in "$srcdir/$name-$variant-$version-$release".*.rpm; do
-      if [ -e "$sibling" ]; then
-        printf '%s\n' "baselibs: $name-$variant package survives beside $name; baselibs debuginfo transformation is not modelled; refusing" >&2
-        exit 1
-      fi
-    done
+  for sibling in "$srcdir/$name-debuginfo-$version-$release".*.rpm; do
+    if [ -e "$sibling" ]; then
+      printf '%s\n' "baselibs: $name-debuginfo package survives beside $name; baselibs debuginfo transformation is not modelled; refusing" >&2
+      exit 1
+    fi
   done
   # Placeholder substitution with a separator delimiter no
   # modelled line carries, so a boolean dependency or a

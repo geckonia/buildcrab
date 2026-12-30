@@ -10991,5 +10991,57 @@ assert compare_mod.binary_name_ok(
     "buildcrab-hello", "productcompose")
 
 
+# The stock product cpeid provides shape: URL-quoted
+# percent sequences on a dependency tag are literal
+# text the fixture model judges clean (rpmspec leaves
+# them unexpanded, warning only); a non-hex percent, a
+# quoted sequence outside a dependency tag, and a real
+# macro construct in the value all still refuse.
+_fm_spec = importlib.util.spec_from_file_location(
+    "fixture_model", HERE / "fixture_model.py")
+_fixture_model = importlib.util.module_from_spec(_fm_spec)
+_fm_spec.loader.exec_module(_fixture_model)
+for _name in ("buildcrab-content", "buildcrab-extra-content"):
+    _text = (HERE / "corpus" / "productcompose" / "content"
+             / f"{_name}.spec").read_text()
+    assert _fixture_model.spec_problems(_text, _name) == [], _name
+    assert _fixture_model.spec_problems(
+        _text.replace("cpe%3A", "cpe%3", 1), _name), _name
+    assert _fixture_model.spec_problems(
+        _text.replace("Summary:", "Summary: 100%3A", 1),
+        _name), _name
+    assert _fixture_model.spec_problems(
+        _text.replace("cpe%3A", "cpe%{evil}", 1), _name), _name
+
+# A productcompose buildinfo carries its linked content
+# package as a src bdep beside the binary one; that arch
+# spelling is modelled on bdeps only, and an unmodelled
+# bdep arch still refuses the document.
+_obs_spec = importlib.util.spec_from_file_location(
+    "obs_model", HERE / "obs_model.py")
+_obs_model = importlib.util.module_from_spec(_obs_spec)
+_obs_spec.loader.exec_module(_obs_model)
+_bi = (
+    b"<buildinfo project=\"buildcrab:stage2-productcompose\""
+    b" repository=\"standard\""
+    b" package=\"buildcrab-hello\">"
+    b"<arch>aarch64</arch>"
+    b"<bdep name=\"buildcrab-content\" noinstall=\"1\""
+    b" arch=\"aarch64\" binary=\"buildcrab-content.rpm\"/>"
+    b"<bdep name=\"buildcrab-content\" noinstall=\"1\""
+    b" arch=\"src\" binary=\"buildcrab-content.src.rpm\"/>"
+    b"</buildinfo>")
+_expect = dict(
+    project="buildcrab:stage2-productcompose",
+    repository="standard", arch="aarch64",
+    package="buildcrab-hello", backend="productcompose")
+_root, _problem = _obs_model.parse_xml_document(_bi)
+assert _problem is None, _problem
+assert _obs_model.buildinfo_modelled(_root, _expect) is True
+_root, _problem = _obs_model.parse_xml_document(
+    _bi.replace(b'arch="src"', b'arch="banana"'))
+assert _problem is None, _problem
+assert _obs_model.buildinfo_modelled(_root, _expect) is False
+
 print("dualrun compare tests passed")
 sys.exit(0)

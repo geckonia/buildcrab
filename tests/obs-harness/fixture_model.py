@@ -179,6 +179,9 @@ _SPEC_LITERAL_TAG_RE = re.compile(
     r"exclusiveos|buildarchitectures|buildarch)"
     r"[ \t]*:(.*)$",
     re.IGNORECASE)
+# A URL-quoted percent sequence in a dependency tag
+# value (the stock product cpeid/label provides shape).
+_SPEC_URL_QUOTED_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _SPEC_DEPENDENCY_TAG_RE = re.compile(
     r"[ \t]*(?:buildrequires|buildconflicts|"
     r"orderwithrequires|requires(?:\([^)]*\))?|"
@@ -276,6 +279,17 @@ def _spec_preparse_problems(text):
     real construct and still refuses.
     """
     unescaped = text.replace("%%", "\x00")
+    # URL-quoted percent sequences (%3A, %2F, %2D) in a
+    # dependency tag value are literal text, not macro
+    # constructs: stock release specs spell the product
+    # cpeid/label provides that way, and rpmspec leaves
+    # the sequence unexpanded. Mask them on dependency
+    # tag lines only; a %XX anywhere else still refuses,
+    # and a non-hex % construct on the tag still does.
+    unescaped = "\n".join(
+        _SPEC_URL_QUOTED_RE.sub("\x00", line)
+        if _SPEC_DEPENDENCY_TAG_RE.match(line) else line
+        for line in unescaped.split("\n"))
     flavor_defines = 0
     flavor_names = 0
     section = None
@@ -343,10 +357,28 @@ def _spec_preparse_problems(text):
     return []
 
 
+def _url_quoted_warning(line):
+    """rpmspec's possible-unexpanded-macro warning for a
+    dependency tag whose percent sequences are all
+    URL-quoted (%XX): the stock release-spec product
+    cpeid/label shape, left unexpanded by rpmspec. Any
+    other diagnostic, or a percent that is not a quoted
+    sequence, is not this warning."""
+    prefix = "warning: "
+    marker = ": Possible unexpanded macro in: "
+    if not line.startswith(prefix) or marker not in line:
+        return False
+    tag_line = line.split(marker, 1)[1]
+    if not _SPEC_DEPENDENCY_TAG_RE.match(tag_line):
+        return False
+    return "%" not in _SPEC_URL_QUOTED_RE.sub("", tag_line)
+
+
 def _rpmspec_packages(text):
     """Parsed (name, version, release, epoch, summary)
     rows, or a problem string. Any rpmspec diagnostic
-    refuses: duplicate Name entries exit 0 with an error
+    refuses, bar the URL-quoted dependency warning
+    above: duplicate Name entries exit 0 with an error
     on stderr and the second identity parsed, so stderr
     is evidence, not noise. A missing rpmspec fails
     closed; the harness installs rpm before judging."""
@@ -368,7 +400,10 @@ def _rpmspec_packages(text):
         except OSError:
             pass
     diagnostic = result.stderr.strip()
-    if result.returncode or diagnostic:
+    if result.returncode or (
+            diagnostic and not all(
+                _url_quoted_warning(line)
+                for line in diagnostic.splitlines())):
         first = diagnostic.splitlines()[:1]
         return f"rpmspec refuses spec: {first!r}"
     rows = [tuple(line.split("\x1f"))

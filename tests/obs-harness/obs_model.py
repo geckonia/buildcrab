@@ -34,10 +34,11 @@ from fixture_model import MODELLED_ARCHES
 ARCHES = MODELLED_ARCHES
 # Bdep arch spellings are a wider domain than the OBS host
 # arch: a deb bdep carries amd64/all, an arch bdep
-# x86_64/any, an apk bdep x86_64/noarch. They widen only
-# the bdep arch attribute,
-# never ARCHES itself.
-BDEP_ARCHES = ARCHES | {"amd64", "arm64", "all", "any"}
+# x86_64/any, an apk bdep x86_64/noarch, and a
+# productcompose buildinfo carries its linked content
+# package once as a src bdep beside the binary one. They
+# widen only the bdep arch attribute, never ARCHES itself.
+BDEP_ARCHES = ARCHES | {"amd64", "arm64", "all", "any", "src"}
 # Package status codes (status code in a result list): the
 # scheduler packstatus values, with a scheduled package
 # mapped through its job status to dispatching, building,

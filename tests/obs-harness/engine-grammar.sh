@@ -88,7 +88,7 @@ engine_grammar_parse() {
             clean|no-init|noinit|statistics|norootforbuild|changelog|\
             debuginfo|debug|baselibs|baselibs-internal|checks|\
             no-checks|nochecks|sccache|ccache-create-archive|\
-            copy-sources-asis|linksources|no-timestamps)
+            copy-sources-asis|linksources|no-timestamps|signdummy)
                 [ "$has_inline" -eq 1 ] && EG_BAD=1
                 EG_BUILD_FLAG=1
                 continue

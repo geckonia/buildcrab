@@ -1985,6 +1985,7 @@ mod tests {
 
     /// Run a typed operation against a test root, with
     /// stub tools on `PATH` through the step env.
+    #[cfg(unix)]
     fn run_op(
         operation: &ImageOperation,
         root: &std::path::Path,
@@ -1997,6 +1998,7 @@ mod tests {
         buildcrab_core::image_operation::run_image_operation(operation, root, &env)
     }
 
+    #[cfg(unix)]
     fn posix(path: &str) -> buildcrab_core::runner::PosixPath {
         buildcrab_core::runner::PosixPath::new(path).unwrap()
     }

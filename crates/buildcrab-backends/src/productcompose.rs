@@ -2437,6 +2437,7 @@ packagesets:
         format!("{:?}", step.image_operation)
     }
 
+    #[cfg(unix)]
     fn run_op(operation: &ImageOperation, root: &std::path::Path) -> Result<String, String> {
         buildcrab_core::image_operation::run_image_operation(
             operation,
@@ -2445,6 +2446,7 @@ packagesets:
         )
     }
 
+    #[cfg(unix)]
     fn posix(path: &str) -> buildcrab_core::runner::PosixPath {
         buildcrab_core::runner::PosixPath::new(path).unwrap()
     }

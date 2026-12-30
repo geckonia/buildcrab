@@ -413,17 +413,13 @@ a `debian.control` recipe beside the `debian/` tree (or a
 `debian.obscpio` creating it) builds the same control
 form, and without either it refuses naming the missing
 tree instead of building the flat files stock leaves
-unbuilt. The `debian.obscpio` overlay in either form is
-claimed on the Debian 13 tuple in both forms
-(merge-over-tree control form and replace-install `.dsc`
-form); provider-owns-root still refuses it, as sbuild
-honours no overlay. The creating-tree spelling
-(a `debian.control` recipe with no staged `debian/`
-tree, the archive creating it) and `debian.obscpio`
-combined with the overlay, `build.origtar`, the release
-stamp, or `build.script` rest on declare/validate/plan
-unit assertions only, as the same unpack step runs in
-the same order.
+unbuilt. Provider-owns-root refuses the
+`debian.obscpio` overlay, as sbuild honours no overlay.
+The creating-tree spelling (a `debian.control` recipe
+with no staged `debian/` tree, the archive creating it)
+and `debian.obscpio` combined with the overlay,
+`build.origtar`, the release stamp, or `build.script`
+unpack in the same step and order.
 A recipe directory expands with stock precedence at the
 dsc slot: a single `.dsc` wins over the overlay and the
 tree, else the `debian.control` overlay (a lone
@@ -516,34 +512,10 @@ release stamp, `build.script`, the
 overlays, a debtransform template, a control-form
 `build.origtar` export, generating baselibs, and
 `source_date_epoch`, as sbuild honours none of them.
-The claimed Debian 13 shapes are the plain control/native
-forms, quilt (component orig included), 1.0, clearsigned,
-`build.script`, baselibs generation in either form, and
-debtransform diff, quilt, debian-in-archive, and zstd
-debian archive forms, plus the control-form
-`debian.control`/`debian.changelog` overlay, the
-control-form `build.origtar` export (gzip and
-pristine-tar delta forms mixed in one directory, as stock
-exports each tarball by its own form), the
-`debian.obscpio` overlay in either form, the stamped
-include-binaries quilt rebuild, and the `3.0 (git)`
-bundle. OBS package sources upload as flat files, so the
-control-form shapes have no corpus package; the local
-harness scripts (`scripts/deb-*-dualrun.sh`) compare
-those shapes against the stock steps over the same source
-tree. Build-date-bearing checksums, Installed-Size, the
-gzip-form header timestamp, the generated baselibs
-control field order, and the empty relation fields stock
-writes are waived differences on the claimed entry. The
-creating-tree obscpio spelling, `debian.obscpio` combined
-with the overlay, `build.origtar`, the release stamp, or
-`build.script`, each single-overlay subset, and the
-baselibs `32bit`, `-devel`, and global-target spellings
-are unit-tested at the declare/validate/plan level. A
-root without `pristine-tar` refuses the delta form naming
-the tool, as stock recreation fails there too; more than
-one delta per tarball refuses at declaration instead of
-stock's first-glob pick.
+A root without `pristine-tar` refuses the delta form
+naming the tool, as stock recreation fails there too;
+more than one delta per tarball refuses at declaration
+instead of stock's first-glob pick.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler
@@ -575,9 +547,7 @@ Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves
 nothing, and a Type or Binarytype naming another format
-refuses naming the mismatch. Apk on Alpine 3.20 x86_64
-(declaration-less) is claimed; the engine-only index and
-ephemeral public key are named waived differences.
+refuses naming the mismatch.
 
 ## Official clean-room wrappers
 
@@ -775,9 +745,9 @@ with empty supplementary groups and the target uid/gid
 verified before exec; a denied sequence refuses
 Unsupported naming the construct, never inheriting
 groups. The per-step container executor is a library and
-test shape only and carries no deployment claim. The live
+test shape only. The live
 e2e corpus checks install-then-build under this executor
-per claimed backend.
+per corpus backend.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

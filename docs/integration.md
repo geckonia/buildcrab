@@ -1,10 +1,8 @@
 # Integration: geectl, buildcrab, and OBS
 
-Status: logical core and caller surface adapters implemented.
 Typed contract types, verdict and info output, and the engine
-orchestrator exist in `buildcrab-core`; the standalone binary
-carries both caller surfaces below. Recorded fixtures are not
-implemented. Scope is in
+orchestrator live in `buildcrab-core`; the standalone binary
+carries both caller surfaces below. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema
 detail belongs to the contract types and their tests, not here.

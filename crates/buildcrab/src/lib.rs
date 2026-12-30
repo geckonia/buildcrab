@@ -248,12 +248,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     run_cli_os(&args)
 }
 
-/// The claimed entries, one row per backend:
-/// `(backend, [(distro, release, arches)])`. This table is
-/// the single test-side registry every surface test reads;
-/// claiming an entry adds its row here and the README
-/// status line, never a new branch in a surface test. A
-/// backend absent from the table claims nothing.
+/// Test-side registry of the engine-info entries, one row
+/// per backend: `(backend, [(distro, release, arches)])`.
+/// Surface tests read this table instead of branching per
+/// backend. A backend absent from the table reports no
+/// entries.
 #[cfg(test)]
 pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
 #[cfg(test)]
@@ -331,9 +330,6 @@ mod tests {
                 .map(|(distro, release, arches)| (*distro, *release, arches.to_vec()))
                 .collect();
             assert_eq!(actual, expected, "{}", backend.id());
-            // Reproducibility axis: every entry reads
-            // unclaimed; the pin and the README line move
-            // together.
             for entry in backend.claimed() {
                 assert_eq!(
                     entry.reproducibility(),

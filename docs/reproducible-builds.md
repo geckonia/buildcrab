@@ -9,9 +9,8 @@ backends consume it as a profile (below). Every claimed
 entry carries the axis explicitly: engine info reports
 `reproducibility: not-claimed` or `claimed` beside the
 parity tuple and its waived differences, and omission
-on the wire reads as `not-claimed`. No tuple carries a
-reproducibility claim. Where
-stock suse-build output is not reproducible, buildcrab
+on the wire reads as `not-claimed`. Where stock
+suse-build output is not reproducible, buildcrab
 diverges deliberately to the reproducible behaviour and
 names the difference in `waived_differences`; matching
 stock non-reproducibility is not a parity goal.
@@ -165,8 +164,7 @@ waivers only under the same declaration in dual mode:
 `BUILDHOST` must be `reproducible`, `BUILDTIME` the
 declared epoch, binary payload mtimes no later than
 epoch+1, all exact across arms. Without the declaration
-the waivers stay, and no tuple is
-reproducibility-claimed.
+the waivers stay.
 
 ## Backend profiles
 
@@ -289,9 +287,7 @@ stay executor-owned.
   the modelled shape; anything else refuses naming it
   and rewrites neither file. Provider-owns-root mode
   refuses a declared epoch, since sbuild derives its own
-  and would drop it. The claimed-entry waivers naming
-  the wall-clock `Build-Date` and tarball modes stay;
-  no waiver shrinks on this wiring alone.
+  and would drop it.
 - arch: the canonical environment travels on every makepkg
   step (prepare, build, allsource), so makepkg unifies
   source and package file times and `.PKGINFO` builddate
@@ -546,13 +542,4 @@ stay executor-owned.
   judged epoch, declared or flag-only alike; an
   explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
   alone there, as on the build steps, and arms no pin.
-  No
-  claim covers the kiwi-internal shapes.
-
-The corpus repro gate (perturbed-environment rerun on the
-smoke and full tiers) and comparator waiver shrink under
-matched profiles are wired as described above; the rpm
-buildhost/buildtime and payload-mtime waivers stay without
-the declaration. Module-stream builds, containerinfo,
-and the preinstallimage corpus carry no reproducibility
-claim.
+  The kiwi-internal shapes are outside the bound.

@@ -59,7 +59,7 @@ Per case, in order:
 2. The container root's supplementary groups are dropped
    through the buildcrab identity helper
    (`setgroups([])`, `setgid`, `setuid`, verified), then
-   the engine runs the claimed tuple for the backend:
+   the engine runs the corpus case for the backend:
    detection by recipe, root install steps against the
    prepared root, build steps chrooted into it at the step
    identity.
@@ -73,7 +73,7 @@ Per case, in order:
 4. Where the format has a metadata query tool, the primary
    artifact's own metadata (name, version, arch) is read
    back inside the container. The primary artifact's owner
-   is the build user in every claimed plan shape.
+   is the build user in every corpus plan shape.
 5. A broken recipe per backend fails closed:
    install succeeds, the build stage fails with the failure
    marker in the log, artifacts are skipped, and the
@@ -84,14 +84,14 @@ preinstall-root shape; the staged dependency payload is
 not image-preinstalled and reaches the root only through
 the plan's install steps, and the recipe build requires
 it. The corpus checks the deployment executor's
-install-then-build plan per claimed backend.
+install-then-build plan per corpus backend.
 
 ## Images
 
 One derived image per backend, built from
 `crates/buildcrab/tests/e2e-corpus/<backend>/Containerfile`
 and cached as `localhost/buildcrab-e2e-<backend>:latest`.
-The base is the claimed distro; the image adds the official
+The base is the case distro; the image adds the official
 builder and the tools the prep script packages the staged
 dependency with.
 
@@ -99,17 +99,16 @@ dependency with.
 
 Small real packages: one payload file, real recipe format,
 official builder, real artifact metadata, one staged
-dependency payload per case. Every case builds for a
-claimed entry; a unit test pins the case tuples to the
-claimed entries and requires a case per claimed backend.
+dependency payload per case. A unit test pins the case
+tuples to the engine-info registry.
 
-| Backend | Claimed tuple | Image base | Good case | Broken case |
-|---|---|---|---|---|
-| rpm | `openSUSE:Factory` x86_64 | openSUSE Tumbleweed + `rpm-build`, `rpmlint` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
-| deb | `debian` 13 x86_64 | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot`, `pristine-tar`, `git` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, the `debian.control` overlay, the `build.origtar` export, `.dsc`+tarball, stamped `.dsc`, stamped include-binaries quilt, and 3.0 (git) bundle fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
-| arch | `archlinux` x86_64 | Arch Linux + `base-devel` | `.pkg.tar.zst`, plus the release-stamped pkgrel, metadata via `.PKGINFO` | `build()` exits 3 |
-| apk | `alpine` 3.20 x86_64, declaration-less | Alpine 3.20 + `alpine-sdk` | `.apk` + `APKINDEX.tar.gz` + ephemeral public key, metadata via `.PKGINFO` | `build()` exits 3 |
-| flatpak | `org.freedesktop.Platform` 24.08 x86_64, rpm closure | Ubuntu 24.04 + `flatpak-builder`, `rpm`, `python3`, Freedesktop 24.08 runtime/SDK | `.flatpak` bundle under `OTHER/` | module build exits 3 |
+| Backend | Image base | Good case | Broken case |
+|---|---|---|---|
+| rpm | openSUSE Tumbleweed + `rpm-build`, `rpmlint` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
+| deb | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot`, `pristine-tar`, `git` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, the `debian.control` overlay, the `build.origtar` export, `.dsc`+tarball, stamped `.dsc`, stamped include-binaries quilt, and 3.0 (git) bundle fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
+| arch | Arch Linux + `base-devel` | `.pkg.tar.zst`, plus the release-stamped pkgrel, metadata via `.PKGINFO` | `build()` exits 3 |
+| apk (declaration-less) | Alpine 3.20 + `alpine-sdk` | `.apk` + `APKINDEX.tar.gz` + ephemeral public key, metadata via `.PKGINFO` | `build()` exits 3 |
+| flatpak (rpm closure) | Ubuntu 24.04 + `flatpak-builder`, `rpm`, `python3`, Freedesktop 24.08 runtime/SDK | `.flatpak` bundle under `OTHER/` | module build exits 3 |
 
 Identity by backend: install steps run as root; rpm, deb,
 arch, and apk builds run as the build user (uid/gid 399,
@@ -138,14 +137,14 @@ refuses Unsupported naming the construct, never inheriting
 groups. The corpus drives that executor from the static
 test binary embedding the engine, with the buildcrab
 binary as the identity-drop helper;
-`engine_setgroups_drop_and_denial` proves both drop paths
+`engine_setgroups_drop_and_denial` covers both drop paths
 against the real binary. Identity switching is Linux-only:
 other Unix platforms run exact-identity steps only and
 refuse a differing identity Unsupported, and non-Unix
 platforms refuse every step Unsupported.
 
 The per-step container executor is a library and test
-shape only and carries no deployment claim.
+shape only.
 `container_isolation_proof` runs adversarial recipe code in
 that shape and asserts outcomes: loopback-only network,
 host filesystem/processes/shared memory unreachable (the
@@ -156,7 +155,7 @@ refused, read-only image rootfs, pids and memory limits
 enforced, and the prepared root writable on an
 SELinux-enforcing host through the runner's shared relabel
 with no harness `chcon`. `container_nested_userns_proof`
-proves flatpak bubblewrap's declared nested-userns step
+asserts flatpak bubblewrap's declared nested-userns step
 shape in that executor, and the undeclared refusal on an
 SELinux-enforcing host.
 

@@ -5447,9 +5447,17 @@ APK_OTHER_PUBLIC_KEY = (
 
 
 def _apk_sign(data):
-    """abuild-sign's RSA/SHA-1 signature over `data`."""
+    """abuild-sign's RSA/SHA-1 signature over `data`.
+
+    The DigestInfo literal is deliberately not shared
+    with the comparator: the OCTET STRING header declares
+    the 20-byte SHA-1 digest (0x14), and the OpenSSL
+    vector below pins the comparator independently, so
+    this fixture signing through a shared constant could
+    mask a wrong length on both sides.
+    """
     digest_info = bytes.fromhex(
-        "3021300906052b0e03021a05000410") \
+        "3021300906052b0e03021a05000414") \
         + hashlib.sha1(data).digest()
     size = (_APK_TEST_MODULUS.bit_length() + 7) // 8
     encoded = b"\x00\x01" \
@@ -5460,6 +5468,54 @@ def _apk_sign(data):
         _APK_TEST_PRIVATE,
         _APK_TEST_MODULUS,
     ).to_bytes(size, "big")
+
+
+# Interoperability pin: this signature was generated
+# independently with `openssl dgst -sha1 -sign` over the
+# data below, under a throwaway key whose public half is
+# carried here. Neither _apk_sign nor the comparator
+# produced it, so a DigestInfo length error shared by
+# fixture and comparator fails here instead of passing
+# both sides. The fixture cases then pin _apk_sign
+# against the comparator this vector pins to OpenSSL.
+_OPENSSL_INTEROP_PUBLIC_KEY = (
+    b"-----BEGIN PUBLIC KEY-----\n"
+    b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwkJR9DA0x/HlzSthFnGk\n"
+    b"dECBjBozsuaFT0JgxTe6jabmnLv+G7tAE+4OQSG4jEAblGnp1TOrFj2/fDRf/gaX\n"
+    b"VCcoXwF0+c6os56NflcmBWQkvk23DYE338qz4XqpHv/KdCFnTr/aemq3zVBt8w94\n"
+    b"nkPZPIWKGg61sxE58xFFjOwK2HYS1SIZPcAHND+tqgUgtwK2Jg3WnG5on+DPyEI+\n"
+    b"pA5jswYx1hSqa1BukJWa0fZnXVJ+2xS83lgEiCvRxPTpzLaPnEqA0Fvl/9uUf+kd\n"
+    b"eW/zlzK0KGmFJkVimtJG01VspmJUpvLs8wlkEbvsKnxsfXAt5bqlIAyiVuvULAtx\n"
+    b"WQIDAQAB\n"
+    b"-----END PUBLIC KEY-----\n"
+)
+_OPENSSL_INTEROP_DATA = b"buildcrab apk openssl interop\n"
+_OPENSSL_INTEROP_SIGNATURE = bytes.fromhex(
+    "668e38c2a17bfbd4c2e863ad5a5d21d43c43b414755dbe90"
+    "9146ff998d7f7cb7e8dedc911ac5a98e38787b4c3bdd80ba"
+    "caf96349362c79cce1df53a1e4c9f13e1df8fe228d558a52"
+    "b40728553aad954fbb05d61aabd04f539f3cc54c2b5b782c"
+    "3a4ff2f088b2b8ae95831c694ba6345e25980088ad6a8337"
+    "0399ee584ca20b594678d9b2b400ffce830a0d51e963a761"
+    "c46319c5a60ee453b7573008b33c0fabfa0c8f5aa33d779f"
+    "468f65f8566a73511c5c3c9739e4ca7bcaf2312168d2d4a0"
+    "5a43792d2cc8b47edbfcd7d0e76d7e1c9c17320f12043008"
+    "15e3082fed948bc17c800651bb5b5c2df939e581aa9d953e"
+    "2ab7166cea67ec7b73638c34e6b9ca6b"
+)
+_openssl_interop_key = compare_mod.rsa_public_key(
+    _OPENSSL_INTEROP_PUBLIC_KEY)
+assert _openssl_interop_key is not None
+assert compare_mod.rsa_sha1_signature_ok(
+    _openssl_interop_key,
+    _OPENSSL_INTEROP_SIGNATURE,
+    _OPENSSL_INTEROP_DATA,
+), "OpenSSL RSA/SHA-1 signature must verify"
+assert not compare_mod.rsa_sha1_signature_ok(
+    _openssl_interop_key,
+    _OPENSSL_INTEROP_SIGNATURE,
+    _OPENSSL_INTEROP_DATA + b"tampered",
+), "OpenSSL signature must not verify over other data"
 
 
 def _apk_data_segment():

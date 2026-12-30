@@ -226,7 +226,6 @@ import base64
 import bz2
 import datetime
 import errno
-import gzip
 import io
 import hashlib
 import json
@@ -1275,9 +1274,14 @@ def rsa_public_key(content):
 
 
 # DigestInfo prefix for a SHA-1 digest, as openssl dgst
-# -sha1 -sign (abuild-sign's RSA type) encodes it.
+# -sha1 -sign (abuild-sign's RSA type) encodes it: the
+# trailing OCTET STRING header declares the 20-byte
+# digest (0x14). One shared constant for every RSA/SHA-1
+# verification; the test fixture carries its own literal
+# and an OpenSSL-generated signature pins this one, so a
+# wrong length here cannot be masked by the fixture.
 _SHA1_DIGEST_INFO = bytes.fromhex(
-    "3021300906052b0e03021a05000410")
+    "3021300906052b0e03021a05000414")
 
 
 def rsa_sha1_signature_ok(key, signature, data):

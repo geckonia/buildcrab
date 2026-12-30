@@ -12,7 +12,6 @@
 //! covered by the executor unit tests with a fake helper.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// Build user identity the helper drops to.
@@ -28,33 +27,30 @@ fn current_uid() -> u32 {
         .unwrap()
 }
 
-/// Per-test directory holding the helper report file.
+/// Per-test directory holding the helper report file: a
+/// `tempfile` directory (random suffix, removed on drop), so
+/// no pre-planted symlink at a predictable path is followed.
 struct ProbeDir {
-    path: PathBuf,
+    _temp: tempfile::TempDir,
     report: PathBuf,
 }
 
 impl ProbeDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "buildcrab-executor-helper-{name}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        let report = path.join("report");
+        let temp = tempfile::Builder::new()
+            .prefix(&format!("buildcrab-executor-helper-{name}-"))
+            .tempdir()
+            .unwrap();
+        let report = temp.path().join("report");
         fs::write(&report, "").unwrap();
-        ProbeDir { path, report }
+        ProbeDir {
+            _temp: temp,
+            report,
+        }
     }
 
     fn report_text(&self) -> String {
         fs::read_to_string(&self.report).unwrap()
-    }
-}
-
-impl Drop for ProbeDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 

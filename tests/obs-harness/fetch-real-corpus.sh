@@ -202,9 +202,27 @@ PYEOF
         # absolute or parent-escaping entries, then extract
         # the verified-relative set.
         rpm2cpio "$work/dl/$srpm" > "$work/src.cpio"
-        if cpio -it --quiet < "$work/src.cpio" \
-            | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+        # Capture the listing to a file before judging it:
+        # grep -q on a pipe can exit on an early match and
+        # SIGPIPE cpio, and under pipefail that non-zero
+        # pipeline would read as "no escaping entry" and let
+        # the extraction below run on the escaping set.
+        cpio -it --quiet < "$work/src.cpio" > "$work/src.listing"
+        if grep -Eq '(^/|(^|/)\.\.(/|$))' "$work/src.listing"; then
             echo "fetch-real-corpus: $srpm carries an absolute or escaping path; refusing" >&2
+            exit 1
+        fi
+        # A symlink or hardlink entry can point extraction
+        # outside the work tree even with a relative name:
+        # refuse both entry kinds. The verbose listing
+        # carries the mode string; a leading l is a symlink
+        # and a link count above 1 on a regular file is a
+        # hardlink.
+        cpio -itv --quiet < "$work/src.cpio" > "$work/src.verbose"
+        if grep -Eq '^l' "$work/src.verbose" \
+            || awk '$1 ~ /^-/ && $2 > 1 { found = 1 } END { exit !found }' \
+                "$work/src.verbose"; then
+            echo "fetch-real-corpus: $srpm carries a symlink or hardlink entry; refusing" >&2
             exit 1
         fi
         (cd "$work/src" && cpio -idm --quiet < "$work/src.cpio")

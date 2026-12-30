@@ -221,8 +221,9 @@ impl Claimed {
     /// entry the contract builders refuse. One validation path
     /// per entry: refusal is exactly this entry's
     /// info-conversion failure. Set-level failures (duplicates,
-    /// foreign format, undeclared mode) are validated over the
-    /// whole claimed set before matching.
+    /// foreign format, undeclared mode) refuse info output
+    /// over the whole claimed set; claimed entries are a
+    /// parity record and never gate execution.
     pub fn refusal(&self) -> Option<String> {
         self.build_contract_entry().err()
     }
@@ -965,7 +966,7 @@ pub fn validate_backend_init(
     // hook cannot widen what the snapshot claimed, and the
     // plan re-checks the same values for engine callers.
     selected.backend.validate_init(request)?;
-    snapshot.info()?;
+    snapshot.validate_declarations()?;
     Ok(mode)
 }
 
@@ -1004,17 +1005,35 @@ pub(crate) fn backend_snapshot<B: RecipeBackend + ?Sized>(backend: &B) -> Backen
 }
 
 impl BackendSnapshot {
-    /// Validated info form: the whole claimed set converts and
-    /// validates, or info refuses.
-    pub(crate) fn info(&self) -> Result<BackendInfo, BackendError> {
-        crate::contract::validate_identifier("id", self.id)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    /// Validate the declarations execution relies on: id,
+    /// capabilities, and execution modes. The claimed set is
+    /// deliberately not judged here: it is a parity record,
+    /// and a malformed, duplicate, or foreign entry must not
+    /// refuse a build. Only info output validates it.
+    pub(crate) fn validate_declarations(&self) -> Result<BackendInfo, BackendError> {
         if self.modes.is_empty() {
             return Err(BackendError::Unsupported(format!(
                 "backend {:?} declares no execution modes",
                 self.id
             )));
         }
+        BackendInfo::new(self.id)
+            .and_then(|info| {
+                info.with_capabilities(
+                    self.capabilities
+                        .iter()
+                        .map(|capability| (*capability).to_owned())
+                        .collect(),
+                )
+            })
+            .and_then(|info| info.with_execution_modes(self.modes.to_vec()))
+            .map_err(|error| BackendError::Unsupported(error.to_string()))
+    }
+
+    /// Validated info form: the whole claimed set converts and
+    /// validates, or info refuses.
+    pub(crate) fn info(&self) -> Result<BackendInfo, BackendError> {
+        let info = self.validate_declarations()?;
         for entry in self.claimed {
             if entry.format != self.id {
                 return Err(BackendError::Unsupported(
@@ -1027,17 +1046,7 @@ impl BackendSnapshot {
             .iter()
             .map(Claimed::contract_entry)
             .collect::<Result<Vec<_>, _>>()?;
-        BackendInfo::new(self.id)
-            .and_then(|info| {
-                info.with_capabilities(
-                    self.capabilities
-                        .iter()
-                        .map(|capability| (*capability).to_owned())
-                        .collect(),
-                )
-            })
-            .and_then(|info| info.with_execution_modes(self.modes.to_vec()))
-            .and_then(|info| info.with_claimed(claimed))
+        info.with_claimed(claimed)
             .map_err(|error| BackendError::Unsupported(error.to_string()))
     }
 }

@@ -39,6 +39,7 @@ jobs:
             crates/buildcrab/Cargo.toml
             crates/buildcrab-backends/Cargo.toml
             crates/buildcrab-core/Cargo.toml
+            crates/buildcrab-scheduler/Cargo.toml
 
   build:
     needs: check-version

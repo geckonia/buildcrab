@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::paths::{
-    contained_ancestors, exclusive_temp_dir, exclusive_temp_file, sanitised_bare_join,
-    sanitised_join,
+    contained_ancestors, contained_dir, contained_path, exclusive_temp_dir, exclusive_temp_file,
+    sanitised_bare_join, sanitised_join, set_dir_mode, set_file_mode_no_follow,
 };
 
 use sha2::{Digest, Sha256};
@@ -224,6 +224,31 @@ impl Context<'_> {
         Ok(joined)
     }
 
+    /// Resolve a root-relative directory the operation
+    /// traverses: a final-component directory symlink
+    /// resolving outside the root refuses, exactly as a
+    /// symlinked ancestor does.
+    fn resolve_dir(&self, path: &PosixPath) -> Result<PathBuf, String> {
+        let joined = self.root.join(path.relative());
+        contained_dir(self.root, &joined).map_err(|error| error.to_string())?;
+        Ok(joined)
+    }
+
+    /// Resolve a root-relative file the operation
+    /// reads or pins: a final symlink resolving
+    /// outside the root refuses instead of following it.
+    fn resolve_file(&self, path: &PosixPath) -> Result<PathBuf, String> {
+        let joined = self.root.join(path.relative());
+        contained_path(self.root, &joined).map_err(|error| error.to_string())?;
+        Ok(joined)
+    }
+
+    /// Judge a derived path against the root, final
+    /// component included.
+    fn contained(&self, path: &Path) -> Result<(), String> {
+        contained_path(self.root, path).map_err(|error| error.to_string())
+    }
+
     fn line(&mut self, line: String) {
         self.log.push_str(&line);
         self.log.push('\n');
@@ -283,7 +308,7 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
             epoch,
             oci,
         } => {
-            let archive = ctx.resolve(archive)?;
+            let archive = ctx.resolve_file(archive)?;
             if *oci {
                 // A wrapper shape that cannot retar pins
                 // as found, recorded, instead of failing
@@ -334,16 +359,26 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Set `mode` without following a final symlink: a
+/// plain directory chmods through its no-follow
+/// handle, a plain file through the no-follow file
+/// helper, and a symlink (or special shape) refuses
+/// instead of chmodding its target outside the tree.
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .map_err(|error| io_error("cannot set mode on", path, &error))?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| io_error("cannot set mode on", path, &error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "cannot set mode on {}: symlink left as found",
+            path.display()
+        ));
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    Ok(())
+    if metadata.is_dir() {
+        set_dir_mode(path, mode)
+    } else {
+        set_file_mode_no_follow(path, mode)
+    }
+    .map_err(|error| io_error("cannot set mode on", path, &error))
 }
 
 fn set_mtime(path: &Path, epoch: u64) -> Result<(), String> {
@@ -802,7 +837,7 @@ fn kiwi_repos_prep(
     sources: &PosixPath,
     repositories: &[String],
 ) -> Result<(), String> {
-    let sources_dir = ctx.resolve(sources)?;
+    let sources_dir = ctx.resolve_dir(sources)?;
     let repos_link = ctx.root.join("repos");
     if repos_link.exists() && !is_symlink(&repos_link) {
         return Err("kiwi repos prep: /repos exists and is not a symlink".into());
@@ -815,9 +850,38 @@ fn kiwi_repos_prep(
     }
     for repository in repositories {
         let repos_dir = sources_dir.join("repos");
+        // A final-component symlink at sources/repos
+        // resolving outside the root refuses before any
+        // join below it traverses the link.
+        ctx.contained(&repos_dir)
+            .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
         let dir = sanitised_join(&repos_dir, repository)
             .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
-        if !dir.is_dir() {
+        // The host directory createrepo writes into,
+        // judged contained: a plain staged directory,
+        // the colon-name directory behind the link this
+        // op creates, or the in-root target of a link
+        // an earlier run created. A directory symlink
+        // resolving outside the root never reaches the
+        // tool.
+        let mut host_dir: Option<PathBuf> = None;
+        if is_symlink(&dir) {
+            if let Ok(target) = std::fs::read_link(&dir) {
+                let candidate = if target.is_absolute() {
+                    ctx.root.join(target.strip_prefix("/").unwrap_or(&target))
+                } else {
+                    dir.clone()
+                };
+                if candidate.is_dir() && ctx.contained(&candidate).is_ok() {
+                    host_dir = Some(candidate);
+                }
+            }
+        } else if dir.is_dir() {
+            ctx.contained(&dir)
+                .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
+            host_dir = Some(dir.clone());
+        }
+        if host_dir.is_none() {
             // The scheduler spells a colon project as a
             // trailing colon component; the staged tree
             // may carry the colon name itself.
@@ -825,7 +889,11 @@ fn kiwi_repos_prep(
             let alt_dir = sanitised_join(&repos_dir, &alt)
                 .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
             if alt_dir.is_dir() {
+                ctx.contained(&alt_dir)
+                    .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
                 if let Some(parent) = dir.parent() {
+                    ctx.contained(parent)
+                        .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
                     std::fs::create_dir_all(parent)
                         .map_err(|error| io_error("cannot create", parent, &error))?;
                 }
@@ -839,12 +907,13 @@ fn kiwi_repos_prep(
                     std::os::unix::fs::symlink(format!("{}/repos/{alt}", sources.as_str()), &dir)
                         .map_err(|error| io_error("cannot link", &dir, &error))?;
                 }
+                host_dir = Some(alt_dir);
             }
         }
-        if !dir.is_dir() {
+        let Some(host_dir) = host_dir else {
             return Err(format!("kiwi repository {repository} is not staged"));
-        }
-        let dir_arg = dir.to_string_lossy().into_owned();
+        };
+        let dir_arg = host_dir.to_string_lossy().into_owned();
         let simple = run_tool(
             ctx,
             "createrepo",
@@ -877,8 +946,16 @@ fn kiwi_repos_prep(
 /// whole, and the staging tree is preserved and named
 /// on failure instead of deleted as the only copy.
 fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Result<(), String> {
-    let target_dir = ctx.resolve(target)?;
-    let parent = target_dir.parent().unwrap_or(Path::new("."));
+    let target_dir = ctx.resolve_dir(target)?;
+    // Beside the target, contained: a target at the
+    // root itself stages inside the root, never in
+    // the root's parent on the host.
+    let parent = if target_dir == ctx.root {
+        ctx.root
+    } else {
+        target_dir.parent().unwrap_or(Path::new("."))
+    };
+    ctx.contained(parent)?;
     let bundle_dir = exclusive_temp_dir(parent, "kiwi-bundle")
         .map_err(|error| io_error("cannot create bundle staging in", parent, &error))?;
     let result = (|| -> Result<(), String> {
@@ -1114,10 +1191,10 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
                 Some(output) => ctx.resolve(output)?,
                 None => return Err("package list job carries no output".into()),
             };
-            jobs.push((ctx.resolve(archive)?, transport.clone(), output));
+            jobs.push((ctx.resolve_file(archive)?, transport.clone(), output));
         }
         PackageSource::KiwiSummaries { dir } => {
-            let dir = ctx.resolve(dir)?;
+            let dir = ctx.resolve_dir(dir)?;
             for name in entries(&dir)? {
                 let Some(stem) = name.strip_suffix(".packages") else {
                     continue;
@@ -1131,7 +1208,8 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
                 ] {
                     let candidate = sanitised_bare_join(&dir, &format!("{stem}{suffix}"))
                         .map_err(|error| error.to_string())?;
-                    if candidate.is_file()
+                    if ctx.contained(&candidate).is_ok()
+                        && candidate.is_file()
                         && std::fs::metadata(&candidate)
                             .map(|meta| meta.len())
                             .unwrap_or(0)
@@ -1494,6 +1572,13 @@ fn sbom_for_container_archives(
 ) -> Result<bool, String> {
     let archives = container_archives(dir)?;
     for archive in &archives {
+        ctx.contained(archive)?;
+        if is_symlink(archive) || !archive.is_file() {
+            return Err(format!(
+                "container archive {} is not a regular file; refusing",
+                archive.display()
+            ));
+        }
         let name = archive
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1534,7 +1619,7 @@ fn sbom_generate(
                 archive_flag,
                 outputs,
             } => {
-                let archive = ctx.resolve(archive)?;
+                let archive = ctx.resolve_file(archive)?;
                 if !archive.is_file()
                     || std::fs::metadata(&archive)
                         .map(|meta| meta.len())
@@ -1558,7 +1643,7 @@ fn sbom_generate(
                 Ok(())
             }
             SbomTarget::ContainerDir { dir } => {
-                let dir = ctx.resolve(dir)?;
+                let dir = ctx.resolve_dir(dir)?;
                 if sbom_for_container_archives(ctx, &dir, spec, &mut made)? {
                     Ok(())
                 } else {
@@ -1569,8 +1654,8 @@ fn sbom_generate(
                 }
             }
             SbomTarget::ImageRoot { image_root, target } => {
-                let image_root = ctx.resolve(image_root)?;
-                let target = ctx.resolve(target)?;
+                let image_root = ctx.resolve_dir(image_root)?;
+                let target = ctx.resolve_dir(target)?;
                 let mut stem: Option<String> = None;
                 for name in entries(&target)? {
                     if let Some(found) = name.strip_suffix(".packages") {
@@ -1631,7 +1716,7 @@ fn kiwi_container_postprocess(
     containerinfo: &serde_json::Value,
     sbom: Option<&SbomSpec>,
 ) -> Result<(), String> {
-    let dir = ctx.resolve(dir)?;
+    let dir = ctx.resolve_dir(dir)?;
     if !dir.is_dir() {
         return Err(format!("target directory {} is missing", dir.display()));
     }
@@ -1642,6 +1727,13 @@ fn kiwi_container_postprocess(
                 continue;
             }
             let xz = sanitised_bare_join(&dir, &name).map_err(|error| error.to_string())?;
+            ctx.contained(&xz)?;
+            if is_symlink(&xz) || !xz.is_file() {
+                return Err(format!(
+                    "container archive {} is not a regular file; refusing",
+                    xz.display()
+                ));
+            }
             let tar_name = name.strip_suffix(".xz").unwrap_or(&name);
             let tar = sanitised_bare_join(&dir, tar_name).map_err(|error| error.to_string())?;
             if tar.exists() || is_symlink(&tar) {
@@ -1705,6 +1797,13 @@ fn kiwi_container_postprocess(
             ));
         }
         for archive in &archives {
+            ctx.contained(archive)?;
+            if is_symlink(archive) || !archive.is_file() {
+                return Err(format!(
+                    "container archive {} is not a regular file; refusing",
+                    archive.display()
+                ));
+            }
             if std::fs::metadata(archive)
                 .map(|meta| meta.len())
                 .unwrap_or(0)
@@ -1868,7 +1967,7 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
 }
 
 fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
-    let dir = ctx.resolve(dir)?;
+    let dir = ctx.resolve_dir(dir)?;
     if !dir.is_dir() {
         return Err(format!("target directory {} is missing", dir.display()));
     }
@@ -1880,6 +1979,21 @@ fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Resul
         ));
     }
     for archive in &archives {
+        // A symlinked archive name pins as found,
+        // recorded: retar and the sidecar never read
+        // or write through it out of the directory.
+        if is_symlink(archive) || ctx.contained(archive).is_err() {
+            ctx.line(
+                serde_json::json!({
+                    "record": "archive-pin",
+                    "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "retar": "skipped-as-found",
+                    "detail": "archive is a symlink or resolves outside the root",
+                })
+                .to_string(),
+            );
+            continue;
+        }
         if let Err(error) = retar_pinned(archive, epoch) {
             ctx.line(
                 serde_json::json!({
@@ -1986,7 +2100,7 @@ fn output_pin(
     tree: bool,
 ) -> Result<(), String> {
     for (index, dir) in dirs.iter().enumerate() {
-        let dir = ctx.resolve(dir)?;
+        let dir = ctx.resolve_dir(dir)?;
         if !dir.is_dir() {
             if index == 0 {
                 return Err(format!("output directory {} is missing", dir.display()));
@@ -2083,7 +2197,7 @@ fn milestone_stamps(
     milestone: &str,
     epoch: Option<u64>,
 ) -> Result<(), String> {
-    let dir = ctx.resolve(dir)?;
+    let dir = ctx.resolve_dir(dir)?;
     for name in entries(&dir)? {
         let path = dir.join(&name);
         let stem = if let Some(stem) = name.strip_suffix(".iso") {
@@ -2565,5 +2679,75 @@ mod tests {
         .err()
         .expect("overflow is an error");
         assert!(error.contains("capture bound"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_component_directory_symlink_escapes_refuse() {
+        let root = temp_root("image-final-link");
+        let outside = temp_root("image-final-outside");
+        std::fs::write(outside.join("image.iso"), b"iso").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("OTHER")).unwrap();
+        let env = BTreeMap::new();
+        // Milestone, pin, bundle, and kiwi archive pin
+        // all traverse the named directory: a final
+        // link out refuses before any write.
+        for operation in [
+            ImageOperation::Milestone {
+                dir: posix("/OTHER"),
+                milestone: "Beta1".into(),
+                epoch: None,
+            },
+            ImageOperation::OutputPin {
+                dirs: vec![posix("/OTHER")],
+                epoch: 1_767_225_600,
+                tree: true,
+            },
+            ImageOperation::KiwiArchivePin {
+                dir: posix("/OTHER"),
+                epoch: 1_767_225_600,
+            },
+            ImageOperation::KiwiBundle {
+                target: posix("/OTHER"),
+                bundle_id: "image".into(),
+            },
+        ] {
+            let error = run_image_operation(&operation, &root, &env).unwrap_err();
+            assert!(error.contains("resolves outside"), "{operation:?}: {error}");
+        }
+        assert!(!outside.join("image.milestone").exists());
+        // Kiwi repos: sources/repos is the final link out.
+        std::fs::create_dir_all(root.join("SOURCES")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("SOURCES/repos")).unwrap();
+        let error = run_image_operation(
+            &ImageOperation::KiwiReposPrep {
+                sources: posix("/SOURCES"),
+                repositories: vec!["repo".into()],
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_pin_set_mode_never_follows_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("pin-nofollow");
+        let outside = root.join("outside.tar");
+        std::fs::write(&outside, b"tar").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.join("link.tar");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(pin_file(&link, 1_767_225_600).is_err());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

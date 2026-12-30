@@ -1194,7 +1194,7 @@ def rsa_public_key(content):
     try:
         der = base64.b64decode(
             "".join(lines[1:-1]), validate=True)
-    except Exception:
+    except ValueError:
         return None
     if base64.b64encode(der).decode("ascii") != \
             "".join(lines[1:-1]):
@@ -1291,7 +1291,7 @@ def _apk_signature_member(segment):
         tar = tar_model.open_tar(
             "apk signature", segment + b"\0" * 1024)
         members = tar_model.tar_members(tar, "apk signature")
-    except Exception:
+    except tar_model.TarError:
         return None
     if len(members) != 1:
         return None
@@ -1325,7 +1325,7 @@ def apk_index_members(content):
     try:
         tar = tar_model.open_tar("APKINDEX.tar.gz", segments[1][1])
         members = tar_model.tar_members(tar, "APKINDEX.tar.gz")
-    except Exception:
+    except tar_model.TarError:
         return None
     if [name for name, _info, _content in members] != \
             ["DESCRIPTION", "APKINDEX"] \

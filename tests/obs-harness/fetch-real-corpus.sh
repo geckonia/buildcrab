@@ -188,10 +188,22 @@ PYEOF
             url="$REAL_CORPUS_BASE_URL/$file"
         fi
         echo "fetch-real-corpus: downloading $file ..."
-        # Pinned, digest-verified downloads go direct:
-        # a proxy from the environment must not aim
-        # the fetch at another host.
-        curl --noproxy '*' -fLsS --max-time 600 "$url" \
+        # Only a local fixture base goes direct: a proxy
+        # from the environment must not aim a loopback or
+        # file fetch at another host. The pinned upstream
+        # download and a public mirror keep the proxy the
+        # network requires (HTTPS_PROXY).
+        proxy_args=()
+        case "${REAL_CORPUS_BASE_URL:-}" in
+            file://*|http://localhost|http://localhost[:/]*|\
+            https://localhost|https://localhost[:/]*|\
+            http://127.*|https://127.*|\
+            'http://[::1]'*|'https://[::1]'*)
+                proxy_args=(--noproxy '*')
+                ;;
+        esac
+        curl ${proxy_args[@]+"${proxy_args[@]}"} \
+            -fLsS --max-time 600 "$url" \
             -o "$work/dl/$file"
         if ! printf '%s  %s\n' "$sha256" "$work/dl/$file" \
             | sha256sum -c --quiet -; then

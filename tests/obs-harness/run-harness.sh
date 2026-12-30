@@ -171,7 +171,7 @@ FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 # loopback judgement: a port value carrying
 # userinfo or path syntax refuses instead of
 # naming another host.
-BASE_URL="$(require_loopback_base_url run-harness \
+BASE_URL="$(require_loopback_base_url "run-harness (FRONTEND_PORT)" \
     "http://127.0.0.1:$FRONTEND_PORT")" || exit 1
 FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
 if ! ARCH="$(validate_fixture_identity "$BACKEND" "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")"; then

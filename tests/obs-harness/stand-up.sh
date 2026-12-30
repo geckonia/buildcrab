@@ -128,7 +128,7 @@ budget_init "$tier_budget" || exit 1
 # loopback judgement: a port value carrying
 # userinfo or path syntax refuses instead of
 # naming another host.
-BASE_URL="$(require_loopback_base_url stand-up \
+BASE_URL="$(require_loopback_base_url "stand-up (FRONTEND_PORT)" \
     "http://127.0.0.1:$FRONTEND_PORT")" || exit 1
 BACKEND_CONTAINER="$COMPOSE_PROJECT_NAME-backend-1"
 WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"

@@ -46,7 +46,10 @@ pub struct MetricSnapshot {
 /// all clones record into the same aggregates.
 #[derive(Debug, Default)]
 pub struct Metrics {
-    counters: Mutex<BTreeMap<String, Counter>>,
+    /// Storage key to (original name, aggregate). The key is
+    /// the normalized name, suffixed when a distinct original
+    /// normalizes alike, so distinct names never merge.
+    counters: Mutex<BTreeMap<String, (String, Counter)>>,
 }
 
 impl Metrics {
@@ -54,7 +57,7 @@ impl Metrics {
         Arc::new(Self::default())
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Counter>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, (String, Counter)>> {
         // Recording must never fail a build: recover a poisoned lock
         // instead of propagating the panic that poisoned it.
         self.counters
@@ -70,9 +73,27 @@ impl Metrics {
     /// Record one timed observation, e.g. a stage duration measured
     /// elsewhere (worker-reported timestamps).
     pub fn record(&self, name: &str, duration: Duration) {
-        self.lock()
-            .entry(normalize_name(name))
-            .or_default()
+        let mut counters = self.lock();
+        let normalized = normalize_name(name);
+        // A distinct original spelling that normalizes to an
+        // occupied key takes the next `~n` suffix (a shape
+        // normalization itself never produces) instead of
+        // merging into that aggregate.
+        let mut key = normalized.clone();
+        let mut suffix = 1usize;
+        loop {
+            match counters.get(&key) {
+                Some((original, _)) if original != name => {
+                    suffix += 1;
+                    key = format!("{normalized}~{suffix}");
+                }
+                _ => break,
+            }
+        }
+        counters
+            .entry(key)
+            .or_insert_with(|| (name.to_owned(), Counter::default()))
+            .1
             .record(duration);
     }
 
@@ -90,7 +111,7 @@ impl Metrics {
     pub fn snapshot(&self) -> Vec<MetricSnapshot> {
         self.lock()
             .iter()
-            .map(|(name, counter)| MetricSnapshot {
+            .map(|(name, (_, counter))| MetricSnapshot {
                 name: name.clone(),
                 counter: *counter,
             })
@@ -98,16 +119,22 @@ impl Metrics {
     }
 
     /// Machine-readable verdict lines, one per aggregate:
-    /// `metric <name> count=<n> total_ms=<ms> max_ms=<ms>`.
+    /// `metric <name> count=<n> total_ms=<ms> max_ms=<ms>
+    /// total_us=<us> max_us=<us>`. The microsecond fields
+    /// keep a sub-millisecond stage distinct from a pure
+    /// event counter; the millisecond fields stay for
+    /// scrapers already reading them.
     pub fn render(&self) -> String {
         let mut out = String::new();
         for snapshot in self.snapshot() {
             out.push_str(&format!(
-                "metric {} count={} total_ms={} max_ms={}\n",
+                "metric {} count={} total_ms={} max_ms={} total_us={} max_us={}\n",
                 snapshot.name,
                 snapshot.counter.count,
                 snapshot.counter.total.as_millis(),
                 snapshot.counter.max.as_millis(),
+                snapshot.counter.total.as_micros(),
+                snapshot.counter.max.as_micros(),
             ));
         }
         out
@@ -116,7 +143,9 @@ impl Metrics {
 
 /// Metric names are dotted ASCII (`builds.rpm.ok`); anything else
 /// becomes `_`, empty segments drop, and an empty result is `_`,
-/// so a name can never split a verdict line.
+/// so a name can never split a verdict line. Distinct names
+/// that normalize alike stay distinct aggregates: see
+/// [`Metrics::record`].
 fn normalize_name(name: &str) -> String {
     let mapped: String = name
         .chars()
@@ -197,10 +226,12 @@ mod tests {
         let metrics = Metrics::new();
         metrics.record("stage.build", Duration::from_millis(5));
         metrics.increment("builds.deb.ok");
+        metrics.record("stage.fast", Duration::from_micros(250));
         assert_eq!(
             metrics.render(),
-            "metric builds.deb.ok count=1 total_ms=0 max_ms=0\n\
-             metric stage.build count=1 total_ms=5 max_ms=5\n"
+            "metric builds.deb.ok count=1 total_ms=0 max_ms=0 total_us=0 max_us=0\n\
+             metric stage.build count=1 total_ms=5 max_ms=5 total_us=5000 max_us=5000\n\
+             metric stage.fast count=1 total_ms=0 max_ms=0 total_us=250 max_us=250\n"
         );
         assert_eq!(Metrics::new().render(), "");
     }
@@ -214,12 +245,29 @@ mod tests {
         drop(metrics.timer("builds.demo\tok"));
         metrics.increment("");
         metrics.increment("..builds..demo_ok.");
+        // Distinct spellings that normalize alike keep
+        // separate aggregates; the same spelling reuses its
+        // own aggregate, suffixed or not.
+        metrics.increment("builds.demo ok");
         let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.len(), 6);
         assert_eq!(snapshot[0].name, "_");
-        assert_eq!(snapshot[1].name, "builds.demo_ok");
-        assert_eq!(snapshot[1].counter.count, 5);
-        assert_eq!(metrics.render().lines().count(), 2);
+        assert_eq!(snapshot[0].counter.count, 1);
+        let demo: Vec<(&str, u64)> = snapshot[1..]
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.counter.count))
+            .collect();
+        assert_eq!(
+            demo,
+            [
+                ("builds.demo_ok", 1),
+                ("builds.demo_ok~2", 2),
+                ("builds.demo_ok~3", 1),
+                ("builds.demo_ok~4", 1),
+                ("builds.demo_ok~5", 1),
+            ]
+        );
+        assert_eq!(metrics.render().lines().count(), 6);
     }
 
     #[test]

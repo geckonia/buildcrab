@@ -473,6 +473,14 @@ ensure_bs_dodup || exit 1
 # or its repository never resolves or dispatches.
 ensure_bs_sched "$ARCH" || exit 1
 
+# A previous arm whose engine refused every build marks
+# the worker bad for its packages for 24h in the
+# dispatcher; the recreated worker is a new arm, so drop
+# the badhost entries or every job waits on a compliant
+# worker that never comes.
+budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" \
+    touch /srv/obs/run/bs_dispatch.dropbadhosts || exit 1
+
 echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
 export FIXTURE_BACKEND
 export FIXTURE_VARIANT

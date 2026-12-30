@@ -584,10 +584,19 @@ package_files() {
     esac
 }
 
-# corpus_expected_result <package>: the stock baseline shape
-# every backend's corpus must reproduce.
+# corpus_expected_result <backend> <package>: the stock
+# baseline shape every backend's corpus must reproduce.
+# Productcompose product deps dispatch as noinstall and a
+# missing one aborts in the composer, so its
+# buildcrab-unresolvable shape is a dispatched failure,
+# never a scheduler-unresolvable result.
 corpus_expected_result() {
-    case "$1" in
+    if [ "$1" = productcompose ] \
+        && [ "$2" = buildcrab-unresolvable ]; then
+        echo failed
+        return
+    fi
+    case "$2" in
         buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-component|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-transform-zst|buildcrab-flavor:extra|buildcrab-genbuildreqs|buildcrab-modulemd|cowsay|haveged|jq|netbase|hostname|tree|converternow|tumbleweed-container|preinstallimage-base)
             echo succeeded
             ;;
@@ -750,11 +759,6 @@ validate_tier_variant() {
 unresolvable_dep() {
     case "$1" in
         flatpak) echo "org.buildcrab.NonexistentRuntime-v24.08" ;;
-        # Product deps dispatch as noinstall and the
-        # composer aborts on a missing packageset package,
-        # so the unresolvable shape is the iso base: its
-        # baseiso-<name> dependency is scheduler-solved.
-        productcompose) echo "baseiso-buildcrab-nonexistent-dependency" ;;
         *) echo "buildcrab-nonexistent-dependency" ;;
     esac
 }

@@ -1314,7 +1314,11 @@ fn write_engine_file(host_root: &Path, file: &FileSpec) -> Result<bool, PrepErro
             // Normalize the mode before reading, so an unreadable
             // or read-only engine file is readable and writable.
             set_mode(&path, file.mode)?;
-            let existing = std::fs::read(&path).map_err(|e| PrepError::io(&path, &e))?;
+            // Only equality with the engine contents matters,
+            // so the comparison read caps one byte past them:
+            // a planted multi-GB file is never materialised.
+            let existing = read_capped(&path, file.contents.len() as u64 + 1)
+                .map_err(|e| PrepError::io(&path, &e))?;
             if existing == file.contents.as_bytes() {
                 return Ok(false);
             }
@@ -1344,6 +1348,21 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<(), PrepError> {
     Ok(())
 }
 
+/// Read at most `bound` bytes of a regular file.
+fn read_capped(path: &Path, bound: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)?
+        .take(bound)
+        .read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+/// Account files (`etc/passwd`, `etc/group`, `etc/shadow`)
+/// are small; a reused root carrying one past this bound is
+/// not an account database this preparation judges.
+const MAX_ACCOUNT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Read an account file, normalizing its mode first so an
 /// unreadable file can be read. Returns the contents and the
 /// prior mode; a failed read restores that mode, and callers
@@ -1358,20 +1377,32 @@ fn read_account_file(
             check_existing_file(&path, &metadata)?;
             let original_mode = file_mode(&metadata);
             set_mode(&path, 0o644)?;
-            match std::fs::read_to_string(&path) {
+            // Capped read: one byte past the bound proves
+            // the file over it without materialising it.
+            let read = match read_capped(&path, MAX_ACCOUNT_FILE_BYTES + 1) {
+                Ok(bytes) if bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES => Err(PrepError::Io {
+                    path: path.clone(),
+                    kind: std::io::ErrorKind::InvalidData,
+                    message: format!(
+                        "account file {file} exceeds the {MAX_ACCOUNT_FILE_BYTES} \
+                             byte bound"
+                    ),
+                }),
+                Ok(bytes) => {
+                    String::from_utf8(bytes).map_err(|_| PrepError::MalformedAccountFile {
+                        file,
+                        line: "<non-UTF-8>".to_owned(),
+                    })
+                }
+                Err(error) => Err(PrepError::io(&path, &error)),
+            };
+            match read {
                 Ok(contents) => Ok((contents, original_mode)),
                 Err(error) => {
                     if let Some(mode) = original_mode {
                         let _ = set_mode(&path, mode);
                     }
-                    Err(if error.kind() == std::io::ErrorKind::InvalidData {
-                        PrepError::MalformedAccountFile {
-                            file,
-                            line: "<non-UTF-8>".to_owned(),
-                        }
-                    } else {
-                        PrepError::io(&path, &error)
-                    })
+                    Err(error)
                 }
             }
         }
@@ -9350,6 +9381,20 @@ mod tests {
                 if path == dir.path().join("etc/passwd")
                     && kind == std::io::ErrorKind::NotADirectory
         ));
+    }
+
+    #[test]
+    fn read_account_file_refuses_past_the_size_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/passwd"),
+            "x".repeat(16 * 1024 * 1024 + 1),
+        )
+        .unwrap();
+        let error = read_account_file(dir.path(), "etc/passwd").unwrap_err();
+        assert!(error.to_string().contains("etc/passwd"), "{error}");
+        assert!(error.to_string().contains("16777216"), "{error}");
     }
 
     #[cfg(unix)]

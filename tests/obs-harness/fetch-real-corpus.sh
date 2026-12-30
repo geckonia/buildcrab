@@ -197,8 +197,17 @@ PYEOF
     done <<<"$pins"
     if [ "$BACKEND" = rpm ]; then
         srpm="$(printf '%s\n' "$pins" | cut -d" " -f3)"
-        (cd "$work/src" && rpm2cpio "$work/dl/$srpm" \
-            | cpio -idm --quiet --no-absolute-filenames)
+        # Portable extraction: BSD cpio has no
+        # --no-absolute-filenames. List first and refuse
+        # absolute or parent-escaping entries, then extract
+        # the verified-relative set.
+        rpm2cpio "$work/dl/$srpm" > "$work/src.cpio"
+        if cpio -it --quiet < "$work/src.cpio" \
+            | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "fetch-real-corpus: $srpm carries an absolute or escaping path; refusing" >&2
+            exit 1
+        fi
+        (cd "$work/src" && cpio -idm --quiet < "$work/src.cpio")
         cp "$SCRIPT_DIR/corpus/real/$pkg.changes" "$work/src/"
     else
         cp "$work/dl"/* "$work/src/"

@@ -278,7 +278,8 @@ PYEOF
     # extra or missing file means the pin and the
     # manifest disagree, and provisioning either shape
     # would dual-run a corpus nobody declared.
-    extracted="$(cd "$work/src" && find . -mindepth 1 ! -type d -printf '%P\n' | sort)"
+    # Portable find spelling: BSD find has no -printf.
+    extracted="$(cd "$work/src" && find . -mindepth 1 ! -type d -print | sed 's|^\./||' | sort)"
     if [ "$BACKEND" = rpm ]; then
         declared="$(printf '%s\n' "${FILES[@]}" "$pkg.changes" | sort)"
     else

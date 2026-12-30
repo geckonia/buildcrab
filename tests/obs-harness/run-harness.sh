@@ -2286,7 +2286,11 @@ build_engine_binary() {
     # Build the engine from this tree and copy it into the
     # harness mount, where the worker sees it as
     # /harness/buildcrab. BUILDCRAB_BIN copies a prebuilt binary
-    # instead. The binary must run on this host (same arch as
+    # instead; it must carry the obs-harness feature the
+    # cargo build below enables (the payload-order
+    # perturbation and corpus auxiliary macro are harness
+    # seams the default binary refuses). The binary must
+    # run on this host (same arch as
     # the worker) and answer the info surface; its claimed
     # entries are recorded as dual-run evidence, not asserted,
     # so the claim decision reads them from the snapshot.
@@ -2306,7 +2310,8 @@ build_engine_binary() {
         command -v cargo >/dev/null \
             || fail "cargo not found; set BUILDCRAB_BIN to a prebuilt buildcrab"
         (cd "$repo_root" && budget_run_bounded "$BUDGET_MAX_SECONDS" \
-            cargo build --locked --release -p buildcrab --bin buildcrab) \
+            cargo build --locked --release -p buildcrab --bin buildcrab \
+                --features obs-harness) \
             || fail "cargo build of the buildcrab binary failed"
         target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
         case "$target_dir" in

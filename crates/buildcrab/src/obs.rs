@@ -29,7 +29,10 @@
 //! as, and when hidepid hides other users' processes.
 //!
 //! Root ownership: a root is engine-owned when it carries a
-//! valid engine marker, is absent, or is empty apart from a
+//! valid engine marker owned by the invoking identity (the
+//! `.build` directory and the marker itself, neither group-
+//! nor world-writable; marker content alone is public and
+//! proves nothing), is absent, or is empty apart from a
 //! previous `.build.log`. An unmarked root with other content
 //! (a stock-built worker root) is refused, except under
 //! `--clean`: the caller ordering the old root deleted before
@@ -74,8 +77,9 @@ use buildcrab_core::{named_symlink_metadata, physical_path};
 use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, PayloadDirOrder, RootExecutor};
 
 /// Marker file proving a root was created by this engine; `--wipe`
-/// refuses a root without it. The content is validated, not just
-/// the presence: a planted or truncated marker proves nothing.
+/// refuses a root without it. Content, owner, and mode are all
+/// validated (`marker_valid`): the content is public, so a
+/// planted marker proves nothing without engine ownership.
 const ENGINE_MARKER: &str = ".build/.buildcrab-engine";
 
 /// Known marker content written when the engine takes a root.
@@ -121,9 +125,11 @@ const SUPPORTED_ENV: &[&str] = &[
     "HOST",
     "BUILD_RPMS",
     "BUILD_DEBUG",
-    // Reproducibility perturbed-rerun dimension: the
-    // payload directory order inside the root (stock or
-    // reverse, judged in Env::payload_dir_order).
+    // Harness reproducibility dimension, modelled only
+    // under the obs-harness feature; read in every build
+    // so a reverse request refuses by name in the default
+    // build instead of perturbing or silently not
+    // perturbing (Env::payload_dir_order).
     "BUILDCRAB_PAYLOAD_DIR_ORDER",
     "BUILD_RPM_BUILD_STAGE",
     // Read only when a docker/kiwi container-timestamp
@@ -238,14 +244,16 @@ impl Env {
     }
 
     /// `BUILDCRAB_PAYLOAD_DIR_ORDER`: the payload
-    /// directory order perturbation for the
-    /// reproducibility perturbed rerun. Unset, empty, or
+    /// directory order perturbation for the harness
+    /// reproducibility perturbed rerun, modelled only
+    /// under the obs-harness feature. Unset, empty, or
     /// `stock` keeps the installed order; `reverse`
     /// recreates payload directory entries in reverse
-    /// readdir order before the first build step.
-    /// Anything else refuses naming the variable instead
-    /// of perturbing by accident or silently not
-    /// perturbing.
+    /// readdir order before the first build step and
+    /// refuses in the default build, which carries no
+    /// env-controlled root mutation. Anything else
+    /// refuses naming the variable instead of perturbing
+    /// by accident or silently not perturbing.
     fn payload_dir_order(&self) -> Result<PayloadDirOrder, String> {
         match self
             .vars
@@ -253,7 +261,13 @@ impl Env {
             .map(String::as_str)
         {
             None | Some("" | "stock") => Ok(PayloadDirOrder::Stock),
+            #[cfg(feature = "obs-harness")]
             Some("reverse") => Ok(PayloadDirOrder::Reverse),
+            #[cfg(not(feature = "obs-harness"))]
+            Some("reverse") => Err(
+                "BUILDCRAB_PAYLOAD_DIR_ORDER=reverse is not modelled in this build; refusing"
+                    .to_owned(),
+            ),
             Some(_) => {
                 Err("BUILDCRAB_PAYLOAD_DIR_ORDER must be stock or reverse; refusing".to_owned())
             }
@@ -2788,7 +2802,9 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
 /// so, `%nil` elsewhere); `%image_package_conflicts`
 /// feeds the build-packages:kiwi Substitute as a list
 /// of `!package` conflict tokens; `%_buildcrab_corpus`
-/// marks the corpus auxiliary config; the maintained
+/// marks the harness corpus auxiliary config and is
+/// judged only under the obs-harness feature (the
+/// default build refuses it as unmodelled); the maintained
 /// Tumbleweed config's toolchain preference macros
 /// (lua/php/ffmpeg/ruby/python/rust prefs and friends)
 /// are judged by name and plain token shape. All are solver data
@@ -2807,6 +2823,7 @@ fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
                 &["%nil", "%{nil}"]
             }
         }
+        #[cfg(feature = "obs-harness")]
         "_buildcrab_corpus" => &["1"],
         // Judged by token shape below, not exact value:
         // the maintained config's conflict list drifts
@@ -2860,7 +2877,10 @@ fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
         _ if head == name => tail,
         _ => return false,
     };
-    if name != "qemu_tools" && name != "_buildcrab_corpus" && name != "image_package_conflicts" {
+    let exact_value = name == "qemu_tools"
+        || name == "image_package_conflicts"
+        || (cfg!(feature = "obs-harness") && name == "_buildcrab_corpus");
+    if !exact_value {
         // Maintained toolchain preference: plain token
         // list (a macro reference like modern_python's
         // %{primary_python} included), or the empty
@@ -3604,13 +3624,60 @@ fn root_state(root: &Path) -> Result<RootState, String> {
     }
 }
 
+/// Whether `uid`/`mode` are an engine identity a lifecycle
+/// verb may trust: owned by the invoking identity and not
+/// group- or world-writable, so no other identity could
+/// have planted or swapped the entry.
+#[cfg(unix)]
+fn engine_owned_identity(uid: u32, mode: u32, euid: u32) -> bool {
+    uid == euid && mode & 0o022 == 0
+}
+
+/// `engine_owned_identity` over entry metadata. Platforms
+/// without uid/mode cannot judge ownership; the lifecycle
+/// verbs refuse there for want of process verification,
+/// and root adoption keeps the content check alone.
+fn engine_identity_ok(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        engine_owned_identity(
+            metadata.uid(),
+            metadata.mode(),
+            rustix::process::geteuid().as_raw(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
 /// Whether the root carries a valid engine marker: `.build` a
-/// real directory, the marker a real file with known content.
+/// real directory and the marker a real file with known
+/// content, both owned by the invoking identity and neither
+/// group- nor world-writable. The content is public
+/// (`buildcrab <version>`), so content alone would let any
+/// identity that can write a directory plant a marker and
+/// have `--wipe`/`--kill` treat it as engine-owned; the
+/// ownership check is what makes the marker a claim only
+/// this identity could have made. The engine keeps both
+/// entries under its own identity (never chowned to the
+/// build user) so a root it marked stays valid for the
+/// same invoker.
 fn marker_valid(root: &Path) -> bool {
     let build = root.join(".build");
-    let build_ok = fs::symlink_metadata(&build)
-        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+    let build_ok = fs::symlink_metadata(&build).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink() && engine_identity_ok(&metadata)
+    });
     if !build_ok {
+        return false;
+    }
+    let marker_ok = fs::symlink_metadata(root.join(ENGINE_MARKER)).is_ok_and(|metadata| {
+        metadata.is_file() && !metadata.file_type().is_symlink() && engine_identity_ok(&metadata)
+    });
+    if !marker_ok {
         return false;
     }
     // Descriptor-validated, no symlink traversal: the
@@ -6539,8 +6606,8 @@ fn adopt_unmarked_root(root: &Path, raw: &Path) -> Result<(), String> {
 /// valid), and clear previous result markers. The refresh
 /// makes the marker time this build's start, which is the
 /// window the lifecycle unverifiable check judges; it is
-/// best-effort, as a marker owned by the build user cannot
-/// always be rewritten by a non-root invoker.
+/// best-effort, as a marker the invoker cannot rewrite
+/// (a read-only root) must not fail the build it marks.
 fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     let root = &context.root;
     ensure_dir_no_symlink(root, Path::new(".build"))?;
@@ -7717,7 +7784,11 @@ fn write_layout(
     }
     ensure_dir_recorded(root, Path::new(TOPDIR), &mut chown)?;
     ensure_dir_recorded(root, Path::new("home/abuild"), &mut chown)?;
-    ensure_dir_recorded(root, Path::new(".build"), &mut chown)?;
+    // `.build` and the engine marker stay under the
+    // invoking identity, never chowned to the build user:
+    // marker validity is that ownership, and a build-user
+    // owned marker would be plantable by the build.
+    ensure_dir_no_symlink(root, Path::new(".build"))?;
     // The marker was planted or validated by prepare_root; the
     // engine may have cleaned the root since, so re-plant a
     // missing marker and refuse an invalid one.
@@ -7736,7 +7807,6 @@ fn write_layout(
         }
         Err(error) => return Err(format!("cannot stat {}: {error}", marker.display())),
     }
-    chown.push(marker);
     // .build.packages -> TOPDIR relative path, replaced each
     // build. A real directory there is never deleted.
     let link = root.join(".build.packages");
@@ -7812,27 +7882,17 @@ enum ArtifactStage {
     Suffix { from: &'static str },
     /// Stage artifacts of `kinds` flat by file name into
     /// `TOPDIR/<dest>`. Two artifacts landing on one
-    /// destination follow `collision`.
+    /// destination refuse: the manifest forbids a repeated
+    /// artifact path, so a repeated destination is always
+    /// a different source, and overwriting would silently
+    /// drop one artifact from the collection. An artifact
+    /// already at its destination verifies in place under
+    /// the shared copy discipline instead.
     Flat {
         label: &'static str,
         kinds: &'static [&'static str],
         dest: &'static str,
-        collision: FlatCollision,
     },
-}
-
-/// What a flat staging row does when two artifacts land on
-/// one destination, per the stock collection shape.
-#[derive(Clone, Copy)]
-enum FlatCollision {
-    /// A different source for one destination refuses
-    /// naming it.
-    RefuseDifferentSource,
-    /// An artifact already at its destination is verified
-    /// in place under the shared copy discipline and
-    /// recorded for chown; a different source for the same
-    /// destination copies over in manifest order.
-    VerifyAlreadyPlaced,
 }
 
 /// The staging rows, in dispatch order.
@@ -7844,7 +7904,6 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
         label: "deb",
         kinds: &["deb", "changes", "dsc", "source-tarball", "buildinfo"],
         dest: "DEBS",
-        collision: FlatCollision::RefuseDifferentSource,
     },
     // apk artifacts stage flat into APKS: stock moves
     // APKS/packages/*/*.apk up into APKS and discards the
@@ -7864,13 +7923,11 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
             "sbom-spdx3",
         ],
         dest: "KIWI",
-        collision: FlatCollision::RefuseDifferentSource,
     },
     ArtifactStage::Flat {
         label: "apk",
         kinds: &["apk", "apk-index", "apk-public-key"],
         dest: "APKS",
-        collision: FlatCollision::VerifyAlreadyPlaced,
     },
 ];
 
@@ -7883,13 +7940,8 @@ fn stage_artifacts(root: &Path, verdict: &Verdict, chown: &mut Vec<PathBuf>) -> 
             ArtifactStage::Suffix { from } => {
                 stage_suffix_artifacts(root, verdict, chown, from)?;
             }
-            ArtifactStage::Flat {
-                label,
-                kinds,
-                dest,
-                collision,
-            } => {
-                stage_flat_artifacts(root, verdict, chown, label, kinds, dest, *collision)?;
+            ArtifactStage::Flat { label, kinds, dest } => {
+                stage_flat_artifacts(root, verdict, chown, label, kinds, dest)?;
             }
         }
     }
@@ -7919,7 +7971,6 @@ fn stage_flat_artifacts(
     label: &str,
     kinds: &[&str],
     dest: &str,
-    collision: FlatCollision,
 ) -> Result<(), String> {
     let mut seen: Vec<PathBuf> = Vec::new();
     for artifact in verdict.manifest().artifacts() {
@@ -7930,28 +7981,20 @@ fn stage_flat_artifacts(
             continue;
         };
         let dest_rel = Path::new(TOPDIR).join(dest).join(name);
-        match collision {
-            FlatCollision::RefuseDifferentSource => {
-                // The manifest forbids a repeated artifact
-                // path, so a repeated destination is always
-                // a different source.
-                if seen.contains(&dest_rel) {
-                    return Err(format!(
-                        "{label} artifacts collide staging into {}",
-                        dest_rel.display()
-                    ));
-                }
-                seen.push(dest_rel.clone());
-            }
-            FlatCollision::VerifyAlreadyPlaced => {
-                // No seen-destination refusal: an artifact
-                // already at its destination is verified in
-                // place by `stage_artifact_copy` under the
-                // same discipline as a copied row, and a
-                // different source for the same name copies
-                // over in manifest order.
-            }
+        // The manifest forbids a repeated artifact path,
+        // so a repeated destination is always a different
+        // source; refuse instead of overwriting the first
+        // artifact out of the collection. An artifact
+        // already at its destination is verified in place
+        // by `stage_artifact_copy` under the same
+        // discipline as a copied row.
+        if seen.contains(&dest_rel) {
+            return Err(format!(
+                "{label} artifacts collide staging into {}",
+                dest_rel.display()
+            ));
         }
+        seen.push(dest_rel.clone());
         stage_artifact_copy(root, artifact, &dest_rel, chown)?;
     }
     Ok(())
@@ -7962,8 +8005,8 @@ fn stage_flat_artifacts(
 /// copied directory-relative and no-follow on both sides
 /// (see `copy_plain_file_relative`), because the build
 /// user owns both trees. An artifact already at its
-/// destination -- any row, either collision policy --
-/// verifies in place under the same discipline instead
+/// destination -- any row -- verifies in place under
+/// the same discipline instead
 /// (see `verify_plain_file_relative`): already-placed is
 /// never a skip past the existence, regular-file,
 /// size, and digest checks. A source that disappears
@@ -9358,6 +9401,41 @@ mod tests {
         assert_eq!(parsed.disk_bytes().unwrap(), Some(512 * 1024 * 1024));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn planted_marker_with_writable_mode_is_not_engine_owned() {
+        // Marker content is public: a planted marker (or a
+        // group/world-writable .build holding one) must not
+        // make the root engine-owned for --wipe/--kill or a
+        // build. Ownership is the invoker identity plus a
+        // mode nobody else can write through.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        assert!(marker_valid(&root));
+        let marker = root.join(ENGINE_MARKER);
+        for mode in [0o666, 0o620, 0o602] {
+            fs::set_permissions(&marker, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!marker_valid(&root), "marker mode {mode:o}");
+            assert_eq!(root_state(&root).unwrap(), RootState::Unmarked);
+        }
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(marker_valid(&root));
+        for mode in [0o777, 0o775, 0o757] {
+            fs::set_permissions(root.join(".build"), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!marker_valid(&root), ".build mode {mode:o}");
+        }
+        fs::set_permissions(root.join(".build"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(marker_valid(&root));
+        // Wrong owner refuses at the identity predicate
+        // (chowning to another uid needs privilege).
+        let euid = rustix::process::geteuid().as_raw();
+        assert!(engine_owned_identity(euid, 0o644, euid));
+        assert!(!engine_owned_identity(euid.wrapping_add(1), 0o644, euid));
+        assert!(!engine_owned_identity(0, 0o755, euid.wrapping_add(1)));
+        assert!(!engine_owned_identity(euid, 0o666, euid));
+    }
+
     #[test]
     fn env_validation_names_bad_values() {
         let mut env = env(Path::new("/tmp"));
@@ -9385,13 +9463,28 @@ mod tests {
         for (value, expected) in [
             ("", PayloadDirOrder::Stock),
             ("stock", PayloadDirOrder::Stock),
-            ("reverse", PayloadDirOrder::Reverse),
         ] {
             env.vars
                 .insert("BUILDCRAB_PAYLOAD_DIR_ORDER".to_owned(), value.to_owned());
             assert_eq!(env.payload_dir_order().unwrap(), expected, "{value}");
             assert!(env.validate().is_ok(), "{value}");
         }
+        env.vars.insert(
+            "BUILDCRAB_PAYLOAD_DIR_ORDER".to_owned(),
+            "reverse".to_owned(),
+        );
+        #[cfg(feature = "obs-harness")]
+        {
+            assert_eq!(env.payload_dir_order().unwrap(), PayloadDirOrder::Reverse);
+            assert!(env.validate().is_ok());
+        }
+        #[cfg(not(feature = "obs-harness"))]
+        assert!(
+            env.validate()
+                .unwrap_err()
+                .contains("BUILDCRAB_PAYLOAD_DIR_ORDER"),
+            "reverse must refuse in the default build"
+        );
         env.vars.insert(
             "BUILDCRAB_PAYLOAD_DIR_ORDER".to_owned(),
             "shuffled".to_owned(),
@@ -10948,7 +11041,7 @@ mod tests {
         // (see the refusal cases below) and, when its bytes
         // match the manifest, left in place with it and its
         // parent recorded for chown. A different source for
-        // the same name copies over in manifest order.
+        // the same name refuses like the other flat rows.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let placed = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
@@ -10963,14 +11056,11 @@ mod tests {
             chown.contains(&root.join(TOPDIR).join("APKS")),
             "APKS dir not recorded: {chown:?}"
         );
-        // Copy-over collision: last in manifest order wins.
-        // Distinct contents (each with its own manifest
-        // size/digest), so a skipped second copy or a
-        // first-wins collision leaves "artifact" behind
-        // and fails here. Manifest order is the reverse of
-        // lexical path order (b first, a second), so
-        // sorting by path before staging would also leave
-        // "artifact" behind and fail here.
+        // Different-source collision refuses naming the
+        // destination; the first staged bytes stay, the
+        // second source never overwrites them. Distinct
+        // contents (each with its own manifest
+        // size/digest) make an overwrite visible.
         write_artifact(&root, "usr/src/packages/OTHER/b/demo.apk");
         let second = root.join("usr/src/packages/OTHER/a/demo.apk");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
@@ -10991,17 +11081,19 @@ mod tests {
             ),
         ]);
         let mut chown = Vec::new();
-        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
+        assert!(error.contains("APKS"), "{error}");
         assert_eq!(
             fs::read(root.join(TOPDIR).join("APKS/demo.apk")).unwrap(),
-            b"second!!"
+            b"artifact"
         );
     }
 
     #[test]
     fn stage_flat_already_placed_refuses_unverified() {
-        // Already-placed is not unverified: every flat row,
-        // both collision policies, refuses an artifact at
+        // Already-placed is not unverified: every flat row
+        // refuses an artifact at
         // its destination that is missing, the wrong size,
         // or digest-mismatched against the manifest, naming
         // it -- the same refusal a copied row gives. A
@@ -15570,12 +15662,29 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "obs-harness"))]
+    #[test]
+    fn kiwi_corpus_macro_refused_in_default_build() {
+        // The corpus auxiliary marker is harness data: the
+        // default build does not judge it, so a kiwi
+        // buildconfig carrying it refuses naming it like
+        // any other unmodelled macro.
+        let config = parse_buildconfig_for_arch(
+            "Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%_buildcrab_corpus 1\n:Macros\n",
+            "x86_64",
+        )
+        .unwrap();
+        let error = buildconfig_settings(&config, "x86_64", BuildType::Kiwi).unwrap_err();
+        assert!(error.contains("_buildcrab_corpus"), "{error}");
+    }
+
     #[test]
     fn kiwi_solver_macros_are_judged_not_dropped() {
         // The kiwi auxiliary config carries the scheduler
         // solver macros %qemu_tools (arch-matched, feeding
-        // the kiwi-image:iso Substitute) and
-        // %_buildcrab_corpus beside the identity tuple.
+        // the kiwi-image:iso Substitute) beside the
+        // identity tuple; the harness %_buildcrab_corpus
+        // marker joins them under the obs-harness feature.
         // Both are solver data already reflected in the
         // rpmlist: judged exactly, they neither travel nor
         // refuse; any other value, and any other macro,
@@ -15588,7 +15697,6 @@ mod tests {
                  %is_opensuse 1\n\
                  %_vendor suse\n\
                  %distribution buildcrab:stage2-kiwi\n\
-                 %_buildcrab_corpus 1\n\
                  %global image_package_conflicts !cmake-mini !systemd-mini\n\
                  %define lua_pref lua54\n\
                  %define primary_python python313\n\
@@ -15607,19 +15715,34 @@ mod tests {
         }
         let config = parse_buildconfig_for_arch(&judged("%nil"), "i586").unwrap();
         buildconfig_settings(&config, "i586", BuildType::Kiwi).unwrap();
+        // The harness corpus marker is judged exactly
+        // under the obs-harness feature; the default build
+        // refuses it (kiwi_corpus_macro_refused_in_default_build).
+        #[cfg(feature = "obs-harness")]
+        {
+            let corpus = judged("qemu-tools").replace(
+                "%global image_package_conflicts",
+                "%_buildcrab_corpus 1\n%global image_package_conflicts",
+            );
+            let config = parse_buildconfig_for_arch(&corpus, "x86_64").unwrap();
+            buildconfig_settings(&config, "x86_64", BuildType::Kiwi).unwrap();
+            for bad in ["%_buildcrab_corpus 0", "%undefine _buildcrab_corpus"] {
+                let config = parse_buildconfig_for_arch(
+                    &corpus.replace("%_buildcrab_corpus 1", bad),
+                    "x86_64",
+                )
+                .unwrap();
+                assert!(
+                    buildconfig_settings(&config, "x86_64", BuildType::Kiwi).is_err(),
+                    "{bad}"
+                );
+            }
+        }
         // Arch-mismatched or unjudged values refuse.
         for (arch, text) in [
             ("x86_64", judged("%nil")),
             ("i586", judged("qemu-tools")),
             ("x86_64", judged("qemu-x86")),
-            (
-                "x86_64",
-                judged("qemu-tools").replace("%_buildcrab_corpus 1", "%_buildcrab_corpus 0"),
-            ),
-            (
-                "x86_64",
-                judged("qemu-tools").replace("%_buildcrab_corpus 1", "%undefine _buildcrab_corpus"),
-            ),
             (
                 "x86_64",
                 format!("{}%define unjudged_pref lua54\n", judged("qemu-tools")),

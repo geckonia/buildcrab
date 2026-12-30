@@ -172,7 +172,10 @@ One engine, two caller surfaces:
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability.
   Lifecycle verbs are marker-safe: `--wipe` removes only a
-  marked root with no tied processes, no mount under it, and
+  root marked under the invoking identity (marker and
+  `.build` owned by it, neither group- nor world-writable;
+  marker content alone proves nothing) with no tied
+  processes, no mount under it, and
   the caller standing
   outside it; `--kill` signals tied processes and their
   descendants, rescanning until none remain, so a respawned
@@ -182,7 +185,11 @@ One engine, two caller surfaces:
   `--kill` refuse on other platforms naming the platform, and
   likewise refuse when enumeration is incomplete (hidepid) or
   a process that could be a build process started since the
-  root was marked cannot be verified either way.
+  root was marked cannot be verified either way. A root
+  marked before this ownership bound (marker handed to the
+  build user) reads unmarked and has no engine removal
+  path: `--clean` adoption on a later build, or manual
+  removal.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.

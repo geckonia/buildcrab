@@ -84,8 +84,10 @@ pub(crate) const DEFAULT_BUILD_GID: u32 = 399;
 /// Payload directory entry order inside the prepared root.
 ///
 /// `Stock` is the order dependency installation created.
-/// `Reverse` is the reproducibility perturbed-rerun
-/// dimension: before the first build step the executor
+/// `Reverse` is the harness reproducibility
+/// perturbed-rerun dimension, modelled only under the
+/// obs-harness feature (the default build refuses it):
+/// before the first build step the executor
 /// recreates every payload directory's entries in reverse
 /// readdir order, so a recipe that observes directory
 /// order builds under a different one. It is a
@@ -679,14 +681,14 @@ fn refuse_unaccounted_hard_links(entries: &[PathBuf]) -> Result<(), ExecutorErro
 /// their own directory, then back in reverse order. A
 /// payload entry already carrying the prefix refuses the
 /// perturbation before any entry moves.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "obs-harness"))]
 const PAYLOAD_ORDER_STAGING_PREFIX: &str = ".buildcrab-payload-order-";
 
 /// One directory in the payload order reversal plan: the
 /// full readdir order observed, the entries that may move
 /// (mount points stay), and the directory timestamps the
 /// renames must not perturb beside the order.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "obs-harness"))]
 struct PayloadDirPlan {
     dir: PathBuf,
     depth: usize,
@@ -734,7 +736,7 @@ struct PayloadDirPlan {
 /// hash of the entry names reorders nothing; the
 /// caller refuses that instead of recording a
 /// perturbation that did not happen.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "obs-harness"))]
 fn reverse_payload_dir_order(root: &std::path::Path) -> Result<usize, ExecutorError> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -1163,7 +1165,8 @@ impl RootExecutor {
 
     /// Reverse payload directory entry order inside the
     /// root before the first build step (see
-    /// [`PayloadDirOrder`]). The default is
+    /// [`PayloadDirOrder`]; obs-harness feature only, the
+    /// default build refuses `Reverse`). The default is
     /// [`PayloadDirOrder::Stock`].
     pub fn with_payload_dir_order(mut self, order: PayloadDirOrder) -> Self {
         self.payload_dir_order = order;
@@ -1289,15 +1292,26 @@ impl RootExecutor {
     /// observes the reversed order. A root where no
     /// directory actually reorders refuses the step
     /// instead of recording a perturbation that did not
-    /// happen.
-    // Non-unix returns inside the cfg block below; the
-    // success tail is unreachable there by construction.
-    #[cfg_attr(not(unix), allow(unreachable_code))]
+    /// happen. Harness-only: without the obs-harness
+    /// feature `Reverse` refuses instead of recreating
+    /// payload directories.
+    // The refusal arms return inside the cfg blocks
+    // below; the success tail is unreachable there by
+    // construction.
+    #[cfg_attr(any(not(unix), not(feature = "obs-harness")), allow(unreachable_code))]
     fn perturb_payload_dir_order(&mut self) -> Result<(), ExecutorError> {
         if self.payload_dir_order != PayloadDirOrder::Reverse || self.payload_order_perturbed {
             return Ok(());
         }
-        #[cfg(unix)]
+        #[cfg(not(feature = "obs-harness"))]
+        {
+            return Err(ExecutorError::unsupported(
+                "unsupported: payload directory order perturbation is not \
+                 modelled in this build"
+                    .to_owned(),
+            ));
+        }
+        #[cfg(all(unix, feature = "obs-harness"))]
         {
             let reordered = reverse_payload_dir_order(&self.root)?;
             if reordered == 0 {
@@ -1309,7 +1323,7 @@ impl RootExecutor {
                 )));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(all(not(unix), feature = "obs-harness"))]
         {
             return Err(ExecutorError::unsupported(
                 "unsupported: payload directory order perturbation is not \
@@ -1345,14 +1359,20 @@ impl RootExecutor {
                 return;
             }
         }
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-            .and_then(|mut file| {
-                use std::io::Write;
-                file.write_all(content.as_bytes())
-            });
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Pin 0o644: marker validity requires a mode no
+        // other identity can write through, whatever the
+        // process umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let _ = options.open(&marker).and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(content.as_bytes())
+        });
     }
 
     /// Point the identity-drop helper at `helper` instead of
@@ -2452,7 +2472,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "obs-harness"))]
     #[test]
     fn payload_dir_order_reverse_reorders_before_first_build_step() {
         // The perturbed arm reverses payload directory
@@ -2546,6 +2566,23 @@ mod tests {
         assert_eq!(readdir_names(&lib), lib_after);
     }
 
+    #[cfg(not(feature = "obs-harness"))]
+    #[test]
+    fn payload_dir_order_reverse_refused_in_default_build() {
+        // The perturbation is harness-only: without the
+        // obs-harness feature a Reverse executor refuses
+        // the build step instead of recreating payload
+        // directories, and the step never runs.
+        let dir = tempfile::tempdir().unwrap();
+        payload_root(dir.path());
+        let mut executor = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Reverse);
+        let error = executor
+            .run_step(&step("sh", &["-c", "touch ran-marker"]), None)
+            .unwrap_err();
+        assert!(error.message.contains("payload directory order"), "{error}");
+        assert!(!dir.path().join("ran-marker").exists());
+    }
+
     #[test]
     fn payload_dir_order_stock_leaves_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -2557,6 +2594,7 @@ mod tests {
         assert_eq!(readdir_names(&lib), before);
     }
 
+    #[cfg(feature = "obs-harness")]
     #[test]
     fn payload_dir_order_reverse_refuses_when_nothing_reorders() {
         // A root whose directories hold at most one entry
@@ -2574,6 +2612,7 @@ mod tests {
         assert!(!dir.path().join("ran-marker").exists());
     }
 
+    #[cfg(feature = "obs-harness")]
     #[test]
     fn payload_dir_order_reverse_refuses_temp_name_collision() {
         // A payload entry already carrying the rename

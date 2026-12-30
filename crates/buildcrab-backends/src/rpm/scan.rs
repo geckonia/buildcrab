@@ -170,6 +170,106 @@ fn is_plain_dnl(rest: &str) -> bool {
     })
 }
 
+/// Brace and shell/expression capture nesting in a line,
+/// shared by every scanner that judges whether a
+/// construct stands at the top level of the line:
+/// definition recognition, continuation kind, and
+/// whether a definition may consume a continuation. One
+/// tracker, so the judgement cannot drift between them:
+/// a `%dnl` inside `%{...}`, `%(...)`, or `%[...]` is
+/// stored text in every scanner, never a discarded tail,
+/// and a definition after such a capture still counts.
+/// A brace inside a shell/expression capture is capture
+/// text and moves no brace level.
+#[derive(Default)]
+struct CaptureNesting {
+    brace_depth: usize,
+    capture: Vec<u8>,
+}
+
+impl CaptureNesting {
+    fn is_top_level(&self) -> bool {
+        self.brace_depth == 0 && self.capture.is_empty()
+    }
+
+    fn in_brace(&self) -> bool {
+        self.brace_depth > 0
+    }
+
+    /// Feed a byte that does not start a construct. A
+    /// brace inside a shell/expression capture is capture
+    /// text: it neither opens nor closes a brace level.
+    fn observe(&mut self, byte: u8) {
+        match byte {
+            b'{' if self.capture.is_empty() => self.brace_depth += 1,
+            b'}' if self.capture.is_empty() => {
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+            }
+            _ => self.observe_capture(byte),
+        }
+    }
+
+    /// Feed a byte's shell/expression nesting alone: a
+    /// plain `(`/`[` inside a capture nests, its matching
+    /// close pops, and a mismatched close is text.
+    fn observe_capture(&mut self, byte: u8) {
+        match byte {
+            b')' | b']' if self.capture.last() == Some(&byte) => {
+                self.capture.pop();
+            }
+            b'(' if !self.capture.is_empty() => self.capture.push(b')'),
+            b'[' if !self.capture.is_empty() => self.capture.push(b']'),
+            _ => {}
+        }
+    }
+
+    /// Open the capture a `%(` or `%[` at the current
+    /// percent starts; whether one opened.
+    fn open_capture(&mut self, next: Option<&u8>) -> bool {
+        match next {
+            Some(b'(') => self.capture.push(b')'),
+            Some(b'[') => self.capture.push(b']'),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Offset of the `}` matching the brace a braced
+/// directive's `argument` stands inside, or `None` when
+/// it does not close on the line. Nested braces count;
+/// a brace inside a shell/expression capture in the
+/// argument is capture text and neither opens nor
+/// closes the directive.
+fn braced_argument_end(argument: &str) -> Option<usize> {
+    let mut nesting = CaptureNesting {
+        brace_depth: 1,
+        capture: Vec::new(),
+    };
+    let mut index = 0;
+    while index < argument.len() {
+        let byte = argument.as_bytes()[index];
+        if byte == b'%' {
+            if argument.as_bytes().get(index + 1) == Some(&b'%') {
+                index += 2;
+                continue;
+            }
+            if nesting.open_capture(argument.as_bytes().get(index + 1)) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        nesting.observe(byte);
+        if nesting.brace_depth == 0 {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Every complete definition directive in `line`, in
 /// order. A braced directive's value ends at its matching
 /// closing brace; an unbraced directive's value is the
@@ -182,22 +282,12 @@ fn is_plain_dnl(rest: &str) -> bool {
 pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
     let mut directives = Vec::new();
     let mut index = 0;
-    let mut brace_depth = 0usize;
-    let mut capture: Vec<u8> = Vec::new();
+    let mut nesting = CaptureNesting::default();
     let mut plain_capture = false;
     while index < line.len() {
         let byte = line.as_bytes()[index];
         if byte != b'%' {
-            match byte {
-                b'{' => brace_depth += 1,
-                b'}' => brace_depth = brace_depth.saturating_sub(1),
-                b')' | b']' if capture.last() == Some(&byte) => {
-                    capture.pop();
-                }
-                b'(' if !capture.is_empty() => capture.push(b')'),
-                b'[' if !capture.is_empty() => capture.push(b']'),
-                _ => {}
-            }
+            nesting.observe(byte);
             index += 1;
             continue;
         }
@@ -213,22 +303,12 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
         // is stored text, and one in a plain definition
         // body is captured with it: directives after
         // either still count, fail-closed.
-        if brace_depth == 0 && capture.is_empty() && !plain_capture && is_plain_dnl(&line[index..])
-        {
+        if nesting.is_top_level() && !plain_capture && is_plain_dnl(&line[index..]) {
             break;
         }
-        match line.as_bytes().get(index + 1) {
-            Some(b'(') => {
-                capture.push(b')');
-                index += 2;
-                continue;
-            }
-            Some(b'[') => {
-                capture.push(b']');
-                index += 2;
-                continue;
-            }
-            _ => {}
+        if nesting.open_capture(line.as_bytes().get(index + 1)) {
+            index += 2;
+            continue;
         }
         let rest = &line[index + 1..];
         index += 1;
@@ -268,21 +348,7 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
             // value; an unclosed brace takes the rest of
             // the line, fail-closed.
             let argument = if braced {
-                let mut depth = 1usize;
-                let mut end = argument.len();
-                for (offset, byte) in argument.bytes().enumerate() {
-                    match byte {
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = offset;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let end = braced_argument_end(argument).unwrap_or(argument.len());
                 &argument[..end]
             } else {
                 argument
@@ -300,7 +366,7 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
             {
                 value = &parametric[close + 1..];
             }
-            if !braced && keyword != "undefine" && brace_depth == 0 && capture.is_empty() {
+            if !braced && keyword != "undefine" && nesting.is_top_level() {
                 plain_capture = true;
             }
             directives.push(DefinitionDirective {
@@ -341,8 +407,7 @@ enum ContinuationKind {
 fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
     let indented = line.starts_with(|c: char| c.is_ascii_whitespace());
     let mut index = 0;
-    let mut brace_depth = 0usize;
-    let mut capture: Vec<u8> = Vec::new();
+    let mut nesting = CaptureNesting::default();
     let mut saw_definition = false;
     let mut saw_construct = false;
     let mut literal = false;
@@ -353,18 +418,8 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
     while index < line.len() {
         let byte = line.as_bytes()[index];
         if byte != b'%' {
-            match byte {
-                b'{' => brace_depth += 1,
-                b'}' => brace_depth = brace_depth.saturating_sub(1),
-                b')' | b']' if capture.last() == Some(&byte) => {
-                    capture.pop();
-                }
-                b'(' if !capture.is_empty() => capture.push(b')'),
-                b'[' if !capture.is_empty() => capture.push(b']'),
-                _ => {}
-            }
-            if brace_depth == 0
-                && capture.is_empty()
+            nesting.observe(byte);
+            if nesting.is_top_level()
                 && index >= name_until
                 && !byte.is_ascii_whitespace()
                 && !matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']')
@@ -377,13 +432,13 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
         // `%%` is an escaped percent, literal text where
         // it stands; the second percent starts nothing.
         if line.as_bytes().get(index + 1) == Some(&b'%') {
-            if brace_depth == 0 && capture.is_empty() {
+            if nesting.is_top_level() {
                 literal = true;
             }
             index += 2;
             continue;
         }
-        if brace_depth == 0 && capture.is_empty() && is_plain_dnl(&line[index..]) {
+        if nesting.is_top_level() && is_plain_dnl(&line[index..]) {
             // A plain definition body captures the tail
             // and chains: it returns Chain below before
             // any %dnl in its body is reached.
@@ -391,18 +446,9 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
             return consuming.then_some(ContinuationKind::ConsumeOne);
         }
         saw_construct = true;
-        match line.as_bytes().get(index + 1) {
-            Some(b'(') => {
-                capture.push(b')');
-                index += 2;
-                continue;
-            }
-            Some(b'[') => {
-                capture.push(b']');
-                index += 2;
-                continue;
-            }
-            _ => {}
+        if nesting.open_capture(line.as_bytes().get(index + 1)) {
+            index += 2;
+            continue;
         }
         let rest = &line[index + 1..];
         let (braced, inner) = match rest.strip_prefix('{') {
@@ -425,7 +471,7 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
             {
                 continue;
             }
-            if !braced && keyword != "undefine" && brace_depth == 0 && capture.is_empty() {
+            if !braced && keyword != "undefine" && nesting.is_top_level() {
                 return Some(ContinuationKind::Chain);
             }
             if !braced && keyword == "undefine" {
@@ -506,73 +552,82 @@ fn definition_may_continue(line: &str) -> bool {
     if has_plain_definition(line) {
         return true;
     }
-    let mut depth = 0usize;
+    let mut nesting = CaptureNesting::default();
     let mut index = 0;
     while index < line.len() {
         let byte = line.as_bytes()[index];
-        index += 1;
-        match byte {
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
-            // `%%` is an escaped percent: the second
-            // percent starts no directive, so an escaped
-            // incomplete directive consumes no
-            // continuation and the next line stays
-            // visible.
-            b'%' if line.as_bytes().get(index) == Some(&b'%') => {
-                index += 1;
+        if byte != b'%' {
+            nesting.observe(byte);
+            index += 1;
+            continue;
+        }
+        // `%%` is an escaped percent: the second percent
+        // starts no directive, so an escaped incomplete
+        // directive consumes no continuation and the next
+        // line stays visible.
+        if line.as_bytes().get(index + 1) == Some(&b'%') {
+            index += 2;
+            continue;
+        }
+        // A top-level %dnl discarded tail consumes no
+        // chain: an incomplete directive there is inert.
+        // A %dnl inside a brace, shell, or expression
+        // capture is stored text and discards nothing, so
+        // a multiline definition after the capture still
+        // consumes its continuation. A plain definition
+        // before the %dnl returned above, and a consuming
+        // %dnl takes exactly one line in the caller, never
+        // a chain.
+        if nesting.is_top_level() && is_plain_dnl(&line[index..]) {
+            return false;
+        }
+        if nesting.open_capture(line.as_bytes().get(index + 1)) {
+            index += 2;
+            continue;
+        }
+        let rest = &line[index + 1..];
+        let (braced, inner) = match rest.strip_prefix('{') {
+            Some(inner) => (true, inner),
+            None => (false, rest),
+        };
+        for keyword in ["define", "global", "undefine"] {
+            let Some(after) = inner.strip_prefix(keyword) else {
+                continue;
+            };
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
             }
-            // A %dnl discarded tail consumes no chain: an
-            // incomplete directive there is inert. A plain
-            // definition before the %dnl returned above,
-            // and a consuming %dnl takes exactly one line
-            // in the caller, never a chain.
-            b'%' if depth == 0 && is_plain_dnl(&line[index - 1..]) => {
-                return false;
-            }
-            b'%' => {
-                let rest = &line[index..];
-                let (braced, inner) = match rest.strip_prefix('{') {
-                    Some(inner) => (true, inner),
-                    None => (false, rest),
-                };
-                for keyword in ["define", "global", "undefine"] {
-                    let Some(after) = inner.strip_prefix(keyword) else {
-                        continue;
-                    };
-                    if after
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        continue;
-                    }
-                    if braced {
-                        // Complete only with a name and the
-                        // closing brace on this line.
-                        let argument = after.strip_prefix(':').unwrap_or(after);
-                        let tail = skip_define_options(argument).rest.trim_ascii_start();
-                        let named = tail
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-                        if !named || !argument.contains('}') {
-                            return true;
-                        }
-                    } else if depth == 0 && keyword == "undefine" {
-                        let tail = skip_define_options(after).rest.trim_ascii_start();
-                        if !tail
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            return true;
-                        }
-                    }
+            if braced {
+                // Complete only with a name and the
+                // matching closing brace on this line: a
+                // nested brace pair or a brace inside a
+                // capture in the argument does not close
+                // it.
+                let argument = after.strip_prefix(':').unwrap_or(after);
+                let tail = skip_define_options(argument).rest.trim_ascii_start();
+                let named = tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !named || braced_argument_end(argument).is_none() {
+                    return true;
+                }
+            } else if !nesting.in_brace() && keyword == "undefine" {
+                let tail = skip_define_options(after).rest.trim_ascii_start();
+                if !tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return true;
                 }
             }
-            _ => {}
         }
+        index += 1;
     }
     false
 }
@@ -13986,6 +14041,218 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ix86".to_owned()]
         );
+    }
+
+    #[test]
+    fn nested_dnl_does_not_stop_definition_continuation() {
+        // A %dnl inside a shell/expression/brace capture is
+        // stored text, not a discarded tail: a multiline
+        // definition after the capture still consumes its
+        // continuation (rpmspec 4.20.1 expands the exact
+        // header's Summary to `hi` and defines probe_value).
+        for line in [
+            "Summary: %(echo hi %dnl) %{global probe_value start \\",
+            "Summary: %(echo (hi) %dnl) %{global probe_value start \\",
+            "Summary: %(echo %(echo hi) %dnl) %{global probe_value start \\",
+            "Summary: %(echo %[1] %dnl) %{global probe_value start \\",
+            "Summary: %[\"%dnl\"] %{global probe_value start \\",
+            "Summary: %{echo:%dnl} %{global probe_value start \\",
+            // Incomplete siblings after a nested %dnl.
+            "%(echo %dnl) %{define \\",
+            "%[\"%dnl\"] %{undefine \\",
+            "%(echo %dnl) %undefine \\",
+            // An unclosed capture still counts the stored
+            // incomplete definition, as the other
+            // continuation scanners do.
+            "%(echo %dnl %{global probe_value start \\",
+            // An escaped percent before a capture still
+            // opens it; a split undefine stored in a
+            // capture still counts, as in the sibling
+            // scanners.
+            "%%%(echo %dnl) %{global probe_value start \\",
+            "%(echo %undefine \\",
+        ] {
+            assert!(definition_may_continue(line), "{line:?}");
+        }
+        // A top-level %dnl still discards its tail, capture
+        // or not before it, and a complete braced definition
+        // after a nested %dnl consumes nothing.
+        for line in [
+            "%dnl %{global probe_value start \\",
+            "Summary: x %dnl %{global probe_value start \\",
+            "%(echo hi) %dnl %{global probe_value start \\",
+            "%[1] %dnl %{global probe_value start \\",
+            "%{echo:hi} %dnl %{global probe_value start \\",
+            "%(echo %dnl) %{global probe_value start}",
+            // An escaped capture opener opens nothing:
+            // the %dnl after it is top-level and discards.
+            // Plain parentheses are literal text, not a
+            // capture.
+            "%%(echo %dnl) %{global probe_value start \\",
+            "%%[echo %dnl] %{global probe_value start \\",
+            "Summary: (echo %dnl) %{global probe_value start \\",
+        ] {
+            assert!(!definition_may_continue(line), "{line:?}");
+        }
+        // The sibling continuation scanners judge the exact
+        // header the same way: it chains, joins, and the
+        // joined definition registers; the nested %dnl is
+        // not top-level and a definition inside a capture
+        // is not a plain definition.
+        let exact = "Summary: %(echo hi %dnl) %{global probe_value start \\";
+        assert_eq!(
+            definition_continuation_kind(exact),
+            Some(ContinuationKind::Chain)
+        );
+        let logical = definition_logical_lines(&format!("{exact}\nend}}\n"));
+        assert_eq!(
+            logical,
+            vec!["Summary: %(echo hi %dnl) %{global probe_value start end}".to_owned()]
+        );
+        assert_eq!(
+            definition_directives(&logical[0])
+                .into_iter()
+                .map(|directive| (directive.name, directive.value))
+                .collect::<Vec<_>>(),
+            vec![("probe_value".to_owned(), "start end".to_owned())]
+        );
+        let scanner = test_scanner();
+        assert!(!has_top_level_dnl(exact, false, &scanner));
+        assert!(has_top_level_dnl("%(echo hi) %dnl x", false, &scanner));
+        assert!(!has_plain_definition("%(echo %global x y)"));
+        // Main scan, header and comment positions: the
+        // continuation line is definition body, never a
+        // section header.
+        for form in [
+            "Summary: %(echo hi %dnl) %{global probe_value start \\\n%changelog \\\nend}\n",
+            "# %(echo hi %dnl) %{global probe_value start \\\n%changelog \\\nend}\n",
+            "Summary: %[\"%dnl\"] %{global probe_value start \\\n%changelog \\\nend}\n",
+        ] {
+            let text = spec(form);
+            let scan = scan_spec(&text);
+            assert!(
+                scan.lines
+                    .iter()
+                    .all(|line| line.section != Some("changelog")),
+                "continuation body is not a section for {form:?}"
+            );
+            assert!(
+                scan.lines.iter().any(|line| {
+                    line.kind == LineKind::DefinitionContinuation
+                        && line.text.starts_with("%changelog")
+                }),
+                "continuation line consumed for {form:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_capture_brace_does_not_close_definition_continuation() {
+        // The closing brace of a braced definition is the
+        // one matching its opening brace: a nested brace
+        // pair, or a brace inside a shell/expression
+        // capture in its argument, does not complete it,
+        // so the continuation line is still its body.
+        for line in [
+            "%{global probe_value %{nil} start \\",
+            "%{global probe_value %(echo }) start \\",
+            "%{global probe_value %[\"}\"] start \\",
+            "%(echo %dnl) %{global probe_value %{nil} start \\",
+            "%{global probe_value %(echo %{nil}) start \\",
+        ] {
+            assert!(definition_may_continue(line), "{line:?}");
+            assert_eq!(
+                definition_continuation_kind(line),
+                Some(ContinuationKind::Chain),
+                "{line:?}"
+            );
+        }
+        // The matching close after the nested construct
+        // completes the definition: it consumes nothing,
+        // and its value is the whole argument, capture
+        // braces included.
+        for (line, value) in [
+            ("%{global probe_value %{nil} start}", "%{nil} start"),
+            ("%{global probe_value %(echo })}", "%(echo })"),
+            ("%{global probe_value %[\"}\"]}", "%[\"}\"]"),
+            ("%{global probe_value %(echo %{nil})}", "%(echo %{nil})"),
+        ] {
+            assert!(!definition_may_continue(line), "{line:?}");
+            assert_eq!(
+                definition_directives(line)
+                    .into_iter()
+                    .map(|directive| (directive.name, directive.value))
+                    .collect::<Vec<_>>(),
+                vec![("probe_value".to_owned(), value.to_owned())],
+                "{line:?}"
+            );
+        }
+        // Main scan: the continuation line of a definition
+        // whose argument carries a nested brace is body,
+        // never a section header.
+        let text = spec("Summary: %{global probe_value %{nil} start \\\n%changelog \\\nend}\n");
+        let scan = scan_spec(&text);
+        assert!(
+            scan.lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "continuation body is not a section"
+        );
+        assert!(
+            scan.lines.iter().any(|line| {
+                line.kind == LineKind::DefinitionContinuation && line.text.starts_with("%changelog")
+            }),
+            "continuation line consumed"
+        );
+    }
+
+    #[test]
+    fn capture_brace_is_text_for_top_level_judgement() {
+        // A brace inside a shell/expression capture is
+        // capture text: it neither opens a brace level
+        // that hides a later top-level %dnl nor closes
+        // the brace level the capture stands inside.
+        for capture in ["%(echo {)", "%[\"{\"]"] {
+            // The %dnl after the capture is top-level and
+            // discards its tail in every scanner.
+            let line = format!("{capture} %dnl %global b two");
+            assert!(definition_directives(&line).is_empty(), "{line:?}");
+            assert!(
+                !definition_may_continue(&format!("{capture} %dnl %{{global probe_value start \\")),
+                "{capture:?}"
+            );
+            assert_eq!(
+                definition_continuation_kind(&format!("foo {capture} %dnl comment")),
+                Some(ContinuationKind::ConsumeOne),
+                "{capture:?}"
+            );
+        }
+        for capture in ["%(echo })", "%[\"}\"]"] {
+            // The capture stands inside a brace level its
+            // closing brace does not end: the %dnl is
+            // stored text and the definition after it
+            // still counts, in every scanner.
+            let line = format!("%{{echo:{capture} %dnl %global b two}}");
+            assert_eq!(
+                definition_directives(&line)
+                    .into_iter()
+                    .map(|directive| directive.name)
+                    .collect::<Vec<_>>(),
+                vec!["b".to_owned()],
+                "{line:?}"
+            );
+            assert!(
+                definition_may_continue(&format!(
+                    "%{{echo:{capture} %dnl %{{global probe_value start \\"
+                )),
+                "{capture:?}"
+            );
+            assert_eq!(
+                definition_continuation_kind(&format!("foo %{{echo:{capture} %dnl comment")),
+                None,
+                "{capture:?}"
+            );
+        }
     }
 
     fn test_scanner() -> Scanner {

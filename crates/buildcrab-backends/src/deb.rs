@@ -9904,7 +9904,13 @@ mod tests {
         assert_eq!(steps[1].id, "deb-release-stamp");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
         let stamp_args = format!("{:?}", steps[1].command.args());
-        for needle in ["hello", "1.0", "1.0+6.1", "dpkg-parsechangelog"] {
+        for needle in [
+            "hello",
+            "1.0",
+            "1.0+6.1",
+            "dpkg-parsechangelog",
+            "ln -T debian/changelog.buildcrab-tmp debian/changelog",
+        ] {
             assert!(stamp_args.contains(needle), "{needle}: {stamp_args}");
         }
         assert_eq!(steps[2].id, "dpkg-buildpackage");
@@ -12918,6 +12924,17 @@ mod tests {
         assert_eq!(steps[0].id, "deb-origtar");
         let origtar_args = format!("{:?}", steps[0].command.args());
         assert!(origtar_args.contains("ln -T"), "{origtar_args}");
+        // Every folded-in publish destination pins the
+        // ln -T spelling: a planted directory at the
+        // destination refuses instead of receiving the
+        // link inside it.
+        for (script, destination) in [
+            (BUILD_DATE_PIN_SCRIPT, "ln -T \"$tmp\" \"$buildinfo\""),
+            (BUILD_DATE_PIN_SCRIPT, "ln -T \"$ctmp\" \"$changes\""),
+            (BASELIBS_SCRIPT, "ln -T \"$tmp/output.deb\" \"$output\""),
+        ] {
+            assert!(script.contains(destination), "{destination}: {script}");
+        }
         assert_eq!(steps[1].id, "dpkg-buildpackage");
         assert_eq!(steps[1].command.program(), "/bin/sh");
         let build_args = format!("{:?}", steps[1].command.args());

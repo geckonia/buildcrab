@@ -2912,9 +2912,15 @@ pub struct SystemExecutor;
 /// pipe must not hang the executor.
 const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Queued output chunks between the pipe readers and the
+/// collector. Each chunk is at most one 8 KiB pipe read, so
+/// the queue holds at most 512 KiB however chatty the step.
+const OUTPUT_CHANNEL_CHUNKS: usize = 64;
+
 /// Bound on each container-cleanup phase: waiting for the
-/// runtime to write the cidfile, spawning the `rm -f`
-/// child, and waiting for it to finish.
+/// runtime to write the cidfile, inspecting the container
+/// to verify ownership, spawning the `rm -f` child, and
+/// waiting for it to finish.
 const CONTAINER_REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bound on retrying a spawn that refuses with
@@ -2946,39 +2952,127 @@ impl Default for ExecutorBounds {
 }
 
 /// A container run the executor can remove on timeout. Cleanup
-/// identity is the runtime-written container id in a cidfile:
-/// the caller's `--cidfile` when the invocation carries one
-/// before the image, otherwise an injected `--cidfile` pointing
-/// at a fresh path only this run owns. Identity never depends
-/// on parsing `--name` out of the argv, so runtime options the
-/// scanner cannot classify cannot make cleanup target a name
-/// the container never had. A caller `--name` found before the
-/// image is only a fallback for a cidfile the runtime has not
-/// written yet.
+/// identity is the runtime-written container id in a cidfile
+/// plus an ownership label injected into the run: the label
+/// key and value carry an unguessable per-run token, and
+/// cleanup verifies the container inspect reports that exact
+/// id and token before `rm -f`, so a stale caller cidfile, a
+/// pre-planted id, or a caller `--name` naming somebody
+/// else's container can never be removed. Without a caller
+/// `--cidfile` the cidfile lives in a fresh private directory
+/// only this run owns; a caller `--cidfile` is honoured for
+/// the runtime to write, but its contents alone never
+/// authorise removal. There is no name fallback: no verified
+/// id, no removal.
 #[derive(Debug)]
 struct ContainerRun {
     program: String,
     cidfile: String,
-    owned_cidfile: bool,
-    fallback_name: Option<String>,
+    /// Private directory holding the injected cidfile, when
+    /// this run created one; removed on drop. `None` for a
+    /// caller cidfile, which is never deleted here.
+    private_dir: Option<PathBuf>,
+    ownership_token: String,
+}
+
+/// Ownership label injected into a container run: key and
+/// value both carry the per-run token.
+fn ownership_label(token: &str) -> String {
+    format!("buildcrab.cleanup.{token}={token}")
 }
 
 impl Drop for ContainerRun {
     fn drop(&mut self) {
-        if self.owned_cidfile {
+        if let Some(dir) = &self.private_dir {
             let _ = std::fs::remove_file(&self.cidfile);
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Unguessable per-run ownership token (hex). Read from the
+/// OS random source where available; the fallback mixes pid,
+/// time, and a process counter, which still keeps the label
+/// distinct from any container created before this run.
+fn ownership_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "{:016x}{:016x}",
+        nanos as u64,
+        (std::process::id() as u64) << 32 | unique
+    )
+}
+
+/// Fresh private directory for an injected cidfile: created
+/// exclusively (never a predictable path another process can
+/// pre-plant in the shared temp dir) with owner-only access
+/// on unix, so only this run and the runtime it spawns can
+/// write the cidfile inside it.
+fn private_cidfile_dir() -> std::io::Result<PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-run-{}-{nanos}-{unique}",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // The creation mode is umask-filtered; pin
+                    // owner-only exactly, or fail closed.
+                    if let Err(error) =
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    {
+                        let _ = std::fs::remove_dir(&dir);
+                        return Err(error);
+                    }
+                }
+                return Ok(dir);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
     }
 }
 
 /// Long `podman run` / `docker run` options that take a value.
-/// The tables exist only to locate a caller `--cidfile` (and
-/// fallback `--name`) in the runtime section before the image;
+/// The tables exist only to locate a caller `--cidfile` in
+/// the runtime section before the image;
 /// they are not the cleanup mechanism, and an option missing
 /// from them must not leak a container. An unknown option
 /// without `=` stops the scan (whether it takes a value is
-/// unknowable here): a later `--name` is then simply not found,
-/// which the injected cidfile makes harmless, while a later
+/// unknowable here): a later `--name` is then simply not
+/// scanned, which is harmless (names are never cleanup
+/// identity), while a later
 /// `--cidfile` could override the injected one (last wins), so
 /// that one ambiguous shape is refused naming it. Tokens after
 /// the image are the container command and never identity.
@@ -3132,19 +3226,17 @@ const RUN_BOOL_OPTIONS: &[&str] = &[
     "version",
 ];
 
-/// What the runtime-section scan found: caller `--name` /
+/// What the runtime-section scan found: a caller
 /// `--cidfile` before the image positional (`--` ends the
 /// section, value-taking options consume their value even when
 /// it looks like an option), plus where the scan stopped at an
 /// option it cannot classify, if it did.
 struct RuntimeScan {
-    name: Option<String>,
     cidfile: Option<String>,
     unknown_stop: Option<usize>,
 }
 
 fn runtime_scan(args: &[String]) -> RuntimeScan {
-    let mut name = None;
     let mut cidfile = None;
     let mut index = 1;
     while index < args.len() {
@@ -3168,16 +3260,13 @@ fn runtime_scan(args: &[String]) -> RuntimeScan {
                 None if RUN_BOOL_OPTIONS.contains(&option) => None,
                 None => {
                     return RuntimeScan {
-                        name,
                         cidfile,
                         unknown_stop: Some(index - 1),
                     };
                 }
             };
-            match option {
-                "name" => name = value,
-                "cidfile" => cidfile = value,
-                _ => {}
+            if option == "cidfile" {
+                cidfile = value;
             }
             continue;
         }
@@ -3202,14 +3291,12 @@ fn runtime_scan(args: &[String]) -> RuntimeScan {
         }
         if stop {
             return RuntimeScan {
-                name,
                 cidfile,
                 unknown_stop: Some(index - 1),
             };
         }
     }
     RuntimeScan {
-        name,
         cidfile,
         unknown_stop: None,
     }
@@ -3249,6 +3336,8 @@ fn container_run(
             });
         }
     }
+    let ownership_token = ownership_token();
+    let label = format!("--label={}", ownership_label(&ownership_token));
     if let Some(cidfile) = scan.cidfile {
         if cidfile.is_empty() {
             return Err(ProcessError {
@@ -3256,44 +3345,43 @@ fn container_run(
                 message: "container run carries an empty --cidfile; refusing rather than guess the cleanup identity".into(),
             });
         }
-        // The caller's cidfile is the cleanup identity, read
-        // only; nothing is injected.
+        // The caller's cidfile is where the runtime writes
+        // the id, read only and never deleted here; the
+        // injected ownership label is what authorises
+        // cleanup to remove the id found there.
+        let mut args = vec!["run".to_owned(), label];
+        args.extend(invocation.args.iter().skip(1).cloned());
         return Ok(Some((
             ContainerRun {
                 program: invocation.program.clone(),
                 cidfile,
-                owned_cidfile: false,
-                fallback_name: scan.name,
+                private_dir: None,
+                ownership_token,
             },
-            invocation.clone(),
+            Invocation {
+                program: invocation.program.clone(),
+                args,
+            },
         )));
     }
-    // Inject a cidfile at a fresh path the runtime creates:
-    // both podman and docker write the container id there
-    // whatever --name or unclassified options follow.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let cidfile = loop {
-        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default();
-        let path = std::env::temp_dir().join(format!(
-            "buildcrab-cidfile-{}-{nanos}-{unique}",
-            std::process::id()
-        ));
-        if !path.exists() {
-            break path.display().to_string();
-        }
-    };
-    let mut args = vec!["run".to_owned(), format!("--cidfile={cidfile}")];
+    // Inject a cidfile inside a fresh private directory the
+    // runtime creates the file in: both podman and docker
+    // write the container id there whatever --name or
+    // unclassified options follow, and no other process can
+    // pre-plant an id at a path inside the private dir.
+    let private_dir = private_cidfile_dir().map_err(|error| ProcessError {
+        kind: error.kind(),
+        message: format!("creating the private cidfile directory failed: {error}"),
+    })?;
+    let cidfile = private_dir.join("cidfile").display().to_string();
+    let mut args = vec!["run".to_owned(), format!("--cidfile={cidfile}"), label];
     args.extend(invocation.args.iter().skip(1).cloned());
     Ok(Some((
         ContainerRun {
             program: invocation.program.clone(),
             cidfile,
-            owned_cidfile: true,
-            fallback_name: scan.name,
+            private_dir: Some(private_dir),
+            ownership_token,
         },
         Invocation {
             program: invocation.program.clone(),
@@ -3354,20 +3442,129 @@ pub fn spawn_retry_busy_until(
     }
 }
 
+/// Read a cidfile's id, or `None` when it does not hold a
+/// plausible one yet. Only a regular file is read, opened
+/// non-blocking on unix and judged by the opened handle, so
+/// a FIFO or device planted at a caller cidfile path cannot
+/// block cleanup past its bound; the read itself is capped.
+fn read_cidfile_id(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    file.by_ref()
+        .take(4096)
+        .read_to_string(&mut contents)
+        .ok()?;
+    let id = contents.trim().to_owned();
+    // A runtime-written id is a single token; anything else
+    // (empty, whitespace, a leading dash that argv parsing
+    // could read as an option) is not an identity.
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('-')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Wait for `child` for at most `bound`; on expiry kill and
+/// reap it. Returns the exit status when it finished inside
+/// the bound.
+fn wait_bounded(
+    child: &mut std::process::Child,
+    bound: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Run a short engine-client command capturing stdout, each
+/// phase (spawn retry, wait, capture drain) bounded by
+/// `bound`; `None` on any failure, non-zero exit, or expiry.
+/// Captured output is capped; excess drains and discards so
+/// a spewing client cannot grow memory or block on the pipe.
+fn run_capture_bounded(program: &str, args: &[&str], bound: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    let mut command = std::process::Command::new(program);
+    scrub_client_env(&mut command);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = spawn_retry_busy(&mut command, bound).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let mut retained = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(read) => {
+                    let take = (4096usize.saturating_sub(retained.len())).min(read);
+                    retained.extend_from_slice(&buffer[..take]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send(retained);
+    });
+    let status = wait_bounded(&mut child, bound)?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = receiver.recv_timeout(bound).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl ContainerRun {
-    /// Remove the container (`rm -f`); each phase (cidfile
-    /// wait, spawn, rm wait) is bounded by `bound`, and a
-    /// hung engine client is killed when its phase expires.
-    /// Production passes `CONTAINER_REMOVE_WAIT`; tests pass
-    /// explicit bounds so they widen the margin between a
-    /// slow fake runtime and the bound instead of racing
-    /// host scheduling delay against the production value.
+    /// Remove the container (`rm -f`) when, and only when,
+    /// it is verified as this run's: the cidfile id must
+    /// inspect back as that exact id carrying this run's
+    /// ownership token. Each phase (cidfile wait, inspect,
+    /// `rm -f` spawn, rm wait) is bounded separately by
+    /// `bound`, and a hung engine
+    /// client is killed when its phase expires. Production
+    /// passes `CONTAINER_REMOVE_WAIT`; tests pass explicit
+    /// bounds so they widen the margin between a slow fake
+    /// runtime and the bound instead of racing host
+    /// scheduling delay against the production value.
     fn remove(&self, wait_for_cidfile: bool, bound: std::time::Duration) {
-        // The runtime may not have written the cidfile yet when
-        // a short timeout fires under load; wait bounded for it
-        // before falling back to a guessed name, or cleanup
-        // targets the wrong container (or none) while the real
-        // one is created behind it.
+        // The runtime may not have written the cidfile yet
+        // when a short timeout fires under load; wait bounded
+        // for it. No id inside the bound means no removal:
+        // there is no name fallback to guess from.
         let deadline = std::time::Instant::now()
             + if wait_for_cidfile {
                 bound
@@ -3376,46 +3573,57 @@ impl ContainerRun {
             };
         let mut previous: Option<String> = None;
         let id = loop {
-            let id = std::fs::read_to_string(&self.cidfile)
-                .ok()
-                .map(|contents| contents.trim().to_owned())
-                .filter(|contents| !contents.is_empty());
+            let id = read_cidfile_id(&self.cidfile);
             // A stable repeat read guards against accepting a
             // partially written id.
             if id.is_some() && (!wait_for_cidfile || id == previous) {
                 break id;
             }
             if std::time::Instant::now() >= deadline {
-                break id.or_else(|| self.fallback_name.clone());
+                break id;
             }
             previous = id;
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let Some(name) = id else {
+        let Some(id) = id else {
             return;
         };
+        if !self.verified(&id, bound) {
+            return;
+        }
         let mut rm_command = std::process::Command::new(&self.program);
         scrub_client_env(&mut rm_command);
         rm_command
-            .args(["rm", "-f", &name])
+            .args(["rm", "-f", &id])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let Ok(mut child) = spawn_retry_busy(&mut rm_command, bound) else {
             return;
         };
-        let deadline = std::time::Instant::now() + bound;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            }
-        }
+        let _ = wait_bounded(&mut child, bound);
+    }
+
+    /// Verify `id` is the container this run created: its
+    /// inspect must report that exact id and this run's
+    /// ownership token. A stale or planted cidfile id, a
+    /// name resolving to somebody else's container, an
+    /// already-removed container, and a hung or failing
+    /// inspect all verify as false and remove nothing.
+    fn verified(&self, id: &str, bound: std::time::Duration) -> bool {
+        let format = format!(
+            "{{{{.Id}}}} {{{{index .Config.Labels \"buildcrab.cleanup.{token}\"}}}}",
+            token = self.ownership_token
+        );
+        let Some(output) =
+            run_capture_bounded(&self.program, &["inspect", "--format", &format, id], bound)
+        else {
+            return false;
+        };
+        let mut fields = output.split_whitespace();
+        fields.next() == Some(id)
+            && fields.next() == Some(self.ownership_token.as_str())
+            && fields.next().is_none()
     }
 }
 
@@ -3437,11 +3645,54 @@ fn kill_process_group(pid: u32) {
         // exec busy transiently, like any step program;
         // retry bounded or the group survives its kill.
         if let Ok(mut child) = spawn_retry_busy(&mut command, SPAWN_BUSY_WAIT) {
-            let _ = child.wait();
+            // Bounded like every other cleanup phase: a hung
+            // kill utility must not hang the timeout path.
+            let _ = wait_bounded(&mut child, SPAWN_BUSY_WAIT);
         }
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// One chunk from a step output reader thread.
+enum OutputChunk {
+    Data(Vec<u8>),
+    ReadError(String),
+    Done,
+}
+
+/// Drain queued output chunks into `output` for at most
+/// `wait`; returns true when every reader reached EOF.
+fn collect_chunks(
+    receiver: &std::sync::mpsc::Receiver<OutputChunk>,
+    output: &mut BoundedStepOutput,
+    readers_done: &mut usize,
+    readers: usize,
+    wait: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if *readers_done >= readers {
+            return true;
+        }
+        // Check the deadline before receiving, never after:
+        // recv_timeout(0) still returns a queued chunk, so a
+        // queue that never empties would drain past the
+        // deadline and starve the caller's timeout check.
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        match receiver.recv_timeout(deadline - now) {
+            Ok(OutputChunk::Data(chunk)) => output.push(&chunk),
+            Ok(OutputChunk::ReadError(message)) => {
+                output.push(message.as_bytes());
+                *readers_done += 1;
+            }
+            Ok(OutputChunk::Done) => *readers_done += 1,
+            Err(_) => return *readers_done >= readers,
+        }
+    }
 }
 
 impl ProcessExecutor for SystemExecutor {
@@ -3536,12 +3787,11 @@ impl SystemExecutor {
         // Drain both pipes concurrently in chunks so a chatty
         // process cannot deadlock on a full pipe buffer, and the
         // output collected so far survives a drain deadline.
-        enum Chunk {
-            Data(Vec<u8>),
-            ReadError(String),
-            Done,
-        }
-        let (sender, receiver) = std::sync::mpsc::channel::<Chunk>();
+        // Bounded: a chatty process applies backpressure to
+        // its pipes instead of growing an unbounded queue in
+        // engine memory while the collector is descheduled.
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<OutputChunk>(OUTPUT_CHANNEL_CHUNKS);
         let mut readers = 0usize;
         let mut pipes: [Option<Box<dyn Read + Send>>; 2] = [
             child
@@ -3569,7 +3819,10 @@ impl SystemExecutor {
                         // output loss.
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         Ok(read) => {
-                            if sender.send(Chunk::Data(buffer[..read].to_vec())).is_err() {
+                            if sender
+                                .send(OutputChunk::Data(buffer[..read].to_vec()))
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -3577,14 +3830,14 @@ impl SystemExecutor {
                         // the step output like the adapter
                         // executor records it, never silent EOF.
                         Err(error) => {
-                            let _ = sender.send(Chunk::ReadError(format!(
+                            let _ = sender.send(OutputChunk::ReadError(format!(
                                 "\n[buildcrab: reading step {name} failed: {error}]\n"
                             )));
                             return;
                         }
                     }
                 }
-                let _ = sender.send(Chunk::Done);
+                let _ = sender.send(OutputChunk::Done);
             });
         }
         drop(sender);
@@ -3594,38 +3847,22 @@ impl SystemExecutor {
         // block on a full pipe.
         let mut output = BoundedStepOutput::new();
         let mut readers_done = 0usize;
-        let collect = |receiver: &std::sync::mpsc::Receiver<Chunk>,
-                       output: &mut BoundedStepOutput,
-                       readers_done: &mut usize,
-                       wait: std::time::Duration|
-         -> bool {
-            // Returns true when every reader reached EOF.
-            let deadline = std::time::Instant::now() + wait;
-            loop {
-                if *readers_done >= readers {
-                    return true;
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                match receiver.recv_timeout(remaining) {
-                    Ok(Chunk::Data(chunk)) => output.push(&chunk),
-                    Ok(Chunk::ReadError(message)) => {
-                        output.push(message.as_bytes());
-                        *readers_done += 1;
-                    }
-                    Ok(Chunk::Done) => *readers_done += 1,
-                    Err(_) => return *readers_done >= readers,
-                }
-            }
-        };
         let mut timed_out = false;
         let status = loop {
             // Keep draining while the process runs so output is
-            // collected as it is produced.
-            collect(
+            // collected as it is produced, never past the step
+            // deadline: queued output must not delay the kill.
+            let collect_wait = match deadline {
+                Some(deadline) => std::time::Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                None => std::time::Duration::from_millis(10),
+            };
+            collect_chunks(
                 &receiver,
                 &mut output,
                 &mut readers_done,
-                std::time::Duration::from_millis(10),
+                readers,
+                collect_wait,
             );
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -3643,10 +3880,11 @@ impl SystemExecutor {
                         match child.wait() {
                             Ok(status) => break status,
                             Err(error) => {
-                                collect(
+                                collect_chunks(
                                     &receiver,
                                     &mut output,
                                     &mut readers_done,
+                                    readers,
                                     bounds.drain_grace,
                                 );
                                 return Err(process_error(error));
@@ -3664,10 +3902,11 @@ impl SystemExecutor {
                     kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    collect(
+                    collect_chunks(
                         &receiver,
                         &mut output,
                         &mut readers_done,
+                        readers,
                         bounds.drain_grace,
                     );
                     return Err(process_error(error));
@@ -3678,20 +3917,22 @@ impl SystemExecutor {
         // a background process holding the pipes gets the grace,
         // then the group/container is killed and the drain is
         // abandoned rather than hanging on read_to_end.
-        if !collect(
+        if !collect_chunks(
             &receiver,
             &mut output,
             &mut readers_done,
+            readers,
             bounds.drain_grace,
         ) {
             if let Some(container) = &container {
                 container.remove(false, bounds.remove_wait);
             }
             kill_process_group(pid);
-            collect(
+            collect_chunks(
                 &receiver,
                 &mut output,
                 &mut readers_done,
+                readers,
                 bounds.drain_grace,
             );
         }
@@ -7514,6 +7755,69 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_timeout_kills_chatty_process() {
+        // A process spewing on both pipes without pause must
+        // still die at its deadline: queued output chunks
+        // must not starve the deadline check, and retained
+        // output stays bounded.
+        let started = std::time::Instant::now();
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "yes chatty-output-line & yes chatty-output-line >&2 & wait".into(),
+                    ],
+                },
+                Some(std::time::Duration::from_millis(500)),
+            )
+            .unwrap();
+        assert!(outcome.timed_out, "{outcome:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "chatty process outran its timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.output.contains("chatty-output-line"));
+        assert!(
+            outcome.output.len() < 1_100_000,
+            "retained output unbounded: {} bytes",
+            outcome.output.len()
+        );
+    }
+
+    #[test]
+    fn collect_chunks_returns_at_deadline_despite_queued_output() {
+        // Queued chunks must not extend the drain past its
+        // deadline: a chatty process filling the channel
+        // faster than the collector drains it would otherwise
+        // starve the timeout check behind the queue.
+        let (sender, receiver) = std::sync::mpsc::channel::<OutputChunk>();
+        for _ in 0..1_000_000 {
+            sender.send(OutputChunk::Data(vec![b'x'; 64])).unwrap();
+        }
+        let mut output = BoundedStepOutput::new();
+        let mut readers_done = 0usize;
+        let started = std::time::Instant::now();
+        let finished = collect_chunks(
+            &receiver,
+            &mut output,
+            &mut readers_done,
+            1,
+            std::time::Duration::from_millis(10),
+        );
+        assert!(!finished, "queued output reported as drained");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "collect drained the queue past its deadline: {:?}",
+            started.elapsed()
+        );
+        drop(sender);
+    }
+
     #[test]
     fn client_env_allowlist_scrubs_ambient_client_variables() {
         // Only PATH/HOME/XDG_RUNTIME_DIR reach the container
@@ -7626,18 +7930,22 @@ mod tests {
 
     /// Fake podman: logs argv, writes its container id to the
     /// last `--cidfile=` it is given (last wins, like the real
-    /// runtime), then hangs so the executor times out.
+    /// runtime), records the ownership label token so its
+    /// `inspect` can verify like the real runtime, then hangs
+    /// so the executor times out.
     #[cfg(unix)]
     fn fake_podman_timeout_log(args: &[&str]) -> String {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("podman.log");
+        let label = dir.path().join("label-token");
         let script = dir.path().join("podman");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then sleep 0.3; for arg in \"$@\"; do case \"$arg\" in --cidfile=*) printf real-id > \"${{arg#--cidfile=}}\" ;; esac; done; sleep 30; fi\n",
-                log = log.display()
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then sleep 0.3; for arg in \"$@\"; do case \"$arg\" in --cidfile=*) printf real-id > \"${{arg#--cidfile=}}\" ;; --label=buildcrab.cleanup.*) printf %s \"${{arg##*=}}\" > {label} ;; esac; done; sleep 30; fi\nif [ \"$1\" = inspect ]; then echo \"real-id $(cat {label})\"; fi\n",
+                log = log.display(),
+                label = label.display()
             ),
         )
         .unwrap();
@@ -7681,6 +7989,10 @@ mod tests {
             let run_line = log.lines().next().unwrap_or_default();
             assert!(run_line.contains("--cidfile="), "{args:?}: {log}");
             assert!(
+                run_line.contains("--label=buildcrab.cleanup."),
+                "{args:?}: no ownership label: {log}"
+            );
+            assert!(
                 log.lines().any(|line| line == "rm -f real-id"),
                 "{args:?}: container not removed by cidfile id: {log}"
             );
@@ -7689,6 +8001,96 @@ mod tests {
                 "{args:?}: cleanup targeted the caller name over the cidfile id: {log}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_timeout_never_removes_unverified_container() {
+        // Cleanup removes only a container this run created:
+        // a stale caller cidfile naming somebody else's
+        // container, and a caller --name with no cidfile at
+        // all, must never reach `rm -f`.
+        use std::os::unix::fs::PermissionsExt;
+        for stale_cidfile in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("podman.log");
+            let script = dir.path().join("podman");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then sleep 30; fi\nif [ \"$1\" = inspect ]; then echo \"stale-id not-our-token\"; fi\n",
+                    log = log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut args = vec!["run".to_owned(), "--name=victim".to_owned()];
+            if stale_cidfile {
+                let cidfile = dir.path().join("caller.cid");
+                std::fs::write(&cidfile, "stale-id\n").unwrap();
+                args.push(format!("--cidfile={}", cidfile.display()));
+            }
+            args.extend(["image".to_owned(), "true".to_owned()]);
+            let outcome = SystemExecutor
+                .execute_within(
+                    &Invocation {
+                        program: script.display().to_string(),
+                        args,
+                    },
+                    Some(std::time::Duration::from_millis(200)),
+                    ExecutorBounds {
+                        spawn_wait: std::time::Duration::from_secs(30),
+                        remove_wait: std::time::Duration::from_millis(400),
+                        ..ExecutorBounds::default()
+                    },
+                )
+                .unwrap();
+            assert!(outcome.timed_out, "stale_cidfile={stale_cidfile}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                !log.lines().any(|line| line.starts_with("rm ")),
+                "stale_cidfile={stale_cidfile}: cleanup removed an unverified container: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_injected_cidfile_lives_in_private_dir_with_ownership_label() {
+        // The injected cidfile sits in a fresh private
+        // directory only this run owns (never a predictable
+        // path in the shared temp dir another process can
+        // pre-plant), does not exist yet for the runtime to
+        // create, and the run carries an ownership label
+        // cleanup verifies before removing anything.
+        let invocation = Invocation {
+            program: "podman".into(),
+            args: vec!["run".into(), "--rm".into(), "image".into(), "true".into()],
+        };
+        let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
+        let cidfile = rewritten
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--cidfile="))
+            .unwrap_or_else(|| panic!("no injected cidfile: {rewritten:?}"))
+            .to_owned();
+        let parent = Path::new(&cidfile).parent().unwrap().to_path_buf();
+        assert_ne!(parent, std::env::temp_dir(), "{cidfile}");
+        assert!(!Path::new(&cidfile).exists(), "{cidfile}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{parent:?} mode {mode:o}");
+        }
+        assert!(
+            rewritten
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--label=buildcrab.cleanup.")),
+            "no ownership label injected: {rewritten:?}"
+        );
+        drop(container);
+        assert!(!parent.exists(), "private dir left behind: {parent:?}");
     }
 
     #[test]
@@ -7709,8 +8111,7 @@ mod tests {
             };
             let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
             assert_ne!(container.cidfile, "/tmp/other", "{args:?}");
-            assert!(container.owned_cidfile, "{args:?}");
-            assert_eq!(container.fallback_name, None, "{args:?}");
+            assert!(container.private_dir.is_some(), "{args:?}");
             assert!(
                 rewritten
                     .args
@@ -7723,37 +8124,36 @@ mod tests {
 
     #[test]
     fn container_caller_name_and_cidfile_are_honoured() {
-        // Caller name before the image: preserved, kept only as
-        // fallback; the injected cidfile is the identity.
-        for (args, expected) in [
-            (vec!["run", "--name=mine", "image", "--name=other"], "mine"),
-            (vec!["run", "--name", "mine", "image", "true"], "mine"),
-            (
-                vec!["run", "--env=K=V", "--name=mine", "image", "true"],
-                "mine",
-            ),
+        // Caller name before the image: preserved in argv,
+        // never cleanup identity; the injected private
+        // cidfile and ownership label are.
+        for args in [
+            vec!["run", "--name=mine", "image", "--name=other"],
+            vec!["run", "--name", "mine", "image", "true"],
+            vec!["run", "--env=K=V", "--name=mine", "image", "true"],
         ] {
             let invocation = Invocation {
                 program: "docker".into(),
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             };
             let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
-            assert_eq!(
-                container.fallback_name.as_deref(),
-                Some(expected),
-                "{args:?}"
-            );
-            assert!(container.owned_cidfile, "{args:?}");
+            assert!(container.private_dir.is_some(), "{args:?}");
             assert_eq!(rewritten.args[0], "run", "{args:?}");
             assert_eq!(
                 rewritten.args[1],
                 format!("--cidfile={}", container.cidfile),
                 "{args:?}"
             );
-            assert_eq!(rewritten.args[2..], invocation.args[1..], "{args:?}");
+            assert_eq!(
+                rewritten.args[2],
+                format!("--label={}", ownership_label(&container.ownership_token)),
+                "{args:?}"
+            );
+            assert_eq!(rewritten.args[3..], invocation.args[1..], "{args:?}");
         }
-        // Caller cidfile before the image: used read-only,
-        // nothing injected, argv untouched.
+        // Caller cidfile before the image: honoured as the
+        // file the runtime writes, never deleted here; only
+        // the ownership label is injected.
         let invocation = Invocation {
             program: "podman".into(),
             args: vec![
@@ -7766,9 +8166,13 @@ mod tests {
         };
         let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
         assert_eq!(container.cidfile, "/tmp/mine.cid");
-        assert!(!container.owned_cidfile);
-        assert_eq!(container.fallback_name.as_deref(), Some("mine"));
-        assert_eq!(rewritten.args, invocation.args);
+        assert!(container.private_dir.is_none());
+        assert_eq!(rewritten.args[0], "run");
+        assert_eq!(
+            rewritten.args[1],
+            format!("--label={}", ownership_label(&container.ownership_token))
+        );
+        assert_eq!(rewritten.args[2..], invocation.args[1..]);
     }
 
     #[test]
@@ -7839,7 +8243,8 @@ mod tests {
     fn container_short_option_inline_value_keeps_next_option() {
         // A short value option carrying its value inline
         // (`-eFOO`, `-e=FOO`) consumes no following token, so
-        // the caller name after it is still scanned.
+        // the caller options after it stay in argv untouched
+        // behind the injected cidfile and label.
         for short in ["-eFOO", "-e=FOO"] {
             let invocation = Invocation {
                 program: "podman".into(),
@@ -7851,9 +8256,9 @@ mod tests {
                     "true".into(),
                 ],
             };
-            let (container, _rewritten) = container_run(&invocation).unwrap().unwrap();
-            assert_eq!(container.fallback_name.as_deref(), Some("mine"), "{short}");
-            assert!(container.owned_cidfile, "{short}");
+            let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
+            assert!(container.private_dir.is_some(), "{short}");
+            assert_eq!(rewritten.args[3..], invocation.args[1..], "{short}");
         }
     }
 
@@ -7862,17 +8267,23 @@ mod tests {
         // Options running to the end of argv with no image
         // positional end the scan there, keeping what was
         // scanned and reporting no unknown stop.
-        for (args, name) in [
+        for (args, cidfile) in [
             (vec!["run"], None),
             (vec!["run", "--rm"], None),
             (vec!["run", "-dit"], None),
-            (vec!["run", "--name=mine"], Some("mine")),
-            (vec!["run", "--name", "mine"], Some("mine")),
+            (vec!["run", "--name=mine"], None),
+            (
+                vec!["run", "--cidfile=/tmp/mine.cid"],
+                Some("/tmp/mine.cid"),
+            ),
+            (
+                vec!["run", "--cidfile", "/tmp/mine.cid"],
+                Some("/tmp/mine.cid"),
+            ),
         ] {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
             let scan = runtime_scan(&args);
-            assert_eq!(scan.name.as_deref(), name, "{args:?}");
-            assert_eq!(scan.cidfile, None, "{args:?}");
+            assert_eq!(scan.cidfile.as_deref(), cidfile, "{args:?}");
             assert_eq!(scan.unknown_stop, None, "{args:?}");
         }
     }
@@ -8126,25 +8537,30 @@ mod tests {
     }
 
     #[test]
-    fn container_run_drop_removes_only_owned_cidfile() {
+    fn container_run_drop_removes_only_private_cidfile_dir() {
+        // Drop removes the private dir and the cidfile in it;
+        // a caller cidfile is never deleted here.
         let dir = tempfile::tempdir().unwrap();
-        let owned = dir.path().join("owned-cidfile");
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        let owned = private.join("cidfile");
         std::fs::write(&owned, "id").unwrap();
         drop(ContainerRun {
             program: "podman".to_owned(),
             cidfile: owned.display().to_string(),
-            owned_cidfile: true,
-            fallback_name: None,
+            private_dir: Some(private.clone()),
+            ownership_token: "test-token".to_owned(),
         });
         assert!(!owned.exists());
+        assert!(!private.exists());
 
         let caller = dir.path().join("caller-cidfile");
         std::fs::write(&caller, "id").unwrap();
         drop(ContainerRun {
             program: "podman".to_owned(),
             cidfile: caller.display().to_string(),
-            owned_cidfile: false,
-            fallback_name: None,
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
         });
         assert!(caller.exists());
     }
@@ -8381,7 +8797,10 @@ mod tests {
         let script = dir.path().join("podman");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nsleep 0.6\ntouch {}\n", marker.display()),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = inspect ]; then echo \"real-id test-token\"; exit 0; fi\nsleep 0.6\ntouch {}\n",
+                marker.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8390,8 +8809,8 @@ mod tests {
         let run = ContainerRun {
             program: script.display().to_string(),
             cidfile: cidfile.display().to_string(),
-            owned_cidfile: false,
-            fallback_name: None,
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
         };
         run.remove(false, std::time::Duration::from_secs(30));
         assert!(marker.exists(), "rm child killed before finishing");
@@ -8512,15 +8931,65 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn container_remove_waits_for_stable_cidfile_id() {
-        // A cidfile still being written reads as a changing
-        // id; cleanup waiting on it must require a stable
-        // repeat read and remove by the final id, never the
-        // partial first read. A FIFO serves each read in
-        // turn: the partial id first, then the final id
-        // until cleanup stops reading.
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        use std::sync::atomic::AtomicBool;
+        // A cidfile still being written must not supply an
+        // identity until it settles: cleanup waiting on it
+        // requires a stable repeat read of a plausible id
+        // and removes by the final id, never a partial read.
+        // The writer keeps changing the contents well past
+        // several cleanup polls, then settles on the final
+        // id; partial contents are not plausible ids, so no
+        // scheduling delay can make one look stable.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rm.log");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = inspect ]; then echo \"final-id test-token\"; fi\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cidfile = dir.path().join("cidfile");
+        let writer = {
+            let cidfile = cidfile.clone();
+            std::thread::spawn(move || {
+                for partial in 0..60 {
+                    std::fs::write(&cidfile, format!("partial id {partial}")).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::fs::write(&cidfile, "final-id").unwrap();
+            })
+        };
+        let run = ContainerRun {
+            program: script.display().to_string(),
+            cidfile: cidfile.display().to_string(),
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
+        };
+        run.remove(true, std::time::Duration::from_secs(30));
+        writer.join().unwrap();
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.lines().any(|line| line == "rm -f final-id"),
+            "final id not removed: {log}"
+        );
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("rm ") && line != "rm -f final-id"),
+            "partial id removed: {log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_remove_never_reads_non_regular_cidfile() {
+        // A FIFO planted at a caller cidfile path must not
+        // block cleanup past its bound or supply an identity:
+        // only a regular file is read.
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("cidfile");
         let status = std::process::Command::new("mkfifo")
@@ -8536,45 +9005,30 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = {
-            let fifo = fifo.clone();
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut first = true;
-                while !stop.load(Ordering::SeqCst) {
-                    let value = if first { "partial-id" } else { "final-id" };
-                    // A non-blocking write open pairs only with
-                    // a reader already waiting on the FIFO;
-                    // retry until cleanup's next read or stop.
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(&fifo)
-                    {
-                        Ok(mut file) => {
-                            let _ = file.write_all(value.as_bytes());
-                            drop(file);
-                            first = false;
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                        Err(_) => {
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                    }
-                }
-            })
-        };
         let run = ContainerRun {
             program: script.display().to_string(),
             cidfile: fifo.display().to_string(),
-            owned_cidfile: false,
-            fallback_name: None,
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
         };
-        run.remove(true, std::time::Duration::from_secs(30));
-        stop.store(true, Ordering::SeqCst);
-        writer.join().unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f final-id\n");
+        let started = std::time::Instant::now();
+        run.remove(true, std::time::Duration::from_millis(300));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO cidfile blocked cleanup: {:?}",
+            started.elapsed()
+        );
+        assert!(!log.exists(), "FIFO cidfile supplied an identity");
+        // Implausible contents are not identities either.
+        for contents in ["", "  \n", "-f", "two words", "id;rm"] {
+            let cidfile = dir.path().join("bad-cidfile");
+            std::fs::write(&cidfile, contents).unwrap();
+            assert_eq!(
+                read_cidfile_id(&cidfile.display().to_string()),
+                None,
+                "{contents:?}"
+            );
+        }
     }
     #[test]
     fn prepare_root_counts_existing_directories_on_reprepare() {
@@ -8681,7 +9135,10 @@ mod tests {
         let script = dir.path().join("podman");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = inspect ]; then echo \"late-id test-token\"; fi\n",
+                log = log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8696,12 +9153,16 @@ mod tests {
         let run = ContainerRun {
             program: script.display().to_string(),
             cidfile: cidfile.display().to_string(),
-            owned_cidfile: false,
-            fallback_name: None,
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
         };
         run.remove(true, std::time::Duration::from_secs(30));
         writer.join().unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm -f late-id\n");
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.lines().any(|line| line == "rm -f late-id"),
+            "late id not removed: {log}"
+        );
     }
 
     #[cfg(unix)]
@@ -8716,7 +9177,10 @@ mod tests {
         let script = dir.path().join("podman");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nsleep 30\ntouch {}\n", marker.display()),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = inspect ]; then echo \"real-id test-token\"; exit 0; fi\nsleep 30\ntouch {}\n",
+                marker.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8725,8 +9189,8 @@ mod tests {
         let run = ContainerRun {
             program: script.display().to_string(),
             cidfile: cidfile.display().to_string(),
-            owned_cidfile: false,
-            fallback_name: None,
+            private_dir: None,
+            ownership_token: "test-token".to_owned(),
         };
         let started = std::time::Instant::now();
         run.remove(false, std::time::Duration::from_millis(600));

@@ -30,8 +30,10 @@ Classes:
   arms, and an infra failure that stops the check running
   is Unknown and diffs in either arm.
 - `rpmcrab-lint` — static package-content lint. The check
-  belongs in rpmcrab; the dual-run compares the rpmlint log
-  verbatim and does not re-judge the warning.
+  belongs in rpmcrab; the dual-run compares the rpmlint.log
+  findings verbatim (tool frame canonicalized: rpmcrab in
+  the engine arm, rpmlint in the stock arm) and does not
+  re-judge the warning.
 - `no-merit` — mutation, setup, cleanup, or notification
   with no package verdict. Its effect, where it has one, is
   judged by the binary list and payload comparison.

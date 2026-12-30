@@ -170,6 +170,22 @@ impl BuildCommand {
             .map(|arg| arg.resolve_checked(root_prefix))
             .collect()
     }
+
+    /// Arguments rendered against `root_prefix` with root
+    /// glob patterns expanded against the prepared root at
+    /// `host_root`: the argv an executor spawns. See
+    /// [`StepText::expand`].
+    pub fn resolved_args_expanding(
+        &self,
+        root_prefix: &str,
+        host_root: &std::path::Path,
+    ) -> Result<Vec<String>, crate::runner::RunnerError> {
+        let mut args = Vec::new();
+        for arg in &self.args {
+            args.extend(arg.expand(root_prefix, host_root)?);
+        }
+        Ok(args)
+    }
 }
 
 /// Execution context a backend plans against: the contract request

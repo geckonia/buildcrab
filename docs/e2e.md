@@ -104,7 +104,7 @@ tuples to the engine-info registry.
 
 | Backend | Image base | Good case | Broken case |
 |---|---|---|---|
-| rpm | openSUSE Tumbleweed + `rpm-build`, `rpmlint` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
+| rpm | openSUSE Tumbleweed + `rpm-build`, `rpmcrab` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
 | deb | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot`, `pristine-tar`, `git` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, the `debian.control` overlay, the `build.origtar` export, `.dsc`+tarball, stamped `.dsc`, stamped include-binaries quilt, and 3.0 (git) bundle fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
 | arch | Arch Linux + `base-devel` | `.pkg.tar.zst`, plus the release-stamped pkgrel, metadata via `.PKGINFO` | `build()` exits 3 |
 | apk (declaration-less) | Alpine 3.20 + `alpine-sdk` | `.apk` + `APKINDEX.tar.gz` + ephemeral public key, metadata via `.PKGINFO` | `build()` exits 3 |

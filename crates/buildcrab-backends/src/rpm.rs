@@ -18,7 +18,6 @@ pub mod failure;
 pub mod genbuildreqs;
 pub mod modulemd;
 pub mod plan;
-pub mod rpmlint;
 pub(crate) mod scan;
 pub mod spec;
 
@@ -33,7 +32,7 @@ use buildcrab_core::backend::{
     StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
-use buildcrab_core::install::{InstallPlan, Step};
+use buildcrab_core::install::{InstallPlan, OutputCapture, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -719,7 +718,7 @@ impl RpmBackend {
         // runs a second rpmbuild for the generated
         // packages, and their payload digests stamp build
         // time exactly as the source package's would
-        // without it; the rpmlint log writer and the
+        // without it; the rpmcrab log capture and the
         // modulemd stamp write declared OTHER artifacts
         // and pin their mode/mtime from the same
         // environment; the hook steps mutate the root or
@@ -752,7 +751,7 @@ impl RpmBackend {
         // names cannot be derived fails closed; no glob
         // fallback collects whatever packages are present. The
         // validated list is derived once and reused by the
-        // artifact specs, the rpmlint file list, and the
+        // artifact specs, the rpmcrab file list, and the
         // baselibs source lookup below.
         let artifacts = artifacts::expected_artifacts_with_baselibs(
             &config,
@@ -890,10 +889,16 @@ impl RpmBackend {
             });
         }
 
-        // rpmlint over the produced packages (debuginfo and
+        // rpmcrab over the produced packages (debuginfo and
         // debugsource excluded, as stock; baselibs-generated
-        // packages too, stock creates them after rpmlint),
-        // log in OTHER.
+        // packages too, stock creates them after the lint),
+        // log in OTHER. rpmcrab is the only linter: no
+        // rpmlint binary is ever invoked, and a root without
+        // rpmcrab notes the skip in the log instead of
+        // falling back. The log keeps the stock
+        // `rpmlint.log` name, artifact kind, and step id:
+        // OBS collection, `_statistics` TIME_rpmlint, and
+        // build summaries key on them.
         let layout = TopdirLayout::from_config(&config);
         // (path, already executor-absolute): a relative layout
         // path travels root-relative for the executor to
@@ -912,25 +917,21 @@ impl RpmBackend {
             lint_files.push(executor_join(&artifact.directory, &artifact.file_name)?);
         }
         let other = layout.other.clone();
-        let (rpmlint_log, other_absolute) = executor_join(&other, "rpmlint.log")?;
+        let (lint_log, _) = executor_join(&other, "rpmlint.log")?;
         // rpmlint.log is a declared output, so the spec is
-        // required and the step always writes the log (see
-        // `rpmlint::RPMLINT_SCRIPT` for the write paths and
-        // the canonical mode/mtime pin).
+        // required and the step always writes the log: the
+        // executor capture publishes rpmcrab's output (or
+        // the absent-tool note) with the canonical
+        // mode/mtime pin, whatever the lint verdict.
         specs.push(
-            ArtifactSpec::new("rpmlint", rpmlint_log.trim_start_matches('/').to_owned())
+            ArtifactSpec::new("rpmlint", lint_log.trim_start_matches('/').to_owned())
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
         );
-        let log_dir = rpmlint_log
-            .rsplit_once('/')
-            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
-            .unwrap_or(".");
         // Paths travel as argv values the executor resolves
         // (root-relative, or already executor-absolute for an
-        // absolute layout); the script text itself is literal
-        // and reads them from its positional parameters, so
-        // no literal /OTHER path is baked in for a container
-        // executor whose root is a mount point.
+        // absolute layout), so no literal /OTHER path is
+        // baked in for a container executor whose root is a
+        // mount point.
         let step_path = |path: &str, absolute: bool| -> Result<StepText, BackendError> {
             if absolute {
                 Ok(StepText::literal(path.to_owned()))
@@ -1017,24 +1018,47 @@ impl RpmBackend {
                 }
                 Ok(step)
             };
-        let mut rpmlint_args = vec![
-            StepText::literal("-c"),
-            StepText::literal(rpmlint::RPMLINT_SCRIPT),
-            StepText::literal("buildcrab-rpmlint"),
-            step_path(&rpmlint_log, other_absolute)?,
-            step_path(log_dir, other_absolute)?,
-        ];
+        // Typed rpmcrab argv, never a shell script: the
+        // executor capture writes the declared log, frames
+        // the build-log replay with the stock report header,
+        // and notes the skip when rpmcrab is absent from the
+        // root. A legacyversion baselibs artifact reaches
+        // the step as its dated-release glob pattern; the
+        // executor expands it in-root, leaving an unmatched
+        // pattern literal for rpmcrab to fail naming. With
+        // no binary packages rpmcrab still runs and reports
+        // the empty session, so the log is always a real
+        // lint report or the absent-tool note.
+        let mut rpmcrab_args = vec![StepText::literal("--info")];
         for (file, absolute) in &lint_files {
-            rpmlint_args.push(step_path(file, *absolute)?);
+            if file.contains('*') {
+                rpmcrab_args.push(
+                    PosixPath::new(file.clone())
+                        .and_then(StepText::root_glob)
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                );
+            } else {
+                rpmcrab_args.push(step_path(file, *absolute)?);
+            }
         }
-        // The log writer carries the shared epoch
-        // environment like rpmbuild, baselibs, and the
-        // modulemd stamp, so a declared source_date_epoch
-        // reaches the pin instead of ambient metadata.
-        let mut rpmlint_step =
-            Step::build("rpmlint", BuildCommand::new_typed("/bin/sh", rpmlint_args)?);
+        let capture = OutputCapture::new(
+            PosixPath::new(lint_log.clone())
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        )
+        .with_frame("\nRPMLINT report:\n===============\n", "\n")
+        .with_missing_program_note("rpmcrab not installed in build root; skipping rpmcrab\n");
+        // The capture carries the shared epoch environment
+        // like rpmbuild, baselibs, and the modulemd stamp,
+        // so a declared source_date_epoch reaches the log
+        // pin instead of ambient metadata. The step id stays
+        // `rpmlint` for the OBS timing contract above.
+        let mut lint_step = Step::build(
+            "rpmlint",
+            BuildCommand::new_typed("/usr/bin/rpmcrab", rpmcrab_args)?,
+        )
+        .with_output_capture(capture);
         if let Some(env) = &epoch_env {
-            rpmlint_step = rpmlint_step.with_env(env.clone());
+            lint_step = lint_step.with_env(env.clone());
         }
 
         // Dynamic build-requires: probe with `rpmbuild -br`
@@ -1158,15 +1182,15 @@ impl RpmBackend {
              /usr/lib/build/post-build-checks",
             true,
         )?);
-        build_steps.push(rpmlint_step);
+        build_steps.push(lint_step);
         // Baselibs generation runs in the root after the
-        // post-build checks and rpmlint, as stock
+        // post-build checks and rpmcrab, as stock
         // obs-build creates baselibs last, deriving each
         // generated package
         // from its built source package (see
         // `baselibs::BASELIBS_GENERATION_SCRIPT` for the payload
         // fidelity rules). Paths travel as argv values the
-        // executor resolves, as with the rpmlint step.
+        // executor resolves, as with the rpmcrab step.
         if !baselibs_packages.is_empty() {
             // The shared executor-path conversion: the
             // same text the rpmbuild _topdir define and
@@ -2498,7 +2522,8 @@ impl RecipeBackend for RpmBackend {
             "build log text beyond canonical stage markers, and Wrote packaging order",
             "payload mtimes",
             "rpm buildhost and buildtime",
-            "rpmlint run timing",
+            "rpmcrab lint findings and report frame in rpmlint.log; stock runs rpmlint",
+            "lint run timing in rpmlint.log",
             "baselibs ldconfig post and postun program pair where stock emits shell post only",
             "baselibs ghost alternatives symlink kept where stock creates empty regular file",
             "baselibs devel package requiring base at exact EVR where stock requires version only",
@@ -2663,7 +2688,7 @@ impl RecipeBackend for RpmBackend {
         // rpmbuild markers: the rpmbuild step, the
         // genbuildreqs probe (rpmbuild -br), and baselibs
         // generation (rpmbuild on the generated spec). The
-        // post-build-checks and rpmlint shell steps can
+        // post-build-checks hook and rpmcrab steps can
         // print the same marker text -- a check emitting
         // `error: Failed build dependencies:` is a check
         // failure, not an engine dependency failure -- so
@@ -2872,7 +2897,7 @@ stray prose
         // A post-build check emitting an rpmbuild marker
         // is a check failure (recipe), never the engine
         // dependency verdict the same line earns from
-        // rpmbuild itself; rpmlint likewise.
+        // rpmbuild itself; the rpmcrab step likewise.
         for step in [
             "finalize-system",
             "post-mkbaselibs-checks",
@@ -3013,14 +3038,14 @@ stray prose
             );
         }
         // The generated package is a second rpmbuild, the
-        // rpmlint step writes the declared log, and the
+        // rpmcrab step writes the declared log, and the
         // modulemd stamp writes the module artifact; the
         // hook steps mutate the root or the artifact list.
         // The declared epoch and its mtime clamp travel on
         // every step in the plan, so no stock script or
         // check sees ambient time, locale, or hostname
         // while the writers beside it see the profile.
-        // Baselibs, rpmlint, and modulemd stand in one plan
+        // Baselibs, rpmcrab, and modulemd stand in one plan
         // here, so no writer can consume the shared epoch
         // environment away from the others.
         let epoch_request = request
@@ -6143,15 +6168,39 @@ data:
             .iter()
             .find(|step| step.id == "rpmlint")
             .unwrap();
-        let script = format!("{:?}", rpmlint.command.args());
-        assert!(script.contains("rpmlint not installed"), "{script}");
-        assert!(script.contains("rpmlint.log"), "{script}");
-        // The log path travels as a root-relative argv value
-        // the executor resolves, never a literal /OTHER path
-        // baked into the script.
+        // The lint step is typed rpmcrab argv, never a shell
+        // script and never an rpmlint binary path: rpmcrab is
+        // the only linter, and the executor capture writes
+        // the declared rpmlint.log artifact.
+        assert_eq!(rpmlint.command.program(), "/usr/bin/rpmcrab");
+        let args: Vec<String> = rpmlint
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("--info"), "{args:?}");
+        assert!(
+            args.iter().all(|arg| !arg.contains("rpmlint")),
+            "no rpmlint path in argv: {args:?}"
+        );
         assert!(
             rpmlint.command.args().iter().any(|arg| arg.has_root_path()),
-            "{script}"
+            "package paths travel root-relative: {args:?}"
+        );
+        // The declared log publishes through the executor
+        // capture at the artifact path, framed for the build
+        // log, with the absent-rpmcrab note as the only
+        // fallback -- never an rpmlint invocation.
+        let capture = rpmlint.output_capture.as_ref().expect("log capture");
+        assert_eq!(capture.path().as_str(), "/OTHER/rpmlint.log");
+        assert_eq!(
+            capture.header(),
+            Some("\nRPMLINT report:\n===============\n")
+        );
+        assert_eq!(
+            capture.missing_program_note(),
+            Some("rpmcrab not installed in build root; skipping rpmcrab\n")
         );
         // A buildconfig Release template is honoured against
         // the scheduler-substituted concrete release, and

@@ -24,7 +24,8 @@ use std::sync::Arc;
 use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::install::{
-    BoundedStepOutput, ExecutorError, Step, StepExecutor, StepOutcome, normalize_step_tar_xattrs,
+    BoundedStepOutput, CapturePreparation, ExecutorError, Step, StepExecutor, StepOutcome,
+    normalize_step_tar_xattrs, prepare_output_capture,
 };
 use crate::metrics::{Metrics, stage_metric};
 
@@ -141,6 +142,11 @@ pub struct StepText {
 enum StepTextSegment {
     Literal(String),
     RootPath(PosixPath),
+    /// A root-relative path pattern whose final component
+    /// carries glob characters; the executor expands it
+    /// against the prepared root before spawning (see
+    /// [`StepText::root_glob`]).
+    RootGlob(PosixPath),
 }
 
 impl StepText {
@@ -157,6 +163,125 @@ impl StepText {
         Self {
             segments: vec![StepTextSegment::RootPath(path)],
         }
+    }
+
+    /// A root-relative path pattern the executor expands
+    /// against the prepared root before spawning: the final
+    /// component carries glob characters (`*`, `?`, `[...]`)
+    /// and every earlier component is a plain directory
+    /// name. Expansion is typed argv, never a shell: matches
+    /// sort bytewise and each becomes one argument rendered
+    /// against the executor prefix, and an unmatched pattern
+    /// stays one literal argument so the program itself
+    /// fails naming it. A pattern with glob characters in a
+    /// directory component, or none in the final component,
+    /// refuses here instead of expanding differently than
+    /// declared.
+    pub fn root_glob(pattern: PosixPath) -> Result<Self, RunnerError> {
+        let (parent, leaf) = pattern
+            .as_str()
+            .rsplit_once('/')
+            .expect("a PosixPath is absolute");
+        let glob = |text: &str| text.contains(['*', '?', '[']);
+        if parent.split('/').any(glob) || !glob(leaf) {
+            return Err(RunnerError::InvalidPosixPath {
+                path: pattern.to_string(),
+                reason: "glob characters belong in the final component only".to_owned(),
+            });
+        }
+        Ok(Self {
+            segments: vec![StepTextSegment::RootGlob(pattern)],
+        })
+    }
+
+    /// Whether this value is a root glob pattern.
+    pub fn is_root_glob(&self) -> bool {
+        matches!(self.segments.as_slice(), [StepTextSegment::RootGlob(_)])
+    }
+
+    /// Expand this value to argv entries against
+    /// `root_prefix`, resolving a root glob against the
+    /// prepared root at `host_root` as the executor sees it
+    /// on the host. Every other value expands to exactly its
+    /// [`StepText::resolve_checked`] rendering. A glob whose
+    /// directory is absent or matches nothing stays literal;
+    /// a symlinked or non-directory component below the root
+    /// refuses, so expansion never lists a tree outside the
+    /// root the step will see.
+    pub fn expand(&self, root_prefix: &str, host_root: &Path) -> Result<Vec<String>, RunnerError> {
+        let [StepTextSegment::RootGlob(pattern)] = self.segments.as_slice() else {
+            return Ok(vec![self.resolve_checked(root_prefix)?]);
+        };
+        // The prefix check every root path gets; the pattern
+        // itself carries glob characters deliberately.
+        self.resolve_checked(root_prefix)?;
+        let (parent, leaf) = pattern
+            .as_str()
+            .rsplit_once('/')
+            .expect("a PosixPath is absolute");
+        let mut directory = host_root.to_owned();
+        for component in parent.split('/').filter(|part| !part.is_empty()) {
+            directory.push(component);
+            match std::fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} crosses symlinked component {component:?}; \
+                         refusing to expand outside the prepared root"
+                    )));
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} crosses non-directory component \
+                         {component:?}; refusing"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(vec![self.resolve(root_prefix)]);
+                }
+                Err(error) => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} directory cannot be judged: {error}"
+                    )));
+                }
+            }
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(vec![self.resolve(root_prefix)]);
+            }
+            Err(error) => {
+                return Err(RunnerError::Unsupported(format!(
+                    "root glob {pattern} directory cannot be listed: {error}"
+                )));
+            }
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                RunnerError::Unsupported(format!(
+                    "root glob {pattern} directory cannot be listed: {error}"
+                ))
+            })?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(RunnerError::Unsupported(format!(
+                    "root glob {pattern} matches a non-UTF-8 name; refusing"
+                )));
+            };
+            if glob_match(leaf, &name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return Ok(vec![self.resolve(root_prefix)]);
+        }
+        names.sort();
+        let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
+        Ok(names
+            .into_iter()
+            .map(|name| format!("{prefix}{parent}/{name}"))
+            .collect())
     }
 
     /// Literal text followed by a root-relative path, for values
@@ -183,7 +308,7 @@ impl StepText {
         for segment in &self.segments {
             match segment {
                 StepTextSegment::Literal(text) => rendered.push_str(text),
-                StepTextSegment::RootPath(path) => {
+                StepTextSegment::RootPath(path) | StepTextSegment::RootGlob(path) => {
                     if path.as_str() == "/" {
                         rendered.push_str(if prefix.is_empty() { "/" } else { prefix });
                     } else {
@@ -210,7 +335,7 @@ impl StepText {
     pub fn resolve_checked(&self, root_prefix: &str) -> Result<String, RunnerError> {
         let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
         for segment in &self.segments {
-            if let StepTextSegment::RootPath(path) = segment {
+            if let StepTextSegment::RootPath(path) | StepTextSegment::RootGlob(path) = segment {
                 if !root_prefix.starts_with('/') {
                     return Err(RunnerError::NonAbsoluteRootPrefix(root_prefix.to_owned()));
                 }
@@ -219,7 +344,15 @@ impl StepText {
                 } else {
                     format!("{prefix}{path}")
                 };
-                if !expansion_safe_path(&resolved) {
+                // A glob pattern carries glob characters
+                // deliberately; only the substituted prefix
+                // must be expansion-safe there.
+                let judged = if matches!(segment, StepTextSegment::RootGlob(_)) {
+                    prefix
+                } else {
+                    &resolved
+                };
+                if !expansion_safe_path(judged) {
                     return Err(RunnerError::ExpansionUnsafeRootPath(resolved));
                 }
             }
@@ -230,9 +363,12 @@ impl StepText {
     /// Whether this value carries a root-relative path the
     /// executor must resolve.
     pub fn has_root_path(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|segment| matches!(segment, StepTextSegment::RootPath(_)))
+        self.segments.iter().any(|segment| {
+            matches!(
+                segment,
+                StepTextSegment::RootPath(_) | StepTextSegment::RootGlob(_)
+            )
+        })
     }
 
     /// The literal text, when this value carries no
@@ -278,6 +414,83 @@ impl std::fmt::Display for StepText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.resolve(""))
     }
+}
+
+/// Shell-pattern match for one path component: `*` and `?`
+/// never match a leading dot the pattern does not spell,
+/// `[...]` is a character class with ranges and `!`
+/// negation, and a backslash quotes the next character. An
+/// unterminated class matches literally, as the shell
+/// leaves it.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    // Dynamic programming over (pattern, name) suffixes;
+    // both are one file name, so the table stays tiny.
+    let mut table = vec![vec![false; name.len() + 1]; pattern.len() + 1];
+    table[pattern.len()][name.len()] = true;
+    for pi in (0..pattern.len()).rev() {
+        for ni in (0..=name.len()).rev() {
+            table[pi][ni] = match pattern[pi] {
+                '*' => table[pi + 1][ni] || (ni < name.len() && table[pi][ni + 1]),
+                '?' => ni < name.len() && table[pi + 1][ni + 1],
+                '\\' if pi + 1 < pattern.len() => {
+                    ni < name.len() && pattern[pi + 1] == name[ni] && table[pi + 2][ni + 1]
+                }
+                '[' => match glob_class(&pattern[pi..]) {
+                    Some((matched, consumed)) => {
+                        ni < name.len() && matched(name[ni]) && table[pi + consumed][ni + 1]
+                    }
+                    None => ni < name.len() && name[ni] == '[' && table[pi + 1][ni + 1],
+                },
+                literal => ni < name.len() && literal == name[ni] && table[pi + 1][ni + 1],
+            };
+        }
+    }
+    table[0][0]
+}
+
+/// Parse a `[...]` class at the head of `pattern`: the
+/// matcher and the pattern characters consumed, or `None`
+/// for an unterminated class.
+fn glob_class(pattern: &[char]) -> Option<(impl Fn(char) -> bool, usize)> {
+    let mut index = 1;
+    let negated = pattern.get(index) == Some(&'!');
+    if negated {
+        index += 1;
+    }
+    // A `]` first is a literal member, not the close.
+    let start = index;
+    if pattern.get(index) == Some(&']') {
+        index += 1;
+    }
+    while index < pattern.len() && pattern[index] != ']' {
+        index += 1;
+    }
+    if index >= pattern.len() || index == start {
+        return None;
+    }
+    let members: Vec<char> = pattern[start..index].to_vec();
+    Some((
+        move |candidate: char| {
+            let mut inside = false;
+            let mut member = 0;
+            while member < members.len() {
+                if member + 2 < members.len() && members[member + 1] == '-' {
+                    inside |= members[member] <= candidate && candidate <= members[member + 2];
+                    member += 3;
+                } else {
+                    inside |= members[member] == candidate;
+                    member += 1;
+                }
+            }
+            inside != negated
+        },
+        index + 1,
+    ))
 }
 
 /// The unprivileged user builds run as inside the root.
@@ -2874,7 +3087,12 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     args.push(spec.command.program().to_owned());
     // Root-relative argv paths resolve against the mount point:
     // the root as the container sees it, not the host root.
-    args.extend(spec.command.resolved_args(spec.root.mount_point.as_str())?);
+    // Root glob patterns expand against the host root, the
+    // same tree the mount point names inside the container.
+    args.extend(
+        spec.command
+            .resolved_args_expanding(spec.root.mount_point.as_str(), &spec.root.host_root)?,
+    );
 
     Ok(Invocation {
         program: spec.engine.program().to_owned(),
@@ -4308,6 +4526,59 @@ impl StepExecutor for ContainerExecutor {
         refuse_shadowed_tar_xattr_archive(&spec, step)?;
         check_canonical_bind_sources(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        // A declared output capture prepares against the
+        // host root before the container runs: the report
+        // publishes host-side below the same tree the mount
+        // point names inside the container.
+        let capture = match prepare_output_capture(step, &self.root.host_root) {
+            CapturePreparation::None => None,
+            CapturePreparation::Refused(outcome) => return Ok(outcome),
+            CapturePreparation::Ready(capture) => Some(capture),
+        };
+        if let Some(capture) = &capture
+            && capture.missing_program_note().is_some()
+        {
+            // Prove absence inside the image before noting
+            // the skip: a typed `test -x` probe in the same
+            // container shape, never a shell. A relative
+            // program cannot be probed this way and refuses
+            // instead of guessing from an exit code.
+            let program = step.command.program();
+            if !program.starts_with('/') {
+                return Err(ExecutorError::unsupported(format!(
+                    "unsupported: step {:?} declares a missing-program note for                      relative program {program:?}, which the container executor                      cannot prove absent; refusing",
+                    step.id
+                )));
+            }
+            let mut probe_spec = spec.clone();
+            probe_spec.command =
+                BuildCommand::new("/usr/bin/test", vec!["-x".to_owned(), program.to_owned()])
+                    .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            let probe_invocation = build_invocation(&probe_spec)
+                .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            let probe = self
+                .executor
+                .execute(&probe_invocation, timeout)
+                .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+            match probe.exit_code {
+                Some(0) if !probe.timed_out => {}
+                Some(1) if !probe.timed_out => {
+                    if let Some(outcome) = capture.missing_program_outcome() {
+                        return Ok(outcome);
+                    }
+                }
+                _ => {
+                    return Err(ExecutorError::other(format!(
+                        "step {:?}: cannot prove program {program:?} present or                          absent in the container image: probe exited {:?}                          (signal {:?}, timed out {}): {}",
+                        step.id,
+                        probe.exit_code,
+                        probe.signal,
+                        probe.timed_out,
+                        probe.output.trim()
+                    )));
+                }
+            }
+        }
         let invocation = build_invocation(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let outcome = self
@@ -4319,6 +4590,10 @@ impl StepExecutor for ContainerExecutor {
             signal: outcome.signal,
             output: outcome.output,
             timed_out: outcome.timed_out,
+        };
+        let outcome = match &capture {
+            Some(capture) => capture.publish(outcome),
+            None => outcome,
         };
         // A declared tar xattr ordering runs here, on
         // the host side of the bind mount: the archive
@@ -4392,6 +4667,77 @@ mod tests {
         assert_eq!(StepText::literal("-j8").resolve("/buildroot"), "-j8");
         assert_eq!(StepText::literal("-j8").as_literal(), Some("-j8"));
         assert_eq!(other.as_literal(), None);
+    }
+
+    #[test]
+    fn root_glob_expands_in_root_and_stays_literal_unmatched() {
+        let root = TempRoot::new("glob");
+        let other = root.0.join("OTHER dir");
+        std::fs::create_dir_all(&other).unwrap();
+        for name in [
+            "demo-32bit-0.9-202612280506.x86_64.rpm",
+            "demo-32bit-0.9-202612280505.x86_64.rpm",
+            "demo-32bit-0.9-202612280506.src.rpm",
+            ".demo-32bit-0.9-hidden.x86_64.rpm",
+        ] {
+            std::fs::write(other.join(name), "rpm").unwrap();
+        }
+        // A dated-release pattern expands sorted, a space in
+        // the directory does not split it, and the hidden
+        // file stays unmatched as the shell leaves it.
+        let pattern =
+            StepText::root_glob(PosixPath::new("/OTHER dir/demo-32bit-0.9-*.x86_64.rpm").unwrap())
+                .unwrap();
+        assert!(pattern.is_root_glob());
+        assert_eq!(
+            pattern.expand("/buildroot", &root.0).unwrap(),
+            [
+                "/buildroot/OTHER dir/demo-32bit-0.9-202612280505.x86_64.rpm",
+                "/buildroot/OTHER dir/demo-32bit-0.9-202612280506.x86_64.rpm",
+            ]
+        );
+        // Chroot rendering names the pattern in-root.
+        assert_eq!(
+            pattern.expand("/", &root.0).unwrap()[0],
+            "/OTHER dir/demo-32bit-0.9-202612280505.x86_64.rpm"
+        );
+        // An unmatched pattern, and one whose directory is
+        // absent, stays literal for the program to fail
+        // naming.
+        for text in ["/OTHER dir/demo-*.aarch64.rpm", "/absent/demo-*.rpm"] {
+            let pattern = StepText::root_glob(PosixPath::new(text).unwrap()).unwrap();
+            assert_eq!(
+                pattern.expand("/buildroot", &root.0).unwrap(),
+                [format!("/buildroot{text}")]
+            );
+        }
+        // Glob characters belong in the final component.
+        assert!(StepText::root_glob(PosixPath::new("/OTHER*/demo.rpm").unwrap()).is_err());
+        assert!(StepText::root_glob(PosixPath::new("/OTHER/demo.rpm").unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_glob_refuses_symlinked_parent_component() {
+        let root = TempRoot::new("glob-link");
+        let outside = TempRoot::new("glob-outside");
+        std::fs::write(outside.0.join("demo-1.x86_64.rpm"), "rpm").unwrap();
+        std::os::unix::fs::symlink(&outside.0, root.0.join("OTHER")).unwrap();
+        let pattern = StepText::root_glob(PosixPath::new("/OTHER/demo-*.rpm").unwrap()).unwrap();
+        let error = pattern.expand("/buildroot", &root.0).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn glob_match_judges_classes_and_leading_dot() {
+        assert!(glob_match("demo-*.rpm", "demo-1.rpm"));
+        assert!(!glob_match("demo-*.rpm", ".demo-1.rpm"));
+        assert!(glob_match(".demo-*.rpm", ".demo-1.rpm"));
+        assert!(glob_match("demo-[0-9].rpm", "demo-7.rpm"));
+        assert!(!glob_match("demo-[!0-9].rpm", "demo-7.rpm"));
+        assert!(glob_match("demo-?.rpm", "demo-a.rpm"));
+        assert!(!glob_match("demo-?.rpm", "demo-ab.rpm"));
+        assert!(glob_match("demo-[.rpm", "demo-[.rpm"));
     }
 
     #[test]

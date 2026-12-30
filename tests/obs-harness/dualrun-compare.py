@@ -3527,7 +3527,7 @@ RPMLINT_TIME_COLUMNS = (
 )
 RPMLINT_TIME_ROW_RE = re.compile(
     r"    ([A-Za-z][A-Za-z0-9]*|TOTAL) +"
-    r"([0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
+    r"(-?[0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
 )
 
 
@@ -3570,10 +3570,11 @@ def rpmlint_time_report_problems(lines):
 def rpmlint_problems(text):
     """Shape errors in one rpmlint.log evidence text.
 
-    The log content compares verbatim by digest; the frame
-    (session banner, version, checks line, check-time
-    report, summary) must still be rpmlint output, not
-    garbage both arms share.
+    The frame (session banner, version, checks line,
+    check-time report, summary) must still be lint output,
+    not garbage both arms share: rpmlint in the stock arm,
+    rpmcrab in the engine arm, which lints with rpmcrab
+    only and keeps the stock log name.
     """
     lines = text.splitlines()
     problems = []
@@ -3583,11 +3584,11 @@ def rpmlint_problems(text):
     if not all(printable_line(line) for line in lines):
         problems.append("rpmlint.log carries control characters")
     if not lines or not re.fullmatch(
-        r"={10,} rpmlint session starts ={10,}", lines[0]
+        r"={10,} (?:rpmlint|rpmcrab) session starts ={10,}", lines[0]
     ):
         problems.append("rpmlint.log lacks the session banner")
     if len(lines) < 2 or not re.fullmatch(
-        r"rpmlint: [0-9][A-Za-z0-9._+~^]*", lines[1]
+        r"(?:rpmlint|rpmcrab): [0-9][A-Za-z0-9._+~^]*", lines[1]
     ):
         problems.append("rpmlint.log lacks the version line")
     if not any(
@@ -3598,8 +3599,8 @@ def rpmlint_problems(text):
     summary = next((line for line in reversed(lines) if line.strip()), "")
     if not re.fullmatch(
         r" ?[0-9]+ packages and [0-9]+ specfiles checked; "
-        r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered, "
-        r"[0-9]+ badness; has taken [0-9]+\.[0-9] s ?",
+        r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered"
+        r"(?:, [0-9]+ badness)?; has taken [0-9]+\.[0-9] s ?",
         summary,
     ):
         problems.append("rpmlint.log lacks the summary line")
@@ -5734,18 +5735,31 @@ def normalized_report(text):
 
 
 def normalized_rpmlint(text):
-    """rpmlint.log with run timing dropped.
+    """rpmlint.log with run timing and tool frame dropped.
 
     The check-time report and the summary duration are how
-    long rpmlint took in each arm, not findings. Only the
-    modelled report lines drop; every finding, count, and
-    frame line -- including anything unmodelled inside the
-    report block -- compares verbatim.
+    long the linter took in each arm, not findings. The
+    engine arm lints with rpmcrab and the stock arm with
+    rpmlint, so the tool frame canonicalizes: session
+    banner, version line, configuration block (the config
+    paths each tool packaging spells), check count, and
+    the summary badness rpmcrab omits. Every finding and
+    the package/error/warning/filtered counts compare
+    verbatim, including anything unmodelled inside the
+    report block.
     """
     out = []
     in_time_report = False
     after_total = False
+    in_configuration = False
     for line in text.splitlines():
+        if line == "configuration:":
+            in_configuration = True
+            continue
+        if in_configuration:
+            if line.startswith((" ", "\t")):
+                continue
+            in_configuration = False
         if line == RPMLINT_TIME_HEADER:
             in_time_report = True
             after_total = False
@@ -5764,6 +5778,22 @@ def normalized_rpmlint(text):
             "; has taken <time> s",
             line,
         )
+        line = re.sub(
+            r"^={10,} (?:rpmlint|rpmcrab) session starts ={10,}$",
+            "lint session starts",
+            line,
+        )
+        line = re.sub(
+            r"^(?:rpmlint|rpmcrab): [0-9][A-Za-z0-9._+~^]*$",
+            "lint version",
+            line,
+        )
+        line = re.sub(
+            r"^checks: [0-9]+, packages: ([0-9]+)$",
+            r"checks: <count>, packages: \1",
+            line,
+        )
+        line = re.sub(r", [0-9]+ badness(?=; has taken)", "", line)
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 

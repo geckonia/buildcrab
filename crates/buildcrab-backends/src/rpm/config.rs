@@ -11,6 +11,34 @@ use std::path::{Path, PathBuf};
 use buildcrab_core::backend::BackendError;
 use opensuse_spec_model::spec::{ProvidedMacroKind, ProvidedMacroOrigin, is_macro_name};
 
+/// Whether an eager (`%global`) body carries a macro
+/// reference whose expansion depends on when it runs.
+/// Constant forms expand identically eagerly or lazily:
+/// `%%` is a literal percent and `%nil`/`%{nil}` are
+/// always empty, so a body built only from those stages
+/// faithfully as a lazy definition. The Factory prjconf
+/// `%global qemu_tools %nil` else-branch (taken on
+/// riscv64, where the `%ifarch` list names `riscv`) is
+/// that shape.
+fn eager_body_has_refs(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(at) = rest.find('%') {
+        rest = &rest[at + 1..];
+        if let Some(tail) = rest.strip_prefix('%') {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("{nil}") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("nil")
+            && name_boundary(tail)
+        {
+            rest = tail;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_macro_name(name: &str) -> Result<(), BackendError> {
     if is_macro_name(name) {
         Ok(())
@@ -619,7 +647,7 @@ impl MacroSet {
                         // Eager verbatim keeps %global so a
                         // render/reparse round trip still
                         // refuses macro-reference bodies.
-                        if eager && value.contains('%') {
+                        if eager && eager_body_has_refs(&value) {
                             rendered.push_str("%global ");
                             rendered.push_str(&define);
                         } else {
@@ -638,7 +666,9 @@ impl MacroSet {
                         rendered.push('\n');
                     }
                 },
-                MacroEntry::Define(define) if define.eager && define.value.contains('%') => {
+                MacroEntry::Define(define)
+                    if define.eager && eager_body_has_refs(&define.value) =>
+                {
                     rendered.push_str("%global ");
                     rendered.push_str(&define.render());
                     rendered.push('\n');
@@ -782,7 +812,7 @@ impl MacroSet {
             }
             let (eager_macro, defined_name) = match entry {
                 MacroEntry::Define(define) => (
-                    define.eager && define.value.contains('%'),
+                    define.eager && eager_body_has_refs(&define.value),
                     Some(define.name.clone()),
                 ),
                 MacroEntry::Verbatim(line) => {
@@ -816,7 +846,7 @@ impl MacroSet {
                     match classify_verbatim(line) {
                         VerbatimKind::Define {
                             name, value, eager, ..
-                        } => (eager && value.contains('%'), Some(name)),
+                        } => (eager && eager_body_has_refs(&value), Some(name)),
                         _ => (false, None),
                     }
                 }
@@ -999,7 +1029,7 @@ impl MacroSet {
                     define.name.clone(),
                     Pending::Define {
                         rendered: define.render(),
-                        eager_macro: define.eager && define.value.contains('%'),
+                        eager_macro: define.eager && eager_body_has_refs(&define.value),
                     },
                 ),
                 MacroEntry::Verbatim(line) => match classify_verbatim(line) {
@@ -1013,7 +1043,7 @@ impl MacroSet {
                         name,
                         Pending::Define {
                             rendered,
-                            eager_macro: eager && value.contains('%'),
+                            eager_macro: eager && eager_body_has_refs(&value),
                         },
                     ),
                     VerbatimKind::Undefine(name) => put(name, Pending::Undefine),
@@ -1508,6 +1538,22 @@ mod tests {
         assert!(set.validate_rpmmacros().is_err());
         let reparsed = MacroSet::parse_rpmmacros(&set.render_macro_lines()).unwrap();
         assert!(reparsed.validate_rpmmacros().is_err());
+        // Constant eager bodies stage faithfully: %nil and
+        // %% expand identically whenever they run.
+        for text in [
+            "%global qemu_tools %nil\n",
+            "%global foo %{nil}\n",
+            "%global foo 100%%\n",
+            "%global foo a%nil b\n",
+        ] {
+            let set = MacroSet::parse_rpmmacros(text).unwrap();
+            assert!(set.validate_rpmmacros().is_ok(), "{text}");
+            let reparsed = MacroSet::parse_rpmmacros(&set.render_macro_lines()).unwrap();
+            assert!(reparsed.validate_rpmmacros().is_ok(), "{text}");
+        }
+        // %nilx is a different macro, not the constant.
+        let set = MacroSet::parse_rpmmacros("%global foo %nilx\n").unwrap();
+        assert!(set.validate_rpmmacros().is_err());
         // Continued definition stays continued, byte for byte.
         let text = "%foo first \\\n%global bar 1 \\\nsecond\n";
         let set = MacroSet::parse_rpmmacros(text).unwrap();

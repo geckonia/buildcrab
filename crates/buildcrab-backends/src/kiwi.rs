@@ -117,10 +117,11 @@
 //! containerconfig, derived containers, include (the
 //! included description is not a declared input),
 //! containers (registry fetch), extension content,
-//! patternType/bootstrap_package
-//! package-set attributes, collection/product/archive/
-//! ignore/file package entries in an active set, other
-//! package-set types, and unknown top-level elements
+//! patternType/bootstrap_package package-set attributes
+//! and collection/product/archive/ignore/file package
+//! entries in an active set,
+//! package-set types naming no modelled or declared
+//! type, and unknown top-level elements
 //! refuse by name instead of building a different image
 //! than the recipe describes. Package-summaries
 //! enablement (the `package_summaries` request field or
@@ -364,15 +365,36 @@ fn unsupported(message: String) -> BackendError {
 }
 
 /// Package-set types kiwi installs only when the named
-/// image type is built.
-const BUILD_TYPE_SETS: &[&str] = &["docker", "iso", "kis", "oci", "oem", "pxe"];
+/// image type is built. The modelled image types are
+/// named here so a set for a type the recipe does not
+/// declare is inactive rather than refused; a set naming
+/// any other type the recipe declares is judged the
+/// same way once the declared types are known, and a
+/// set naming no modelled or declared type refuses.
+const BUILD_TYPE_SETS: &[&str] = &[
+    "appx", "docker", "iso", "kis", "oci", "oem", "pxe", "tbz", "wsl",
+];
 
 /// One entry of a packages set, judged only when the set
 /// is active for the chosen type: an inactive build-type
 /// set is excluded whole, collection entries included.
 enum PackageEntry {
-    Package { name: String, arch: Option<String> },
+    Package {
+        name: Option<String>,
+        arch: Option<String>,
+    },
     Other(String),
+}
+
+/// One `<packages>` set as written, judged after the
+/// declared and chosen types are known.
+struct PackageSet {
+    kind: String,
+    /// A `patternType`/`bootstrap_package` attribute the
+    /// modelled install does not honour, refused only
+    /// when the set is active for the chosen type.
+    unmodelled_attribute: Option<&'static str>,
+    entries: Vec<PackageEntry>,
 }
 
 fn arch_applies(filter: Option<&str>, target_arch: &str) -> Result<bool, BackendError> {
@@ -446,7 +468,13 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
     let schema_56 = schema_at_least_56(root)?;
     let mut types: Vec<KiwiType> = Vec::new();
     let mut packagemanager: Option<String> = None;
-    let mut sets: Vec<(String, Vec<PackageEntry>)> = Vec::new();
+    let mut sets: Vec<PackageSet> = Vec::new();
+    // Every declared image type name, arch-gated blocks
+    // included: a packages set naming a type declared
+    // for another arch is inactive here, not unmodelled.
+    // The product type is never modelled and never
+    // legitimises a set.
+    let mut declared_types: Vec<String> = Vec::new();
     for child in root.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
             "preferences" => {
@@ -460,6 +488,15 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
                         .filter(|node| node.is_element())
                         .find(|node| node.tag_name().name() == "version")
                         .map(|node| node.text().unwrap_or_default().trim().to_owned());
+                }
+                for pref in child.children().filter(|node| node.is_element()) {
+                    if pref.tag_name().name() == "type"
+                        && let Some(image_type) = pref.attribute("image")
+                        && image_type != "product"
+                        && !declared_types.iter().any(|seen| seen == image_type)
+                    {
+                        declared_types.push(image_type.to_owned());
+                    }
                 }
                 if !arch_applies(child.attribute("arch"), target_arch)? {
                     continue;
@@ -531,39 +568,31 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
                 }
             }
             "packages" => {
+                // Judged after the loop, once the declared
+                // and chosen types are known: whether the
+                // set installs, removes, or is inactive
+                // decides what in it is judged at all.
                 let set = child.attribute("type").unwrap_or_default();
-                if !matches!(set, "bootstrap" | "image" | "delete" | "uninstall")
-                    && !BUILD_TYPE_SETS.contains(&set)
-                {
-                    return Err(unsupported(format!(
-                        "kiwi packages type {set:?} is not modelled; refusing"
-                    )));
-                }
-                for attribute in ["patternType", "bootstrap_package"] {
-                    if child.attribute(attribute).is_some() {
-                        return Err(unsupported(format!(
-                            "kiwi packages {attribute} is not modelled; refusing"
-                        )));
-                    }
-                }
+                let unmodelled_attribute = ["patternType", "bootstrap_package"]
+                    .iter()
+                    .copied()
+                    .find(|attribute| child.attribute(*attribute).is_some());
                 let mut entries = Vec::new();
                 for package in child.children().filter(|node| node.is_element()) {
                     if package.tag_name().name() != "package" {
                         entries.push(PackageEntry::Other(package.tag_name().name().to_owned()));
                         continue;
                     }
-                    let package_name = package.attribute("name").ok_or_else(|| {
-                        BackendError::InvalidRecipe("kiwi <package> carries no name".into())
-                    })?;
-                    validate_bare_name("kiwi package name", package_name)?;
-                    let arch = package.attribute("arch");
-                    arch_applies(arch, target_arch)?;
                     entries.push(PackageEntry::Package {
-                        name: package_name.to_owned(),
-                        arch: arch.map(str::to_owned),
+                        name: package.attribute("name").map(str::to_owned),
+                        arch: package.attribute("arch").map(str::to_owned),
                     });
                 }
-                sets.push((set.to_owned(), entries));
+                sets.push(PackageSet {
+                    kind: set.to_owned(),
+                    unmodelled_attribute,
+                    entries,
+                });
             }
             // Delegated to kiwi-ng over the staged
             // description; none of these add dependencies
@@ -660,13 +689,30 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
     if let Some(manager) = &packagemanager {
         packages.push(format!("kiwi-packagemanager:{manager}"));
     }
-    for (set, entries) in &sets {
-        let installs = matches!(set.as_str(), "bootstrap" | "image") || set == &image_type;
-        let removes = matches!(set.as_str(), "delete" | "uninstall");
+    for set in &sets {
+        let installs = matches!(set.kind.as_str(), "bootstrap" | "image") || set.kind == image_type;
+        let removes = matches!(set.kind.as_str(), "delete" | "uninstall");
         if !installs && !removes {
+            // Inactive for the chosen type: modelled and
+            // declared build-type sets are excluded whole;
+            // a set naming no modelled or declared type
+            // is not a shape the install logic can judge.
+            if !BUILD_TYPE_SETS.contains(&set.kind.as_str())
+                && !declared_types.iter().any(|declared| declared == &set.kind)
+            {
+                return Err(unsupported(format!(
+                    "kiwi packages type {:?} is not modelled; refusing",
+                    set.kind
+                )));
+            }
             continue;
         }
-        for entry in entries {
+        if let Some(attribute) = set.unmodelled_attribute {
+            return Err(unsupported(format!(
+                "kiwi packages {attribute} is not modelled; refusing"
+            )));
+        }
+        for entry in &set.entries {
             match entry {
                 PackageEntry::Other(element) => {
                     return Err(unsupported(format!(
@@ -674,11 +720,15 @@ fn parse_kiwi(text: &str, target_arch: &str) -> Result<KiwiRecipe, BackendError>
                     )));
                 }
                 PackageEntry::Package { name, arch } => {
+                    let name = name.as_deref().ok_or_else(|| {
+                        BackendError::InvalidRecipe("kiwi <package> carries no name".into())
+                    })?;
+                    validate_bare_name("kiwi package name", name)?;
                     if installs
                         && arch_applies(arch.as_deref(), target_arch)?
                         && !packages.iter().any(|seen: &String| seen == name)
                     {
-                        packages.push(name.clone());
+                        packages.push(name.to_owned());
                     }
                 }
             }
@@ -4640,6 +4690,54 @@ mod tests {
                 "grub2"
             ]
         );
+    }
+
+    #[test]
+    fn build_type_sets_for_modelled_types_install() {
+        // A packages set naming the chosen modelled type
+        // installs for that type, including the offline
+        // archive types and a declared type outside the
+        // historical build-type list; a set naming a
+        // declared non-primary type is inactive, and a set
+        // naming no modelled or declared type refuses.
+        for image_type in ["wsl", "appx", "tbz", "qcow2"] {
+            let text = RECIPE.replace("oem", image_type).replace(
+                "</image>",
+                &format!(
+                    "<packages type=\"{image_type}\"><package name=\"grub2\"/></packages></image>"
+                ),
+            );
+            let deps = deps_of(&text);
+            assert!(
+                deps.iter().any(|dep| dep == "grub2"),
+                "{image_type}: {deps:?}"
+            );
+            assert!(
+                deps.iter()
+                    .any(|dep| dep == &format!("kiwi-image:{image_type}")),
+                "{image_type}: {deps:?}"
+            );
+        }
+        // Declared beside the primary type: inactive whole,
+        // collection entries and set attributes included.
+        let text = RECIPE
+            .replace(
+                "<type image=\"oem\" filesystem=\"ext4\"/>",
+                "<type image=\"oem\" filesystem=\"ext4\" primary=\"true\"/><type image=\"wsl\"/>",
+            )
+            .replace(
+                "</image>",
+                "<packages type=\"wsl\" patternType=\"onlyRequired\">                 <package name=\"wsl-only\"/><namedCollection name=\"base\"/></packages></image>",
+            );
+        assert!(!deps_of(&text).iter().any(|dep| dep == "wsl-only"));
+        // No declared or modelled type by that name: refuse.
+        let text = RECIPE.replace(
+            "</image>",
+            "<packages type=\"banana\"><package name=\"grub2\"/></packages></image>",
+        );
+        let (_dir, request) = request_with(&text);
+        let error = KiwiBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("banana"), "{error}");
     }
 
     #[test]

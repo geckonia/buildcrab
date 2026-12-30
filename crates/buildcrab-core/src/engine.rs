@@ -29,7 +29,8 @@ use crate::backend::{
 };
 use crate::contract::{
     ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
-    RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict, validate_declared_url,
+    RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict, is_unsafe_build_root,
+    validate_declared_url,
 };
 use crate::install::{ExecutorErrorKind, StepExecutor, StepReport, StepsError, execute_steps};
 use crate::metrics::{Metrics, stage_metric};
@@ -1064,10 +1065,9 @@ fn validate_and_plan<'a>(
     let selected = select_backend(request, registry)?;
     let (key, backend) = (selected.key(), selected.backend());
     state.backend = Some(key.to_owned());
-    // One declaration snapshot: init validation, claimed-set
-    // validation, and matching all read it, never the trait
-    // again. Its id must still be the registry key selection
-    // bound to.
+    // One declaration snapshot: init validation and matching
+    // all read it, never the trait again. Its id must still
+    // be the registry key selection bound to.
     let snapshot = backend_snapshot(backend);
     if snapshot.id != key {
         return Err(Failure::unsupported(format!(
@@ -1082,8 +1082,9 @@ fn validate_and_plan<'a>(
     // validate_backend_init: the trait contract is engine
     // enforced.
     backend.validate_init(request).map_err(backend_failure)?;
-    // The parity registry shape validates whole.
-    snapshot.info().map_err(backend_failure)?;
+    // Declaration shape validates; the claimed parity record
+    // does not gate execution, only info output.
+    snapshot.validate_declarations().map_err(backend_failure)?;
     let plan = backend
         .plan(&PlanContext::new(request, mode))
         .map_err(backend_failure)?;
@@ -1503,10 +1504,15 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
     // backend cannot mask an invalid field.
     crate::sccache::validate(request).map_err(|error| Failure::unsupported(error.to_string()))?;
     let root = physical(request.root_layout().root(), "build root")?;
-    if root.parent().is_none() {
+    // The contract refuses a shallow system or home root as
+    // spelled; the physical location is judged too, so a
+    // symlinked parent cannot alias a dedicated spelling
+    // onto one Clean would wipe.
+    if is_unsafe_build_root(&root) {
         return Err(Failure::invalid(format!(
-            "build root {} is the filesystem root",
-            request.root_layout().root().display()
+            "build root {} resolves to {}, a shallow system or home directory; refusing",
+            request.root_layout().root().display(),
+            root.display()
         )));
     }
     let sources = physical(request.sources(), "source tree")?;
@@ -1880,6 +1886,23 @@ fn ensure_root(request: &BuildRequest) -> Result<PathBuf, Failure> {
         return Err(Failure::invalid(
             "refusing to prepare the filesystem root as a build root",
         ));
+    }
+    // Re-judge the physical root immediately before preparing
+    // it: a parent symlink swapped since validation must not
+    // redirect the clean (or the layout writes) onto a system
+    // or home directory. The physical judge carries a
+    // nonexistent leaf, so a swapped parent cannot hide
+    // behind the leaf not resolving yet; a root that does
+    // not resolve at all keeps the existing handling below.
+    if let Ok(physical) = crate::paths::physical_path(root)
+        && is_unsafe_build_root(&physical)
+    {
+        return Err(Failure::invalid(format!(
+            "refusing to prepare build root {}: it resolves to {}, \
+             a shallow system or home directory",
+            root.display(),
+            physical.display()
+        )));
     }
     if request.root_preparation() == RootPreparation::Clean {
         match crate::paths::named_symlink_metadata(root) {
@@ -2833,19 +2856,28 @@ mod tests {
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
         assert!(!executor.ran.is_empty());
 
-        // A duplicate claimed sibling refuses the whole set at
-        // init, even though one entry matches the request.
+        // A malformed, duplicate, or foreign claimed set is a
+        // broken parity record, never an execution gate: the
+        // build proceeds, and only info output refuses it.
         const DUPLICATE: &[Claimed] = &[CLAIMED[0], CLAIMED[0]];
-        let mut backend = FakeBackend::new(Behavior::Success);
-        backend.claimed = DUPLICATE;
-        let mut executor = make_executor(&fixture, Behavior::Success);
-        let verdict = run(&fixture.request, &registry(backend), &mut executor);
-        assert_eq!(verdict.stage().known(), Some(Stage::Init), "{verdict:?}");
-        assert_eq!(
-            verdict.error_kind().and_then(|kind| kind.known()),
-            Some(ErrorKind::Unsupported)
-        );
-        assert!(executor.ran.is_empty());
+        const FOREIGN: &[Claimed] = &[Claimed {
+            format: "other",
+            ..CLAIMED[0]
+        }];
+        const MALFORMED: &[Claimed] = &[Claimed {
+            distro: "not canonical!",
+            ..CLAIMED[0]
+        }];
+        for claimed in [DUPLICATE, FOREIGN, MALFORMED] {
+            let mut backend = FakeBackend::new(Behavior::Success);
+            backend.claimed = claimed;
+            let registry = registry(backend);
+            assert!(info(&registry).is_err(), "{claimed:?}");
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(&fixture.request, &registry, &mut executor);
+            assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+            assert!(!executor.ran.is_empty());
+        }
 
         for request in [
             fixture
@@ -4908,6 +4940,54 @@ mod tests {
         let request = fixture.request.clone().with_dependencies(deps);
         let error = validate_paths(&request).unwrap_err();
         assert!(error.diagnostic.contains("overlaps"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_paths_refuses_root_aliased_onto_system_directory() {
+        // The root as spelled is dedicated, but a symlinked
+        // parent resolves it onto /tmp: Clean would wipe the
+        // system directory, so the physical root refuses.
+        let fixture = make_fixture();
+        let link = fixture.dir.path().join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources().to_owned(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(link.join("tmp")).unwrap(),
+        )
+        .unwrap();
+        let error = validate_paths(&request).unwrap_err();
+        assert!(
+            error.diagnostic.contains("shallow system or home"),
+            "{error:?}"
+        );
+        // The same physical root refuses again immediately
+        // before preparation, and so does a nonexistent leaf
+        // a symlinked parent aliases onto a home base:
+        // preparation must not create it there.
+        let error = ensure_root(&request).unwrap_err();
+        assert!(
+            error.diagnostic.contains("shallow system or home"),
+            "{error:?}"
+        );
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources().to_owned(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(link.join("var/home/buildcrab-test-user")).unwrap(),
+        )
+        .unwrap();
+        let error = ensure_root(&request).unwrap_err();
+        assert!(
+            error.diagnostic.contains("shallow system or home"),
+            "{error:?}"
+        );
     }
 
     #[test]

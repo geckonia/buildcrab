@@ -66,7 +66,7 @@ use buildcrab_core::backend::{InputSource, Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, ErrorKind,
     MaterializedInput, Outcome, RetryHint, RootLayout, RootPreparation, SbomConfig, Stage,
-    StagingMode, Verdict,
+    StagingMode, Verdict, is_unsafe_build_root,
 };
 use buildcrab_core::engine;
 use buildcrab_core::{named_symlink_metadata, physical_path};
@@ -4666,8 +4666,13 @@ fn marked_lifecycle_root(args: &ObsArgs, env: &Env, verb: &str) -> Result<PathBu
     let raw = raw_root_path(args, env);
     let root = physical_path(&raw)
         .map_err(|error| format!("cannot resolve build root {}: {error}", raw.display()))?;
-    if root.parent().is_none() {
-        return Err(format!("refusing to {verb} {}", root.display()));
+    if root.parent().is_none() || is_unsafe_build_root(&root) {
+        // A marker planted in a system or home directory does
+        // not make it a build root a lifecycle verb may wipe.
+        return Err(format!(
+            "refusing to {verb} {}: a shallow system or home directory is not a build root",
+            root.display()
+        ));
     }
     match named_symlink_metadata(&raw) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -6504,8 +6509,14 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
 /// named, not its target) and must have a parent, so `/` and
 /// a symlinked stock root refuse instead of being deleted.
 fn adopt_unmarked_root(root: &Path, raw: &Path) -> Result<(), String> {
-    if root.parent().is_none() {
-        return Err(format!("refusing to clean {}", root.display()));
+    if root.parent().is_none() || is_unsafe_build_root(root) {
+        // --clean adoption deletes the whole root; a shallow
+        // system or home directory is never adoptable, however
+        // explicitly the caller ordered the clean.
+        return Err(format!(
+            "refusing to clean {}: a shallow system or home directory is not a build root",
+            root.display()
+        ));
     }
     for named in [raw, root] {
         // As named, never as spelled: `link/` and `link/.`
@@ -10265,6 +10276,21 @@ mod tests {
                 "root spelling {root}"
             );
             assert!(marked.join(ENGINE_MARKER).exists(), "root spelling {root}");
+        }
+    }
+
+    #[test]
+    fn adopt_refuses_shallow_system_and_home_roots() {
+        // Nonexistent shapes: a regressed guard fails on stat
+        // naming no shallow refusal, instead of deleting a
+        // real system directory to prove the point.
+        for root in [
+            "/home/buildcrab-no-such-user",
+            "/Users/buildcrab-no-such-user",
+            "/Volumes/buildcrab-no-such-volume",
+        ] {
+            let error = adopt_unmarked_root(Path::new(root), Path::new(root)).unwrap_err();
+            assert!(error.contains("shallow system or home"), "{root}: {error}");
         }
     }
 

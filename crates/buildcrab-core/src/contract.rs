@@ -753,6 +753,76 @@ fn validate_relative_path(field: &'static str, path: &Path) -> Result<(), Contra
     Ok(())
 }
 
+/// Whether an absolute path names a shallow system directory
+/// or a home directory itself, never a dedicated build root:
+/// the filesystem root, a system-tree ancestor (`/tmp`,
+/// `/var/tmp`, `/usr/src`, ...), a home directory
+/// (`/home/<user>`, `/Users/<user>`, `/var/home/<user>`,
+/// `/run/user/<uid>`, `/root`), a mount root
+/// (`/Volumes/<name>`, `/efi`, `/boot/efi`), or a macOS system
+/// directory. Clean deletes every entry beneath the root and Init writes the
+/// layout into it, so naming one of these is a misconfig that
+/// would wipe or pollute caller data; a dedicated directory
+/// below one (`/var/tmp/build-root`, `/home/<user>/build-root`,
+/// `/buildroot`) is ordinary. Judged lexically on the normal
+/// components, case-insensitively: on a case-insensitive
+/// filesystem `/TMP` and `C:\WINDOWS` name the same system
+/// directories, and refusing a case variant on a
+/// case-sensitive filesystem costs a dedicated spelling, not
+/// data. Callers with a physical path judge that, so a
+/// symlinked parent cannot alias a dedicated spelling onto a
+/// system directory. A non-UTF-8 component judges as a
+/// wildcard name: it can be the `<user>`/`<name>` a pattern
+/// refuses, never a known system name, so the home and mount
+/// patterns still refuse while a dedicated leaf below a
+/// system directory stays ordinary. The macOS physical
+/// spellings of the same directories (`/private/var/tmp`,
+/// `/System/Volumes/Data/home/<user>`) refuse likewise, so
+/// a physical judge sees through the `/var` and `/home`
+/// symlinks.
+pub fn is_unsafe_build_root(path: &Path) -> bool {
+    let mut names = Vec::new();
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            names.push(match name.to_str() {
+                Some(name) => name.to_ascii_lowercase(),
+                // Wildcard name (see the doc bound): the
+                // sentinel matches no known system name, so
+                // only the `<user>`/`<name>` patterns judge it.
+                None => "\0".to_owned(),
+            });
+        }
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    match names.as_slice() {
+        [] => true,
+        ["home", _] | ["users", _] | ["volumes", _] => true,
+        ["var", "home"] | ["var", "home", _] => true,
+        ["run", "user"] | ["run", "user", _] => true,
+        ["boot", "efi"] => true,
+        ["private", "tmp" | "var" | "etc"] => true,
+        ["private", "var", "tmp" | "run"] => true,
+        ["private", "var", "home"] | ["private", "var", "home", _] => true,
+        ["system", "volumes", "data", "home" | "users"] => true,
+        ["system", "volumes", "data", "home" | "users", _] => true,
+        [
+            "applications"
+            | "efi"
+            | "library"
+            | "private"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "snap"
+            | "system"
+            | "users"
+            | "volumes"
+            | "windows",
+        ] => true,
+        _ => is_system_tree_ancestor(&names.iter().collect::<PathBuf>()),
+    }
+}
+
 fn validate_root_path(path: &Path) -> Result<(), ContractError> {
     let text = validate_path_text("root", path)?;
     if !path.is_absolute() {
@@ -782,6 +852,14 @@ fn validate_root_path(path: &Path) -> Result<(), ContractError> {
             field: "root",
             path: path.to_owned(),
             reason: "must not be the filesystem root",
+        });
+    }
+    if is_unsafe_build_root(path) {
+        return Err(ContractError::InvalidPath {
+            field: "root",
+            path: path.to_owned(),
+            reason: "must not be a shallow system or home directory; \
+                     name a dedicated directory below it",
         });
     }
     Ok(())
@@ -2880,11 +2958,16 @@ pub fn is_system_tree_ancestor(path: &Path) -> bool {
         let Component::Normal(name) = component else {
             return false;
         };
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        components.push(name);
+        // A non-UTF-8 component is a wildcard name, as in
+        // `is_unsafe_build_root`: `dev/<name>` still refuses
+        // at any depth, a dedicated leaf below a system
+        // directory stays ordinary.
+        components.push(match name.to_str() {
+            Some(name) => name.to_owned(),
+            None => "\0".to_owned(),
+        });
     }
+    let components: Vec<&str> = components.iter().map(String::as_str).collect();
     match components.as_slice() {
         [] => true,
         [first, ..] if matches!(*first, "dev" | "proc" | "sys") => true,
@@ -2933,8 +3016,11 @@ pub fn is_system_tree_ancestor(path: &Path) -> bool {
 
 /// Directory layout of one build root.
 ///
-/// The root is absolute; every named directory is a component-clean
-/// relative path under it, and no two named directories coincide.
+/// The root is absolute and dedicated: never a shallow system
+/// or home directory ([`is_unsafe_build_root`]), because Clean
+/// deletes every entry beneath it. Every named directory is a
+/// component-clean relative path under it, and no two named
+/// directories coincide.
 /// Named directories may nest inside one another. No named
 /// directory is a system-tree ancestor
 /// ([`is_system_tree_ancestor`]): layout directories are created
@@ -6799,6 +6885,94 @@ mod tests {
         let reparsed: Verdict =
             serde_json::from_str(&serde_json::to_string(&refusal).unwrap()).unwrap();
         assert_eq!(reparsed, refusal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_layout_refuses_shallow_system_and_home_roots() {
+        // Clean deletes every entry beneath the root, so a
+        // shallow system directory or a home directory itself
+        // must never be a build root: a plausible misconfig
+        // would wipe caller data. A dedicated directory below
+        // one stays ordinary.
+        for root in [
+            "/tmp",
+            "/home",
+            "/home/user",
+            "/Users/user",
+            "/var",
+            "/var/tmp",
+            "/usr",
+            "/usr/src",
+            "/etc",
+            "/opt",
+            "/srv",
+            "/root",
+            "/private/tmp",
+            "/Volumes/data",
+            "/var/home",
+            "/var/home/user",
+            "/run/user",
+            "/run/user/1000",
+            "/efi",
+            "/boot/efi",
+            "/private/var/tmp",
+            "/private/var/home/user",
+            "/System/Volumes/Data/home/user",
+            "/System/Volumes/Data/Users/user",
+            "/TMP",
+            "/Home/User",
+            "/WINDOWS",
+            "/Program Files",
+        ] {
+            assert!(RootLayout::new(root).is_err(), "{root}");
+            let wire = serde_json::json!({ "root": root });
+            assert!(
+                serde_json::from_value::<RootLayout>(wire).is_err(),
+                "wire {root}"
+            );
+        }
+        for root in [
+            "/buildroot",
+            "/tmp/build-root",
+            "/var/tmp/build-root",
+            "/home/user/build-root",
+            "/Users/user/build-root",
+            "/srv/build-root",
+            "/var/home/user/build-root",
+            "/run/user/1000/build-root",
+            "/run/build-root",
+            "/private/var/tmp/build-root",
+            "/System/Volumes/Data/home/user/build-root",
+            "/build/root",
+            "/BuildRoot",
+        ] {
+            assert!(RootLayout::new(root).is_ok(), "{root}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_build_root_judges_non_utf8_component_as_wildcard_name() {
+        // A physical home or mount root whose name is not
+        // UTF-8 is still that home or mount root: the
+        // component judges as the `<user>`/`<name>` the
+        // patterns refuse, never as a known system name, so
+        // a dedicated leaf below a system directory (or
+        // below the home itself) stays ordinary.
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = OsStr::from_bytes(b"user-\xff");
+        for base in ["/home", "/Users", "/Volumes", "/var/home", "/run/user"] {
+            assert!(is_unsafe_build_root(&Path::new(base).join(name)), "{base}");
+        }
+        assert!(!is_unsafe_build_root(&Path::new("/var/tmp").join(name)));
+        assert!(!is_unsafe_build_root(
+            &Path::new("/home").join(name).join("build-root")
+        ));
+        assert!(is_system_tree_ancestor(&Path::new("dev").join(name)));
+        assert!(!is_system_tree_ancestor(&Path::new("etc").join(name)));
     }
 
     #[test]

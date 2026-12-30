@@ -29,8 +29,10 @@
 //! extra system installation shadows the staged refs. The
 //! OBS closure shape (every dependency an `.rpm`) installs
 //! the cumulated closure and unpacks the runtime/SDK
-//! tarballs, pinning the same installation directories and
-//! cleaning pre-held refs first. Any other resolved
+//! tarballs with judged tar extraction (see
+//! `judged_tar_extract_step`), pinning the same
+//! installation directories and cleaning pre-held refs
+//! first. Any other resolved
 //! dependency — an undeclared name, a missing runtime or
 //! SDK, a tarball location, a mixed shape — refuses naming
 //! the construct. With no
@@ -2880,22 +2882,18 @@ fn rpm_closure_install_plan(
         ("unpack-runtime", &manifest.runtime),
         ("unpack-sdk", &manifest.sdk),
     ] {
-        steps.push(Step::install(
-            id,
+        steps.push(super::judged_tar_extract_step(
+            id.to_owned(),
             InstallPhase::Finalize,
-            BuildCommand::new(
-                "tar",
-                vec![
-                    "-xzf".into(),
-                    format!(
-                        "{SYSTEM_DIR}/tars/{ref_id}-{}.tar.gz",
-                        manifest.runtime_version
-                    ),
-                    "-C".into(),
-                    format!("{SYSTEM_DIR}/runtime"),
-                ],
-            )?,
-        ));
+            "flatpak runtime",
+            StepText::literal(format!(
+                "{SYSTEM_DIR}/tars/{ref_id}-{}.tar.gz",
+                manifest.runtime_version
+            )),
+            StepText::literal(format!("{SYSTEM_DIR}/runtime")),
+            "--gzip",
+            &[],
+        )?);
     }
     Ok(RuntimeInstall {
         plan: InstallPlan::new(steps)
@@ -6143,17 +6141,19 @@ modules:
                 .iter()
                 .any(|arg| arg == "--replacepkgs")
         );
+        assert_eq!(steps[7].command.program(), "sh");
         assert_eq!(
-            steps[7].command.args(),
+            steps[7].command.args()[2..],
             [
-                "-xzf",
+                "buildcrab-tar-extract",
+                "flatpak runtime",
                 "var/lib/flatpak/tars/org.example.Platform-1.tar.gz",
-                "-C",
-                "var/lib/flatpak/runtime"
+                "var/lib/flatpak/runtime",
+                "--gzip"
             ]
         );
         assert_eq!(
-            steps[8].command.args()[1],
+            steps[8].command.args()[4],
             "var/lib/flatpak/tars/org.example.Sdk-1.tar.gz"
         );
         // Chroot shape: builder as root with the no-userns

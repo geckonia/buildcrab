@@ -8,8 +8,9 @@
 //! execution mode. The caller resolves the dependency closure
 //! (the OBS scheduler parses `APKBUILD` server-side), the
 //! engine unpacks the bootstrap set (preinstall and
-//! vminstall) into the root with
-//! host tar (the host has no apk), initialises the apk
+//! vminstall) into the root with judged host tar
+//! extraction (the host has no apk; see
+//! `judged_tar_extract_step`), initialises the apk
 //! database, installs the caller-resolved closure in one
 //! chroot `apk add --allow-untrusted` transaction, and
 //! `abuild -m`
@@ -212,8 +213,11 @@ impl RecipeBackend for ApkBackend {
         // apk, so the bootstrap set (preinstall and
         // vminstall: apk-tools, busybox, coreutils, musl,
         // ...) is unpacked into the empty root with
-        // host tar, the apk database initialised in the
-        // chroot, then every resolved package installed in
+        // host tar, members judged before extraction
+        // where stock extracts unjudged (see
+        // `judged_tar_extract_step`), the apk database
+        // initialised in the chroot, then every resolved
+        // package installed in
         // one chroot `apk add` transaction (scripts run,
         // honouring runscripts). Staged files are trusted
         // as placed by the caller, hence --allow-untrusted;
@@ -232,14 +236,15 @@ impl RecipeBackend for ApkBackend {
                 continue;
             }
             let file = staged_path(path)?;
-            install_steps.push(Step::install(
+            install_steps.push(super::judged_tar_extract_step(
                 format!("preinstall-{index}"),
                 InstallPhase::Prepare,
-                BuildCommand::new(
-                    "tar",
-                    vec!["-xzf".into(), format!("./{file}"), "-C".into(), ".".into()],
-                )?,
-            ));
+                "apk bootstrap",
+                StepText::literal(format!("./{file}")),
+                StepText::literal("."),
+                "--gzip",
+                &[],
+            )?);
         }
         if !install_steps.is_empty() {
             // Stock pkg_preinstall_apk removes .PKGINFO
@@ -1568,15 +1573,32 @@ mod tests {
         // validation). Then initdb in the chroot and one
         // chroot apk add transaction over every resolved
         // package.
-        assert_eq!(steps[0].command.program(), "tar");
+        assert_eq!(steps[0].command.program(), "sh");
         assert_eq!(
-            steps[0].command.args(),
-            ["-xzf", "./deps/0-musl-1.2.5-r0.apk", "-C", "."]
+            steps[0].command.args()[2..],
+            [
+                "buildcrab-tar-extract",
+                "apk bootstrap",
+                "./deps/0-musl-1.2.5-r0.apk",
+                ".",
+                "--gzip"
+            ]
         );
-        assert_eq!(steps[1].command.program(), "tar");
+        assert!(
+            steps[0].command.args()[1].contains("--no-same-owner"),
+            "{:?}",
+            steps[0].command.args()
+        );
+        assert_eq!(steps[1].command.program(), "sh");
         assert_eq!(
-            steps[1].command.args(),
-            ["-xzf", "./deps/1-busybox-1.36.1-r31.apk", "-C", "."]
+            steps[1].command.args()[2..],
+            [
+                "buildcrab-tar-extract",
+                "apk bootstrap",
+                "./deps/1-busybox-1.36.1-r31.apk",
+                ".",
+                "--gzip"
+            ]
         );
         assert_eq!(steps[2].command.program(), "sh");
         assert!(!steps[0].sys_chroot && !steps[1].sys_chroot && !steps[2].sys_chroot);
@@ -1636,7 +1658,7 @@ mod tests {
         );
         let built = plan(&vminstall).unwrap();
         let steps = built.install().steps();
-        assert_eq!(steps[0].command.program(), "tar", "{steps:?}");
+        assert_eq!(steps[0].command.program(), "sh", "{steps:?}");
         assert!(
             steps[0]
                 .command

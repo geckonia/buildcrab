@@ -3660,7 +3660,6 @@ fn transform_step(
             build_dir: workdir(build_dir)?,
         },
     )
-    .with_workdir(workdir(build_dir)?)
     .with_env(reproducible_step_env(request)?))
 }
 
@@ -4300,8 +4299,7 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
             source_dir: workdir(source_dir)?,
             overlays: overlays.to_vec(),
         },
-    )
-    .with_workdir(workdir(source_dir)?))
+    ))
 }
 
 /// The `build.origtar` export step for the control form:
@@ -4401,8 +4399,7 @@ fn obscpio_step(
             extracted: workdir(extracted)?,
             remove_archive: archive_dir == extracted,
         },
-    )
-    .with_workdir(workdir(extracted)?))
+    ))
 }
 
 /// The deb reproducible profile environment for the build
@@ -4456,7 +4453,6 @@ fn build_date_pin_step(
             changelog: workdir(&source_dir.join("debian/changelog"))?,
         },
     )
-    .with_workdir(workdir(source_dir)?)
     .with_env(reproducible_step_env(request)?))
 }
 
@@ -4470,7 +4466,6 @@ fn epoch_step(request: &BuildRequest, source_dir: &Path) -> Result<Step, Backend
             changelog: workdir(&source_dir.join("debian/changelog"))?,
         },
     )
-    .with_workdir(workdir(source_dir)?)
     .with_env(reproducible_step_env(request)?))
 }
 
@@ -4531,8 +4526,7 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
             version: stamp.version.clone(),
             stamped: stamp.stamped.clone(),
         },
-    )
-    .with_workdir(workdir(extracted)?))
+    ))
 }
 
 /// The baselibs generation step: for each judged pair,
@@ -6803,8 +6797,9 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].id, "deb-overlay");
         assert_eq!(
-            plan.build_steps()[0].effective_workdir().as_str(),
-            "/usr/src/packages/SOURCES"
+            plan.build_steps()[0].workdir,
+            None,
+            "op paths are root-relative"
         );
         let build = plan
             .build_steps()
@@ -6876,8 +6871,9 @@ mod tests {
             .plan(&PlanContext::new(&sub, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(
-            plan.build_steps()[0].effective_workdir().as_str(),
-            "/usr/src/packages/SOURCES/sub"
+            plan.build_steps()[0].workdir,
+            None,
+            "op paths are root-relative"
         );
         // A symlinked recipe file refuses: declaration
         // would scan the physical target directory while
@@ -7744,7 +7740,7 @@ mod tests {
                 "lintian"
             ]
         );
-        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        assert_eq!(steps[1].workdir, None, "op paths are root-relative");
         assert!(matches!(steps[1].op, Some(StepOp::DebObscpio { .. })));
         let _ = std::fs::remove_dir_all(dir);
 
@@ -8395,7 +8391,7 @@ mod tests {
         assert_eq!(steps.len(), 6);
         assert_eq!(steps[0].id, "dpkg-source");
         assert_eq!(steps[1].id, "deb-release-stamp");
-        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        assert_eq!(steps[1].workdir, None, "op paths are root-relative");
         assert!(matches!(
             &steps[1].op,
             Some(StepOp::DebStamp { source, version, stamped, .. })
@@ -9033,10 +9029,7 @@ mod tests {
             .unwrap();
         let steps = plan.build_steps();
         assert_eq!(steps[0].id, "deb-overlay");
-        assert_eq!(
-            steps[0].effective_workdir().as_str(),
-            "/usr/src/packages/SOURCES"
-        );
+        assert_eq!(steps[0].workdir, None, "op paths are root-relative");
         assert!(matches!(
             &steps[0].op,
             Some(StepOp::DebOverlay { overlays, .. })
@@ -9124,8 +9117,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            plan.build_steps()[0].effective_workdir().as_str(),
-            "/usr/src/packages/SOURCES"
+            plan.build_steps()[0].workdir,
+            None,
+            "op paths are root-relative"
         );
         assert!(matches!(
             plan.build_steps()[0].op,

@@ -231,3 +231,39 @@ fn step_cgroup_placement_and_keep_identity() {
         dir.report_text()
     );
 }
+
+#[test]
+fn declared_umask_sets_the_step_mask() {
+    // The typed umask declaration reaches the step
+    // process through the helper: the step reports the
+    // declared mask and a file it creates carries the
+    // mode that mask leaves, whatever the ambient mask
+    // of the test process is.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = ProbeDir::new("umask");
+    let uid = current_uid().to_string();
+    let gid = current_gid().to_string();
+    let created = dir.path().join("created");
+    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
+        .arg("--buildcrab-exec-as")
+        .arg(&uid)
+        .arg(&gid)
+        .arg(&dir.report)
+        .arg("1")
+        .arg("PATH=/usr/bin:/bin")
+        .arg("--keep-identity")
+        .arg("--umask")
+        .arg("0077")
+        .arg("--")
+        .args(["sh", "-c", &format!("umask; touch {}", created.display())])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(stdout.trim(), "0077", "{stdout}");
+    let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "created mode {mode:04o}");
+    assert_eq!(dir.report_text(), "");
+}

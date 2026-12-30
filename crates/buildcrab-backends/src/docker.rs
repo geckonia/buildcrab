@@ -4289,7 +4289,10 @@ mod tests {
         // Typed operation shape: rootless unpack and the
         // nested-userns image-rpm chroot ride the job,
         // never a shell script on the step.
-        assert_eq!(step.run_as, buildcrab_core::runner::RunAs::BuildUser);
+        // The operation runs in the engine process; the
+        // rootless shape rides the job, not the step
+        // identity.
+        assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
         assert!(record.contains("PackageLists"), "{record}");
         assert!(record.contains("rootless: true"), "{record}");
         assert!(record.contains("nested_chroot: true"), "{record}");

@@ -6,12 +6,19 @@ hand; nothing in this directory is applied automatically.
 
 ## Apply order
 
-Apply in filename order against the OBS tree root:
+Apply in filename order against the OBS tree root.
+The patch paths are relative to this buildcrab
+checkout, not to the OBS tree, so name both checkouts:
 
 ```sh
-git apply patches/obs/0001-worker-typed-manifest-verdict.patch
-git apply patches/obs/0002-worker-typed-records-collection.patch
+git -C /path/to/open-build-service apply \
+  /path/to/buildcrab/patches/obs/0001-worker-typed-manifest-verdict.patch
+git -C /path/to/open-build-service apply \
+  /path/to/buildcrab/patches/obs/0002-worker-typed-records-collection.patch
 ```
+
+Check first with `git -C /path/to/open-build-service
+apply --check <patch>` per patch, in the same order.
 
 Both patches touch only `src/backend/bs_worker`.
 

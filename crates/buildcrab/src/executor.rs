@@ -81,7 +81,8 @@ use std::time::{Duration, Instant};
 use buildcrab_core::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
     ProgramState, Step, StepExecutor, StepOutcome, classify_program_path, expand_step_argv_globs,
-    normalize_step_tar_xattrs, prepare_output_capture,
+    normalize_step_tar_xattrs, prepare_output_capture, run_typed_step, step_combination_refusal,
+    typed_step_env,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -2060,6 +2061,15 @@ impl StepExecutor for RootExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A refused declaration combination refuses here
+        // as in plan validation: no side is dropped.
+        if let Some(detail) = step_combination_refusal(step) {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares {detail}, which has no \
+                 execution meaning; refusing",
+                step.id
+            )));
+        }
         // A declared tar xattr archive under a mount the
         // chrooted step runs with names a different file
         // inside the chroot than the plain file below
@@ -2105,36 +2115,36 @@ impl StepExecutor for RootExecutor {
             }
             #[cfg(unix)]
             {
-                let root_prefix = self.root.to_string_lossy().into_owned();
-                let env: BTreeMap<String, String> = step
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.resolve(&root_prefix)))
-                    .collect();
-                return Ok(
-                    match buildcrab_core::image_operation::run_image_operation(
-                        operation, &self.root, &env,
-                    ) {
-                        Ok(output) => StepOutcome {
-                            exit_code: Some(0),
-                            signal: None,
-                            output,
-                            timed_out: false,
-                            stderr: String::new(),
-                            spool_error: None,
-                            exported_env: Default::default(),
+                // The step environment alone and the step
+                // timeout judge it, as in the container
+                // executor.
+                let env = typed_step_env(step, &self.root);
+                return run_typed_step(timeout, || {
+                    Ok(
+                        match buildcrab_core::image_operation::run_image_operation(
+                            operation, &self.root, &env,
+                        ) {
+                            Ok(output) => StepOutcome {
+                                exit_code: Some(0),
+                                signal: None,
+                                output,
+                                timed_out: false,
+                                stderr: String::new(),
+                                spool_error: None,
+                                exported_env: Default::default(),
+                            },
+                            Err(error) => StepOutcome {
+                                exit_code: Some(1),
+                                signal: None,
+                                output: format!("{}: {error}\n", step.id),
+                                timed_out: false,
+                                stderr: String::new(),
+                                spool_error: None,
+                                exported_env: Default::default(),
+                            },
                         },
-                        Err(error) => StepOutcome {
-                            exit_code: Some(1),
-                            signal: None,
-                            output: format!("{}: {error}\n", step.id),
-                            timed_out: false,
-                            stderr: String::new(),
-                            spool_error: None,
-                            exported_env: Default::default(),
-                        },
-                    },
-                );
+                    )
+                });
             }
         }
         // The step identity is set unconditionally: assuming an
@@ -2197,18 +2207,16 @@ impl StepExecutor for RootExecutor {
         // root on the host side; no command spawns and no
         // identity drop applies to the op itself.
         if step.op.is_some() {
-            let root_prefix = self.root.to_string_lossy().into_owned();
-            let mut env = BTreeMap::new();
-            for (key, value) in &step.env {
-                env.insert(key.clone(), value.resolve(&root_prefix));
-            }
+            let env = typed_step_env(step, &self.root);
             #[cfg(target_os = "linux")]
             let helper = self.helper.as_deref();
             #[cfg(not(target_os = "linux"))]
             let helper = std::env::current_exe().ok();
             #[cfg(not(target_os = "linux"))]
             let helper = helper.as_deref();
-            return buildcrab_core::step_op::run_op(step, &self.root, &env, helper);
+            return run_typed_step(timeout, || {
+                buildcrab_core::step_op::run_op(step, &self.root, &env, helper)
+            });
         }
         let expanded = expand_step_argv_globs(step, &self.root);
         let step = &expanded;
@@ -2416,8 +2424,18 @@ impl StepExecutor for RootExecutor {
         {
             cgroup.finish();
         }
+        #[cfg(not(target_os = "linux"))]
+        if step.umask.is_some() {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares a umask, which the \
+                 in-root executor sets through its Linux helper; \
+                 refusing instead of running under the ambient mask",
+                step.id
+            )));
+        }
         let mut command;
-        if same_identity && !chroot && !mount_root && step_cgroup.is_none() {
+        if same_identity && !chroot && !mount_root && step_cgroup.is_none() && step.umask.is_none()
+        {
             command = Command::new(effective.program());
             command.args(&args).env_clear().envs(&env);
         } else {
@@ -2474,10 +2492,14 @@ impl StepExecutor for RootExecutor {
                 }
                 if same_identity && !chroot && !mount_root {
                     // Routed through the helper solely for
-                    // cgroup placement: keep identity and
-                    // groups. Chroot/mount steps keep the
-                    // drop sequence they always ran.
+                    // cgroup placement or the declared
+                    // umask: keep identity and groups.
+                    // Chroot/mount steps keep the drop
+                    // sequence they always ran.
                     command.arg("--keep-identity");
+                }
+                if let Some(umask) = step.umask {
+                    command.arg("--umask").arg(format!("{umask:04o}"));
                 }
                 if chroot {
                     command
@@ -2843,6 +2865,7 @@ fn exec_helper(args: &[OsString]) -> i32 {
     };
     let mut step_cgroup: Option<OsString> = None;
     let mut keep_identity = false;
+    let mut umask: Option<u32> = None;
     let mut rest = rest;
     loop {
         match rest.first().map(OsString::as_os_str) {
@@ -2857,6 +2880,22 @@ fn exec_helper(args: &[OsString]) -> i32 {
             Some(token) if token == std::ffi::OsStr::new("--keep-identity") => {
                 keep_identity = true;
                 rest = &rest[1..];
+            }
+            Some(token) if token == std::ffi::OsStr::new("--umask") => {
+                let (Some(value), Some(tail)) = (rest.get(1), rest.get(2..)) else {
+                    eprintln!("unsupported: malformed {EXEC_AS_TOKEN} umask");
+                    return 125;
+                };
+                let Some(parsed) = value
+                    .to_str()
+                    .and_then(|value| u32::from_str_radix(value, 8).ok())
+                    .filter(|parsed| *parsed <= 0o777)
+                else {
+                    eprintln!("unsupported: malformed {EXEC_AS_TOKEN} umask");
+                    return 125;
+                };
+                umask = Some(parsed);
+                rest = tail;
             }
             _ => break,
         }
@@ -2975,6 +3014,12 @@ fn exec_helper(args: &[OsString]) -> i32 {
     } else if let Err(message) = drop_identity(uid, gid) {
         let _ = writeln!(report, "unsupported\t{message}");
         return 125;
+    }
+    if let Some(umask) = umask {
+        // The declared file-creation mask, set in this
+        // helper process alone before exec; the engine
+        // process mask never moves.
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(umask));
     }
     let mut command = Command::new(program);
     command.args(&rest[2..]).env_clear();
@@ -3298,6 +3343,30 @@ mod tests {
             "probe",
             BuildCommand::new(program, args.iter().map(|arg| (*arg).to_owned()).collect()).unwrap(),
         )
+    }
+
+    #[test]
+    fn typed_combination_refuses_in_executor_backstop() {
+        // Handed the step directly, bypassing plan
+        // validation, the executor refuses the same
+        // combination instead of dropping one side.
+        use buildcrab_core::install::{OutputCapture, StepOp};
+        use buildcrab_core::runner::PosixPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let step = Step::op(
+            "epoch",
+            StepOp::DebEpoch {
+                changelog: PosixPath::new("/src/debian/changelog").unwrap(),
+            },
+        )
+        .with_output_capture(OutputCapture::new(
+            PosixPath::new("/OTHER/report.txt").unwrap(),
+        ));
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert!(error.message.contains("output capture"), "{error}");
+        assert!(!dir.path().join("OTHER/report.txt").exists());
     }
 
     #[cfg(unix)]

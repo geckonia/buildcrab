@@ -3026,7 +3026,8 @@ modules:
                         "{label} {} env",
                         step.id
                     );
-                    assert_eq!(step.command.program(), "sh", "{label} {}", step.id);
+                    assert_eq!(step.command.program(), "rpm", "{label} {}", step.id);
+                    assert_eq!(step.umask, Some(0o022), "{label} {} umask", step.id);
                 }
             }
             std::fs::remove_dir_all(&dir).unwrap();

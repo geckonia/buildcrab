@@ -93,6 +93,25 @@
 //! same pax keyword and refuse instead of sorting. An
 //! epoch-less plan is the stock shape exactly; no
 //! epoch is invented.
+//!
+//! The four build steps are embedded shell by
+//! justification, counted in the shell allowlist: each
+//! is a root step declaring sys-chroot, and each judges
+//! the root closure's own tools in the root namespace
+//! -- the records step queries the installed rpmdb
+//! with the root's `rpm`, the tar step enumerates the
+//! root top level and picks the root's GNU tar or
+//! bsdtar spelling, the compression step picks the
+//! closure's zstd or gzip by presence, and the info
+//! step publishes exclusively in the root. A typed op
+//! or image operation runs in the engine process on
+//! the host side of the root, so flipping these would
+//! judge host tools and a host rpmdb, or none, in
+//! place of the closure's -- a different build, not a
+//! typed spelling of this one. They flip when a typed
+//! in-root operation mechanism exists; until then the
+//! scripts stay fixed text with values as positional
+//! parameters, never interpolated.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
@@ -941,21 +960,10 @@ impl RecipeBackend for PreinstallImageBackend {
         // symlinked or regular-file path is removed rather
         // than followed or refused on a raw mkdir error.
         let records = installed_records(request)?;
-        // Under a declared epoch the records directory and
-        // files are tar members, so their modes pin to the
-        // canonical umask instead of the ambient one; the
-        // epoch-less shape stays stock exactly.
-        let records_umask = if request.source_date_epoch().is_some() {
-            "umask 0022; "
-        } else {
-            ""
-        };
         let mut records_args = vec![
             StepText::literal("-c"),
             StepText::literal(
-                [
-                    records_umask,
-                    "root=$1; shift; \
+                ["root=$1; shift; \
                  command -v rpm >/dev/null 2>&1 || { \
                  echo \"preinstallimage root carries no rpm to judge \
                  .preinstall_image records; refusing\" >&2; exit 1; }; \
@@ -1004,8 +1012,7 @@ impl RecipeBackend for PreinstallImageBackend {
                  *) stamp=\"$buildtime-$arch\" ;; esac; \
                  printf '%s %s-%s %s\\n' \"$md5\" \"$name\" \"$evr\" \
                  \"$stamp\" > \"$root/.preinstall_image/$pkg\" || exit 1; \
-                 done",
-                ]
+                 done"]
                 .concat(),
             ),
             StepText::literal("sh"),
@@ -1016,13 +1023,22 @@ impl RecipeBackend for PreinstallImageBackend {
             records_args.push(StepText::literal(*hdrmd5));
         }
         let profile_env = reproducible_step_env(request)?;
-        let records_step = Step::build(
+        let mut records_step = Step::build(
             "preinstallimage-records",
             BuildCommand::new_typed("sh", records_args)?,
         )
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true)
         .with_env(profile_env.clone());
+        if request.source_date_epoch().is_some() {
+            // Under a declared epoch the records
+            // directory and files are tar members, so
+            // their modes pin to the canonical umask
+            // instead of the ambient one; the epoch-less
+            // shape stays stock exactly. Declared, not
+            // a shell prefix.
+            records_step = records_step.with_umask(0o022);
+        }
         // Under a declared epoch the tar spelling pins
         // member mtimes to the clamp, drops owner names,
         // sorts members bytewise, deletes pax atime/ctime,
@@ -2147,7 +2163,13 @@ mod tests {
                 .all(|step| step.normalize_tar_xattrs.is_none()),
             "epoch-less plan declares no xattr ordering"
         );
-        assert!(!script(&plan, "preinstallimage-records").contains("umask"));
+        assert!(
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == "preinstallimage-records")
+                .is_some_and(|step| step.umask.is_none()),
+            "epoch-less records declare no umask"
+        );
         let compress = script(&plan, "preinstallimage-compress");
         assert!(
             compress.contains("zstd --no-progress --rm -19 -T0"),
@@ -2196,7 +2218,10 @@ mod tests {
             }
         }
         assert!(
-            script(&plan, "preinstallimage-records").contains("umask 0022; root="),
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == "preinstallimage-records")
+                .is_some_and(|step| step.umask == Some(0o022)),
             "records modes pin under epoch"
         );
         let tar = script(&plan, "preinstallimage-tar");

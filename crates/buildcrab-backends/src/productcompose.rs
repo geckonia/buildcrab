@@ -2289,36 +2289,24 @@ impl RecipeBackend for ProductComposeBackend {
         // follow the profile instead of the ambient
         // umask; the epoch-less invocation is the stock
         // shape exactly.
-        let command = if request.source_date_epoch().is_some() {
-            let mut wrapped = vec![
-                StepText::literal("-c"),
-                StepText::literal("umask 0022; exec \"$@\""),
-                StepText::literal("product-composer"),
-                StepText::literal("product-composer"),
-            ];
-            wrapped.extend(args);
-            BuildCommand::new_typed("sh", wrapped)?
-        } else {
-            BuildCommand::new_typed("product-composer", args)?
-        };
-        let mut steps = vec![
-            Step::build("product-composer", command)
-                .with_workdir(workdir(&staged_recipe_dir(request))?)
-                .with_run_as(run_as)
-                .with_env(profile_env.clone()),
-        ];
+        let command = BuildCommand::new_typed("product-composer", args)?;
+        let mut composer = Step::build("product-composer", command)
+            .with_workdir(workdir(&staged_recipe_dir(request))?)
+            .with_run_as(run_as)
+            .with_env(profile_env.clone());
+        if request.source_date_epoch().is_some() {
+            // Declared, not wrapped in shell: the
+            // executor sets the canonical mask.
+            composer = composer.with_umask(0o022);
+        }
+        let mut steps = vec![composer];
         if let Some(epoch) = request.source_date_epoch() {
             // The writer-owned output shape pins between
             // the composer and the milestone writer, so
             // the milestone stamps beside the pinned
             // iso/report/tree keep their own pin; the
             // epoch-less plan is the stock shape exactly.
-            steps.push(
-                output_pin_step(&other, epoch)?
-                    .with_workdir(workdir(&staged_recipe_dir(request))?)
-                    .with_run_as(run_as)
-                    .with_env(profile_env.clone()),
-            );
+            steps.push(output_pin_step(&other, epoch)?.with_env(profile_env.clone()));
         }
         if let Some(milestone) = &recipe.milestone {
             // Stock stamps the milestone beside every
@@ -2335,8 +2323,6 @@ impl RecipeBackend for ProductComposeBackend {
                         epoch: request.source_date_epoch(),
                     },
                 )?
-                .with_workdir(workdir(&staged_recipe_dir(request))?)
-                .with_run_as(run_as)
                 .with_env(profile_env),
             );
         }
@@ -2767,19 +2753,18 @@ packagesets:
                 );
             }
         }
-        // The composer step runs under the canonical
-        // umask, argv carried verbatim after it.
+        // The composer step declares the canonical
+        // umask; its argv stays the stock invocation.
         let composer = &plan.build_steps()[0];
-        assert_eq!(composer.command.program(), "sh");
+        assert_eq!(composer.command.program(), "product-composer");
+        assert_eq!(composer.umask, Some(0o022));
         let composer_args: Vec<String> = composer
             .command
             .args()
             .iter()
             .map(|arg| arg.resolve(""))
             .collect();
-        assert_eq!(composer_args[1], "umask 0022; exec \"$@\"");
-        assert_eq!(composer_args[3], "product-composer");
-        assert_eq!(composer_args[4], "build");
+        assert_eq!(composer_args[0], "build");
         // The closure install steps carry the canonical
         // environment under the canonical umask.
         assert_eq!(plan.install().steps().len(), 2);
@@ -2792,7 +2777,8 @@ packagesets:
                 "install {} env",
                 step.id
             );
-            assert_eq!(step.command.program(), "sh", "install {}", step.id);
+            assert_eq!(step.command.program(), "rpm", "install {}", step.id);
+            assert_eq!(step.umask, Some(0o022), "install {} umask", step.id);
         }
         let milestone = script(&plan);
         assert!(

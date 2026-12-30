@@ -409,7 +409,6 @@ impl RecipeBackend for ApkBackend {
                         recipe_dir: workdir(&staged_recipe_dir(request))?,
                     },
                 )
-                .with_workdir(workdir(&staged_recipe_dir(request))?)
                 .with_env(record_env),
             );
         }
@@ -729,10 +728,9 @@ mod tests {
         assert_eq!(ids, ["abuild-keygen", "abuild-repro-record", "abuild"]);
         let judge = &built.build_steps()[1];
         assert!(matches!(judge.op, Some(StepOp::ApkReproRecord { .. })));
-        assert_eq!(
-            judge.workdir.as_ref().map(|dir| dir.as_str()),
-            Some("/SOURCES")
-        );
+        // A typed op declares no workdir: its paths are
+        // root-relative.
+        assert_eq!(judge.workdir, None);
         for (key, expected) in [
             ("SOURCE_DATE_EPOCH", "1767225600"),
             ("PACKAGER", "buildcrab <abuild@buildcrab>"),

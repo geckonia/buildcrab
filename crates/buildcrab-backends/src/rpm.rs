@@ -3216,7 +3216,8 @@ stray prose
                 "install {}",
                 step.id
             );
-            assert_eq!(step.command.program(), "sh", "install {}", step.id);
+            assert_eq!(step.command.program(), "rpm", "install {}", step.id);
+            assert_eq!(step.umask, Some(0o022), "install {} umask", step.id);
         }
         for step in epoch_plan.build_steps() {
             assert_eq!(

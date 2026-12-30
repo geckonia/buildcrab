@@ -25,7 +25,8 @@ use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, Step, StepExecutor, StepOutcome,
-    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture,
+    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture, run_typed_step,
+    step_combination_refusal, typed_step_env,
 };
 use crate::metrics::{Metrics, stage_metric};
 
@@ -2186,6 +2187,12 @@ pub struct ContainerSpec {
     /// spec refuses unless the caller explicitly allows
     /// image volumes, accepting the anonymous volumes.
     pub allow_image_volumes: bool,
+    /// The file-creation mask the container process
+    /// runs under (a step's declared `umask`). Podman
+    /// spells it `--umask`; docker spells no equivalent,
+    /// so a docker spec carrying one refuses instead of
+    /// dropping it. `None` keeps the runtime default.
+    pub umask: Option<u32>,
 }
 
 impl ContainerSpec {
@@ -2216,6 +2223,7 @@ impl ContainerSpec {
             nested_userns: false,
             sys_chroot: false,
             allow_image_volumes: false,
+            umask: None,
         })
     }
 
@@ -2266,6 +2274,11 @@ impl ContainerSpec {
 
     pub fn with_allow_image_volumes(mut self, allow: bool) -> Self {
         self.allow_image_volumes = allow;
+        self
+    }
+
+    pub fn with_umask(mut self, umask: Option<u32>) -> Self {
+        self.umask = umask;
         self
     }
 }
@@ -2829,6 +2842,18 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
             .to_owned(),
         ));
     }
+    if spec.engine == ContainerEngine::Docker && spec.umask.is_some() {
+        return Err(RunnerError::Unsupported(
+            "docker spells no container umask option; the declared step umask \
+             would be dropped, use podman"
+                .to_owned(),
+        ));
+    }
+    if spec.umask.is_some_and(|umask| umask > 0o777) {
+        return Err(RunnerError::Unsupported(
+            "container umask past 0o777 refuses".to_owned(),
+        ));
+    }
     if spec.engine == ContainerEngine::Docker && spec.relabel != Relabel::None {
         return Err(RunnerError::Unsupported(
             "docker --mount has no SELinux relabel form; set Relabel::None and label the root caller-side, or use podman"
@@ -2928,6 +2953,10 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         args.push(format!("--userns=keep-id:uid={uid},gid={gid}"));
     }
     args.push(format!("--user={uid}:{gid}"));
+    if let Some(umask) = spec.umask {
+        // Podman only: docker refused above.
+        args.push(format!("--umask={umask:04o}"));
+    }
 
     let workdir = spec.workdir.clone().unwrap_or_else(PosixPath::root);
     args.push(format!(
@@ -4534,45 +4563,52 @@ impl StepExecutor for ContainerExecutor {
         step: &Step,
         timeout: Option<std::time::Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A refused declaration combination refuses here
+        // as in plan validation: no side is dropped.
+        if let Some(detail) = step_combination_refusal(step) {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares {detail}, which has no \
+                 execution meaning; refusing",
+                step.id
+            )));
+        }
         // A typed image operation runs in the engine
         // process against the host root directory, host
         // step or not: the engine is the host side of
         // the bind mount, and no container or shell
-        // substitutes for the operation.
+        // substitutes for the operation. The step
+        // environment alone and the step timeout judge
+        // it, as in the in-root executor.
         if let Some(operation) = &step.image_operation {
-            let mut env = self.base_env.clone();
-            for (key, value) in &step.env {
-                env.insert(
-                    key.clone(),
-                    value.resolve(&self.root.host_root.to_string_lossy()),
-                );
-            }
-            return Ok(
-                match crate::image_operation::run_image_operation(
-                    operation,
-                    &self.root.host_root,
-                    &env,
-                ) {
-                    Ok(output) => StepOutcome {
-                        exit_code: Some(0),
-                        signal: None,
-                        output,
-                        stderr: String::new(),
-                        spool_error: None,
-                        timed_out: false,
-                        exported_env: Default::default(),
+            let env = typed_step_env(step, &self.root.host_root);
+            return run_typed_step(timeout, || {
+                Ok(
+                    match crate::image_operation::run_image_operation(
+                        operation,
+                        &self.root.host_root,
+                        &env,
+                    ) {
+                        Ok(output) => StepOutcome {
+                            exit_code: Some(0),
+                            signal: None,
+                            output,
+                            stderr: String::new(),
+                            spool_error: None,
+                            timed_out: false,
+                            exported_env: Default::default(),
+                        },
+                        Err(error) => StepOutcome {
+                            exit_code: Some(1),
+                            signal: None,
+                            output: format!("{}: {error}\n", step.id),
+                            timed_out: false,
+                            stderr: String::new(),
+                            spool_error: None,
+                            exported_env: Default::default(),
+                        },
                     },
-                    Err(error) => StepOutcome {
-                        exit_code: Some(1),
-                        signal: None,
-                        output: format!("{}: {error}\n", step.id),
-                        timed_out: false,
-                        stderr: String::new(),
-                        spool_error: None,
-                        exported_env: Default::default(),
-                    },
-                },
-            );
+                )
+            });
         }
         // A host step runs on the engine host; this
         // executor runs every step in a container, so it
@@ -4617,13 +4653,11 @@ impl StepExecutor for ContainerExecutor {
         // root bind mount, against the plain files below
         // the host root; no container invocation spawns.
         if step.op.is_some() {
-            let host_root = self.root.host_root.to_string_lossy().into_owned();
-            let mut env = BTreeMap::new();
-            for (key, value) in &step.env {
-                env.insert(key.clone(), value.resolve(&host_root));
-            }
+            let env = typed_step_env(step, &self.root.host_root);
             let helper = std::env::current_exe().ok();
-            return crate::step_op::run_op(step, &self.root.host_root, &env, helper.as_deref());
+            return run_typed_step(timeout, || {
+                crate::step_op::run_op(step, &self.root.host_root, &env, helper.as_deref())
+            });
         }
         let expanded = expand_step_argv_globs(step, &self.root.host_root);
         let step = &expanded;
@@ -4659,7 +4693,8 @@ impl StepExecutor for ContainerExecutor {
         .with_limits(self.limits)
         .with_read_only_rootfs(self.read_only_rootfs)
         .with_allow_image_volumes(self.allow_image_volumes)
-        .with_extra_binds(self.extra_binds.clone());
+        .with_extra_binds(self.extra_binds.clone())
+        .with_umask(step.umask);
         refuse_shadowed_tar_xattr_archive(&spec, step)?;
         check_canonical_bind_sources(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
@@ -7693,6 +7728,52 @@ mod tests {
         let invocation = build_invocation(&spec).unwrap();
         assert!(
             invocation.args.contains(&"--workdir=/buildroot".to_owned()),
+            "{:?}",
+            invocation.args
+        );
+    }
+
+    #[test]
+    fn declared_umask_reaches_podman_and_refuses_on_docker() {
+        // The typed umask declaration: podman spells it,
+        // docker spells no equivalent and refuses instead
+        // of dropping it, and an undeclared spec carries
+        // no umask option.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_umask(Some(0o022));
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation.args.contains(&"--umask=0022".to_owned()),
+            "{:?}",
+            invocation.args
+        );
+        let docker = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_allow_image_volumes(true)
+        .with_umask(Some(0o022));
+        let error = build_invocation(&docker).unwrap_err();
+        assert!(error.to_string().contains("umask"), "{error}");
+        let plain = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap();
+        let invocation = build_invocation(&plain).unwrap();
+        assert!(
+            !invocation.args.iter().any(|arg| arg.starts_with("--umask")),
             "{:?}",
             invocation.args
         );

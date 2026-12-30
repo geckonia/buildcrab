@@ -310,9 +310,18 @@ pub struct OrigtarEntryOp {
 /// op are recorded, never a refusal gate -- the build
 /// runs as-is and the record is the evidence. Paths are
 /// root-relative. An op step carries no login shell,
-/// host, nested-userns, sys-chroot, devtmpfs, or
-/// tar-xattr declaration (plan validation); an install
-/// phase is allowed (bootstrap tar extraction).
+/// host, nested-userns, sys-chroot, devtmpfs, tar-xattr,
+/// output-capture, argv-glob, umask, or workdir
+/// declaration, and no image operation beside it (plan
+/// validation, executor backstop); an install phase is
+/// allowed (bootstrap tar extraction). It runs as
+/// [`RunAs::Root`] in the engine process -- the engine
+/// identity is the identity, in every executor -- with
+/// the step environment alone resolved against the host
+/// root (see [`typed_step_env`]), under the step timeout
+/// judged by [`run_typed_step`]. A declared
+/// `output_record` wraps its outcome in the plan
+/// executor, as for a command step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOp {
     /// Derive `SOURCE_DATE_EPOCH` from a debian changelog
@@ -554,6 +563,13 @@ pub struct Step {
     /// with typed argv from the engine, never a shell.
     /// An executor that cannot reach the root directory
     /// refuses the step instead of substituting a script.
+    /// The combination rules match [`StepOp`]: no typed
+    /// op, output capture, argv glob, umask, workdir, or
+    /// root-bound mechanism beside it, [`RunAs::Root`]
+    /// only, the step environment alone, and the step
+    /// timeout judged as for a typed op. A `host`
+    /// declaration is the stock host-side shape and
+    /// passes; an install phase refuses.
     pub image_operation: Option<ImageOperation>,
     /// A typed engine operation instead of the command:
     /// executors run it in Rust against the root and
@@ -572,6 +588,19 @@ pub struct Step {
     /// replaces shell expansion for the steps that
     /// declare it; undeclared steps pass argv verbatim.
     pub expand_argv_globs: bool,
+    /// The file-creation mask the step process runs
+    /// under, as an octal mask (`0o022` canonical): the
+    /// typed form of a `umask 0022; exec "$@"` shell
+    /// wrapper. The in-root executor sets it in the
+    /// child before exec; the container executor passes
+    /// the runtime's umask option (podman) and refuses
+    /// where the runtime spells none (docker) instead
+    /// of dropping it. A mask past `0o777` refuses at
+    /// plan validation. Typed op and image-operation
+    /// steps refuse it: the engine process mask is
+    /// never mutated for one step. Undeclared steps
+    /// inherit the executor's ambient mask.
+    pub umask: Option<u32>,
 }
 
 impl Step {
@@ -598,6 +627,7 @@ impl Step {
             op: None,
             output_record: None,
             expand_argv_globs: false,
+            umask: None,
         }
     }
 
@@ -692,12 +722,15 @@ impl Step {
     }
 
     /// A build step running a typed engine operation.
+    /// The operation runs in the engine process, so the
+    /// step declares [`RunAs::Root`], never the build
+    /// user: no identity drop applies to engine logic.
     pub fn op(id: impl Into<String>, op: StepOp) -> Self {
         let command = BuildCommand::new("buildcrab-op", vec![op.name().to_owned()])
             .expect("op command is well-formed");
         Self {
             op: Some(op),
-            ..Self::build(id, command)
+            ..Self::new(id, Stage::Build, command)
         }
     }
 
@@ -718,6 +751,11 @@ impl Step {
 
     pub fn with_expand_argv_globs(mut self, expand: bool) -> Self {
         self.expand_argv_globs = expand;
+        self
+    }
+
+    pub fn with_umask(mut self, umask: u32) -> Self {
+        self.umask = Some(umask);
         self
     }
 
@@ -782,7 +820,7 @@ impl InstallPlan {
                 });
             }
             previous = Some(phase);
-            validate_image_operation_step(step)?;
+            validate_step_combinations(step)?;
             validate_host_step(step)?;
             validate_normalize_tar_step(step)?;
             validate_output_capture_step(step)?;
@@ -816,7 +854,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         if !ids.insert(step.id.clone()) {
             return Err(PlanError::DuplicateStepId(step.id.clone()));
         }
-        validate_image_operation_step(step)?;
+        validate_step_combinations(step)?;
         validate_host_step(step)?;
         validate_normalize_tar_step(step)?;
         validate_output_capture_step(step)?;
@@ -830,37 +868,88 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// A typed image operation runs in the engine process:
-/// root-bound step mechanisms (install phase, login
-/// shell, nested user namespace, sys-chroot, devtmpfs,
-/// tar xattr ordering) have no operation meaning, so
-/// the combination refuses instead of one side being
-/// silently dropped. A host declaration beside an
-/// operation is the stock host-side shape and passes:
-/// the engine process is the host side either way.
-fn validate_image_operation_step(step: &Step) -> Result<(), PlanError> {
-    if step.image_operation.is_none() {
-        return Ok(());
+/// The declaration combination a step refuses, if any:
+/// the one judgement plan validation and every executor
+/// share, so a combination refused in a plan refuses
+/// identically when an executor is handed the step
+/// directly, and no executor silently drops one side.
+///
+/// A typed op or image operation runs in the engine
+/// process and spawns no command, so a second typed
+/// declaration, output capture (it publishes a spawned
+/// program's output; the operation record is the log),
+/// argv glob expansion (there is no argv to expand), a
+/// umask (the engine process mask is never mutated for
+/// one step), a workdir (operation paths are
+/// root-relative), a login shell, a nested user
+/// namespace, sys-chroot, devtmpfs, and tar xattr
+/// ordering each refuse beside it. It runs as
+/// [`RunAs::Root`] -- the engine identity -- so a
+/// build-user declaration refuses instead of being
+/// dropped. An op beside `host` refuses (its paths are
+/// root-relative); an image operation beside `host` is
+/// the stock host-side shape and passes, and beside an
+/// install phase refuses, where an op install phase
+/// (bootstrap tar extraction) passes. A declared
+/// `output_record` passes beside either: the plan
+/// executor wraps the outcome, as for a command step.
+///
+/// Beside any step, a umask past `0o777` and an empty
+/// or control-carrying `output_record` kind refuse.
+pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
+    if step.umask.is_some_and(|umask| umask > 0o777) {
+        return Some("a umask past 0o777");
     }
-    let detail = if step.phase.is_some() {
-        "an install phase"
+    if step
+        .output_record
+        .as_deref()
+        .is_some_and(|kind| kind.is_empty() || kind.chars().any(char::is_control))
+    {
+        return Some("an empty or control-carrying output record kind");
+    }
+    if step.op.is_none() && step.image_operation.is_none() {
+        return None;
+    }
+    let detail = if step.op.is_some() && step.image_operation.is_some() {
+        "a typed op and a typed image operation together"
+    } else if step.output_capture.is_some() {
+        "output capture beside a typed operation"
+    } else if step.expand_argv_globs {
+        "argv glob expansion beside a typed operation"
+    } else if step.umask.is_some() {
+        "a umask beside a typed operation"
+    } else if step.workdir.is_some() {
+        "a workdir beside a typed operation"
+    } else if step.run_as != RunAs::Root {
+        "the build user beside a typed operation"
     } else if step.login_shell {
-        "a login shell"
+        "a login shell beside a typed operation"
     } else if step.nested_userns {
-        "a nested user namespace"
+        "a nested user namespace beside a typed operation"
     } else if step.sys_chroot {
-        "sys-chroot"
+        "sys-chroot beside a typed operation"
     } else if step.devtmpfs {
-        "devtmpfs"
+        "devtmpfs beside a typed operation"
     } else if step.normalize_tar_xattrs.is_some() {
-        "tar xattr ordering"
+        "tar xattr ordering beside a typed operation"
+    } else if step.op.is_some() && step.host {
+        "host execution beside a typed op"
+    } else if step.image_operation.is_some() && step.phase.is_some() {
+        "an install phase beside a typed image operation"
     } else {
-        return Ok(());
+        return None;
     };
-    Err(PlanError::InvalidHostStep {
-        step_id: step.id.clone(),
-        detail,
-    })
+    Some(detail)
+}
+
+fn validate_step_combinations(step: &Step) -> Result<(), PlanError> {
+    match step_combination_refusal(step) {
+        Some(detail) => Err(PlanError::InvalidStepCombination {
+            step_id: step.id.clone(),
+            detail,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// A host step carries no root-bound declaration: an
@@ -870,19 +959,6 @@ fn validate_image_operation_step(step: &Step) -> Result<(), PlanError> {
 /// combination refuses instead of one side being
 /// silently dropped.
 fn validate_host_step(step: &Step) -> Result<(), PlanError> {
-    if step.op.is_some()
-        && (step.host
-            || step.login_shell
-            || step.nested_userns
-            || step.sys_chroot
-            || step.devtmpfs
-            || step.normalize_tar_xattrs.is_some())
-    {
-        return Err(PlanError::InvalidHostStep {
-            step_id: step.id.clone(),
-            detail: "a typed op beside a root-bound declaration",
-        });
-    }
     if step.devtmpfs && step.phase.is_some() {
         return Err(PlanError::InvalidHostStep {
             step_id: step.id.clone(),
@@ -1030,6 +1106,12 @@ pub enum PlanError {
         step_id: String,
         detail: &'static str,
     },
+    /// A step declares a combination with no execution
+    /// meaning (see [`step_combination_refusal`]).
+    InvalidStepCombination {
+        step_id: String,
+        detail: &'static str,
+    },
     /// An install-plan step's stage does not derive from its phase.
     StagePhaseMismatch {
         step_id: String,
@@ -1072,6 +1154,10 @@ impl std::fmt::Display for PlanError {
                 f,
                 "step {step_id:?} declares output capture beside {detail}, \
                  which names no report file to publish"
+            ),
+            PlanError::InvalidStepCombination { step_id, detail } => write!(
+                f,
+                "step {step_id:?} declares {detail}, which has no execution meaning; refusing"
             ),
             PlanError::StagePhaseMismatch {
                 step_id,
@@ -1279,6 +1365,70 @@ impl StepOutcome {
     pub fn success(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out
     }
+}
+
+/// The environment a typed op or image operation runs
+/// with, in every executor: the step environment alone,
+/// root-relative values resolved against the host root
+/// directory. No executor base environment, login
+/// profile variable, or ambient engine variable joins
+/// it, so the same step sees the same environment in
+/// the container and in-root executors.
+pub fn typed_step_env(step: &Step, host_root: &std::path::Path) -> BTreeMap<String, String> {
+    let prefix = host_root.to_string_lossy();
+    step.env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.resolve(&prefix)))
+        .collect()
+}
+
+/// The environment an external tool a typed operation
+/// spawns runs with: [`typed_step_env`] plus the engine
+/// `PATH` when the step declares none, so the tool
+/// resolves as the engine resolves it and nothing else
+/// ambient (epoch, locale, proxy, credential variables)
+/// leaks into it. Callers clear the child environment
+/// and apply exactly this map.
+pub fn typed_tool_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut tool_env = env.clone();
+    if !tool_env.contains_key("PATH")
+        && let Some(path) = std::env::var_os("PATH")
+    {
+        tool_env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
+    }
+    tool_env
+}
+
+/// Run one typed op or image operation under the step
+/// timeout, the same judgement in every executor. A
+/// zero timeout runs nothing and reports the timeout.
+/// Engine logic cannot be killed mid-write the way a
+/// spawned step can -- abandoning it would race its
+/// writes against the next step and root teardown -- so
+/// an operation that overruns runs to its own end and
+/// then reports `timed_out` with no exit code, its
+/// output kept for the log and its exported environment
+/// dropped: the deadline failure is explicit, never a
+/// success the clock contradicts.
+pub fn run_typed_step(
+    timeout: Option<Duration>,
+    run: impl FnOnce() -> Result<StepOutcome, ExecutorError>,
+) -> Result<StepOutcome, ExecutorError> {
+    if timeout == Some(Duration::ZERO) {
+        return Ok(StepOutcome {
+            timed_out: true,
+            ..StepOutcome::default()
+        });
+    }
+    let started = Instant::now();
+    let mut outcome = run()?;
+    if timeout.is_some_and(|timeout| started.elapsed() > timeout) {
+        outcome.timed_out = true;
+        outcome.exit_code = None;
+        outcome.signal = None;
+        outcome.exported_env.clear();
+    }
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3557,6 +3707,196 @@ mod tests {
             assert!(error.to_string().contains("host"), "{error}");
         }
         assert!(InstallPlan::new(vec![step("bulk", InstallPhase::Bulk).with_host(true)]).is_err());
+    }
+
+    #[test]
+    fn typed_step_combinations_refuse_or_honour_explicitly() {
+        // A typed op or image operation spawns no
+        // command: every declaration naming a spawned
+        // command's mechanism refuses beside it, in plan
+        // validation and in the shared executor judgement
+        // alike, instead of one side being dropped.
+        let op = || {
+            Step::op(
+                "epoch",
+                StepOp::DebEpoch {
+                    changelog: PosixPath::new("/src/debian/changelog").unwrap(),
+                },
+            )
+        };
+        let image = || {
+            Step::new(
+                "pin",
+                Stage::Build,
+                BuildCommand::new("buildcrab-image-operation", vec!["archive-pin".into()]).unwrap(),
+            )
+            .with_image_operation(ImageOperation::ArchivePin {
+                archive: PosixPath::new("/OTHER/image.tar").unwrap(),
+                epoch: 1,
+                oci: false,
+            })
+        };
+        assert_eq!(
+            op().run_as,
+            RunAs::Root,
+            "an op declares the engine identity"
+        );
+        assert!(validate_steps(&[op()]).is_ok());
+        assert!(validate_steps(&[image()]).is_ok());
+        // Host beside an image operation is the stock
+        // host-side shape; an install-phase op is the
+        // bootstrap extraction shape. Both pass.
+        assert!(validate_steps(&[image().with_host(true)]).is_ok());
+        assert!(
+            InstallPlan::new(vec![Step::install_op(
+                "extract",
+                InstallPhase::Prepare,
+                StepOp::TarExtract {
+                    label: "bootstrap".into(),
+                    archive: PosixPath::new("/deps/base.tar").unwrap(),
+                    dest: PosixPath::root(),
+                    excludes: Vec::new(),
+                },
+            )])
+            .is_ok()
+        );
+        let capture = OutputCapture::new(PosixPath::new("/OTHER/report.txt").unwrap());
+        for (step, needle) in [
+            (
+                op().with_image_operation(ImageOperation::ArchivePin {
+                    archive: PosixPath::new("/OTHER/image.tar").unwrap(),
+                    epoch: 1,
+                    oci: false,
+                }),
+                "together",
+            ),
+            (op().with_output_capture(capture.clone()), "output capture"),
+            (image().with_output_capture(capture), "output capture"),
+            (op().with_expand_argv_globs(true), "glob"),
+            (image().with_expand_argv_globs(true), "glob"),
+            (op().with_umask(0o022), "umask"),
+            (image().with_umask(0o022), "umask"),
+            (
+                op().with_workdir(PosixPath::new("/src").unwrap()),
+                "workdir",
+            ),
+            (op().with_run_as(RunAs::BuildUser), "build user"),
+            (image().with_run_as(RunAs::BuildUser), "build user"),
+            (op().with_host(true), "host"),
+            (op().with_login_shell(true), "login shell"),
+            (image().with_sys_chroot(true), "sys-chroot"),
+        ] {
+            let refusal = step_combination_refusal(&step).expect("refused combination");
+            assert!(refusal.contains(needle), "{refusal} names {needle}");
+            let error = validate_steps(&[step]).unwrap_err();
+            assert!(
+                matches!(error, PlanError::InvalidStepCombination { .. }),
+                "{error}"
+            );
+        }
+        // An image operation on an install phase refuses
+        // through the install plan too.
+        let mut install_image = image();
+        install_image.phase = Some(InstallPhase::Bulk);
+        install_image.stage = InstallPhase::Bulk.stage();
+        assert!(InstallPlan::new(vec![install_image]).is_err());
+        // Beside any step: a mask past 0o777 and an empty
+        // record kind refuse; a declared umask, capture,
+        // glob, and record on a command step pass -- each
+        // is honoured by the executors and plan executor.
+        let command = || Step::build("tool", BuildCommand::new("tool", vec![]).unwrap());
+        assert!(validate_steps(&[command().with_umask(0o1000)]).is_err());
+        assert!(validate_steps(&[command().with_output_record("")]).is_err());
+        assert!(
+            validate_steps(&[command()
+                .with_umask(0o022)
+                .with_expand_argv_globs(true)
+                .with_output_record("lintian")
+                .with_output_capture(OutputCapture::new(
+                    PosixPath::new("/OTHER/report.txt").unwrap(),
+                ))])
+            .is_ok()
+        );
+        // A record beside a typed op is honoured: the
+        // plan executor wraps the op outcome.
+        let mut executor = ScriptedExecutor::new(vec![Ok(StepOutcome {
+            exit_code: Some(0),
+            output: "{\"record\":\"deb-epoch\"}\n".into(),
+            ..StepOutcome::default()
+        })]);
+        let metrics = Metrics::new();
+        let report = execute_steps(
+            &[op().with_output_record("epoch")],
+            &mut executor,
+            &metrics,
+            None,
+        )
+        .unwrap();
+        assert!(
+            report.steps[0].output.starts_with("{\"exit_code\":0"),
+            "{}",
+            report.steps[0].output
+        );
+        assert!(report.steps[0].output.contains("\"record\":\"epoch\""));
+    }
+
+    #[test]
+    fn typed_step_timeout_and_env_judge_identically() {
+        // Zero timeout: nothing runs, the timeout reports.
+        let ran = std::cell::Cell::new(false);
+        let outcome = run_typed_step(Some(Duration::ZERO), || {
+            ran.set(true);
+            Ok(StepOutcome::exited(0))
+        })
+        .unwrap();
+        assert!(!ran.get());
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.exit_code, None);
+        // An overrun reports the timeout with no exit
+        // code and no exported environment, output kept.
+        let outcome = run_typed_step(Some(Duration::from_millis(1)), || {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(StepOutcome {
+                exit_code: Some(0),
+                output: "record\n".into(),
+                exported_env: BTreeMap::from([("SOURCE_DATE_EPOCH".into(), "1".into())]),
+                ..StepOutcome::default()
+            })
+        })
+        .unwrap();
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.exit_code, None);
+        assert!(outcome.exported_env.is_empty());
+        assert_eq!(outcome.output, "record\n");
+        // Inside the bound the outcome stands.
+        let outcome =
+            run_typed_step(Some(Duration::from_secs(60)), || Ok(StepOutcome::exited(0))).unwrap();
+        assert!(outcome.success());
+        // The typed environment is the step environment
+        // alone, resolved against the host root.
+        let step = Step::op(
+            "epoch",
+            StepOp::DebEpoch {
+                changelog: PosixPath::new("/src/debian/changelog").unwrap(),
+            },
+        )
+        .with_env(BTreeMap::from([
+            ("SOURCE_DATE_EPOCH".to_owned(), StepText::literal("42")),
+            (
+                "ROOTED".to_owned(),
+                StepText::root_path(PosixPath::new("/src").unwrap()),
+            ),
+        ]));
+        let env = typed_step_env(&step, std::path::Path::new("/host/root"));
+        assert_eq!(env.len(), 2, "{env:?}");
+        assert_eq!(env["ROOTED"], "/host/root/src");
+        // A spawned tool sees that plus the engine PATH
+        // only when the step declares none.
+        let tool_env = typed_tool_env(&env);
+        assert_eq!(tool_env.get("PATH"), std::env::var("PATH").ok().as_ref());
+        let mut declared = env.clone();
+        declared.insert("PATH".into(), "/declared".into());
+        assert_eq!(typed_tool_env(&declared)["PATH"], "/declared");
     }
 
     #[test]

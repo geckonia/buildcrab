@@ -70,8 +70,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
-    BoundedStepOutput, ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome,
-    normalize_step_tar_xattrs,
+    BoundedStepOutput, ExecutorError, ExecutorFields, InstallPhase, Step, StepExecutor,
+    StepOutcome, normalize_step_tar_xattrs,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -1645,7 +1645,48 @@ fn collect_reader(
     }
 }
 
+/// Refuse the executor fields this executor cannot honour,
+/// naming the field and the external owner. The engine runs
+/// inside the per-build container or Pod the caller created:
+/// its memory limit is that container's cgroup limit and its
+/// disk is the caller's storage, neither resizable from
+/// inside (no cgroup delegation in the Pod design), so
+/// `memory_bytes`/`disk_bytes` are the caller's isolation
+/// sizing, refused here instead of silently building under
+/// whatever limit the caller happened to set. An executor
+/// that creates the isolation itself applies them instead.
+pub(crate) fn refuse_unhonourable_executor_fields(
+    fields: &ExecutorFields,
+) -> Result<(), ExecutorError> {
+    if fields.memory_bytes.is_some() {
+        return Err(ExecutorError::unsupported(
+            "request field memory_bytes is not supported by this executor: \
+             the memory limit is the caller-created container or Pod cgroup \
+             limit, which the engine inside it cannot resize"
+                .into(),
+        ));
+    }
+    if fields.disk_bytes.is_some() {
+        return Err(ExecutorError::unsupported(
+            "request field disk_bytes is not supported by this executor: \
+             the disk size is the caller-created container or Pod storage, \
+             which the engine inside it cannot resize"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl StepExecutor for RootExecutor {
+    fn apply_executor_fields(&mut self, fields: &ExecutorFields) -> Result<(), ExecutorError> {
+        refuse_unhonourable_executor_fields(fields)?;
+        if let Some(user) = fields.build_user {
+            self.build_uid = user.uid();
+            self.build_gid = user.gid();
+        }
+        Ok(())
+    }
+
     fn declare_build_directories(&mut self, directories: &[PathBuf]) {
         // Only a chroot executor hands trees over; declared
         // plan directories join the construction-time trees
@@ -3564,6 +3605,45 @@ mod tests {
         let outcome = executor.run_step(&step("true", &[]), None);
         if let Err(error) = &outcome {
             assert!(!error.message.contains("ownership"), "{error}");
+        }
+    }
+
+    #[test]
+    fn apply_executor_fields_sets_build_user_and_refuses_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = RootExecutor::new(
+            dir.path().to_owned(),
+            dir.path().join("home/abuild"),
+            DEFAULT_BUILD_UID,
+            DEFAULT_BUILD_GID,
+        );
+        executor
+            .apply_executor_fields(&ExecutorFields {
+                build_user: Some(buildcrab_core::contract::BuildUserRef::new(1000, 1001).unwrap()),
+                ..ExecutorFields::default()
+            })
+            .unwrap();
+        assert_eq!((executor.build_uid, executor.build_gid), (1000, 1001));
+        for (fields, name) in [
+            (
+                ExecutorFields {
+                    memory_bytes: std::num::NonZeroU64::new(1 << 30),
+                    ..ExecutorFields::default()
+                },
+                "memory_bytes",
+            ),
+            (
+                ExecutorFields {
+                    disk_bytes: std::num::NonZeroU64::new(1 << 31),
+                    ..ExecutorFields::default()
+                },
+                "disk_bytes",
+            ),
+        ] {
+            let error = executor.apply_executor_fields(&fields).unwrap_err();
+            assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
+            assert!(error.message.contains(name), "{}", error.message);
+            assert!(error.message.contains("cannot resize"), "{}", error.message);
         }
     }
 

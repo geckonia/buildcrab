@@ -25,14 +25,16 @@ use crate::artifacts::{
 use crate::backend::{
     BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
     backend_snapshot, dependency_staging_path, recipe_inside_sources,
-    validate_backend_init_snapshot, validate_engine_fields,
+    validate_backend_init_snapshot,
 };
 use crate::contract::{
     ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
     RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict, is_unsafe_build_root,
     validate_declared_url,
 };
-use crate::install::{ExecutorErrorKind, StepExecutor, StepReport, StepsError, execute_steps};
+use crate::install::{
+    ExecutorErrorKind, ExecutorFields, StepExecutor, StepReport, StepsError, execute_steps,
+};
 use crate::metrics::{Metrics, stage_metric};
 
 /// Engine version reported in info and verdicts.
@@ -82,6 +84,14 @@ pub fn run(
     };
     let backend_id = state.backend.clone().unwrap_or_default();
     state.log(format!("backend {backend_id} mode {}", mode.name()));
+    // Executor-owned fields (build user, memory and disk
+    // limits) apply or refuse by name before the root is
+    // prepared, so a refused limit deletes and writes
+    // nothing.
+    if let Err(error) = executor.apply_executor_fields(&ExecutorFields::from_request(request)) {
+        let failure = Failure::unsupported(error.message);
+        return state.finish_failure(request, Stage::Init, failure, None);
+    }
     if let Some(reason) = request.reason() {
         state.log(format!("reason {reason}"));
     }
@@ -1341,9 +1351,8 @@ fn validate_and_plan<'a>(
     registry: &'a Registry,
     state: &mut RunState,
 ) -> Result<(&'a dyn RecipeBackend, ExecutionMode, BuildPlan), Failure> {
-    // Engine fields and paths refuse before backend selection,
-    // so an unselectable request cannot mask them.
-    validate_engine_fields(request).map_err(|error| Failure::unsupported(error.to_string()))?;
+    // Request paths refuse before backend selection, so an
+    // unselectable request cannot mask them.
     validate_paths(request)?;
     let selected = select_backend(request, registry)?;
     let (key, backend) = (selected.key(), selected.backend());
@@ -1882,6 +1891,29 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
             }
         }
     }
+    if let Some(image) = request.preinstall_image() {
+        // The image is a caller file the engine extracts into
+        // the root: it must not be cleaned with the root,
+        // truncated by the log, or overwritten by artifact
+        // return, and the whole archive judges at init so a
+        // refused image writes nothing.
+        validate_caller_file("preinstall_image", image)?;
+        crate::preinstall::validate_image(image)
+            .map_err(|error| Failure::unsupported(error.to_string()))?;
+        let resolved = physical(image, "preinstall_image")?;
+        for (area_what, area_path, area_resolved) in &areas {
+            if *area_what == "source tree" {
+                continue;
+            }
+            if crate::paths::overlaps(&resolved, area_resolved) {
+                return Err(Failure::invalid(format!(
+                    "preinstall_image {} overlaps {area_what} {}",
+                    image.display(),
+                    area_path.display()
+                )));
+            }
+        }
+    }
     for (what, path) in caller_files {
         let resolved = physical(path, &what)?;
         for (area_what, area_path, area_resolved) in &areas {
@@ -2093,6 +2125,11 @@ fn prepare_root(
     }
 
     let root_fs = ensure_root(request)?;
+    if let Some(image) = request.preinstall_image() {
+        crate::preinstall::extract_image(image, &root_fs)
+            .map_err(|error| Failure::unsupported(error.to_string()))?;
+        state.log("preinstall image extracted into the root");
+    }
     let layout = request.root_layout();
     for directory in [
         layout.sources(),
@@ -3356,6 +3393,8 @@ mod tests {
         hand_over_touches_stale: bool,
         prepare_fails: bool,
         prepare_sleep: Duration,
+        accept_executor_fields: bool,
+        applied_executor_fields: Option<ExecutorFields>,
     }
 
     impl StepExecutor for FakeExecutor {
@@ -3387,6 +3426,24 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+
+        fn apply_executor_fields(
+            &mut self,
+            fields: &ExecutorFields,
+        ) -> Result<(), crate::install::ExecutorError> {
+            if self.accept_executor_fields {
+                self.applied_executor_fields = Some(*fields);
+                Ok(())
+            } else {
+                // The trait default: refuse set fields by name.
+                match fields.first_set() {
+                    Some(field) => Err(crate::install::ExecutorError::unsupported(format!(
+                        "request field {field} is not supported by this executor"
+                    ))),
+                    None => Ok(()),
+                }
+            }
         }
 
         fn run_step(
@@ -3494,6 +3551,8 @@ mod tests {
             hand_over_touches_stale: false,
             prepare_fails: false,
             prepare_sleep: Duration::ZERO,
+            accept_executor_fields: false,
+            applied_executor_fields: None,
         }
     }
 
@@ -4952,12 +5011,6 @@ mod tests {
                 base.clone().with_sccache_create_archive(true),
             ),
             (
-                "preinstall_image",
-                base.clone()
-                    .with_preinstall_image(fixture.dir.path().join("image.tar"))
-                    .unwrap(),
-            ),
-            (
                 "defines",
                 base.clone().with_defines(vec!["foo bar".into()]).unwrap(),
             ),
@@ -5105,24 +5158,296 @@ mod tests {
     }
 
     #[test]
-    fn engine_refused_field_refuses_even_when_backend_declares_support() {
+    fn executor_fields_take_effect_when_executor_applies_them() {
+        // build_user/memory_bytes/disk_bytes are executor
+        // fields: no backend declaration gates them, and the
+        // engine announces them to the executor, which
+        // applies or refuses each by name.
         let fixture = make_fixture();
         let request = fixture
             .request
             .clone()
-            .with_memory_bytes(NonZeroU64::new(1024).unwrap());
-        let mut backend = FakeBackend::new(Behavior::Success);
-        backend.supported_fields = &["memory_bytes"];
+            .with_build_user(BuildUserRef::new(1000, 1001).unwrap())
+            .with_memory_bytes(NonZeroU64::new(1 << 30).unwrap())
+            .with_disk_bytes(NonZeroU64::new(1 << 31).unwrap());
         let mut executor = make_executor(&fixture, Behavior::Success);
-        let verdict = run(&request, &registry(backend), &mut executor);
+        executor.accept_executor_fields = true;
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        let applied = executor.applied_executor_fields.unwrap();
+        assert_eq!(applied.build_user, request.build_user());
+        assert_eq!(applied.memory_bytes, request.memory_bytes());
+        assert_eq!(applied.disk_bytes, request.disk_bytes());
+    }
+
+    #[test]
+    fn executor_field_refusal_precedes_root_preparation() {
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_root_preparation(RootPreparation::Clean)
+            .with_memory_bytes(NonZeroU64::new(1024).unwrap());
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
         assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
         let diagnostic = verdict.diagnostic().unwrap_or_default();
-        assert!(
-            diagnostic.contains("memory_bytes")
-                && diagnostic.contains("not supported by the engine"),
-            "{diagnostic}"
-        );
+        assert!(diagnostic.contains("memory_bytes"), "{diagnostic}");
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
         assert!(executor.ran.is_empty());
+    }
+
+    #[test]
+    fn preinstall_image_and_build_user_take_effect() {
+        let fixture = make_fixture();
+        let image = fixture.dir.path().join("preinstallimage.tar");
+        {
+            let file = fs::File::create(&image).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(9);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/lib/preinstalled", &b"installed"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let request = fixture
+            .request
+            .clone()
+            .with_preinstall_image(&image)
+            .unwrap()
+            .with_build_user(BuildUserRef::new(1000, 1000).unwrap());
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        executor.accept_executor_fields = true;
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        assert_eq!(
+            executor.applied_executor_fields.unwrap().build_user,
+            request.build_user()
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .request
+                    .root_layout()
+                    .root()
+                    .join("usr/lib/preinstalled")
+            )
+            .unwrap(),
+            "installed"
+        );
+    }
+
+    fn write_preinstall_tar(path: &Path, entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) {
+        let file = fs::File::create(path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        for (name, kind, data, link) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            if let Some(link) = link
+                && header.set_link_name(link).is_err()
+            {
+                // Escaping link targets are the judged
+                // shape; write the raw header field.
+                let old = header.as_old_mut();
+                old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+            }
+            header.set_cksum();
+            if builder.append_data(&mut header, name, *data).is_err() {
+                // Escaping member names likewise.
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                let old = header.as_old_mut();
+                old.name[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                builder.append(&header, *data).unwrap();
+            }
+        }
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn preinstall_image_compressed_forms_extract() {
+        for form in ["gzip", "zstd"] {
+            let fixture = make_fixture();
+            let plain = fixture.dir.path().join("image.tar");
+            write_preinstall_tar(
+                &plain,
+                &[
+                    ("usr/lib/", tar::EntryType::Directory, b"", None),
+                    (
+                        "usr/lib/preinstalled",
+                        tar::EntryType::Regular,
+                        b"installed",
+                        None,
+                    ),
+                    (
+                        ".preinstall_image/gcc",
+                        tar::EntryType::Regular,
+                        b"abc gcc-1-1 1-x86_64\n",
+                        None,
+                    ),
+                    ("usr/lib64", tar::EntryType::Symlink, b"", Some("lib")),
+                ],
+            );
+            let bytes = fs::read(&plain).unwrap();
+            let image = fixture.dir.path().join(format!("image.tar.{form}"));
+            match form {
+                "gzip" => {
+                    let mut encoder = flate2::write::GzEncoder::new(
+                        fs::File::create(&image).unwrap(),
+                        flate2::Compression::default(),
+                    );
+                    std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+                    encoder.finish().unwrap();
+                }
+                _ => {
+                    let compressed = ruzstd::encoding::compress_to_vec(
+                        &bytes[..],
+                        ruzstd::encoding::CompressionLevel::Fastest,
+                    );
+                    fs::write(&image, compressed).unwrap();
+                }
+            }
+            let request = fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Success, "{form}: {verdict:?}");
+            let root = fixture.request.root_layout().root();
+            assert_eq!(
+                fs::read_to_string(root.join("usr/lib/preinstalled")).unwrap(),
+                "installed",
+                "{form}"
+            );
+            assert_eq!(
+                fs::read_link(root.join("usr/lib64")).unwrap(),
+                Path::new("lib"),
+                "{form}"
+            );
+            assert!(root.join(".preinstall_image/gcc").is_file(), "{form}");
+        }
+    }
+
+    #[test]
+    fn preinstall_image_escaping_members_refuse_before_root() {
+        for entries in [
+            vec![("../evil", tar::EntryType::Regular, &b"x"[..], None)],
+            vec![("/evil", tar::EntryType::Regular, &b"x"[..], None)],
+            vec![
+                ("usr/link", tar::EntryType::Symlink, &b""[..], Some("/etc")),
+                ("usr/link/evil", tar::EntryType::Regular, &b"x"[..], None),
+            ],
+            vec![(
+                "usr/hard",
+                tar::EntryType::Link,
+                &b""[..],
+                Some("../../etc/passwd"),
+            )],
+        ] {
+            let fixture = make_fixture();
+            let image = fixture.dir.path().join("image.tar");
+            write_preinstall_tar(&image, &entries);
+            let request = fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(
+                verdict.outcome(),
+                Outcome::Failure,
+                "{entries:?}: {verdict:?}"
+            );
+            let diagnostic = verdict.diagnostic().unwrap_or_default();
+            assert!(
+                diagnostic.contains("preinstall_image"),
+                "{entries:?}: {diagnostic}"
+            );
+            assert!(executor.ran.is_empty(), "{entries:?}");
+            assert!(
+                !fixture.dir.path().join("evil").exists(),
+                "{entries:?}: member escaped the root"
+            );
+        }
+    }
+
+    #[test]
+    fn preinstall_image_refuses_shapes_that_cannot_extract() {
+        let fixture = make_fixture();
+        let image = fixture.dir.path().join("image.tar");
+        write_preinstall_tar(
+            &image,
+            &[(
+                "usr/lib/preinstalled",
+                tar::EntryType::Regular,
+                b"installed",
+                None,
+            )],
+        );
+        for request in [
+            fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap()
+                .with_root_preparation(RootPreparation::Reuse),
+            fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap()
+                .with_execution_mode(ExecutionMode::ProviderOwnsRoot),
+            fixture
+                .request
+                .clone()
+                .with_preinstall_image(fixture.dir.path().join("missing.tar"))
+                .unwrap(),
+        ] {
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+            let diagnostic = verdict.diagnostic().unwrap_or_default();
+            assert!(diagnostic.contains("preinstall_image"), "{diagnostic}");
+            assert!(executor.ran.is_empty());
+        }
     }
 
     #[test]

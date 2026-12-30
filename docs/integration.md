@@ -269,8 +269,10 @@ marked incomplete); stage timings and counters; log location.
   requiring an undeclared capability are refused at `init`,
   naming the unsupported thing. Nothing unsupported is silently
   ignored or approximated. A request field or dependency flag
-  no layer honours (for example `preinstall_image` or
-  `metadata`) refuses naming the field,
+  no layer honours (for example `metadata` on a backend that
+  does not declare it, or the `memory_bytes`/`disk_bytes`
+  isolation sizing the in-container executor cannot resize)
+  refuses naming the field,
   at init; on the OBS surface that
   refusal happens before the build root is adopted, laid out,
   or marked, so it deletes nothing.

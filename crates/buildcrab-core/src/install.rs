@@ -10,11 +10,13 @@
 //! what any step's argv means.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Stage;
 use crate::backend::BuildCommand;
+use crate::contract::{BuildRequest, BuildUserRef};
 use crate::metrics::{Metrics, Timer, stage_metric};
 use crate::runner::{PosixPath, RunAs, StepText, validate_env};
 
@@ -696,6 +698,42 @@ impl std::fmt::Display for ExecutorError {
 
 impl std::error::Error for ExecutorError {}
 
+/// Request fields the step executor owns: the build user
+/// identity steps run as, and the memory and disk limits
+/// the build runs under. The engine announces them before
+/// root preparation; the executor applies each one or
+/// refuses it by name. No backend declares these fields:
+/// they describe the execution environment, not the recipe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutorFields {
+    pub build_user: Option<BuildUserRef>,
+    pub memory_bytes: Option<NonZeroU64>,
+    pub disk_bytes: Option<NonZeroU64>,
+}
+
+impl ExecutorFields {
+    pub fn from_request(request: &BuildRequest) -> Self {
+        ExecutorFields {
+            build_user: request.build_user(),
+            memory_bytes: request.memory_bytes(),
+            disk_bytes: request.disk_bytes(),
+        }
+    }
+
+    /// The first set field, by contract name.
+    pub fn first_set(&self) -> Option<&'static str> {
+        if self.build_user.is_some() {
+            Some("build_user")
+        } else if self.memory_bytes.is_some() {
+            Some("memory_bytes")
+        } else if self.disk_bytes.is_some() {
+            Some("disk_bytes")
+        } else {
+            None
+        }
+    }
+}
+
 /// Runs one step inside the prepared root, or on the
 /// engine host for a step declaring `host`.
 /// Implementations own
@@ -723,6 +761,21 @@ impl std::error::Error for ExecutorError {}
 /// the root refuses instead of returning the unsorted
 /// archive as a success.
 pub trait StepExecutor {
+    /// Apply the executor-owned request fields, announced
+    /// before root preparation and before any step runs.
+    /// The default refuses every set field by name: an
+    /// executor that cannot honour a field must refuse it
+    /// instead of silently building under a different user
+    /// or limit than the caller asked for.
+    fn apply_executor_fields(&mut self, fields: &ExecutorFields) -> Result<(), ExecutorError> {
+        match fields.first_set() {
+            Some(field) => Err(ExecutorError::unsupported(format!(
+                "request field {field} is not supported by this executor"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Root-relative directories the plan declares for the
     /// build steps (layout, plan, and cache directories),
     /// announced before the first build step. An executor

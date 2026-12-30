@@ -41,7 +41,7 @@ implemented set is in scope.
 | OBS services (API, scheduler, signer, publisher) | Helm-deployed |
 | Worker fleet | Kubernetes replaces VM fleet management: no VM images, no bespoke worker hosts |
 | Per build | One Pod: arch node pool, resource limits, no network, ephemeral storage, Pod security context isolating untrusted source builds |
-| Engine | The binary runs as root inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return. `RootExecutor` is the deployment executor; the per-step container executor is a library and test shape only and carries no deployment claim |
+| Engine | The binary runs as root inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return. `RootExecutor` is the deployment executor; the per-step container executor is a library and test shape only |
 | Local builds | podman/docker under geectl; same engine, no cluster |
 | Docker/podman recipes | podman/docker build delegated, nested where the recipe requires it |
 
@@ -198,8 +198,6 @@ Target supported set (not yet supported):
   filter/buildopts sections verbatim, so the engine
   diverges fail-closed there instead of publishing a
   module document no repository metadata can select on;
-  the shape is corpus-modelled in the rpm full tier and
-  fixture-tested at detect/declare/plan;
   the stream arch must name the request arch or a
   modelled baselibs target the request generates, and
   every non-rpm backend refuses a non-empty sidecar by
@@ -568,7 +566,7 @@ stage, naming the capability.
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks. |
 | Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Only unmodelled semantics refuse, by name. |
-| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
+| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
 | OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
 | Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |
 | Ostree repo publishing, signed flatpak bundles | Current obs-build behaviour is unsigned bundle, ostree repo discarded. Parity scope; differentiator only if a real instance asks. |

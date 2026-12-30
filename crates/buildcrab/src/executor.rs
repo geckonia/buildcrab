@@ -5,7 +5,7 @@
 //! per-build container or Pod, with [`RootExecutor`] running
 //! plan steps against the prepared root in it. The per-step
 //! container executor in `buildcrab-core` is a library and
-//! test shape only and carries no deployment claim.
+//! test shape only.
 //!
 //! The caller owns isolation: the engine already runs inside the
 //! per-build container or Pod, and the prepared root is a directory
@@ -14,11 +14,16 @@
 //! as root or as the build user is refused when the engine process
 //! cannot assume that identity, never silently downgraded.
 //!
-//! Each step runs in its own process group. A timeout kills the
-//! whole group, and output readers are joined with a deadline, so
-//! a grandchild holding the pipes cannot hang the engine or
-//! survive the step unnoticed: reader failures and truncation are
-//! recorded in the step output, never discarded silently.
+//! Each step runs in its own process group. A timeout kills
+//! the group and the direct child, and output readers are
+//! joined with a deadline, so a grandchild holding the pipes
+//! cannot hang the engine: reader failures and truncation
+//! are recorded in the step output, never discarded
+//! silently. A descendant that leaves the group with
+//! `setsid` is outside that kill and can outlive the step
+//! inside the per-build container or Pod, racing later
+//! steps in the root; containing it is the caller-owned
+//! isolation boundary's job, not the step kill's.
 //!
 //! Identity: the engine owns the drop, never the container
 //! runtime. A step whose identity differs from the engine's
@@ -1400,8 +1405,9 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
     receiver
 }
 
-/// Kill the step's whole process group (Unix), falling back to
-/// killing the direct child when the group kill is unavailable.
+/// Kill the step's process group (Unix) and the direct
+/// child. A descendant that left the group with `setsid`
+/// is not reached.
 fn kill_step(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -3353,8 +3359,8 @@ mod tests {
         // identity runs through the helper with step env as
         // argv data (never live in the helper process), and a
         // helper refusal report maps to Unsupported naming the
-        // construct. The real binary's drop itself is proven
-        // in tests/executor_helper.rs, where Cargo builds the
+        // construct. tests/executor_helper.rs covers the
+        // real binary's drop, where Cargo builds the
         // matching binary for the test.
         use std::os::unix::fs::PermissionsExt;
 

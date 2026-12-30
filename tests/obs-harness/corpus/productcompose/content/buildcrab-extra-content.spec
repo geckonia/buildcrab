@@ -7,7 +7,7 @@ BuildRequires:  bash coreutils
 # The extra flavor product identity (flavor name
 # override in the recipe) cpeid, URL-quoted as release
 # packages spell it.
-Provides:       product-cpeid() = cpe%3A%2Fo%3Aexample%3Abuildcrab-extra-extra%3A1.0
+Provides:       product-cpeid() = cpe%3A%2Fo%3Aexample%3Abuildcrab%2Dextra%2Dextra%3A1.0
 
 %description
 Fixture-local minimal product content package for the

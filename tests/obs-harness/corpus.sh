@@ -190,6 +190,11 @@ require_loopback_base_url() {
             # (1/2/126/... from a python3 that fails to
             # start or import) is an interpreter
             # failure, never aliased to invalid-address.
+            # Both streams are discarded: callers capture
+            # this function's stdout as BASE_URL, and the
+            # check is judged by exit status only, so a
+            # wrapper or startup hook that prints must not
+            # prefix the captured URL.
             if ! command -v python3 >/dev/null 2>&1; then
                 echo "$caller: python3 is required to validate an IPv6 loopback base URL; refusing" >&2
                 return 1
@@ -205,7 +210,7 @@ try:
 except ValueError:
     sys.exit(3)
 sys.exit(0 if address == ipaddress.IPv6Address("::1") else 3)
-' "$host" 2>/dev/null || python_status=$?
+' "$host" >/dev/null 2>&1 || python_status=$?
             case "$python_status" in
                 0) ;;
                 3)

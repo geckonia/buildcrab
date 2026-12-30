@@ -1311,6 +1311,50 @@ fi
 if grep -qF "[::1]" "$tmp/loopback-url.out"; then
     fail_test "failing-python3 refusal echoed the refused value"
 fi
+# A python3 wrapper or startup hook that prints must not
+# prefix the captured BASE_URL: the IPv6 check is judged
+# by exit status only, so both streams are discarded.
+# The stub prints on both streams, exits 0 for ::1 and
+# 3 (invalid address) for any other host.
+mkdir -p "$tmp/noisy-python-bin"
+ln -s "$(command -v bash)" "$tmp/noisy-python-bin/bash"
+ln -s "$(command -v tr)" "$tmp/noisy-python-bin/tr"
+cat >"$tmp/noisy-python-bin/python3" <<'STUB'
+#!/bin/sh
+printf '%s\n' "noisy-python-stdout"
+printf '%s\n' "noisy-python-stderr" >&2
+case "$3" in
+    ::1) exit 0 ;;
+    *) exit 3 ;;
+esac
+STUB
+chmod +x "$tmp/noisy-python-bin/python3"
+noisy_loopback_case() {
+    # $1 base URL, judged under the noisy python3 PATH
+    bash -c '. "$1/corpus.sh"; require_loopback_base_url test "$2"' \
+        _ "$HARNESS_DIR" "$1"
+}
+noisy_base_url="$(PATH="$tmp/noisy-python-bin" \
+    noisy_loopback_case "http://[::1]:3000" \
+    2>"$tmp/noisy-python.err")" \
+    || fail_test "noisy python3 refused a valid ::1 base URL"
+[ "$noisy_base_url" = "http://[::1]:3000" ] \
+    || fail_test "noisy python3 prefixed the captured base URL: $noisy_base_url"
+[ ! -s "$tmp/noisy-python.err" ] \
+    || fail_test "noisy python3 stderr leaked: $(cat "$tmp/noisy-python.err")"
+if PATH="$tmp/noisy-python-bin" \
+    noisy_loopback_case "http://[::2]:3000" \
+    >"$tmp/noisy-python.out" 2>"$tmp/noisy-python.err"; then
+    fail_test "noisy python3 accepted a non-loopback IPv6 base URL"
+fi
+[ ! -s "$tmp/noisy-python.out" ] \
+    || fail_test "noisy python3 stdout leaked on refusal: $(cat "$tmp/noisy-python.out")"
+grep -qF "test: base URL is not a loopback http(s) URL; refusing" \
+    "$tmp/noisy-python.err" \
+    || fail_test "noisy python3 refusal unnamed: $(cat "$tmp/noisy-python.err")"
+if grep -qF "noisy-python" "$tmp/noisy-python.err"; then
+    fail_test "noisy python3 output leaked into the refusal"
+fi
 # FRONTEND_PORT rides into the same base URL in the
 # driver and stand-up: a port value carrying userinfo
 # syntax refuses there too, before any request or

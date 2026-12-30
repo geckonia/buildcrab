@@ -5981,11 +5981,7 @@ try:
         else "preinstallimage.tar.gz")
     engine_archive = (
         engine_zst if engine_zst is not None else engine_gz)
-    engine_scope_diffs = (
-        [] if engine_zst is not None else [
-            "engine preinstallimage archive name is not "
-            "the modelled zstd shape: "
-            "'preinstallimage.tar.gz'"])
+    engine_scope_diffs = []
     stock_info = (
         b"0123456789abcdef0123456789abcdef  bash\n"
         b"fedcba9876543210fedcba9876543210  coreutils\n")
@@ -6034,11 +6030,10 @@ try:
     _package, diffs = compare_mod.compare(
         pre_engine, pre_engine2, backend="preinstallimage")
     assert diffs == engine_scope_diffs, diffs
-    # The claim scope is the zstd shape only: a stock
-    # gzip name beside an engine gzip name is not a
-    # clean pair, and a stock gzip name beside the
-    # modelled engine zstd name reports the name
-    # difference. Neither is waived.
+    # Either archive name is the modelled shape on
+    # either arm (stock host choice, engine closure
+    # choice): gzip beside gzip and gzip beside zstd
+    # pair by payload rows, never by name.
     pre_stock_gz = write_snapshot(
         pre_tmp / "stock-gz",
         **pre_kwargs("preinstallimage.tar.gz", engine_gz,
@@ -6050,19 +6045,12 @@ try:
     _package, diffs = compare_mod.compare(
         pre_stock_gz, pre_engine_gz,
         backend="preinstallimage")
-    assert any(
-        "not the modelled zstd shape" in d for d in diffs), diffs
-    assert not any(
-        "archive name differs" in d for d in diffs), diffs
+    assert not diffs, diffs
     if engine_zst is not None:
         _package, diffs = compare_mod.compare(
             pre_stock_gz, pre_engine,
             backend="preinstallimage")
-        assert any(
-            "archive name differs" in d for d in diffs), diffs
-        assert not any(
-            "not the modelled zstd shape" in d
-            for d in diffs), diffs
+        assert not diffs, diffs
     # Stock build-recipe-preinstallimage prints no
     # "----- building" line: the stock log markers are
     # started/finished where the engine header prints
@@ -6114,15 +6102,13 @@ try:
         assert not diffs, diffs
         # Same payload, stock framing/compression/info
         # shape against modelled: only the info shape
-        # differs (and the archive name, when no zstd
-        # encoder made the engine fixture gzip), payload
-        # judges clean.
+        # differs, payload judges clean across either
+        # archive name.
         _package, diffs = compare_mod.compare(
             pre_stock, pre_engine,
             backend="preinstallimage")
-        assert any(
-            "archive name differs" in d
-            for d in diffs) == (engine_zst is None), diffs
+        assert not any(
+            "archive name differs" in d for d in diffs), diffs
         assert any(
             "preinstallimage.info" in d for d in diffs), diffs
         assert not any(

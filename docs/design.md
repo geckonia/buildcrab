@@ -443,10 +443,11 @@ Target supported set (not yet supported):
   directives refusing by name;
   uncompressed root tar over the stock top-level set,
   `<hdrmd5>  <package>` info lines from the
-  solver-recorded header digests, and pinned
-  `zstd -19` compression to the stock
-  `preinstallimage.tar.zst` name;
-  the stock gzip fallback name is not modelled.)
+  solver-recorded header digests, and stock-shape
+  compression (`zstd -19` when the root closure
+  carries zstd, gzip otherwise, to the stock
+  `preinstallimage.tar.zst`/`preinstallimage.tar.gz`
+  name; neither tool fails closed).)
 - productcompose — narrow core modelled
   (name/version/architectures/packagesets/content/unpack
   with flavor/architecture-filtered set resolution,

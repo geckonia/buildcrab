@@ -6933,8 +6933,8 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
 /// `container-timestamp:source_date_epoch` flag names,
 /// judged whole: digits only (as stock kiwi judges it)
 /// and a plausible timestamp (the typed field's bound;
-/// an epoch of 0 refuses, the numeric flag form is the
-/// explicit zero pin). Docker is always a container
+/// an epoch of 0 is the explicit zero pin and validates
+/// as-is). Docker is always a container
 /// build, so a malformed or implausible epoch refuses
 /// naming the variable. For kiwi a malformed or
 /// implausible epoch is left unstamped and the backend
@@ -6947,7 +6947,7 @@ fn container_env_epoch(backend: &str, epoch: &str) -> Result<Option<u64>, String
     let judged = (!epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()))
         .then(|| epoch.parse::<u64>().ok())
         .flatten()
-        .filter(|epoch| *epoch > 0 && *epoch <= 4_102_444_800);
+        .filter(|epoch| *epoch <= 4_102_444_800);
     match judged {
         Some(epoch) => Ok(Some(epoch)),
         None if backend == "docker" => Err(
@@ -7151,7 +7151,7 @@ fn changelog_from_changes(
     }
     let epoch = epoch.expect("non-empty .changes carries a latest epoch");
     // The filename travels with the epoch: the request
-    // builder's epoch bounds (zero, beyond 2100-01-01) refuse
+    // builder's epoch bound (beyond 2100-01-01) refuses
     // after this path would otherwise be discarded, and the
     // diagnostic must name the .changes like every other
     // malformed-heading refusal above.
@@ -11789,10 +11789,11 @@ mod tests {
         // 2100-01-01; the request builder refuses both. The
         // refusal names the .changes file, like a malformed
         // heading, and --clean deletes nothing.
-        for heading in [
-            "Thu Jan  1 00:00:00 UTC 1970 - a@example.com",
-            "Sat Jan  2 00:00:00 UTC 2100 - a@example.com",
-        ] {
+        // A 1970 heading derives epoch zero, a real
+        // epoch that validates as-is; only the
+        // far-future heading refuses.
+        let heading = "Sat Jan  2 00:00:00 UTC 2100 - a@example.com";
+        {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("root");
             fs::create_dir_all(&root).unwrap();
@@ -14744,7 +14745,9 @@ mod tests {
                 "{backend}"
             );
         }
-        for epoch in ["banana", "+1767225600", "1767225600 ", "0", "4102444801"] {
+        // Zero is a real epoch and validates as-is.
+        assert_eq!(container_env_epoch("docker", "0").unwrap(), Some(0));
+        for epoch in ["banana", "+1767225600", "1767225600 ", "4102444801"] {
             assert!(container_env_epoch("docker", epoch).is_err(), "{epoch}");
             assert_eq!(container_env_epoch("kiwi", epoch).unwrap(), None, "{epoch}");
         }

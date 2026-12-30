@@ -79,8 +79,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
-    BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase, Step,
-    StepExecutor, StepOutcome, normalize_step_tar_xattrs, prepare_output_capture,
+    BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
+    ProgramState, Step, StepExecutor, StepOutcome, classify_program_path,
+    normalize_step_tar_xattrs, prepare_output_capture,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -1580,10 +1581,14 @@ impl RootExecutor {
     }
 }
 
-/// One output reader's result: bytes read, or the read error.
-type ReaderResult = Result<Vec<u8>, String>;
+/// One output reader's result: bounded bytes read and
+/// any capture-spool failure, or the read error.
+type ReaderResult = Result<(Vec<u8>, Option<String>), String>;
 
-fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<ReaderResult> {
+fn spawn_reader(
+    pipe: Option<impl Read + Send + 'static>,
+    spool: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+) -> mpsc::Receiver<ReaderResult> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let result = match pipe {
@@ -1592,12 +1597,21 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
                 // capture: past the retained-output bound
                 // bytes discard as they arrive, so a
                 // spewing step neither grows engine memory
-                // nor blocks on a full pipe.
-                let mut capture = BoundedStepOutput::new();
+                // nor blocks on a full pipe. A declared
+                // output capture spools stdout whole
+                // beside the bounded retention, so its
+                // published report is never truncated.
+                let mut capture = match spool {
+                    Some(spool) => BoundedStepOutput::new().with_spool(spool),
+                    None => BoundedStepOutput::new(),
+                };
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
-                        Ok(0) => break Ok(capture.finish()),
+                        Ok(0) => {
+                            let spool_error = capture.take_spool_error();
+                            break Ok((capture.finish(), spool_error));
+                        }
                         Ok(read) => capture.push(&chunk[..read]),
                         // read_to_end retried interrupted
                         // reads; the chunked drain does too.
@@ -1606,7 +1620,7 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
                     }
                 }
             }
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), None)),
         };
         // A dropped receiver means the join bound expired and the
         // truncation was already recorded; nothing else to do.
@@ -1868,10 +1882,14 @@ fn collect_reader(
     name: &str,
     deadline: Instant,
     output: &mut String,
+    spool_error: &mut Option<String>,
 ) -> bool {
     let wait = deadline.saturating_duration_since(Instant::now());
     match receiver.recv_timeout(wait) {
-        Ok(Ok(bytes)) => {
+        Ok(Ok((bytes, error))) => {
+            if spool_error.is_none() {
+                *spool_error = error;
+            }
             output.push_str(&String::from_utf8_lossy(&bytes));
             true
         }
@@ -1892,19 +1910,22 @@ fn collect_reader(
 }
 
 impl RootExecutor {
-    /// Whether the step program is absent where the step
-    /// would resolve it: below the root for a chrooted step,
-    /// on the host otherwise, through the step PATH for a
-    /// relative program. Absent means every candidate
-    /// resolves to nothing; a candidate that exists in any
-    /// shape, or cannot be judged, is present and spawns.
-    fn program_absent(
+    /// The judged state of the step program where the
+    /// step would resolve it: below the root for a
+    /// chrooted step, on the host otherwise, through
+    /// the step PATH for a relative program. Absent
+    /// means every candidate resolves to nothing; a
+    /// candidate present in a shape that cannot run
+    /// (dangling symlink, non-regular, non-executable)
+    /// is broken explicitly, never absent — the same
+    /// judgement the container executor's probes make.
+    fn program_state(
         &self,
         step: &Step,
         chroot: bool,
         env: &BTreeMap<OsString, OsString>,
         workdir: &std::path::Path,
-    ) -> bool {
+    ) -> ProgramState {
         let program = step.command.program();
         let candidates: Vec<PathBuf> = if program.starts_with('/') {
             vec![if chroot {
@@ -1929,13 +1950,23 @@ impl RootExecutor {
                 })
                 .collect()
         };
-        !candidates.is_empty()
-            && candidates.iter().all(|candidate| {
-                matches!(
-                    std::fs::metadata(candidate),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                )
-            })
+        let mut broken: Option<String> = None;
+        for candidate in &candidates {
+            match classify_program_path(candidate) {
+                ProgramState::Present => return ProgramState::Present,
+                ProgramState::Broken(reason) => {
+                    broken.get_or_insert(reason);
+                }
+                ProgramState::Absent => {}
+            }
+        }
+        match broken {
+            Some(reason) => ProgramState::Broken(reason),
+            None if candidates.is_empty() => {
+                ProgramState::Broken(format!("program {program} has no PATH candidate"))
+            }
+            None => ProgramState::Absent,
+        }
     }
 }
 
@@ -2280,24 +2311,44 @@ impl StepExecutor for RootExecutor {
             env.insert(key.into(), value.into());
         }
         // A declared output capture prepares against the
-        // prepared root before the step runs, and a declared
-        // missing-program note publishes instead of spawning
-        // when the program is absent from the root (or, for a
-        // host step, from the host path it names). A program
-        // present but not executable is not absent: it spawns
-        // and fails as itself.
+        // prepared root before the step runs, and a
+        // declared missing-program policy publishes its
+        // note instead of spawning when the program is
+        // absent from the root (or, for a host step, from
+        // the host path it names). A program present but
+        // broken is never absent: it publishes the
+        // explicit broken-program note and fails, the
+        // same judgement the container executor makes.
         let capture = match prepare_output_capture(step, &self.root) {
             CapturePreparation::None => None,
             CapturePreparation::Refused(outcome) => return Ok(outcome),
             CapturePreparation::Ready(capture) => Some(capture),
         };
         if let Some(capture) = &capture
-            && capture.missing_program_note().is_some()
-            && self.program_absent(step, chroot, &env, &workdir)
-            && let Some(outcome) = capture.missing_program_outcome()
+            && capture.missing_program().is_some()
         {
-            return Ok(outcome);
+            match self.program_state(step, chroot, &env, &workdir) {
+                ProgramState::Absent => {
+                    if let Some(outcome) = capture.missing_program_outcome() {
+                        return Ok(outcome);
+                    }
+                }
+                ProgramState::Broken(reason) => {
+                    return Ok(capture.broken_program_outcome(&reason));
+                }
+                ProgramState::Present => {}
+            }
         }
+        // A declared capture spools the step's full
+        // stdout; publication never publishes the bounded
+        // retention as the report.
+        let (spool, mut spool_error) = match &capture {
+            Some(capture) => match capture.spool_writer() {
+                Ok(spool) => (Some(spool), None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (None, None),
+        };
         // Exact identity (real and effective) runs directly;
         // anything else goes through the drop helper, which
         // clears supplementary groups before assuming it.
@@ -2471,12 +2522,29 @@ impl StepExecutor for RootExecutor {
                     exit_code: None,
                     signal: None,
                     output: String::new(),
+                    stderr: String::new(),
+                    spool_error,
                     timed_out: true,
                 });
             }
             Err(error) => {
                 if let Some(cgroup) = step_cgroup.take() {
                     cgroup.finish();
+                }
+                // A spawn failure beside a declared
+                // missing-program policy is a
+                // present-but-broken program (a bad
+                // interpreter, an exec format): publish
+                // the explicit note instead of a bare
+                // spawn error with no report artifact.
+                if let Some(capture) = &capture
+                    && capture.missing_program().is_some()
+                {
+                    return Ok(capture.broken_program_outcome(&format!(
+                        "cannot run {:?} in {}: {error}",
+                        effective.program(),
+                        workdir.display()
+                    )));
                 }
                 return Err(ExecutorError::spawn(format!(
                     "cannot run {:?} in {}: {error}",
@@ -2485,8 +2553,8 @@ impl StepExecutor for RootExecutor {
                 )));
             }
         };
-        let out_reader = spawn_reader(child.stdout.take());
-        let err_reader = spawn_reader(child.stderr.take());
+        let out_reader = spawn_reader(child.stdout.take(), spool);
+        let err_reader = spawn_reader(child.stderr.take(), None);
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
@@ -2511,8 +2579,8 @@ impl StepExecutor for RootExecutor {
                     let _ = child.wait();
                     let mut output = String::new();
                     let bound = Instant::now() + READER_JOIN_BOUND;
-                    collect_reader(&out_reader, "stdout", bound, &mut output);
-                    collect_reader(&err_reader, "stderr", bound, &mut output);
+                    collect_reader(&out_reader, "stdout", bound, &mut output, &mut spool_error);
+                    collect_reader(&err_reader, "stderr", bound, &mut output, &mut spool_error);
                     return Err(ExecutorError::other(format!(
                         "cannot wait for step {:?}: {error}{output}",
                         step.id
@@ -2523,11 +2591,24 @@ impl StepExecutor for RootExecutor {
         // The step process exited; readers normally reach EOF at
         // once. A grandchild holding a pipe gets a short grace,
         // then the group is killed and the join stays bounded.
-        let mut output = String::new();
+        let mut stdout_text = String::new();
+        let mut stderr_text = String::new();
         let grace = Instant::now() + READER_GRACE;
-        let out_done = collect_reader(&out_reader, "stdout", grace, &mut output);
+        let out_done = collect_reader(
+            &out_reader,
+            "stdout",
+            grace,
+            &mut stdout_text,
+            &mut spool_error,
+        );
         let err_done = if out_done {
-            collect_reader(&err_reader, "stderr", grace, &mut output)
+            collect_reader(
+                &err_reader,
+                "stderr",
+                grace,
+                &mut stderr_text,
+                &mut spool_error,
+            )
         } else {
             false
         };
@@ -2539,12 +2620,25 @@ impl StepExecutor for RootExecutor {
             kill_step(&mut child, step_cgroup.as_ref());
             let bound = Instant::now() + READER_JOIN_BOUND;
             if !out_done {
-                collect_late(&out_reader, "stdout", bound, &mut output);
+                collect_late(
+                    &out_reader,
+                    "stdout",
+                    bound,
+                    &mut stdout_text,
+                    &mut spool_error,
+                );
             }
             if !err_done {
-                collect_late(&err_reader, "stderr", bound, &mut output);
+                collect_late(
+                    &err_reader,
+                    "stderr",
+                    bound,
+                    &mut stderr_text,
+                    &mut spool_error,
+                );
             }
         }
+        let output = format!("{stdout_text}{stderr_text}");
         // No descendant outlives the step: kill cgroup
         // survivors (a `setsid` grandchild that closed the
         // pipes and kept running) before recording the
@@ -2576,6 +2670,18 @@ impl StepExecutor for RootExecutor {
                 .unwrap_or_default();
             if let Some((kind, message)) = report.split_once('\t') {
                 let message = message.trim_end().to_owned();
+                // A failed exec beside a declared
+                // missing-program policy is a
+                // present-but-broken program: publish
+                // the explicit note. An unsupported
+                // identity sequence stays an executor
+                // refusal, never a tool verdict.
+                if kind != "unsupported"
+                    && let Some(capture) = &capture
+                    && capture.missing_program().is_some()
+                {
+                    return Ok(capture.broken_program_outcome(&message));
+                }
                 return Err(match kind {
                     "unsupported" => ExecutorError::unsupported(message),
                     _ => ExecutorError::spawn(message),
@@ -2593,6 +2699,8 @@ impl StepExecutor for RootExecutor {
             exit_code: status.code(),
             signal,
             output,
+            stderr: stderr_text,
+            spool_error,
             timed_out,
         };
         // A declared output capture publishes the captured
@@ -2621,6 +2729,7 @@ fn collect_late(
     name: &str,
     deadline: Instant,
     output: &mut String,
+    spool_error: &mut Option<String>,
 ) {
     let note = format!(
         "\n[buildcrab: step {name} output truncated: a process in the \
@@ -2628,7 +2737,10 @@ fn collect_late(
     );
     let wait = deadline.saturating_duration_since(Instant::now());
     match receiver.recv_timeout(wait) {
-        Ok(Ok(bytes)) => {
+        Ok(Ok((bytes, error))) => {
+            if spool_error.is_none() {
+                *spool_error = error;
+            }
             if let Some(position) = output.rfind(&note) {
                 output.replace_range(
                     position..position + note.len(),

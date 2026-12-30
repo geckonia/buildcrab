@@ -3091,15 +3091,17 @@ packagesets:
         );
 
         // An implausible epoch refuses at the contract
-        // boundary instead of arming the profile.
-        for epoch in [0, 4_102_444_801] {
-            let (_dir, request) = request_with(RECIPE);
-            let error = request.with_source_date_epoch(epoch).unwrap_err();
-            assert!(
-                error.to_string().contains("source_date_epoch"),
-                "{epoch}: {error}"
-            );
-        }
+        // boundary instead of arming the profile; zero
+        // is a real epoch and validates as-is.
+        let (_dir, request) = request_with(RECIPE);
+        assert!(request.with_source_date_epoch(0).is_ok());
+        let epoch = 4_102_444_801;
+        let (_dir, request) = request_with(RECIPE);
+        let error = request.with_source_date_epoch(epoch).unwrap_err();
+        assert!(
+            error.to_string().contains("source_date_epoch"),
+            "{epoch}: {error}"
+        );
     }
 
     #[test]

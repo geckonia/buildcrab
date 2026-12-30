@@ -135,19 +135,45 @@ RPMLINT = (
     "0 filtered, 0 badness; has taken 0.0 s \n"
 )
 # The engine arm lints with rpmcrab: same findings, tool
-# frame spelled rpmcrab (banner, version, configuration
-# block, check count, no summary badness).
+# frame spelled rpmcrab (banner, version, check count,
+# no summary badness), rendered from the machine
+# document beside it.
 RPMCRAB = (
     "============================ rpmcrab session starts "
     "============================\n"
     "rpmcrab: 0.4.8\n"
-    "configuration:\n"
-    "    <builtin>\n"
-    "    <distro:opensuse>/opensuse.toml\n"
     "checks: 48, packages: 2\n"
+    "\n"
     "buildcrab-hello.noarch: W: no-url-tag\n"
     " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, "
     "0 filtered; has taken 0.1 s \n"
+)
+RPMCRAB_JSON = (
+    "{\n"
+    '  "checks": 48,\n'
+    '  "duration_secs": 0.1,\n'
+    '  "findings": [\n'
+    "    {\n"
+    '      "arch": "noarch",\n'
+    '      "check": "no-url-tag",\n'
+    '      "details": [],\n'
+    '      "level": "W",\n'
+    '      "line": null,\n'
+    '      "package": "buildcrab-hello"\n'
+    "    }\n"
+    "  ],\n"
+    '  "packages": 2,\n'
+    '  "program": "rpmcrab",\n'
+    '  "summary": {\n'
+    '    "errors": 0,\n'
+    '    "exit_code": 0,\n'
+    '    "filtered": 0,\n'
+    '    "packages": 2,\n'
+    '    "specfiles": 0,\n'
+    '    "warnings": 1\n'
+    "  },\n"
+    '  "version": "0.4.8"\n'
+    "}\n"
 )
 
 
@@ -215,7 +241,9 @@ STATISTICS_FULL = (
 )
 
 
-def write_snapshot(root, **overrides):
+def write_snapshot(root, arm=None, **overrides):
+    if arm is None:
+        arm = "engine" if "engine" in root.name else "stock"
     snap = {
         "result": {
             "package": "buildcrab-hello",
@@ -244,6 +272,12 @@ def write_snapshot(root, **overrides):
         "other": {},
     }
     snap.update(overrides)
+    # The engine arm lints with rpmcrab and lists the
+    # machine document beside the rendered log.
+    if arm == "engine" and "rpmlint.log" in snap["binaries"] and \
+            "rpmcrab.json" not in snap["binaries"] and \
+            not snap.get("no_rpmcrab_json"):
+        snap["binaries"] = list(snap["binaries"]) + ["rpmcrab.json"]
     root.mkdir(parents=True)
     # Only the directories the binary list needs, as the
     # driver writes them: an unneeded top-level directory
@@ -270,7 +304,10 @@ def write_snapshot(root, **overrides):
                 f"{package.split(':', 1)[0]}.spec",
             )
         if name == "rpmlint.log":
-            return snap.get("rpmlint", RPMLINT)
+            return snap.get(
+                "rpmlint", RPMCRAB if arm == "engine" else RPMLINT)
+        if name == "rpmcrab.json":
+            return snap.get("rpmcrab_json", RPMCRAB_JSON)
         if name == "_buildenv":
             if isinstance(snap["buildenv"], bytes):
                 return snap["buildenv"]
@@ -340,8 +377,10 @@ def write_snapshot(root, **overrides):
 def run_case(name, engine_overrides, want_clean, want_text=None, stock_overrides=None):
     tmp = Path(tempfile.mkdtemp())
     try:
-        stock = write_snapshot(tmp / "stock", **(stock_overrides or {}))
-        engine = write_snapshot(tmp / "engine", **engine_overrides)
+        stock = write_snapshot(
+            tmp / "stock", arm="stock", **(stock_overrides or {}))
+        engine = write_snapshot(
+            tmp / "engine", arm="engine", **engine_overrides)
         _package, diffs = compare_mod.compare(stock, engine)
         if want_clean and diffs:
             raise AssertionError(f"{name}: want clean, got {diffs}")
@@ -1739,8 +1778,8 @@ run_case(
 run_case(
     "rpmlint-timing",
     {
-        "rpmlint": RPMLINT.replace(
-            "has taken 0.0 s", "has taken 0.1 s"
+        "rpmlint": RPMCRAB.replace(
+            "has taken 0.1 s", "has taken 0.2 s"
         ).replace(
             " 2 packages and 0 specfiles checked;",
             "Check time report (>1% & >0.1s):\n"
@@ -1756,7 +1795,7 @@ run_case(
 )
 run_case(
     "rpmlint-finding-diff",
-    {"rpmlint": RPMLINT.replace("W: no-url-tag", "E: no-binary")},
+    {"rpmlint": RPMCRAB.replace("W: no-url-tag", "E: no-binary")},
     False,
     "artifact content differs",
 )
@@ -1767,6 +1806,48 @@ run_case("rpmcrab-frame", {"rpmlint": RPMCRAB}, True)
 run_case(
     "rpmcrab-finding-diff",
     {"rpmlint": RPMCRAB.replace("W: no-url-tag", "E: no-binary")},
+    False,
+    "artifact content differs",
+)
+# A frame borrowed from the other arm is cross-accepted
+# evidence, never parity: stock spelling rpmcrab and
+# engine spelling rpmlint both diff, as does a missing
+# or summary-disagreeing machine document.
+run_case(
+    "rpmcrab-frame-in-stock",
+    {},
+    False,
+    "lacks the rpmlint session banner",
+    stock_overrides={"rpmlint": RPMCRAB},
+)
+run_case(
+    "rpmlint-frame-in-engine",
+    {"rpmlint": RPMLINT},
+    False,
+    "lacks the rpmcrab session banner",
+)
+run_case(
+    "rpmcrab-json-missing",
+    {"no_rpmcrab_json": True},
+    False,
+    "lists no rpmcrab.json",
+)
+run_case(
+    "rpmcrab-json-summary-disagrees",
+    {"rpmcrab_json": RPMCRAB_JSON.replace(
+        '"warnings": 1', '"warnings": 2')},
+    False,
+    "rpmcrab.json summary",
+)
+# A frame-shaped finding compares verbatim: a second
+# checks line in the findings is not canonicalized away.
+run_case(
+    "rpmlint-frame-shaped-finding",
+    {"rpmlint": RPMCRAB.replace(
+        "buildcrab-hello.noarch: W: no-url-tag\n",
+        "buildcrab-hello.noarch: W: no-url-tag\n"
+        "checks: 1, packages: 99\n",
+    )},
     False,
     "artifact content differs",
 )
@@ -2548,7 +2629,7 @@ RPMLINT_TIME_REPORT = (
 run_case(
     "rpmlint-check-row-timing",
     {
-        "rpmlint": RPMLINT.replace(
+        "rpmlint": RPMCRAB.replace(
             " 2 packages and 0 specfiles checked;",
             RPMLINT_TIME_REPORT
             + " 2 packages and 0 specfiles checked;",
@@ -2584,7 +2665,7 @@ for name, report in (
         ),
     ),
 ):
-    rpmlint = RPMLINT.replace(
+    rpmlint = RPMCRAB.replace(
         " 2 packages and 0 specfiles checked;",
         report + " 2 packages and 0 specfiles checked;",
     )
@@ -2594,12 +2675,16 @@ for name, report in (
         False,
         "time report",
     )
+    stock_rpmlint = RPMLINT.replace(
+        " 2 packages and 0 specfiles checked;",
+        report + " 2 packages and 0 specfiles checked;",
+    )
     run_case(
         name + "-identical",
         {"rpmlint": rpmlint},
         False,
         "time report is not modelled",
-        stock_overrides={"rpmlint": rpmlint},
+        stock_overrides={"rpmlint": stock_rpmlint},
     )
 # The SRPM spec row must be a regular file: a symlinked,
 # directory, fifo, or device spec is shaped garbage in
@@ -2730,7 +2815,7 @@ run_case(
 )
 run_case(
     "other-content",
-    {"rpmlint": RPMLINT.replace("1 warnings", "2 warnings")},
+    {"rpmlint": RPMCRAB.replace("1 warnings", "2 warnings")},
     False,
     "artifact content differs",
 )
@@ -4450,7 +4535,7 @@ for name, overrides, text in (
     # erase CRLF-vs-LF, so the terminator check is the
     # only thing between CRLF and parity.
     ("rpmlint-crlf",
-     {"rpmlint": RPMLINT.replace("\n", "\r\n")},
+     {"rpmlint": RPMCRAB.replace("\n", "\r\n")},
      "rpmlint.log lacks a final newline or carries CR"),
     ("rpm-meta-crlf",
      {"meta": META.replace("\n", "\r\n")},

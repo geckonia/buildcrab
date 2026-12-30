@@ -710,6 +710,8 @@ impl ProcessExecutor for LogExecutor {
             exit_code: output.status.code(),
             signal,
             output: combined,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            spool_error: None,
             timed_out: false,
         })
     }

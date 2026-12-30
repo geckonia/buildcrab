@@ -5345,7 +5345,7 @@ const EPOCH_DERIVE_SCRIPT: &str = "buildcrab_derive_epoch() { \
     || fail 'debian/changelog is not a regular file; cannot derive SOURCE_DATE_EPOCH'; \
     buildcrab_epoch=$(dpkg-parsechangelog -l \"$1\" -S Timestamp) \
     || fail 'cannot parse debian/changelog latest entry timestamp'; \
-    case $buildcrab_epoch in ''|*[!0-9]*|0*) \
+    case $buildcrab_epoch in ''|*[!0-9]*|0[0-9]*) \
     fail 'debian/changelog latest entry timestamp is not a plausible epoch' ;; esac; \
     test ${#buildcrab_epoch} -le 10 && test \"$buildcrab_epoch\" -le 4102444800 \
     || fail 'debian/changelog latest entry timestamp is not a plausible epoch'; \

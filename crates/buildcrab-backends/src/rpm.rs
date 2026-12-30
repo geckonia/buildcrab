@@ -7,6 +7,24 @@
 //! macro data in [`config::RpmConfig`], not code branches.
 //! Constructs declaration cannot represent fail closed as
 //! [`BackendError::Unsupported`] naming the construct.
+//!
+//! Embedded shell is an explicit allowlist, not a default:
+//! the stock hook runner (hooks are root scripts by
+//! definition), [`genbuildreqs::PROBE_SCRIPT`] (typed
+//! static/probe argv slices orchestrated in-root; the
+//! filter/diff/publish judgement needs a composable
+//! executor subcommand operation to move host-side
+//! without weakening its parent-binding and exit-11
+//! semantics), [`baselibs::BASELIBS_GENERATION_SCRIPT`]
+//! (payload transform over root `rpm`/`rpm2cpio`/`cpio`/
+//! `rpmbuild`; plan-time validation is typed, the
+//! in-root generation is not), and
+//! [`modulemd::MODULEMD_STAMP_SCRIPT`] (template and
+//! validation are typed host-side; the stamp scans the
+//! final RPM tree in-root). Everything else in the rpm
+//! plan is typed argv or a declared capture. A new
+//! `/bin/sh` step outside this list is a design change,
+//! not a convenience.
 
 pub mod artifacts;
 pub mod baselibs;
@@ -32,7 +50,7 @@ use buildcrab_core::backend::{
     StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
-use buildcrab_core::install::{InstallPlan, OutputCapture, Step};
+use buildcrab_core::install::{InstallPlan, MissingProgram, OutputCapture, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -892,10 +910,16 @@ impl RpmBackend {
         // rpmcrab over the produced packages (debuginfo and
         // debugsource excluded, as stock; baselibs-generated
         // packages too, stock creates them after the lint),
-        // log in OTHER. rpmcrab is the only linter: no
+        // machine records in OTHER/rpmcrab.json and the
+        // human report rendered from them in
+        // OTHER/rpmlint.log. rpmcrab is the only linter: no
         // rpmlint binary is ever invoked, and a root without
-        // rpmcrab notes the skip in the log instead of
-        // falling back. The log keeps the stock
+        // rpmcrab never falls back to one. Absence is
+        // enforced where the distro provisions rpmcrab and
+        // a noted skip on old distros that carry no such
+        // package (see `rpmcrab_missing_program`); a
+        // present-but-broken rpmcrab fails explicitly in
+        // every executor. The log keeps the stock
         // `rpmlint.log` name, artifact kind, and step id:
         // OBS collection, `_statistics` TIME_rpmlint, and
         // build summaries key on them.
@@ -918,13 +942,22 @@ impl RpmBackend {
         }
         let other = layout.other.clone();
         let (lint_log, _) = executor_join(&other, "rpmlint.log")?;
-        // rpmlint.log is a declared output, so the spec is
-        // required and the step always writes the log: the
-        // executor capture publishes rpmcrab's output (or
-        // the absent-tool note) with the canonical
-        // mode/mtime pin, whatever the lint verdict.
+        let (lint_json, _) = executor_join(&other, "rpmcrab.json")?;
+        // rpmlint.log and rpmcrab.json are declared
+        // outputs, so the specs are required and the step
+        // always writes both: the executor capture
+        // publishes the machine document verbatim and
+        // renders the log from its records and typed
+        // verdict summary (or publishes the absent/broken
+        // note and its status document), with the
+        // canonical mode/mtime pin, whatever the lint
+        // verdict.
         specs.push(
             ArtifactSpec::new("rpmlint", lint_log.trim_start_matches('/').to_owned())
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        );
+        specs.push(
+            ArtifactSpec::new("rpmcrab", lint_json.trim_start_matches('/').to_owned())
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
         );
         // Paths travel as argv values the executor resolves
@@ -1018,18 +1051,23 @@ impl RpmBackend {
                 }
                 Ok(step)
             };
-        // Typed rpmcrab argv, never a shell script: the
-        // executor capture writes the declared log, frames
-        // the build-log replay with the stock report header,
-        // and notes the skip when rpmcrab is absent from the
-        // root. A legacyversion baselibs artifact reaches
-        // the step as its dated-release glob pattern; the
-        // executor expands it in-root, leaving an unmatched
-        // pattern literal for rpmcrab to fail naming. With
-        // no binary packages rpmcrab still runs and reports
-        // the empty session, so the log is always a real
-        // lint report or the absent-tool note.
-        let mut rpmcrab_args = vec![StepText::literal("--info")];
+        // Typed rpmcrab argv, never a shell script: one
+        // machine-format run whose records and typed
+        // verdict summary publish as rpmcrab.json and
+        // render the rpmlint.log report, framed in the
+        // build log with the stock report header. A
+        // legacyversion baselibs artifact reaches the step
+        // as its dated-release glob pattern; the executor
+        // expands it in-root, leaving an unmatched pattern
+        // literal for rpmcrab to fail naming. With no
+        // binary packages rpmcrab still runs and reports
+        // the empty session, so both artifacts are always
+        // a real lint report or the absent/broken note.
+        let mut rpmcrab_args = vec![
+            StepText::literal("--info"),
+            StepText::literal("--format"),
+            StepText::literal("json"),
+        ];
         for (file, absolute) in &lint_files {
             if file.contains('*') {
                 rpmcrab_args.push(
@@ -1046,7 +1084,14 @@ impl RpmBackend {
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
         )
         .with_frame("\nRPMLINT report:\n===============\n", "\n")
-        .with_missing_program_note("rpmcrab not installed in build root; skipping rpmcrab\n");
+        .with_rpmcrab_json(
+            PosixPath::new(lint_json.clone())
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        );
+        let capture = match rpmcrab_missing_program(&config, request) {
+            MissingProgram::Skip(note) => capture.with_missing_program_note(note),
+            MissingProgram::Fail(note) => capture.with_missing_program_failure(note),
+        };
         // The capture carries the shared epoch environment
         // like rpmbuild, baselibs, and the modulemd stamp,
         // so a declared source_date_epoch reaches the log
@@ -2446,6 +2491,70 @@ fn executor_join(directory: &Path, file_name: &str) -> Result<(String, bool), Ba
     ))
 }
 
+/// The missing-rpmcrab policy for the distro being
+/// built: enforced where the distro provisions rpmcrab,
+/// a graceful noted skip where it carries no such
+/// package. Identity comes from the distro macros the
+/// buildconfig carries (`suse_version` 1500 is
+/// Leap 15 / SLE 15, 1600 is Leap 16 / SLFO, 1550 is
+/// Tumbleweed; SLE 12 and Leap 42 sit below 1500) and
+/// from a Factory/Tumbleweed distro id or a Leap
+/// release. An identity that proves neither new nor
+/// old skips with the note: destroying a build whose
+/// root was never provisioned with rpmcrab helps
+/// nobody, and the note in both artifacts names the
+/// skip either way. Present-but-broken is explicit
+/// under both policies, in the executors.
+fn rpmcrab_missing_program(config: &RpmConfig, request: &BuildRequest) -> MissingProgram {
+    let skip = || {
+        MissingProgram::Skip("rpmcrab not installed in build root; skipping rpmcrab\n".to_owned())
+    };
+    let fail = || {
+        MissingProgram::Fail(
+            "rpmcrab not installed in build root; this distro provisions rpmcrab, \
+             refusing to skip lint\n"
+                .to_owned(),
+        )
+    };
+    let macro_count = |name: &str| {
+        config
+            .macros()
+            .get(name)
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    };
+    if let Some(sle_version) = macro_count("sle_version") {
+        return if sle_version >= 150_000 {
+            fail()
+        } else {
+            skip()
+        };
+    }
+    if let Some(suse_version) = macro_count("suse_version") {
+        return if suse_version >= 1500 { fail() } else { skip() };
+    }
+    let distro = request.distro();
+    let id = distro.id();
+    if id.contains("Factory") || id.contains("Tumbleweed") {
+        return fail();
+    }
+    if id.contains("Leap")
+        && let Some(release) = distro.release()
+        && let Some(major) = release
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u64>().ok())
+    {
+        // Leap 42 predates the 15 numbering; it is the
+        // old-distro class, not a future major.
+        return if (15..42).contains(&major) {
+            fail()
+        } else {
+            skip()
+        };
+    }
+    skip()
+}
+
 /// The rpm `_topdir` implied by the contract layout: `SOURCES`,
 /// `BUILD`, `RPMS`, and `SRPMS` are siblings under it. A layout
 /// that does not have that shape cannot drive `rpmbuild` through
@@ -2801,6 +2910,51 @@ mod tests {
             buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn rpmcrab_absence_enforces_only_on_provisioned_distros() {
+        // New distros provision rpmcrab: absence fails.
+        // SLE12/Leap42-era and unknown identity keep the
+        // graceful noted skip instead of destroying a
+        // build that was never provisioned with it.
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, Option<&'a str>, bool);
+        let cases: &[Case<'_>] = &[
+            (&[("sle_version", "120500")], "example", None, false),
+            (&[("sle_version", "150000")], "example", None, true),
+            (&[("suse_version", "1315")], "example", None, false),
+            (&[("suse_version", "1500")], "example", None, true),
+            (&[("suse_version", "1550")], "example", None, true),
+            (&[("suse_version", "1600")], "example", None, true),
+            (&[], "openSUSE:Factory", None, true),
+            (&[], "openSUSE:Tumbleweed", None, true),
+            (&[], "openSUSE:Leap", Some("42.3"), false),
+            (&[], "openSUSE:Leap", Some("15.6"), true),
+            (&[], "openSUSE:Leap", Some("16.0"), true),
+            (&[], "example", None, false),
+        ];
+        for (macros, distro, release, fails) in cases {
+            let mut config = RpmConfig::default();
+            for (name, value) in *macros {
+                config.macros_mut().define(*name, *value).unwrap();
+            }
+            let mut distro_config = buildcrab_core::contract::DistroConfig::new(*distro).unwrap();
+            if let Some(release) = release {
+                distro_config = distro_config.with_release(*release).unwrap();
+            }
+            let request = BuildRequest::new(
+                None,
+                "demo.spec",
+                "sources",
+                "x86_64",
+                distro_config,
+                buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+            )
+            .unwrap();
+            let policy = rpmcrab_missing_program(&config, &request);
+            assert_eq!(policy.fails(), *fails, "{macros:?} {distro} {release:?}");
+            assert!(policy.note().contains("rpmcrab not installed"));
+        }
     }
 
     #[test]
@@ -3775,7 +3929,14 @@ stray prose
                 .iter()
                 .any(|arg| arg == "SPECS/demo.spec")
         );
-        assert_eq!(plan.artifact_specs().len(), 3);
+        // RPMS, SRPMS, the rendered rpmlint.log, and
+        // the machine rpmcrab.json beside it.
+        assert_eq!(plan.artifact_specs().len(), 4);
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "rpmcrab")
+        );
         assert_eq!(plan.staging().len(), 2);
         // Without debuginfo the only macro operation is the
         // _enable_debug_packages undefine, transported as
@@ -3826,9 +3987,10 @@ stray prose
             "{:?}",
             debug_plan.declaration().outputs
         );
-        assert_eq!(debug_plan.artifact_specs().len(), 5);
-        // Only the debug specs are optional; rpmlint.log is
-        // declared and always written, so it is required.
+        assert_eq!(debug_plan.artifact_specs().len(), 6);
+        // Only the debug specs are optional; rpmlint.log
+        // and rpmcrab.json are declared and always
+        // written, so both are required.
         assert_eq!(
             debug_plan
                 .artifact_specs()

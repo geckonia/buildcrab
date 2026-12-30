@@ -8225,8 +8225,10 @@ assert "stage2-rpm-i586-kernel" not in provision
 assert 'fixture_aux_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT"' in provision
 # The kernel auxiliary shape is provision's own: the
 # aux arch/export decisions come from corpus.sh, the
-# download element carries the aux arch, and the
-# ExportFilter-only aux config is the stock kernel line.
+# download element carries the aux arch, the aux config
+# carries the stock kernel ExportFilter line, and the
+# stub kernel package builds in the auxiliary (a built
+# binary exports; download-on-demand does not).
 assert 'fixture_aux_arch "$FIXTURE_BACKEND"' in provision
 assert 'fixture_aux_export_arches' in provision
 # Both aux download branches (AUX_DOD_URL and the
@@ -8235,6 +8237,7 @@ assert 'fixture_aux_export_arches' in provision
 assert provision.count('arch=\\"$AUX_ARCH\\"') == 2
 assert ("ExportFilter: ^kernel-obs-build.*"
         "\\.x86_64.rpm$ . i586") in provision
+assert "corpus/kernel/$1.spec" in provision
 # The aux _meta carries both arch elements: the aux
 # download arch plus every export-target arch the loop
 # appends, inside the aux repository beside the

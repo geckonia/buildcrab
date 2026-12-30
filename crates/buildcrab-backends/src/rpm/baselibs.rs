@@ -326,8 +326,9 @@ pub struct BaselibsPackage {
 /// outside the modelled core. `sources` is the host source
 /// tree, `recipe` the source-tree-relative recipe path, and
 /// `debuginfo` whether the request asks for debuginfo
-/// generation, which naming refuses exactly as planning
-/// refuses it.
+/// generation, which plans beside baselibs (the
+/// generation script refuses a surviving debuginfo rpm
+/// in the root).
 pub fn validate_baselibs_internal(
     sources: &Path,
     recipe: &Path,
@@ -616,11 +617,14 @@ fn conf_generation(
                             .join(", ")
                     )));
                 }
-                if debuginfo && !targets.is_empty() {
-                    return Err(BackendError::Unsupported(format!(
-                        "baselibs.conf names {package} and debuginfo generation is requested; baselibs debuginfo packages are outside the modelled core; refusing"
-                    )));
-                }
+                // Debuginfo generation beside baselibs is
+                // modelled where no debuginfo rpm survives
+                // the build postchecks beside the source
+                // package (a surviving debugsource rpm is
+                // not transformed by stock): the generation
+                // script refuses a surviving debuginfo rpm
+                // in the root instead of dropping it.
+                let _ = debuginfo;
                 for (target_arch, target_type) in targets {
                     if !target_arch
                         .chars()
@@ -851,6 +855,19 @@ while [ $# -gt 0 ]; do
   done
   case "$epoch" in ''|"(none)") epoch= ;; *[!0-9]*) printf '%s\n' "baselibs: epoch is not modelled: $epoch" >&2; exit 1 ;; esac
   if [ -n "$epoch" ]; then evr="$epoch:$version-$release"; else evr="$version-$release"; fi
+  srcdir=$(dirname "$src")
+  # A surviving debugsource rpm is not transformed by
+  # stock mkbaselibs (no -32bit-debugsource is produced);
+  # a surviving debuginfo rpm is, and that transformation
+  # is not modelled.
+  for variant in debuginfo; do
+    for sibling in "$srcdir/$name-$variant-$version-$release".*.rpm; do
+      if [ -e "$sibling" ]; then
+        printf '%s\n' "baselibs: $name-$variant package survives beside $name; baselibs debuginfo transformation is not modelled; refusing" >&2
+        exit 1
+      fi
+    done
+  done
   # Placeholder substitution with a separator delimiter no
   # modelled line carries, so a boolean dependency or a
   # rule alternation cannot break the substitution.
@@ -1472,7 +1489,28 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "%files -n $gen -f $work/files.list"
     cat "$work/changelog.spec"
   } > "$work/gen.spec"
-  rpmbuild -bb --target "$tarch" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" --define "_sourcedir $work/sources" "$work/gen.spec" || exit 1
+  # The target arch is not build-compatible from the
+  # source arch in the root rpmrc (i586 -> x86_64 for
+  # 32bit), so rpmbuild refuses it as incompatible;
+  # stock mkbaselibs builds it anyway. Declare the one
+  # compat edge beside the stock rpmrc.
+  srcarch=$(rpm -qp --queryformat '%{ARCH}' "$src") || exit 1
+  case "$srcarch" in ''|*[!A-Za-z0-9_]*) printf '%s\n' "baselibs: source arch is not modelled: $srcarch" >&2; exit 1 ;; esac
+  printf 'buildarch_compat: %s: %s\n' "$srcarch" "$tarch" > "$work/rpmrc"
+  if [ "$srcarch" = i586 ]; then
+    printf 'buildarch_compat: i686: %s\n' "$tarch" >> "$work/rpmrc"
+  fi
+  # Stock mkbaselibs runs its rpmbuild quietly and
+  # produces no debuginfo or debugsource beside the
+  # generated package: capture the output (shown only
+  # on failure) and disable debug packages, so the
+  # build log carries no second rpmbuild section or
+  # Wrote lines and no debug rpm is left behind.
+  rcfiles=""
+  for rc in /usr/lib/rpm/rpmrc /etc/rpmrc "$HOME/.rpmrc"; do
+    if [ -f "$rc" ]; then rcfiles="${rcfiles:+$rcfiles:}$rc"; fi
+  done
+  rpmbuild -bb --target "$tarch" --rcfile "${rcfiles:+$rcfiles:}$work/rpmrc" --define "_topdir $topdir" --define "_buildrootdir $work/buildrootdir" --define "_sourcedir $work/sources" --define "_enable_debug_packages 0" --define "debug_package %{nil}" "$work/gen.spec" >"$work/rpmbuild.log" 2>&1 || { cat "$work/rpmbuild.log" >&2; exit 1; }
   rm -rf "$work"; trap - EXIT
 done
 "#;
@@ -3513,31 +3551,21 @@ mod tests {
 
     #[test]
     fn debuginfo_conditional_collision_and_bad_target_refuse() {
+        // Debuginfo beside baselibs plans: the generation
+        // script refuses in the root only when a debuginfo
+        // rpm survives beside the source
+        // package, which planning cannot see.
         let (dir, summary) = fixture(SPEC, Some("targettype 32bit demo\n"));
         assert!(
-            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", true)
-                .is_err(),
-            "debuginfo capability with generation refuses"
+            !baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", true)
+                .unwrap()
+                .is_empty(),
+            "debuginfo capability with generation plans"
         );
-        // Every validator judges the debuginfo request the
-        // same way planning does: naming accepted without it
-        // refuses with it, on the summary and recipe surfaces.
-        validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+        validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586", true)
             .unwrap();
-        let error =
-            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586", true)
-                .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("debuginfo generation is requested"),
-            "{error}"
-        );
-        assert!(
-            validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586", true)
-                .is_err(),
-            "recipe validator refuses debuginfo naming"
-        );
+        validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586", true)
+            .unwrap();
         let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n%description\ndemo\n\n%if 0%{?suse_version}\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n";
         let (dir, summary) = fixture(spec, Some("targettype 32bit package demo-devel\n"));
         assert!(
@@ -4626,6 +4654,7 @@ mod tests {
              *'%{XPM}'*) printf %s \"$STUB_XPM\" ;;\n\
              *'%{ICON}'*) printf %s \"$STUB_ICON\" ;;\n\
              *'%{NAME}'*) printf %s \"$STUB_NAME\" ;;\n\
+             *'%{ARCH}'*) printf %s \"${STUB_ARCH-x86_64}\" ;;\n\
              *'%{VERSION}'*) printf %s \"$STUB_VERSION\" ;;\n\
              *'%{RELEASE}'*) printf %s \"$STUB_RELEASE\" ;;\n\
              *'%{EPOCH}'*) printf %s \"$STUB_EPOCH\" ;;\n\
@@ -4729,6 +4758,10 @@ mod tests {
             .env("STUB_ICON", "(none)");
         for (name, value) in tags {
             command.env(name, value);
+            if *name == "STUB_SIBLING" {
+                std::fs::write(dir.path().join(value), "").unwrap();
+                command.current_dir(dir.path());
+            }
         }
         let output = command.output().unwrap();
         (
@@ -6029,6 +6062,39 @@ mod tests {
         assert_ne!(inode_of("libdemo.so.1.0"), inode_of("liblang.so"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_refuses_surviving_debuginfo() {
+        // A debuginfo rpm surviving beside the source
+        // refuses in the generation script (stock would
+        // transform it); a debugsource sibling does not.
+        let files = "/usr/lib/libdemo.so|33188||0|root|root|4294967295\n";
+        let modes = "33188\n";
+        let run = |sibling: &str| {
+            generation_stub_shaping(
+                files,
+                modes,
+                &[("STUB_SIBLING", sibling)],
+                "topdir",
+                "demo-32bit",
+                "x86_64",
+                "32bit",
+                "on",
+                &[],
+                &[],
+                "",
+                "/usr/lib/baselibs-32bit/bin",
+                "",
+                &[],
+            )
+        };
+        let (ok, stderr, _spec, _files) = run("demo-debuginfo-1-1.x86_64.rpm");
+        assert!(!ok, "surviving debuginfo must refuse");
+        assert!(stderr.contains("debuginfo package survives"), "{stderr}");
+        let (ok, stderr, _spec, _files) = run("demo-debugsource-1-1.x86_64.rpm");
+        assert!(ok, "{stderr}");
+    }
+
     #[test]
     fn baselibs_corpus_fixture_generates_32bit_on_i586() {
         // The corpus baselibs fixture is the one baselibs
@@ -6078,7 +6144,10 @@ mod tests {
             .unwrap()
             .is_empty()
         );
-        assert!(
+        // Debuginfo beside baselibs plans the same
+        // generation; a surviving debuginfo rpm refuses
+        // in the generation script, not at plan time.
+        assert_eq!(
             baselibs_generation(
                 &dir,
                 Path::new("buildcrab-baselibs.spec"),
@@ -6086,7 +6155,8 @@ mod tests {
                 "i586",
                 true,
             )
-            .is_err()
+            .unwrap(),
+            packages
         );
     }
 }

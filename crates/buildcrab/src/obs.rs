@@ -12051,13 +12051,14 @@ mod tests {
     }
 
     #[test]
-    fn baselibs_internal_modelled_naming_with_debuginfo_refuses_before_adoption() {
-        // Modelled naming plus debuginfo is outside the
-        // generation core, however debuginfo is requested:
-        // the --debuginfo flag and BUILD_DEBUG alone both
-        // carry the capability the baselibs validation must
-        // judge, so init refuses before adoption and --clean
-        // deletes nothing.
+    fn baselibs_internal_modelled_naming_with_debuginfo_adopts() {
+        // Modelled naming plus debuginfo is inside the
+        // generation core (the empty-debugsource shape;
+        // the generation script refuses a surviving
+        // debuginfo rpm in the root), however debuginfo
+        // is requested: the --debuginfo flag and
+        // BUILD_DEBUG alone both plan, so init adopts
+        // the root instead of refusing before adoption.
         for debuginfo_flag in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("root");
@@ -12090,19 +12091,20 @@ mod tests {
             }
             let code = run_with_env(&args, &registry().unwrap(), &env);
             assert_eq!(code, 1, "debuginfo_flag={debuginfo_flag}");
-            assert_eq!(
-                fs::read_to_string(root.join("keep")).unwrap(),
-                "stock",
+            // Adoption happened: --clean removed the stock
+            // marker file and the engine marker is present.
+            // The build itself then fails on the empty
+            // root fixture, which is not this test's shape.
+            assert!(
+                !root.join("keep").exists(),
                 "debuginfo_flag={debuginfo_flag}"
             );
             assert!(
-                !root.join(ENGINE_MARKER).exists(),
+                root.join(ENGINE_MARKER).exists(),
                 "debuginfo_flag={debuginfo_flag}"
             );
             let log = fs::read_to_string(root.join(".build.log")).unwrap();
-            assert!(log.contains("baselibs.conf"), "{log}");
-            assert!(log.contains("debuginfo"), "{log}");
-            assert!(!log.contains("does not claim"), "{log}");
+            assert!(!log.contains("debuginfo generation is requested"), "{log}");
         }
     }
 

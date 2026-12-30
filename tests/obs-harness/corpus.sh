@@ -494,8 +494,11 @@ backend_aux_project() {
 # crosses there; the auxiliary project is that shape
 # split so the corpus builds i586 only, its repository
 # carrying the x86_64 download element plus the i586
-# export target arch under an ExportFilter-only config
-# (fixture_aux_arch/fixture_aux_export_arches below).
+# export target arch, and a stub kernel-obs-build
+# building there so a built binary exports across
+# (download-on-demand binaries do not cross the
+# ExportFilter; fixture_aux_arch/
+# fixture_aux_export_arches below).
 # Every other identity keeps the backend auxiliary
 # project.
 fixture_aux_project() {

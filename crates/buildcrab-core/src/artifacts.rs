@@ -68,7 +68,9 @@ pub fn copy_hashing_sha256(
 ) -> std::io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
+    // Heap buffer: 64 KiB on the stack is a large frame for
+    // every hashing caller.
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {

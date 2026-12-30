@@ -3,7 +3,11 @@
 Synthetic corpus for the productcompose dual-run
 leg: hello (packageset + milestone),
 extra (flavor declaration in the recipe, coreutils
-set), failing (iso shape), and unresolvable (a
-dependency nothing provides). Recipes name both
+set), failing (a packageset package nothing provides:
+the scheduler dispatches product deps as noinstall and
+the composer aborts on the missing package), and
+unresolvable (an iso base whose baseiso dependency
+nothing provides, so the scheduler never dispatches).
+Recipes name both
 modelled leg architectures; the leg pool resolves
 its own arch.

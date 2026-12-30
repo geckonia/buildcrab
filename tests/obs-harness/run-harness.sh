@@ -1826,9 +1826,16 @@ PYEOF
     fi
     case "$want" in
         succeeded)
-            budget_run_bounded 30 grep -qx '_buildenv' \
-                "$dir/binaries.txt" \
-                || stock_shape_fail "$arm $pkg binaries lack _buildenv"
+            # Stock publishes no _buildenv for a
+            # productcompose build (the worker collects
+            # _statistics and the composer artifacts);
+            # the comparator presence-compares it, so
+            # both arms absent is the modelled shape.
+            if [ "$BACKEND" != productcompose ]; then
+                budget_run_bounded 30 grep -qx '_buildenv' \
+                    "$dir/binaries.txt" \
+                    || stock_shape_fail "$arm $pkg binaries lack _buildenv"
+            fi
             budget_run_bounded 30 grep -qx '_statistics' \
                 "$dir/binaries.txt" \
                 || stock_shape_fail "$arm $pkg binaries lack _statistics"

@@ -8,4 +8,6 @@ debug: drop
 content: [mainset]
 packagesets:
 - name: mainset
-  packages: [buildcrab-nonexistent-dependency]
+  packages: [buildcrab-content]
+iso:
+  base: buildcrab-nonexistent-dependency

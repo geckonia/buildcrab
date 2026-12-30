@@ -183,11 +183,21 @@ fn root_path(relative: &Path) -> Result<StepText, BackendError> {
 }
 
 /// Shell prefix defining `stop_sccache`: request server
-/// shutdown until a further request finds no server
-/// responding, proving the daemon exited (its socket file
-/// outlives it, so the file proves nothing). No server at
-/// all — the build never compiled, or the daemon already
-/// idle-exited — is the same verified state. Any other
+/// shutdown, wait out the shutdown drain, then verify a
+/// further request finds no server responding. Upstream
+/// shutdown closes the listener and replies before
+/// draining active requests for up to 10 seconds, so a
+/// couldn't-connect reply inside that window proves only
+/// the listener closed, not that the daemon exited or
+/// flushed its cache (its socket file outlives it, so the
+/// file proves nothing either); the wait after each
+/// successful stop exceeds the drain bound before the
+/// verification request. A server responding again after
+/// the wait — a restarted daemon — is stopped and drained
+/// the same way, bounded by the attempt limit. No server
+/// at all on the first request — the build never
+/// compiled, or the daemon already idle-exited — is the
+/// same verified state and waits for nothing. Any other
 /// stop failure, or a server still responding after the
 /// bounded retries, fails: packing or unpacking under a
 /// live daemon races its cache writes. The stop output is
@@ -197,10 +207,10 @@ fn root_path(relative: &Path) -> Result<StepText, BackendError> {
 const STOP_SERVER: &str = "set -eu; \
      stop_sccache() { \
        attempts=0; \
-       while [ \"$attempts\" -lt 60 ]; do \
+       while [ \"$attempts\" -lt 6 ]; do \
          attempts=$((attempts + 1)); \
          if out=$(sccache --stop-server 2>&1); then \
-           sleep 1; \
+           sleep 11; \
          else \
            case \"$out\" in \
              *\"couldn't connect to server\"*) return 0 ;; \
@@ -233,10 +243,13 @@ fn setup_step() -> Result<Step, BackendError> {
     // path symlink check (never through a linked parent),
     // again after unpack (archive content cannot pre-create
     // the proof), and by an exit trap on any failure path.
+    // The symlink refusal still stops an earlier daemon
+    // first: refusing setup must not leave it running.
     let script = [
         STOP_SERVER,
         "p=\"$2\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
-           if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+           if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; \
+             stop_sccache || :; exit 1; fi; \
            p=$(dirname \"$p\"); done; \
          validated=0; \
          trap 'if [ \"$validated\" != 1 ]; then rm -rf \"$3\" \"$4\" || :; fi' EXIT; \
@@ -293,13 +306,20 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
         // Statistics for the log, then stop the daemon the
         // build started and verify it exited; it must not
         // outlive the build or mutate the cache afterwards.
+        // A symlinked cache path or a statistics failure
+        // still stops the daemon, and the step failure is
+        // not swallowed: a daemon that never exits fails
+        // the build rather than outliving it silently.
         let script = [
             STOP_SERVER,
             "p=\"$1\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
                if [ -L \"$p\" ]; then \
-                 echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+                 echo \"sccache cache path is a symlink\" >&2; \
+                 stop_sccache || :; exit 1; fi; \
                p=$(dirname \"$p\"); done; \
-             sccache -s; stop_sccache",
+             stats=0; sccache -s || stats=1; stop_sccache; \
+             if [ \"$stats\" != 0 ]; then \
+               echo \"sccache statistics failed\" >&2; exit 1; fi",
         ]
         .concat();
         return Ok(Step::build(
@@ -315,7 +335,6 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
             )?,
         )
         .with_env(env()?)
-        .with_allow_failure(true)
         .with_always_run(true));
     }
     let other = request.root_layout().other().to_owned();
@@ -332,17 +351,26 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
     // link refuses outright. The archive is written through
     // the exclusively created tmp descriptor and published
     // by hard link, which fails rather than replacing
-    // anything planted at the target meanwhile.
+    // anything planted at the target meanwhile. Refusals
+    // before the stop — symlinked paths, an unremovable
+    // stale archive, a statistics failure — still stop the
+    // daemon: not packing must not leave it running.
     let script = [
         STOP_SERVER,
         "p=$(dirname \"$1\"); while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
-           if [ -L \"$p\" ]; then echo \"sccache archive directory is a symlink\" >&2; exit 1; fi; \
+           if [ -L \"$p\" ]; then echo \"sccache archive directory is a symlink\" >&2; \
+             stop_sccache || :; exit 1; fi; \
            p=$(dirname \"$p\"); done; \
          p=\"$2\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
-           if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+           if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; \
+             stop_sccache || :; exit 1; fi; \
            p=$(dirname \"$p\"); done; \
-         rm -f \"$1\" \"$1.tmp\"; \
-         sccache -s; stop_sccache; \
+         if ! rm -f \"$1\" \"$1.tmp\"; then \
+           echo \"sccache archive paths could not be removed; not packing\" >&2; \
+           stop_sccache || :; exit 1; fi; \
+         stats=0; sccache -s || stats=1; stop_sccache; \
+         if [ \"$stats\" != 0 ]; then \
+           echo \"sccache statistics failed; not packing\" >&2; exit 1; fi; \
          if [ ! -f \"$3\" ] || [ -L \"$3\" ]; then \
            echo \"sccache setup did not validate the cache; not packing archive\" >&2; \
            exit 0; \
@@ -374,7 +402,7 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
          if ! (set -C; echo sccache > \"$marker\"); then \
            echo \"sccache type marker could not be created exclusively; not packing\" >&2; exit 1; \
          fi; \
-         if ! (set -C; exec 3>\"$1.tmp\"; tar -cf - -C \"$2\" . >&3); then \
+         if ! (set -C; exec 3>\"$1.tmp\" || exit 1; tar -cf - -C \"$2\" . >&3); then \
            rm -f \"$marker\" \"$1.tmp\" || :; \
            echo \"sccache cache archive creation failed; not packing\" >&2; exit 1; \
          fi; \
@@ -1163,15 +1191,26 @@ mod tests {
 
     #[test]
     fn wrapup_is_always_run_so_failed_build_still_archives() {
-        let request = request()
+        let archive_request = request()
             .with_required_capabilities(vec![CAPABILITY.into()])
             .unwrap()
             .with_sccache_create_archive(true);
-        let plan = apply(plan(), &request).unwrap();
-        let wrapup = plan.build_steps().last().unwrap();
+        let archive_plan = apply(plan(), &archive_request).unwrap();
+        let wrapup = archive_plan.build_steps().last().unwrap();
         assert_eq!(wrapup.id, "sccache-wrapup");
         assert!(wrapup.always_run);
-        assert!(!plan.build_steps()[0].always_run);
+        assert!(!archive_plan.build_steps()[0].always_run);
+        // Without an archive the wrapup still stops the
+        // daemon, and its failure is not swallowed: a daemon
+        // that never exits must fail the build.
+        let plain_request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plain_plan = apply(plan(), &plain_request).unwrap();
+        let wrapup = plain_plan.build_steps().last().unwrap();
+        assert_eq!(wrapup.id, "sccache-wrapup");
+        assert!(wrapup.always_run);
+        assert!(!wrapup.allow_failure);
     }
 
     #[test]
@@ -1761,6 +1800,19 @@ mod tests {
         fi\n\
         exit 0\n";
 
+    // Stub sccache whose statistics probe fails but whose
+    // server stops like STOPPING_SCCACHE.
+    #[cfg(unix)]
+    const STATS_FAILING_SCCACHE: &str = "#!/bin/sh\n\
+        echo \"$@\" >> \"$STUB_LOG\"\n\
+        if [ \"$1\" = -s ]; then exit 1; fi\n\
+        if [ \"$1\" = --stop-server ]; then\n\
+          if [ -e \"$STUB_STATE\" ]; then\n\
+            echo \"sccache: error: couldn't connect to server\" >&2; exit 2; fi\n\
+          : > \"$STUB_STATE\"\n\
+        fi\n\
+        exit 0\n";
+
     #[cfg(unix)]
     fn wrapup_fixture(
         create_archive: bool,
@@ -1796,6 +1848,7 @@ mod tests {
         let (dir, bin, cache, archive, script) = wrapup_fixture(true);
         let root = dir.path().canonicalize().unwrap();
         write_stub(&bin, "sccache", STOPPING_SCCACHE);
+        write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
         // A regular marker left in the cache is replaced, not
         // trusted or truncated in place.
         std::fs::write(cache.join(".build.ccache.type"), "stale\n").unwrap();
@@ -1858,10 +1911,87 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn wrapup_waits_out_shutdown_drain_before_packing() {
+        // Upstream shutdown closes the listener and replies
+        // before draining active requests for up to 10s, so a
+        // further stop failing to connect right after a
+        // successful stop does not prove the daemon exited or
+        // flushed. The stub daemon flushes 3s after its
+        // listener stops responding; packing must wait out
+        // the drain bound and include the flushed entry.
+        let (dir, bin, cache, archive, script) = wrapup_fixture(true);
+        let root = dir.path().canonicalize().unwrap();
+        write_stub(
+            &bin,
+            "sccache",
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"$STUB_LOG\"\n\
+             if [ \"$1\" = --stop-server ]; then\n\
+               if [ -e \"$STUB_STATE\" ]; then\n\
+                 echo \"sccache: error: couldn't connect to server\" >&2; exit 2; fi\n\
+               : > \"$STUB_STATE\"\n\
+               (sleep 3; echo flushed > \"$FLUSH_FILE\") >/dev/null 2>&1 &\n\
+               echo \"Stopping sccache server...\"\n\
+             fi\n\
+             exit 0\n",
+        );
+        std::fs::write(root.join(VALID_SENTINEL), "").unwrap();
+        let log = root.join("sccache.log");
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("sccache-wrapup")
+            .arg(&archive)
+            .arg(&cache)
+            .arg(root.join(VALID_SENTINEL))
+            .arg(root.join(NAMES_TMP))
+            .env("PATH", stub_env_path(&bin))
+            .env("STUB_LOG", &log)
+            .env("STUB_STATE", root.join("stopped"))
+            .env("FLUSH_FILE", cache.join("flushed"))
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "-s\n--stop-server\n--stop-server\n"
+        );
+        assert!(
+            elapsed > std::time::Duration::from_secs(10),
+            "wrapup packed after {elapsed:?}, inside the shutdown drain"
+        );
+        let file = std::fs::File::open(&archive).unwrap();
+        let names: Vec<String> = tar::Archive::new(file)
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            names.iter().any(|name| name.ends_with("flushed")),
+            "entry flushed during shutdown drain missing: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn wrapup_without_archive_also_stops_server() {
         let (dir, bin, cache, _archive, script) = wrapup_fixture(false);
         let root = dir.path().canonicalize().unwrap();
         write_stub(&bin, "sccache", STOPPING_SCCACHE);
+        write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
         let log = root.join("sccache.log");
         let output = std::process::Command::new("sh")
             .arg("-c")
@@ -1882,6 +2012,223 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "-s\n--stop-server\n--stop-server\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapup_no_server_waits_for_nothing() {
+        // No server at all is already the verified state:
+        // the first stop finding nothing to connect to must
+        // not wait out a drain that never started.
+        let (dir, bin, cache, _archive, script) = wrapup_fixture(false);
+        let root = dir.path().canonicalize().unwrap();
+        write_stub(
+            &bin,
+            "sccache",
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"$STUB_LOG\"\n\
+             if [ \"$1\" = --stop-server ]; then\n\
+               echo \"sccache: error: couldn't connect to server\" >&2; exit 2; fi\n\
+             exit 0\n",
+        );
+        write_stub(&bin, "sleep", "#!/bin/sh\necho \"$@\" >> \"$SLEEP_LOG\"\n");
+        let log = root.join("sccache.log");
+        let sleep_log = root.join("sleep.log");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("sccache-wrapup")
+            .arg(&cache)
+            .env("PATH", stub_env_path(&bin))
+            .env("STUB_LOG", &log)
+            .env("STUB_STATE", root.join("stopped"))
+            .env("SLEEP_LOG", &sleep_log)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "-s\n--stop-server\n"
+        );
+        assert!(!sleep_log.exists(), "no-server stop waited");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapup_refusals_before_stop_still_stop_server() {
+        // Refusing to pack must not leave the daemon running:
+        // symlinked archive/cache paths, an unremovable stale
+        // archive, and a statistics failure all stop and
+        // verify the server before failing.
+        for case in [
+            "archive-dir-symlink",
+            "cache-symlink",
+            "archive-tmp-directory",
+            "stats-failure",
+        ] {
+            let (dir, bin, cache, archive, script) = wrapup_fixture(true);
+            let root = dir.path().canonicalize().unwrap();
+            write_stub(
+                &bin,
+                "sccache",
+                if case == "stats-failure" {
+                    STATS_FAILING_SCCACHE
+                } else {
+                    STOPPING_SCCACHE
+                },
+            );
+            write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
+            std::fs::write(root.join(VALID_SENTINEL), "").unwrap();
+            std::fs::write(&archive, "stale").unwrap();
+            let mut archive_arg = archive.clone();
+            let mut cache_arg = cache.clone();
+            match case {
+                "archive-dir-symlink" => {
+                    let linked = root.join("linked-other");
+                    std::os::unix::fs::symlink(root.join("OTHER"), &linked).unwrap();
+                    archive_arg = linked.join("_ccache.tar");
+                }
+                "cache-symlink" => {
+                    let linked = root.join("linked-cache");
+                    std::os::unix::fs::symlink(&cache, &linked).unwrap();
+                    cache_arg = linked;
+                }
+                "archive-tmp-directory" => {
+                    std::fs::create_dir(root.join("OTHER/_ccache.tar.tmp")).unwrap();
+                }
+                _ => {}
+            }
+            let log = root.join("sccache.log");
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .arg("sccache-wrapup")
+                .arg(&archive_arg)
+                .arg(&cache_arg)
+                .arg(root.join(VALID_SENTINEL))
+                .arg(root.join(NAMES_TMP))
+                .env("PATH", stub_env_path(&bin))
+                .env("STUB_LOG", &log)
+                .env("STUB_STATE", root.join("stopped"))
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{case} must refuse");
+            let expected = if case == "stats-failure" {
+                "-s\n--stop-server\n--stop-server\n"
+            } else {
+                "--stop-server\n--stop-server\n"
+            };
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                expected,
+                "{case} left the daemon running"
+            );
+            if matches!(case, "archive-tmp-directory" | "stats-failure") {
+                assert!(!archive.exists(), "{case}: stale archive must not survive");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapup_without_archive_refusals_still_stop_server() {
+        for case in ["cache-symlink", "stats-failure"] {
+            let (dir, bin, cache, _archive, script) = wrapup_fixture(false);
+            let root = dir.path().canonicalize().unwrap();
+            write_stub(
+                &bin,
+                "sccache",
+                if case == "stats-failure" {
+                    STATS_FAILING_SCCACHE
+                } else {
+                    STOPPING_SCCACHE
+                },
+            );
+            write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
+            let cache_arg = if case == "cache-symlink" {
+                let linked = root.join("linked-cache");
+                std::os::unix::fs::symlink(&cache, &linked).unwrap();
+                linked
+            } else {
+                cache.clone()
+            };
+            let log = root.join("sccache.log");
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .arg("sccache-wrapup")
+                .arg(&cache_arg)
+                .env("PATH", stub_env_path(&bin))
+                .env("STUB_LOG", &log)
+                .env("STUB_STATE", root.join("stopped"))
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{case} must refuse");
+            let expected = if case == "stats-failure" {
+                "-s\n--stop-server\n--stop-server\n"
+            } else {
+                "--stop-server\n--stop-server\n"
+            };
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                expected,
+                "{case} left the daemon running"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_symlinked_cache_refusal_still_stops_server() {
+        // Refusing setup over a symlinked cache path must
+        // not leave an earlier build's daemon running.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        write_stub(&bin, "sccache", STOPPING_SCCACHE);
+        write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
+        let cache = root.join(CACHE_DIR);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("entry"), "keep").unwrap();
+        let linked = root.join("linked-cache");
+        std::os::unix::fs::symlink(&cache, &linked).unwrap();
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = apply(plan(), &request).unwrap();
+        let script = plan.build_steps()[0]
+            .command
+            .resolved_args(root.to_str().unwrap())
+            .unwrap()[1]
+            .clone();
+        let log = root.join("sccache.log");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("sccache-setup")
+            .arg(root.join(STAGED_ARCHIVE))
+            .arg(&linked)
+            .arg(root.join(VALID_SENTINEL))
+            .arg(root.join(NAMES_TMP))
+            .env("PATH", stub_env_path(&bin))
+            .env("STUB_LOG", &log)
+            .env("STUB_STATE", root.join("stopped"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--stop-server\n--stop-server\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join("entry")).unwrap(),
+            "keep"
+        );
+        assert!(!root.join(VALID_SENTINEL).exists());
     }
 
     #[cfg(unix)]
@@ -1928,6 +2275,7 @@ mod tests {
         let (dir, bin, cache, archive, script) = wrapup_fixture(true);
         let root = dir.path().canonicalize().unwrap();
         write_stub(&bin, "sccache", STOPPING_SCCACHE);
+        write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
         // The build plants the setup-valid sentinel as a
         // symlink to an existing file; only the plain file
         // setup wrote proves validation.
@@ -1969,6 +2317,7 @@ mod tests {
             let (dir, bin, cache, archive, script) = wrapup_fixture(true);
             let root = dir.path().canonicalize().unwrap();
             write_stub(&bin, "sccache", STOPPING_SCCACHE);
+            write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
             let real_find = std::env::var_os("PATH")
                 .unwrap()
                 .to_string_lossy()
@@ -2017,6 +2366,67 @@ mod tests {
             );
             assert!(!archive.exists(), "{plant}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapup_planted_archive_tmp_with_inherited_fd3_refuses() {
+        // A tmp planted between the stale-archive removal and
+        // the exclusive create refuses the `exec 3>` open; with
+        // fd3 inherited open, tar must not fall through and
+        // write the archive through the stale descriptor.
+        let (dir, bin, cache, archive, script) = wrapup_fixture(true);
+        let root = dir.path().canonicalize().unwrap();
+        write_stub(&bin, "sccache", STOPPING_SCCACHE);
+        write_stub(&bin, "sleep", "#!/bin/sh\nexit 0\n");
+        let real_find = std::env::var_os("PATH")
+            .unwrap()
+            .to_string_lossy()
+            .split(':')
+            .map(|dir| Path::new(dir).join("find"))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        write_stub(
+            &bin,
+            "find",
+            "#!/bin/sh\n\
+             count=0; [ -f \"$STUB_STATE.finds\" ] && count=$(cat \"$STUB_STATE.finds\")\n\
+             count=$((count + 1)); echo \"$count\" > \"$STUB_STATE.finds\"\n\
+             if [ \"$count\" = 2 ]; then echo planted > \"$PLANT_LINK\"; fi\n\
+             exec \"$REAL_FIND\" \"$@\"\n",
+        );
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::write(root.join(VALID_SENTINEL), "").unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("victim=$1; shift; exec 3>>\"$victim\"; exec sh -c \"$@\"")
+            .arg("fd3-wrapper")
+            .arg(&victim)
+            .arg(&script)
+            .arg("sccache-wrapup")
+            .arg(&archive)
+            .arg(&cache)
+            .arg(root.join(VALID_SENTINEL))
+            .arg(root.join(NAMES_TMP))
+            .env("PATH", stub_env_path(&bin))
+            .env("STUB_LOG", root.join("sccache.log"))
+            .env("STUB_STATE", root.join("stopped"))
+            .env("REAL_FIND", &real_find)
+            .env("PLANT_LINK", root.join("OTHER/_ccache.tar.tmp"))
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "planted archive tmp must refuse: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep",
+            "tar wrote through the inherited fd3"
+        );
+        assert!(!archive.exists());
     }
 
     #[cfg(unix)]

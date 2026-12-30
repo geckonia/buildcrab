@@ -131,11 +131,16 @@ worker_binfmt_overlay() {
     # $1 = fixture arch, $2 = host arch; prints the overlay
     # path only for an emulated leg (a qemu-emulation
     # fixture arch on a foreign host), nothing for native
-    # legs.
+    # legs. A macOS arm64 host runs the worker as a native
+    # aarch64 Linux container, so arm64 is the aarch64
+    # native leg, not a foreign host.
     case "$1" in
         aarch64|ppc64le|s390x|riscv64|x86_64) ;;
         *) return 0 ;;
     esac
+    if [ "$1" = aarch64 ] && [ "$2" = arm64 ]; then
+        return 0
+    fi
     if [ "$1" != "$2" ]; then
         echo "$HARNESS_DIR/docker-compose.worker-binfmt.yml"
     fi

@@ -28,9 +28,12 @@ Perl/shell. Consequences:
 
 A Rust engine implementing only the premise, sold as an obs-build
 worker-engine replacement — not an OBS backend replacement.
-Scheduler, signing, and publishing stay OBS-owned; bs_worker is the
-OBS-side engine caller; geectl is the local caller surface
-specified in `integration.md`. What is implemented and what is left
+The engine does not schedule, sign, or publish; the scheduler and
+publisher decision core is `buildcrab-scheduler`
+([`scheduler-publisher.md`](scheduler-publisher.md)) and signing
+stays with the signer. bs_worker is the OBS-side engine caller;
+geectl is the local caller surface specified in
+`integration.md`. What is implemented and what is left
 behind as crust is specified below; nothing outside the
 implemented set is in scope.
 
@@ -105,7 +108,7 @@ table below is remaining scope.
 
 | Concern | Owner |
 |---|---|
-| Dependency solving / expansion | OBS scheduler (buildinfo); geectl locally |
+| Dependency expansion | Recipe/buildinfo expansion feeds the job graph; `buildcrab-scheduler` solves it; geectl locally |
 | Macro expansion, spec parsing | rpmbuild |
 | Scriptlet execution | rpm |
 | Recipe builds | rpmbuild, flatpak-builder, kiwi-ng, podman/docker build, productcompose tooling |
@@ -113,8 +116,8 @@ table below is remaining scope.
 | Container mechanics | Kubernetes (OBS worker Pods); podman/docker (local geectl builds, docker recipes) |
 | Fleet deployment/scaling | Helm + Kubernetes |
 | Signing | OBS bs_signer, after worker return; engine never sees keys |
-| Publishing, repo metadata | OBS publisher |
-| Scheduling, dispatch, constraints | OBS bs_scheduler / bs_dispatch |
+| Publishing decision, publish-set model | `buildcrab-scheduler`; repo-format metadata writers consume the model |
+| Scheduling, dispatch, constraints | `buildcrab-scheduler` decision core; transport and service loop are caller concerns |
 | Source/binary transport, result upload | bs_worker |
 
 ### Pluggable backends
@@ -566,10 +569,10 @@ stage, naming the capability.
 | Icecream / distributed compile | sccache only. |
 | Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | No backend slot, no claim. deb/dsc, Arch, and apk are backend slots (pluggable trait/registry); every other format enters scope only when a real instance asks. |
 | Historical distro configs as build targets (majority of 84 configs, ~63k lines) | Parser corpus data only. A build-target claim is expressed as config data and declared backend capabilities, not release-specific code paths. Only unmodelled semantics refuse, by name. |
-| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement. The worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader; OBS-server module builds stay on obs-build until one exists). |
-| OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
+| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | The decision core (job graph, dispatch, publish set) is `buildcrab-scheduler`. Recipe/buildinfo expansion and repo-format metadata writers consume it; the worker-side `writemodulemd` stamp over a `_modulemd.*` sidecar is engine scope and modelled in the rpm backend; a `.pst` sidecar refuses by recorded scope decision (no safe typed Storable reader). |
+| OBS backend: bs_srcserver, bs_repserver, bs_warden, bs_signer, frontend | Untouched. Engine replaces only what bs_worker invokes; scheduler/dispatch/publisher decisions are `buildcrab-scheduler`. |
 | Signing in engine | Keys never enter the build root; bs_signer signs after return. The `--signdummy` local stub is modelled in the OBS adapter: the dummy `sign` program is planted in the root before the first build step, as stock, so product builds produce the dummy signature shape the signer later replaces. |
 | Ostree repo publishing, signed flatpak bundles | Current obs-build behaviour is unsigned bundle, ostree repo discarded. Parity scope; differentiator only if a real instance asks. |
 | Non-archive flatpak sources (git/dir/patch/script) | Matched for parity; extension requires an explicit scope change, never silent. |
-| Repo metadata generation in engine (Rpmmd/Zypp/Susetags/Debrepo/Archrepo/Apkrepo) | Publisher scope. Engine returns artifacts; OBS publishes. |
+| Repo metadata generation in engine (Rpmmd/Zypp/Susetags/Debrepo/Archrepo/Apkrepo) | Publisher scope, not engine scope. Engine returns artifacts; format writers consume the `buildcrab-scheduler` publish set. |
 | Hand-rolled parsing of YAML/JSON/manifests | Dedicated libraries (serde_yaml/serde_json). |

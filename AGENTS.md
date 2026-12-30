@@ -1,6 +1,6 @@
 # AGENTS.md — buildcrab
 
-buildcrab is the Rust build engine replacing obs-build: prepare a minimal container root, install dependencies, run the recipe tool inside the prepared root, and return artifacts. Recipe formats are pluggable backends behind a core trait/registry; scheduler, signing, and publishing stay OBS-owned.
+buildcrab is the Rust build engine replacing obs-build: prepare a minimal container root, install dependencies, run the recipe tool inside the prepared root, and return artifacts. Recipe formats are pluggable backends behind a core trait/registry; the engine does not schedule, sign, or publish — scheduler/dispatch/publisher decisions are the `buildcrab-scheduler` crate (docs/scheduler-publisher.md), signing stays with the signer.
 
 ## Contributing
 

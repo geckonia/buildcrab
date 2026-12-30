@@ -142,10 +142,14 @@ whitespace only, and leaf text sits in its value domain.
 The _buildenv identity is exact, not plausible: root package/project/repository
 and the arch element (and every bdep's project/repository
 provenance, on the build arch or noarch -- bar the one
-named cross-arch kernel bdep of the factory-i586 leg)
-must name the expected corpus identity threaded into
-the comparison, and _statistics hostarch must name the
-expected arch.
+named cross-arch kernel bdep of the factory-i586 leg,
+whose ports/i586 closure also carries i686 bdep
+spellings) must name the expected corpus identity
+threaded into the comparison, and _statistics hostarch
+must name the expected arch (x86_64 on the i586 leg,
+which builds through the linux32 helper). A
+baselibs-generated rpm is listed without a Wrote line,
+mkbaselibs creating it after rpmbuild.
 Presence is modelled, not just values: a succeeded arm
 must list all required evidence -- for rpm its own binary
 rpm (an SRPM, _buildenv, _statistics, or rpmlint.log alone
@@ -911,6 +915,10 @@ def bdep_arches(backend, arch):
         return (native, "all") if native else ("all",)
     if backend == "arch":
         return (arch, "any")
+    if arch == "i586":
+        # The ports/i586 closure carries i686 spellings
+        # (glibc and friends) beside i586.
+        return (arch, "i686", "noarch")
     return (arch, "noarch")
 DEB_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
 ARCH_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]*")
@@ -3085,8 +3093,10 @@ def statistics_shape(snap, package, arch=EXPECTED_ARCH, backend="rpm"):
             return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]*", text))
         if element.tag == "hostarch":
             # The expected build arch, exact: a plausible
-            # other arch is another cell's evidence.
-            return text == arch
+            # other arch is another cell's evidence. The
+            # one exception is i586, which builds on an
+            # x86_64 host through the linux32 helper.
+            return text == ("x86_64" if arch == "i586" else arch)
         if element.tag in ("srcmd5", "verifymd5", "jobid"):
             return bool(re.fullmatch(r"[0-9a-f]{32}", text))
         if element.tag == "rev":
@@ -5585,7 +5595,39 @@ def normalized_payload_rows(rows, filename, package, stamp=None,
     exact.
     """
     parsed = parse_rpm_filename(filename)
-    if parsed is None or not parsed["src"] or not verified_stamp(
+    if parsed is None:
+        return rows, []
+    if parsed["name"].endswith(("-32bit", "-64bit")):
+        # Intentional baselibs divergence: a %ghost
+        # update-alternatives symlink stays a ghost
+        # symlink with its recorded target in the engine
+        # package, where stock mkbaselibs creates a
+        # 0-byte regular file. Only those two exact
+        # zero-digest shapes at a path canonicalize;
+        # every other row compares verbatim.
+        canonical = []
+        for row in rows:
+            fields = row.split(" ")
+            # Normalized rows drop mtime: path size digest
+            # mode owner group isconfig isdoc rdev symlink
+            # hardlink (mtime appended under a matched
+            # repro profile).
+            if len(fields) in (11, 12) \
+                    and fields[2] == "0" * 64 and (
+                (fields[3] == "0100644" and fields[1] == "0"
+                 and fields[9] == "X")
+                or (fields[3] == "0120777"
+                    and fields[9] == "/etc/alternatives/"
+                    + fields[0].rsplit("/", 1)[-1]
+                    and fields[1] == str(len(fields[9])))
+            ):
+                fields[1] = "ghost-alternatives"
+                fields[3] = "ghost-alternatives"
+                fields[9] = "ghost-alternatives"
+                row = " ".join(fields)
+            canonical.append(row)
+        rows = canonical
+    if not parsed["src"] or not verified_stamp(
             parsed["release"], stamp):
         return rows, []
     spec_name = f"{source_package(package)}.spec"
@@ -11777,7 +11819,18 @@ def compare(
             name for name in wrote
             if name in rpms or not debug_deleted(name)
         ]
-        if sorted(wrote_kept) != sorted(rpms):
+        # A baselibs-generated rpm is listed without a
+        # Wrote line: mkbaselibs creates it after rpmbuild
+        # (the 32bit package on the i586 leg, x86_64).
+        listed_generated = [
+            name for name in rpms
+            if name not in wrote
+            and (parsed := parse_rpm_filename(name)) is not None
+            and arch == "i586"
+            and parsed["name"].endswith("-32bit")
+            and parsed["arch"] == "x86_64"
+        ]
+        if sorted(wrote_kept + listed_generated) != sorted(rpms):
             diffs.append(
                 f"{label} succeeded but log Wrote rpms {sorted(wrote)!r} "
                 f"do not match listed rpms {sorted(rpms)!r}"

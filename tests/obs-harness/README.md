@@ -93,11 +93,14 @@ config's `VMinstall: kernel-obs-build` is the x86_64
 kernel exported to i586, which the ports repository
 alone does not provide, so the auxiliary repository
 carries the x86_64 download element plus the i586
-export-target arch under an ExportFilter-only config --
-the stock Factory shape (both arches in one project,
-kernel exported across) split so the corpus builds
-i586 only. The factory-ppc64le, factory-s390x, and
-factory-riscv64 legs build against
+export-target arch, and a stub kernel-obs-build builds
+in the auxiliary so a built x86_64 binary exports to
+i586 under the stock ExportFilter -- download-on-demand
+binaries do not cross that filter. The stock Factory
+shape (both arches in one project, kernel exported
+across) split so the corpus builds i586 only. The
+factory-ppc64le, factory-s390x, and factory-riscv64
+legs build against
 the ports/ppc, ports/zsystems, and ports/riscv
 repositories. The cross legs run the worker with
 `--arch <arch>` and execute the build root through the

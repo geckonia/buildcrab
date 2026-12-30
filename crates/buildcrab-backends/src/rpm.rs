@@ -883,7 +883,9 @@ impl RpmBackend {
         }
 
         // rpmlint over the produced packages (debuginfo and
-        // debugsource excluded, as stock), log in OTHER.
+        // debugsource excluded, as stock; baselibs-generated
+        // packages too, stock creates them after rpmlint),
+        // log in OTHER.
         let layout = TopdirLayout::from_config(&config);
         // (path, already executor-absolute): a relative layout
         // path travels root-relative for the executor to
@@ -892,7 +894,10 @@ impl RpmBackend {
         for artifact in &artifacts {
             if artifact.kind == ArtifactKind::Binary
                 && (artifact.package.ends_with("-debuginfo")
-                    || artifact.package.ends_with("-debugsource"))
+                    || artifact.package.ends_with("-debugsource")
+                    || baselibs_packages
+                        .iter()
+                        .any(|package| package.generated == artifact.package))
             {
                 continue;
             }
@@ -1132,8 +1137,24 @@ impl RpmBackend {
             );
         }
         build_steps.push(build_step);
-        // Baselibs generation runs in the root after rpmbuild
-        // and before rpmlint, deriving each generated package
+        // Post-build checks, as stock obs-build runs
+        // them: every regular executable in
+        // /usr/lib/build/checks and
+        // /usr/lib/build/post-build-checks in the root.
+        // Leap installs the 50-check-* set whose filelist
+        // check fails builds stock fails; without this
+        // step the engine succeeded where stock refused.
+        build_steps.push(hook_step(
+            "post-build-checks",
+            "/usr/lib/build/checks \
+             /usr/lib/build/post-build-checks",
+            true,
+        )?);
+        build_steps.push(rpmlint_step);
+        // Baselibs generation runs in the root after the
+        // post-build checks and rpmlint, as stock
+        // obs-build creates baselibs last, deriving each
+        // generated package
         // from its built source package (see
         // `baselibs::BASELIBS_GENERATION_SCRIPT` for the payload
         // fidelity rules). Paths travel as argv values the
@@ -1202,20 +1223,6 @@ impl RpmBackend {
                 false,
             )?);
         }
-        // Post-build checks, as stock obs-build runs
-        // them: every regular executable in
-        // /usr/lib/build/checks and
-        // /usr/lib/build/post-build-checks in the root.
-        // Leap installs the 50-check-* set whose filelist
-        // check fails builds stock fails; without this
-        // step the engine succeeded where stock refused.
-        build_steps.push(hook_step(
-            "post-build-checks",
-            "/usr/lib/build/checks \
-             /usr/lib/build/post-build-checks",
-            true,
-        )?);
-        build_steps.push(rpmlint_step);
         // Module sidecar: stock stamps OTHER/_modulemd.yaml
         // from the built RPMs after baselibs generation and
         // the post-build checks, so the stamped NEVRA and
@@ -2448,6 +2455,10 @@ impl RecipeBackend for RpmBackend {
             "payload mtimes",
             "rpm buildhost and buildtime",
             "rpmlint run timing",
+            "baselibs ldconfig post and postun program pair where stock emits shell post only",
+            "baselibs ghost alternatives symlink kept where stock creates empty regular file",
+            "baselibs devel package requiring base at exact EVR where stock requires version only",
+            "baselibs carried file language and postun placement where stock drops and misplaces",
         ];
         static CLAIMED: &[Claimed] = &[
             Claimed {
@@ -2495,6 +2506,14 @@ impl RecipeBackend for RpmBackend {
                 distro: "openSUSE:Factory",
                 release: None,
                 arches: &["riscv64"],
+                mode: ExecutionMode::EngineRoot,
+                waived_differences: WAIVED,
+            },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["i586"],
                 mode: ExecutionMode::EngineRoot,
                 waived_differences: WAIVED,
             },
@@ -2884,10 +2903,10 @@ stray prose
             [
                 "finalize-system",
                 "rpmbuild",
-                "baselibs",
-                "post-mkbaselibs-checks",
                 "post-build-checks",
                 "rpmlint",
+                "baselibs",
+                "post-mkbaselibs-checks",
                 "modulemd"
             ]
         );

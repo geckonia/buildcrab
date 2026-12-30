@@ -113,11 +113,13 @@ esac
 # packages (corpus/flatpak/runtime) against Tumbleweed,
 # because no Tumbleweed repository carries
 # org.freedesktop.Sdk-v24.08, and the rpm factory-i586 leg
-# paths to an x86_64 Tumbleweed kernel project whose
-# ExportFilter-only config exports kernel-obs-build to
-# i586, the vminstall the ports/i586 repository alone
-# cannot provide (stock Factory exports it across arches
-# inside one project).
+# paths to an x86_64 Tumbleweed kernel project where a
+# stub kernel-obs-build builds so the built binary
+# exports to i586 under the stock ExportFilter, the
+# vminstall the ports/i586 repository alone cannot
+# provide (download-on-demand binaries do not cross
+# the filter; stock Factory exports its built kernel
+# across arches inside one project).
 # The aux project name is single-sourced in corpus.sh
 # (fixture_aux_project, per backend/variant identity);
 # only the per-backend download and package shapes live
@@ -147,6 +149,13 @@ case "$FIXTURE_BACKEND" in
         ;;
     rpm)
         if [ "$FIXTURE_VARIANT" = factory-i586 ]; then
+            # The stub kernel builds in the auxiliary so a
+            # built x86_64 binary exports to i586; the
+            # download-on-demand kernel does not cross the
+            # ExportFilter into the i586 pool.
+            AUX_PACKAGES=(
+                kernel-obs-build
+            )
             # Exact by construction: the kernel auxiliary
             # is the x86_64 Tumbleweed repository, never
             # the AUX_DOD_URL override (arch only, above),
@@ -181,6 +190,9 @@ aux_spec_path() {
             ;;
         productcompose)
             printf '%s\n' "$SCRIPT_DIR/corpus/productcompose/content/$1.spec"
+            ;;
+        rpm)
+            printf '%s\n' "$SCRIPT_DIR/corpus/kernel/$1.spec"
             ;;
         *)
             echo "auxiliary packages are not modelled for $FIXTURE_BACKEND; refusing" >&2
@@ -2393,7 +2405,10 @@ aux_packages_state() {
     # built and returns nonzero whenever they are not;
     # prints nothing and succeeds only when every
     # expected package succeeded in the intended
-    # project/repository/arch ($AUX_PROJECT/$REPO/$ARCH),
+    # project/repository/arch ($AUX_PROJECT/$REPO/
+    # $AUX_ARCH -- the arch the auxiliary builds under,
+    # x86_64 for the factory-i586 kernel auxiliary whose
+    # corpus builds i586),
     # judged by the shared result model: compact XML
     # counts packages, not lines, and an unrelated
     # success never stands in for a missing package.
@@ -2401,7 +2416,7 @@ aux_packages_state() {
     # dispatched build failure is terminal), 1 while
     # waiting or on an unmodelled document.
     budget_run_bounded 30 python3 /dev/fd/3 "$SCRIPT_DIR" \
-        "${AUX_PROJECT:-}" "${REPO:-}" "${ARCH:-}" "$@" \
+        "${AUX_PROJECT:-}" "${REPO:-}" "${AUX_ARCH:-$ARCH}" "$@" \
         3<<'PYEOF'
 import sys
 
@@ -2700,21 +2715,23 @@ if [ -n "$AUX_PROJECT" ]; then
     fi
     if [ "$FIXTURE_BACKEND" = rpm ] \
         && [ "$FIXTURE_VARIANT" = factory-i586 ]; then
-        # The kernel auxiliary config is the export alone:
-        # the x86_64 kernel-obs-build binary crosses to
-        # the i586 export target the repository names,
-        # and nothing else crosses (the implicit own-arch
-        # export keeps the rest of the x86_64 pool out of
-        # the i586 resolution). The main project carries
-        # the maintained Tumbleweed config whole, so the
-        # auxiliary config must not duplicate its closure
-        # through the repository path; the one list
-        # directive merging beside the main config's own
-        # spelling is the stock Factory line itself.
-        aux_conf="$(mktemp)"
+        # The kernel auxiliary config is the reduced
+        # Tumbleweed config above (choice resolution and
+        # closure that build the stub kernel in the
+        # auxiliary) plus the stock export line: a built
+        # x86_64 binary crosses to the i586 export target
+        # the repository names, download-on-demand
+        # binaries do not cross, and nothing else crosses.
+        # RegistryURL is the one singleton the reduced
+        # config carries that the main config also
+        # carries; concatenated through the path it would
+        # duplicate, and the engine refuses a duplicate
+        # RegistryURL instead of dropping a URL.
+        budget_run_bounded 30 sed -i \
+            '/^RegistryURL:/d' "$aux_conf"
         printf '%s\n' \
             'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
-            > "$aux_conf"
+            >> "$aux_conf"
         validate_config_file "$aux_conf" \
             "the auxiliary config"
     fi
@@ -2776,8 +2793,12 @@ XML
             # is skipped for flatpak (path-only main
             # repository) and never names this project.
             request_dod_recheck "$AUX_PROJECT"
+            # Arch-filtered: the kernel auxiliary also
+            # names i586 as export target, and its result
+            # list carries that arch beside the x86_64
+            # build arch the packages succeed under.
             aux_state="$(curl_bounded 30 -fsS "${auth[@]}" \
-                "$BASE_URL/build/$AUX_PROJECT/_result" \
+                "$BASE_URL/build/$AUX_PROJECT/_result?repository=$REPO&arch=$AUX_ARCH" \
                 2>/dev/null \
                 | aux_packages_state "${AUX_PACKAGES[@]}")" \
                 && aux_code=0 || aux_code=$?

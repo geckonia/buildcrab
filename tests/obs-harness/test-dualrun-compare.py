@@ -4807,6 +4807,50 @@ assert compare_mod.normalized_meta(
     _other_script, "demo-devel-32bit-1-1.x86_64.rpm", "demo",
 ) != compare_mod.normalized_meta(
     _stock_base, "demo-devel-32bit-1-1.x86_64.rpm", "demo")
+# A %ghost update-alternatives symlink canonicalizes in
+# a generated baselibs package: stock 0-byte regular
+# file, engine ghost symlink with recorded target. A
+# non-generated package, or another symlink target,
+# compares verbatim.
+_zero = "0" * 64
+_stock_ghost = [
+    f"/usr/lib/libdemo.so.1 0 {_zero} 0100644 "
+    "root root 0 0 0 X -"]
+_engine_ghost = [
+    f"/usr/lib/libdemo.so.1 30 {_zero} 0120777 "
+    "root root 0 0 0 /etc/alternatives/libdemo.so.1 -"]
+assert compare_mod.normalized_payload_rows(
+    _stock_ghost, "demo-32bit-1-1.x86_64.rpm", "demo",
+) == compare_mod.normalized_payload_rows(
+    _engine_ghost, "demo-32bit-1-1.x86_64.rpm", "demo")
+assert compare_mod.normalized_payload_rows(
+    _stock_ghost, "demo-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_payload_rows(
+    _engine_ghost, "demo-1-1.x86_64.rpm", "demo")
+assert compare_mod.normalized_payload_rows(
+    _stock_ghost, "demo-32bit-1-1.x86_64.rpm", "demo",
+) != compare_mod.normalized_payload_rows(
+    [row.replace("/etc/alternatives/", "/etc/other/")
+     for row in _engine_ghost],
+    "demo-32bit-1-1.x86_64.rpm", "demo")
+# A wrong alternatives target name, or a size that is
+# not the target length, is a payload regression and
+# compares verbatim.
+for _bad_ghost in (
+    [row.replace("libdemo.so.1 -", "WRONGNAME -")
+     for row in _engine_ghost],
+    [row.replace(" 30 ", " 999 ") for row in _engine_ghost],
+):
+    assert compare_mod.normalized_payload_rows(
+        _stock_ghost, "demo-32bit-1-1.x86_64.rpm", "demo",
+    ) != compare_mod.normalized_payload_rows(
+        _bad_ghost, "demo-32bit-1-1.x86_64.rpm", "demo"), _bad_ghost
+# The i586 exceptions are narrow: i686 bdeps beside i586,
+# x86_64 hostarch only on the i586 leg.
+assert compare_mod.bdep_arches("rpm", "i586") == (
+    "i586", "i686", "noarch")
+assert compare_mod.bdep_arches("rpm", "x86_64") == (
+    "x86_64", "noarch")
 # Carried file language and postun placement canonicalize
 # for a generated baselibs package: stock drops FILELANGS
 # and misplaces postun onto the preun list, the engine

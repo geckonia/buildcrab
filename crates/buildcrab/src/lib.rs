@@ -282,6 +282,7 @@ pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
             ("openSUSE:Factory", None, &["ppc64le"]),
             ("openSUSE:Factory", None, &["s390x"]),
             ("openSUSE:Factory", None, &["riscv64"]),
+            ("openSUSE:Factory", None, &["i586"]),
         ],
     ),
 ];

@@ -819,7 +819,9 @@ def job_history_modelled(root, package, arch, backend):
     package and the host arch, and every entry must name
     both exactly -- an entry for another package or arch,
     or one naming no host arch, is not this package's job
-    history. An empty list is the one vacuous case: no job
+    history. The one host-arch exception is i586, which
+    builds on an x86_64 host through the linux32 helper,
+    so its entries name hostarch x86_64. An empty list is the one vacuous case: no job
     was ever dispatched. Every entry must parse: one that
     does not could be the newest job, so the snapshot is
     unusable. Endtimes are canonical epochs and codes are
@@ -857,7 +859,8 @@ def job_history_modelled(root, package, arch, backend):
                 backend=backend):
             return None
         if entry.get("package") != package \
-                or entry.get("hostarch") != arch \
+                or entry.get("hostarch") != (
+                    "x86_64" if arch == "i586" else arch) \
                 or entry.get("code") not in JOB_CODES:
             return None
         endtime = canonical_int(entry.get("endtime"), 0, 9999999999)

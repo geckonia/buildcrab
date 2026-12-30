@@ -496,19 +496,17 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                     "type" => &mut config.recipe_type,
                     _ => &mut config.binary_type,
                 };
-                if slot.is_some() {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "buildconfig line {line_number}: duplicate {directive}: directive"
-                    )));
-                }
+                // Stock assigns these directives, so a
+                // layered buildconfig repeating one
+                // resolves last-wins.
                 *slot = Some(tokens.join(" "));
             }
             "patterntype" => {
-                if config.pattern_type.is_some() {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "buildconfig line {line_number}: duplicate {directive}: directive"
-                    )));
-                }
+                // Stock assigns the token list, so a
+                // layered buildconfig repeating
+                // Patterntype: resolves last-wins (the
+                // Factory productcompose buildconfig
+                // carries it twice).
                 config.pattern_type = Some(tokens(directive, value, line_number)?.join(" "));
             }
             "fileprovides" => {
@@ -555,16 +553,20 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                         "buildconfig line {line_number}: {directive}: takes one value"
                     )));
                 }
+                if directive.eq_ignore_ascii_case("registryurl") && config.registry_url.is_some() {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: duplicate {directive}: directive"
+                    )));
+                }
                 let slot = match directive.to_ascii_lowercase().as_str() {
                     "target" => &mut config.target,
                     "repotype" => &mut config.repo_type,
                     _ => &mut config.registry_url,
                 };
-                if slot.is_some() {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "buildconfig line {line_number}: duplicate {directive}: directive"
-                    )));
-                }
+                // Stock assigns Target:/RepoType:, so a
+                // repeat resolves last-wins. RegistryURL:
+                // accumulates in stock; the repeat above
+                // refuses instead of dropping a URL.
                 *slot = tokens.into_iter().next();
             }
             _ => {
@@ -1089,7 +1091,6 @@ RegistryURL: https://registry.opensuse.org\n\
         // unclosed Macros: block; EOF closes it.
         let eof_macros = parse_buildconfig("Macros:\n%dist .example\n").unwrap();
         assert_eq!(eof_macros.macros.get("dist"), Some(".example"));
-        assert!(parse_buildconfig("Release: 1\nRelease: 2\n").is_err());
     }
 
     #[test]
@@ -1206,6 +1207,24 @@ Macros:
                 .unwrap();
         assert_eq!(config.pattern_type.as_deref(), Some("a b"));
         assert_eq!(config.file_provides.len(), 2);
+        // Assignment directives resolve last-wins when a
+        // layered buildconfig repeats them, as stock
+        // assigns each occurrence.
+        let layered = parse_buildconfig(
+            "Patterntype: rpm-md ymp\nPatterntype: none\n\
+             Release: 1\nRelease: 2\n\
+             Binarytype: rpm\nBinarytype: deb\n\
+             Type: spec\nType: dsc\n\
+             Target: aarch64-suse-linux\nTarget: x86_64-suse-linux\n\
+             RepoType: rpm-md\nRepoType: none\n",
+        )
+        .unwrap();
+        assert_eq!(layered.pattern_type.as_deref(), Some("none"));
+        assert_eq!(layered.release.as_deref(), Some("2"));
+        assert_eq!(layered.binary_type.as_deref(), Some("deb"));
+        assert_eq!(layered.recipe_type.as_deref(), Some("dsc"));
+        assert_eq!(layered.target.as_deref(), Some("x86_64-suse-linux"));
+        assert_eq!(layered.repo_type.as_deref(), Some("none"));
         for text in [
             // Group directives need at least two values.
             "Conflict: only\n",
@@ -1217,13 +1236,13 @@ Macros:
             // colon-joined Constraint: token is one value
             // and fails the two-value guard.
             "Constraint: pkg:arch\n",
-            // Singleton directives take exactly one value, once.
+            // Singleton directives take exactly one value.
             "Release: 1 2\n",
             "Binarytype: a b\n",
             "Type: a b\n",
-            "Patterntype: a\nPatterntype: b\n",
-            "Binarytype: a\nBinarytype: b\n",
-            "Type: a\nType: b\n",
+            // RegistryURL: accumulates in stock, so a
+            // repeat refuses rather than dropping a URL.
+            "RegistryURL: https://a.example\nRegistryURL: https://b.example\n",
             // FileProvides is an absolute path plus a package.
             "FileProvides: /usr/bin/demo\n",
             "FileProvides: relative/demo demo\n",

@@ -1,0 +1,125 @@
+--- a/src/backend/bs_worker
++++ b/src/backend/bs_worker
+@@ -3907,6 +3907,97 @@
+ 
+ $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
+ 
++# Typed engine interface: the worker writes a job manifest
++# beside the stock argv invocation and consumes the verdict
++# and rpmcrab.json records when the engine writes them.
++# Absence is the stock fallback, stated in the log, never
++# silent: exit code and log judgement stay authoritative
++# until a verdict is present and parses.
++
++sub buildcrab_write_manifest {
++  my ($buildinfo) = @_;
++  my $manifest = {
++    'contract_version' => 1,
++    'kind' => 'obs-job-manifest',
++    'project' => $buildinfo->{'project'},
++    'package' => $buildinfo->{'package'},
++    'repository' => $buildinfo->{'repository'},
++    'arch' => $buildinfo->{'arch'},
++    'hostarch' => $buildinfo->{'hostarch'} || $buildinfo->{'arch'},
++    'file' => $buildinfo->{'file'},
++    'srcmd5' => $buildinfo->{'srcmd5'},
++    'verdict_file' => '.build.verdict.json',
++    'lint_file' => '.build.rpmcrab.json',
++    'fallback' => 'stock-argv',
++  };
++  my $path = "$buildroot/.build.manifest.json";
++  my $ok = eval {
++    require JSON::XS;
++    my $json = JSON::XS->new->canonical(1)->utf8(1);
++    writestr("$path.new", $path, $json->encode($manifest) . "\n");
++    1;
++  };
++  if (!$ok) {
++    print "buildcrab manifest: not written ($@); stock argv fallback\n";
++    return undef;
++  }
++  return $path;
++}
++
++sub buildcrab_consume_typed_result {
++  my ($resultdir, $ret) = @_;
++  my $verdict_path = "$buildroot/.build.verdict.json";
++  if (-s $verdict_path) {
++    my $verdict = eval {
++      require JSON::XS;
++      JSON::XS::decode_json(readstr($verdict_path));
++    };
++    if ($verdict && ref($verdict) eq 'HASH' && $verdict->{'outcome'}) {
++      my $outcome = $verdict->{'outcome'};
++      my $stage = $verdict->{'stage'} || '-';
++      print "buildcrab verdict: outcome $outcome stage $stage\n";
++      my $exit_success = ($ret == 0 || $ret == 2 * 256) ? 1 : 0;
++      if ($ret != 9 * 256
++          && (($outcome eq 'success') ? 1 : 0) != $exit_success) {
++        print "buildcrab verdict: outcome $outcome disagrees with "
++          . "exit code " . ($ret / 256) . "; stock exit judgement stands\n";
++      }
++      if (-d $resultdir) {
++        mkdir_p("$resultdir/OTHER");
++        BSUtil::cp($verdict_path, "$resultdir/OTHER/verdict.json");
++      }
++    } else {
++      print "buildcrab verdict: present but unparsable; "
++        . "stock exit judgement stands\n";
++    }
++  } else {
++    print "buildcrab verdict: absent; stock exit judgement stands\n";
++  }
++  my $lint_path = "$buildroot/.build.rpmcrab.json";
++  $lint_path = "$resultdir/OTHER/rpmcrab.json"
++    if !-s $lint_path && -s "$resultdir/OTHER/rpmcrab.json";
++  if (-s $lint_path) {
++    my $lint = eval {
++      require JSON::XS;
++      JSON::XS::decode_json(readstr($lint_path));
++    };
++    if ($lint && ref($lint) eq 'HASH' && ref($lint->{'summary'}) eq 'HASH') {
++      my $summary = $lint->{'summary'};
++      print "rpmcrab.json: errors " . ($summary->{'errors'} || 0)
++        . " warnings " . ($summary->{'warnings'} || 0)
++        . " info " . ($summary->{'info'} || 0) . "\n";
++      if (-d $resultdir && $lint_path ne "$resultdir/OTHER/rpmcrab.json") {
++        mkdir_p("$resultdir/OTHER");
++        BSUtil::cp($lint_path, "$resultdir/OTHER/rpmcrab.json");
++      }
++    } else {
++      print "rpmcrab.json: present but unparsable; rpmlint.log fallback stands\n";
++    }
++  } else {
++    print "rpmcrab.json: absent; rpmlint.log fallback stands\n";
++  }
++}
++
+ sub dobuild {
+   my ($buildinfo) = @_;
+ 
+@@ -4302,7 +4393,14 @@
+     mkdir_p("$srcdir/repos");
+     BSUtil::touch("$srcdir/repos/.pkgsummaries");
+   }
+-  qsystem(@args);
++  my $buildcrab_manifest = buildcrab_write_manifest($buildinfo);
++  {
++    local $ENV{'BUILDCRAB_MANIFEST'} = $buildcrab_manifest
++      if $buildcrab_manifest;
++    local $ENV{'BUILDCRAB_VERDICT'} = "$buildroot/.build.verdict.json";
++    local $ENV{'BUILDCRAB_RPMCRAB_JSON'} = "$buildroot/.build.rpmcrab.json";
++    qsystem(@args);
++  }
+ 
+   print "\n";
+   print BSUtil::isotime(time()).": finished '$packid' for project '$projid' repository '$repoid' arch '$arch'";
+@@ -4338,6 +4436,8 @@
+   }
+   $resultdir = "$buildroot/.build.packages";
+ 
++  buildcrab_consume_typed_result($resultdir, $ret);
++
+   # write statistics for succeeded/unchanged builds
+   if ($ret == 0 || $ret == 2 * 256) {
+     my $now = time();

@@ -1,0 +1,20 @@
+--- a/src/backend/bs_worker
++++ b/src/backend/bs_worker
+@@ -3747,7 +3747,7 @@
+   my ($send) = @_;
+   my $subject = [];
+   for my $artifact (@$send) {
+-    next if $artifact->{name} =~ /^(rpmlint\.log|_statistics|_buildenv)$/;
++    next if $artifact->{name} =~ /^(rpmlint\.log|rpmcrab\.json|verdict\.json|_statistics|_buildenv)$/;
+     my $sha256sum = sha256file($artifact->{'filename'});
+     push @$subject, { 'name' => $artifact->{'name'}, 'digest' => { 'sha256' => $sha256sum }};
+   }
+@@ -5102,7 +5102,7 @@
+     }
+   }
+   if (-d "$buildroot/.build.packages/OTHER") {
+-    for my $f ('rpmlint.log', '_statistics', '_buildenv') {
++    for my $f ('rpmlint.log', 'rpmcrab.json', 'verdict.json', '_statistics', '_buildenv') {
+       next unless -s "$buildsrcdir/$f";
+       BSUtil::cp("$buildsrcdir/$f", "$buildroot/.build.packages/OTHER/$f");
+     }

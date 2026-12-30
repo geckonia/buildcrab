@@ -35,6 +35,12 @@ jobs:
           persist-credentials: false
       - run: bash scripts/bump-version-stale-check-test.sh
       - run: bash scripts/e2e-live-test.sh
+      # The shared-ci pin-bump commands are Python embedded in
+      # pin-bump.yml, not Rust: their fixture tests run here too
+      # so a stale-checkout or unrewritten-pin regression fails
+      # fast instead of on the weekly bump run.
+      - name: Run the shared-ci pin-bump tests
+        run: python3 scripts/pin-bump-shared-ci-test.py
       # The dev loop is fixture-only and bounded; gating
       # it here keeps a corpus tier change from breaking
       # it silently between local runs.

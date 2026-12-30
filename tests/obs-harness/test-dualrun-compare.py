@@ -134,6 +134,21 @@ RPMLINT = (
     " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, "
     "0 filtered, 0 badness; has taken 0.0 s \n"
 )
+# The engine arm lints with rpmcrab: same findings, tool
+# frame spelled rpmcrab (banner, version, configuration
+# block, check count, no summary badness).
+RPMCRAB = (
+    "============================ rpmcrab session starts "
+    "============================\n"
+    "rpmcrab: 0.4.8\n"
+    "configuration:\n"
+    "    <builtin>\n"
+    "    <distro:opensuse>/opensuse.toml\n"
+    "checks: 48, packages: 2\n"
+    "buildcrab-hello.noarch: W: no-url-tag\n"
+    " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, "
+    "0 filtered; has taken 0.1 s \n"
+)
 
 
 # The real stock _statistics shape: download size in k with
@@ -255,7 +270,11 @@ def write_snapshot(root, **overrides):
                 f"{package.split(':', 1)[0]}.spec",
             )
         if name == "rpmlint.log":
-            return snap.get("rpmlint", RPMLINT)
+            # Each arm defaults to its own tool frame:
+            # rpmlint in the stock snapshot, rpmcrab in
+            # the engine snapshot.
+            default = RPMLINT if "stock" in root.name else RPMCRAB
+            return snap.get("rpmlint", default)
         if name == "_buildenv":
             if isinstance(snap["buildenv"], bytes):
                 return snap["buildenv"]
@@ -1724,8 +1743,8 @@ run_case(
 run_case(
     "rpmlint-timing",
     {
-        "rpmlint": RPMLINT.replace(
-            "has taken 0.0 s", "has taken 0.1 s"
+        "rpmlint": RPMCRAB.replace(
+            "has taken 0.1 s", "has taken 0.2 s"
         ).replace(
             " 2 packages and 0 specfiles checked;",
             "Check time report (>1% & >0.1s):\n"
@@ -1744,6 +1763,69 @@ run_case(
     {"rpmlint": RPMLINT.replace("W: no-url-tag", "E: no-binary")},
     False,
     "artifact content differs",
+)
+# The rpmcrab frame in the engine arm compares clean
+# against the stock rpmlint frame when findings agree; a
+# differing rpmcrab finding still diffs.
+run_case("rpmcrab-frame", {"rpmlint": RPMCRAB}, True)
+run_case(
+    "rpmcrab-finding-diff",
+    {"rpmlint": RPMCRAB.replace("W: no-url-tag", "E: no-binary")},
+    False,
+    "artifact content differs",
+)
+# Each arm must carry its own tool frame: an engine arm
+# regressed to rpmlint, a stock arm carrying rpmcrab, or
+# summary badness in the wrong arm all diff, never
+# canonicalize away.
+run_case("engine-rpmlint-frame", {"rpmlint": RPMLINT}, False, "rpmlint.log")
+run_case(
+    "stock-rpmcrab-frame",
+    {"rpmlint": RPMCRAB},
+    False,
+    "rpmlint.log",
+    stock_overrides={"rpmlint": RPMCRAB},
+)
+run_case(
+    "engine-badness",
+    {"rpmlint": RPMCRAB.replace("0 filtered;", "0 filtered, 0 badness;")},
+    False,
+    "rpmlint.log",
+)
+run_case(
+    "stock-no-badness",
+    {"rpmlint": RPMCRAB},
+    False,
+    "rpmlint.log",
+    stock_overrides={
+        "rpmlint": RPMLINT.replace("0 filtered, 0 badness;", "0 filtered;")
+    },
+)
+# Noted shapes are per-arm too: absent-tool notes name
+# each arm's tool, the empty note is shared, and a
+# wrong-tool absent note in the engine diffs.
+run_case(
+    "lint-absent-notes",
+    {"rpmlint": "rpmcrab not installed in build root; skipping rpmcrab\n"},
+    True,
+    stock_overrides={
+        "rpmlint": "rpmlint not installed in build root; skipping rpmlint\n"
+    },
+)
+run_case(
+    "lint-empty-note",
+    {"rpmlint": "no binary packages to lint\n"},
+    True,
+    stock_overrides={"rpmlint": "no binary packages to lint\n"},
+)
+run_case(
+    "engine-wrong-absent-note",
+    {"rpmlint": "rpmlint not installed in build root; skipping rpmlint\n"},
+    False,
+    "rpmlint.log",
+    stock_overrides={
+        "rpmlint": "rpmlint not installed in build root; skipping rpmlint\n"
+    },
 )
 # Post-build-checks and brp verdicts are judged, not waived
 # with the rest of the log text: a clean postcheck section
@@ -2523,7 +2605,7 @@ RPMLINT_TIME_REPORT = (
 run_case(
     "rpmlint-check-row-timing",
     {
-        "rpmlint": RPMLINT.replace(
+        "rpmlint": RPMCRAB.replace(
             " 2 packages and 0 specfiles checked;",
             RPMLINT_TIME_REPORT
             + " 2 packages and 0 specfiles checked;",
@@ -2559,22 +2641,26 @@ for name, report in (
         ),
     ),
 ):
-    rpmlint = RPMLINT.replace(
+    engine_lint = RPMCRAB.replace(
+        " 2 packages and 0 specfiles checked;",
+        report + " 2 packages and 0 specfiles checked;",
+    )
+    stock_lint = RPMLINT.replace(
         " 2 packages and 0 specfiles checked;",
         report + " 2 packages and 0 specfiles checked;",
     )
     run_case(
         name,
-        {"rpmlint": rpmlint},
+        {"rpmlint": engine_lint},
         False,
         "time report",
     )
     run_case(
         name + "-identical",
-        {"rpmlint": rpmlint},
+        {"rpmlint": engine_lint},
         False,
         "time report is not modelled",
-        stock_overrides={"rpmlint": rpmlint},
+        stock_overrides={"rpmlint": stock_lint},
     )
 # The SRPM spec row must be a regular file: a symlinked,
 # directory, fifo, or device spec is shaped garbage in

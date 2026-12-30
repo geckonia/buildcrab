@@ -50,6 +50,98 @@ impl InstallPhase {
     }
 }
 
+/// A step's captured output published as a declared file
+/// below the prepared root: the typed form of a shell
+/// redirection into a writer-owned artifact. The executor
+/// owns publication (see [`prepare_output_capture`]): the
+/// combined captured output lands at `path` with canonical
+/// mode 0644 and, under a declared epoch in the step
+/// environment (`SOURCE_DATE_EPOCH` /
+/// `SOURCE_DATE_EPOCH_MTIME`), the epoch mtime clamp
+/// instead of wall time. Publication is exclusive and
+/// bound to the validated parent directory, so a symlink
+/// planted at the file or a parent swapped while the step
+/// runs is never written through. The step outcome keeps
+/// the bounded output replay for the build log, framed by
+/// `header` and `footer` when declared; the file carries
+/// the full output alone, spilled to the publish temp as
+/// the step runs so the replay bound never truncates the
+/// report. A step whose program is absent from the root
+/// publishes `missing_program_note` and succeeds instead
+/// of failing to spawn, when the backend declares that
+/// absence is a noted skip rather than a broken root. A
+/// step declaring `static_content` publishes that content
+/// and succeeds without running its program at all: the
+/// typed form of a writer noting there was nothing for
+/// the program to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputCapture {
+    path: PosixPath,
+    header: Option<String>,
+    footer: Option<String>,
+    missing_program_note: Option<String>,
+    static_content: Option<String>,
+}
+
+impl OutputCapture {
+    /// Capture to `path` below the prepared root, with no
+    /// log framing and no missing-program note.
+    pub fn new(path: PosixPath) -> Self {
+        Self {
+            path,
+            header: None,
+            footer: None,
+            missing_program_note: None,
+            static_content: None,
+        }
+    }
+
+    /// Frame the build-log replay: `header` before the
+    /// captured output and `footer` after it. Neither
+    /// reaches the published file.
+    pub fn with_frame(mut self, header: impl Into<String>, footer: impl Into<String>) -> Self {
+        self.header = Some(header.into());
+        self.footer = Some(footer.into());
+        self
+    }
+
+    /// Publish `note` and succeed when the step program is
+    /// absent from the root, instead of failing to spawn.
+    pub fn with_missing_program_note(mut self, note: impl Into<String>) -> Self {
+        self.missing_program_note = Some(note.into());
+        self
+    }
+
+    pub fn path(&self) -> &PosixPath {
+        &self.path
+    }
+
+    pub fn header(&self) -> Option<&str> {
+        self.header.as_deref()
+    }
+
+    pub fn footer(&self) -> Option<&str> {
+        self.footer.as_deref()
+    }
+
+    pub fn missing_program_note(&self) -> Option<&str> {
+        self.missing_program_note.as_deref()
+    }
+
+    /// Publish `content` and succeed without running the
+    /// step program: the backend declares there is
+    /// nothing for the program to do, and the report file
+    /// carries the note instead of a run's output.
+    pub fn with_static_content(mut self, content: impl Into<String>) -> Self {
+        self.static_content = Some(content.into());
+        self
+    }
+
+    pub fn static_content(&self) -> Option<&str> {
+        self.static_content.as_deref()
+    }
+}
+
 /// One plan step: typed argv run inside the prepared root,
 /// or on the engine host when it declares `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +258,15 @@ pub struct Step {
     /// it refuses at plan validation. Undeclared steps
     /// keep the bind-mounted node set alone.
     pub devtmpfs: bool,
+    /// The step's captured output publishes as a declared
+    /// file below the root (see [`OutputCapture`]). The
+    /// executor validates and publishes it; an executor
+    /// that cannot reach the declared path as a plain file
+    /// below plain directories under the root refuses the
+    /// step instead of dropping the report. Root-bound: a
+    /// host or install-phase step carrying it refuses in
+    /// every executor. Undeclared steps publish nothing.
+    pub output_capture: Option<OutputCapture>,
 }
 
 impl Step {
@@ -187,6 +288,7 @@ impl Step {
             host: false,
             normalize_tar_xattrs: None,
             devtmpfs: false,
+            output_capture: None,
         }
     }
 
@@ -270,6 +372,11 @@ impl Step {
         self
     }
 
+    pub fn with_output_capture(mut self, capture: OutputCapture) -> Self {
+        self.output_capture = Some(capture);
+        self
+    }
+
     /// The command as executed: the planned command, wrapped
     /// in a login shell when the step declares one. The
     /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
@@ -333,6 +440,7 @@ impl InstallPlan {
             previous = Some(phase);
             validate_host_step(step)?;
             validate_normalize_tar_step(step)?;
+            validate_output_capture_step(step)?;
             for (key, value) in &step.env {
                 validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
@@ -365,6 +473,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         }
         validate_host_step(step)?;
         validate_normalize_tar_step(step)?;
+        validate_output_capture_step(step)?;
         for (key, value) in &step.env {
             validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                 step_id: step.id.clone(),
@@ -407,6 +516,8 @@ fn validate_host_step(step: &Step) -> Result<(), PlanError> {
         "sys-chroot"
     } else if step.normalize_tar_xattrs.is_some() {
         "tar xattr ordering"
+    } else if step.output_capture.is_some() {
+        "output capture"
     } else if step.devtmpfs {
         "devtmpfs"
     } else {
@@ -436,6 +547,41 @@ fn validate_normalize_tar_step(step: &Step) -> Result<(), PlanError> {
         return Ok(());
     };
     Err(PlanError::InvalidNormalizeTarStep {
+        step_id: step.id.clone(),
+        detail,
+    })
+}
+
+/// An output capture names a build step's report file
+/// below the root: an install step is a package
+/// transaction with no report of its own, the root itself
+/// is not a file, and frame/note text carrying NUL or a
+/// carriage return would corrupt the log frame, so either
+/// shape refuses instead of the declaration being silently
+/// dropped or mangled.
+fn validate_output_capture_step(step: &Step) -> Result<(), PlanError> {
+    let Some(capture) = &step.output_capture else {
+        return Ok(());
+    };
+    let detail = if step.phase.is_some() {
+        "an install phase"
+    } else if capture.path.as_str() == "/" {
+        "the root itself as the capture file"
+    } else if [
+        &capture.header,
+        &capture.footer,
+        &capture.missing_program_note,
+        &capture.static_content,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| text.contains(['\0', '\r']))
+    {
+        "frame or note text carrying NUL or carriage return"
+    } else {
+        return Ok(());
+    };
+    Err(PlanError::InvalidOutputCaptureStep {
         step_id: step.id.clone(),
         detail,
     })
@@ -471,6 +617,12 @@ pub enum PlanError {
     /// A tar xattr ordering declaration carries a shape
     /// with no archive to order.
     InvalidNormalizeTarStep {
+        step_id: String,
+        detail: &'static str,
+    },
+    /// An output capture declaration carries a shape with
+    /// no report file to publish.
+    InvalidOutputCaptureStep {
         step_id: String,
         detail: &'static str,
     },
@@ -511,6 +663,11 @@ impl std::fmt::Display for PlanError {
                 f,
                 "step {step_id:?} declares tar xattr ordering beside {detail}, \
                  which names no archive to order"
+            ),
+            PlanError::InvalidOutputCaptureStep { step_id, detail } => write!(
+                f,
+                "step {step_id:?} declares output capture beside {detail}, \
+                 which names no report file to publish"
             ),
             PlanError::StagePhaseMismatch {
                 step_id,
@@ -759,7 +916,22 @@ impl ExecutorFields {
 /// ([`normalize_step_tar_xattrs`]); an executor that
 /// cannot reach that archive as a plain file under
 /// the root refuses instead of returning the unsorted
-/// archive as a success.
+/// archive as a success. A step declaring
+/// `output_capture` has its capture prepared before it
+/// runs, its full output spilled to the publish temp as
+/// it drains ([`PreparedOutputCapture::sink`]), and the
+/// spill published as the declared file below the root
+/// afterwards ([`prepare_output_capture`]); the bounded
+/// outcome output is the build-log replay alone, never
+/// the report. A declared static content publishes
+/// instead of running the program, a declared
+/// missing-program note publishes instead of spawning
+/// when the executor proves the program absent from the
+/// root (present-but-broken is not absent: it runs and
+/// fails as itself), and every failure after preparation
+/// publishes the declared file naming it before the
+/// executor returns, so the artifact is never silently
+/// dropped.
 pub trait StepExecutor {
     /// Apply the executor-owned request fields, announced
     /// before root preparation and before any step runs.
@@ -856,6 +1028,817 @@ pub fn normalize_step_tar_xattrs(
             step.id
         ))
     })
+}
+
+/// A step's output capture prepared by an executor before
+/// the step runs: the epoch environment validated, the
+/// parent directory created below the root through plain
+/// directories only and pinned by identity, and any
+/// pre-existing capture file judged a plain regular file.
+/// Preparation refusals are step outcomes (exit 1, the
+/// step never runs, nothing is written), matching a
+/// writer step refusing before it writes.
+pub enum CapturePreparation {
+    /// The step declares no capture.
+    None,
+    /// Ready to publish after the step runs.
+    Ready(Box<PreparedOutputCapture>),
+    /// Refused before the step runs; return this outcome.
+    Refused(StepOutcome),
+}
+
+/// The full-output spill sink for one capture step: the
+/// executor feeds every drained chunk here as the step
+/// runs, in arrival order across streams, and the bytes
+/// land in the publish temp below the validated parent.
+/// The bounded outcome replay stays the build-log shape;
+/// the declared file carries this full stream, never the
+/// replay buffer. A spill write failure records here and
+/// fails publication instead of publishing a truncated
+/// report as if it were whole.
+pub struct CaptureSink {
+    state: std::sync::Mutex<CaptureSinkState>,
+}
+
+struct CaptureSinkState {
+    file: Option<std::fs::File>,
+    error: Option<String>,
+    bytes: u64,
+    last_byte: Option<u8>,
+}
+
+impl CaptureSink {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            state: std::sync::Mutex::new(CaptureSinkState {
+                file: Some(file),
+                error: None,
+                bytes: 0,
+                last_byte: None,
+            }),
+        }
+    }
+
+    /// Record one drained chunk. Writes are best-effort
+    /// here: the first failure sticks and publication
+    /// fails naming it, so a spewing step never blocks
+    /// on the sink beyond the write itself.
+    pub fn write(&self, chunk: &[u8]) {
+        use std::io::Write;
+        let mut state = self.state.lock().expect("capture sink lock");
+        if state.error.is_some() || chunk.is_empty() {
+            return;
+        }
+        let Some(file) = state.file.as_mut() else {
+            state.error = Some("capture spill already published".to_owned());
+            return;
+        };
+        match file.write_all(chunk) {
+            Ok(()) => {
+                state.bytes += chunk.len() as u64;
+                state.last_byte = chunk.last().copied();
+            }
+            Err(error) => {
+                state.error = Some(format!("cannot write capture temp: {error}"));
+            }
+        }
+    }
+
+    fn fed(&self) -> bool {
+        let state = self.state.lock().expect("capture sink lock");
+        state.bytes > 0 || state.error.is_some()
+    }
+
+    fn take(&self) -> (Option<std::fs::File>, Option<String>) {
+        let mut state = self.state.lock().expect("capture sink lock");
+        (state.file.take(), state.error.take())
+    }
+}
+
+/// One capture spill temp awaiting publication.
+struct CaptureSpill {
+    temp_name: String,
+    #[cfg(not(unix))]
+    temp_path: std::path::PathBuf,
+    sink: Option<Arc<CaptureSink>>,
+}
+
+/// The validated capture an executor publishes through.
+/// See [`prepare_output_capture`].
+pub struct PreparedOutputCapture {
+    step_id: String,
+    capture: OutputCapture,
+    // Pinned through futimens on Unix; the non-Unix
+    // publish has no std mtime setter and keeps the
+    // validated value for parity of refusal behaviour.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    epoch_mtime: Option<u64>,
+    root: std::path::PathBuf,
+    parent_components: Vec<String>,
+    leaf: String,
+    #[cfg(unix)]
+    parent: std::fs::File,
+    #[cfg(unix)]
+    parent_identity: (u64, u64),
+    spill: std::sync::Mutex<Option<CaptureSpill>>,
+}
+
+/// Validate and prepare a step's declared output capture
+/// against the prepared root at `root`, before the step
+/// runs. The epoch environment validates first (both
+/// variables when present and non-empty, leading zeros
+/// decimal, never octal), then the parent directory is
+/// created below the root refusing a symlinked or
+/// non-directory component, and a symlinked or
+/// non-regular pre-existing capture file refuses: nothing
+/// is written on any refusal, and the pre-existing file
+/// keeps its content and metadata. A host or
+/// install-phase step carrying the declaration refuses
+/// here as backstop to plan validation.
+pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePreparation {
+    let Some(capture) = &step.output_capture else {
+        return CapturePreparation::None;
+    };
+    let refused = |message: String| {
+        CapturePreparation::Refused(StepOutcome {
+            exit_code: Some(1),
+            output: format!("{message}\n"),
+            ..Default::default()
+        })
+    };
+    if step.host || step.phase.is_some() {
+        return refused(format!(
+            "{}: output capture beside a host or install-phase shape names no \
+             report file below the root; refusing",
+            step.id
+        ));
+    }
+    let epoch_mtime = match capture_epoch_mtime(step) {
+        Ok(epoch_mtime) => epoch_mtime,
+        Err(message) => return refused(format!("{}: {message}", step.id)),
+    };
+    let components: Vec<String> = capture
+        .path
+        .relative()
+        .split('/')
+        .map(str::to_owned)
+        .collect();
+    let (leaf, parent_components) = components
+        .split_last()
+        .expect("a capture path below the root has a leaf");
+    let leaf = leaf.clone();
+    let parent_components = parent_components.to_vec();
+    #[cfg(unix)]
+    let (parent, parent_identity) = match open_capture_parent(root, &parent_components, true) {
+        Ok(opened) => opened,
+        Err(message) => {
+            return refused(format!(
+                "{}: cannot prepare capture directory for {}: {message}",
+                step.id, capture.path
+            ));
+        }
+    };
+    #[cfg(not(unix))]
+    {
+        let mut directory = root.to_owned();
+        for component in &parent_components {
+            directory.push(component);
+            match std::fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return refused(format!(
+                        "{}: capture directory component {component:?} is a symlink; \
+                         refusing",
+                        step.id
+                    ));
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return refused(format!(
+                        "{}: capture directory component {component:?} is not a \
+                         directory; refusing",
+                        step.id
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(error) = std::fs::create_dir(&directory) {
+                        return refused(format!(
+                            "{}: cannot create capture directory {}: {error}",
+                            step.id,
+                            directory.display()
+                        ));
+                    }
+                }
+                Err(error) => {
+                    return refused(format!(
+                        "{}: cannot judge capture directory {}: {error}",
+                        step.id,
+                        directory.display()
+                    ));
+                }
+            }
+        }
+    }
+    // A pre-existing capture file must be a plain regular
+    // file: a symlink or other shape is never written
+    // through or replaced silently at preparation time.
+    let existing = root.join(parent_components.join("/")).join(&leaf);
+    match std::fs::symlink_metadata(&existing) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return refused(format!(
+                "{}: capture file is a symlink: {}",
+                step.id, capture.path
+            ));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return refused(format!(
+                "{}: capture file is not a regular file: {}",
+                step.id, capture.path
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return refused(format!(
+                "{}: cannot judge capture file {}: {error}",
+                step.id, capture.path
+            ));
+        }
+    }
+    CapturePreparation::Ready(Box::new(PreparedOutputCapture {
+        step_id: step.id.clone(),
+        capture: capture.clone(),
+        epoch_mtime,
+        root: root.to_owned(),
+        parent_components,
+        leaf,
+        #[cfg(unix)]
+        parent,
+        #[cfg(unix)]
+        parent_identity,
+        spill: std::sync::Mutex::new(None),
+    }))
+}
+
+/// The epoch mtime clamp a capture publishes under: the
+/// step environment's `SOURCE_DATE_EPOCH_MTIME` when set,
+/// else `SOURCE_DATE_EPOCH + 1`, else none. Both variables
+/// validate when present and non-empty; leading zeros are
+/// decimal. Values are literal step environment: a
+/// root-relative value names no epoch and refuses.
+fn capture_epoch_mtime(step: &Step) -> Result<Option<u64>, String> {
+    let parse = |name: &str| -> Result<Option<u64>, String> {
+        let Some(value) = step.env.get(name) else {
+            return Ok(None);
+        };
+        let Some(text) = value.as_literal() else {
+            return Err(format!("{name} is not a literal epoch; refusing"));
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!("{name} is not numeric: {text}"));
+        }
+        // Leading zeros are decimal and an all-zeros
+        // value is zero itself, never an empty parse.
+        let digits = text.trim_start_matches('0');
+        let digits = if digits.is_empty() { "0" } else { digits };
+        if digits.len() > 10 {
+            return Err(format!("{name} is out of range: {text}"));
+        }
+        digits
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{name} is out of range: {text}"))
+    };
+    let epoch = parse("SOURCE_DATE_EPOCH")?;
+    let epoch_mtime = parse("SOURCE_DATE_EPOCH_MTIME")?;
+    Ok(epoch_mtime.or_else(|| epoch.map(|epoch| epoch + 1)))
+}
+
+impl PreparedOutputCapture {
+    /// The declared missing-program note, when the backend
+    /// declared absence a noted skip.
+    pub fn missing_program_note(&self) -> Option<&str> {
+        self.capture.missing_program_note()
+    }
+
+    /// The noted-skip outcome for a step program the
+    /// executor proved absent from the root, when the
+    /// capture declares one: the note publishes as the
+    /// report and the step succeeds. `None` when no note
+    /// is declared; absence then fails as a spawn failure.
+    pub fn missing_program_outcome(&self) -> Option<StepOutcome> {
+        let note = self.capture.missing_program_note.as_ref()?;
+        Some(self.publish_content(
+            StepOutcome {
+                exit_code: Some(0),
+                output: note.clone(),
+                ..Default::default()
+            },
+            false,
+        ))
+    }
+
+    /// The declared-content outcome, when the capture
+    /// declares static content: it publishes as the
+    /// report and the step succeeds without running its
+    /// program. `None` when no content is declared.
+    pub fn static_content_outcome(&self) -> Option<StepOutcome> {
+        let content = self.capture.static_content.as_ref()?;
+        Some(self.publish_content(
+            StepOutcome {
+                exit_code: Some(0),
+                output: content.clone(),
+                ..Default::default()
+            },
+            false,
+        ))
+    }
+
+    /// The spill sink the executor feeds drained output
+    /// chunks to while the step runs, creating the
+    /// publish temp in the validated parent on first
+    /// use. The same sink returns on every call, so
+    /// reader threads and the collector share one temp.
+    /// Creation failure is an error the executor reports
+    /// instead of running a step whose report could not
+    /// be published whole.
+    pub fn sink(&self) -> Result<Arc<CaptureSink>, String> {
+        let mut spill = self.spill.lock().expect("capture spill lock");
+        if let Some(sink) = spill.as_ref().and_then(|spill| spill.sink.as_ref()) {
+            return Ok(sink.clone());
+        }
+        let created = self.create_temp()?;
+        let sink = Arc::new(CaptureSink::new(created.1));
+        *spill = Some(CaptureSpill {
+            temp_name: created.0,
+            #[cfg(not(unix))]
+            temp_path: created.2,
+            sink: Some(sink.clone()),
+        });
+        Ok(sink)
+    }
+
+    /// Publish the step's captured output as the declared
+    /// file and frame the outcome output for the build log.
+    /// The file carries the full spilled stream when the
+    /// executor fed the sink, else the outcome output.
+    /// The file lands whatever the step's exit status or
+    /// signal, preserving the verdict; a timed-out step
+    /// publishes nothing, its partial output framed alone
+    /// and its spill temp removed. A publication failure
+    /// (the parent directory changed while the step ran,
+    /// a planted shape refuses the exclusive publish, the
+    /// canonical mode/mtime pin fails, the spill write
+    /// failed) fails the step with exit 1 instead of
+    /// publishing ambient metadata, a truncated report,
+    /// or writing through a planted link, and the
+    /// captured report still replays in the outcome.
+    pub fn publish(&self, outcome: StepOutcome) -> StepOutcome {
+        if outcome.timed_out {
+            self.discard_spill();
+            return StepOutcome {
+                output: self.framed(&outcome.output),
+                ..outcome
+            };
+        }
+        self.publish_content(outcome, true)
+    }
+
+    /// Publish the declared file for a step that never
+    /// started (spawn failure, busy-spawn timeout): the
+    /// outcome output names the failure and lands as the
+    /// report, framed for the build log, even when the
+    /// outcome is a timeout. The declared artifact
+    /// exists whatever kept the program from running.
+    pub fn publish_unstarted(&self, outcome: StepOutcome) -> StepOutcome {
+        self.publish_content(outcome, true)
+    }
+
+    /// Publish the declared file naming an executor
+    /// failure that kept the step from completing, so
+    /// the artifact exists beside the error the executor
+    /// returns. Spilled output already captured lands
+    /// first, the failure message after it. The result
+    /// is the publication failure, when publishing also
+    /// failed, for the executor to fold into its error.
+    pub fn publish_failure(&self, message: &str) -> Result<(), String> {
+        let mut content = message.to_owned();
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        // Append to a fed spill so the partial report and
+        // the failure naming why it ends there publish
+        // together.
+        let spill = self.spill.lock().expect("capture spill lock");
+        if let Some(sink) = spill.as_ref().and_then(|spill| spill.sink.as_ref())
+            && sink.fed()
+        {
+            let needs_newline = {
+                let state = sink.state.lock().expect("capture sink lock");
+                state.last_byte.is_some_and(|byte| byte != b'\n')
+            };
+            if needs_newline {
+                sink.write(b"\n");
+            }
+            sink.write(content.as_bytes());
+        }
+        drop(spill);
+        let outcome = self.publish_content(
+            StepOutcome {
+                exit_code: Some(1),
+                output: content,
+                ..Default::default()
+            },
+            false,
+        );
+        if outcome.output.contains("cannot publish captured output to") {
+            Err(outcome.output.trim().to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn framed(&self, content: &str) -> String {
+        let mut framed = String::new();
+        if let Some(header) = &self.capture.header {
+            framed.push_str(header);
+        }
+        framed.push_str(content);
+        if let Some(footer) = &self.capture.footer {
+            framed.push_str(footer);
+        }
+        framed
+    }
+
+    fn publish_content(&self, outcome: StepOutcome, frame: bool) -> StepOutcome {
+        let content = outcome.output.clone();
+        match self.write_exclusive(content.as_bytes()) {
+            Ok(()) => StepOutcome {
+                output: if frame {
+                    self.framed(&content)
+                } else {
+                    content
+                },
+                ..outcome
+            },
+            Err(message) => {
+                let mut output = if frame {
+                    self.framed(&content)
+                } else {
+                    content
+                };
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str(&format!(
+                    "{}: cannot publish captured output to {}: {message}\n",
+                    self.step_id, self.capture.path
+                ));
+                StepOutcome {
+                    exit_code: Some(1),
+                    signal: None,
+                    output,
+                    ..outcome
+                }
+            }
+        }
+    }
+
+    /// Remove an unpublished spill temp: a timed-out
+    /// step, or a capture dropped on an executor error
+    /// path, leaves no stray temp beside the log.
+    fn discard_spill(&self) {
+        let spill = self.spill.lock().expect("capture spill lock").take();
+        if let Some(spill) = spill {
+            if let Some(sink) = &spill.sink {
+                let _ = sink.take();
+            }
+            self.remove_temp(&spill);
+        }
+    }
+
+    fn remove_temp(&self, spill: &CaptureSpill) {
+        #[cfg(unix)]
+        {
+            let _ =
+                rustix::fs::unlinkat(&self.parent, &spill.temp_name, rustix::fs::AtFlags::empty());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&spill.temp_path);
+        }
+    }
+
+    /// Create the private publish temp in the validated
+    /// parent, retrying a fresh counter value when the
+    /// name already exists: a stale temp left by a
+    /// crashed executor with a reused pid must not fail
+    /// every later publish.
+    #[cfg(unix)]
+    fn create_temp(&self) -> Result<(String, std::fs::File), String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..65_536 {
+            let temp_name = format!(
+                ".{}.capture-{}-{}",
+                self.leaf,
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            match rustix::fs::openat(
+                &self.parent,
+                &temp_name,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            ) {
+                Ok(temp) => return Ok((temp_name, std::fs::File::from(temp))),
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => {
+                    return Err(format!("cannot create capture temp: {error}"));
+                }
+            }
+        }
+        Err("cannot create capture temp: every candidate name exists".to_owned())
+    }
+
+    #[cfg(not(unix))]
+    fn create_temp(&self) -> Result<(String, std::fs::File, std::path::PathBuf), String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = self.root.join(self.parent_components.join("/"));
+        for _ in 0..65_536 {
+            let temp_name = format!(
+                ".{}.capture-{}-{}",
+                self.leaf,
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let temp_path = directory.join(&temp_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                Ok(temp) => return Ok((temp_name, temp, temp_path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!("cannot create capture temp: {error}"));
+                }
+            }
+        }
+        Err("cannot create capture temp: every candidate name exists".to_owned())
+    }
+
+    /// Publish the report exclusively: the fed spill
+    /// temp when the executor streamed the step output,
+    /// else a fresh temp carrying `content`. Canonical
+    /// mode and epoch mtime pin on the temp, then the
+    /// leaf is removed and the temp hard-linked into its
+    /// place, so a symlink planted at the leaf while the
+    /// step ran is replaced as a link, never written
+    /// through, and a replant between removal and link
+    /// refuses instead of clobbering. The parent
+    /// directory must still be the validated inode by
+    /// path; a swapped parent refuses before anything in
+    /// the new directory is touched.
+    fn write_exclusive(&self, content: &[u8]) -> Result<(), String> {
+        let spill = self.spill.lock().expect("capture spill lock").take();
+        match spill {
+            Some(spill) if spill.sink.as_ref().is_some_and(|sink| sink.fed()) => {
+                let (file, error) = spill.sink.as_ref().expect("fed sink").take();
+                if let Some(error) = error {
+                    self.remove_temp(&spill);
+                    return Err(error);
+                }
+                let file = file.expect("a fed spill holds its temp");
+                return self.publish_temp(&spill, file, None);
+            }
+            Some(spill) => {
+                // Created but never fed (the step never
+                // ran): the outcome content is the report.
+                if let Some(sink) = &spill.sink {
+                    let _ = sink.take();
+                }
+                self.remove_temp(&spill);
+            }
+            None => {}
+        }
+        let created = self.create_temp()?;
+        let spill = CaptureSpill {
+            temp_name: created.0,
+            #[cfg(not(unix))]
+            temp_path: created.2,
+            sink: None,
+        };
+        self.publish_temp(&spill, created.1, Some(content))
+    }
+
+    #[cfg(unix)]
+    fn publish_temp(
+        &self,
+        spill: &CaptureSpill,
+        mut temp: std::fs::File,
+        content: Option<&[u8]>,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let publish = (|| -> Result<(), String> {
+            let (_, identity) = open_capture_parent(&self.root, &self.parent_components, false)
+                .map_err(|message| {
+                    format!("capture directory changed while the step ran: {message}")
+                })?;
+            if identity != self.parent_identity {
+                return Err("capture directory changed while the step ran".to_owned());
+            }
+            if let Some(content) = content {
+                temp.write_all(content)
+                    .map_err(|error| format!("cannot write capture temp: {error}"))?;
+            }
+            temp.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|error| format!("cannot pin capture mode: {error}"))?;
+            if let Some(epoch_mtime) = self.epoch_mtime {
+                let times = rustix::fs::Timestamps {
+                    last_access: rustix::fs::Timespec {
+                        tv_sec: epoch_mtime as i64,
+                        tv_nsec: 0,
+                    },
+                    last_modification: rustix::fs::Timespec {
+                        tv_sec: epoch_mtime as i64,
+                        tv_nsec: 0,
+                    },
+                };
+                rustix::fs::futimens(&temp, &times)
+                    .map_err(|error| format!("cannot pin capture mtime: {error}"))?;
+            }
+            drop(temp);
+            match rustix::fs::unlinkat(&self.parent, &self.leaf, rustix::fs::AtFlags::empty()) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => {
+                    return Err(format!("cannot replace capture file: {error}"));
+                }
+            }
+            rustix::fs::linkat(
+                &self.parent,
+                &spill.temp_name,
+                &self.parent,
+                &self.leaf,
+                rustix::fs::AtFlags::empty(),
+            )
+            .map_err(|error| format!("cannot publish capture file exclusively: {error}"))?;
+            Ok(())
+        })();
+        // The temp name goes either way: after a
+        // successful link it is a stray beside the log,
+        // after a failure it is the unpublished report.
+        // A removal failure surfaces instead of leaving
+        // the stray silently.
+        match rustix::fs::unlinkat(&self.parent, &spill.temp_name, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => publish,
+            Err(error) => Err(match publish {
+                Ok(()) => format!(
+                    "capture file published but its temp {} could not be removed: {error}",
+                    spill.temp_name
+                ),
+                Err(message) => format!(
+                    "{message}; capture temp {} could not be removed: {error}",
+                    spill.temp_name
+                ),
+            }),
+        }
+    }
+
+    /// Platforms without descriptor-relative opens publish
+    /// by path under the same shape judgements; the
+    /// parent-swap binding is the Unix form above.
+    #[cfg(not(unix))]
+    fn publish_temp(
+        &self,
+        spill: &CaptureSpill,
+        mut temp: std::fs::File,
+        content: Option<&[u8]>,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let publish = (|| -> Result<(), String> {
+            if let Some(content) = content {
+                temp.write_all(content)
+                    .map_err(|error| format!("cannot write capture temp: {error}"))?;
+            }
+            drop(temp);
+            let directory = self.root.join(self.parent_components.join("/"));
+            let target = directory.join(&self.leaf);
+            match std::fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    std::fs::remove_file(&target)
+                        .map_err(|error| format!("cannot replace capture file: {error}"))?;
+                }
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err("capture file is not a regular file".to_owned());
+                }
+                Ok(_) => {
+                    std::fs::remove_file(&target)
+                        .map_err(|error| format!("cannot replace capture file: {error}"))?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("cannot judge capture file: {error}")),
+            }
+            std::fs::rename(&spill.temp_path, &target)
+                .map_err(|error| format!("cannot publish capture file: {error}"))?;
+            Ok(())
+        })();
+        if publish.is_err() {
+            match std::fs::remove_file(&spill.temp_path) {
+                Ok(()) => publish,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => publish,
+                Err(error) => Err(format!(
+                    "{}; capture temp {} could not be removed: {error}",
+                    publish.unwrap_err(),
+                    spill.temp_name
+                )),
+            }
+        } else {
+            publish
+        }
+    }
+}
+
+impl Drop for PreparedOutputCapture {
+    fn drop(&mut self) {
+        self.discard_spill();
+    }
+}
+
+/// Open the capture parent directory below `root`
+/// component by component without following a symlink,
+/// creating missing components when `create` is set, and
+/// return the pinned directory with its identity. A
+/// symlinked or non-directory component refuses.
+#[cfg(unix)]
+fn open_capture_parent(
+    root: &std::path::Path,
+    components: &[String],
+    create: bool,
+) -> Result<(std::fs::File, (u64, u64)), String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut directory = rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| format!("cannot open prepared root {}: {error}", root.display()))?;
+    for component in components {
+        match rustix::fs::openat(
+            &directory,
+            component,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(opened) => directory = opened,
+            Err(rustix::io::Errno::NOENT) if create => {
+                rustix::fs::mkdirat(
+                    &directory,
+                    component,
+                    rustix::fs::Mode::RWXU
+                        | rustix::fs::Mode::RGRP
+                        | rustix::fs::Mode::XGRP
+                        | rustix::fs::Mode::ROTH
+                        | rustix::fs::Mode::XOTH,
+                )
+                .map_err(|error| {
+                    format!("cannot create capture directory component {component:?}: {error}")
+                })?;
+                directory = rustix::fs::openat(
+                    &directory,
+                    component,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|error| {
+                    format!("capture directory component {component:?} is not a plain directory: {error}")
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "capture directory component {component:?} is not a plain directory: {error}"
+                ));
+            }
+        }
+    }
+    let directory = std::fs::File::from(directory);
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot identify capture directory: {error}"))?;
+    Ok((directory, (metadata.dev(), metadata.ino())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1697,6 +2680,31 @@ mod tests {
     }
 
     #[test]
+    fn validate_steps_refuses_bad_output_capture_shapes() {
+        // Build steps validate through validate_steps, so
+        // the capture declaration judges there too: the
+        // root itself as the file and frame text carrying
+        // a carriage return refuse before any executor.
+        for capture in [
+            OutputCapture::new(PosixPath::root()),
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("header\r\n", "\n"),
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_missing_program_note("note\0\n"),
+        ] {
+            let step = Step::build("rpmlint", BuildCommand::new("tool", vec![]).unwrap())
+                .with_output_capture(capture);
+            let error = validate_steps(&[step]).unwrap_err();
+            assert!(error.to_string().contains("output capture"), "{error}");
+        }
+        let step = Step::build("rpmlint", BuildCommand::new("tool", vec![]).unwrap())
+            .with_output_capture(OutputCapture::new(
+                PosixPath::new("/OTHER/rpmlint.log").unwrap(),
+            ));
+        assert!(validate_steps(&[step]).is_ok());
+    }
+
+    #[test]
     fn host_step_refuses_root_bound_combinations() {
         // A host step runs outside the prepared root; the
         // root-bound declarations (install phase, login
@@ -1872,6 +2880,293 @@ mod tests {
             unsorted
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn capture_step(epoch: &str, epoch_mtime: &str) -> Step {
+        let mut env = BTreeMap::new();
+        if !epoch.is_empty() {
+            env.insert("SOURCE_DATE_EPOCH".to_owned(), StepText::literal(epoch));
+        }
+        if !epoch_mtime.is_empty() {
+            env.insert(
+                "SOURCE_DATE_EPOCH_MTIME".to_owned(),
+                StepText::literal(epoch_mtime),
+            );
+        }
+        Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_env(env)
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n")
+                .with_missing_program_note(
+                    "rpmcrab not installed in build root; skipping rpmcrab\n",
+                ),
+        )
+    }
+
+    #[cfg(unix)]
+    fn capture_root(case: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-install-capture-{case}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("OTHER")).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn prepared_capture(step: &Step, root: &std::path::Path) -> Box<PreparedOutputCapture> {
+        match prepare_output_capture(step, root) {
+            CapturePreparation::Ready(capture) => capture,
+            CapturePreparation::Refused(outcome) => {
+                panic!("capture refused: {}", outcome.output)
+            }
+            CapturePreparation::None => panic!("capture not declared"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_publishes_pinned_report_and_preserves_verdict() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = capture_root("publish");
+        let log = root.join("OTHER/rpmlint.log");
+        std::fs::write(&log, "stale\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A lint failure publishes its report, framed for
+        // the build log, with canonical mode and the epoch
+        // mtime clamp; the verdict is preserved.
+        let capture = prepared_capture(&capture_step("1765972800", "1765972801"), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(64),
+            output: "demo.rpm: E: bad\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(64));
+        assert_eq!(
+            outcome.output,
+            "\nRPMLINT report:\n===============\ndemo.rpm: E: bad\n\n"
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "demo.rpm: E: bad\n");
+        let metadata = std::fs::metadata(&log).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_765_972_801
+        );
+        // Epoch alone derives the epoch+1 clamp; leading
+        // zeros are decimal, never octal.
+        for (epoch, mtime) in [
+            ("1765972800", 1_765_972_801),
+            ("010", 11),
+            ("08", 9),
+            ("0", 1),
+            ("000", 1),
+        ] {
+            let capture = prepared_capture(&capture_step(epoch, ""), &root);
+            let outcome = capture.publish(StepOutcome::exited(0));
+            assert_eq!(outcome.exit_code, Some(0), "{epoch}");
+            assert_eq!(
+                std::fs::metadata(&log)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                mtime,
+                "{epoch}"
+            );
+        }
+        // An all-zeros mtime clamp is zero itself, not an
+        // out-of-range refusal.
+        let capture = prepared_capture(&capture_step("", "000"), &root);
+        let outcome = capture.publish(StepOutcome::exited(0));
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::metadata(&log)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            0
+        );
+        // The absent-program note publishes unframed and
+        // succeeds.
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        let outcome = capture.missing_program_outcome().expect("note declared");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(
+            outcome.output,
+            "rpmcrab not installed in build root; skipping rpmcrab\n"
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), outcome.output);
+        // Declared static content publishes and succeeds
+        // without running the program.
+        let static_step = capture_step("", "").with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_static_content("no binary packages to lint\n"),
+        );
+        let capture = prepared_capture(&static_step, &root);
+        let outcome = capture.static_content_outcome().expect("static declared");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "no binary packages to lint\n"
+        );
+        // A timed-out step publishes nothing.
+        std::fs::remove_file(&log).unwrap();
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        let outcome = capture.publish(StepOutcome {
+            timed_out: true,
+            output: "partial\n".to_owned(),
+            ..Default::default()
+        });
+        assert!(outcome.timed_out);
+        assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_refuses_bad_epoch_and_symlink_before_writing() {
+        let root = capture_root("refuse");
+        let log = root.join("OTHER/rpmlint.log");
+        std::fs::write(&log, "stale\n").unwrap();
+        for (epoch, epoch_mtime) in [
+            ("notanepoch", ""),
+            ("notanepoch", "1765972801"),
+            ("1765972800", "08x"),
+            ("99999999999", ""),
+        ] {
+            match prepare_output_capture(&capture_step(epoch, epoch_mtime), &root) {
+                CapturePreparation::Refused(outcome) => {
+                    assert_eq!(outcome.exit_code, Some(1), "{epoch}");
+                    assert!(
+                        outcome.output.contains("SOURCE_DATE_EPOCH"),
+                        "{}",
+                        outcome.output
+                    );
+                }
+                _ => panic!("bad epoch {epoch:?} must refuse"),
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "stale\n");
+        }
+        // A symlinked or non-regular pre-existing log is
+        // never written through.
+        std::fs::remove_file(&log).unwrap();
+        let target = root.join("OTHER/target.log");
+        std::fs::write(&target, "stale\n").unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        match prepare_output_capture(&capture_step("", ""), &root) {
+            CapturePreparation::Refused(outcome) => {
+                assert!(outcome.output.contains("symlink"), "{}", outcome.output);
+            }
+            _ => panic!("symlinked log must refuse"),
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "stale\n");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        match prepare_output_capture(&capture_step("", ""), &root) {
+            CapturePreparation::Refused(outcome) => {
+                assert!(
+                    outcome.output.contains("not a regular file"),
+                    "{}",
+                    outcome.output
+                );
+            }
+            _ => panic!("directory log must refuse"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_publish_binds_validated_parent() {
+        let root = capture_root("parent");
+        let log = root.join("OTHER/rpmlint.log");
+        // A symlink planted at the log while the step runs
+        // is replaced as a link, never written through.
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        let target = root.join("target.log");
+        std::fs::write(&target, "stale\n").unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "report\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "report\n");
+        assert!(
+            !std::fs::symlink_metadata(&log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "stale\n");
+        // A parent directory swapped while the step runs
+        // refuses publication: the planted log in the new
+        // directory is never removed or written.
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        std::fs::rename(root.join("OTHER"), root.join("OTHER-moved")).unwrap();
+        std::fs::create_dir(root.join("OTHER")).unwrap();
+        std::fs::write(&log, "planted\n").unwrap();
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "report\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(outcome.output.contains("changed"), "{}", outcome.output);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "planted\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_publish_retries_a_stale_temp_name() {
+        // A stale capture temp left by a crashed executor
+        // (same pid reused) must not fail every later
+        // publish: the exclusive create retries a fresh
+        // counter value instead of refusing.
+        let root = capture_root("stale-temp");
+        let other = root.join("OTHER");
+        for counter in 0..4096 {
+            std::fs::write(
+                other.join(format!(
+                    ".rpmlint.log.capture-{}-{counter}",
+                    std::process::id()
+                )),
+                "stale\n",
+            )
+            .unwrap();
+        }
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "report\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
+            "report\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

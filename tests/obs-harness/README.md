@@ -468,7 +468,7 @@ Two conditions make the swap stick:
   directly with the same remaining arguments.
 - Device nodes are bind-mounted, never `mknod`ed: a rootless
   user namespace forbids `mknod`, and a real node would break
-  the build user and rpmlint in the rootless venue.
+  the build user and rpmcrab in the rootless venue.
   `mknod-bind-shim.sh`, installed as `$statedir/build/mknod`
   (the engine puts `$BUILD_DIR` first in `PATH`), bind-mounts
   the matching device from the worker container's `/dev`;
@@ -654,8 +654,12 @@ normalized identity, so no difference hides behind the
 counter change. Corpus packages carry a fixed `.changes`
 entry so SOURCE_DATE_EPOCH is the same in both arms and
 payload digests, build-id included, compare exact. The
-rpmlint check-time report and summary duration are run
-timing, dropped from the rpmlint comparison; findings
+lint check-time report and summary duration are run
+timing, dropped from the rpmlint.log comparison; the
+engine arm lints with rpmcrab and the stock arm with
+rpmlint, so each arm must carry its own tool frame
+(banner, version, summary badness in the stock arm
+alone), the frame canonicalizes per arm, and findings
 compare verbatim. A flavor identity (`package:flavor`)
 names the source package before the colon for spec and rpm
 evidence; the identity itself compares exact in result and

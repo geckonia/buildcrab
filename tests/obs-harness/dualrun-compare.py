@@ -3527,7 +3527,7 @@ RPMLINT_TIME_COLUMNS = (
 )
 RPMLINT_TIME_ROW_RE = re.compile(
     r"    ([A-Za-z][A-Za-z0-9]*|TOTAL) +"
-    r"([0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
+    r"(-?[0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
 )
 
 
@@ -3567,14 +3567,27 @@ def rpmlint_time_report_problems(lines):
     return []
 
 
-def rpmlint_problems(text):
+def lint_tool(label):
+    """The linter one arm must carry: rpmcrab in the
+    engine arm, which lints with rpmcrab only and keeps
+    the stock log name, rpmlint in the stock arm."""
+    return "rpmcrab" if label == "engine" else "rpmlint"
+
+
+def rpmlint_problems(text, label):
     """Shape errors in one rpmlint.log evidence text.
 
-    The log content compares verbatim by digest; the frame
-    (session banner, version, checks line, check-time
-    report, summary) must still be rpmlint output, not
-    garbage both arms share.
+    The frame (session banner, version, checks line,
+    check-time report, summary) must be the arm's own
+    tool output, not garbage both arms share and not
+    the other arm's tool: an engine arm regressed to
+    rpmlint, or a stock arm carrying rpmcrab, diffs
+    here even when findings agree. Summary badness is
+    rpmlint's alone: required in the stock arm, refused
+    in the engine arm. The noted shapes (absent tool,
+    no packages) name the arm's tool likewise.
     """
+    tool = lint_tool(label)
     lines = text.splitlines()
     problems = []
     problem = terminator_problem(text, "rpmlint.log")
@@ -3582,24 +3595,30 @@ def rpmlint_problems(text):
         problems.append(problem)
     if not all(printable_line(line) for line in lines):
         problems.append("rpmlint.log carries control characters")
+    if text in (
+        f"{tool} not installed in build root; skipping {tool}\n",
+        "no binary packages to lint\n",
+    ):
+        return problems
     if not lines or not re.fullmatch(
-        r"={10,} rpmlint session starts ={10,}", lines[0]
+        rf"={{10,}} {tool} session starts ={{10,}}", lines[0]
     ):
-        problems.append("rpmlint.log lacks the session banner")
+        problems.append(f"rpmlint.log lacks the {tool} session banner")
     if len(lines) < 2 or not re.fullmatch(
-        r"rpmlint: [0-9][A-Za-z0-9._+~^]*", lines[1]
+        rf"{tool}: [0-9][A-Za-z0-9._+~^]*", lines[1]
     ):
-        problems.append("rpmlint.log lacks the version line")
+        problems.append(f"rpmlint.log lacks the {tool} version line")
     if not any(
         re.fullmatch(r"checks: [0-9]+, packages: [0-9]+", line)
         for line in lines
     ):
         problems.append("rpmlint.log lacks the checks line")
     summary = next((line for line in reversed(lines) if line.strip()), "")
+    badness = r", [0-9]+ badness" if tool == "rpmlint" else ""
     if not re.fullmatch(
         r" ?[0-9]+ packages and [0-9]+ specfiles checked; "
-        r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered, "
-        r"[0-9]+ badness; has taken [0-9]+\.[0-9] s ?",
+        r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered"
+        rf"{badness}; has taken [0-9]+\.[0-9] s ?",
         summary,
     ):
         problems.append("rpmlint.log lacks the summary line")
@@ -5733,19 +5752,37 @@ def normalized_report(text):
     return (root_attrs, tuple(sorted(rows)))
 
 
-def normalized_rpmlint(text):
-    """rpmlint.log with run timing dropped.
+def normalized_rpmlint(text, label):
+    """rpmlint.log with run timing and tool frame dropped.
 
     The check-time report and the summary duration are how
-    long rpmlint took in each arm, not findings. Only the
-    modelled report lines drop; every finding, count, and
-    frame line -- including anything unmodelled inside the
-    report block -- compares verbatim.
+    long the linter took in each arm, not findings. The
+    engine arm lints with rpmcrab and the stock arm with
+    rpmlint, so each arm's own tool frame canonicalizes:
+    session banner, version line, configuration block
+    (the config paths each tool packaging spells), check
+    count, the absent-tool note, and the summary badness
+    only the stock arm carries. The other tool's frame
+    never canonicalizes, so a regressed arm diffs.
+    Every finding and the package/error/warning/filtered
+    counts compare verbatim, including anything
+    unmodelled inside the report block.
     """
+    tool = lint_tool(label)
+    if text == f"{tool} not installed in build root; skipping {tool}\n":
+        return "lint not installed in build root; skipping lint\n"
     out = []
     in_time_report = False
     after_total = False
+    in_configuration = False
     for line in text.splitlines():
+        if line == "configuration:":
+            in_configuration = True
+            continue
+        if in_configuration:
+            if line.startswith((" ", "\t")):
+                continue
+            in_configuration = False
         if line == RPMLINT_TIME_HEADER:
             in_time_report = True
             after_total = False
@@ -5764,6 +5801,23 @@ def normalized_rpmlint(text):
             "; has taken <time> s",
             line,
         )
+        line = re.sub(
+            rf"^={{10,}} {tool} session starts ={{10,}}$",
+            "lint session starts",
+            line,
+        )
+        line = re.sub(
+            rf"^{tool}: [0-9][A-Za-z0-9._+~^]*$",
+            "lint version",
+            line,
+        )
+        line = re.sub(
+            r"^checks: [0-9]+, packages: ([0-9]+)$",
+            r"checks: <count>, packages: \1",
+            line,
+        )
+        if tool == "rpmlint":
+            line = re.sub(r", [0-9]+ badness(?=; has taken)", "", line)
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
@@ -11098,7 +11152,7 @@ def compare(
                 elif identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
-                            read_regular_text(path)
+                            read_regular_text(path), label
                         )
                     except (OSError, ValueError):
                         contents[label] = None
@@ -11153,7 +11207,7 @@ def compare(
             except (OSError, ValueError):
                 rpmlint_text = None
             if rpmlint_text is not None:
-                for problem in rpmlint_problems(rpmlint_text):
+                for problem in rpmlint_problems(rpmlint_text, label):
                     diffs.append(f"{label} {problem}")
 
     skeys, sproblem = statistics_shape(stock, package, arch, backend)

@@ -75,12 +75,13 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
-    BoundedStepOutput, ExecutorError, ExecutorFields, InstallPhase, Step, StepExecutor,
-    StepOutcome, normalize_step_tar_xattrs,
+    BoundedStepOutput, CapturePreparation, CaptureSink, ExecutorError, ExecutorFields,
+    InstallPhase, Step, StepExecutor, StepOutcome, normalize_step_tar_xattrs,
+    prepare_output_capture,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -1454,7 +1455,7 @@ impl RootExecutor {
             // Before any chown: every multiply linked entry
             // must have all its links inside these trees.
             refuse_unaccounted_hard_links(&entries)?;
-            // Chrooted steps need /dev/null (rpmlint,
+            // Chrooted steps need /dev/null (rpmcrab,
             // find-debuginfo) and /dev/fd (brp scripts) with
             // real device semantics; the helper bind-mounts
             // the host nodes in its mount namespace. Here the
@@ -1583,7 +1584,11 @@ impl RootExecutor {
 /// One output reader's result: bytes read, or the read error.
 type ReaderResult = Result<Vec<u8>, String>;
 
-fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<ReaderResult> {
+fn spawn_reader(
+    pipe: Option<impl Read + Send + 'static>,
+    name: &'static str,
+    sink: Option<Arc<CaptureSink>>,
+) -> mpsc::Receiver<ReaderResult> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let result = match pipe {
@@ -1592,17 +1597,35 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
                 // capture: past the retained-output bound
                 // bytes discard as they arrive, so a
                 // spewing step neither grows engine memory
-                // nor blocks on a full pipe.
+                // nor blocks on a full pipe. A declared
+                // output capture additionally spills every
+                // chunk whole to its publish temp, in
+                // arrival order across streams, so the
+                // declared file is never the bounded
+                // replay.
                 let mut capture = BoundedStepOutput::new();
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break Ok(capture.finish()),
-                        Ok(read) => capture.push(&chunk[..read]),
+                        Ok(read) => {
+                            if let Some(sink) = &sink {
+                                sink.write(&chunk[..read]);
+                            }
+                            capture.push(&chunk[..read]);
+                        }
                         // read_to_end retried interrupted
                         // reads; the chunked drain does too.
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(error) => break Err(error.to_string()),
+                        Err(error) => {
+                            if let Some(sink) = &sink {
+                                sink.write(
+                                    format!("\n[buildcrab: reading step {name} failed: {error}]\n")
+                                        .as_bytes(),
+                                );
+                            }
+                            break Err(error.to_string());
+                        }
                     }
                 }
             }
@@ -1891,6 +1914,88 @@ fn collect_reader(
     }
 }
 
+impl RootExecutor {
+    /// Whether the step program is absent where the step
+    /// would resolve it: below the root for a chrooted step,
+    /// on the host otherwise, through the step PATH for a
+    /// bare relative program. A relative program carrying
+    /// a slash resolves against the workdir directly,
+    /// never through PATH, and a relative PATH entry
+    /// resolves against the workdir (the step's cwd inside
+    /// the root when chrooted), never the host cwd.
+    /// Absent means every candidate resolves to nothing:
+    /// a candidate that exists in any shape -- a dangling
+    /// symlink included -- or sits below a broken
+    /// ancestor, or cannot be judged, is present and
+    /// spawns, failing as itself.
+    fn program_absent(
+        &self,
+        step: &Step,
+        chroot: bool,
+        env: &BTreeMap<OsString, OsString>,
+        workdir: &std::path::Path,
+    ) -> bool {
+        let program = step.command.program();
+        let candidates: Vec<PathBuf> = if program.starts_with('/') {
+            vec![if chroot {
+                self.root.join(program.trim_start_matches('/'))
+            } else {
+                PathBuf::from(program)
+            }]
+        } else if program.contains('/') {
+            vec![workdir.join(program)]
+        } else {
+            let path = env
+                .get(&OsString::from("PATH"))
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            path.split(':')
+                .map(|entry| {
+                    if entry.is_empty() {
+                        workdir.join(program)
+                    } else if chroot && entry.starts_with('/') {
+                        self.root.join(entry.trim_start_matches('/')).join(program)
+                    } else if entry.starts_with('/') {
+                        PathBuf::from(entry).join(program)
+                    } else {
+                        workdir.join(entry).join(program)
+                    }
+                })
+                .collect()
+        };
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                // Walk up from the candidate: the first
+                // existing ancestor judges. The candidate
+                // itself existing in any shape (symlink
+                // metadata, never following) is present;
+                // a plain directory ancestor with nothing
+                // below it is absent; a symlinked or
+                // non-directory ancestor is a broken root
+                // shape, present-but-broken.
+                let mut judged = candidate.as_path();
+                loop {
+                    match std::fs::symlink_metadata(judged) {
+                        Ok(metadata) if judged == candidate.as_path() => {
+                            let _ = metadata;
+                            return false;
+                        }
+                        Ok(metadata) => {
+                            return metadata.is_dir() && !metadata.file_type().is_symlink();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            match judged.parent() {
+                                Some(parent) if parent != judged => judged = parent,
+                                _ => return true,
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            })
+    }
+}
+
 /// Refuse the executor fields this executor cannot honour,
 /// naming the field and the external owner. The engine runs
 /// inside the per-build container or Pod the caller created:
@@ -2042,12 +2147,14 @@ impl StepExecutor for RootExecutor {
                 || step.nested_userns
                 || step.sys_chroot
                 || step.normalize_tar_xattrs.is_some()
+                || step.output_capture.is_some()
                 || step.devtmpfs)
         {
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: host step {:?} declares a root-bound mechanism \
                  (install phase, login shell, nested user namespace, sys-chroot, \
-                 tar xattr ordering, or devtmpfs), which has no host meaning; refusing",
+                 tar xattr ordering, output capture, or devtmpfs), which has no \
+                 host meaning; refusing",
                 step.id
             )));
         }
@@ -2061,8 +2168,35 @@ impl StepExecutor for RootExecutor {
                 step.id
             )));
         }
+        // A declared output capture prepares against the
+        // prepared root before anything else can fail, and
+        // every failure after preparation publishes the
+        // declared file naming it instead of dropping it.
+        // Declared static content publishes without
+        // running the program at all.
+        let capture = match prepare_output_capture(step, &self.root) {
+            CapturePreparation::None => None,
+            CapturePreparation::Refused(outcome) => return Ok(outcome),
+            CapturePreparation::Ready(capture) => Some(capture),
+        };
+        let fail = |error: ExecutorError| -> ExecutorError {
+            if let Some(capture) = &capture
+                && let Err(publish) = capture.publish_failure(&error.message)
+            {
+                return ExecutorError {
+                    kind: error.kind,
+                    message: format!("{}; {publish}", error.message),
+                };
+            }
+            error
+        };
+        if let Some(capture) = &capture
+            && let Some(outcome) = capture.static_content_outcome()
+        {
+            return Ok(outcome);
+        }
         if step.phase.is_none() {
-            self.perturb_payload_dir_order()?;
+            self.perturb_payload_dir_order().map_err(fail)?;
         }
         // `None` is the root itself, per the core definition
         // every executor shares. A host step never
@@ -2075,12 +2209,12 @@ impl StepExecutor for RootExecutor {
         // host's, leaking host build policy into the build.
         // Refuse rather than run it under the wrong profile.
         if step.login_shell && !chroot {
-            return Err(ExecutorError::unsupported(format!(
+            return Err(fail(ExecutorError::unsupported(format!(
                 "unsupported: step {:?} declares a login shell, which only the \
                  chroot executor can source from the prepared root; refusing \
                  instead of sourcing the host profile",
                 step.id
-            )));
+            ))));
         }
         let workdir = self.root.join(step.effective_workdir().relative());
         // Root-relative argv and environment paths resolve
@@ -2108,24 +2242,34 @@ impl StepExecutor for RootExecutor {
                         .chain(step.env.values())
                         .any(|text| text.has_root_path());
                     if carries_root_path {
-                        return Err(ExecutorError::invocation(format!(
+                        return Err(fail(ExecutorError::invocation(format!(
                             "step {:?}: root directory is not valid UTF-8 and \
-                         cannot be carried in step text",
+                             cannot be carried in step text",
                             step.id
-                        )));
+                        ))));
                     }
                     ""
                 }
             }
         };
         let effective = step.effective_command();
+        // Root glob patterns expand against the prepared
+        // root here, before spawning: typed argv, no shell.
         let args = effective
-            .resolved_args(root_prefix)
-            .map_err(|error| ExecutorError::invocation(format!("step {:?}: {error}", step.id)))?;
+            .resolved_args_expanding(root_prefix, &self.root)
+            .map_err(|error| {
+                fail(ExecutorError::invocation(format!(
+                    "step {:?}: {error}",
+                    step.id
+                )))
+            })?;
         let mut resolved_env = Vec::new();
         for (key, value) in &step.env {
             let resolved = value.resolve_checked(root_prefix).map_err(|error| {
-                ExecutorError::invocation(format!("step {:?}: {error}", step.id))
+                fail(ExecutorError::invocation(format!(
+                    "step {:?}: {error}",
+                    step.id
+                )))
             })?;
             resolved_env.push((key.clone(), resolved));
         }
@@ -2159,9 +2303,9 @@ impl StepExecutor for RootExecutor {
                     // and the build silently runs on platform
                     // macros. Refuse instead of falling back.
                     Err(_) => {
-                        return Err(ExecutorError::unsupported(
+                        return Err(fail(ExecutorError::unsupported(
                             "build user home is outside the prepared root; refusing".into(),
-                        ));
+                        )));
                     }
                 }
             } else {
@@ -2184,6 +2328,20 @@ impl StepExecutor for RootExecutor {
         }
         for (key, value) in resolved_env {
             env.insert(key.into(), value.into());
+        }
+        // A declared missing-program note publishes
+        // instead of spawning when the program is absent
+        // from the root (or, for a host step, from the
+        // host path it names). A program present but not
+        // executable, a dangling symlink, or a directory
+        // is not absent: it spawns and fails as itself,
+        // publishing the failure as the declared log.
+        if let Some(capture) = &capture
+            && capture.missing_program_note().is_some()
+            && self.program_absent(step, chroot, &env, &workdir)
+            && let Some(outcome) = capture.missing_program_outcome()
+        {
+            return Ok(outcome);
         }
         // Exact identity (real and effective) runs directly;
         // anything else goes through the drop helper, which
@@ -2234,7 +2392,7 @@ impl StepExecutor for RootExecutor {
         } else {
             #[cfg(not(target_os = "linux"))]
             {
-                return Err(ExecutorError::unsupported(format!(
+                return Err(fail(ExecutorError::unsupported(format!(
                     "unsupported: step {:?} runs as {}; identity \
                      switching (setgroups/setgid/setuid) is not supported \
                      on this platform, refusing instead of inheriting \
@@ -2244,12 +2402,12 @@ impl StepExecutor for RootExecutor {
                         RunAs::Root => "root",
                         RunAs::BuildUser => "the build user",
                     }
-                )));
+                ))));
             }
             #[cfg(target_os = "linux")]
             {
                 let Some(helper) = &self.helper else {
-                    return Err(ExecutorError::unsupported(format!(
+                    return Err(fail(ExecutorError::unsupported(format!(
                         "unsupported: step {:?} runs as {}; the engine \
                          cannot locate its own binary for the setgroups \
                          identity drop, refusing instead of inheriting \
@@ -2259,13 +2417,13 @@ impl StepExecutor for RootExecutor {
                             RunAs::Root => "root",
                             RunAs::BuildUser => "the build user",
                         }
-                    )));
+                    ))));
                 };
                 let denial = tempfile::NamedTempFile::new().map_err(|error| {
-                    ExecutorError::other(format!(
+                    fail(ExecutorError::other(format!(
                         "cannot create identity-drop report file for step {:?}: {error}",
                         step.id
-                    ))
+                    )))
                 })?;
                 command = Command::new(helper);
                 command
@@ -2344,6 +2502,18 @@ impl StepExecutor for RootExecutor {
             (Some(_), None) => true,
             (None, _) => false,
         };
+        // The capture spill temp opens before spawning,
+        // so reader threads stream the full report to it
+        // from the first chunk.
+        let sink = match &capture {
+            Some(capture) => Some(capture.sink().map_err(|message| {
+                fail(ExecutorError::other(format!(
+                    "step {:?}: {message}",
+                    step.id
+                )))
+            })?),
+            None => None,
+        };
         let mut child = match spawn_retry_busy_until(&mut command, retry_deadline) {
             Ok(child) => child,
             Err(error)
@@ -2354,26 +2524,51 @@ impl StepExecutor for RootExecutor {
                 if let Some(cgroup) = step_cgroup.take() {
                     cgroup.finish();
                 }
-                return Ok(StepOutcome {
+                // Never started, but a declared capture
+                // still publishes its log naming the
+                // timeout.
+                let outcome = StepOutcome {
                     exit_code: None,
                     signal: None,
-                    output: String::new(),
+                    output: if capture.is_some() {
+                        format!("{}: timed out before the program started\n", step.id)
+                    } else {
+                        String::new()
+                    },
                     timed_out: true,
+                };
+                return Ok(match &capture {
+                    Some(capture) => capture.publish_unstarted(outcome),
+                    None => outcome,
                 });
             }
             Err(error) => {
                 if let Some(cgroup) = step_cgroup.take() {
                     cgroup.finish();
                 }
-                return Err(ExecutorError::spawn(format!(
+                let message = format!(
                     "cannot run {:?} in {}: {error}",
                     effective.program(),
                     workdir.display()
-                )));
+                );
+                // A present-but-broken program fails as a
+                // step outcome publishing the failure as
+                // the declared log, matching the container
+                // executor's exec-failure outcome; without
+                // a capture it stays a spawn error.
+                return match &capture {
+                    Some(capture) => Ok(capture.publish_unstarted(StepOutcome {
+                        exit_code: Some(1),
+                        signal: None,
+                        output: format!("{message}\n"),
+                        timed_out: false,
+                    })),
+                    None => Err(ExecutorError::spawn(message)),
+                };
             }
         };
-        let out_reader = spawn_reader(child.stdout.take());
-        let err_reader = spawn_reader(child.stderr.take());
+        let out_reader = spawn_reader(child.stdout.take(), "stdout", sink.clone());
+        let err_reader = spawn_reader(child.stderr.take(), "stderr", sink.clone());
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
@@ -2383,10 +2578,10 @@ impl StepExecutor for RootExecutor {
                         timed_out = true;
                         kill_step(&mut child, step_cgroup.as_ref());
                         break child.wait().map_err(|error| {
-                            ExecutorError::other(format!(
+                            fail(ExecutorError::other(format!(
                                 "cannot wait for step {:?}: {error}",
                                 step.id
-                            ))
+                            )))
                         })?;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -2400,6 +2595,17 @@ impl StepExecutor for RootExecutor {
                     let bound = Instant::now() + READER_JOIN_BOUND;
                     collect_reader(&out_reader, "stdout", bound, &mut output);
                     collect_reader(&err_reader, "stderr", bound, &mut output);
+                    // The spill already carries the full
+                    // output; the published failure names
+                    // the wait error alone, while the
+                    // returned error keeps the bounded
+                    // replay for diagnosis.
+                    if let Some(capture) = &capture {
+                        let _ = capture.publish_failure(&format!(
+                            "cannot wait for step {:?}: {error}",
+                            step.id
+                        ));
+                    }
                     return Err(ExecutorError::other(format!(
                         "cannot wait for step {:?}: {error}{output}",
                         step.id
@@ -2463,10 +2669,35 @@ impl StepExecutor for RootExecutor {
                 .unwrap_or_default();
             if let Some((kind, message)) = report.split_once('\t') {
                 let message = message.trim_end().to_owned();
-                return Err(match kind {
+                if kind != "unsupported"
+                    && let Some(capture) = &capture
+                {
+                    // The helper could not exec the program
+                    // (present-but-broken: missing
+                    // interpreter, bad format): the step
+                    // fails as an outcome publishing the
+                    // captured output and the exec failure
+                    // as the declared log, matching the
+                    // direct spawn failure above.
+                    if let Some(sink) = &sink {
+                        sink.write(format!("{message}\n").as_bytes());
+                    }
+                    let mut outcome_output = output.clone();
+                    if !outcome_output.is_empty() && !outcome_output.ends_with('\n') {
+                        outcome_output.push('\n');
+                    }
+                    outcome_output.push_str(&format!("{message}\n"));
+                    return Ok(capture.publish(StepOutcome {
+                        exit_code: Some(1),
+                        signal: None,
+                        output: outcome_output,
+                        timed_out: false,
+                    }));
+                }
+                return Err(fail(match kind {
                     "unsupported" => ExecutorError::unsupported(message),
                     _ => ExecutorError::spawn(message),
-                });
+                }));
             }
         }
         #[cfg(unix)]
@@ -2481,6 +2712,14 @@ impl StepExecutor for RootExecutor {
             signal,
             output,
             timed_out,
+        };
+        // A declared output capture publishes the captured
+        // output below the root before any tar ordering: a
+        // publication failure fails the step, and the tar
+        // ordering then leaves its archive untouched.
+        let outcome = match &capture {
+            Some(capture) => capture.publish(outcome),
+            None => outcome,
         };
         // A declared tar xattr ordering runs in the
         // executor after the step command succeeds:
@@ -3038,6 +3277,307 @@ mod tests {
             "probe",
             BuildCommand::new(program, args.iter().map(|arg| (*arg).to_owned()).collect()).unwrap(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_notes_absent_program_and_publishes_report() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = || {
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n")
+                .with_missing_program_note(
+                    "rpmcrab not installed in build root; skipping rpmcrab\n",
+                )
+        };
+        // Absent rpmcrab: the note publishes as the log and
+        // the step succeeds, never falling back to rpmlint.
+        let mut exec = executor(dir.path());
+        let absent = Step::build(
+            "rpmlint",
+            BuildCommand::new_typed("/usr/bin/rpmcrab", vec![StepText::literal("--info")]).unwrap(),
+        )
+        .with_output_capture(capture());
+        // The host may carry a real rpmcrab; only judge the
+        // absent shape where it does not.
+        if !std::path::Path::new("/usr/bin/rpmcrab").exists() {
+            let outcome = exec.run_step(&absent, None).unwrap();
+            assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap(),
+                "rpmcrab not installed in build root; skipping rpmcrab\n"
+            );
+        }
+        // Present program: glob argv expands in-root, the
+        // report publishes to the log, and the outcome
+        // carries the framed replay.
+        let other = dir.path().join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("demo-0.9-202612280506.x86_64.rpm"), "rpm").unwrap();
+        let stub = dir.path().join("rpmcrab-stub");
+        std::fs::write(&stub, "#!/bin/sh\necho \"stub rpmcrab: $@\"\nexit 64\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let present = Step::build(
+            "rpmlint",
+            BuildCommand::new_typed(
+                stub.to_str().unwrap(),
+                vec![
+                    StepText::literal("--info"),
+                    StepText::root_glob(PosixPath::new("/OTHER/demo-0.9-*.x86_64.rpm").unwrap())
+                        .unwrap(),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_output_capture(capture());
+        let outcome = exec.run_step(&present, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(64), "{}", outcome.output);
+        assert!(
+            outcome.output.starts_with("\nRPMLINT report:\n"),
+            "{}",
+            outcome.output
+        );
+        let log = std::fs::read_to_string(other.join("rpmlint.log")).unwrap();
+        assert!(log.contains("demo-0.9-202612280506.x86_64.rpm"), "{log}");
+        assert!(!log.contains('*'), "{log}");
+        assert!(!log.contains("RPMLINT report"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_present_but_broken_program_publishes_failure_log() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::PosixPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = || {
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n")
+                .with_missing_program_note(
+                    "rpmcrab not installed in build root; skipping rpmcrab\n",
+                )
+        };
+        // Present but not executable: not absent, so no
+        // noted skip; the spawn failure publishes as the
+        // log and fails the step as an outcome.
+        let broken = dir.path().join("rpmcrab-broken");
+        std::fs::write(&broken, "not a program\n").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut exec = executor(dir.path());
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new(broken.to_str().unwrap(), vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(capture());
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        let log = std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("cannot run"), "{log}");
+        assert!(!log.contains("skipping"), "{log}");
+        // A dangling symlink at the program path is
+        // present-but-broken, never the absent note.
+        let dangling = dir.path().join("rpmcrab-dangling");
+        std::os::unix::fs::symlink(dir.path().join("no-such-target"), &dangling).unwrap();
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new(dangling.to_str().unwrap(), vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(capture());
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        let log = std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap();
+        assert!(!log.contains("skipping"), "{log}");
+        // A directory at the program path likewise.
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new(dir.path().to_str().unwrap(), vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(capture());
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(dir.path().join("OTHER/rpmlint.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_absent_judges_relative_and_path_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let workdir = root.join("work");
+        std::fs::create_dir_all(workdir.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        let exec = executor(&root);
+        let absent = |program: &str, chroot: bool, path: &str| {
+            let step = Step::build("probe", BuildCommand::new(program, vec![]).unwrap());
+            let env = BTreeMap::from([(OsString::from("PATH"), OsString::from(path))]);
+            exec.program_absent(&step, chroot, &env, &workdir)
+        };
+        // A relative program carrying a slash resolves
+        // against the workdir directly, never through PATH.
+        assert!(absent("bin/tool", false, "/nonexistent"));
+        std::fs::write(workdir.join("bin/tool"), "x").unwrap();
+        assert!(!absent("bin/tool", false, "/nonexistent"));
+        // A relative PATH entry resolves against the step
+        // workdir, chrooted or not, never the host cwd.
+        assert!(absent("tool2", true, "bin"));
+        std::fs::write(workdir.join("bin/tool2"), "x").unwrap();
+        assert!(!absent("tool2", true, "bin"));
+        assert!(!absent("tool2", false, "bin"));
+        // An absolute PATH entry under chroot resolves
+        // below the root.
+        assert!(absent("tool", true, "/usr/bin"));
+        std::fs::write(root.join("usr/bin/tool"), "x").unwrap();
+        assert!(!absent("tool", true, "/usr/bin"));
+        // A dangling symlink is present-but-broken.
+        std::os::unix::fs::symlink(root.join("gone"), root.join("usr/bin/dangling")).unwrap();
+        assert!(!absent("/usr/bin/dangling", true, ""));
+        assert!(absent("/usr/bin/absent", true, ""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_publishes_full_report_past_the_replay_bound() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::{MAX_STEP_OUTPUT_BYTES, OutputCapture};
+        use buildcrab_core::runner::PosixPath;
+
+        // The declared log carries the full report even
+        // past the bounded replay: head, middle, and tail
+        // findings all land, while the outcome output
+        // stays bounded with its truncation marker.
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("rpmcrab-spew");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             echo head-finding\n\
+             head -c 2000000 /dev/zero | tr '\\0' x\n\
+             echo\n\
+             echo middle-finding\n\
+             head -c 2000000 /dev/zero | tr '\\0' y >&2\n\
+             echo tail-finding >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut exec = executor(dir.path());
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new(stub.to_str().unwrap(), vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n"),
+        );
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", &outcome.output[..200]);
+        assert!(
+            outcome.output.len() <= 2 * MAX_STEP_OUTPUT_BYTES + 4096,
+            "replay stays bounded: {}",
+            outcome.output.len()
+        );
+        assert!(outcome.output.contains("truncated"), "replay marker");
+        let log = std::fs::read(dir.path().join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.len() > 4_000_000, "full report: {}", log.len());
+        let text = String::from_utf8_lossy(&log);
+        for marker in ["head-finding", "middle-finding", "tail-finding"] {
+            assert!(text.contains(marker), "log carries {marker}");
+        }
+        assert!(!text.contains("truncated"), "no truncation marker in log");
+        // No capture temp lingers beside the log.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("OTHER"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".capture-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_capture_busy_timeout_still_writes_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::PosixPath;
+
+        // A busy spawn ending at the step deadline never
+        // started, but the declared log still lands
+        // naming the timeout instead of vanishing.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-rpmcrab.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ran\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let mut exec = executor(dir.path());
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new(script.to_str().unwrap(), vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n"),
+        );
+        let outcome = exec
+            .run_step(&step, Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(outcome.timed_out, "{outcome:?}");
+        let log = std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("timed out"), "{log}");
+        drop(held);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_capture_helper_exec_failure_publishes_failure_log() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::PosixPath;
+
+        // The drop helper reports a failed exec (missing
+        // interpreter shape) through its report file: with
+        // a declared capture the step fails as an outcome
+        // publishing the failure as the log, never an
+        // executor error dropping the artifact.
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fake-helper.sh");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nprintf 'spawn\\tcannot exec /usr/bin/rpmcrab: no such interpreter\\n' > \"$4\"\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (uid, gid) = (current_id("-u") + 1, current_id("-g") + 1);
+        let mut exec = RootExecutor::new(
+            dir.path().to_owned(),
+            dir.path().join("home/abuild"),
+            uid,
+            gid,
+        )
+        .with_helper_program(helper);
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n"),
+        );
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        let log = std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("no such interpreter"), "{log}");
     }
 
     #[test]

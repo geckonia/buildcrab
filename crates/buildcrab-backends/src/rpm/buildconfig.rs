@@ -666,21 +666,58 @@ impl BuildConfig {
     }
 
     /// The solver/root hints, without the macro environment.
+    /// Provisioning lists name rpmcrab where the stock
+    /// buildconfig names the rpmlint tool packages
+    /// (`rpmlint`, `rpmlint-mini`): buildcrab lints with
+    /// rpmcrab only, so the root it provisions carries the
+    /// linter it runs. Every list that installs the tool
+    /// or names the installed tool translates (support,
+    /// vm-install, preinstall, required,
+    /// required-for-build, substitute replacements,
+    /// prefer, keep, runscripts); solver-policy lists
+    /// judging the stock package (ignore, conflict,
+    /// order, constraints, file-provides) stay stock, as
+    /// translating them would judge rpmcrab where stock
+    /// judged rpmlint. Config packages (`rpmlint-strict`,
+    /// `rpmlint-Factory`) stay: they carry the lint
+    /// configuration both tools read, not the tool. The
+    /// parsed config and its rendering stay stock verbatim;
+    /// only the derived provisioning hints translate.
     pub fn solver_hints(&self) -> SolverHints {
+        fn provisioned(packages: &[String]) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for package in packages {
+                let package = match package.as_str() {
+                    "rpmlint" | "rpmlint-mini" => "rpmcrab",
+                    other => other,
+                };
+                if package != "rpmcrab" || !out.iter().any(|seen| seen == "rpmcrab") {
+                    out.push(package.to_owned());
+                }
+            }
+            out
+        }
         SolverHints {
-            substitutes: self.substitutes.clone(),
-            prefer: self.prefer.clone(),
+            substitutes: self
+                .substitutes
+                .iter()
+                .map(|substitute| Substitute {
+                    package: substitute.package.clone(),
+                    replacements: provisioned(&substitute.replacements),
+                })
+                .collect(),
+            prefer: provisioned(&self.prefer),
             conflicts: self.conflicts.clone(),
-            support: self.support.clone(),
+            support: provisioned(&self.support),
             ignore: self.ignore.clone(),
-            vm_install: self.vm_install.clone(),
-            preinstall: self.preinstall.clone(),
-            runscripts: self.runscripts.clone(),
+            vm_install: provisioned(&self.vm_install),
+            preinstall: provisioned(&self.preinstall),
+            runscripts: provisioned(&self.runscripts),
             expand_flags: self.expand_flags.clone(),
-            keep: self.keep.clone(),
+            keep: provisioned(&self.keep),
             release: self.release.clone(),
             pattern_type: self.pattern_type.clone(),
-            required_for_build: self.required_for_build.clone(),
+            required_for_build: provisioned(&self.required_for_build),
             file_provides: self.file_provides.clone(),
             export_filter: self.export_filter.clone(),
             publish_flags: self.publish_flags.clone(),
@@ -691,7 +728,7 @@ impl BuildConfig {
             build_flags: self.build_flags.clone(),
             optflags: self.optflags.clone(),
             target: self.target.clone(),
-            required: self.required.clone(),
+            required: provisioned(&self.required),
             repo_type: self.repo_type.clone(),
             repo_urls: self.repo_urls.clone(),
             registry_url: self.registry_url.clone(),
@@ -1184,6 +1221,40 @@ Macros:
         assert_eq!(hints.constraints, config.constraints);
         assert_eq!(hints.recipe_type, config.recipe_type);
         assert_eq!(hints.build_flags, config.build_flags);
+        // Provisioning hints install rpmcrab, never the
+        // rpmlint tool packages; config packages stay, and
+        // the parsed config keeps the stock names.
+        let lint = parse_buildconfig(
+            "Support: rpmlint-mini rpmlint-strict\n\
+             VMinstall: rpmlint\n\
+             Preinstall: rpmlint rpmlint-mini\n\
+             Required: rpmcrab rpmlint-mini\n\
+             Requiredforbuild: rpmlint-mini rpmlint-Factory\n\
+             Substitute: lint-tool rpmlint\n\
+             Prefer: rpmlint-mini\n\
+             Keep: rpmlint\n\
+             Runscripts: rpmlint-mini\n\
+             Ignore: rpmlint\n\
+             Conflict: rpmlint:other\n",
+        )
+        .unwrap();
+        let hints = lint.solver_hints();
+        assert_eq!(hints.support, ["rpmcrab", "rpmlint-strict"]);
+        assert_eq!(hints.vm_install, ["rpmcrab"]);
+        assert_eq!(hints.preinstall, ["rpmcrab"]);
+        assert_eq!(hints.required, ["rpmcrab"]);
+        assert_eq!(hints.required_for_build, ["rpmcrab", "rpmlint-Factory"]);
+        // Lists naming the installed tool follow the
+        // translation; solver-policy lists judging the
+        // stock package stay stock.
+        assert_eq!(hints.substitutes[0].replacements, ["rpmcrab"]);
+        assert_eq!(hints.prefer, ["rpmcrab"]);
+        assert_eq!(hints.keep, ["rpmcrab"]);
+        assert_eq!(hints.runscripts, ["rpmcrab"]);
+        assert_eq!(hints.ignore, ["rpmlint"]);
+        assert_eq!(hints.conflicts, [["rpmlint", "other"]]);
+        assert_eq!(lint.support, ["rpmlint-mini", "rpmlint-strict"]);
+        assert_eq!(lint.required_for_build, ["rpmlint-mini", "rpmlint-Factory"]);
         // Directive names are case-insensitive.
         let lower = parse_buildconfig("prefer: x\nVMINSTALL: y\nfileprovides: /bin/x x\n").unwrap();
         assert_eq!(lower.prefer, ["x"]);

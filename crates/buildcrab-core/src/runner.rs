@@ -24,7 +24,8 @@ use std::sync::Arc;
 use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::install::{
-    BoundedStepOutput, ExecutorError, Step, StepExecutor, StepOutcome, normalize_step_tar_xattrs,
+    BoundedStepOutput, CapturePreparation, CaptureSink, ExecutorError, Step, StepExecutor,
+    StepOutcome, normalize_step_tar_xattrs, prepare_output_capture,
 };
 use crate::metrics::{Metrics, stage_metric};
 
@@ -141,6 +142,11 @@ pub struct StepText {
 enum StepTextSegment {
     Literal(String),
     RootPath(PosixPath),
+    /// A root-relative path pattern whose final component
+    /// carries glob characters; the executor expands it
+    /// against the prepared root before spawning (see
+    /// [`StepText::root_glob`]).
+    RootGlob(PosixPath),
 }
 
 impl StepText {
@@ -157,6 +163,139 @@ impl StepText {
         Self {
             segments: vec![StepTextSegment::RootPath(path)],
         }
+    }
+
+    /// A root-relative path pattern the executor expands
+    /// against the prepared root before spawning: the final
+    /// component carries glob characters (`*`, `?`, `[...]`)
+    /// and every earlier component is a plain directory
+    /// name. Expansion is typed argv, never a shell: matches
+    /// sort bytewise and each becomes one argument rendered
+    /// against the executor prefix, and an unmatched pattern
+    /// stays one literal argument so the program itself
+    /// fails naming it. A pattern with glob characters in a
+    /// directory component, or none in the final component,
+    /// refuses here instead of expanding differently than
+    /// declared.
+    pub fn root_glob(pattern: PosixPath) -> Result<Self, RunnerError> {
+        let (parent, leaf) = pattern
+            .as_str()
+            .rsplit_once('/')
+            .expect("a PosixPath is absolute");
+        let glob = |text: &str| text.contains(['*', '?', '[']);
+        if parent.split('/').any(glob) || !glob(leaf) {
+            return Err(RunnerError::InvalidPosixPath {
+                path: pattern.to_string(),
+                reason: "glob characters belong in the final component only".to_owned(),
+            });
+        }
+        Ok(Self {
+            segments: vec![StepTextSegment::RootGlob(pattern)],
+        })
+    }
+
+    /// Whether this value is a root glob pattern.
+    pub fn is_root_glob(&self) -> bool {
+        matches!(self.segments.as_slice(), [StepTextSegment::RootGlob(_)])
+    }
+
+    /// Expand this value to argv entries against
+    /// `root_prefix`, resolving a root glob against the
+    /// prepared root at `host_root` as the executor sees it
+    /// on the host. Every other value expands to exactly its
+    /// [`StepText::resolve_checked`] rendering. A glob whose
+    /// directory is absent or matches nothing stays literal;
+    /// a symlinked or non-directory component below the root
+    /// refuses, so expansion never lists a tree outside the
+    /// root the step will see.
+    pub fn expand(&self, root_prefix: &str, host_root: &Path) -> Result<Vec<String>, RunnerError> {
+        let [StepTextSegment::RootGlob(pattern)] = self.segments.as_slice() else {
+            return Ok(vec![self.resolve_checked(root_prefix)?]);
+        };
+        // The prefix check every root path gets; the pattern
+        // itself carries glob characters deliberately.
+        self.resolve_checked(root_prefix)?;
+        let (parent, leaf) = pattern
+            .as_str()
+            .rsplit_once('/')
+            .expect("a PosixPath is absolute");
+        let mut directory = host_root.to_owned();
+        for component in parent.split('/').filter(|part| !part.is_empty()) {
+            directory.push(component);
+            match std::fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} crosses symlinked component {component:?}; \
+                         refusing to expand outside the prepared root"
+                    )));
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} crosses non-directory component \
+                         {component:?}; refusing"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(vec![self.resolve(root_prefix)]);
+                }
+                Err(error) => {
+                    return Err(RunnerError::Unsupported(format!(
+                        "root glob {pattern} directory cannot be judged: {error}"
+                    )));
+                }
+            }
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(vec![self.resolve(root_prefix)]);
+            }
+            Err(error) => {
+                return Err(RunnerError::Unsupported(format!(
+                    "root glob {pattern} directory cannot be listed: {error}"
+                )));
+            }
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                RunnerError::Unsupported(format!(
+                    "root glob {pattern} directory cannot be listed: {error}"
+                ))
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                // A non-UTF-8 name the pattern cannot match
+                // is passed by, as shell expansion passes
+                // it; only a matching name refuses, since
+                // typed argv cannot carry it. The match
+                // judges bytes where the platform spells
+                // them.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if !glob_match_bytes(leaf, file_name.as_bytes()) {
+                        continue;
+                    }
+                }
+                return Err(RunnerError::Unsupported(format!(
+                    "root glob {pattern} matches a non-UTF-8 name; refusing"
+                )));
+            };
+            if glob_match(leaf, name) {
+                names.push(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return Ok(vec![self.resolve(root_prefix)]);
+        }
+        names.sort();
+        let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
+        Ok(names
+            .into_iter()
+            .map(|name| format!("{prefix}{parent}/{name}"))
+            .collect())
     }
 
     /// Literal text followed by a root-relative path, for values
@@ -183,7 +322,7 @@ impl StepText {
         for segment in &self.segments {
             match segment {
                 StepTextSegment::Literal(text) => rendered.push_str(text),
-                StepTextSegment::RootPath(path) => {
+                StepTextSegment::RootPath(path) | StepTextSegment::RootGlob(path) => {
                     if path.as_str() == "/" {
                         rendered.push_str(if prefix.is_empty() { "/" } else { prefix });
                     } else {
@@ -210,7 +349,7 @@ impl StepText {
     pub fn resolve_checked(&self, root_prefix: &str) -> Result<String, RunnerError> {
         let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
         for segment in &self.segments {
-            if let StepTextSegment::RootPath(path) = segment {
+            if let StepTextSegment::RootPath(path) | StepTextSegment::RootGlob(path) = segment {
                 if !root_prefix.starts_with('/') {
                     return Err(RunnerError::NonAbsoluteRootPrefix(root_prefix.to_owned()));
                 }
@@ -219,7 +358,15 @@ impl StepText {
                 } else {
                     format!("{prefix}{path}")
                 };
-                if !expansion_safe_path(&resolved) {
+                // A glob pattern carries glob characters
+                // deliberately; only the substituted prefix
+                // must be expansion-safe there.
+                let judged = if matches!(segment, StepTextSegment::RootGlob(_)) {
+                    prefix
+                } else {
+                    &resolved
+                };
+                if !expansion_safe_path(judged) {
                     return Err(RunnerError::ExpansionUnsafeRootPath(resolved));
                 }
             }
@@ -230,9 +377,12 @@ impl StepText {
     /// Whether this value carries a root-relative path the
     /// executor must resolve.
     pub fn has_root_path(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|segment| matches!(segment, StepTextSegment::RootPath(_)))
+        self.segments.iter().any(|segment| {
+            matches!(
+                segment,
+                StepTextSegment::RootPath(_) | StepTextSegment::RootGlob(_)
+            )
+        })
     }
 
     /// The literal text, when this value carries no
@@ -278,6 +428,104 @@ impl std::fmt::Display for StepText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.resolve(""))
     }
+}
+
+/// Shell-pattern match for one path component: `*` and `?`
+/// never match a leading dot the pattern does not spell,
+/// `[...]` is a character class with ranges and `!`
+/// negation, and a backslash quotes the next character. An
+/// unterminated class matches literally, as the shell
+/// leaves it.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let pattern: Vec<u32> = pattern.chars().map(u32::from).collect();
+    let name: Vec<u32> = name.chars().map(u32::from).collect();
+    glob_match_units(&pattern, &name)
+}
+
+#[cfg(any(unix, test))]
+/// Byte-wise [`glob_match`] for a non-UTF-8 file name:
+/// the pattern's characters judge the name's bytes, so
+/// an ASCII pattern matches exactly the names shell
+/// expansion would, and a non-ASCII pattern character
+/// matches no single byte.
+fn glob_match_bytes(pattern: &str, name: &[u8]) -> bool {
+    if name.first() == Some(&b'.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let pattern: Vec<u32> = pattern.chars().map(u32::from).collect();
+    let name: Vec<u32> = name.iter().map(|byte| u32::from(*byte)).collect();
+    glob_match_units(&pattern, &name)
+}
+
+fn glob_match_units(pattern: &[u32], name: &[u32]) -> bool {
+    // Dynamic programming over (pattern, name) suffixes;
+    // both are one file name, so the table stays tiny.
+    let mut table = vec![vec![false; name.len() + 1]; pattern.len() + 1];
+    table[pattern.len()][name.len()] = true;
+    for pi in (0..pattern.len()).rev() {
+        for ni in (0..=name.len()).rev() {
+            table[pi][ni] = match pattern[pi] {
+                unit if unit == u32::from('*') => {
+                    table[pi + 1][ni] || (ni < name.len() && table[pi][ni + 1])
+                }
+                unit if unit == u32::from('?') => ni < name.len() && table[pi + 1][ni + 1],
+                unit if unit == u32::from('\\') && pi + 1 < pattern.len() => {
+                    ni < name.len() && pattern[pi + 1] == name[ni] && table[pi + 2][ni + 1]
+                }
+                unit if unit == u32::from('[') => match glob_class(&pattern[pi..]) {
+                    Some((matched, consumed)) => {
+                        ni < name.len() && matched(name[ni]) && table[pi + consumed][ni + 1]
+                    }
+                    None => ni < name.len() && name[ni] == u32::from('[') && table[pi + 1][ni + 1],
+                },
+                literal => ni < name.len() && literal == name[ni] && table[pi + 1][ni + 1],
+            };
+        }
+    }
+    table[0][0]
+}
+
+/// Parse a `[...]` class at the head of `pattern`: the
+/// matcher and the pattern characters consumed, or `None`
+/// for an unterminated class.
+fn glob_class(pattern: &[u32]) -> Option<(impl Fn(u32) -> bool, usize)> {
+    let mut index = 1;
+    let negated = pattern.get(index) == Some(&u32::from('!'));
+    if negated {
+        index += 1;
+    }
+    // A `]` first is a literal member, not the close.
+    let start = index;
+    if pattern.get(index) == Some(&u32::from(']')) {
+        index += 1;
+    }
+    while index < pattern.len() && pattern[index] != u32::from(']') {
+        index += 1;
+    }
+    if index >= pattern.len() || index == start {
+        return None;
+    }
+    let members: Vec<u32> = pattern[start..index].to_vec();
+    Some((
+        move |candidate: u32| {
+            let mut inside = false;
+            let mut member = 0;
+            while member < members.len() {
+                if member + 2 < members.len() && members[member + 1] == u32::from('-') {
+                    inside |= members[member] <= candidate && candidate <= members[member + 2];
+                    member += 3;
+                } else {
+                    inside |= members[member] == candidate;
+                    member += 1;
+                }
+            }
+            inside != negated
+        },
+        index + 1,
+    ))
 }
 
 /// The unprivileged user builds run as inside the root.
@@ -2874,7 +3122,12 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     args.push(spec.command.program().to_owned());
     // Root-relative argv paths resolve against the mount point:
     // the root as the container sees it, not the host root.
-    args.extend(spec.command.resolved_args(spec.root.mount_point.as_str())?);
+    // Root glob patterns expand against the host root, the
+    // same tree the mount point names inside the container.
+    args.extend(
+        spec.command
+            .resolved_args_expanding(spec.root.mount_point.as_str(), &spec.root.host_root)?,
+    );
 
     Ok(Invocation {
         program: spec.engine.program().to_owned(),
@@ -2895,12 +3148,18 @@ pub struct ProcessOutcome {
     /// The timeout expired, killing the process or
     /// ending a busy-spawn retry before it started.
     pub timed_out: bool,
+    /// The process actually started. A busy-spawn retry
+    /// ending at the deadline reports `timed_out` with
+    /// `started` false, so a capture step publishes its
+    /// unstarted report instead of dropping it.
+    pub started: bool,
 }
 
 impl ProcessOutcome {
     pub fn exited(exit_code: i32) -> Self {
         Self {
             exit_code: Some(exit_code),
+            started: true,
             ..Self::default()
         }
     }
@@ -2932,6 +3191,27 @@ pub trait ProcessExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
     ) -> Result<ProcessOutcome, ProcessError>;
+
+    /// Execute, additionally spilling the full combined
+    /// output stream to `sink` as it drains: a capture
+    /// step's declared file carries the spill, never the
+    /// bounded outcome replay. The default writes the
+    /// outcome output to the sink, which is exact only
+    /// for an executor whose outcome output is already
+    /// whole; an executor bounding its retained output
+    /// (the system executor) overrides this to stream.
+    fn execute_with_sink(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+        sink: Option<Arc<CaptureSink>>,
+    ) -> Result<ProcessOutcome, ProcessError> {
+        let outcome = self.execute(invocation, timeout)?;
+        if let Some(sink) = sink {
+            sink.write(outcome.output.as_bytes());
+        }
+        Ok(outcome)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3699,6 +3979,7 @@ enum OutputChunk {
 fn collect_chunks(
     receiver: &std::sync::mpsc::Receiver<OutputChunk>,
     output: &mut BoundedStepOutput,
+    sink: Option<&CaptureSink>,
     readers_done: &mut usize,
     readers: usize,
     wait: std::time::Duration,
@@ -3717,8 +3998,16 @@ fn collect_chunks(
             return false;
         }
         match receiver.recv_timeout(deadline - now) {
-            Ok(OutputChunk::Data(chunk)) => output.push(&chunk),
+            Ok(OutputChunk::Data(chunk)) => {
+                if let Some(sink) = sink {
+                    sink.write(&chunk);
+                }
+                output.push(&chunk);
+            }
             Ok(OutputChunk::ReadError(message)) => {
+                if let Some(sink) = sink {
+                    sink.write(message.as_bytes());
+                }
                 output.push(message.as_bytes());
                 *readers_done += 1;
             }
@@ -3734,7 +4023,16 @@ impl ProcessExecutor for SystemExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
     ) -> Result<ProcessOutcome, ProcessError> {
-        self.execute_within(invocation, timeout, ExecutorBounds::default())
+        self.execute_within(invocation, timeout, ExecutorBounds::default(), None)
+    }
+
+    fn execute_with_sink(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+        sink: Option<Arc<CaptureSink>>,
+    ) -> Result<ProcessOutcome, ProcessError> {
+        self.execute_within(invocation, timeout, ExecutorBounds::default(), sink)
     }
 }
 
@@ -3748,6 +4046,7 @@ impl SystemExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
         bounds: ExecutorBounds,
+        sink: Option<Arc<CaptureSink>>,
     ) -> Result<ProcessOutcome, ProcessError> {
         use std::io::Read;
         use std::process::Stdio;
@@ -3812,6 +4111,7 @@ impl SystemExecutor {
                     signal: None,
                     output: String::new(),
                     timed_out: true,
+                    started: false,
                 });
             }
             Err(error) => return Err(process_error(error)),
@@ -3893,6 +4193,7 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
+                sink.as_deref(),
                 &mut readers_done,
                 readers,
                 collect_wait,
@@ -3916,6 +4217,7 @@ impl SystemExecutor {
                                 collect_chunks(
                                     &receiver,
                                     &mut output,
+                                    sink.as_deref(),
                                     &mut readers_done,
                                     readers,
                                     bounds.drain_grace,
@@ -3938,6 +4240,7 @@ impl SystemExecutor {
                     collect_chunks(
                         &receiver,
                         &mut output,
+                        sink.as_deref(),
                         &mut readers_done,
                         readers,
                         bounds.drain_grace,
@@ -3953,6 +4256,7 @@ impl SystemExecutor {
         if !collect_chunks(
             &receiver,
             &mut output,
+            sink.as_deref(),
             &mut readers_done,
             readers,
             bounds.drain_grace,
@@ -3964,6 +4268,7 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
+                sink.as_deref(),
                 &mut readers_done,
                 readers,
                 bounds.drain_grace,
@@ -3981,6 +4286,7 @@ impl SystemExecutor {
             signal,
             output: String::from_utf8_lossy(&output.finish()).into_owned(),
             timed_out,
+            started: true,
         })
     }
 }
@@ -4272,6 +4578,35 @@ impl StepExecutor for ContainerExecutor {
                 step.id
             )));
         }
+        // A declared output capture prepares against the
+        // host root before anything else can fail: the
+        // report publishes host-side below the same tree
+        // the mount point names inside the container, and
+        // every failure after preparation publishes the
+        // declared file naming it instead of dropping it.
+        let capture = match prepare_output_capture(step, &self.root.host_root) {
+            CapturePreparation::None => None,
+            CapturePreparation::Refused(outcome) => return Ok(outcome),
+            CapturePreparation::Ready(capture) => Some(capture),
+        };
+        let fail = |error: ExecutorError| -> ExecutorError {
+            if let Some(capture) = &capture
+                && let Err(publish) = capture.publish_failure(&error.message)
+            {
+                return ExecutorError {
+                    kind: error.kind,
+                    message: format!("{}; {publish}", error.message),
+                };
+            }
+            error
+        };
+        // Declared static content publishes without
+        // running the program at all.
+        if let Some(capture) = &capture
+            && let Some(outcome) = capture.static_content_outcome()
+        {
+            return Ok(outcome);
+        }
         let mut env = self.base_env.clone();
         // Root-relative step paths resolve against the mount
         // point, never the host root the plan was made with. A
@@ -4282,7 +4617,10 @@ impl StepExecutor for ContainerExecutor {
             let resolved = value
                 .resolve_checked(self.root.mount_point.as_str())
                 .map_err(|error| {
-                    ExecutorError::invocation(format!("step {:?}: {error}", step.id))
+                    fail(ExecutorError::invocation(format!(
+                        "step {:?}: {error}",
+                        step.id
+                    )))
                 })?;
             env.insert(key.clone(), resolved);
         }
@@ -4292,7 +4630,7 @@ impl StepExecutor for ContainerExecutor {
             self.root.clone(),
             step.effective_command(),
         )
-        .map_err(|error| ExecutorError::invocation(error.to_string()))?
+        .map_err(|error| fail(ExecutorError::invocation(error.to_string())))?
         .with_run_as(step.run_as)
         .with_env(env)
         // The step's effective workdir always: `None` is the
@@ -4305,20 +4643,129 @@ impl StepExecutor for ContainerExecutor {
         .with_read_only_rootfs(self.read_only_rootfs)
         .with_allow_image_volumes(self.allow_image_volumes)
         .with_extra_binds(self.extra_binds.clone());
-        refuse_shadowed_tar_xattr_archive(&spec, step)?;
+        refuse_shadowed_tar_xattr_archive(&spec, step).map_err(fail)?;
         check_canonical_bind_sources(&spec)
-            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            .map_err(|error| fail(ExecutorError::invocation(error.to_string())))?;
+        // The probe and the step share the step deadline:
+        // probing never doubles it.
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        let remaining = || {
+            deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        };
+        if let Some(capture) = &capture
+            && capture.missing_program_note().is_some()
+        {
+            // Prove absence inside the image before noting
+            // the skip: typed `test` probes in the same
+            // container shape, never a shell. Existence and
+            // symlink presence judge separately, so a
+            // present but non-executable program and a
+            // dangling symlink are present-but-broken and
+            // run (failing as themselves), never the noted
+            // skip. A relative program cannot be probed
+            // this way and refuses instead of guessing
+            // from an exit code.
+            let program = step.command.program();
+            if !program.starts_with('/') {
+                return Err(fail(ExecutorError::unsupported(format!(
+                    "unsupported: step {:?} declares a missing-program note for \
+                     relative program {program:?}, which the container executor \
+                     cannot prove absent; refusing",
+                    step.id
+                ))));
+            }
+            let mut present = false;
+            for flag in ["-e", "-L"] {
+                let mut probe_spec = spec.clone();
+                probe_spec.command =
+                    BuildCommand::new("/usr/bin/test", vec![flag.to_owned(), program.to_owned()])
+                        .map_err(|error| fail(ExecutorError::invocation(error.to_string())))?;
+                let probe_invocation = build_invocation(&probe_spec)
+                    .map_err(|error| fail(ExecutorError::invocation(error.to_string())))?;
+                let probe = self
+                    .executor
+                    .execute(&probe_invocation, remaining())
+                    .map_err(|error| fail(ExecutorError::spawn(error.to_string())))?;
+                match probe.exit_code {
+                    Some(0) if !probe.timed_out => {
+                        present = true;
+                        break;
+                    }
+                    Some(1) if !probe.timed_out => {}
+                    // The probe tool itself cannot run in
+                    // this image (absent or broken): run
+                    // the step and let it succeed or fail
+                    // as itself instead of failing it on
+                    // the probe. Absence then reports as
+                    // the engine's exec failure, never a
+                    // false noted skip.
+                    Some(126 | 127) if !probe.timed_out => {
+                        present = true;
+                        break;
+                    }
+                    _ => {
+                        return Err(fail(ExecutorError::other(format!(
+                            "step {:?}: cannot prove program {program:?} present or \
+                             absent in the container image: probe exited {:?} \
+                             (signal {:?}, timed out {}): {}",
+                            step.id,
+                            probe.exit_code,
+                            probe.signal,
+                            probe.timed_out,
+                            probe.output.trim()
+                        ))));
+                    }
+                }
+            }
+            if !present && let Some(outcome) = capture.missing_program_outcome() {
+                return Ok(outcome);
+            }
+        }
         let invocation = build_invocation(&spec)
-            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            .map_err(|error| fail(ExecutorError::invocation(error.to_string())))?;
+        // A deadline the probe consumed leaves no time to
+        // start: report the timeout, publishing the
+        // declared file naming it.
+        if remaining().is_some_and(|remaining| remaining.is_zero()) {
+            let outcome = StepOutcome {
+                exit_code: None,
+                signal: None,
+                output: format!("{}: timed out before the program started\n", step.id),
+                timed_out: true,
+            };
+            return Ok(match &capture {
+                Some(capture) => capture.publish_unstarted(outcome),
+                None => outcome,
+            });
+        }
+        let sink = match &capture {
+            Some(capture) => Some(capture.sink().map_err(|message| {
+                fail(ExecutorError::other(format!(
+                    "step {:?}: {message}",
+                    step.id
+                )))
+            })?),
+            None => None,
+        };
         let outcome = self
             .executor
-            .execute(&invocation, timeout)
-            .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+            .execute_with_sink(&invocation, remaining(), sink)
+            .map_err(|error| fail(ExecutorError::spawn(error.to_string())))?;
+        let unstarted = outcome.timed_out && !outcome.started;
         let outcome = StepOutcome {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
-            output: outcome.output,
+            output: if unstarted && outcome.output.is_empty() {
+                format!("{}: timed out before the program started\n", step.id)
+            } else {
+                outcome.output
+            },
             timed_out: outcome.timed_out,
+        };
+        let outcome = match &capture {
+            Some(capture) if unstarted => capture.publish_unstarted(outcome),
+            Some(capture) => capture.publish(outcome),
+            None => outcome,
         };
         // A declared tar xattr ordering runs here, on
         // the host side of the bind mount: the archive
@@ -4392,6 +4839,115 @@ mod tests {
         assert_eq!(StepText::literal("-j8").resolve("/buildroot"), "-j8");
         assert_eq!(StepText::literal("-j8").as_literal(), Some("-j8"));
         assert_eq!(other.as_literal(), None);
+    }
+
+    #[test]
+    fn root_glob_expands_in_root_and_stays_literal_unmatched() {
+        let root = TempRoot::new("glob");
+        let other = root.0.join("OTHER dir");
+        std::fs::create_dir_all(&other).unwrap();
+        for name in [
+            "demo-32bit-0.9-202612280506.x86_64.rpm",
+            "demo-32bit-0.9-202612280505.x86_64.rpm",
+            "demo-32bit-0.9-202612280506.src.rpm",
+            ".demo-32bit-0.9-hidden.x86_64.rpm",
+        ] {
+            std::fs::write(other.join(name), "rpm").unwrap();
+        }
+        // A dated-release pattern expands sorted, a space in
+        // the directory does not split it, and the hidden
+        // file stays unmatched as the shell leaves it.
+        let pattern =
+            StepText::root_glob(PosixPath::new("/OTHER dir/demo-32bit-0.9-*.x86_64.rpm").unwrap())
+                .unwrap();
+        assert!(pattern.is_root_glob());
+        assert_eq!(
+            pattern.expand("/buildroot", &root.0).unwrap(),
+            [
+                "/buildroot/OTHER dir/demo-32bit-0.9-202612280505.x86_64.rpm",
+                "/buildroot/OTHER dir/demo-32bit-0.9-202612280506.x86_64.rpm",
+            ]
+        );
+        // Chroot rendering names the pattern in-root.
+        assert_eq!(
+            pattern.expand("/", &root.0).unwrap()[0],
+            "/OTHER dir/demo-32bit-0.9-202612280505.x86_64.rpm"
+        );
+        // An unmatched pattern, and one whose directory is
+        // absent, stays literal for the program to fail
+        // naming.
+        for text in ["/OTHER dir/demo-*.aarch64.rpm", "/absent/demo-*.rpm"] {
+            let pattern = StepText::root_glob(PosixPath::new(text).unwrap()).unwrap();
+            assert_eq!(
+                pattern.expand("/buildroot", &root.0).unwrap(),
+                [format!("/buildroot{text}")]
+            );
+        }
+        // Glob characters belong in the final component.
+        assert!(StepText::root_glob(PosixPath::new("/OTHER*/demo.rpm").unwrap()).is_err());
+        assert!(StepText::root_glob(PosixPath::new("/OTHER/demo.rpm").unwrap()).is_err());
+    }
+
+    // APFS refuses non-UTF-8 names outright, so the
+    // filesystem shape is Linux-only; the byte matcher
+    // itself is pinned in glob_match_judges_classes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_glob_skips_non_utf8_names_the_pattern_cannot_match() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = TempRoot::new("glob-nonutf8");
+        let other = root.0.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("demo-1.x86_64.rpm"), "rpm").unwrap();
+        // A non-UTF-8 sibling the pattern cannot match is
+        // passed by, as shell expansion passes it; only a
+        // matching non-UTF-8 name refuses, since typed
+        // argv cannot carry it.
+        let stray = std::ffi::OsStr::from_bytes(b"stray-\xff.txt");
+        std::fs::write(other.join(stray), "x").unwrap();
+        let pattern =
+            StepText::root_glob(PosixPath::new("/OTHER/demo-*.x86_64.rpm").unwrap()).unwrap();
+        assert_eq!(
+            pattern.expand("/buildroot", &root.0).unwrap(),
+            ["/buildroot/OTHER/demo-1.x86_64.rpm"]
+        );
+        let matching = std::ffi::OsStr::from_bytes(b"demo-\xff.x86_64.rpm");
+        std::fs::write(other.join(matching), "rpm").unwrap();
+        let error = pattern.expand("/buildroot", &root.0).unwrap_err();
+        assert!(error.to_string().contains("non-UTF-8"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_glob_refuses_symlinked_parent_component() {
+        let root = TempRoot::new("glob-link");
+        let outside = TempRoot::new("glob-outside");
+        std::fs::write(outside.0.join("demo-1.x86_64.rpm"), "rpm").unwrap();
+        std::os::unix::fs::symlink(&outside.0, root.0.join("OTHER")).unwrap();
+        let pattern = StepText::root_glob(PosixPath::new("/OTHER/demo-*.rpm").unwrap()).unwrap();
+        let error = pattern.expand("/buildroot", &root.0).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn glob_match_judges_classes_and_leading_dot() {
+        assert!(glob_match("demo-*.rpm", "demo-1.rpm"));
+        assert!(!glob_match("demo-*.rpm", ".demo-1.rpm"));
+        assert!(glob_match(".demo-*.rpm", ".demo-1.rpm"));
+        assert!(glob_match("demo-[0-9].rpm", "demo-7.rpm"));
+        assert!(!glob_match("demo-[!0-9].rpm", "demo-7.rpm"));
+        assert!(glob_match("demo-?.rpm", "demo-a.rpm"));
+        assert!(!glob_match("demo-?.rpm", "demo-ab.rpm"));
+        assert!(glob_match("demo-[.rpm", "demo-[.rpm"));
+        // Byte judging for non-UTF-8 names: ASCII pattern
+        // units match bytes, ? takes one byte, a leading
+        // dot still hides, and a non-ASCII pattern
+        // character matches no single byte.
+        assert!(glob_match_bytes("demo-*.rpm", b"demo-\xff.rpm"));
+        assert!(!glob_match_bytes("demo-*.rpm", b"stray-\xff.txt"));
+        assert!(glob_match_bytes("demo-?.rpm", b"demo-\xff.rpm"));
+        assert!(!glob_match_bytes("*.rpm", b".demo-\xff.rpm"));
+        assert!(!glob_match_bytes("demo-\u{e9}.rpm", b"demo-\xc3\xa9.rpm"));
     }
 
     #[test]
@@ -7063,6 +7619,228 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn container_capture_probe_judges_existence_not_executability() {
+        use crate::install::OutputCapture;
+        // The probe answers existence (-e) and symlink
+        // presence (-L) separately: a present but
+        // non-executable or dangling program runs and
+        // fails as itself, only a truly absent program
+        // notes the skip, and an image without the probe
+        // tool still runs the step instead of failing it.
+        struct Probe {
+            exists: i32,
+            symlink: i32,
+            probe_exit: Option<i32>,
+            runs: std::sync::Arc<AtomicUsize>,
+            timeouts: std::sync::Arc<std::sync::Mutex<Vec<Option<std::time::Duration>>>>,
+            probe_sleep: std::time::Duration,
+        }
+        impl ProcessExecutor for Probe {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.timeouts.lock().unwrap().push(timeout);
+                if invocation.args.iter().any(|arg| arg == "/usr/bin/test") {
+                    std::thread::sleep(self.probe_sleep);
+                    if let Some(code) = self.probe_exit {
+                        return Ok(ProcessOutcome {
+                            exit_code: Some(code),
+                            output: "exec /usr/bin/test: no such file\n".into(),
+                            ..ProcessOutcome::default()
+                        });
+                    }
+                    let code = if invocation.args.iter().any(|arg| arg == "-L") {
+                        self.symlink
+                    } else if invocation.args.iter().any(|arg| arg == "-e") {
+                        self.exists
+                    } else {
+                        // The old executability probe: a
+                        // present non-executable or dangling
+                        // program answers absent here.
+                        1
+                    };
+                    return Ok(ProcessOutcome::exited(code));
+                }
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ProcessOutcome {
+                    exit_code: Some(126),
+                    output: "permission denied\n".into(),
+                    ..ProcessOutcome::default()
+                })
+            }
+        }
+        let run = |exists: i32, symlink: i32, probe_exit: Option<i32>| {
+            let temp = TempRoot::new("capture-probe");
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            let runs = std::sync::Arc::new(AtomicUsize::new(0));
+            let timeouts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut executor = ContainerExecutor::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root,
+                Box::new(Probe {
+                    exists,
+                    symlink,
+                    probe_exit,
+                    runs: runs.clone(),
+                    timeouts: timeouts.clone(),
+                    probe_sleep: std::time::Duration::ZERO,
+                }),
+            )
+            .unwrap();
+            let step = Step::build(
+                "rpmlint",
+                BuildCommand::new("/usr/bin/rpmcrab", vec!["--info".to_owned()]).unwrap(),
+            )
+            .with_output_capture(
+                OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                    .with_frame("\nRPMLINT report:\n===============\n", "\n")
+                    .with_missing_program_note(
+                        "rpmcrab not installed in build root; skipping rpmcrab\n",
+                    ),
+            );
+            let outcome = executor.run_step(&step, None).unwrap();
+            let log = std::fs::read_to_string(temp.0.join("OTHER/rpmlint.log")).unwrap();
+            (outcome, log, runs.load(Ordering::SeqCst))
+        };
+        // Present but not executable: runs, fails as
+        // itself, log carries its output.
+        let (outcome, log, runs) = run(0, 1, None);
+        assert_eq!(outcome.exit_code, Some(126), "{}", outcome.output);
+        assert_eq!(runs, 1);
+        assert!(log.contains("permission denied"), "{log}");
+        // Dangling symlink: present-but-broken, runs.
+        let (outcome, _log, runs) = run(1, 0, None);
+        assert_eq!(outcome.exit_code, Some(126), "{}", outcome.output);
+        assert_eq!(runs, 1);
+        // Truly absent: noted skip, step never runs.
+        let (outcome, log, runs) = run(1, 1, None);
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(runs, 0);
+        assert!(log.contains("skipping rpmcrab"), "{log}");
+        // No probe tool in the image: the step still
+        // runs instead of failing on the probe.
+        let (outcome, _log, runs) = run(0, 1, Some(127));
+        assert_eq!(outcome.exit_code, Some(126), "{}", outcome.output);
+        assert_eq!(runs, 1);
+        // Probe and step share the step deadline: a slow
+        // probe leaves the step only the remainder, never
+        // a fresh full timeout.
+        let temp = TempRoot::new("capture-probe-deadline");
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let timeouts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root,
+            Box::new(Probe {
+                exists: 0,
+                symlink: 1,
+                probe_exit: None,
+                runs: runs.clone(),
+                timeouts: timeouts.clone(),
+                probe_sleep: std::time::Duration::from_millis(200),
+            }),
+        )
+        .unwrap();
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_missing_program_note(
+                    "rpmcrab not installed in build root; skipping rpmcrab\n",
+                ),
+        );
+        let outcome = executor
+            .run_step(&step, Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(126), "{}", outcome.output);
+        let timeouts = timeouts.lock().unwrap();
+        assert_eq!(timeouts.len(), 2, "{timeouts:?}");
+        assert!(
+            timeouts[0].is_some_and(|timeout| timeout <= std::time::Duration::from_secs(1)),
+            "{timeouts:?}"
+        );
+        assert!(
+            timeouts[1].is_some_and(|timeout| timeout < std::time::Duration::from_millis(900)),
+            "step gets the remainder, not a fresh deadline: {timeouts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_spills_full_output_to_the_capture_sink() {
+        use crate::install::{CapturePreparation, MAX_STEP_OUTPUT_BYTES, OutputCapture};
+        // The container path streams every chunk to the
+        // capture spill while the outcome replay stays
+        // bounded: the published log carries head, middle,
+        // and tail past the replay bound.
+        let temp = TempRoot::new("capture-spill");
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", vec!["--info".to_owned()]).unwrap(),
+        )
+        .with_output_capture(OutputCapture::new(
+            PosixPath::new("/OTHER/rpmlint.log").unwrap(),
+        ));
+        let capture = match prepare_output_capture(&step, &temp.0) {
+            CapturePreparation::Ready(capture) => capture,
+            _ => panic!("capture prepares"),
+        };
+        let sink = capture.sink().unwrap();
+        let invocation = Invocation {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo head-finding; head -c 2000000 /dev/zero | tr '\\0' x; \
+                 echo; echo middle-finding; \
+                 head -c 2000000 /dev/zero | tr '\\0' y >&2; \
+                 echo tail-finding >&2"
+                    .into(),
+            ],
+        };
+        let outcome = SystemExecutor
+            .execute_with_sink(&invocation, None, Some(sink))
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(
+            outcome.output.len() <= MAX_STEP_OUTPUT_BYTES + 4096,
+            "replay stays bounded: {}",
+            outcome.output.len()
+        );
+        let published = capture.publish(StepOutcome {
+            exit_code: outcome.exit_code,
+            signal: outcome.signal,
+            output: outcome.output,
+            timed_out: outcome.timed_out,
+        });
+        assert_eq!(published.exit_code, Some(0), "{}", &published.output[..200]);
+        let log = std::fs::read(temp.0.join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.len() > 4_000_000, "full report: {}", log.len());
+        let text = String::from_utf8_lossy(&log);
+        for marker in ["head-finding", "middle-finding", "tail-finding"] {
+            assert!(text.contains(marker), "log carries {marker}");
+        }
+        assert!(!text.contains("truncated"), "no truncation marker in log");
+    }
+
     #[test]
     fn container_executor_runs_install_steps_with_step_env_and_user() {
         let plan = InstallPlan::new(vec![
@@ -7838,6 +8616,7 @@ mod tests {
         let finished = collect_chunks(
             &receiver,
             &mut output,
+            None,
             &mut readers_done,
             1,
             std::time::Duration::from_millis(10),
@@ -7999,6 +8778,7 @@ mod tests {
                     remove_wait: std::time::Duration::from_secs(30),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert!(outcome.timed_out);
@@ -8076,6 +8856,7 @@ mod tests {
                         remove_wait: std::time::Duration::from_millis(400),
                         ..ExecutorBounds::default()
                     },
+                    None,
                 )
                 .unwrap();
             assert!(outcome.timed_out, "stale_cidfile={stale_cidfile}");
@@ -8712,6 +9493,7 @@ mod tests {
                     spawn_wait: std::time::Duration::from_millis(200),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap_err();
         assert_eq!(error.kind, std::io::ErrorKind::ExecutableFileBusy);
@@ -8768,6 +9550,7 @@ mod tests {
                     remove_wait: std::time::Duration::from_millis(300),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert!(outcome.timed_out, "{outcome:?}");
@@ -9254,6 +10037,7 @@ mod tests {
                     drain_grace: std::time::Duration::from_secs(30),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert_eq!(outcome.exit_code, Some(0));

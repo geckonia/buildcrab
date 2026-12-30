@@ -711,6 +711,7 @@ impl ProcessExecutor for LogExecutor {
             signal,
             output: combined,
             timed_out: false,
+            started: true,
         })
     }
 }

@@ -588,7 +588,7 @@ fn modulemd_fixture_declares_and_plans_stamp() {
     // The modulemd recipe shape: a spec with a
     // `_modulemd.yml` sidecar detects as rpm, declares
     // the sidecar input and the `_modulemd.yaml` module
-    // artifact, and plans the stamp step after rpmlint.
+    // artifact, and plans the stamp step after the rpmcrab lint step.
     // An exotic stream identity refuses declare and plan
     // naming the field instead of stamping it.
     let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus");

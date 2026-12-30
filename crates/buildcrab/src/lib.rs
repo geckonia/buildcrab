@@ -5,7 +5,10 @@
 //! surface; the hidden `--buildcrab-exec-as` token is the
 //! executor's identity-drop helper re-executing this binary;
 //! anything else is the OBS-compat surface (obs-build argv
-//! verbatim, no subcommand token). The clap definition below covers
+//! verbatim, no subcommand token). A recipe literally named
+//! `info` or `run` builds after a bare `--` (`buildcrab -- run`):
+//! the OBS parser treats `--` as end of options, so the reserved
+//! token reaches it as a positional recipe. The clap definition below covers
 //! the JSON surface for man pages and completions; OBS-compat argv
 //! is parsed by the quarantined parser in [`obs`], never by clap.
 //! `info`/`run` accept `-h`/`--help` and a `--` separator before
@@ -48,7 +51,9 @@ pub use executor::{PayloadDirOrder, RootExecutor};
 ///
 /// With no `info`/`run` subcommand, argv is the obs-build worker
 /// surface: build flags and one recipe, exit codes 0-4 and 9 for generated build-requires, TOPDIR root
-/// layout. See `buildcrab --help` for that surface.
+/// layout. See `buildcrab --help` for that surface. A recipe
+/// literally named `info` or `run` builds after a bare `--`
+/// (`buildcrab -- run`).
 #[derive(Debug, Parser)]
 #[command(
     name = "buildcrab",

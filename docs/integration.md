@@ -19,7 +19,12 @@ One engine, two caller surfaces:
   standalone binary speaks the same argv, so recorded fixtures
   replay against either.
 - **bs_worker** (OBS): the standalone buildcrab binary with no
-  subcommand token. The surface stays byte-compatible with the
+  subcommand token. A first token of `info` or `run` is
+  reserved for the JSON surface; a recipe literally named
+  `info` or `run` builds after a bare `--` (`buildcrab -- run`),
+  which ends option parsing in the OBS parser. A repeated
+  scalar OBS flag is stock GetOptions last-wins; combinations
+  that would drop a setting refuse naming both flags. The surface stays byte-compatible with the
   obs-build worker contract — argv, root layout, log shape,
   `_statistics`, exit semantics 0-4 and 9 for generated build-requires — and is not versioned by the
   scheme below. Deleted isolation and caller-owned work (VM

@@ -586,7 +586,7 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
 /// so sandbox defaults such as `LC_ALL=en_US.utf8` stay
 /// flatpak-builder's, not the canonical `C.UTF-8`, and
 /// step-environment inheritance into the sandbox
-/// (timezone, hash seeds) is not claimed.
+/// (timezone, hash seeds) is a gap to fix.
 pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }
@@ -631,7 +631,7 @@ pub fn preinstallimage_profile_environment(
 /// product-composer writes stay its own, so a
 /// composer-internal timestamp or ordering inside them
 /// the environment and umask do not reach is detected by
-/// the perturbed-rerun gate, never claimed.
+/// the perturbed-rerun gate.
 pub fn productcompose_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -661,7 +661,7 @@ pub fn productcompose_profile_environment(
 /// archive-internal bytes it writes stay its own, so a
 /// kiwi-internal timestamp or ordering inside them the
 /// environment and umask do not reach is detected by
-/// the perturbed-rerun gate, never claimed.
+/// the perturbed-rerun gate.
 pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

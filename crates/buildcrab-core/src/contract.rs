@@ -4803,32 +4803,6 @@ pub(crate) fn waived_differences_refusal(waived_differences: &[String]) -> Optio
     None
 }
 
-/// Reproducibility axis of a claimed entry, beside parity:
-/// `claimed` means the tuple is hash-exact on a
-/// perturbed-environment rerun with zero normalization (see
-/// `docs/reproducible-builds.md`). The default is
-/// the unclaimed variant, and omitting the field on the wire
-/// reads as that variant, so absence can never widen into a
-/// claim. The axis carries no validation record: a clean
-/// run changes nothing here, and only the claim state is
-/// published.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReproducibilityClaim {
-    /// Parity may be claimed; reproducibility is not.
-    #[default]
-    NotClaimed,
-    /// Hash-exact under perturbed-environment rerun.
-    Claimed,
-}
-
-impl ReproducibilityClaim {
-    /// Whether reproducibility is claimed for the entry.
-    pub fn is_claimed(self) -> bool {
-        matches!(self, ReproducibilityClaim::Claimed)
-    }
-}
-
 /// One parity record: a format/distro/release/arch/mode
 /// tuple. Distro and release are canonical
 /// ([`validate_canonical_distro`]) and match the request
@@ -4847,9 +4821,6 @@ pub struct ClaimedEntry {
     /// named in full; empty when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     waived_differences: Vec<String>,
-    /// Reproducibility axis; always serialized so info output
-    /// shows both axes for every claimed entry.
-    reproducibility: ReproducibilityClaim,
 }
 
 impl Serialize for ClaimedEntry {
@@ -4863,7 +4834,7 @@ impl Serialize for ClaimedEntry {
         }
         let mut state = serializer.serialize_struct(
             "ClaimedEntry",
-            4 + usize::from(self.release.is_some())
+            3 + usize::from(self.release.is_some())
                 + usize::from(!self.arches.is_empty())
                 + usize::from(!self.waived_differences.is_empty()),
         )?;
@@ -4879,7 +4850,6 @@ impl Serialize for ClaimedEntry {
         if !self.waived_differences.is_empty() {
             state.serialize_field("waived_differences", &self.waived_differences)?;
         }
-        state.serialize_field("reproducibility", &self.reproducibility)?;
         state.end()
     }
 }
@@ -4898,10 +4868,6 @@ struct RawClaimedEntry {
     mode: ExecutionMode,
     #[serde(default)]
     waived_differences: Vec<String>,
-    // Defaulted, unlike mode: omission reads as unclaimed,
-    // the fail-closed side of this axis.
-    #[serde(default)]
-    reproducibility: ReproducibilityClaim,
 }
 
 impl TryFrom<RawClaimedEntry> for ClaimedEntry {
@@ -4914,7 +4880,7 @@ impl TryFrom<RawClaimedEntry> for ClaimedEntry {
         }
         entry = entry.with_arches(raw.arches)?;
         entry = entry.with_waived_differences(raw.waived_differences)?;
-        Ok(entry.with_reproducibility(raw.reproducibility))
+        Ok(entry)
     }
 }
 
@@ -4937,7 +4903,6 @@ impl ClaimedEntry {
             arches: Vec::new(),
             mode,
             waived_differences: Vec::new(),
-            reproducibility: ReproducibilityClaim::NotClaimed,
         })
     }
 
@@ -4992,17 +4957,6 @@ impl ClaimedEntry {
     /// Intentional divergences from stock for this entry.
     pub fn waived_differences(&self) -> &[String] {
         &self.waived_differences
-    }
-
-    /// Set the reproducibility axis for this entry.
-    pub fn with_reproducibility(mut self, reproducibility: ReproducibilityClaim) -> Self {
-        self.reproducibility = reproducibility;
-        self
-    }
-
-    /// Reproducibility axis of this entry.
-    pub fn reproducibility(&self) -> ReproducibilityClaim {
-        self.reproducibility
     }
 
     /// Whether this entry claims the given target. `format` is
@@ -6591,17 +6545,10 @@ mod tests {
         .unwrap();
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("waived_differences"), "{json}");
-        // Both axes publish: parity claimed, reproducibility
-        // explicitly unclaimed.
-        assert!(
-            json.contains(r#""reproducibility":"not-claimed""#),
-            "{json}"
-        );
+        assert!(!json.contains("reproducibility"), "{json}");
         assert_eq!(serde_json::from_str::<Info>(&json).unwrap(), info);
         let claimed = &info.backends()[0].claimed()[0];
         assert_eq!(claimed.waived_differences(), ["scheduler incarnation"]);
-        assert_eq!(claimed.reproducibility(), ReproducibilityClaim::NotClaimed);
-        assert!(!claimed.reproducibility().is_claimed());
         assert!(claimed.matches(
             "rpm",
             "example",
@@ -6633,31 +6580,6 @@ mod tests {
         // Omitting mode on the wire must not widen the claim.
         let wire = r#"{"format":"rpm","distro":"example"}"#;
         assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
-        // The reproducibility axis round-trips when claimed,
-        // omission reads as unclaimed (never a claim), and
-        // an unknown axis value refuses.
-        let repro_claimed = claimed
-            .clone()
-            .with_reproducibility(ReproducibilityClaim::Claimed);
-        let repro_json = serde_json::to_string(&repro_claimed).unwrap();
-        assert!(
-            repro_json.contains(r#""reproducibility":"claimed""#),
-            "{repro_json}"
-        );
-        assert_eq!(
-            serde_json::from_str::<ClaimedEntry>(&repro_json).unwrap(),
-            repro_claimed
-        );
-        assert!(repro_claimed.reproducibility().is_claimed());
-        let omitted = r#"{"format":"rpm","distro":"example","mode":"engine-root"}"#;
-        assert_eq!(
-            serde_json::from_str::<ClaimedEntry>(omitted)
-                .unwrap()
-                .reproducibility(),
-            ReproducibilityClaim::NotClaimed
-        );
-        let unknown_axis = r#"{"format":"rpm","distro":"example","mode":"engine-root","reproducibility":"proven"}"#;
-        assert!(serde_json::from_str::<ClaimedEntry>(unknown_axis).is_err());
         // A claimed entry is the tuple plus waived differences:
         // an evidence stamp is an unknown field and refuses
         // like any other unknown field.
@@ -6666,6 +6588,8 @@ mod tests {
             r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","corpus_run":"run-1"}"#,
             r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","date":"2026-12-21"}"#,
             r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","surprise":true}"#,
+            r#"{"format":"rpm","distro":"example","mode":"engine-root","reproducibility":"claimed"}"#,
+            r#"{"format":"rpm","distro":"example","mode":"engine-root","reproducibility":"not-claimed"}"#,
         ] {
             assert!(
                 serde_json::from_str::<ClaimedEntry>(stamped).is_err(),
@@ -7735,9 +7659,8 @@ mod tests {
         assert_eq!(annotation.registry_fatdigest(), Some(fatdigest.as_str()));
 
         // Claimed-entry declared length counts format,
-        // distro, mode, and reproducibility always, plus
-        // release, arches, and waived differences only when
-        // present.
+        // distro, and mode always, plus release, arches,
+        // and waived differences only when present.
         let claimed = |release: Option<&str>, arches: Vec<String>, waived: Vec<String>| {
             let mut entry = ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap();
             if let Some(release) = release {
@@ -7760,30 +7683,30 @@ mod tests {
             full.waived_differences(),
             ["scheduler incarnation".to_string()].as_slice()
         );
-        assert_eq!(full.serialize(StructLen).unwrap(), (7, 7));
+        assert_eq!(full.serialize(StructLen).unwrap(), (6, 6));
         assert_eq!(
             claimed(None, Vec::new(), Vec::new())
                 .serialize(StructLen)
                 .unwrap(),
-            (4, 4)
+            (3, 3)
         );
         assert_eq!(
             claimed(Some("16.0"), Vec::new(), Vec::new())
                 .serialize(StructLen)
                 .unwrap(),
-            (5, 5)
+            (4, 4)
         );
         assert_eq!(
             claimed(None, vec!["x86_64".into()], Vec::new())
                 .serialize(StructLen)
                 .unwrap(),
-            (5, 5)
+            (4, 4)
         );
         assert_eq!(
             claimed(None, Vec::new(), vec!["scheduler incarnation".into()])
                 .serialize(StructLen)
                 .unwrap(),
-            (5, 5)
+            (4, 4)
         );
 
         // Zero and past the 2100 ceiling refuse on their

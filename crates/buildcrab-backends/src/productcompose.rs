@@ -176,10 +176,9 @@
 //! composer-internal timestamp or ordering inside
 //! them (repodata, iso volume and file timestamps,
 //! report stamps) the environment and umask do not
-//! reach is a bound the perturbed-rerun gate detects,
-//! and no claim covers it. An epoch-less plan
-//! is the stock shape exactly; no epoch is invented and
-//! no tuple gains a claim.
+//! reach is a gap the perturbed-rerun gate detects.
+//! An epoch-less plan is the stock shape exactly; no
+//! epoch is invented.
 
 use std::collections::BTreeMap;
 

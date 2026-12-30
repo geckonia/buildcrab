@@ -137,8 +137,8 @@
 //! its own environment, and identity/path defaults
 //! (`HOME`, `PATH`, the UTS hostname) the base image
 //! and executor declare, stay declared-input-shaped,
-//! detected by the perturbed-rerun gate, never
-//! claimed. An epoch-less build is stock exact and
+//! detected by the perturbed-rerun gate. An
+//! epoch-less build is stock exact and
 //! carries no profile. Build
 //! arguments are modelled: each
 //! `dockerarg:NAME=value` buildflag passes as a typed

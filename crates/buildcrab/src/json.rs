@@ -199,6 +199,7 @@ mod tests {
                         .collect(),
                 };
                 assert_eq!(actual, *arches, "{}", backend["id"]);
+                assert!(entry.get("reproducibility").is_none(), "{}", backend["id"]);
             }
         }
     }

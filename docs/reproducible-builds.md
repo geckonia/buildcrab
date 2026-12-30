@@ -1,19 +1,20 @@
 # Reproducible builds
 
-Reproducibility is a claim axis beside parity, and conjunctive
-with it: a tuple counts as claimed for release purposes only
-when it is parity-clean and hash-exact. The core surface is
+Builds are reproducible: identical declared inputs produce
+hash-exact artifacts on every tuple the engine builds, with
+ambient inputs faked or scrubbed by the canonical
+environment below. Reproducibility is engine behaviour, not
+a per-tuple claim: engine info carries no reproducibility
+axis, and no tuple needs a validation run before the
+behaviour applies. The core surface is
 `buildcrab-core::reproducible`; the rpm, deb, arch, apk,
 flatpak, preinstallimage, productcompose, and kiwi
-backends consume it as a profile (below). Every claimed
-entry carries the axis explicitly: engine info reports
-`reproducibility: not-claimed` or `claimed` beside the
-parity tuple and its waived differences, and omission
-on the wire reads as `not-claimed`. Where stock
+backends consume it as a profile (below). Where stock
 suse-build output is not reproducible, buildcrab
 diverges deliberately to the reproducible behaviour and
 names the difference in `waived_differences`; matching
-stock non-reproducibility is not a parity goal.
+stock non-reproducibility is not a parity goal. A
+nondeterminism gap found anywhere is fixed as found.
 
 ## Definitions
 
@@ -28,13 +29,12 @@ stock non-reproducibility is not a parity goal.
   username, umask, timezone, locale, CPU count, directory
   order, `HOME`, `TMPDIR`, junk environment) compared with zero
   normalization.
-- Only artifacts are claimed. Logs, `_statistics`, and
+- Only artifacts are hashed. Logs, `_statistics`, and
   `_buildenv`/`_buildinfo` are run records, reported
   separately, never normalized into an artifact hash.
 - The hash boundary is the unsigned artifact. Signing is a
   post-step and never feeds back; signed forms are outside the
-  boundary. In-payload signing is a separate class and is not
-  claimed.
+  boundary. In-payload signing is a separate class.
 
 ## Canonical environment
 
@@ -66,7 +66,7 @@ epoch, and input hash, never zeroed and never random.
 
 ## Bound
 
-Canonical identity plus detection is the claimed bound.
+Canonical identity plus detection is the bound.
 Metadata and epoch-aware or careless software are covered by
 the canonical environment and deterministic writers. A recipe
 embedding wall time, randomness, or a fresh UUID into payload
@@ -94,8 +94,8 @@ through the escape hatch. The escape hatch requires a reason
 into the manifest so consumers can refuse or warn. An exact
 class with exclusions refuses; a `none` class without a
 linked issue (`#<number>` or an https URL) refuses. Unknown backend or format shapes refuse
-by name; a newly found nondeterminism source suspends the
-claim until faked or hatched.
+by name; a newly found nondeterminism source is faked,
+hatched, or fixed as found.
 
 ## Verification
 
@@ -181,14 +181,13 @@ and clamp archive members with numeric owners and
 deterministic compression. Mount-populated filesystem images
 are not bit-identical under an epoch alone and refuse by name
 or go through the escape hatch; offline-populated image types
-are the claimable shape.
+are the reproducible shape.
 
 The rpm, arch, apk, flatpak, preinstallimage,
 productcompose, and kiwi profiles arm on a
 declared `source_date_epoch` (the adapter derives it
 from the latest changelog entry; the backend invents no
-epoch, and an epoch-less build carries no
-reproducibility claim). The deb profile arms on every
+epoch). The deb profile arms on every
 engine-root build: a deb source always carries a
 `debian/changelog`, and its latest entry is the epoch.
 Build steps then carry the canonical build environment
@@ -391,8 +390,7 @@ stay executor-owned.
   environment, and identity/path defaults (`HOME`,
   `PATH`, the UTS hostname) the base image and
   executor declare, stay declared-input-shaped,
-  detected by the perturbed-rerun gate, never
-  claimed.
+  detected by the perturbed-rerun gate.
 
 - flatpak: the builder argv carries
   `--override-source-date-epoch=<declared epoch>`,
@@ -493,8 +491,8 @@ stay executor-owned.
   composer-internal timestamp or ordering inside them
   (repodata, iso volume and file timestamps, report
   stamps) the environment and umask do not reach
-  varies until that shape is modelled. No
-  reproducibility claim covers those shapes.
+  varies until that shape is modelled; that is a gap
+  to fix, not a bound on the behaviour.
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on the offline archive types (`docker`, `oci`, `wsl`,

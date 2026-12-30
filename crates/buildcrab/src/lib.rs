@@ -248,11 +248,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     run_cli_os(&args)
 }
 
-/// Test-side registry of the engine-info entries, one row
-/// per backend: `(backend, [(distro, release, arches)])`.
-/// Surface tests read this table instead of branching per
-/// backend. A backend absent from the table reports no
-/// entries.
+/// Test-side registry of the engine-info entries, one
+/// row per backend: `(backend, [(distro, release,
+/// arches)])`. Surface tests read this table instead of
+/// branching per backend. A backend absent from the
+/// table reports no entries.
 #[cfg(test)]
 pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
 #[cfg(test)]
@@ -330,15 +330,6 @@ mod tests {
                 .map(|(distro, release, arches)| (*distro, *release, arches.to_vec()))
                 .collect();
             assert_eq!(actual, expected, "{}", backend.id());
-            for entry in backend.claimed() {
-                assert_eq!(
-                    entry.reproducibility(),
-                    buildcrab_core::contract::ReproducibilityClaim::NotClaimed,
-                    "{} {}",
-                    backend.id(),
-                    entry.distro()
-                );
-            }
         }
         assert_eq!(info.contract_range().min(), 1);
         assert_eq!(info.contract_range().max(), 1);

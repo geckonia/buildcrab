@@ -109,8 +109,7 @@
 //! `secret-opts`, and `build-commands` are the recipe's
 //! own configure/build arguments, not judged env
 //! carriers. An epoch-less plan is the stock
-//! shape exactly; no epoch is invented and no tuple
-//! gains a reproducibility claim from the wiring alone.
+//! shape exactly; no epoch is invented.
 
 pub mod manifest;
 
@@ -124,7 +123,7 @@ use buildcrab_core::backend::{
     InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
     staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, RunAs, StepText};
@@ -1620,7 +1619,6 @@ impl RecipeBackend for FlatpakBackend {
             release: Some("24.08"),
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "scheduler release incarnation (counter and bcnt) in the bundle file name",
                 "_statistics values and download subtree, shape compared and domain-checked per arm",

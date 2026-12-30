@@ -115,9 +115,7 @@ use buildcrab_core::backend::{
     InputSource, Output, PlanContext, RecipeBackend, inside_sources, recipe_inside_sources,
     staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{
-    BuildRequest, ExecutionMode, ReproducibilityClaim, is_system_tree_ancestor,
-};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{SPAWN_BUSY_WAIT, StepText, spawn_retry_busy};
 use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
@@ -5990,7 +5988,6 @@ impl RecipeBackend for DebBackend {
             release: Some("13"),
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "scheduler release incarnation in binary names and modelled meta fields",
                 "buildinfo Build-Date and SOURCE_DATE_EPOCH wall-clock and the changes checksums carrying them",

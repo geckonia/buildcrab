@@ -32,9 +32,7 @@ use buildcrab_core::backend::{
     FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
     StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{
-    BuildRequest, ErrorKind, ExecutionMode, ReproducibilityClaim, Stage as ContractStage,
-};
+use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
 use buildcrab_core::install::{InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
@@ -1495,8 +1493,7 @@ fn apply_request_values(
     // engine sets the profile macros itself instead of
     // trusting project configuration to carry them. Without
     // a declared epoch no profile is invented and no epoch
-    // is stamped, as stock builds at build time then; that
-    // shape carries no reproducibility claim.
+    // is stamped, as stock builds at build time then.
     if let Some(epoch) = request.source_date_epoch() {
         apply_reproducible_profile(config, distro_optflags.as_deref(), epoch)?;
     }
@@ -1795,8 +1792,8 @@ fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)>
 /// line shapes are judged (`%define`, `%global`,
 /// `%undefine`, and the `%{define:...}` spellings, with
 /// option flags and backslash continuations joined);
-/// anything more exotic is detection-gate territory, never
-/// silently claimed reproducible.
+/// anything more exotic is detection-gate territory,
+/// never silently passed as reproducible.
 fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), BackendError> {
     use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_value_accepted};
     // Join backslash continuations only while the logical
@@ -2482,7 +2479,6 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2491,7 +2487,6 @@ impl RecipeBackend for RpmBackend {
                 release: Some("16.0"),
                 arches: &["x86_64"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2500,7 +2495,6 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["aarch64"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2509,7 +2503,6 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["ppc64le"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2518,7 +2511,6 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["s390x"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
             Claimed {
@@ -2527,7 +2519,6 @@ impl RecipeBackend for RpmBackend {
                 release: None,
                 arches: &["riscv64"],
                 mode: ExecutionMode::EngineRoot,
-                reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
         ];
@@ -4630,7 +4621,7 @@ stray prose
             // rpm reads 08 as false (base-0 octal parse
             // leaves a trailing 8), so the recipe value
             // would win at parse and stamp wall-clock
-            // build time under a reproducible claim.
+            // build time into a reproducible build.
             "%global use_source_date_epoch_as_buildtime 08\nName: demo\nVersion: 1\nRelease: 1\n",
             "%global _buildtime 1700000000\nName: demo\nVersion: 1\nRelease: 1\n",
             "%global source_date_epoch 01765972800\nName: demo\nVersion: 1\nRelease: 1\n",

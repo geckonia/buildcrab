@@ -25,7 +25,9 @@ One engine, two caller surfaces:
   scheme below. Deleted isolation and caller-owned work (VM
   types, shell, fetching, signing) refuse at init naming the
   flag; inert VM plumbing is accepted, ignored, and logged by
-  name. `--changelog` stamps the recipe's SUSE `.changes` onto
+  name. `--signdummy` plants the stock dummy `sign` stub in
+  the root before the first build step; it is not signing and
+  no key enters the root. `--changelog` stamps the recipe's SUSE `.changes` onto
   the spec through the rpm backend (no `.changes`, or an empty
   one, builds without a stamp, logged; a malformed one
   refuses at init, and several beside the recipe select by

@@ -156,6 +156,58 @@ fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> 
 /// refuses it as an unknown option in every other position.
 pub(crate) const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
 
+/// The stock dummy `sign` program planted under
+/// `--signdummy`: detached signatures are a fixed
+/// `sIGnMe!` block carrying the signed file's length and
+/// byte checksum, zero-padded to 2048 bytes (8192 for
+/// CMS), the public-key answer is a fixed `sIGnMeP`
+/// block, and every other mode dies naming the shape.
+/// It signs nothing; the caller replaces the dummy
+/// signatures after return.
+const SIGNDUMMY_PROGRAM: &str = r#"#!/usr/bin/perl
+# Dummy sign stub: writes the fixed dummy signature
+# shape product builds expect; real signing is the
+# caller's step after the build returns.
+my $mode = '';
+while (@ARGV && $ARGV[0] =~ /^-/) {
+  my $opt = shift @ARGV;
+  last if $opt eq '--';
+  next if $opt eq '--cms-nocerts' || $opt eq '--cms-keyid';
+  if ($opt =~ /^-([cdrp])$/ || $opt =~ /^--(cmssign)$/) {
+    $mode = $1;
+  } elsif ($opt eq '--cert' || $opt eq '-h') {
+    die("argument required for option $opt\n") unless @ARGV;
+    shift @ARGV;
+  } else {
+    die("unsupported option $opt\n");
+  }
+}
+if ($mode eq 'p') {
+  my $block = "sIGnMeP\n";
+  $block .= "\0" x (8192 - length($block));
+  (syswrite(STDOUT, $block) || 0) == 8192 || die("pubkey write: $!\n");
+  exit 0;
+}
+my $suf;
+$suf = '.asc' if $mode eq 'd';
+$suf = '.p7s' if $mode eq 'cmssign';
+die("only detached mode possible\n") unless $suf;
+die("filter mode not supported\n") unless @ARGV;
+my $dummylength = $mode eq 'cmssign' ? 8192 : 2048;
+for my $file (@ARGV) {
+  open(my $in, '<', $file) || die("$file: $!\n");
+  my $buf = '';
+  1 while sysread($in, $buf, 16384, length($buf));
+  close($in) || die("$file: $!\n");
+  my $block = "sIGnMe!\n";
+  $block .= sprintf("%08x%08x\n", length($buf), unpack("%32C*", $buf));
+  $block .= "\0" x ($dummylength - length($block));
+  open(my $out, '>', "$file$suf") || die("$file$suf: $!\n");
+  (syswrite($out, $block) || 0) == $dummylength || die("$file$suf: $!\n");
+  close($out) || die("$file$suf: $!\n");
+}
+"#;
+
 /// Runs plan steps as processes inside the prepared root.
 ///
 /// Embedder contract: on Linux, a step whose identity differs
@@ -192,6 +244,15 @@ pub struct RootExecutor {
     ownership_prepared: bool,
     /// Payload directory order for the first build step.
     payload_dir_order: PayloadDirOrder,
+    /// Dummy-sign stub request from the OBS surface:
+    /// `None` never touches `usr/bin/sign`, `Some(true)`
+    /// plants the stock dummy stub before the first build
+    /// step, `Some(false)` only restores an installed
+    /// `sign` a previous stub run moved aside.
+    signdummy: Option<bool>,
+    /// The dummy-sign preparation ran; it runs once, not
+    /// before every build step.
+    signdummy_prepared: bool,
     /// The reverse perturbation ran; it runs once, not
     /// before every build step (a second reversal would
     /// restore the stock order mid-build).
@@ -1145,6 +1206,8 @@ impl RootExecutor {
             chroot_build_steps: None,
             ownership_prepared: false,
             payload_dir_order: PayloadDirOrder::Stock,
+            signdummy: None,
+            signdummy_prepared: false,
             payload_order_perturbed: false,
             #[cfg(target_os = "linux")]
             helper: std::env::current_exe().ok(),
@@ -1171,6 +1234,116 @@ impl RootExecutor {
     pub fn with_payload_dir_order(mut self, order: PayloadDirOrder) -> Self {
         self.payload_dir_order = order;
         self
+    }
+
+    /// Plant the stock dummy `sign` stub in the root
+    /// before the first build step (`--signdummy` on the
+    /// OBS surface), or, with `false`, only restore the
+    /// installed `sign` a previous stub run moved to
+    /// `usr/bin/sign_installed`. Real signing stays
+    /// caller-owned; the stub produces the stock dummy
+    /// signature shape and no key enters the root.
+    pub fn with_signdummy(mut self, signdummy: bool) -> Self {
+        self.signdummy = Some(signdummy);
+        self
+    }
+
+    /// Stock dummy-sign preparation, once, before the
+    /// first build step: install steps have placed the
+    /// real `usr/bin/sign`, a previous stub run's
+    /// `sign_installed` is restored over the dummy, and a
+    /// stub request then moves the installed `sign` aside
+    /// and plants the dummy program mode 0755. Entries
+    /// move as entries (a symlinked `sign` is renamed,
+    /// never followed); a directory in either slot, or a
+    /// symlinked `usr`/`usr/bin` component, refuses
+    /// naming the stub instead of writing through it.
+    fn prepare_signdummy(&mut self) -> Result<(), ExecutorError> {
+        let Some(signdummy) = self.signdummy else {
+            return Ok(());
+        };
+        if self.signdummy_prepared {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = ensure_dir_no_symlink(&self.root, std::path::Path::new("usr/bin")).map_err(
+                |error| ExecutorError::other(format!("dummy sign stub refuses: {error}")),
+            )?;
+            let sign = bin.join("sign");
+            let installed = bin.join("sign_installed");
+            for entry in [&sign, &installed] {
+                match std::fs::symlink_metadata(entry) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        return Err(ExecutorError::other(format!(
+                            "dummy sign stub refuses directory {}",
+                            entry.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ExecutorError::other(format!(
+                            "dummy sign stub cannot stat {}: {error}",
+                            entry.display()
+                        )));
+                    }
+                }
+            }
+            let rename = |from: &std::path::Path, to: &std::path::Path| {
+                std::fs::rename(from, to).map_err(|error| {
+                    ExecutorError::other(format!(
+                        "dummy sign stub cannot move {} to {}: {error}",
+                        from.display(),
+                        to.display()
+                    ))
+                })
+            };
+            if std::fs::symlink_metadata(&installed).is_ok() {
+                rename(&installed, &sign)?;
+            }
+            if signdummy {
+                if std::fs::symlink_metadata(&sign).is_ok() {
+                    rename(&sign, &installed)?;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&sign)
+                    .map_err(|error| {
+                        ExecutorError::other(format!(
+                            "dummy sign stub cannot create {}: {error}",
+                            sign.display()
+                        ))
+                    })?;
+                use std::io::Write;
+                file.write_all(SIGNDUMMY_PROGRAM.as_bytes())
+                    .map_err(|error| {
+                        ExecutorError::other(format!(
+                            "dummy sign stub cannot write {}: {error}",
+                            sign.display()
+                        ))
+                    })?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    .map_err(|error| {
+                        ExecutorError::other(format!(
+                            "dummy sign stub cannot chmod {}: {error}",
+                            sign.display()
+                        ))
+                    })?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if signdummy {
+                return Err(ExecutorError::unsupported(
+                    "unsupported: dummy sign stub is not supported on this platform".to_owned(),
+                ));
+            }
+        }
+        self.signdummy_prepared = true;
+        Ok(())
     }
 
     /// Replant the engine marker at `relative` with `content`
@@ -1518,6 +1691,9 @@ impl StepExecutor for RootExecutor {
             )));
         }
         self.replant_engine_marker();
+        if step.phase.is_none() {
+            self.prepare_signdummy()?;
+        }
         if self.chroot_build_steps.is_some() && step.phase.is_none() {
             self.prepare_build_ownership()?;
         }
@@ -2437,6 +2613,130 @@ mod tests {
             "probe",
             BuildCommand::new(program, args.iter().map(|arg| (*arg).to_owned()).collect()).unwrap(),
         )
+    }
+
+    #[test]
+    fn signdummy_plants_stock_stub_and_restores_installed_sign() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("sign"), "real sign\n").unwrap();
+        // An install step never plants the stub: the
+        // installed sign arrives with the payload.
+        let mut exec = executor(dir.path()).with_signdummy(true);
+        let install = Step::install(
+            "install",
+            InstallPhase::Bulk,
+            BuildCommand::new("true", Vec::new()).unwrap(),
+        )
+        .with_run_as(RunAs::BuildUser);
+        exec.run_step(&install, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.join("sign")).unwrap(),
+            "real sign\n"
+        );
+        // The first build step moves the installed sign
+        // aside and plants the dummy program mode 0755.
+        exec.run_step(&step("true", &[]), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.join("sign_installed")).unwrap(),
+            "real sign\n"
+        );
+        let stub = std::fs::read_to_string(bin.join("sign")).unwrap();
+        assert!(stub.starts_with("#!/usr/bin/perl\n"), "{stub}");
+        assert_eq!(
+            std::fs::metadata(bin.join("sign"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        // The stub writes the stock dummy shape: a
+        // detached .asc is the sIGnMe! block with the
+        // file length and byte checksum, zero-padded to
+        // 2048 bytes; CMS pads to 8192 with .p7s; the
+        // public-key answer is the sIGnMeP block; other
+        // modes die naming the shape.
+        let payload = dir.path().join("payload");
+        std::fs::write(&payload, b"hello").unwrap();
+        let run_stub = |args: &[&str]| {
+            std::process::Command::new("perl")
+                .arg(bin.join("sign"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let out = run_stub(&["-d", payload.to_str().unwrap()]);
+        assert!(out.status.success(), "{out:?}");
+        let asc = std::fs::read(dir.path().join("payload.asc")).unwrap();
+        assert_eq!(asc.len(), 2048);
+        assert_eq!(&asc[..25], b"sIGnMe!\n0000000500000214\n");
+        assert!(asc[25..].iter().all(|byte| *byte == 0));
+        let out = run_stub(&["--cmssign", "--cms-nocerts", payload.to_str().unwrap()]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::metadata(dir.path().join("payload.p7s"))
+                .unwrap()
+                .len(),
+            8192
+        );
+        let out = run_stub(&["-p"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout.len(), 8192);
+        assert_eq!(&out.stdout[..8], b"sIGnMeP\n");
+        for args in [
+            vec!["-c", payload.to_str().unwrap()],
+            vec!["-d"],
+            vec!["--bogus", payload.to_str().unwrap()],
+            vec!["--cert"],
+        ] {
+            let out = run_stub(&args);
+            assert!(!out.status.success(), "{args:?} unexpectedly signed");
+        }
+        // A later run without the flag restores the
+        // installed sign over the dummy.
+        let mut again = executor(dir.path()).with_signdummy(false);
+        again.run_step(&step("true", &[]), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.join("sign")).unwrap(),
+            "real sign\n"
+        );
+        assert!(!bin.join("sign_installed").exists());
+        // No OBS surface request: usr/bin/sign is never
+        // touched, even with a sign_installed beside it.
+        std::fs::write(bin.join("sign_installed"), "stale\n").unwrap();
+        let mut plain = executor(dir.path());
+        plain.run_step(&step("true", &[]), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.join("sign")).unwrap(),
+            "real sign\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin.join("sign_installed")).unwrap(),
+            "stale\n"
+        );
+    }
+
+    #[test]
+    fn signdummy_refuses_directory_and_symlinked_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("usr/bin");
+        std::fs::create_dir_all(bin.join("sign")).unwrap();
+        let mut exec = executor(dir.path()).with_signdummy(true);
+        let error = exec.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("dummy sign stub"), "{error}");
+        // A symlinked usr/bin component refuses instead of
+        // planting the stub outside the root.
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("usr")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("usr/bin")).unwrap();
+        let mut linked = executor(dir.path()).with_signdummy(true);
+        let error = linked.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("dummy sign stub"), "{error}");
+        assert!(!outside.path().join("sign").exists());
     }
 
     #[test]

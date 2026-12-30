@@ -3433,7 +3433,24 @@ case "${1:-}" in
     *) : ;;
 esac
 EOF
-chmod +x "$tmp/provbin/curl" "$tmp/provbin/podman"
+cat > "$tmp/provbin/uname" <<'EOF'
+#!/usr/bin/env bash
+# The stubbed provision host is an input, not the machine
+# running the suite: the i586 fixture refuses every host
+# except x86_64, so reading the real uname -m makes the
+# factory-i586 success case fail on aarch64/arm64 hosts
+# and pass only where CI happens to run. Every other
+# provision stub leg is host-arch orthogonal; the stub
+# covers them all alike. PROVISION_HOST_ARCH names the
+# modelled host, so the foreign-host refusal stays
+# exercised below.
+case "${1:-}" in
+    -m) echo "${PROVISION_HOST_ARCH:-x86_64}" ;;
+    *) echo stub-host ;;
+esac
+EOF
+chmod +x "$tmp/provbin/curl" "$tmp/provbin/podman" \
+    "$tmp/provbin/uname"
 # No trailing newline: the separator before the appended
 # build flags is provision's to add, exactly once.
 printf 'Macros:\n%%define _x 1\n%%suse_version 1699\n%%is_opensuse 1\n%%leap_version 0\n%%_vendor suse\n:Macros' > "$tmp/tumbleweed.conf"
@@ -3460,6 +3477,7 @@ run_provision_stub_raw() {
     mkdir -p "$3"
     printf '%s' "$2" > "$tmp/prov-result-$1"
     PATH="$tmp/provbin:$PATH" \
+        PROVISION_HOST_ARCH="${PROVISION_HOST_ARCH:-x86_64}" \
         PROVISION_LOG="$3" \
         PROVISION_RESULT="$tmp/prov-result-$1" \
         GEECTL_LIVE_URL=http://127.0.0.1:9 \
@@ -4157,6 +4175,17 @@ for i586_spelling in 'RegistryURL' 'registryurl' '  RegistryUrl'; do
     grep -qxF 'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
             "$i586_aux_config" \
         || fail_test "auxiliary _config lacks the kernel ExportFilter: $(cat "$i586_aux_config")"
+    # The reduction retains the choice resolution and
+    # the fixture identity whole: a config reduced to
+    # only the appended ExportFilter must not pass.
+    for retained_line in \
+        'Prefer: pkg' \
+        '%suse_version 1699' \
+        '%is_opensuse 1' \
+        '%_vendor suse'; do
+        grep -qxF "$retained_line" "$i586_aux_config" \
+            || fail_test "auxiliary _config drops $retained_line ($i586_spelling): $(cat "$i586_aux_config")"
+    done
 done
 grep -rqxF 'http://127.0.0.1:9/build/buildcrab:stage2-rpm-i586-kernel/_result?repository=standard&arch=x86_64' \
         "$tmp/prov-i586-$i586_run" --include='*.url' \
@@ -4189,6 +4218,96 @@ i586_config="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage
     || fail_test "factory-i586 provision sent no _config"
 cmp "$tmp/i586-tumbleweed.conf" "$i586_config" \
     || fail_test "factory-i586 _config is not the Tumbleweed config"
+# RegistryURL drops as a whole logical directive: a
+# continued RegistryURL leaves no body behind, and a
+# continuation body spelling RegistryURL: under another
+# directive is that directive's body and stays.
+printf '%s\n' \
+    'Prefer: pkg' \
+    "%define foo bar \\" \
+    'RegistryURL: body-of-define' \
+    "RegistryURL: https://registry.example.invalid \\" \
+    'continued-registry-body' \
+    'Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    ':Macros' > "$tmp/i586-continued.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-i586-aux-result"
+set +e
+run_provision_stub_raw smoke "$i586_result" \
+    "$tmp/prov-i586-continued" "$HARNESS_DIR" \
+    "$tmp/i586-continued.conf" i586 rpm factory-i586
+i586_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$i586_code" -eq 0 ] \
+    || fail_test "stubbed factory-i586 continued provision failed: $(cat "$tmp/prov-i586-continued.out")"
+i586_aux_config="$(provision_body "$tmp/prov-i586-continued" /source/buildcrab:stage2-rpm-i586-kernel/_config)" \
+    || fail_test "continued factory-i586 provision sent no auxiliary _config"
+grep -qxF "%define foo bar \\" "$i586_aux_config" \
+    || fail_test "auxiliary _config drops the continued define: $(cat "$i586_aux_config")"
+grep -qxF 'RegistryURL: body-of-define' "$i586_aux_config" \
+    || fail_test "auxiliary _config strips a continuation body spelling RegistryURL: $(cat "$i586_aux_config")"
+if grep -qF 'continued-registry-body' "$i586_aux_config"; then
+    fail_test "auxiliary _config keeps a continued RegistryURL body: $(cat "$i586_aux_config")"
+fi
+if grep -qF 'registry.example.invalid' "$i586_aux_config"; then
+    fail_test "auxiliary _config keeps the continued RegistryURL: $(cat "$i586_aux_config")"
+fi
+for retained_line in \
+    'Prefer: pkg' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586'; do
+    grep -qxF "$retained_line" "$i586_aux_config" \
+        || fail_test "continued auxiliary _config drops $retained_line: $(cat "$i586_aux_config")"
+done
+# A retained kernel auxiliary whose download failed
+# transiently recovers inside the auxiliary wait: the
+# wait requests the kernel auxiliary recheck (and
+# touches .changed), and only then does the stub kernel
+# build, as the flatpak recovery case proves for its
+# auxiliary.
+printf '%s' "<resultlist><result project='buildcrab:stage2-rpm-i586-kernel' repository='standard' arch='x86_64'><status package='kernel-obs-build' code='blocked'><details>downloading 3 dod packages</details></status></result></resultlist>" \
+    > "$tmp/prov-i586-aux-live"
+export PROVISION_AUX_RESULT="$tmp/prov-i586-aux-live"
+export PROVISION_AUX_SUCCESS="$tmp/prov-i586-aux-result"
+set +e
+run_provision_stub_raw smoke "$i586_result" \
+    "$tmp/prov-i586-recheck" "$HARNESS_DIR" \
+    "$tmp/i586-tumbleweed.conf" i586 rpm factory-i586
+i586_code=$?
+set -e
+unset PROVISION_AUX_RESULT PROVISION_AUX_SUCCESS
+[ "$i586_code" -eq 0 ] \
+    || fail_test "kernel auxiliary recheck recovery failed: $(cat "$tmp/prov-i586-recheck.out")"
+grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-rpm-i586-kernel.recheck buildcrab:stage2-rpm-i586-kernel/standard' \
+    "$tmp/prov-i586-recheck/podman.log" \
+    || fail_test "auxiliary wait requested no kernel recheck: $(cat "$tmp/prov-i586-recheck/podman.log")"
+grep -qxF 'touch /srv/obs/dods/.changed' \
+    "$tmp/prov-i586-recheck/podman.log" \
+    || fail_test "kernel auxiliary wait touched no .changed"
+# The modelled host is the stub's, not the suite's: a
+# foreign host refuses the i586 fixture by name before
+# any request, on whatever machine runs the suite.
+export PROVISION_HOST_ARCH=aarch64
+export PROVISION_AUX_RESULT="$tmp/prov-i586-aux-result"
+set +e
+run_provision_stub_raw smoke "$i586_result" \
+    "$tmp/prov-i586-foreign-host" "$HARNESS_DIR" \
+    "$tmp/i586-tumbleweed.conf" i586 rpm factory-i586
+i586_code=$?
+set -e
+unset PROVISION_HOST_ARCH PROVISION_AUX_RESULT
+[ "$i586_code" -ne 0 ] \
+    || fail_test "factory-i586 provision accepted an aarch64 host"
+grep -qF 'i586 fixture requires an x86_64 host (host is aarch64)' \
+    "$tmp/prov-i586-foreign-host.out" \
+    || fail_test "foreign-host refusal unnamed: $(cat "$tmp/prov-i586-foreign-host.out")"
+[ ! -e "$tmp/prov-i586-foreign-host/count" ] \
+    || fail_test "foreign-host provision sent requests before refusing"
 # The arch auxiliary (extra repository) has no packages
 # to wait on, so its recheck rides the main waits: a
 # stubbed arch provision requests both projects.

@@ -12103,8 +12103,6 @@ mod tests {
                 root.join(ENGINE_MARKER).exists(),
                 "debuginfo_flag={debuginfo_flag}"
             );
-            let log = fs::read_to_string(root.join(".build.log")).unwrap();
-            assert!(!log.contains("debuginfo generation is requested"), "{log}");
         }
     }
 

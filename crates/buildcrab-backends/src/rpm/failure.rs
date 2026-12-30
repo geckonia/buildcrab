@@ -106,6 +106,66 @@ fn error_body(line: &str) -> &str {
     line.get(6..).unwrap_or_default().trim_start()
 }
 
+/// The text after an anchored `line N:` spec-error prefix,
+/// when the body carries that exact shape.
+fn spec_line_rest(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix("line ")?;
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    rest[digits..].strip_prefix(": ")
+}
+
+/// A macro-expansion error body: `macro`/`Macro` leading
+/// the body (or the spec line naming one), never a macro
+/// merely mentioned in another diagnostic.
+fn is_macro_error(body: &str) -> bool {
+    let body = spec_line_rest(body).unwrap_or(body);
+    if body.starts_with("unterminated macro") || body.starts_with("Unterminated macro") {
+        return true;
+    }
+    ["macro", "Macro"].iter().any(|word| {
+        body.strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with([' ', '%']))
+    })
+}
+
+/// A spec parse error body, anchored on rpmbuild's shapes.
+fn is_spec_error(body: &str) -> bool {
+    body.starts_with("Unknown tag")
+        || body.starts_with("Failed to read spec")
+        || spec_line_rest(body).is_some()
+}
+
+/// One line of patch-tool output naming a failed patch:
+/// the stock patch macro's verdict, GNU patch's hunk
+/// verdicts, or git-apply's refusal. Recipe text merely
+/// mentioning a patch or an application is not one.
+fn patch_failure_line(line: &str) -> bool {
+    let line = line.trim();
+    if line == "Patch failed! Please fix."
+        || line.ends_with("patch does not apply")
+        || line.contains("does not apply (enforce with -f)")
+    {
+        return true;
+    }
+    let digits_then = |text: &str, tail: &str| {
+        let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        digits > 0 && text[digits..].starts_with(tail)
+    };
+    if let Some(rest) = line.strip_prefix("Hunk #") {
+        return digits_then(rest, " FAILED");
+    }
+    // GNU patch summary: `1 out of 1 hunk FAILED ...`.
+    let Some((failed, rest)) = line.split_once(" out of ") else {
+        return false;
+    };
+    !failed.is_empty()
+        && failed.bytes().all(|b| b.is_ascii_digit())
+        && (digits_then(rest, " hunk FAILED") || digits_then(rest, " hunks FAILED"))
+}
+
 /// Only the anchored `error: Bad exit status from ... (%section)`
 /// line names the failing section.
 fn failing_section(errors: &[String]) -> Option<String> {
@@ -141,11 +201,7 @@ pub fn classify_rpmbuild(exit_code: Option<i32>, output: &str) -> RpmbuildOutcom
             .iter()
             .any(|line| error_body(line).starts_with(marker))
     };
-    let contains = |marker: &str| errors.iter().any(|line| line.contains(marker));
-    let patch_failed = output.lines().any(|line| {
-        let line = line.trim();
-        line.contains("Patch failed") || line.contains("does not apply")
-    });
+    let patch_failed = output.lines().any(patch_failure_line);
     // The probe ends a tool-contract failure with its own
     // diagnostic after replaying the captured logs, so it
     // anchors as the final error line and outranks every
@@ -183,21 +239,22 @@ pub fn classify_rpmbuild(exit_code: Option<i32>, output: &str) -> RpmbuildOutcom
         FailureKind::MissingBuildDependencies
     } else if has("Bad source") || has("Bad patch") {
         FailureKind::MissingSource
-    } else if contains("Installed (but unpackaged) file(s) found") {
+    } else if has("Installed (but unpackaged) file(s) found") {
         FailureKind::UnpackagedFiles
-    } else if contains("File not found") || contains("No such file") {
+    } else if has("File not found") || has("No such file") {
         FailureKind::MissingFiles
-    } else if contains("Architecture is not included")
-        || contains("is not included in this architecture")
+    } else if has("Architecture is not included")
+        || errors
+            .iter()
+            .any(|line| error_body(line).ends_with("is not included in this architecture"))
     {
         FailureKind::ArchExcluded
-    } else if contains("Unknown tag")
-        || contains("Failed to read spec")
-        || contains("line ") && contains(": ")
-    {
-        FailureKind::SpecError
-    } else if contains("macro") || contains("Macro") {
+    } else if errors.iter().any(|line| is_macro_error(error_body(line))) {
+        // Before the spec shape: a macro error on a spec
+        // line carries both, and the macro is the verdict.
         FailureKind::MacroError
+    } else if errors.iter().any(|line| is_spec_error(error_body(line))) {
+        FailureKind::SpecError
     } else {
         FailureKind::Unknown
     };
@@ -413,7 +470,7 @@ mod tests {
         assert_eq!(
             kind(
                 Some(1),
-                "hunk does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%build)\n"
+                "error: demo.c: patch does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%build)\n"
             ),
             FailureKind::BuildScriptFailed
         );
@@ -427,9 +484,76 @@ mod tests {
         assert_eq!(
             kind(
                 Some(1),
-                "hunk does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%prep)\n"
+                "error: demo.c: patch does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%prep)\n"
             ),
             FailureKind::PatchFailed
+        );
+        // The patch tool's own shapes classify in %prep.
+        for marker in [
+            "Hunk #2 FAILED at 10.\n",
+            "1 out of 1 hunk FAILED -- saving rejects to file demo.c.rej\n",
+            "2 out of 3 hunks FAILED -- saving rejects to file demo.c.rej\n",
+        ] {
+            assert_eq!(
+                kind(
+                    Some(1),
+                    &format!("{marker}error: Bad exit status from /var/tmp/rpm-tmp (%prep)\n")
+                ),
+                FailureKind::PatchFailed,
+                "{marker:?}"
+            );
+        }
+        // Recipe text mentioning the phrases is not the
+        // patch tool failing.
+        for marker in [
+            "the patch failed to impress\n",
+            "Patch failed, retrying with the fallback\n",
+            "this does not apply to us\n",
+            "Hunk #2 failed at 10.\n",
+        ] {
+            assert_eq!(
+                kind(
+                    Some(1),
+                    &format!("{marker}error: Bad exit status from /var/tmp/rpm-tmp (%prep)\n")
+                ),
+                FailureKind::BuildScriptFailed,
+                "{marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signatures_anchor_on_rpmbuild_shapes() {
+        // A line mentioning a line, a colon, or a macro is
+        // not a spec or macro error.
+        for output in [
+            "error: command line : unknown flag\n",
+            "error: deadline 12: exceeded\n",
+            "error: line twelve: bad preamble\n",
+            "error: something about a macro here\n",
+            "error: note: File not found in the log\n",
+            "error: note: Installed (but unpackaged) file(s) found: demo\n",
+        ] {
+            assert_eq!(kind(Some(1), output), FailureKind::Unknown, "{output:?}");
+        }
+        // A macro error on a spec line is a macro error,
+        // not the generic spec-line shape.
+        assert_eq!(
+            kind(Some(1), "error: line 12: macro expansion failed\n"),
+            FailureKind::MacroError
+        );
+        assert_eq!(
+            kind(Some(1), "error: Macro %demo has empty body\n"),
+            FailureKind::MacroError
+        );
+        // The spec-read failure names its errno; it is a
+        // spec error, not a missing %files entry.
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: Failed to read spec file demo.spec: No such file or directory\n"
+            ),
+            FailureKind::SpecError
         );
     }
 

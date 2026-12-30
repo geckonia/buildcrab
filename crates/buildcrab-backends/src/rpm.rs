@@ -898,29 +898,10 @@ impl RpmBackend {
             {
                 continue;
             }
-            let directory = artifact.directory.to_string_lossy();
-            lint_files.push(if directory.starts_with('/') {
-                (format!("{directory}/{}", artifact.file_name), true)
-            } else {
-                (
-                    format!(
-                        "/{}/{}",
-                        buildcrab_core::backend::posix_path(&artifact.directory)?,
-                        artifact.file_name
-                    ),
-                    false,
-                )
-            });
+            lint_files.push(executor_join(&artifact.directory, &artifact.file_name)?);
         }
         let other = layout.other.clone();
-        let rpmlint_log = if other.is_absolute() {
-            format!("{}/rpmlint.log", other.to_string_lossy())
-        } else {
-            format!(
-                "/{}/rpmlint.log",
-                buildcrab_core::backend::posix_path(&other)?
-            )
-        };
+        let (rpmlint_log, other_absolute) = executor_join(&other, "rpmlint.log")?;
         // rpmlint.log is a declared output, so the spec is
         // required and the step always writes the log (see
         // `rpmlint::RPMLINT_SCRIPT` for the write paths and
@@ -1029,8 +1010,8 @@ impl RpmBackend {
             StepText::literal("-c"),
             StepText::literal(rpmlint::RPMLINT_SCRIPT),
             StepText::literal("buildcrab-rpmlint"),
-            step_path(&rpmlint_log, other.is_absolute())?,
-            step_path(log_dir, other.is_absolute())?,
+            step_path(&rpmlint_log, other_absolute)?,
+            step_path(log_dir, other_absolute)?,
         ];
         for (file, absolute) in &lint_files {
             rpmlint_args.push(step_path(file, *absolute)?);
@@ -1071,14 +1052,7 @@ impl RpmBackend {
         )?);
         if summary.dynamic_build_requires {
             let probe = rpmbuild_command_for_stage(&config, &staged_request, Stage::BuildRequires)?;
-            let generated = if other.is_absolute() {
-                format!("{}/_generated_buildreqs", other.to_string_lossy())
-            } else {
-                format!(
-                    "/{}/_generated_buildreqs",
-                    buildcrab_core::backend::posix_path(&other)?
-                )
-            };
+            let (generated, generated_absolute) = executor_join(&other, "_generated_buildreqs")?;
             let srpms = layout.srpms.clone();
             let (srpms_text, srpms_absolute) = build::executor_path_text(&srpms)?;
             // Static baseline command: rpmspec with the probe
@@ -1132,7 +1106,7 @@ impl RpmBackend {
                 StepText::literal("-c"),
                 StepText::literal(genbuildreqs::PROBE_SCRIPT),
                 StepText::literal("buildcrab-genbuildreqs"),
-                step_path(&generated, other.is_absolute())?,
+                step_path(&generated, generated_absolute)?,
                 step_path(&srpms_text, srpms_absolute)?,
                 StepText::literal((static_args.len() + 1).to_string()),
                 StepText::literal((probe.command.args().len() + 1).to_string()),
@@ -1189,19 +1163,9 @@ impl RpmBackend {
                             package.source
                         ))
                     })?;
-                let directory = source.directory.to_string_lossy();
-                args.push(step_path(
-                    &if directory.starts_with('/') {
-                        format!("{directory}/{}", source.file_name)
-                    } else {
-                        format!(
-                            "/{}/{}",
-                            buildcrab_core::backend::posix_path(&source.directory)?,
-                            source.file_name
-                        )
-                    },
-                    source.directory.is_absolute(),
-                )?);
+                let (source_path, source_absolute) =
+                    executor_join(&source.directory, &source.file_name)?;
+                args.push(step_path(&source_path, source_absolute)?);
                 args.push(StepText::literal(package.generated.clone()));
                 args.push(StepText::literal(package.target_arch.clone()));
                 args.push(StepText::literal(package.target_type.clone()));
@@ -2397,6 +2361,19 @@ pub(crate) fn input_source(
     Ok(InputSource::File(sources.join(cleaned)))
 }
 
+/// One file under a layout directory as executor argv
+/// text plus its already-absolute flag, through the shared
+/// layout conversion: a non-UTF-8 or host-shaped directory
+/// refuses naming the path instead of travelling lossily
+/// as a replacement-character path that does not exist.
+fn executor_join(directory: &Path, file_name: &str) -> Result<(String, bool), BackendError> {
+    let (directory, absolute) = build::executor_path_text(directory)?;
+    Ok((
+        format!("{}/{file_name}", directory.trim_end_matches('/')),
+        absolute,
+    ))
+}
+
 /// The rpm `_topdir` implied by the contract layout: `SOURCES`,
 /// `BUILD`, `RPMS`, and `SRPMS` are siblings under it. A layout
 /// that does not have that shape cannot drive `rpmbuild` through
@@ -2679,6 +2656,29 @@ impl RecipeBackend for RpmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_join_judges_the_directory() {
+        assert_eq!(
+            executor_join(Path::new("OTHER"), "rpmlint.log").unwrap(),
+            ("/OTHER/rpmlint.log".to_owned(), false)
+        );
+        assert_eq!(
+            executor_join(Path::new("/srv/OTHER"), "rpmlint.log").unwrap(),
+            ("/srv/OTHER/rpmlint.log".to_owned(), true)
+        );
+        assert_eq!(
+            executor_join(Path::new("/"), "rpmlint.log").unwrap(),
+            ("/rpmlint.log".to_owned(), true)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let directory = PathBuf::from(std::ffi::OsStr::from_bytes(b"/srv/\xffOTHER"));
+            let error = executor_join(&directory, "rpmlint.log").unwrap_err();
+            assert!(error.to_string().contains("UTF-8"), "{error}");
+        }
+    }
 
     #[test]
     fn read_spec_source_refuses_legacy_bytes() {

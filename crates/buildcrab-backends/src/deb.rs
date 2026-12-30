@@ -170,18 +170,22 @@ fn check_duplicate_fields(paragraph: &Paragraph, what: &str) -> Result<(), Backe
 
 /// One dependency entry: name is its first relation's package
 /// name, constraint is the entry verbatim for apt/dpkg.
-fn dependencies(field: &str) -> Result<Vec<Dependency>, BackendError> {
+fn dependencies(
+    what: &str,
+    field_name: &str,
+    field: &str,
+) -> Result<Vec<Dependency>, BackendError> {
     let mut deps = Vec::new();
     for entry in field.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
-            return Err(BackendError::InvalidRecipe(
-                "build dependency field has an empty entry".into(),
-            ));
+            return Err(BackendError::InvalidRecipe(format!(
+                "{what}: {field_name} field has an empty entry"
+            )));
         }
         if entry.contains("${") {
             return Err(BackendError::Unsupported(format!(
-                "build dependency {entry:?} uses a substvar; declaration cannot resolve it"
+                "{what}: {field_name} entry {entry:?} uses a substvar; declaration cannot resolve it"
             )));
         }
         let name = entry
@@ -190,7 +194,7 @@ fn dependencies(field: &str) -> Result<Vec<Dependency>, BackendError> {
             .unwrap_or_default();
         if !valid_package_name(name) {
             return Err(BackendError::InvalidRecipe(format!(
-                "build dependency entry {entry:?} has invalid package name {name:?}"
+                "{what}: {field_name} entry {entry:?} has invalid package name {name:?}"
             )));
         }
         let dep = Dependency {
@@ -318,32 +322,41 @@ fn aggregate_architectures(values: Vec<String>) -> Vec<String> {
     }
 }
 
-/// Build dependencies from a Source paragraph (`debian/control`)
-/// or the `.dsc` paragraph: the same fields, the same refusal of
-/// build conflicts declaration cannot represent.
-fn build_dependencies(paragraph: &Paragraph, what: &str) -> Result<Vec<Dependency>, BackendError> {
+/// Build dependencies and conflicts from a Source
+/// paragraph (`debian/control`) or the `.dsc` paragraph:
+/// conflicts carry on the declaration surface for the
+/// caller's solver to exclude.
+fn build_dependencies(
+    paragraph: &Paragraph,
+    what: &str,
+) -> Result<(Vec<Dependency>, Vec<Dependency>), BackendError> {
     let mut deps = Vec::new();
     for field in ["Build-Depends", "Build-Depends-Arch", "Build-Depends-Indep"] {
         if let Some(value) = paragraph.get(field) {
-            deps.extend(dependencies(&value)?);
+            deps.extend(dependencies(what, field, &value)?);
         }
     }
-    // Declaration has no conflicts field, so root prep cannot
-    // honour Build-Conflicts*: fail closed naming the field
-    // rather than dropping it and failing later in
-    // dpkg-checkbuilddeps.
+    let mut conflicts = Vec::new();
     for field in [
         "Build-Conflicts",
         "Build-Conflicts-Arch",
         "Build-Conflicts-Indep",
     ] {
-        if paragraph.get(field).is_some() {
-            return Err(BackendError::Unsupported(format!(
-                "{what}: {field} is not modelled; declaration cannot represent build conflicts"
-            )));
+        if let Some(value) = paragraph.get(field) {
+            conflicts.extend(dependencies(what, field, &value)?);
         }
     }
-    Ok(deps)
+    Ok((deps, conflicts))
+}
+
+/// Conflicts deduped across fields and merged sources,
+/// first occurrence winning.
+fn dedup_conflicts(conflicts: Vec<Dependency>) -> Vec<Dependency> {
+    let mut seen = std::collections::HashSet::new();
+    conflicts
+        .into_iter()
+        .filter(|conflict| seen.insert((conflict.name.clone(), conflict.constraint.clone())))
+        .collect()
 }
 
 /// The toolchain metapackage is declared once: an unconditional
@@ -2087,6 +2100,7 @@ struct DscDeclared {
 struct ControlDeclared {
     source: String,
     deps: Vec<Dependency>,
+    conflicts: Vec<Dependency>,
     outputs: Vec<Output>,
     output_arches: Vec<String>,
     names: Vec<String>,
@@ -2097,6 +2111,7 @@ fn parse_control(text: &str, what: &str, arch: &str) -> Result<ControlDeclared, 
     let control = parse(text, what)?;
     let mut source_name = None;
     let mut deps = Vec::new();
+    let mut conflicts = Vec::new();
     let mut outputs = Vec::new();
     let mut output_arches = Vec::new();
     let mut names = Vec::new();
@@ -2127,7 +2142,9 @@ fn parse_control(text: &str, what: &str, arch: &str) -> Result<ControlDeclared, 
                 )));
             }
             source_name = Some(name);
-            deps.extend(build_dependencies(&paragraph, what)?);
+            let (paragraph_deps, paragraph_conflicts) = build_dependencies(&paragraph, what)?;
+            deps.extend(paragraph_deps);
+            conflicts.extend(paragraph_conflicts);
         } else if let Some(name) = paragraph.get("Package") {
             if !valid_package_name(&name) {
                 return Err(BackendError::InvalidRecipe(format!(
@@ -2230,6 +2247,7 @@ fn parse_control(text: &str, what: &str, arch: &str) -> Result<ControlDeclared, 
     Ok(ControlDeclared {
         source,
         deps,
+        conflicts,
         outputs,
         output_arches,
         names,
@@ -3107,7 +3125,7 @@ fn declare_transform(
     // overlay carries it, else the template `Package-List`,
     // else `Binary` + `Architecture` (per-package
     // architectures unknown, so no invented `.deb` names).
-    let mut deps = build_dependencies(paragraph, ".dsc")?;
+    let (mut deps, mut conflicts) = build_dependencies(paragraph, ".dsc")?;
     let (mut outputs, output_arches, control_names, control_aggregate) = if overlays
         .iter()
         .any(|name| name == "debian.control")
@@ -3126,6 +3144,7 @@ fn declare_transform(
             )));
         }
         deps.extend(control.deps);
+        conflicts.extend(control.conflicts);
         (
             control.outputs,
             control
@@ -3507,6 +3526,7 @@ fn declare_transform(
         declaration: Declaration {
             inputs,
             dependencies: finish_dependencies(deps),
+            conflicts: dedup_conflicts(conflicts),
             outputs,
             ..Default::default()
         },
@@ -4494,7 +4514,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             named_value(&format)
         )));
     };
-    let deps = build_dependencies(&paragraph, ".dsc")?;
+    let (deps, conflicts) = build_dependencies(&paragraph, ".dsc")?;
     let DscPackages {
         mut outputs,
         output_arches,
@@ -4670,6 +4690,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         declaration: Declaration {
             inputs,
             dependencies: finish_dependencies(deps),
+            conflicts: dedup_conflicts(conflicts),
             outputs,
             ..Default::default()
         },
@@ -4889,6 +4910,7 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
         Declaration {
             inputs,
             dependencies: finish_dependencies(control.deps),
+            conflicts: dedup_conflicts(control.conflicts),
             outputs,
             ..Default::default()
         },
@@ -7936,32 +7958,49 @@ mod tests {
     }
 
     #[test]
-    fn build_conflicts_refused() {
-        // Declaration has no conflicts field, so root prep
-        // cannot honour Build-Conflicts*: fail closed naming
-        // the field instead of silently dropping it, in any
-        // case and whatever the value.
+    fn build_conflicts_carried() {
+        // Build-Conflicts* carries on the declaration
+        // surface for the caller's solver to exclude, in
+        // any case.
         for (field, value) in [
             ("Build-Conflicts", "gcc-12"),
             ("Build-Conflicts-Arch", "gcc-12"),
             ("Build-Conflicts-Indep", "gcc-12"),
-            ("build-conflicts", "${misc:Conflicts}"),
+            ("build-conflicts", "gcc-12"),
         ] {
             let control =
                 format!("Source: hello\n{field}: {value}\n\nPackage: hello\nArchitecture: amd64\n");
             let (dir, request) = fixture(&control);
-            let result = DebBackend::new().declare(&request);
-            assert!(
-                matches!(&result, Err(BackendError::Unsupported(message))
-                    if message.to_ascii_lowercase().contains(&field.to_ascii_lowercase())),
-                "{field}: {value}: {result:?}"
-            );
+            let declaration = DebBackend::new().declare(&request).unwrap();
+            assert_eq!(declaration.conflicts.len(), 1, "{field}");
+            assert_eq!(declaration.conflicts[0].name, "gcc-12", "{field}");
             let _ = std::fs::remove_dir_all(dir);
         }
-        // In a binary paragraph the field is not read either.
+        // In a binary paragraph the field is not read.
         assert!(declare_err(
             "Source: hello\n\nPackage: hello\nArchitecture: amd64\nBuild-Conflicts: gcc-12\n"
         ));
+        // A malformed entry names its field, conflicts
+        // included: the diagnostic identifies which field
+        // to fix, not a generic build dependency.
+        for (field, value) in [
+            ("Build-Depends", "!"),
+            ("Build-Depends-Arch", "!"),
+            ("Build-Depends-Indep", "!"),
+            ("Build-Conflicts", "gcc-12,,clang"),
+            ("Build-Conflicts-Arch", "!"),
+            ("Build-Conflicts-Indep", "${substvar}"),
+        ] {
+            let control =
+                format!("Source: hello\n{field}: {value}\n\nPackage: hello\nArchitecture: amd64\n");
+            let (dir, request) = fixture(&control);
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(
+                error.to_string().contains(field),
+                "{field}: {value}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     const DSC: &str = "Format: 3.0 (native)\nSource: hello\nBinary: hello, hello-data\nArchitecture: amd64 all\nVersion: 1.0\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\n hello-data deb misc optional arch=all\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.tar.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.tar.gz\n";
@@ -9702,10 +9741,6 @@ mod tests {
             (
                 DSC.replace("Architecture: amd64 all", "Architecture: arm64"),
                 "Architecture",
-            ),
-            (
-                DSC.replace("Build-Depends:", "Build-Conflicts: gcc\nBuild-Depends:"),
-                "Build-Conflicts",
             ),
         ] {
             let error = dsc_err(&dsc, &["hello_1.0.tar.gz"]);

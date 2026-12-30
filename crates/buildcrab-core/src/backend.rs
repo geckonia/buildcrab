@@ -77,6 +77,10 @@ pub struct Output {
 pub struct Declaration {
     pub inputs: Vec<Input>,
     pub dependencies: Vec<Dependency>,
+    /// Packages the build root must not contain
+    /// (`BuildConflicts:`): carried for the caller's
+    /// solver to exclude, never installed.
+    pub conflicts: Vec<Dependency>,
     pub outputs: Vec<Output>,
     /// Auxiliary-package media (source/debug disposition),
     /// in medium order. Empty when the backend has no
@@ -396,25 +400,51 @@ impl BuildPlan {
             }
         }
         let mut dependency_names = std::collections::BTreeSet::new();
-        for dependency in &self.declaration.dependencies {
+        for (dependency, conflict) in self
+            .declaration
+            .dependencies
+            .iter()
+            .map(|dependency| (dependency, false))
+            .chain(
+                self.declaration
+                    .conflicts
+                    .iter()
+                    .map(|dependency| (dependency, true)),
+            )
+        {
+            let kind = if conflict { "conflict" } else { "dependency" };
             if validate_declaration_name("name", &dependency.name).is_err() {
                 // The name itself is never echoed: a refused
                 // name can carry credentials.
-                return Err(unsupported(
-                    "declared dependency name is not a bounded opaque name".to_owned(),
-                ));
+                return Err(unsupported(format!(
+                    "declared {kind} name is not a bounded opaque name"
+                )));
             }
             if let Some(constraint) = &dependency.constraint
                 && validate_declaration_constraint(constraint).is_err()
             {
                 return Err(unsupported(format!(
-                    "declared dependency {:?} carries an invalid constraint",
+                    "declared {kind} {:?} carries an invalid constraint",
                     dependency.name
                 )));
             }
-            if !dependency_names.insert((dependency.name.clone(), dependency.constraint.clone())) {
+            if !dependency_names.insert((
+                dependency.name.clone(),
+                dependency.constraint.clone(),
+                conflict,
+            )) {
                 return Err(unsupported(format!(
-                    "declaration repeats dependency {:?}",
+                    "declaration repeats {kind} {:?}",
+                    dependency.name
+                )));
+            }
+            if dependency_names.contains(&(
+                dependency.name.clone(),
+                dependency.constraint.clone(),
+                !conflict,
+            )) {
+                return Err(unsupported(format!(
+                    "declaration both requires and conflicts {:?}",
                     dependency.name
                 )));
             }
@@ -2032,6 +2062,69 @@ mod tests {
             constraint: None,
         });
         assert!(plan.validate().is_err());
+        // Repeated conflicts refuse as conflicts, and an
+        // identical require/conflict tuple refuses: the
+        // same name under distinct constraints stays
+        // allowed on both sides.
+        let conflict = |constraint: Option<&str>| Dependency {
+            name: "compiler".into(),
+            constraint: constraint.map(str::to_owned),
+        };
+        let mut plan = valid_plan();
+        plan.declaration.conflicts = vec![
+            Dependency {
+                name: "bad".into(),
+                constraint: None,
+            },
+            Dependency {
+                name: "bad".into(),
+                constraint: None,
+            },
+        ];
+        let error = plan.validate().unwrap_err();
+        assert!(error.to_string().contains("repeats conflict"), "{error}");
+        let mut plan = valid_plan();
+        plan.declaration.conflicts = vec![conflict(None)];
+        let error = plan.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("both requires and conflicts"),
+            "{error}"
+        );
+        let mut plan = valid_plan();
+        plan.declaration.dependencies[0].constraint = Some("compiler >= 1".into());
+        plan.declaration.conflicts = vec![conflict(Some("compiler < 1"))];
+        assert!(plan.validate().is_ok());
+        let mut plan = valid_plan();
+        plan.declaration.conflicts = vec![
+            conflict(Some("compiler < 1")),
+            conflict(Some("compiler >= 2")),
+        ];
+        assert!(plan.validate().is_ok());
+        // Name and constraint errors name conflicts as
+        // conflicts, not dependencies.
+        let mut plan = valid_plan();
+        plan.declaration.conflicts = vec![Dependency {
+            name: "token:SECRET".into(),
+            constraint: None,
+        }];
+        let error = plan.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("declared conflict name"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+        let mut plan = valid_plan();
+        plan.declaration.conflicts = vec![Dependency {
+            name: "bad".into(),
+            constraint: Some("   ".into()),
+        }];
+        let error = plan.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("declared conflict \"bad\" carries an invalid constraint"),
+            "{error}"
+        );
         // Declared output kind no spec collects.
         let mut plan = valid_plan();
         plan.declaration.outputs[0].kind = "other-kind".into();

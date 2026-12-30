@@ -61,7 +61,7 @@ pub use changelog::{escape_changelog_percent, stamp_changelog};
 pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
-pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec};
+pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec, parse_spec_for_arch};
 
 /// Read the spec source as UTF-8 text, refusing legacy
 /// bytes. Stock evidence: rpm itself refuses non-UTF-8
@@ -315,14 +315,7 @@ impl RpmBackend {
         sidecar: Option<&modulemd::ModulemdSidecar>,
     ) -> Result<Declaration, BackendError> {
         let generated = &derivation.packages;
-        validate_declaration(request, summary)?;
-        if !summary.build_conflicts.is_empty() {
-            return Err(BackendError::Unsupported(
-                "BuildConflicts cannot be honoured by root preparation; refusing \
-                 to drop the conflict"
-                    .into(),
-            ));
-        }
+        validate_declaration(request, summary, &self.config)?;
         // Dynamic build-requires declares the static set; the
         // generated set is probed in the plan and, when the root
         // does not satisfy it, reported as a typed
@@ -500,6 +493,7 @@ impl RpmBackend {
         let mut declaration = Declaration {
             inputs,
             dependencies: dedup_dependencies(&summary.build_requires),
+            conflicts: dedup_dependencies(&summary.build_conflicts),
             outputs,
             ..Default::default()
         };
@@ -592,7 +586,13 @@ impl RpmBackend {
         let path = recipe_inside_sources(request)?;
         let raw_source = read_spec_source(&path)?;
         let source = substitute_recipe_tokens(&raw_source, request)?;
-        let summary = parse_spec(&source)?;
+        // Caller and distro macros override arch-family
+        // names exactly as spec definitions do: the scan
+        // judges conditional certainty against them, never
+        // by the standard expansion of an overridden name.
+        let overridden = macro_override_names(request, &config)?;
+        let summary =
+            spec::parse_spec_for_arch_and_overrides(&source, Some(request.arch()), &overridden)?;
         // The scheduler release stamps the build, as stock
         // obs-build stamps it: defining the %release macro
         // alone does not move the spec Release tag, so a
@@ -603,7 +603,11 @@ impl RpmBackend {
         let (source, summary) = match effective_release {
             Some(release) if release != summary.release => {
                 let stamped = stamp_release(&source, release)?;
-                let stamped_summary = parse_spec(&stamped)?;
+                let stamped_summary = spec::parse_spec_for_arch_and_overrides(
+                    &stamped,
+                    Some(request.arch()),
+                    &overridden,
+                )?;
                 if stamped_summary.release != release
                     || stamped_summary.name != summary.name
                     || stamped_summary.version != summary.version
@@ -821,7 +825,11 @@ impl RpmBackend {
         // original beside it.
         let recipe_contents = if let Some(changelog) = request.changelog() {
             let stamped = changelog::stamp_changelog(&source, changelog)?;
-            let stamped_summary = parse_spec(&stamped)?;
+            let stamped_summary = spec::parse_spec_for_arch_and_overrides(
+                &stamped,
+                Some(request.arch()),
+                &overridden,
+            )?;
             let stamped_declaration = self.declaration_from_derivations(
                 request,
                 &stamped_summary,
@@ -1281,7 +1289,9 @@ impl RpmBackend {
         let path = recipe_inside_sources(request)?;
         let raw_source = read_spec_source(&path)?;
         let source = substitute_recipe_tokens(&raw_source, request)?;
-        let summary = parse_spec(&source)?;
+        let overridden = macro_override_names(request, &self.config)?;
+        let summary =
+            spec::parse_spec_for_arch_and_overrides(&source, Some(request.arch()), &overridden)?;
         self.declaration(request, &summary)
     }
 }
@@ -1709,38 +1719,6 @@ fn apply_reproducible_profile(
     Ok(())
 }
 
-/// The definition directive a trimmed recipe line carries
-/// (`%define`, `%global`, `%undefine`, and the braced
-/// `%{define:...}` spellings), as `(directive, rest,
-/// braced)`. The unbraced directive must end at a boundary,
-/// so a macro named e.g. `%define_foo` is not a definition;
-/// the braced form carries the name directly.
-fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)> {
-    let (directive, rest, braced) = if let Some(rest) = line.strip_prefix("%define") {
-        ("define", rest, false)
-    } else if let Some(rest) = line.strip_prefix("%global") {
-        ("global", rest, false)
-    } else if let Some(rest) = line.strip_prefix("%undefine") {
-        ("undefine", rest, false)
-    } else if let Some(rest) = line.strip_prefix("%{define:") {
-        ("define", rest, true)
-    } else if let Some(rest) = line.strip_prefix("%{global:") {
-        ("global", rest, true)
-    } else {
-        let rest = line.strip_prefix("%{undefine:")?;
-        ("undefine", rest, true)
-    };
-    if !braced
-        && rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    Some((directive, rest, braced))
-}
-
 /// Judge recipe macro definitions against the reproducible
 /// profile. A spec `%define`/`%global` of a profile macro
 /// to a non-profile value, or a `%undefine` of one, refuses
@@ -1757,152 +1735,102 @@ fn recipe_definition_directive(line: &str) -> Option<(&'static str, &str, bool)>
 /// epoch. Consistent, equivalent-spelling, or unthreaded
 /// literal definitions pass. Only the plausible
 /// line shapes are judged (`%define`, `%global`,
-/// `%undefine`, and the `%{define:...}` spellings, with
+/// `%undefine`, and the braced colon and whitespace
+/// spellings, every complete directive in a line, with
 /// option flags and backslash continuations joined);
 /// anything more exotic is detection-gate territory, never
 /// silently claimed reproducible.
 fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), BackendError> {
     use buildcrab_core::reproducible::{RPM_PROFILE_MACROS, rpm_profile_macro_value_accepted};
-    // Join backslash continuations only while the logical
-    // line is a definition directive, so a definition split
-    // across lines judges as the one definition rpm reads.
-    // A standalone comment or %dnl line does not continue
-    // whatever it ends with (the macro-file Continuation
-    // rule in config.rs), and neither does any other
-    // non-definition line: joining those would swallow the
-    // next definition into a line this scan skips. Inside a
-    // continued definition every line joins physically,
-    // comments included. Only an odd number of backslashes
-    // at exact end of line continues a recipe definition:
-    // a double backslash or a backslash followed by
-    // trailing whitespace ends it, and the next line
-    // judges on its own.
-    let mut logical_lines: Vec<String> = Vec::new();
-    let mut pending: Option<String> = None;
-    for line in source.lines() {
-        let continues =
-            pending.is_some() || recipe_definition_directive(line.trim_ascii_start()).is_some();
-        let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
-        let head = (trailing % 2 == 1).then(|| &line[..line.len() - 1]);
-        match (continues, head) {
-            (true, Some(head)) => {
-                let mut logical = pending.take().unwrap_or_default();
-                logical.push_str(head);
-                pending = Some(logical);
-            }
-            (true, None) => {
-                let mut logical = pending.take().unwrap_or_default();
-                logical.push_str(line);
-                logical_lines.push(logical);
-            }
-            (false, _) => logical_lines.push(line.to_owned()),
-        }
-    }
-    if let Some(logical) = pending {
-        logical_lines.push(logical);
-    }
+    // Judge over logical lines: a directive split by a
+    // backslash continuation before or inside its name
+    // is the one directive rpm reads.
+    let logical_lines = scan::definition_logical_lines(source);
     for line in &logical_lines {
-        let line = line.trim_ascii_start();
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((directive, rest, braced)) = recipe_definition_directive(line) else {
-            continue;
-        };
-        let mut tokens = rest.split_ascii_whitespace();
-        let mut name = None;
-        for token in tokens.by_ref() {
-            if token.starts_with('-') {
+        // rpm expands macros in comment lines and a
+        // definition there executes wherever it stands;
+        // several braced definitions on one line each
+        // execute, and a glued name (`%globalize`) is not
+        // a directive but does not hide a real one after
+        // it. Judge every complete directive in the line
+        // through the shared recognition.
+        for definition in scan::definition_directives(line.trim_ascii_start()) {
+            let directive = definition.directive;
+            let name = definition.name.as_str();
+            let value = definition
+                .value
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let value = value.as_str();
+            if RPM_PROFILE_MACROS
+                .iter()
+                .any(|(macro_name, _)| *macro_name == name)
+            {
+                if directive == "undefine" {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe undefines reproducible profile macro {name}; \
+                     refusing to build stamped reproducible"
+                    )));
+                }
+                if !rpm_profile_macro_value_accepted(name, value) {
+                    return Err(BackendError::Unsupported(format!(
+                        "recipe defines reproducible profile macro {name} to a \
+                     non-profile value; refusing to build stamped reproducible"
+                    )));
+                }
                 continue;
             }
-            name = Some(token);
-            break;
-        }
-        let Some(name) = name else { continue };
-        // The braced form carries one outer closing brace on
-        // the name (undefine) or the value; strip exactly
-        // that one, so an expansion ending the value
-        // (`-march=%{cpu}`) keeps its own brace for judging.
-        let name = name.split('(').next().unwrap_or(name);
-        let name = if braced {
-            name.strip_suffix('}').unwrap_or(name)
-        } else {
-            name
-        };
-        let value = tokens.collect::<Vec<_>>().join(" ");
-        let value = if braced {
-            value.strip_suffix('}').unwrap_or(&value)
-        } else {
-            &value
-        };
-        let value = value.trim_ascii();
-        if RPM_PROFILE_MACROS
-            .iter()
-            .any(|(macro_name, _)| *macro_name == name)
-        {
-            if directive == "undefine" {
-                return Err(BackendError::Unsupported(format!(
-                    "recipe undefines reproducible profile macro {name}; \
-                     refusing to build stamped reproducible"
-                )));
-            }
-            if !rpm_profile_macro_value_accepted(name, value) {
-                return Err(BackendError::Unsupported(format!(
-                    "recipe defines reproducible profile macro {name} to a \
-                     non-profile value; refusing to build stamped reproducible"
-                )));
-            }
-            continue;
-        }
-        match name {
-            "optflags" => {
-                if directive == "undefine" {
-                    return Err(BackendError::Unsupported(
-                        "recipe undefines reproducible profile macro optflags; \
+            match name {
+                "optflags" => {
+                    if directive == "undefine" {
+                        return Err(BackendError::Unsupported(
+                            "recipe undefines reproducible profile macro optflags; \
                          refusing to build stamped reproducible"
-                            .into(),
-                    ));
-                }
-                if let Some(flag) = refused_cpu_flag(value) {
-                    return Err(BackendError::Unsupported(format!(
-                        "recipe optflags carry {flag}; refusing to build \
+                                .into(),
+                        ));
+                    }
+                    if let Some(flag) = refused_cpu_flag(value) {
+                        return Err(BackendError::Unsupported(format!(
+                            "recipe optflags carry {flag}; refusing to build \
                          stamped reproducible"
-                    )));
+                        )));
+                    }
                 }
-            }
-            "_binary_payload" | "_source_payload" => {
-                if directive == "undefine" {
-                    return Err(BackendError::Unsupported(format!(
-                        "recipe undefines reproducible profile macro {name}; \
+                "_binary_payload" | "_source_payload" => {
+                    if directive == "undefine" {
+                        return Err(BackendError::Unsupported(format!(
+                            "recipe undefines reproducible profile macro {name}; \
                          refusing to build stamped reproducible"
-                    )));
-                }
-                let pinned = judge_payload_value("recipe", name, value)?;
-                if pinned != value {
-                    return Err(BackendError::Unsupported(format!(
-                        "recipe defines reproducible profile macro {name} with \
+                        )));
+                    }
+                    let pinned = judge_payload_value("recipe", name, value)?;
+                    if pinned != value {
+                        return Err(BackendError::Unsupported(format!(
+                            "recipe defines reproducible profile macro {name} with \
                          threaded payload compression that cannot be pinned \
                          in rpmmacros; refusing to build stamped reproducible"
-                    )));
+                        )));
+                    }
                 }
-            }
-            "source_date_epoch" | "_buildtime" => {
-                if directive == "undefine" {
-                    return Err(BackendError::Unsupported(format!(
-                        "recipe undefines reproducible profile macro {name}; \
+                "source_date_epoch" | "_buildtime" => {
+                    if directive == "undefine" {
+                        return Err(BackendError::Unsupported(format!(
+                            "recipe undefines reproducible profile macro {name}; \
                          refusing to build stamped reproducible"
-                    )));
+                        )));
+                    }
+                    judge_epoch_macro_value("recipe", name, value, epoch)?;
                 }
-                judge_epoch_macro_value("recipe", name, value, epoch)?;
-            }
-            _ => {
-                if directive != "undefine"
-                    && let Some(flag) = refused_cpu_flag(value)
-                {
-                    return Err(BackendError::Unsupported(format!(
-                        "recipe defines {name} carrying {flag}; refusing \
+                _ => {
+                    if directive != "undefine"
+                        && let Some(flag) = refused_cpu_flag(value)
+                    {
+                        return Err(BackendError::Unsupported(format!(
+                            "recipe defines {name} carrying {flag}; refusing \
                          to build stamped reproducible"
-                    )));
+                        )));
+                    }
                 }
             }
         }
@@ -2096,6 +2024,7 @@ fn changelog_prose_warning(warning: &str) -> bool {
 pub(crate) fn validate_declaration(
     request: &BuildRequest,
     summary: &SpecSummary,
+    config: &RpmConfig,
 ) -> Result<(), BackendError> {
     build::validate_recipe_path(request.recipe())?;
     recipe_inside_sources(request)?;
@@ -2161,61 +2090,176 @@ pub(crate) fn validate_declaration(
     for input in &summary.inputs {
         input_source(request.sources(), summary, &input.value)?;
     }
-    check_arch_restrictions(request, summary)
+    check_arch_restrictions(request, summary, config)
 }
 
-/// Literal arch restrictions are enforced; a restriction only a
-/// macro could satisfy or violate cannot be verified from the
-/// summary and fails closed as unsupported.
+/// Macro names the caller's environment defines or
+/// undefines: backend config macros, distro `macros`
+/// settings, and caller defines -- the same set
+/// `apply_request_values` applies to the build config. An
+/// arch-family name among them is overridden, so its
+/// standard expansion cannot be trusted wherever the
+/// family judgement runs.
+pub(crate) fn macro_override_names(
+    request: &BuildRequest,
+    config: &RpmConfig,
+) -> Result<Vec<String>, BackendError> {
+    let mut names: Vec<String> = config
+        .macros()
+        .definitions()
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain(config.macros().undefines())
+        .collect();
+    for (key, values) in request.distro().settings() {
+        if key == "macros" && !values.iter().all(|value| value.trim_ascii().is_empty()) {
+            let macros = MacroSet::parse_rpmmacros(&format!("{}\n", values.join("\n")))?;
+            names.extend(macros.definitions().into_iter().map(|(name, _)| name));
+            names.extend(macros.undefines());
+        }
+    }
+    for define in request.defines() {
+        let name = define
+            .split_once([' ', '\t'])
+            .map_or(define.as_str(), |(name, _)| name);
+        names.push(name.split('(').next().unwrap_or(name).to_owned());
+    }
+    Ok(names)
+}
+
+/// Every name shadowing the standard arch-family
+/// expansion for this request: spec definitions plus the
+/// caller/distro/config overrides.
+pub(crate) fn arch_shadowed_names(
+    request: &BuildRequest,
+    summary: &SpecSummary,
+    config: &RpmConfig,
+) -> Result<Vec<String>, BackendError> {
+    let mut names = summary.defined_macros.clone();
+    names.extend(macro_override_names(request, config)?);
+    Ok(names)
+}
+
+/// Whether one arch-restriction value matches `arch`:
+/// a literal arch name, or a standard arch-family macro
+/// (`%ix86`, `%{arm}`, ...) expanded through the shared
+/// spec-model std macros. `None` is a macro value the
+/// summary cannot verify.
+pub(crate) fn arch_value_matches(
+    value: &str,
+    arch: &str,
+    defined: &dyn Fn(&str) -> bool,
+) -> Option<bool> {
+    if !value.contains('%') {
+        return Some(value.eq_ignore_ascii_case(arch));
+    }
+    // Only the plain family spelling judges: conditional
+    // or defaulted forms, and a name the spec defines
+    // itself, expand to whatever the spec says.
+    let name = value
+        .strip_prefix("%{")
+        .and_then(|inner| inner.strip_suffix('}'))
+        .or_else(|| value.strip_prefix('%'))?;
+    if !opensuse_spec_model::spec::is_macro_name(name) || defined(name) {
+        return None;
+    }
+    let macros = opensuse_spec_model::prjconf::PrjconfMacros::with_std_macros(arch);
+    let expanded = macros.expand(value).ok()?;
+    if expanded.contains('%') {
+        return None;
+    }
+    Some(
+        expanded
+            .split_whitespace()
+            .any(|listed| listed.eq_ignore_ascii_case(arch)),
+    )
+}
+
+/// Literal and arch-family restrictions are enforced; a
+/// restriction only an unmodelled macro could satisfy or
+/// violate cannot be verified from the summary and fails
+/// closed as unsupported.
 fn check_arch_restrictions(
     request: &BuildRequest,
     summary: &SpecSummary,
+    config: &RpmConfig,
 ) -> Result<(), BackendError> {
+    let shadowed = arch_shadowed_names(request, summary, config)?;
+    let defined = |name: &str| shadowed.iter().any(|defined| defined == name);
     let arch = request.arch();
     let unverifiable = |tag: &str| {
         BackendError::Unsupported(format!(
             "{tag} carries macros; the restriction cannot be verified without expansion"
         ))
     };
-    if !summary.exclusive_arch.is_empty()
-        && !summary.exclusive_arch.iter().any(|value| value == arch)
-    {
-        if summary.exclusive_arch.iter().any(|v| v.contains('%')) {
+    if !summary.exclusive_arch.is_empty() {
+        let mut matched = false;
+        let mut unknown = false;
+        for value in &summary.exclusive_arch {
+            match arch_value_matches(value, arch, &defined) {
+                Some(true) => matched = true,
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        if !matched && unknown {
             return Err(unverifiable("ExclusiveArch"));
         }
-        return Err(BackendError::Unsupported(
-            "target architecture is not in ExclusiveArch".into(),
-        ));
+        if !matched {
+            return Err(BackendError::Unsupported(
+                "target architecture is not in ExclusiveArch".into(),
+            ));
+        }
     }
-    if summary.exclude_arch.iter().any(|value| value == arch) {
-        return Err(BackendError::Unsupported(
-            "target architecture is in ExcludeArch".into(),
-        ));
+    for value in &summary.exclude_arch {
+        match arch_value_matches(value, arch, &defined) {
+            Some(true) => {
+                return Err(BackendError::Unsupported(
+                    "target architecture is in ExcludeArch".into(),
+                ));
+            }
+            Some(false) => {}
+            None => return Err(unverifiable("ExcludeArch")),
+        }
     }
-    if summary.exclude_arch.iter().any(|v| v.contains('%')) {
-        return Err(unverifiable("ExcludeArch"));
-    }
-    check_build_arch(arch, "BuildArch", &summary.build_arch)?;
+    check_build_arch(arch, "BuildArch", &summary.build_arch, &defined)?;
     // Subpackage BuildArch values are restrictions on the same
     // target, validated in the same set: a subpackage the target
     // cannot build fails declaration, not artifact prediction.
     for package in &summary.packages {
-        check_build_arch(arch, "%package BuildArch", &package.build_arch)?;
+        check_build_arch(arch, "%package BuildArch", &package.build_arch, &defined)?;
     }
     Ok(())
 }
 
-fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), BackendError> {
-    if !values.is_empty()
-        && !values
-            .iter()
-            .any(|value| value == arch || value == "noarch")
-    {
-        if values.iter().any(|v| v.contains('%')) {
-            return Err(BackendError::Unsupported(format!(
-                "{tag} carries macros; the restriction cannot be verified without expansion"
-            )));
+fn check_build_arch(
+    arch: &str,
+    tag: &str,
+    values: &[String],
+    defined: &dyn Fn(&str) -> bool,
+) -> Result<(), BackendError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut matched = false;
+    let mut unknown = false;
+    for value in values {
+        if value == "noarch" {
+            matched = true;
+            continue;
         }
+        match arch_value_matches(value, arch, defined) {
+            Some(true) => matched = true,
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    if !matched && unknown {
+        return Err(BackendError::Unsupported(format!(
+            "{tag} carries macros; the restriction cannot be verified without expansion"
+        )));
+    }
+    if !matched {
         return Err(BackendError::Unsupported(format!(
             "target architecture does not match {tag}"
         )));
@@ -2577,7 +2621,12 @@ impl RecipeBackend for RpmBackend {
             build::validate_recipe_path(request.recipe())?;
             let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
-            let summary = parse_spec(&source)?;
+            let overridden = macro_override_names(request, &self.config)?;
+            let summary = spec::parse_spec_for_arch_and_overrides(
+                &source,
+                Some(request.arch()),
+                &overridden,
+            )?;
             self.declaration_with_derivations(request, &summary)?;
         }
         Ok(())
@@ -2759,7 +2808,7 @@ Release: 1
                 "{changelog:?}: {:?}",
                 summary.warnings
             );
-            validate_declaration(&request(), &summary)
+            validate_declaration(&request(), &summary, &RpmConfig::default())
                 .unwrap_or_else(|e| panic!("{changelog:?}: {e}"));
         }
         // A warning outside changelog prose still refuses,
@@ -2777,7 +2826,7 @@ stray prose
 ",
         )
         .unwrap();
-        let error = validate_declaration(&request(), &summary).unwrap_err();
+        let error = validate_declaration(&request(), &summary, &RpmConfig::default()).unwrap_err();
         assert!(error.to_string().contains("rpmspec/W0017"), "{error}");
         assert!(!error.to_string().contains("W0022"), "{error}");
         // Near-miss codes are not the prose class.
@@ -3753,7 +3802,8 @@ stray prose
             2
         );
         assert!(RpmBackend::new().capabilities().contains(&"debuginfo"));
-        // BuildConflicts fail closed; dynamic build-requires
+        // BuildConflicts carries through for rpmbuild and
+        // the solver to judge; dynamic build-requires
         // declares the static set and plans the genbuildreqs
         // probe before rpmbuild.
         std::fs::write(
@@ -3761,7 +3811,7 @@ stray prose
             "Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n",
         )
         .unwrap();
-        assert!(RpmBackend::new().declare(&request).is_err());
+        assert!(RpmBackend::new().declare(&request).is_ok());
         std::fs::write(
             dir.join("demo.spec"),
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo-1.tar.gz\nBuildRequires: bash\n%generate_buildrequires\necho bash\n",
@@ -4416,6 +4466,297 @@ stray prose
             .unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn arch_conflicts_and_repro_judgement() {
+        // BuildConflicts carries through declaration;
+        // rpmbuild/solver judge it.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n").unwrap();
+        RpmBackend::new().declaration(&request(), &summary).unwrap();
+        // Arch-family macros judge against the request arch.
+        let arch_request = |arch: &str| {
+            BuildRequest::new(
+                None,
+                "demo.spec",
+                "sources",
+                arch,
+                buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+                buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+            )
+            .unwrap()
+        };
+        for (source, arch, ok) in [
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+                "i686",
+                true,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+                "x86_64",
+                false,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %{ix86}\n",
+                "i586",
+                true,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExcludeArch: %ix86\n",
+                "i686",
+                false,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExcludeArch: %ix86\n",
+                "x86_64",
+                true,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %unknown_family\n",
+                "i686",
+                false,
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nBuildArch: %ix86\n",
+                "i686",
+                true,
+            ),
+        ] {
+            let summary = parse_spec(source).unwrap();
+            let result = RpmBackend::new().declaration(&arch_request(arch), &summary);
+            assert_eq!(result.is_ok(), ok, "{source:?} {arch}: {result:?}");
+        }
+        // Comment-line definitions execute in rpm; the
+        // reproducible-profile scan judges them.
+        assert!(
+            validate_spec_reproducible_profile(
+                "# %global want_reproducible_builds 0\nName: demo\n",
+                1_765_972_800
+            )
+            .is_err()
+        );
+        assert!(
+            validate_spec_reproducible_profile("# ordinary comment\nName: demo\n", 1_765_972_800)
+                .is_ok()
+        );
+        // An escaped definition is inert in both
+        // consumers: the profile scan passes it and the
+        // defined-macro shadow list records nothing.
+        assert!(
+            validate_spec_reproducible_profile(
+                "# %%global want_reproducible_builds 0\nName: demo\n",
+                1_765_972_800
+            )
+            .is_ok()
+        );
+        let summary = parse_spec(
+            "# %%global ix86 s390x\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+        )
+        .unwrap();
+        assert!(!summary.defined_macros.iter().any(|name| name == "ix86"));
+        RpmBackend::new()
+            .declaration(&arch_request("i686"), &summary)
+            .unwrap();
+        // Deterministic %ifarch %package: exists on the
+        // matching arch, absent on the other, and expected
+        // artifacts follow.
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\nSource0: demo.tar.gz\n\n%description\nx\n\n%ifarch x86_64\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n";
+        let (dir, request) = plan_fixture(spec);
+        let declaration = RpmBackend::new().declare(&request).unwrap();
+        assert!(
+            declaration.outputs.iter().any(|o| o.name == "demo-devel"),
+            "{:?}",
+            declaration.outputs
+        );
+        let other = arch_request("aarch64").with_sources(dir.clone()).unwrap();
+        let declaration = RpmBackend::new().declare(&other).unwrap();
+        assert!(
+            !declaration.outputs.iter().any(|o| o.name == "demo-devel"),
+            "{:?}",
+            declaration.outputs
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Conflicts reach the declaration surface for the
+        // caller's solver to exclude.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n").unwrap();
+        let declaration = RpmBackend::new()
+            .declaration(&arch_request("x86_64"), &summary)
+            .unwrap();
+        assert_eq!(declaration.conflicts.len(), 1);
+        assert_eq!(declaration.conflicts[0].name, "bad");
+        // Shadowed or conditional restriction macros refuse.
+        for source in [
+            "%global ix86 s390x\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "# %global ix86 s390x\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "# %{global:ix86 s390x}\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "# %{global-eg ix86 s390x}\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "%global \\\nix86 s390x\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "%undefine ix86\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %{?ix86}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: X86_64 %unknown_family\n",
+        ] {
+            let summary = parse_spec(source).unwrap();
+            let result = RpmBackend::new().declaration(&arch_request("i686"), &summary);
+            assert!(result.is_err(), "{source:?}: {result:?}");
+        }
+        // The whitespace-braced forms refuse at parse as
+        // unmodelled generation constructs, fail-closed
+        // before declaration; the shared recognition
+        // still records them for the shadow list and the
+        // reproducible-profile scan.
+        for source in [
+            "%{global ix86 s390x}\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+            "# %{global ix86 s390x}\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+        ] {
+            assert!(parse_spec(source).is_err(), "{source:?}");
+        }
+        // Caller defines, distro macros, and backend
+        // config macros override the family exactly as a
+        // spec definition does: the standard expansion is
+        // not trusted against any of them.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n").unwrap();
+        let caller = arch_request("i686")
+            .with_defines(vec!["ix86 s390x".into()])
+            .unwrap();
+        assert!(
+            RpmBackend::new().declaration(&caller, &summary).is_err(),
+            "caller define overrides the family"
+        );
+        let distro = arch_request("i686").with_distro(
+            buildcrab_core::contract::DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec!["%ix86 s390x".into()])
+                .unwrap(),
+        );
+        assert!(
+            RpmBackend::new().declaration(&distro, &summary).is_err(),
+            "distro macro overrides the family"
+        );
+        let mut config = RpmConfig::default();
+        config.macros_mut().define("ix86", "s390x").unwrap();
+        assert!(
+            RpmBackend::with_config(config)
+                .declaration(&arch_request("i686"), &summary)
+                .is_err(),
+            "config macro overrides the family"
+        );
+        // A glued name defines nothing: `%globalize` in a
+        // comment leaves the standard family in force, and
+        // the defined-macro list records no fragment of it.
+        let summary = parse_spec(
+            "# %globalize ix86\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+        )
+        .unwrap();
+        assert!(!summary.defined_macros.iter().any(|name| name == "ize"));
+        RpmBackend::new()
+            .declaration(&arch_request("i686"), &summary)
+            .unwrap();
+        // Certain literal match beside an unknown sibling
+        // still declares, case-insensitively.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: X86_64 %unknown_family\n",
+        )
+        .unwrap();
+        RpmBackend::new()
+            .declaration(&arch_request("x86_64"), &summary)
+            .unwrap();
+        // Comment definitions execute wherever they stand.
+        for source in [
+            "## %global want_reproducible_builds 0\nName: demo\n",
+            "# disabled: %global want_reproducible_builds 0\nName: demo\n",
+            // Several braced definitions on one line each
+            // execute, whitespace-delimited included; the
+            // second one judges, not only the first.
+            "# %{global a one} %{global want_reproducible_builds 0}\nName: demo\n",
+            "# %{global want_reproducible_builds 0} %{global b two}\nName: demo\n",
+            "%{global want_reproducible_builds 0}\nName: demo\n",
+            // A glued name is not a directive and does not
+            // hide the real one after it.
+            "# %globalize note %global want_reproducible_builds 0\nName: demo\n",
+            "# %globalize note %{global want_reproducible_builds 0}\nName: demo\n",
+            "# %{global-eg want_reproducible_builds 0}\nName: demo\n",
+            // Split before the name by a continuation.
+            "%global \\\nwant_reproducible_builds 0\nName: demo\n",
+            "# %global \\\nwant_reproducible_builds 0\nName: demo\n",
+        ] {
+            assert!(
+                validate_spec_reproducible_profile(source, 1_765_972_800).is_err(),
+                "{source:?}"
+            );
+        }
+        // Consistent braced definitions beside each other
+        // pass on their own values.
+        assert!(
+            validate_spec_reproducible_profile(
+                "# %{global want_reproducible_builds 1} %{global other x}\nName: demo\n",
+                1_765_972_800
+            )
+            .is_ok()
+        );
+        // A literal BuildArch restarts the parse: %ifarch
+        // matches it, not the request arch.
+        let summary = parse_spec_for_arch(
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\nSummary: x\n\n%description\nx\n\n%ifarch x86_64\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n",
+            Some("x86_64"),
+        )
+        .unwrap();
+        assert!(summary.packages.is_empty(), "{:?}", summary.packages);
+        // An untouched arch family judges %ifarch
+        // certainty; an explicit undefine overrides it
+        // and the package stays conditional, never
+        // definite by the standard expansion.
+        let summary = parse_spec_for_arch(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%description\nx\n\n%ifarch %ix86\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n",
+            Some("i686"),
+        )
+        .unwrap();
+        assert_eq!(summary.packages.len(), 1);
+        assert!(!summary.packages[0].conditional, "{:?}", summary.packages);
+        let summary = parse_spec_for_arch(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%description\nx\n\n%ifarch %ix86\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n",
+            Some("x86_64"),
+        )
+        .unwrap();
+        assert!(summary.packages.is_empty(), "{:?}", summary.packages);
+        let summary = parse_spec_for_arch(
+            "%undefine ix86\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%description\nx\n\n%ifarch %ix86\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n",
+            Some("i686"),
+        )
+        .unwrap();
+        assert_eq!(summary.packages.len(), 1);
+        assert!(summary.packages[0].conditional, "{:?}", summary.packages);
+        // A caller override of the family makes the
+        // %ifarch package conditional end to end: on
+        // x86_64 it would be absent by the standard
+        // expansion, and the override forbids that call.
+        let (dir, request) = plan_fixture(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\nSource0: demo.tar.gz\n\n%description\nx\n\n%ifarch %ix86\n%package devel\nSummary: devel\n\n%description devel\ndevel\n%endif\n",
+        );
+        let overridden = request
+            .with_arch("x86_64")
+            .unwrap()
+            .with_defines(vec!["ix86 x86_64".into()])
+            .unwrap();
+        let declaration = RpmBackend::new().declare(&overridden).unwrap();
+        assert!(
+            declaration.outputs.iter().any(|o| o.name == "demo-devel"),
+            "{:?}",
+            declaration.outputs
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // An absent package consumes its BuildArch slot:
+        // the next package keeps its own unknown guard.
+        let summary = parse_spec_for_arch(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%description\nx\n\n%if 0\n%package dead\nSummary: dead\n\n%description dead\ndead\n%endif\n%package sub\n%if %{?x}\nBuildArch: noarch\n%endif\n",
+            Some("x86_64"),
+        )
+        .unwrap();
+        assert_eq!(summary.packages.len(), 1);
+        assert!(summary.packages[0].build_arch_conditional);
     }
 
     #[test]

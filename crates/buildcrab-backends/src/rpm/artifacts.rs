@@ -194,6 +194,7 @@ fn package_arch(
     conditional: bool,
     request_arch: &str,
     inherited_arch: &str,
+    defined: &dyn Fn(&str) -> bool,
 ) -> Result<String, BackendError> {
     if conditional {
         if build_arch.is_empty() || build_arch.iter().any(|arch| arch.contains('%')) {
@@ -213,16 +214,33 @@ fn package_arch(
             )),
         };
     }
+    let mut unknown = false;
     for arch in build_arch {
+        // The first matching entry decides the
+        // architecture: an unknown earlier entry may
+        // expand to a match (or to `noarch`) ahead of a
+        // later literal, so a later match is unverifiable
+        // while one stands.
         if arch == request_arch || arch == "noarch" {
+            if unknown {
+                break;
+            }
             return Ok(arch.clone());
         }
-        if arch.contains('%') {
-            return Err(BackendError::Unsupported(
-                "package BuildArch carries macros; the architecture cannot be verified without expansion"
-                    .into(),
-            ));
+        // An arch-family macro naming the request arch
+        // builds for the request arch.
+        match super::arch_value_matches(arch, request_arch, defined) {
+            Some(true) if !unknown => return Ok(request_arch.to_owned()),
+            Some(true) => break,
+            Some(false) => {}
+            None => unknown = true,
         }
+    }
+    if unknown {
+        return Err(BackendError::Unsupported(
+            "package BuildArch carries macros; the architecture cannot be verified without expansion"
+                .into(),
+        ));
     }
     if build_arch.is_empty() {
         Ok(inherited_arch.to_owned())
@@ -256,7 +274,7 @@ pub(crate) fn expected_artifacts_with_baselibs(
     summary: &SpecSummary,
     generated: &[BaselibsPackage],
 ) -> Result<Vec<ExpectedArtifact>, BackendError> {
-    crate::rpm::validate_declaration(request, summary)?;
+    crate::rpm::validate_declaration(request, summary, config)?;
     let layout = TopdirLayout::from_config(config);
     let stage = config.effective_stage();
     refuse_generated_without_binary_stage(generated, stage.produces_binary())?;
@@ -277,11 +295,14 @@ pub(crate) fn expected_artifacts_with_baselibs(
                     .into(),
             ));
         }
+        let shadowed = crate::rpm::arch_shadowed_names(request, summary, config)?;
+        let defined = |name: &str| shadowed.iter().any(|defined| defined == name);
         let main_arch = package_arch(
             &summary.build_arch,
             summary.build_arch_conditional,
             request.arch(),
             request.arch(),
+            &defined,
         )?;
         let mut packages = vec![(summary.name.as_str(), main_arch.clone())];
         for package in &summary.packages {
@@ -296,6 +317,7 @@ pub(crate) fn expected_artifacts_with_baselibs(
                 package.build_arch_conditional,
                 request.arch(),
                 &main_arch,
+                &defined,
             )?;
             packages.push((package.name.as_str(), arch));
         }
@@ -656,7 +678,7 @@ mod tests {
         // file. Ambiguous predictions refuse.
         let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
-             %package sub\n%if 0\nBuildArch: x86_64\n%endif\n",
+             %package sub\n%if %{?x}\nBuildArch: x86_64\n%endif\n",
         )
         .unwrap();
         let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
@@ -666,12 +688,12 @@ mod tests {
         for (spec, expected) in [
             (
                 "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
-                 %package sub\n%if 0\nBuildArch: noarch\n%endif\n",
+                 %package sub\n%if %{?x}\nBuildArch: noarch\n%endif\n",
                 "demo-sub-1-1.noarch.rpm",
             ),
             (
                 "Name: demo\nVersion: 1\nRelease: 1\n\n\
-                 %package sub\n%if 0\nBuildArch: x86_64 aarch64\n%endif\n",
+                 %package sub\n%if %{?x}\nBuildArch: x86_64 aarch64\n%endif\n",
                 "demo-sub-1-1.x86_64.rpm",
             ),
         ] {
@@ -683,18 +705,29 @@ mod tests {
                 "{spec:?}: {artifacts:?}"
             );
         }
-        // A conditional %package may not exist at all, and a
-        // conditional macro entry can expand to any arch: both
-        // refuse rather than predict.
-        for spec in [
+        // A certainly-dead guard resolves: the package under
+        // %if 0 is absent and the dead BuildArch never
+        // applies, so prediction follows the inherited arch.
+        let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
              %description\ndemo\n\n%if 0\n%package sub\nSummary: sub\n\
              %description sub\nsub\n%endif\n\n%files\n",
+        )
+        .unwrap();
+        let artifacts = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert!(
+            !artifacts.iter().any(|a| a.file_name.contains("demo-sub")),
+            "{artifacts:?}"
+        );
+        // A package under an unjudgeable guard may not exist
+        // at all, and a conditional macro entry can expand
+        // to any arch: both refuse rather than predict.
+        for spec in [
             "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
-             %description\ndemo\n\n%if 0\n%package sub\nSummary: sub\n\
-             BuildArch: noarch\n%description sub\nsub\n%endif\n\n%files\n",
+             %description\ndemo\n\n%if %{?x}\n%package sub\nSummary: sub\n\
+             %description sub\nsub\n%endif\n\n%files\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n\
-             %package sub\n%if 0\nBuildArch: x86_64 %{nil}\n%endif\n",
+             %package sub\n%if %{?x}\nBuildArch: x86_64 %{nil}\n%endif\n",
         ] {
             let summary = parse_spec(spec).unwrap();
             let error =
@@ -702,6 +735,56 @@ mod tests {
             assert!(
                 matches!(error, BackendError::Unsupported(_)),
                 "{spec:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_earlier_build_arch_entry_refuses_prediction() {
+        // The first matching BuildArch entry decides: an
+        // unknown earlier entry may expand to `noarch`
+        // ahead of the later literal, so the literal does
+        // not win by standing later in the list.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: %{custom} x86_64\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: %{custom} noarch\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package sub\nBuildArch: %{custom} x86_64\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // An unknown earlier entry before a family match
+        // is unverifiable the same way.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildArch: %{custom} %ix86\n").unwrap();
+        let i686 = request().with_arch("i686").unwrap();
+        assert!(
+            expected_artifacts(&RpmConfig::default(), &i686, &summary).is_err(),
+            "unknown before family match"
+        );
+        // A match before the unknown entry decides first
+        // and predicts as before.
+        for (spec, expected) in [
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: x86_64 %{custom}\n",
+                "demo-1-1.x86_64.rpm",
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch %{custom}\n",
+                "demo-1-1.noarch.rpm",
+            ),
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let artifacts =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+            assert!(
+                artifacts.iter().any(|a| a.file_name == expected),
+                "{spec:?}: {artifacts:?}"
             );
         }
     }
@@ -803,6 +886,8 @@ mod tests {
             "%define flavor extra\n%define -g flavor evil\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
             "%define flavor extra\n%define -eg flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define-eg flavor evil\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
             "%define flavor extra\n%define -ge flavor evil\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",

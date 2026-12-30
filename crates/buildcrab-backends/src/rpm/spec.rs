@@ -131,6 +131,12 @@ pub struct SpecSummary {
     /// declarations are not in this summary, so consumers
     /// that predict from it refuse on this flag.
     pub include_present: bool,
+    /// Names the spec defines or undefines anywhere
+    /// (comment lines included, where rpm expands
+    /// macros): a restriction spelled through one of
+    /// these names expands to the spec's own value, not
+    /// a standard family.
+    pub defined_macros: Vec<String>,
     /// Non-fatal parser diagnostics, code and position only.
     /// Parser message text is never carried: it can echo recipe
     /// text verbatim.
@@ -318,6 +324,12 @@ fn modelled_literal_define(
     // form, in every spelling rpm accepts.
     let named = |tail: &str, construct: &str| -> Option<(bool, bool)> {
         let after = tail.strip_prefix(construct)?;
+        // The keyword must end at a delimiter: a glued
+        // name (`%defineflavor`, `%{globalize ...}`) is an
+        // ordinary macro, never a definition.
+        if !after.starts_with(|c: char| is_separator_whitespace(c) || c == ':' || c == '-') {
+            return None;
+        }
         let after = after.trim_start_matches(|c: char| is_separator_whitespace(c) || c == ':');
         let options = skip_define_options(after);
         let (after, expand, global) = (options.rest, options.expand, options.global);
@@ -347,6 +359,9 @@ fn modelled_literal_define(
             let Some(after) = tail.strip_prefix(construct) else {
                 return false;
             };
+            if !after.starts_with(|c: char| is_rpm_whitespace(c) || c == ':' || c == '-') {
+                return false;
+            }
             let after = after.strip_prefix(':').unwrap_or(after);
             // The malformed separator may sit past a
             // space/tab run or the define options.
@@ -416,6 +431,11 @@ fn modelled_literal_define(
             let mut rest = source;
             while let Some(index) = rest.find(construct) {
                 let after = &rest[index + construct.len()..];
+                if !after.starts_with(|c: char| is_separator_whitespace(c) || c == ':' || c == '-')
+                {
+                    rest = &rest[index + construct.len()..];
+                    continue;
+                }
                 let after =
                     after.trim_start_matches(|c: char| is_separator_whitespace(c) || c == ':');
                 let after = skip_define_options(after).rest;
@@ -754,6 +774,30 @@ fn nesting_past_bound(source: &str) -> bool {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
+    parse_spec_for_arch(source, None)
+}
+
+/// Parse judging deterministic arch/OS conditionals
+/// against the request arch: a `%package` under a guard
+/// certainly taken for the target stands present, under
+/// a guard certainly not taken it is absent, and only a
+/// guard the scan cannot judge stays conditional.
+pub fn parse_spec_for_arch(
+    source: &str,
+    request_arch: Option<&str>,
+) -> Result<SpecSummary, BackendError> {
+    parse_spec_for_arch_and_overrides(source, request_arch, &[])
+}
+
+/// [`parse_spec_for_arch`] with the macro names the
+/// caller's environment defines or undefines, so an
+/// arch-family token in a conditional naming one is not
+/// judged by its standard expansion.
+pub(crate) fn parse_spec_for_arch_and_overrides(
+    source: &str,
+    request_arch: Option<&str>,
+    overridden_names: &[String],
+) -> Result<SpecSummary, BackendError> {
     // Dependency atoms with non-ASCII characters panic
     // rpm-spec's byte-index slicing; refuse before it.
     // Covers every dependency tag, qualified forms, and
@@ -798,7 +842,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             ));
         }
     }
-    let scan = crate::rpm::scan::scan_spec(source);
+    let scan = crate::rpm::scan::scan_spec_for_arch(source, request_arch, overridden_names);
     refuse_declaration_grammar_gaps(source, &scan)?;
     // The parser recurses on nested constructs; refuse
     // pathological nesting before it can overflow.
@@ -969,14 +1013,29 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         if consumed_surfaced && scan.consumed_package_positions.contains(&position) {
             continue;
         }
-        if let Some(header_conditional) = conditional_headers.next() {
-            conditional |= *header_conditional;
+        if let Some(presence) = conditional_headers.next() {
+            use crate::rpm::scan::PackagePresence;
+            match presence {
+                // Certainly absent for the target: the
+                // package drops like a consumed header,
+                // consuming its BuildArch slot so later
+                // packages keep their own.
+                PackagePresence::Absent => {
+                    build_arch_headers.next();
+                    continue;
+                }
+                PackagePresence::Present => conditional = false,
+                PackagePresence::Conditional => conditional = true,
+            }
         }
         // The parser AST likewise misses a VT/FF-indented %if
         // guarding a BuildArch: the literal scan marks those
         // architectures conditional.
         if let Some(header_conditional) = build_arch_headers.next() {
-            build_arch_conditional |= *header_conditional;
+            // The scan judges guard certainty; the AST
+            // depth alone would re-mark a certainly-taken
+            // guard conditional.
+            build_arch_conditional = *header_conditional;
         }
         declared_packages.push((
             relative,
@@ -1024,6 +1083,23 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         )));
     }
 
+    let mut defined_macros: Vec<String> = partial
+        .macro_definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
+    // Every complete definition directive in the source,
+    // comment lines included, through the shared
+    // recognition: the whitespace-delimited braced forms
+    // count, and a glued name (`%globalize`) is not a
+    // definition of the name after it.
+    for line in crate::rpm::scan::definition_logical_lines(source) {
+        for directive in crate::rpm::scan::definition_directives(&line) {
+            if !defined_macros.contains(&directive.name) {
+                defined_macros.push(directive.name);
+            }
+        }
+    }
     Ok(SpecSummary {
         name,
         version,
@@ -1032,7 +1108,9 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         flavor: modelled_literal_define(source, &scan, "flavor"),
         defines: modelled_literal_defines(source, &scan),
         build_arch: partial.build_arch,
-        build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
+        // The scan judges guard certainty for the target;
+        // AST depth alone re-marks certainly-taken guards.
+        build_arch_conditional: scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
         exclude_arch: partial.exclude_arch,
         build_requires: partial.build_requires,
@@ -1042,6 +1120,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         excluded_patches: partial.excluded_patches,
         packages,
         dynamic_build_requires: partial.dynamic_build_requires,
+        defined_macros,
         include_present: scan.include_present,
         warnings,
     })
@@ -3484,9 +3563,9 @@ echo gcc
              %if 0\n%package sub\nSummary: sub\n%description sub\nsub\n%endif\n\n%files\n",
         )
         .unwrap();
-        assert_eq!(summary.packages.len(), 2);
+        // The %if 0 package is certainly absent and drops.
+        assert_eq!(summary.packages.len(), 1);
         assert!(!summary.packages[0].conditional);
-        assert!(summary.packages[1].conditional);
     }
 
     #[test]
@@ -3521,7 +3600,7 @@ echo gcc
              Summary: sub\n%description sub\nsub\n%endif\n\n%files\n",
         )
         .unwrap();
-        assert!(summary.packages[0].conditional);
+        assert!(summary.packages.is_empty());
     }
 
     #[test]
@@ -4290,7 +4369,7 @@ echo gcc
             "{HEAD}\n%description\ndemo\n%if 0\n%package sub\nSummary: sub\n%endif\n"
         ))
         .unwrap();
-        assert!(summary.packages[0].conditional);
+        assert!(summary.packages.is_empty());
     }
 
     #[test]

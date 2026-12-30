@@ -326,9 +326,11 @@ pub struct BaselibsPackage {
 /// outside the modelled core. `sources` is the host source
 /// tree, `recipe` the source-tree-relative recipe path, and
 /// `debuginfo` whether the request asks for debuginfo
-/// generation, which plans beside baselibs (the
-/// generation script refuses a surviving debuginfo rpm
-/// in the root).
+/// generation. Debuginfo beside baselibs is not judged at
+/// plan time: it plans, and the generation script refuses
+/// at runtime only when a debuginfo rpm survives beside
+/// the source package in the root, which planning cannot
+/// see.
 pub fn validate_baselibs_internal(
     sources: &Path,
     recipe: &Path,
@@ -354,9 +356,11 @@ pub(crate) struct BaselibsDerivation {
 /// The baselibs derivation for a request: empty when the
 /// request does not ask for internal baselibs, the modelled
 /// generation otherwise. The one request-aware derivation
-/// planning, declaration, and artifact discovery share, so
-/// the debuginfo capability is judged the same way on every
-/// surface.
+/// planning, declaration, and artifact discovery share.
+/// Debuginfo generation beside baselibs is not a plan-time
+/// judgement on any surface: the generation script refuses
+/// at runtime when a debuginfo rpm survives beside the
+/// source package.
 pub(crate) fn baselibs_generation_for_request(
     request: &buildcrab_core::contract::BuildRequest,
     summary: &SpecSummary,
@@ -364,16 +368,7 @@ pub(crate) fn baselibs_generation_for_request(
     if !request.baselibs_internal() {
         return Ok(BaselibsDerivation::default());
     }
-    baselibs_derivation(
-        request.sources(),
-        request.recipe(),
-        summary,
-        request.arch(),
-        request
-            .required_capabilities()
-            .iter()
-            .any(|capability| capability == "debuginfo"),
-    )
+    baselibs_derivation(request.sources(), request.recipe(), summary, request.arch())
 }
 
 /// Generation derives from built binary packages, so a
@@ -397,6 +392,11 @@ pub(crate) fn refuse_generated_without_binary_stage(
 /// empty when stock generation creates nothing. A naming
 /// config outside the modelled core (module docs) refuses
 /// naming it instead of building without the packages.
+/// `debuginfo` is accepted for the public callers that
+/// thread the request capability through, but it is not
+/// judged here: debuginfo beside baselibs plans, and the
+/// generation script refuses at runtime only when a
+/// debuginfo rpm survives beside the source package.
 pub fn baselibs_generation(
     sources: &Path,
     recipe: &Path,
@@ -404,8 +404,8 @@ pub fn baselibs_generation(
     arch: &str,
     debuginfo: bool,
 ) -> Result<Vec<BaselibsPackage>, BackendError> {
-    baselibs_derivation(sources, recipe, summary, arch, debuginfo)
-        .map(|derivation| derivation.packages)
+    let _ = debuginfo;
+    baselibs_derivation(sources, recipe, summary, arch).map(|derivation| derivation.packages)
 }
 
 /// [`baselibs_generation`] plus the consumed config files.
@@ -414,13 +414,12 @@ fn baselibs_derivation(
     recipe: &Path,
     summary: &SpecSummary,
     arch: &str,
-    debuginfo: bool,
 ) -> Result<BaselibsDerivation, BackendError> {
     let mut generated: Vec<BaselibsPackage> = Vec::new();
     let mut configs: Vec<PathBuf> = Vec::new();
     for (path, conf) in read_confs(sources, recipe)? {
         configs.push(path);
-        for package in conf_generation(&conf, summary, arch, debuginfo)? {
+        for package in conf_generation(&conf, summary, arch)? {
             if !generated.contains(&package) {
                 generated.push(package);
             }
@@ -459,7 +458,6 @@ fn conf_generation(
     conf: &BaselibsConf,
     summary: &SpecSummary,
     arch: &str,
-    debuginfo: bool,
 ) -> Result<Vec<BaselibsPackage>, BackendError> {
     // A macro-bearing package name cannot be compared with the
     // literal names the config carries; when a naming line
@@ -617,14 +615,6 @@ fn conf_generation(
                             .join(", ")
                     )));
                 }
-                // Debuginfo generation beside baselibs is
-                // modelled where no debuginfo rpm survives
-                // the build postchecks beside the source
-                // package (a surviving debugsource rpm is
-                // not transformed by stock): the generation
-                // script refuses a surviving debuginfo rpm
-                // in the root instead of dropping it.
-                let _ = debuginfo;
                 for (target_arch, target_type) in targets {
                     if !target_arch
                         .chars()
@@ -1489,17 +1479,32 @@ while [ $# -gt 0 ]; do
     printf '%s\n' "%files -n $gen -f $work/files.list"
     cat "$work/changelog.spec"
   } > "$work/gen.spec"
-  # The target arch is not build-compatible from the
-  # source arch in the root rpmrc (i586 -> x86_64 for
-  # 32bit), so rpmbuild refuses it as incompatible;
-  # stock mkbaselibs builds it anyway. Declare the one
-  # compat edge beside the stock rpmrc.
+  # A modelled baselibs target arch is not
+  # build-compatible from the source arch in the root
+  # rpmrc (i586 -> x86_64 for 32bit), so rpmbuild refuses
+  # it as incompatible; stock mkbaselibs builds it anyway.
+  # Declare the compat edge beside the stock rpmrc for
+  # the modelled source/target/type triples alone (the
+  # 32bit/64bit global targets): any other configured
+  # target, a locally declared one included, gets no
+  # override, so rpmbuild's normal architecture check
+  # rejects an unrelated pairing instead of this script
+  # granting it compatibility without converting the
+  # payload. The i586 build host reports i686, so that
+  # pairing carries the i686 edge in the same direction
+  # (build arch first, target arch second) beside i586.
   srcarch=$(rpm -qp --queryformat '%{ARCH}' "$src") || exit 1
   case "$srcarch" in ''|*[!A-Za-z0-9_]*) printf '%s\n' "baselibs: source arch is not modelled: $srcarch" >&2; exit 1 ;; esac
-  printf 'buildarch_compat: %s: %s\n' "$srcarch" "$tarch" > "$work/rpmrc"
-  if [ "$srcarch" = i586 ]; then
-    printf 'buildarch_compat: i686: %s\n' "$tarch" >> "$work/rpmrc"
-  fi
+  : > "$work/rpmrc"
+  case "$srcarch:$tarch:$ttype" in
+    i586:x86_64:32bit)
+      printf 'buildarch_compat: i586: x86_64\n' >> "$work/rpmrc"
+      printf 'buildarch_compat: i686: x86_64\n' >> "$work/rpmrc"
+      ;;
+    i686:x86_64:32bit|s390:s390x:32bit|ppc:ppc64:32bit|ppc64:ppc:64bit|sparc:sparc64:32bit|sparcv8:sparc64:32bit|sparcv9:sparc64:32bit|sparcv9v:sparc64v:32bit|sparc64:sparcv9:64bit|sparc64v:sparcv9v:64bit|aarch64:aarch64_ilp32:64bit|aarch64_ilp32:aarch64:32bit)
+      printf 'buildarch_compat: %s: %s\n' "$srcarch" "$tarch" >> "$work/rpmrc"
+      ;;
+  esac
   # Stock mkbaselibs runs its rpmbuild quietly and
   # produces no debuginfo or debugsource beside the
   # generated package: capture the output (shown only
@@ -4631,6 +4636,48 @@ mod tests {
         legacy_version: &str,
         rules: &[&str],
     ) -> (bool, String, Option<String>, Option<String>) {
+        let (ok, stderr, spec, files_list, _args, _rpmrc) = generation_stub_shaping_captured(
+            files,
+            modes,
+            tags,
+            topdir_name,
+            generated,
+            target_arch,
+            target_type,
+            autoreqprov,
+            dependencies,
+            scriptlets,
+            prefix,
+            configdir,
+            legacy_version,
+            rules,
+        );
+        (ok, stderr, spec, files_list)
+    }
+
+    /// [`generation_stub_shaping`] plus the rpmbuild
+    /// arguments (one per line) and the generated rpmrc
+    /// the stub rpmbuild was handed, so the compat-edge
+    /// and debug-suppression shape is judged from what
+    /// the script actually passed, not from its text.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn generation_stub_shaping_captured(
+        files: &str,
+        modes: &str,
+        tags: &[(&str, &str)],
+        topdir_name: &str,
+        generated: &str,
+        target_arch: &str,
+        target_type: &str,
+        autoreqprov: &str,
+        dependencies: &[&str],
+        scriptlets: &[&str],
+        prefix: &str,
+        configdir: &str,
+        legacy_version: &str,
+        rules: &[&str],
+    ) -> (bool, String, Option<String>, Option<String>, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let (dir, _summary) = fixture(SPEC, None);
         let bin = dir.path().join("bin");
@@ -4692,14 +4739,15 @@ mod tests {
         );
         stub(
             "rpmbuild",
-            "#!/bin/sh\nfor last; do :; done\ncp \"$last\" \"$STUB_SPEC\"\n\
-             cp \"$(dirname \"$last\")/files.list\" \"$STUB_FILES_LIST\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$STUB_RPMBUILD_ARGS\"\nfor last; do :; done\nrcfile=\nwhile [ $# -gt 0 ]; do case \"$1\" in --rcfile) rcfile=$2; shift 2 ;; *) shift ;; esac; done\ncp \"$last\" \"$STUB_SPEC\"\ncp \"$(dirname \"$last\")/files.list\" \"$STUB_FILES_LIST\"\nif [ -n \"$rcfile\" ]; then cp \"${rcfile##*:}\" \"$STUB_RPMRC\"; fi\n",
         );
         std::fs::write(dir.path().join("files"), files).unwrap();
         std::fs::write(dir.path().join("modes"), modes).unwrap();
         let topdir = dir.path().join(topdir_name);
         let captured = dir.path().join("gen.spec");
         let captured_files = dir.path().join("files.list");
+        let captured_args = dir.path().join("rpmbuild.args");
+        let captured_rpmrc = dir.path().join("rpmrc");
         let mut command = std::process::Command::new("/bin/sh");
         command
             .args([
@@ -4734,6 +4782,8 @@ mod tests {
             .env("STUB_MODES", dir.path().join("modes"))
             .env("STUB_SPEC", &captured)
             .env("STUB_FILES_LIST", &captured_files)
+            .env("STUB_RPMBUILD_ARGS", &captured_args)
+            .env("STUB_RPMRC", &captured_rpmrc)
             .env("STUB_NAME", "demo")
             .env("STUB_VERSION", "1")
             .env("STUB_RELEASE", "1")
@@ -4769,6 +4819,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr).into_owned(),
             std::fs::read_to_string(&captured).ok(),
             std::fs::read_to_string(&captured_files).ok(),
+            std::fs::read_to_string(&captured_args).unwrap_or_default(),
+            std::fs::read_to_string(&captured_rpmrc).unwrap_or_default(),
         )
     }
 
@@ -6060,6 +6112,92 @@ mod tests {
         };
         assert_eq!(inode_of("libdemo.so.1.0"), inode_of("libdemo.so.1"));
         assert_ne!(inode_of("libdemo.so.1.0"), inode_of("liblang.so"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_script_compat_edges_are_modelled_only() {
+        // The rpmbuild stub captures its arguments and the
+        // generated rpmrc: the i586 -> x86_64 32bit pairing
+        // passes the rpmrc file carrying the i586 and i686
+        // compat edges in build-arch-first direction and
+        // suppresses debug packages; an unrelated pairing
+        // (x86_64 -> ppc, i586 -> ppc) and a modelled pair
+        // under the wrong target type get no override at
+        // all, so rpmbuild's normal architecture check
+        // rejects them instead of the script granting
+        // compatibility. Another modelled pairing carries
+        // its one edge.
+        let files = "/usr/lib/libdemo.so|33188||0|root|root|4294967295\n\
+                     /usr/lib64/libdemo.so|33188||0|root|root|4294967295\n";
+        let modes = "33188\n33188\n";
+        let run = |src_arch: &str, generated: &str, target: &str, kind: &str| {
+            generation_stub_shaping_captured(
+                files,
+                modes,
+                &[("STUB_ARCH", src_arch)],
+                "topdir",
+                generated,
+                target,
+                kind,
+                "on",
+                &[],
+                &[],
+                "",
+                &format!("/usr/lib/baselibs-{kind}/bin"),
+                "",
+                &[],
+            )
+        };
+        let (ok, stderr, _spec, _files, args, rpmrc) = run("i586", "demo-32bit", "x86_64", "32bit");
+        assert!(ok, "{stderr}");
+        let arg_lines: Vec<&str> = args.lines().collect();
+        assert!(
+            arg_lines
+                .windows(2)
+                .any(|pair| pair == ["--target", "x86_64"]),
+            "{args}"
+        );
+        assert!(
+            arg_lines.iter().any(|line| line.ends_with("/rpmrc")),
+            "rpmbuild is handed the generated rpmrc: {args}"
+        );
+        assert!(
+            arg_lines.contains(&"--rcfile"),
+            "rpmbuild is handed --rcfile: {args}"
+        );
+        assert_eq!(
+            rpmrc,
+            "buildarch_compat: i586: x86_64\n\
+             buildarch_compat: i686: x86_64\n"
+        );
+        assert!(
+            arg_lines.contains(&"_enable_debug_packages 0"),
+            "debug packages suppressed: {args}"
+        );
+        assert!(
+            arg_lines.contains(&"debug_package %{nil}"),
+            "debug package macro suppressed: {args}"
+        );
+        for (src_arch, generated, target, kind) in [
+            ("x86_64", "demo-64bit", "ppc", "64bit"),
+            ("i586", "demo-64bit", "ppc", "64bit"),
+            ("i586", "demo-64bit", "x86_64", "64bit"),
+        ] {
+            let (ok, stderr, _spec, _files, _args, rpmrc) = run(src_arch, generated, target, kind);
+            assert!(ok, "{src_arch} {target} {kind}: {stderr}");
+            assert_eq!(
+                rpmrc, "",
+                "{src_arch} -> {target}:{kind} gets no compat override"
+            );
+        }
+        let (ok, stderr, _spec, _files, _args, rpmrc) = run("ppc64", "demo-64bit", "ppc", "64bit");
+        assert!(ok, "{stderr}");
+        assert_eq!(rpmrc, "buildarch_compat: ppc64: ppc\n");
+        let (ok, stderr, _spec, _files, _args, rpmrc) =
+            run("i686", "demo-32bit", "x86_64", "32bit");
+        assert!(ok, "{stderr}");
+        assert_eq!(rpmrc, "buildarch_compat: i686: x86_64\n");
     }
 
     #[cfg(unix)]

@@ -3364,9 +3364,16 @@ case "$url" in
         printf '<buildinfo project="%s" repository="standard" package="buildcrab-hello"><arch>%s</arch><bdep name="gcc"/></buildinfo>' "$proj" "$arch" > "$out"
         printf '200'
         ;;
-    */_result)
+    */_result|*/_result\?*)
         case "$url" in
-            *stage2-flatpak-runtime*)
+            */_result\?*)
+                # The auxiliary result request is
+                # repository/arch-filtered; the main
+                # request is not. Serving the auxiliary
+                # document only on the filtered form keeps
+                # an unfiltered auxiliary request failing
+                # on the main document's identity, and the
+                # recorded URL is asserted per leg.
                 cat "${PROVISION_AUX_RESULT:-$PROVISION_RESULT}" ;;
             *) cat "$PROVISION_RESULT" ;;
         esac
@@ -3413,7 +3420,7 @@ case "${1:-}" in
         if [ -n "${PROVISION_AUX_SUCCESS:-}" ] \
             && [ -n "${PROVISION_AUX_RESULT:-}" ]; then
             case "$2" in
-                *stage2-flatpak-runtime.recheck)
+                *stage2-flatpak-runtime.recheck|*stage2-rpm-i586-kernel.recheck)
                     cat "$PROVISION_AUX_SUCCESS" \
                         > "$PROVISION_AUX_RESULT"
                     ;;
@@ -3777,6 +3784,9 @@ set -e
 unset PROVISION_AUX_RESULT
 [ "$flatpak_code" -eq 0 ] \
     || fail_test "stubbed flatpak provision failed: $(cat "$tmp/prov-flatpak.out")"
+grep -rqxF 'http://127.0.0.1:9/build/buildcrab:stage2-flatpak-runtime/_result?repository=standard&arch=x86_64' \
+        "$tmp/prov-flatpak" --include='*.url' \
+    || fail_test "flatpak auxiliary result request is not repository/arch-filtered"
 aux_config_body="$(provision_body "$tmp/prov-flatpak" /source/buildcrab:stage2-flatpak-runtime/_config)" \
     || fail_test "flatpak provision sent no auxiliary _config"
 grep -q '^Preinstall: rpm$' "$aux_config_body" \
@@ -4105,6 +4115,80 @@ grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-flatpak-runtime.recheck buildcrab:
 grep -qxF 'touch /srv/obs/dods/.changed' \
     "$tmp/prov-flatpak-recheck/podman.log" \
     || fail_test "auxiliary wait touched no .changed"
+# Factory-i586 provision stubbed end to end: the corpus
+# builds i586, the kernel auxiliary builds x86_64 and
+# exports to i586. The auxiliary result request filters
+# to the auxiliary arch (x86_64, not the corpus i586),
+# the stub kernel spec uploads to the auxiliary, and
+# the uploaded auxiliary config carries the stock
+# ExportFilter and omits the RegistryURL singleton in
+# every spelling the case-insensitive buildconfig
+# parser reads, so concatenation through the repository
+# path cannot duplicate it beside the main config.
+printf '%s' "<resultlist><result project='buildcrab:stage2-rpm-i586-kernel' repository='standard' arch='x86_64'><status package='kernel-obs-build' code='succeeded'/></result></resultlist>" \
+    > "$tmp/prov-i586-aux-result"
+i586_result="<resultlist><result project='buildcrab:stage2-rpm-i586' repository='standard' arch='i586'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+i586_run=0
+for i586_spelling in 'RegistryURL' 'registryurl' '  RegistryUrl'; do
+    i586_run=$((i586_run + 1))
+    printf '%s\n' \
+        'Prefer: pkg' \
+        "$i586_spelling: https://registry.example.invalid" \
+        'Macros:' \
+        '%suse_version 1699' \
+        '%is_opensuse 1' \
+        '%_vendor suse' \
+        ':Macros' > "$tmp/i586-tumbleweed.conf"
+    export PROVISION_AUX_RESULT="$tmp/prov-i586-aux-result"
+    set +e
+    run_provision_stub_raw smoke "$i586_result" \
+        "$tmp/prov-i586-$i586_run" "$HARNESS_DIR" \
+        "$tmp/i586-tumbleweed.conf" i586 rpm factory-i586
+    i586_code=$?
+    set -e
+    unset PROVISION_AUX_RESULT
+    [ "$i586_code" -eq 0 ] \
+        || fail_test "stubbed factory-i586 provision ($i586_spelling) failed: $(cat "$tmp/prov-i586-$i586_run.out")"
+    i586_aux_config="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage2-rpm-i586-kernel/_config)" \
+        || fail_test "factory-i586 provision sent no auxiliary _config"
+    if grep -qi '^[[:space:]]*registryurl:' "$i586_aux_config"; then
+        fail_test "auxiliary _config carries the RegistryURL singleton ($i586_spelling): $(cat "$i586_aux_config")"
+    fi
+    grep -qxF 'ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586' \
+            "$i586_aux_config" \
+        || fail_test "auxiliary _config lacks the kernel ExportFilter: $(cat "$i586_aux_config")"
+done
+grep -rqxF 'http://127.0.0.1:9/build/buildcrab:stage2-rpm-i586-kernel/_result?repository=standard&arch=x86_64' \
+        "$tmp/prov-i586-$i586_run" --include='*.url' \
+    || fail_test "factory-i586 auxiliary result request does not filter to the x86_64 auxiliary arch"
+i586_aux_meta="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage2-rpm-i586-kernel/_meta)" \
+    || fail_test "factory-i586 provision sent no auxiliary _meta"
+grep -q '<download arch="x86_64" url="https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"' \
+        "$i586_aux_meta" \
+    || fail_test "kernel auxiliary _meta download is not the x86_64 Tumbleweed repository: $(cat "$i586_aux_meta")"
+grep -q '<arch>x86_64</arch>' "$i586_aux_meta" \
+    || fail_test "kernel auxiliary _meta lacks the x86_64 build arch: $(cat "$i586_aux_meta")"
+grep -q '<arch>i586</arch>' "$i586_aux_meta" \
+    || fail_test "kernel auxiliary _meta lacks the i586 export arch: $(cat "$i586_aux_meta")"
+i586_kernel_spec="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage2-rpm-i586-kernel/kernel-obs-build/kernel-obs-build.spec)" \
+    || fail_test "factory-i586 provision sent no stub kernel spec to the auxiliary"
+cmp "$HARNESS_DIR/corpus/kernel/kernel-obs-build.spec" \
+        "$i586_kernel_spec" \
+    || fail_test "stub kernel spec body differs from the corpus spec"
+i586_meta="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage2-rpm-i586/_meta)" \
+    || fail_test "factory-i586 provision sent no project _meta"
+grep -q '<path project="buildcrab:stage2-rpm-i586-kernel" repository="standard"/>' \
+        "$i586_meta" \
+    || fail_test "factory-i586 _meta does not path to the kernel auxiliary: $(cat "$i586_meta")"
+grep -q '<download arch="i586" url="https://downloadcontentcdn.opensuse.org/ports/i586/tumbleweed/repo/oss/"' \
+        "$i586_meta" \
+    || fail_test "factory-i586 _meta download is not the i586 ports repository: $(cat "$i586_meta")"
+grep -q '<arch>i586</arch>' "$i586_meta" \
+    || fail_test "factory-i586 _meta lacks the i586 arch: $(cat "$i586_meta")"
+i586_config="$(provision_body "$tmp/prov-i586-$i586_run" /source/buildcrab:stage2-rpm-i586/_config)" \
+    || fail_test "factory-i586 provision sent no _config"
+cmp "$tmp/i586-tumbleweed.conf" "$i586_config" \
+    || fail_test "factory-i586 _config is not the Tumbleweed config"
 # The arch auxiliary (extra repository) has no packages
 # to wait on, so its recheck rides the main waits: a
 # stubbed arch provision requests both projects.

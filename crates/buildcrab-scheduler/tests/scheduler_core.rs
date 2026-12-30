@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use buildcrab_scheduler::{
-    Artifact, Constraints, JobId, JobOutcome, JobSpec, PublishDecision, PublishSet, SchedulerError,
-    UnassignedReason, WorkerSpec, dispatch, publish_decision, solve,
+    Artifact, Assignment, Constraints, DispatchPlan, JobId, JobOutcome, JobSpec, PublishDecision,
+    PublishDiff, PublishSet, Schedule, SchedulerError, UnassignedReason, WorkerSpec, dispatch,
+    publish_decision, solve,
 };
 
 fn job(id: &str, priority: i32, deps: &[&str]) -> JobSpec {
@@ -373,4 +374,32 @@ fn publish_target_fields_refuse_dot_components() {
             assert!(publish_decision(None, &set).is_err());
         }
     }
+}
+
+#[test]
+fn output_records_refuse_unknown_fields() {
+    assert!(serde_json::from_str::<Schedule>(r#"{"ready":[],"bogus":1}"#).is_err());
+    assert!(serde_json::from_str::<Assignment>(r#"{"job":"a","worker":"w","bogus":1}"#).is_err());
+    assert!(serde_json::from_str::<DispatchPlan>(r#"{"assignments":[],"bogus":1}"#).is_err());
+    assert!(serde_json::from_str::<PublishDiff>(r#"{"added":[],"bogus":1}"#).is_err());
+}
+
+#[test]
+fn id_diagnostics_name_the_serialized_field() {
+    assert!(matches!(
+        JobId::new("has space"),
+        Err(SchedulerError::InvalidField { field: "id", .. })
+    ));
+    let worker = WorkerSpec {
+        id: "has space".to_owned(),
+        arch: "x86_64".to_owned(),
+        capabilities: BTreeSet::new(),
+        memory_mib: 1,
+        disk_mib: 1,
+        busy: false,
+    };
+    assert!(matches!(
+        dispatch(&[], &[worker]),
+        Err(SchedulerError::InvalidField { field: "id", .. })
+    ));
 }

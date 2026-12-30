@@ -25,7 +25,7 @@ impl<'de> Deserialize<'de> for JobId {
 impl JobId {
     /// Build a job id, refusing empty or whitespace-bearing values.
     pub fn new(value: &str) -> Result<Self, SchedulerError> {
-        validate_name("job_id", value)?;
+        validate_name("id", value)?;
         Ok(Self(value.to_owned()))
     }
 
@@ -77,7 +77,7 @@ pub struct JobSpec {
 
 impl JobSpec {
     pub(crate) fn validate(&self) -> Result<(), SchedulerError> {
-        validate_name("job_id", self.id.as_str())?;
+        validate_name("id", self.id.as_str())?;
         validate_name("arch", &self.arch)?;
         for capability in &self.constraints.capabilities {
             validate_name("capability", capability)?;
@@ -101,6 +101,7 @@ pub enum JobOutcome {
 /// `unresolvable`, or `cyclic`; jobs with a terminal outcome appear
 /// in none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schedule {
     /// Jobs whose dependencies all succeeded, in dispatch order
     /// (priority descending, then job id).

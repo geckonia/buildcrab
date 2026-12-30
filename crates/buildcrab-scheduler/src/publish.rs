@@ -119,6 +119,7 @@ impl PublishSet {
 /// Difference between two publish sets for the same target. File
 /// name lists are sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishDiff {
     /// Artifacts only in the new set.
     pub added: Vec<String>,

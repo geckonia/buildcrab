@@ -30,6 +30,7 @@ pub struct WorkerSpec {
 
 /// One dispatch decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     /// The job dispatched.
     pub job: JobId,
@@ -57,6 +58,7 @@ pub enum UnassignedReason {
 
 /// The dispatch decision for one round.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchPlan {
     /// Assignments in the input job order.
     pub assignments: Vec<Assignment>,
@@ -83,7 +85,7 @@ pub fn dispatch(ready: &[JobSpec], workers: &[WorkerSpec]) -> Result<DispatchPla
     }
     let mut seen_workers = BTreeSet::new();
     for worker in workers {
-        validate_name("worker_id", &worker.id)?;
+        validate_name("id", &worker.id)?;
         validate_name("arch", &worker.arch)?;
         for capability in &worker.capabilities {
             validate_name("capability", capability)?;

@@ -1,6 +1,6 @@
 --- a/src/backend/bs_worker
 +++ b/src/backend/bs_worker
-@@ -3907,6 +3907,199 @@
+@@ -3907,6 +3907,216 @@
  
  $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
  
@@ -93,12 +93,29 @@
 +    print "buildcrab $name: OTHER is not a directory; not collected\n";
 +    return 0;
 +  }
++  # The source is judged again here, before the
++  # target name is touched: a record that vanished or
++  # changed shape since the caller's check never
++  # unlinks the previous collection.
++  my @sst = lstat($path);
++  if (!@sst || !-f _ || -l _ || $sst[3] != 1 || !$sst[7]) {
++    print "buildcrab $name: source is not a plain regular file; not collected\n";
++    return 0;
++  }
 +  mkdir_p("$resultdir/OTHER");
++  # A directory at the target name refuses, stated:
++  # copying onto it would land the record inside the
++  # directory under its own name, not at the
++  # collection path.
++  my @tst = lstat("$resultdir/OTHER/$name");
++  if (@tst && -d _) {
++    print "buildcrab $name: collection target is a directory; not collected\n";
++    return 0;
++  }
 +  # The target name is unlinked first, whatever shape
 +  # it has: a symlink or hardlink there is never
 +  # written through by the copy.
-+  my @tst = lstat("$resultdir/OTHER/$name");
-+  unlink("$resultdir/OTHER/$name") if @tst && !-d _;
++  unlink("$resultdir/OTHER/$name") if @tst;
 +  my $ok = eval { BSUtil::cp($path, "$resultdir/OTHER/$name"); 1 };
 +  if (!$ok) {
 +    print "buildcrab $name: collection failed ($@)\n";

@@ -308,7 +308,27 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
             epoch,
             oci,
         } => {
-            let archive = ctx.resolve_file(archive)?;
+            // Ancestors are contained; the final
+            // component is judged here. A symlinked
+            // archive pins as found, recorded, whichever
+            // way it resolves and whether or not it
+            // would retar: retar never replaces the link
+            // and the pin never chmods through it, the
+            // same record the kiwi archive pin makes.
+            let archive = ctx.resolve(archive)?;
+            if is_symlink(&archive) {
+                ctx.line(
+                    serde_json::json!({
+                        "record": "archive-pin",
+                        "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
+                        "retar": "skipped-as-found",
+                        "detail": "archive is a symlink",
+                    })
+                    .to_string(),
+                );
+                return Ok(());
+            }
+            ctx.contained(&archive)?;
             if *oci {
                 // A wrapper shape that cannot retar pins
                 // as found, recorded, instead of failing
@@ -506,6 +526,12 @@ pub(crate) const TOOL_FILE_CAP: u64 = 64 * 1024 * 1024 * 1024;
 /// `BUILDCRAB_TOOL_TIMEOUT_SECS` in the step environment
 /// overrides it.
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Bound for joining a finished tool's pipe threads.
+/// A descendant that left the process group (`setsid`)
+/// and holds stdout, stderr, or stdin cannot block the
+/// joins past it: the pipes close and the run refuses
+/// instead of publishing a capture that may be partial.
+pub(crate) const TOOL_JOIN_BOUND: Duration = Duration::from_secs(2);
 
 pub(crate) fn tool_timeout(env: &BTreeMap<String, String>) -> Duration {
     env.get("BUILDCRAB_TOOL_TIMEOUT_SECS")
@@ -520,6 +546,22 @@ pub(crate) struct BoundedToolOutput {
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
+
+/// Pipes drain nonblocking on unix so a reader or
+/// writer thread can observe the abandon flag and
+/// close its pipe when the join bound expires, even
+/// while a `setsid` descendant holds the other end
+/// open and silent. Best effort: the join bound holds
+/// either way.
+#[cfg(unix)]
+fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsFd) {
+    if let Ok(flags) = rustix::fs::fcntl_getfl(pipe) {
+        let _ = rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_pipe_nonblocking<T>(_pipe: &T) {}
 
 /// Spawn one external tool with typed argv under a wall
 /// timeout and bounded capture. Stdin binds to bytes or
@@ -587,17 +629,50 @@ pub(crate) fn run_bounded_tool(
             return Err(format!("cannot run {program}: {error}"));
         }
     };
+    if let Some(pipe) = &child.stdin {
+        set_pipe_nonblocking(pipe);
+    }
+    if let Some(pipe) = &child.stdout {
+        set_pipe_nonblocking(pipe);
+    }
+    if let Some(pipe) = &child.stderr {
+        set_pipe_nonblocking(pipe);
+    }
+    // Set when the join bound expires: pipe threads
+    // stop and drop their pipe ends, closing them
+    // against a descendant that escaped the group.
+    let abandon = std::sync::Arc::new(AtomicBool::new(false));
     let writer = stdin_bytes.map(|bytes| {
         let mut stdin = child.stdin.take().expect("piped stdin");
-        std::thread::spawn(move || stdin.write_all(&bytes))
+        let abandon = abandon.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut offset = 0;
+            while offset < bytes.len() && !abandon.load(Ordering::SeqCst) {
+                match stdin.write(&bytes[offset..]) {
+                    Ok(0) => break,
+                    Ok(written) => offset += written,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(stdin);
+            let _ = sender.send(());
+        });
+        receiver
     });
     let overflow = std::sync::Arc::new(AtomicBool::new(false));
     let stdout_reader = child.stdout.take().map(|mut pipe| {
         let overflow = overflow.clone();
+        let abandon = abandon.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             let mut kept: Vec<u8> = Vec::new();
             let mut buffer = [0u8; 64 * 1024];
-            loop {
+            while !abandon.load(Ordering::SeqCst) {
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => {
@@ -609,17 +684,25 @@ pub(crate) fn run_bounded_tool(
                             kept.extend_from_slice(&buffer[..room.min(read)]);
                         }
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     Err(_) => break,
                 }
             }
-            kept
-        })
+            drop(pipe);
+            let _ = sender.send(kept);
+        });
+        receiver
     });
     let stderr_reader = child.stderr.take().map(|mut pipe| {
+        let abandon = abandon.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let mut kept: Vec<u8> = Vec::new();
             let mut buffer = [0u8; 16 * 1024];
-            loop {
+            while !abandon.load(Ordering::SeqCst) {
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => {
@@ -628,14 +711,20 @@ pub(crate) fn run_bounded_tool(
                             kept.drain(..kept.len() - TOOL_STDERR_CAP);
                         }
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     Err(_) => break,
                 }
             }
+            drop(pipe);
             if kept.len() > TOOL_STDERR_CAP {
                 kept.drain(..kept.len() - TOOL_STDERR_CAP);
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+            let _ = sender.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+        receiver
     });
     let pid = child.id();
     let deadline = Instant::now() + timeout;
@@ -686,17 +775,53 @@ pub(crate) fn run_bounded_tool(
     // The tool is done; its process group ends with it.
     // A grandchild still holding stdout, stderr, or
     // stdin would otherwise block the joins below past
-    // every bound the poll loop enforced.
+    // every bound the poll loop enforced. The group
+    // kill reaches group members; a `setsid` descendant
+    // escapes it, so the joins themselves are bounded
+    // and expiry closes the pipes and refuses, rather
+    // than publishing a capture that may be partial.
     kill_process_group(pid);
+    let join_deadline = Instant::now() + TOOL_JOIN_BOUND;
+    let mut held = false;
     if let Some(writer) = writer {
-        let _ = writer.join();
+        let wait = join_deadline.saturating_duration_since(Instant::now());
+        if writer.recv_timeout(wait).is_err() {
+            held = true;
+        }
     }
     let stdout = stdout_reader
-        .and_then(|reader| reader.join().ok())
+        .map(|receiver| {
+            let wait = join_deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(wait) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    held = true;
+                    Vec::new()
+                }
+            }
+        })
         .unwrap_or_default();
     let stderr = stderr_reader
-        .and_then(|reader| reader.join().ok())
+        .map(|receiver| {
+            let wait = join_deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(wait) {
+                Ok(text) => text,
+                Err(_) => {
+                    held = true;
+                    String::new()
+                }
+            }
+        })
         .unwrap_or_default();
+    if held {
+        abandon.store(true, Ordering::SeqCst);
+        if failure.is_none() {
+            failure = Some(format!(
+                "{program} descendant held its pipes past the {}s join bound; stopped",
+                TOOL_JOIN_BOUND.as_secs()
+            ));
+        }
+    }
     // Recheck the bounds after exit and drain: a tool
     // that overflowed the capture, grew the output file
     // past its bound, or only exited after the deadline
@@ -2659,6 +2784,37 @@ mod tests {
             "grandchild held the capture for {:?}",
             started.elapsed()
         );
+        // A `setsid` grandchild escapes the group kill
+        // and holds stdout and stdin past the tool's
+        // exit: the join bound expires, the pipes close,
+        // and the run refuses instead of hanging or
+        // publishing a partial capture.
+        let dir = temp_root("bounded-setsid");
+        let started = Instant::now();
+        let error = run_bounded_tool(
+            "sh",
+            &[
+                "-c".into(),
+                "python3 -c 'import os,time; os.setsid(); open(\"pid\",\"w\").write(str(os.getpid())); time.sleep(30)' & while [ ! -f pid ]; do sleep 0.01; done; echo done".into(),
+            ],
+            &[],
+            Some(vec![b'x'; 1024 * 1024]),
+            None,
+            None,
+            Duration::from_secs(10),
+            Some(&dir),
+        )
+        .err()
+        .expect("held pipes are an error");
+        assert!(error.contains("held its pipes"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "setsid grandchild held the joins for {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let _ = Command::new("kill").arg(pid.trim()).status();
+        let _ = std::fs::remove_dir_all(&dir);
         // Overflow is judged after exit and drain too: a
         // tool that spews past the capture bound and
         // exits between polls refuses, never publishing
@@ -2749,5 +2905,75 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_pin_symlink_records_as_found() {
+        use std::os::unix::fs::PermissionsExt;
+        // A symlinked archive records skipped-as-found
+        // and succeeds, resolving inside the root,
+        // outside it, or nowhere, with and without the
+        // OCI retar: the link stands, its target keeps
+        // mode and bytes, and nothing replaces the link.
+        for (name, target) in [
+            ("inside", "real.tar"),
+            ("outside", "OUTSIDE"),
+            ("dangling", "absent.tar"),
+        ] {
+            for oci in [false, true] {
+                let root = temp_root(&format!("pin-link-{name}"));
+                let real = root.join("real.tar");
+                std::fs::write(&real, b"tar").unwrap();
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let outside = root.parent().unwrap().join(format!(
+                    "{}-outside.tar",
+                    root.file_name().unwrap().to_string_lossy()
+                ));
+                let target = if target == "OUTSIDE" {
+                    format!("../{}", outside.file_name().unwrap().to_string_lossy())
+                } else {
+                    target.to_owned()
+                };
+                std::fs::write(&outside, b"outside").unwrap();
+                std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let link = root.join("link.tar");
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let log = run_image_operation(
+                    &ImageOperation::ArchivePin {
+                        archive: posix("/link.tar"),
+                        epoch: 1_767_225_600,
+                        oci,
+                    },
+                    &root,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert!(log.contains("skipped-as-found"), "{name} oci={oci}: {log}");
+                assert!(
+                    log.contains("archive is a symlink"),
+                    "{name} oci={oci}: {log}"
+                );
+                assert!(
+                    std::fs::symlink_metadata(&link)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{name} oci={oci}: link replaced"
+                );
+                assert_eq!(std::fs::read(&real).unwrap(), b"tar");
+                assert_eq!(
+                    std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+                assert_eq!(
+                    std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                let _ = std::fs::remove_file(&outside);
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
     }
 }

@@ -2522,6 +2522,11 @@ fn deb_transform(
         notes.push("no debian/control from overlay or tarball".to_owned());
     }
 
+    // The artifact joins the generated set only when
+    // this run wrote it: a stale plain file or a planted
+    // symlink at its name is never claimed, checksummed,
+    // or copied as this run's output.
+    let mut artifact_written = false;
     if quilt {
         std::fs::create_dir_all(staging.join("debian/source"))
             .map_err(|error| format!("cannot create debian/source: {error}"))?;
@@ -2564,6 +2569,7 @@ fn deb_transform(
             &gzip_bytes(&write_tar(&entries, clamp)?, 9)?,
             0o644,
         )?;
+        artifact_written = true;
     } else {
         let mut diff = String::new();
         let mut staging_entries = Vec::new();
@@ -2617,15 +2623,39 @@ fn deb_transform(
         }
         if !diff.is_empty() {
             write_plain(&artifact_path, &gzip_bytes(diff.as_bytes(), 9)?, 0o644)?;
+            artifact_written = true;
         }
     }
 
     // Append checksum fields for the generated files to
     // the .dsc skeleton and place orig/artifact beside
-    // the extracted tree.
+    // the extracted tree. A generated file is read back
+    // only as a contained plain file, never through a
+    // link at its name.
     let mut generated = vec![orig.clone()];
-    if artifact_path.exists() {
+    if artifact_written {
         generated.push(artifact.clone());
+    } else if artifact != orig && artifact != dsc {
+        // No artifact this run: a stale name in the
+        // transform or build directory is not this run's
+        // output and must not be collected as one. A
+        // directory there is left standing, unclaimed.
+        for stale in [&artifact_path, &bare_under(&build, &artifact)?] {
+            match std::fs::symlink_metadata(stale) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    let _ = std::fs::remove_file(stale);
+                    notes.push(format!(
+                        "stale artifact {} removed; no artifact generated",
+                        stale.display()
+                    ));
+                }
+                Ok(_) => notes.push(format!(
+                    "stale artifact directory {} left unclaimed; no artifact generated",
+                    stale.display()
+                )),
+                Err(_) => {}
+            }
+        }
     }
     let mut dsc_text = read_text_contained(root, &dsc_path)?;
     for (field, algorithm) in [
@@ -2635,8 +2665,13 @@ fn deb_transform(
     ] {
         dsc_text.push_str(&format!("{field}:\n"));
         for file in &generated {
-            let bytes = std::fs::read(bare_under(&out, file)?)
-                .map_err(|error| format!("cannot read {file}: {error}"))?;
+            let path = bare_under(&out, file)?;
+            if !is_plain_file(&path) {
+                return Err(format!(
+                    "generated file {file} is not a regular file; refusing to checksum it"
+                ));
+            }
+            let bytes = read_bytes_contained(root, &path)?;
             dsc_text.push_str(&format!(
                 " {} {} {file}\n",
                 digest_hex(algorithm, &bytes),
@@ -2645,9 +2680,17 @@ fn deb_transform(
         }
     }
     write_plain(&dsc_path, dsc_text.as_bytes(), 0o644)?;
-    copy_plain(&orig_path, &bare_under(&build, &orig)?, 0o644)?;
-    if artifact_path.exists() {
-        copy_plain(&artifact_path, &bare_under(&build, &artifact)?, 0o644)?;
+    for (from, name) in [(&orig_path, &orig), (&artifact_path, &artifact)] {
+        if name == &artifact && !artifact_written {
+            continue;
+        }
+        if !is_plain_file(from) {
+            return Err(format!(
+                "generated file {name} is not a regular file; refusing to copy it"
+            ));
+        }
+        contained(root, from)?;
+        copy_plain(from, &bare_under(&build, name)?, 0o644)?;
     }
     let mut outcome = record_outcome(serde_json::json!({
         "record": "debtransform",
@@ -3448,6 +3491,79 @@ mod tests {
                 .is_symlink()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deb_transform_stale_artifact_is_never_generated() {
+        // An empty diff writes no artifact: a planted
+        // symlink at the artifact name (and a stale plain
+        // copy beside the build tree) is not claimed,
+        // checksummed, or copied as this run's output.
+        let root = temp_root("deb-stale-artifact");
+        let outside = temp_root("deb-stale-outside");
+        std::fs::write(outside.join("secret"), b"outside").unwrap();
+        let src = root.join("SOURCES");
+        let build = root.join("BUILD");
+        let out = build.join("deb-transform");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let changelog = "hello (1.0-1) unstable; urgency=medium\n\n  * x\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n";
+        let tar = write_tar(
+            &[
+                TarEntryData {
+                    path: "hello-1.0/debian/changelog".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: changelog.as_bytes().to_vec(),
+                },
+                TarEntryData {
+                    path: "hello-1.0/debian/control".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: b"Source: hello\n".to_vec(),
+                },
+            ],
+            10,
+        )
+        .unwrap();
+        std::fs::write(src.join("hello.tar.gz"), gzip_bytes(&tar, 9).unwrap()).unwrap();
+        std::fs::write(
+            out.join("manifest"),
+            "format\tdiff\nsource\thello\nversion\t1.0-1\ntar\thello.tar.gz\norig\thello_1.0.orig.tar.gz\nartifact\thello_1.0-1.diff.gz\ndsc\thello_1.0-1.dsc\nchangelog\tnone\n",
+        )
+        .unwrap();
+        std::fs::write(out.join("hello_1.0-1.dsc"), "Format: 1.0\nSource: hello\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), out.join("hello_1.0-1.diff.gz"))
+            .unwrap();
+        std::fs::write(build.join("hello_1.0-1.diff.gz"), b"stale").unwrap();
+        let outcome = deb_transform(
+            &root,
+            &PosixPath::new("/SOURCES").unwrap(),
+            &PosixPath::new("/BUILD").unwrap(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome
+                .output
+                .contains("\"generated\":[\"hello_1.0.orig.tar.gz\"]"),
+            "{}",
+            outcome.output
+        );
+        let dsc = std::fs::read_to_string(out.join("hello_1.0-1.dsc")).unwrap();
+        assert!(!dsc.contains("diff.gz"), "{dsc}");
+        assert!(dsc.contains("hello_1.0.orig.tar.gz"), "{dsc}");
+        assert!(!out.join("hello_1.0-1.diff.gz").exists());
+        assert!(!build.join("hello_1.0-1.diff.gz").exists());
+        assert!(build.join("hello_1.0.orig.tar.gz").is_file());
+        assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"outside");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[cfg(unix)]

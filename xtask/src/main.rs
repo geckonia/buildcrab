@@ -108,179 +108,506 @@ struct ShellCounts {
     harness: BTreeMap<String, usize>,
 }
 
-/// The production text of a source file: every
-/// `#[cfg(test)] mod ... { ... }` span removed, the
-/// production code before and after it kept. A test
-/// module mid-file does not hide the production code
-/// after it from the gate, and a cfg(test) helper item
-/// does not truncate anything. A test module whose
-/// braces do not balance keeps its text (fail closed:
-/// shell in it counts rather than vanishing).
-fn production_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut offset = 0;
-    let mut cfg_test_at: Option<usize> = None;
-    let mut cfg_test_out_len = 0usize;
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_end();
-        if trimmed.starts_with("#[cfg(") && trimmed.contains("test") {
-            if cfg_test_at.is_none() {
-                cfg_test_out_len = out.len();
-            }
-            cfg_test_at = Some(offset);
-            out.push_str(line);
-        } else if cfg_test_at.is_some()
-            && (trimmed.starts_with("mod ") || trimmed.starts_with("pub mod "))
-        {
-            // The module declaration: a `mod name;` file
-            // module is one line; a `mod name {` body
-            // runs to its balancing brace.
-            let rest = &text[offset..];
-            match test_module_span(rest) {
-                Some(span) => {
-                    // Drop the attribute lines already
-                    // emitted for this module, then the
-                    // module itself.
-                    out.truncate(cfg_test_out_len.min(out.len()));
-                    out.push('\n');
-                    let mut consumed = 0usize;
-                    let mut last_line = line;
-                    while consumed < span {
-                        consumed += last_line.len();
-                        if consumed >= span {
-                            break;
-                        }
-                        match lines.next() {
-                            Some(next) => last_line = next,
-                            None => break,
-                        }
-                    }
-                    // Production text after the closing
-                    // brace on the same line stays.
-                    let remainder = span - (consumed - last_line.len());
-                    if remainder < last_line.len() {
-                        out.push_str(&last_line[remainder..]);
-                    }
-                    offset += consumed;
-                    cfg_test_at = None;
-                    continue;
-                }
-                None => {
-                    out.push_str(line);
-                    cfg_test_at = None;
-                }
-            }
-        } else {
-            out.push_str(line);
-            if !trimmed.starts_with("#[") {
-                cfg_test_at = None;
-            }
-        }
-        offset += line.len();
+/// Whether a `cfg` predicate can only hold under
+/// `test`: `test` itself, an `all(...)` with a
+/// test-only argument, or an `any(...)` whose every
+/// argument is test-only. `any(test, feature = ...)`
+/// and `not(test)` are production shapes and count.
+fn cfg_test_only(expr: &str) -> bool {
+    let expr = expr.trim();
+    if expr == "test" {
+        return true;
     }
-    out
+    for (name, every) in [("all", false), ("any", true)] {
+        let Some(rest) = expr.strip_prefix(name) else {
+            continue;
+        };
+        let Some(inner) = rest.trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let Some(inner) = inner.strip_suffix(')') else {
+            continue;
+        };
+        let args = split_cfg_args(inner);
+        if args.is_empty() {
+            return false;
+        }
+        return if every {
+            args.iter().all(|arg| cfg_test_only(arg))
+        } else {
+            args.iter().any(|arg| cfg_test_only(arg))
+        };
+    }
+    false
 }
 
-/// Byte span of a `mod name { ... }` or `mod name;`
-/// declaration at the head of `text`, braces balanced
-/// past string, raw-string, char, and comment content.
-/// `None` when the braces never balance.
-fn test_module_span(text: &str) -> Option<usize> {
+/// Top-level comma-separated `cfg` arguments, commas
+/// inside nested predicates and strings kept whole.
+fn split_cfg_args(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
-    let mut i = 0;
-    // The declaration head, to its `{` or `;`.
-    while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_non_code(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                args.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
         i += 1;
     }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+/// Skip a string, raw string, char literal, or comment
+/// starting at `i`, returning the index past it.
+/// `None` when no such token starts there (a lifetime
+/// is not a char literal).
+fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     if i >= bytes.len() {
         return None;
     }
-    if bytes[i] == b';' {
-        return Some(i + 1);
-    }
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
+    match bytes[i] {
+        b'"' => {
+            let mut i = i + 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
                     i += 1;
                 }
                 i += 1;
             }
-            b'\'' => {
-                // A char literal `'x'` / `'\\''`, never a
-                // lifetime `'a`: only skip when the
-                // closing quote follows the char shape.
-                if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
-                    i += 4;
-                } else if bytes.get(i + 2) == Some(&b'\'') {
-                    i += 3;
+            Some((i + 1).min(bytes.len()))
+        }
+        b'\'' => {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                // An escaped char: one escape sequence
+                // (`\\`, `\'`, `\n`, `\x41`, `\u{...}`),
+                // then the closing quote.
+                let mut j = i + 2;
+                match bytes.get(j) {
+                    Some(b'u') if bytes.get(j + 1) == Some(&b'{') => {
+                        while j < bytes.len() && bytes[j] != b'}' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    Some(b'x') => j += 3,
+                    Some(_) => j += 1,
+                    None => return None,
+                }
+                (bytes.get(j) == Some(&b'\'')).then_some(j + 1)
+            } else if bytes.get(i + 2) == Some(&b'\'') {
+                Some(i + 3)
+            } else {
+                None
+            }
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'/') => {
+            let mut i = i + 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            Some(i)
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            let mut i = i + 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+            Some(i)
+        }
+        b'r' | b'b'
+            if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') =>
+        {
+            // A raw string r"..." / r#"..."# (byte form
+            // br#...# alike); a plain identifier is not.
+            let mut j = i + 1;
+            if bytes[i] == b'b' && bytes.get(j) == Some(&b'r') {
+                j += 1;
+            } else if bytes[i] == b'b' {
+                return None;
+            }
+            let hashes = bytes[j..].iter().take_while(|b| **b == b'#').count();
+            if bytes.get(j + hashes) != Some(&b'"') {
+                return None;
+            }
+            j += hashes + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'"'
+                    && bytes[j + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(bytes.len())
+        }
+        _ => None,
+    }
+}
+
+/// One attribute at the head of `text`: its byte span,
+/// whether it is a test-only `cfg`, and whether it is
+/// an inner (`#![...]`) attribute. `cfg_attr` is not a
+/// `cfg`: the item stands in production.
+fn attribute_span(text: &str) -> Option<(usize, bool, bool)> {
+    let bytes = text.as_bytes();
+    let inner = text.starts_with("#![");
+    if !inner && !text.starts_with("#[") {
+        return None;
+    }
+    let mut i = if inner { 3 } else { 2 };
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if let Some(end) = skip_non_code(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth > 0 {
+        return None;
+    }
+    let content = text[if inner { 3 } else { 2 }..i - 1].trim();
+    let test_only = content
+        .strip_prefix("cfg")
+        .and_then(|rest| rest.trim_start().strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(cfg_test_only);
+    Some((i, test_only, inner))
+}
+
+/// Whether the item at the head of `text` opens with a
+/// declaration keyword (past visibility and qualifiers),
+/// whose generic parameter commas do not end it.
+fn declaration_head(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        let word: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        match word.as_str() {
+            "pub" => {
+                rest = rest[word.len()..].trim_start();
+                if let Some(paren) = rest.strip_prefix('(') {
+                    let Some(close) = paren.find(')') else {
+                        return false;
+                    };
+                    rest = paren[close + 1..].trim_start();
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                let mut comment_depth = 1usize;
-                while i < bytes.len() && comment_depth > 0 {
-                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        comment_depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        comment_depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
+            "async" | "unsafe" | "default" => {
+                rest = rest[word.len()..].trim_start();
             }
-            b'r' if bytes.get(i + 1) == Some(&b'"')
-                || (bytes.get(i + 1) == Some(&b'#')
-                    && bytes[i + 1..].iter().take_while(|b| **b == b'#').count() > 0
-                    && bytes.get(
-                        i + 1 + bytes[i + 1..].iter().take_while(|b| **b == b'#').count(),
-                    ) == Some(&b'"')) =>
-            {
-                // A raw string r"..." / r#"..."#: skip to
-                // its closing quote and hashes.
-                let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
-                i += 2 + hashes;
-                while i < bytes.len() {
-                    if bytes[i] == b'"'
-                        && bytes[i + 1..].iter().take(hashes).all(|b| *b == b'#')
-                        && bytes[i + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
-                    {
-                        i += 1 + hashes;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => i += 1,
+            // `extern crate` / `extern { ... }` and
+            // `extern "C" fn` are declarations alike.
+            "extern" => return true,
+            "fn" | "mod" | "struct" | "enum" | "trait" | "impl" | "union" | "type" | "use"
+            | "static" | "const" | "macro" | "macro_rules" => return true,
+            _ => return false,
         }
     }
+}
+
+/// Byte span of the item at the head of `text`: a
+/// declaration or statement to its balancing brace
+/// block or its top-level semicolon, a field, variant,
+/// or match arm to its top-level comma. Braces and
+/// semicolons inside strings, comments, parentheses,
+/// and brackets do not end it. `None` when no end is
+/// found (the caller keeps the text, fail closed).
+fn item_span(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // A macro definition ends at its delimiter, which
+    // need not be braces.
+    let head = text.trim_start();
+    if head.starts_with("macro_rules") || head.starts_with("macro ") {
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(end) = skip_non_code(bytes, i) {
+                i = end;
+                continue;
+            }
+            if matches!(bytes[i], b'(' | b'[' | b'{') {
+                let end = balancing_span(bytes, i)?;
+                let mut j = end;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                return Some(if bytes.get(j) == Some(&b';') {
+                    j + 1
+                } else {
+                    end
+                });
+            }
+            if bytes[i] == b';' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let declaration = declaration_head(text);
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_non_code(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' if paren == 0 && bracket == 0 => {
+                let end = balancing_span(bytes, i)?;
+                // A block initializer or use tree is
+                // followed by its semicolon; a body is
+                // the whole item.
+                let mut j = end;
+                loop {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    match skip_non_code(bytes, j) {
+                        Some(next) if bytes[j] == b'/' => j = next,
+                        _ => break,
+                    }
+                }
+                return Some(if bytes.get(j) == Some(&b';') {
+                    j + 1
+                } else {
+                    end
+                });
+            }
+            b';' if paren == 0 && bracket == 0 => return Some(i + 1),
+            b',' if paren == 0 && bracket == 0 && !declaration => return Some(i + 1),
+            b'}' if paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
     None
+}
+
+/// Index past the delimiter balancing the opener at
+/// `i`, past string, char, and comment content.
+fn balancing_span(bytes: &[u8], i: usize) -> Option<usize> {
+    let (open, close) = match bytes[i] {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        b'{' => (b'{', b'}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut i = i;
+    while i < bytes.len() {
+        if let Some(end) = skip_non_code(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == open {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The production text of a source file: every item a
+/// test-only `cfg` gates removed -- module, function,
+/// constant, use, impl, statement, any shape, indented
+/// or same-line -- with the production code before and
+/// after it kept. A leading inner `#![cfg(test)]`
+/// makes the whole file test-only. An item whose span
+/// does not resolve keeps its text (fail closed: shell
+/// in it counts rather than vanishing), and a `cfg`
+/// that can hold in production counts whole.
+fn production_text(text: &str) -> String {
+    // A leading inner test-only cfg gates the file.
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        match attribute_span(trimmed) {
+            Some((_, test_only, true)) => {
+                if test_only {
+                    return String::new();
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut offset = 0usize;
+    // Attributes seen and not yet attached to an item:
+    // whether any is a test-only cfg, and where their
+    // emitted text starts so it can be dropped with
+    // the item.
+    let mut pending: Option<(bool, usize)> = None;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = &line[indent..];
+        // Attribute lines, possibly several attributes
+        // and the item itself on one line, possibly an
+        // attribute spanning lines.
+        if trimmed.starts_with("#[") {
+            let mut pos = indent;
+            let mut test_only = pending.map(|(test_only, _)| test_only).unwrap_or(false);
+            let mut resolved = true;
+            loop {
+                let rest = &text[offset + pos..];
+                match attribute_span(rest) {
+                    Some((span, attr_test_only, false)) => {
+                        test_only |= attr_test_only;
+                        pos += span;
+                    }
+                    _ => {
+                        resolved = false;
+                        break;
+                    }
+                }
+                // Whitespace and comments between
+                // attributes on the same line.
+                let rest = &text[offset + pos..];
+                let skipped = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+                pos += skipped;
+                if !text[offset + pos..].starts_with("#[") {
+                    break;
+                }
+            }
+            if resolved {
+                // What follows the attributes on their
+                // last line: nothing, a comment, or the
+                // item itself.
+                let after = &text[offset + pos..];
+                let line_end = after.find('\n').map(|at| at + 1).unwrap_or(after.len());
+                let remainder = after[..line_end].trim();
+                if remainder.is_empty() || remainder.starts_with("//") {
+                    if pending.is_none() {
+                        pending = Some((test_only, out.len()));
+                    } else if let Some((pending_test_only, _)) = &mut pending {
+                        *pending_test_only |= test_only;
+                    }
+                    // Emit the attribute lines whole; a
+                    // test-only item drops them again.
+                    let consumed = pos + line_end;
+                    out.push_str(&text[offset..offset + consumed]);
+                    let mut covered = line.len();
+                    while covered < consumed {
+                        match lines.next() {
+                            Some(next) => covered += next.len(),
+                            None => break,
+                        }
+                    }
+                    offset += consumed;
+                    continue;
+                }
+                if test_only && let Some(span) = item_span(&text[offset + pos..]) {
+                    let truncate = pending.map(|(_, at)| at).unwrap_or(out.len());
+                    out.truncate(truncate.min(out.len()));
+                    out.push('\n');
+                    let consumed = pos + span;
+                    let mut covered = line.len();
+                    let mut last = line;
+                    while covered < consumed {
+                        match lines.next() {
+                            Some(next) => {
+                                covered += next.len();
+                                last = next;
+                            }
+                            None => break,
+                        }
+                    }
+                    if covered > consumed {
+                        out.push_str(&last[last.len() - (covered - consumed)..]);
+                    }
+                    offset += covered;
+                    pending = None;
+                    continue;
+                }
+            }
+            // Production attributes, or an attribute or
+            // item span that does not resolve: keep the
+            // line whole, fail closed.
+            pending = None;
+            out.push_str(line);
+            offset += line.len();
+            continue;
+        }
+        // Doc comments, comments, and blank lines
+        // between attributes and their item keep the
+        // attachment.
+        if pending.is_some() && (trimmed.trim().is_empty() || trimmed.starts_with("//")) {
+            out.push_str(line);
+            offset += line.len();
+            continue;
+        }
+        if let Some((true, truncate)) = pending
+            && let Some(span) = item_span(&text[offset..])
+        {
+            out.truncate(truncate.min(out.len()));
+            out.push('\n');
+            let mut covered = line.len();
+            let mut last = line;
+            while covered < span {
+                match lines.next() {
+                    Some(next) => {
+                        covered += next.len();
+                        last = next;
+                    }
+                    None => break,
+                }
+            }
+            if covered > span {
+                out.push_str(&last[last.len() - (covered - span)..]);
+            }
+            offset += covered;
+            pending = None;
+            continue;
+        }
+        pending = None;
+        out.push_str(line);
+        offset += line.len();
+    }
+    out
 }
 
 /// A shell program spelling: a bare shell name, or a path
@@ -1894,6 +2221,63 @@ mod tests {
         assert_eq!(counts.get("script-const"), Some(&1), "{counts:?}");
         assert_eq!(counts.get("shell-literal"), Some(&1), "{counts:?}");
         assert_eq!(counts.get("shell-invocation"), Some(&1), "{counts:?}");
+    }
+
+    #[test]
+    fn shell_gate_cfg_test_only_shapes() {
+        let script = format!("const FOO{}: &str = \"x\";", SCRIPT_SUFFIX);
+        let shell = format!(
+            "let a = BuildCommand::{}(\"/bin/{}\", vec![]);",
+            TYPED_CONSTRUCTOR, SHELL_NAMES[0]
+        );
+        // Test-only items of every shape strip, with
+        // production after them kept: module, function,
+        // constant, use, impl, statement, indented,
+        // pub(crate), same-line, doc comment between,
+        // multi-line predicate, stacked attributes.
+        let text = format!(
+            "#[cfg(test)]\nmod tests {{ {script} }}\n\
+             #[cfg(all(test, unix))]\nfn helper() {{ {shell} }}\n\
+             #[cfg(test)]\nconst BAR{SCRIPT_SUFFIX}: &str = \"y\";\n\
+             #[cfg(test)]\nuse std::fs;\n\
+             #[cfg(test)]\nimpl Thing {{ fn f() {{ {shell} }} }}\n\
+             fn outer() {{\n    #[cfg(test)]\n    {shell}\n}}\n\
+             mod inner {{\n    #[cfg(test)]\n    mod tests {{ {script} }}\n}}\n\
+             #[cfg(test)]\npub(crate) mod more {{ {script} }}\n\
+             #[cfg(test)] mod same_line {{ {script} }}\n\
+             #[cfg(test)]\n/// documented\nmod documented {{ {script} }}\n\
+             #[cfg(all(\n    test,\n    unix\n))]\nmod multiline {{ {script} }}\n\
+             #[allow(dead_code)] #[cfg(test)]\nmod stacked {{ {script} }}\n\
+             #[cfg(test)] #[allow(dead_code)] fn stacked_fn() {{ {shell} }}\n\
+             {script}\n{shell}\n"
+        );
+        let counts = count_production(&text);
+        assert_eq!(counts.get("script-const"), Some(&1), "{counts:?}");
+        assert_eq!(counts.get("shell-literal"), Some(&1), "{counts:?}");
+        assert_eq!(counts.get("shell-invocation"), Some(&1), "{counts:?}");
+        // Escaped-backslash and brace char literals do
+        // not unbalance the module span.
+        let text = format!(
+            "#[cfg(test)]\nmod tests {{ const C: char = '\\\\'; const D: char = '{{'; {script} }}\n{script}\n"
+        );
+        let counts = count_production(&text);
+        assert_eq!(counts.get("script-const"), Some(&1), "{counts:?}");
+        // A leading inner test-only cfg gates the file.
+        let text = format!("#![cfg(test)]\n{script}\n{shell}\n");
+        assert!(count_production(&text).is_empty());
+        // Predicates that can hold in production count
+        // whole, as does cfg_attr: any(test, ...),
+        // not(test), a feature named test.
+        for attr in [
+            "#[cfg(any(test, feature = \"x\"))]",
+            "#[cfg(not(test))]",
+            "#[cfg(feature = \"test\")]",
+            "#[cfg_attr(test, allow(dead_code))]",
+        ] {
+            let text = format!("{attr}\nmod production {{ {script} }}\n");
+            let counts = count_production(&text);
+            assert_eq!(counts.get("script-const"), Some(&1), "{attr}: {counts:?}");
+        }
     }
 
     #[test]

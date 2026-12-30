@@ -70,11 +70,17 @@ Both patches touch only `src/backend/bs_worker`.
   summary, `status`, numeric `exit_code`). A symlinked
   `OTHER` refuses the copy; a symlinked or hardlinked
   collection target is unlinked first, never written
-  through. The manifest `.new` name is unlinked before
+  through, and a directory at the collection target
+  refuses instead of receiving the record inside it.
+  The manifest `.new` name is unlinked before
   writing for the same reason, and follow-up
-  carry-forward copies only plain regular files into a
-  non-symlink `OTHER`, unlinking the target name first.
-  Refusals are stated in the log, never silent.
+  carry-forward copies only plain non-empty regular
+  files into a non-symlink `OTHER`, judging the source
+  whole before unlinking the target name, so an absent
+  or empty source never deletes the previous record; a
+  directory at the carry-forward target is left
+  standing, stated. Refusals are stated in the log,
+  never silent.
 - A missing `rpmcrab.json` is stated and the `rpmlint.log`
   fallback stands. The summary line prints
   errors/warnings/filtered — the real summary fields; the

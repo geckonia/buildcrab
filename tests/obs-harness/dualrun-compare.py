@@ -8155,22 +8155,169 @@ def preinstallimage_info_rows(path):
     return sorted(rows), None
 
 
+# Stock root-prep framing inside the preinstallimage
+# archive: entries init_buildsystem and the worker
+# create around the installed closure (host name,
+# guessed distro, rpm macros, empty fstab, device
+# nodes, the empty rpm topdir tree), which downstream
+# preinstall consumption recreates on unpack, and
+# generated databases whose bytes carry install
+# history. Only the exact modelled shapes normalize;
+# anything else at those paths compares as payload.
+# Ambient-content prep files (worker host name,
+# guessed distro) drop as regular files; the rest
+# drop only at their exact stock content digest.
+_PREINSTALL_PREP_FILES = frozenset({
+    ".guessed_dist",
+    "etc/HOSTNAME",
+})
+_PREINSTALL_PREP_FILE_DIGESTS = {
+    ".rpmmacros":
+        "518b3932651193e8fd142cf2360b9f912b315086a82cb083cb81f97877d181fa",
+    "root/.rpmmacros":
+        "518b3932651193e8fd142cf2360b9f912b315086a82cb083cb81f97877d181fa",
+    "etc/fstab":
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+}
+# Prep directories at their exact stock mode, root-owned.
+_PREINSTALL_PREP_DIRS = {
+    "build-preinstall": 0o755,
+    "dev/pts": 0o755,
+    "dev/shm": 0o1777,
+    "usr/src": 0o755,
+    "var/adm/update-messages": 0o700,
+    "var/lib/rpm": 0o755,
+}
+_PREINSTALL_TOPDIR_DIRS = frozenset({
+    "usr/src/packages/BUILD",
+    "usr/src/packages/BUILDROOT",
+    "usr/src/packages/RPMS",
+    "usr/src/packages/SOURCES",
+    "usr/src/packages/SPECS",
+    "usr/src/packages/SRPMS",
+})
+# (type, devmajor, devminor) per stock device node;
+# mode and ownership still compare.
+_PREINSTALL_PREP_DEVICES = {
+    "dev/fuse": (b"3", 10, 229),
+    "dev/loop-control": (b"3", 10, 237),
+    "dev/loop0": (b"4", 7, 0),
+}
+# Generated databases: presence, kind, mode, and
+# ownership compare; size and digest are install
+# history, not payload.
+_PREINSTALL_GENERATED = frozenset({
+    "usr/lib/sysimage/rpm/Index.db",
+    "usr/lib/sysimage/rpm/Packages.db",
+    "var/cache/ldconfig/aux-cache",
+})
+
+
+def _preinstallimage_root_rows(rows):
+    """Root archive rows with prep framing normalized.
+
+    Hardlink groups canonicalize to their first name
+    in byte order (which member carries the payload is
+    tar member order, not payload), the stock prep
+    entries above drop in their exact shapes, and
+    generated databases keep shape without bytes.
+    """
+    by_name = {row[0]: row for row in rows}
+    # Hardlink group members per payload-carrying name.
+    groups = {}
+    for row in rows:
+        if row[1] == "hardlink":
+            groups.setdefault(row[6], []).append(row[0])
+    canonical = {}
+    for target, members in groups.items():
+        names = sorted([target, *members])
+        for member in names:
+            canonical[member] = names[0]
+    normalized = []
+    for row in rows:
+        name, kind = row[0], row[1]
+        if name in _PREINSTALL_PREP_FILES and kind == "file":
+            continue
+        if _PREINSTALL_PREP_FILE_DIGESTS.get(name) is not None \
+                and kind == "file" \
+                and row[7] == _PREINSTALL_PREP_FILE_DIGESTS[name]:
+            continue
+        if _PREINSTALL_PREP_DIRS.get(name) is not None \
+                and kind == "dir" \
+                and row[2] == _PREINSTALL_PREP_DIRS[name] \
+                and row[3] == 0 and row[4] == 0:
+            continue
+        if name.startswith("var/adm/update-messages/") \
+                and "/" not in name.removeprefix(
+                    "var/adm/update-messages/") \
+                and kind == "file":
+            continue
+        if kind == "dir" and row[2] == 0o755 \
+                and row[3] == 0 and row[4] == 0 and (
+                    name in _PREINSTALL_TOPDIR_DIRS or (
+                        name.startswith(
+                            "usr/src/packages/RPMS/")
+                        and "/" not in name.removeprefix(
+                            "usr/src/packages/RPMS/"))):
+            # The empty rpm topdir tree; a file there
+            # still compares as payload below.
+            continue
+        device = _PREINSTALL_PREP_DEVICES.get(name)
+        if device is not None and kind == "other" \
+                and row[6:] == device \
+                and row[2] == 0o666 \
+                and row[3] == 65534 and row[4] == 65534:
+            continue
+        if name == "dev/ptmx" and kind == "symlink" \
+                and row[5] == "pts/ptmx" \
+                and row[2] == 0 and row[3] == 0:
+            continue
+        if name == "dev/fd" and kind == "symlink" \
+                and row[5] in ("/proc/self/fd",
+                               "../proc/self/fd"):
+            row = (*row[:5], "/proc/self/fd")
+        if name in _PREINSTALL_GENERATED and kind == "file":
+            row = (*row[:6], "generated")
+        if name in canonical:
+            representative = canonical[name]
+            payload = by_name[
+                next(target for target, members
+                     in groups.items()
+                     if name == target
+                     or name in members)]
+            if name == representative:
+                row = (name, "file", row[2], row[3], row[4],
+                       row[5], payload[6], payload[7])
+            else:
+                row = (name, "hardlink", row[2], row[3],
+                       row[4], row[5], representative)
+        normalized.append(row)
+    return sorted(normalized)
+
+
 def preinstallimage_archive_rows(path, name=None):
     """(payload rows, problem) for the root archive.
 
     Stock tars the root top-level entries (bsdtar
     --format pax --chroot, else tar) and compresses on
-    the host; the modelled core tars `-C / .` as gzip.
-    Rows normalize only that framing: one leading `./`
-    and the `.` root entry drop, member order sorts,
-    and mtime/atime/ctime and uname/gname do not
-    compare (install clock and name resolution, not
-    payload). Path, kind, mode, uid, gid, xattrs, size,
-    file digest, and link/device targets compare; a
-    symlink's mode is tool framing and drops. Anything
-    outside the modelled shapes refuses by name.
+    the host; the modelled core makes the same
+    compression choice in the root closure. Rows
+    normalize only framing: one leading `./` and the
+    `.` root entry drop, member order sorts,
+    mtime/atime/ctime and uname/gname do not compare
+    (install clock and name resolution, not payload),
+    hardlink groups canonicalize, and the exact stock
+    root-prep shapes and generated databases above
+    normalize. Path, kind, mode, uid, gid, xattrs,
+    size, file digest, and link/device targets
+    otherwise compare; a symlink's mode is tool
+    framing and drops. Anything outside the modelled
+    shapes refuses by name.
     """
-    return source_tarball_rows(path, name, root=True)
+    rows, problem = source_tarball_rows(path, name, root=True)
+    if problem is not None:
+        return rows, problem
+    return _preinstallimage_root_rows(rows), None
 
 
 

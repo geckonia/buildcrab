@@ -126,12 +126,18 @@ models the exact stock artifact names
 `preinstallimage.tar.zst`/`tar.gz`), the root archive
 payload rows, and the info line shape. Archive rows
 normalize only framing -- one leading `./` and the `.`
-root entry, member order, mtimes, and uname/gname --
-and compare path, kind, mode, uid, gid, xattrs (the
-bsdtar SCHILY/LIBARCHIVE encodings must agree), size,
-file digest, and link/device targets, with compression
-pinned by the archive name and the zst/gz name
-difference itself reported. Info rows carry the shape
+root entry, member order, mtimes, uname/gname,
+hardlink direction, the exact stock root-prep shapes
+(host name, guessed distro, rpm macros, empty fstab,
+device nodes, the empty rpm topdir tree, update
+messages) that downstream consumption recreates on
+unpack, and generated database bytes (rpmdb, ldconfig
+cache; shape compares) -- and compare path, kind,
+mode, uid, gid, xattrs (the bsdtar SCHILY/LIBARCHIVE
+encodings must agree), size, file digest, and
+link/device targets, with compression pinned by the
+archive name and payload rows paired across the
+zst/gz names. Info rows carry the shape
 tag, so a stock/modelled shape difference still
 reports per package, and a malformed line identical
 in both arms refuses by name. The aarch64 leg's

@@ -2384,10 +2384,12 @@ impl RecipeBackend for ProductComposeBackend {
             // Paths and the milestone ride as $1/$2 so no
             // shell quoting is approximated. Under a
             // declared epoch the writer-owned stamp pins
-            // mode 0644 and the epoch mtime, and a
-            // pre-existing stamp is removed first so no
+            // mode 0644 and the epoch mtime. Either way a
+            // pre-existing stamp is removed first and
+            // created exclusively (noclobber), so no
             // ambient mode or symlink target survives the
-            // write. The stamp name derives from an output
+            // write and a replanted symlink refuses
+            // instead of being written through. The stamp name derives from an output
             // name, so a dash-leading output would read as
             // a command option: rm and touch take the stamp
             // after `--`, and chmod takes it `./`-prefixed
@@ -2400,7 +2402,9 @@ impl RecipeBackend for ProductComposeBackend {
             let milestone_script = match request.source_date_epoch() {
                 Some(epoch) => format!(
                     "cd \"$1\" || exit 1; \
-                     stamp() {{ rm -f -- \"$1\" && printf '%s\\n' \"$2\" > \"$1\" \
+                     stamp() {{ rm -f -- \"$1\" \
+                     && (set -C; printf '%s\\n' \"$2\" > \"$1\") \
+                     && test -f \"./$1\" && test ! -L \"./$1\" \
                      && chmod 0644 \"./$1\" && {{ touch -d @{epoch} -- \"$1\" 2>/dev/null || \
                      {{ iso=$(date -u -r {epoch} +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
                      && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
@@ -2411,11 +2415,14 @@ impl RecipeBackend for ProductComposeBackend {
                      *) test -d \"$i\" || continue; \
                      stamp \"$i.milestone\" \"$2\" ;; esac; done"
                 ),
-                None => "cd \"$1\" || exit 1; for i in *; do case \"$i\" in \
-                         *.iso) printf '%s\\n' \"$2\" > \"${i%.iso}.milestone\" ;; \
-                         *.report) printf '%s\\n' \"$2\" > \"${i%.report}.milestone\" ;; \
+                None => "cd \"$1\" || exit 1; \
+                         stamp() { rm -f -- \"$1\" \
+                         && (set -C; printf '%s\\n' \"$2\" > \"$1\") || exit 1; }; \
+                         for i in *; do case \"$i\" in \
+                         *.iso) stamp \"${i%.iso}.milestone\" \"$2\" ;; \
+                         *.report) stamp \"${i%.report}.milestone\" \"$2\" ;; \
                          *) test -d \"$i\" || continue; \
-                         printf '%s\\n' \"$2\" > \"$i.milestone\" ;; esac; done"
+                         stamp \"$i.milestone\" \"$2\" ;; esac; done"
                     .to_owned(),
             };
             steps.push(
@@ -2813,6 +2820,11 @@ packagesets:
         };
         assert!(!script(&plan).contains("chmod"), "{}", script(&plan));
         assert!(!script(&plan).contains("touch"), "{}", script(&plan));
+        // Epoch-less still writes exclusively: a planted
+        // symlinked stamp is replaced, never written
+        // through.
+        assert!(script(&plan).contains("rm -f --"), "{}", script(&plan));
+        assert!(script(&plan).contains("set -C"), "{}", script(&plan));
 
         // Declared epoch: the field is honoured instead of
         // refusing, the closure install steps and every
@@ -2881,6 +2893,7 @@ packagesets:
         let milestone = script(&plan);
         for needle in [
             "rm -f --",
+            "set -C",
             "chmod 0644 \"./$1\"",
             "touch -d @1767225600 --",
             "touch -d \"$iso\" --",

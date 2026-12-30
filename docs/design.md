@@ -201,9 +201,10 @@ not implemented in the core crate. A claimed entry is the tuple
 (format, distro, release, arches, mode) plus its
 `waived_differences`: intentional divergences from stock
 (scheduler incarnation, worker timing and cache state) named
-in full, never silently triaged. Builds are reproducible
-on every tuple (see `docs/reproducible-builds.md`); there
-is no per-tuple reproducibility claim. Info output carries
+in full, never silently triaged. Reproducibility is the
+intended invariant on every tuple, not a per-tuple claim
+(see `docs/reproducible-builds.md` for where it is not
+yet established). Info output carries
 the tuple and waived differences.
 Validation runs record nothing in the code: a clean corpus run changes nothing, and a run
 that produces a difference opens an issue carrying the

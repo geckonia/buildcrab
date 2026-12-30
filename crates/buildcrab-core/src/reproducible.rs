@@ -9,10 +9,12 @@
 //! See `docs/reproducible-builds.md` for the full bound.
 //!
 //! The bound is canonical identity plus detection: ambient values
-//! are faked or scrubbed here, and anything that still escapes
-//! (a recipe embedding wall time, randomness, or a fresh UUID
-//! into payload content) is caught by the perturbed-rerun
-//! manifest comparison, never normalized away. Cryptographic
+//! are faked or scrubbed here, and an escape the chosen
+//! perturbations trigger in the compared outputs (a recipe
+//! embedding wall time, randomness, or a fresh UUID into
+//! payload content) is caught by the perturbed-rerun manifest
+//! comparison, never normalized away; a clean rerun does not
+//! establish that every escape would be detected. Cryptographic
 //! randomness is never faked; it goes through the escape hatch
 //! stamped into the manifest.
 
@@ -631,7 +633,9 @@ pub fn preinstallimage_profile_environment(
 /// product-composer writes stay its own, so a
 /// composer-internal timestamp or ordering inside them
 /// the environment and umask do not reach is detected by
-/// the perturbed-rerun gate.
+/// the perturbed-rerun gate only when the chosen
+/// perturbations trigger it in the compared outputs; a
+/// clean rerun does not pin those bytes.
 pub fn productcompose_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {
@@ -661,7 +665,9 @@ pub fn productcompose_profile_environment(
 /// archive-internal bytes it writes stay its own, so a
 /// kiwi-internal timestamp or ordering inside them the
 /// environment and umask do not reach is detected by
-/// the perturbed-rerun gate.
+/// the perturbed-rerun gate only when the chosen
+/// perturbations trigger it in the compared outputs; a
+/// clean rerun does not pin those bytes.
 pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

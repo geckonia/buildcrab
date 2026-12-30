@@ -287,9 +287,11 @@ marked incomplete); stage timings and counters; log location.
   empty arch list in a
   claimed entry is a wildcard over that axis. The entry's
   `waived_differences` name its intentional divergences from
-  stock in full. Builds are reproducible on every tuple:
-  ambient inputs are faked or scrubbed by the canonical
-  environment, with no per-tuple claim. Validation runs
+  stock in full. Reproducibility is the intended
+  invariant on every tuple, with ambient inputs faked or
+  scrubbed by the canonical environment and no per-tuple
+  claim; unpinned tool-internal bytes are a gap to fix,
+  not a bound. Validation runs
   record nothing in the code:
   a clean run changes nothing, and a difference opens an
   issue. Distro

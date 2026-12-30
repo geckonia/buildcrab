@@ -109,8 +109,15 @@
 //! unstamped as stock does; the `source_date_epoch`
 //! flag beside a mount-populated type is the same stock
 //! no-op, unstamped and unrefused, where a typed epoch
-//! alone there refuses. The perturbed-rerun gate
-//! detects any archive-internal byte that varies.
+//! alone there refuses. The unmodelled archive-internal
+//! shapes are exactly those bytes: image config, layer
+//! and root archives, and zip member order and
+//! timestamps. The perturbed-rerun gate detects only
+//! differences the chosen perturbations trigger in the
+//! compared outputs; it cannot establish that every
+//! source of archive-internal variation will be
+//! detected, and a clean rerun does not pin those
+//! shapes.
 //! Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the

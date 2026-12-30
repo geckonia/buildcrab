@@ -176,7 +176,9 @@
 //! composer-internal timestamp or ordering inside
 //! them (repodata, iso volume and file timestamps,
 //! report stamps) the environment and umask do not
-//! reach is a gap the perturbed-rerun gate detects.
+//! reach is a gap; the perturbed-rerun gate detects it
+//! only when the chosen perturbations trigger it in the
+//! compared outputs.
 //! An epoch-less plan is the stock shape exactly; no
 //! epoch is invented.
 

@@ -555,9 +555,21 @@ overlays, a debtransform template, a control-form
 `build.origtar` export, generating baselibs, and
 `source_date_epoch`, as sbuild honours none of them.
 A root without `pristine-tar` refuses the delta form
-naming the tool, as stock recreation fails there too;
-more than one delta per tarball refuses at declaration
-instead of stock's first-glob pick.
+naming the tool, as stock recreation fails there too,
+instead of exporting a gzipped substitute under the
+delta's name; more than one delta per tarball refuses
+at declaration instead of stock's first-glob pick. The
+`build.origtar` directory leaves the tree only after
+every declared export stands beside the source root;
+on any failure it stays as the only copy of the
+tarballs and deltas, named in the export record, and a
+declared tarball or delta that is missing records as
+missing by name. A declared baselibs pair whose built
+package is absent likewise records as missing by name,
+and with no epoch declared or derivable from the
+changelog, baselibs and debtransform leave member
+mtimes and the changelog exactly as found instead of
+stamping the zero epoch.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

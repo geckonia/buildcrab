@@ -136,6 +136,163 @@ pub(crate) fn is_within(path: &Path, ancestor: &Path) -> bool {
     path != ancestor && path.starts_with(ancestor)
 }
 
+/// Refuse `path` when an existing ancestor below `root`
+/// is a symlink resolving outside `root`: host-side
+/// operations against a prepared root must not follow a
+/// planted ancestor link out of the root. The final
+/// component is not judged here; rename-publish replaces
+/// a final link instead of writing through it, and
+/// plain-file checks judge a final link on reads.
+pub(crate) fn contained_ancestors(root: &Path, path: &Path) -> io::Result<()> {
+    if path == root {
+        return Ok(());
+    }
+    let root_physical = physical_path(root)?;
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent_physical = physical_path(parent)?;
+    if parent_physical == root_physical || is_within(&parent_physical, &root_physical) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} resolves outside {}; refusing",
+                path.display(),
+                root.display()
+            ),
+        ))
+    }
+}
+
+/// Join a caller- or archive-supplied relative name below
+/// `base`, refusing absolute spellings, `..`/empty/dot
+/// components, and symlinked ancestors resolving outside
+/// `base`. Multi-component relative names are allowed;
+/// a name that must be one component goes through
+/// [`sanitised_bare_join`].
+pub(crate) fn sanitised_join(base: &Path, relative: &str) -> io::Result<PathBuf> {
+    if relative.is_empty() || relative.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{relative:?} is not a relative name below {}",
+                base.display()
+            ),
+        ));
+    }
+    let mut joined = base.to_path_buf();
+    for component in relative.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{relative:?} is not a relative name below {}",
+                    base.display()
+                ),
+            ));
+        }
+        joined.push(component);
+    }
+    contained_ancestors(base, &joined)?;
+    Ok(joined)
+}
+
+/// [`sanitised_join`] for a name that must be a single
+/// component (an output file name, a format-derived
+/// sidecar stem): a separator refuses instead of nesting.
+pub(crate) fn sanitised_bare_join(base: &Path, name: &str) -> io::Result<PathBuf> {
+    if name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a bare name below {}", base.display()),
+        ));
+    }
+    sanitised_join(base, name)
+}
+
+fn temp_tag(tag: &str) -> String {
+    tag.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Create a private temporary file in `dir` exclusively:
+/// `create_new` at mode 0600 under an unpredictable-enough
+/// candidate name, retrying on collision, so a planted
+/// symlink at a guessed name is never followed or
+/// truncated. The caller owns removal.
+pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tag = temp_tag(tag);
+    for _ in 0..64 {
+        let candidate = dir.join(format!(
+            ".buildcrab-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "temporary file name collision",
+    ))
+}
+
+/// Create a private temporary directory in `parent`
+/// exclusively (single `create_dir`, never
+/// `create_dir_all` over an existing name or link) at
+/// mode 0700. The caller owns removal.
+pub fn exclusive_temp_dir(parent: &Path, tag: &str) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tag = temp_tag(tag);
+    for _ in 0..64 {
+        let candidate = parent.join(format!(
+            ".buildcrab-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                if let Err(error) = make_dir_private(&candidate) {
+                    let _ = fs::remove_dir(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "temporary directory name collision",
+    ))
+}
+
 /// Whether the inode named by `path` carries
 /// setuid/setgid/sticky bits. The final component is
 /// never followed: a symlink names the link inode, not
@@ -2862,5 +3019,47 @@ mod tests {
         assert!(!is_within(root, root));
         assert!(!is_within(root, child));
         assert!(!is_within(sibling, root));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn contained_ancestors_and_sanitised_joins_refuse_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("plain")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("plain"), root.join("inside")).unwrap();
+        // A symlinked ancestor resolving outside refuses;
+        // one resolving inside the root stands.
+        assert!(contained_ancestors(&root, &root.join("escape/file")).is_err());
+        assert!(contained_ancestors(&root, &root.join("inside/file")).is_ok());
+        assert!(contained_ancestors(&root, &root).is_ok());
+        assert!(sanitised_join(&root, "plain/file").is_ok());
+        assert!(sanitised_join(&root, "../outside/file").is_err());
+        assert!(sanitised_join(&root, "/etc/passwd").is_err());
+        assert!(sanitised_join(&root, "escape/file").is_err());
+        assert!(sanitised_join(&root, "").is_err());
+        assert!(sanitised_bare_join(&root, "file").is_ok());
+        assert!(sanitised_bare_join(&root, "plain/file").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_temp_is_private_and_unique() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _file) = exclusive_temp_file(dir.path(), "probe").unwrap();
+        let (second, _file) = exclusive_temp_file(dir.path(), "probe").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let temp_dir = exclusive_temp_dir(dir.path(), "probe").unwrap();
+        assert_eq!(
+            fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

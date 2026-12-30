@@ -170,8 +170,9 @@
 //! shared inode), top-level iso/report/checksum files
 //! pin mode 0644 and the product directory 0755, and
 //! a special file anywhere in the output or a
-//! top-level symlink or hardlinked regular file
-//! refuses instead of publishing an unmodelled shape. The tree file contents, iso, and
+//! top-level symlink or hardlinked regular file pins
+//! as found, recorded by name instead of failing the
+//! pin or passing silent. The tree file contents, iso, and
 //! report bytes stay product-composer's own: a
 //! composer-internal timestamp or ordering inside
 //! them (repodata, iso volume and file timestamps,
@@ -3034,37 +3035,50 @@ packagesets:
             pool_mtime,
             "hardlinked tree file keeps the pool mtime"
         );
-        // Refusals: a top-level symlink, a special file
+        // As-found shapes record by name instead of
+        // failing: a top-level symlink, a special file
         // in the tree, and an empty output.
-        let refuse = |name: &str, setup: &dyn Fn(&std::path::Path)| {
+        let as_found = |name: &str, setup: &dyn Fn(&std::path::Path), needle: &str| {
             let out = dir.join(name);
             std::fs::create_dir_all(&out).unwrap();
             setup(&out);
-            let output = run_pin(name);
-            assert!(output.is_err(), "{name} refuses");
+            let log = run_pin(name).unwrap_or_else(|error| panic!("{name} records: {error}"));
+            assert!(log.contains(needle), "{name}: {log}");
         };
-        refuse("refuse-symlink", &|out| {
-            std::fs::write(out.join("disc.iso"), "iso").unwrap();
-            std::os::unix::fs::symlink("disc.iso", out.join("link.iso")).unwrap();
-        });
-        refuse("refuse-fifo", &|out| {
-            std::fs::create_dir_all(out.join("tree")).unwrap();
-            let status = std::process::Command::new("mkfifo")
-                .arg(out.join("tree/pipe"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-        });
-        refuse("refuse-empty", &|_out| {});
-        // A top-level hardlink refuses: chmod would
-        // mutate the shared pool inode and the mtime
-        // pin skips hardlinked files, so neither shape
-        // leg can pin it writer-owned.
-        let out = dir.join("refuse-hardlink");
+        as_found(
+            "as-found-symlink",
+            &|out| {
+                std::fs::write(out.join("disc.iso"), "iso").unwrap();
+                std::os::unix::fs::symlink("disc.iso", out.join("link.iso")).unwrap();
+            },
+            "link.iso: top-level symlink left as found",
+        );
+        as_found(
+            "as-found-fifo",
+            &|out| {
+                std::fs::create_dir_all(out.join("tree")).unwrap();
+                let status = std::process::Command::new("mkfifo")
+                    .arg(out.join("tree/pipe"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            },
+            "pipe: special file left as found",
+        );
+        as_found(
+            "as-found-empty",
+            &|_out| {},
+            "no productcompose output pinned",
+        );
+        // A top-level hardlink stays as found: chmod
+        // would mutate the shared pool inode and the
+        // mtime pin skips hardlinked files, so neither
+        // shape leg can pin it writer-owned.
+        let out = dir.join("as-found-hardlink");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::hard_link(&pool, out.join("disc.iso")).unwrap();
-        let output = run_pin("refuse-hardlink");
-        assert!(output.is_err(), "top-level hardlink refuses");
+        let log = run_pin("as-found-hardlink").expect("top-level hardlink records");
+        assert!(log.contains("hardlinked"), "{log}");
         assert_eq!(mode_mtime(&pool).1, pool_mtime, "pool inode untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }

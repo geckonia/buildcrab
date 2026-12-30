@@ -21,10 +21,16 @@
 //! field the operation stamps per archive.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::paths::{
+    contained_ancestors, exclusive_temp_dir, exclusive_temp_file, sanitised_bare_join,
+    sanitised_join,
+};
 
 use sha2::{Digest, Sha256};
 
@@ -210,8 +216,12 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn resolve(&self, path: &PosixPath) -> PathBuf {
-        self.root.join(path.relative())
+    /// Resolve a root-relative path, refusing a symlinked
+    /// ancestor below the root that resolves outside it.
+    fn resolve(&self, path: &PosixPath) -> Result<PathBuf, String> {
+        let joined = self.root.join(path.relative());
+        contained_ancestors(self.root, &joined).map_err(|error| error.to_string())?;
+        Ok(joined)
     }
 
     fn line(&mut self, line: String) {
@@ -234,47 +244,67 @@ pub fn run_image_operation(
         env,
         log: String::new(),
     };
+    let result = run_operation(&mut ctx, operation);
+    match result {
+        Ok(()) => Ok(ctx.log),
+        // Records emitted before the failure are evidence;
+        // they travel with the error instead of vanishing.
+        Err(error) if ctx.log.is_empty() => Err(error),
+        Err(error) => Err(format!("{}{error}", ctx.log)),
+    }
+}
+
+fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<(), String> {
     match operation {
         ImageOperation::KiwiReposPrep {
             sources,
             repositories,
-        } => kiwi_repos_prep(&mut ctx, sources, repositories)?,
-        ImageOperation::KiwiBundle { target, bundle_id } => {
-            kiwi_bundle(&mut ctx, target, bundle_id)?
-        }
+        } => kiwi_repos_prep(ctx, sources, repositories),
+        ImageOperation::KiwiBundle { target, bundle_id } => kiwi_bundle(ctx, target, bundle_id),
         ImageOperation::PackageLists { jobs } => {
             for job in jobs {
-                package_list(&mut ctx, job)?;
+                package_list(ctx, job)?;
             }
+            Ok(())
         }
         ImageOperation::KiwiContainerPostprocess {
             dir,
             containerinfo,
             sbom,
-        } => kiwi_container_postprocess(&mut ctx, dir, containerinfo, sbom.as_ref())?,
-        ImageOperation::SbomGenerate { target, spec } => sbom_generate(&mut ctx, target, spec)?,
+        } => kiwi_container_postprocess(ctx, dir, containerinfo, sbom.as_ref()),
+        ImageOperation::SbomGenerate { target, spec } => sbom_generate(ctx, target, spec),
         ImageOperation::ArchivePin {
             archive,
             epoch,
             oci,
         } => {
-            let archive = ctx.resolve(archive);
+            let archive = ctx.resolve(archive)?;
             if *oci {
-                retar_pinned(&archive, *epoch)?;
+                // A wrapper shape that cannot retar pins
+                // as found, recorded, instead of failing
+                // the pin whole.
+                if let Err(error) = retar_pinned(&archive, *epoch) {
+                    ctx.line(
+                        serde_json::json!({
+                            "record": "archive-pin",
+                            "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
+                            "retar": "skipped-as-found",
+                            "detail": error,
+                        })
+                        .to_string(),
+                    );
+                }
             }
-            pin_file(&archive, *epoch)?;
+            pin_file(&archive, *epoch)
         }
-        ImageOperation::KiwiArchivePin { dir, epoch } => kiwi_archive_pin(&mut ctx, dir, *epoch)?,
-        ImageOperation::OutputPin { dirs, epoch, tree } => {
-            output_pin(&mut ctx, dirs, *epoch, *tree)?
-        }
+        ImageOperation::KiwiArchivePin { dir, epoch } => kiwi_archive_pin(ctx, dir, *epoch),
+        ImageOperation::OutputPin { dirs, epoch, tree } => output_pin(ctx, dirs, *epoch, *tree),
         ImageOperation::Milestone {
             dir,
             milestone,
             epoch,
-        } => milestone_stamps(&mut ctx, dir, milestone, *epoch)?,
+        } => milestone_stamps(ctx, dir, milestone, *epoch),
     }
-    Ok(ctx.log)
 }
 
 fn io_error(action: &str, path: &Path, error: &std::io::Error) -> String {
@@ -342,14 +372,28 @@ fn pin_file(path: &Path, epoch: u64) -> Result<(), String> {
     set_mtime(path, epoch)
 }
 
-/// Publish `bytes` at `path` through a same-directory
-/// temporary file and rename, mode 0644.
+/// Publish `bytes` at `path` through an exclusive
+/// private same-directory temporary file and rename,
+/// mode `0666 & ~umask`. A planted symlink at a guessed
+/// temp name is never followed, the destination name is
+/// replaced rather than written through, and a failed
+/// publish leaves the existing file standing.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = temp_path(dir, "write");
+    let (tmp, mut file) = exclusive_temp_file(dir, "write")
+        .map_err(|error| io_error("cannot write", path, &error))?;
     let write = (|| -> Result<(), String> {
-        std::fs::write(&tmp, bytes).map_err(|error| io_error("cannot write", &tmp, &error))?;
-        set_mode(&tmp, 0o666 & !current_umask())?;
+        file.write_all(bytes)
+            .map_err(|error| io_error("cannot write", &tmp, &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o666 & !current_umask()))
+                .map_err(|error| io_error("cannot write", &tmp, &error))?;
+        }
+        file.sync_all()
+            .map_err(|error| io_error("cannot write", &tmp, &error))?;
+        drop(file);
         std::fs::rename(&tmp, path).map_err(|error| io_error("cannot publish", path, &error))
     })();
     if write.is_err() {
@@ -373,19 +417,12 @@ fn current_umask() -> u32 {
         .unwrap_or(0o022)
 }
 
-fn temp_path(dir: &Path, tag: &str) -> PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-    dir.join(format!(".buildcrab-{tag}-{}-{count}", std::process::id()))
-}
-
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Result<Self, String> {
-        let path = temp_path(&std::env::temp_dir(), tag);
-        std::fs::create_dir_all(&path)
-            .map_err(|error| io_error("cannot create temporary directory", &path, &error))?;
+        let path = exclusive_temp_dir(&std::env::temp_dir(), tag)
+            .map_err(|error| format!("cannot create temporary directory: {error}"))?;
         Ok(Self(path))
     }
 }
@@ -410,51 +447,267 @@ impl Drop for TempDir {
     }
 }
 
-/// Spawn one external tool with typed argv. Stdin and
-/// stdout optionally bind to files; captured output
-/// returns for the log or the caller.
-fn run_tool(
-    ctx: &Context<'_>,
+/// Captured stdout bound for one tool run. Package
+/// lists, SBOM documents, and tool logs fit far below
+/// it; past it the tool is stopped and the failure is
+/// explicit instead of memory growing without bound or
+/// a truncated document parsing as whole.
+pub(crate) const TOOL_STDOUT_CAP: usize = 64 * 1024 * 1024;
+/// Retained stderr tail for one tool run; stderr drains
+/// separately from stdout and is recorded, never merged
+/// into a document the caller parses.
+pub(crate) const TOOL_STDERR_CAP: usize = 1024 * 1024;
+/// Bound for a tool writing stdout to a file (archive
+/// uncompression): nominal against a runaway writer,
+/// far past any staged archive shape.
+pub(crate) const TOOL_FILE_CAP: u64 = 64 * 1024 * 1024 * 1024;
+/// Default per-tool wall bound; a hung tool fails
+/// naming itself instead of hanging the step forever.
+/// `BUILDCRAB_TOOL_TIMEOUT_SECS` in the step environment
+/// overrides it.
+pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(3600);
+
+pub(crate) fn tool_timeout(env: &BTreeMap<String, String>) -> Duration {
+    env.get("BUILDCRAB_TOOL_TIMEOUT_SECS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(TOOL_TIMEOUT)
+}
+
+pub(crate) struct BoundedToolOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Spawn one external tool with typed argv under a wall
+/// timeout and bounded capture. Stdin binds to bytes or
+/// a file; stdout binds to an exclusive private temp
+/// beside `stdout_file` and publishes by rename only on
+/// success, so a failed tool leaves an existing output
+/// file standing and a planted symlink is never written
+/// through. Stderr is captured separately as a bounded
+/// tail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bounded_tool(
     program: &str,
     args: &[String],
-    extra_env: &[(&str, &str)],
+    envs: &[(String, String)],
+    stdin_bytes: Option<Vec<u8>>,
     stdin_file: Option<&Path>,
     stdout_file: Option<&Path>,
-) -> Result<String, String> {
+    timeout: Duration,
+    cwd: Option<&Path>,
+) -> Result<BoundedToolOutput, String> {
     let mut command = Command::new(program);
-    command.args(args).envs(ctx.env.iter());
-    for (key, value) in extra_env {
+    command.args(args);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in envs {
         command.env(key, value);
     }
-    if let Some(path) = stdin_file {
+    if stdin_bytes.is_some() {
+        command.stdin(Stdio::piped());
+    } else if let Some(path) = stdin_file {
         let file =
             std::fs::File::open(path).map_err(|error| io_error("cannot open", path, &error))?;
         command.stdin(Stdio::from(file));
     } else {
         command.stdin(Stdio::null());
     }
+    let mut stdout_temp: Option<PathBuf> = None;
     if let Some(path) = stdout_file {
-        let file =
-            std::fs::File::create(path).map_err(|error| io_error("cannot create", path, &error))?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let (tmp, file) = exclusive_temp_file(dir, "tool-out")
+            .map_err(|error| io_error("cannot create", path, &error))?;
         command.stdout(Stdio::from(file));
+        stdout_temp = Some(tmp);
     } else {
         command.stdout(Stdio::piped());
     }
     command.stderr(Stdio::piped());
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(tmp) = &stdout_temp {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(format!("cannot run {program}: {error}"));
+        }
+    };
+    let writer = stdin_bytes.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || stdin.write_all(&bytes))
+    });
+    let overflow = std::sync::Arc::new(AtomicBool::new(false));
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        let overflow = overflow.clone();
+        std::thread::spawn(move || {
+            let mut kept: Vec<u8> = Vec::new();
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if kept.len() + read <= TOOL_STDOUT_CAP {
+                            kept.extend_from_slice(&buffer[..read]);
+                        } else {
+                            overflow.store(true, Ordering::SeqCst);
+                            let room = TOOL_STDOUT_CAP.saturating_sub(kept.len());
+                            kept.extend_from_slice(&buffer[..room.min(read)]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            kept
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut kept: Vec<u8> = Vec::new();
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        kept.extend_from_slice(&buffer[..read]);
+                        if kept.len() > TOOL_STDERR_CAP * 2 {
+                            kept.drain(..kept.len() - TOOL_STDERR_CAP);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if kept.len() > TOOL_STDERR_CAP {
+                kept.drain(..kept.len() - TOOL_STDERR_CAP);
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let mut failure: Option<String> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if overflow.load(Ordering::SeqCst) {
+                    failure = Some(format!(
+                        "{program} stdout exceeds the {TOOL_STDOUT_CAP} byte capture bound; stopped"
+                    ));
+                } else if let Some(tmp) = &stdout_temp
+                    && std::fs::metadata(tmp).map(|meta| meta.len()).unwrap_or(0) > TOOL_FILE_CAP
+                {
+                    failure = Some(format!(
+                        "{program} output file exceeds the {TOOL_FILE_CAP} byte bound; stopped"
+                    ));
+                }
+                if failure.is_none() && Instant::now() >= deadline {
+                    failure = Some(format!(
+                        "{program} timed out after {}s; stopped",
+                        timeout.as_secs()
+                    ));
+                }
+                if failure.is_some() {
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                failure = Some(format!("cannot wait for {program}: {error}"));
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if let Some(failure) = failure {
+        if let Some(tmp) = &stdout_temp {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(if stderr.trim().is_empty() {
+            failure
+        } else {
+            format!("{failure}; stderr: {}", stderr.trim())
+        });
+    }
+    let status = status.ok_or_else(|| format!("cannot wait for {program}"))?;
+    if let (Some(tmp), Some(path)) = (&stdout_temp, stdout_file) {
+        if status.success() {
+            std::fs::rename(tmp, path).map_err(|error| io_error("cannot publish", path, &error))?;
+        } else {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    Ok(BoundedToolOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Spawn one external tool with typed argv. Stdout
+/// returns for the log or the caller; stderr records
+/// separately as a machine JSON line and never merges
+/// into a parsed document.
+fn run_tool(
+    ctx: &mut Context<'_>,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, &str)],
+    stdin_file: Option<&Path>,
+    stdout_file: Option<&Path>,
+) -> Result<String, String> {
+    let mut envs: Vec<(String, String)> = ctx
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    for (key, value) in extra_env {
+        envs.push(((*key).to_owned(), (*value).to_owned()));
+    }
+    let timeout = tool_timeout(ctx.env);
+    let output = run_bounded_tool(
+        program,
+        args,
+        &envs,
+        None,
+        stdin_file,
+        stdout_file,
+        timeout,
+        None,
+    )?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.success() {
-        Ok(format!("{stdout}{stderr}"))
+        if !output.stderr.trim().is_empty() {
+            ctx.line(
+                serde_json::json!({
+                    "record": "tool-stderr",
+                    "program": program,
+                    "stderr": output.stderr.trim(),
+                })
+                .to_string(),
+            );
+        }
+        Ok(stdout)
     } else {
         Err(format!(
-            "{program} {} failed ({}): {}{}",
+            "{program} {} failed ({}): stdout: {} stderr: {}",
             args.join(" "),
             output.status,
             stdout.trim(),
-            stderr.trim()
+            output.stderr.trim()
         ))
     }
 }
@@ -497,7 +750,7 @@ fn kiwi_repos_prep(
     sources: &PosixPath,
     repositories: &[String],
 ) -> Result<(), String> {
-    let sources_dir = ctx.resolve(sources);
+    let sources_dir = ctx.resolve(sources)?;
     let repos_link = ctx.root.join("repos");
     if repos_link.exists() && !is_symlink(&repos_link) {
         return Err("kiwi repos prep: /repos exists and is not a symlink".into());
@@ -509,13 +762,16 @@ fn kiwi_repos_prep(
             .map_err(|error| io_error("cannot link", &repos_link, &error))?;
     }
     for repository in repositories {
-        let dir = sources_dir.join("repos").join(repository);
+        let repos_dir = sources_dir.join("repos");
+        let dir = sanitised_join(&repos_dir, repository)
+            .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
         if !dir.is_dir() {
             // The scheduler spells a colon project as a
             // trailing colon component; the staged tree
             // may carry the colon name itself.
             let alt = repository.replace(":/", ":");
-            let alt_dir = sources_dir.join("repos").join(&alt);
+            let alt_dir = sanitised_join(&repos_dir, &alt)
+                .map_err(|error| format!("kiwi repository {repository}: {error}"))?;
             if alt_dir.is_dir() {
                 if let Some(parent) = dir.parent() {
                     std::fs::create_dir_all(parent)
@@ -523,7 +779,11 @@ fn kiwi_repos_prep(
                 }
                 #[cfg(unix)]
                 {
-                    let _ = std::fs::remove_file(&dir);
+                    // Only a link name is replaced; a
+                    // plain file there is as-found data.
+                    if is_symlink(&dir) {
+                        let _ = std::fs::remove_file(&dir);
+                    }
                     std::os::unix::fs::symlink(format!("{}/repos/{alt}", sources.as_str()), &dir)
                         .map_err(|error| io_error("cannot link", &dir, &error))?;
                 }
@@ -558,58 +818,87 @@ fn kiwi_repos_prep(
     Ok(())
 }
 
+/// Bundle into an exclusive private staging directory
+/// beside the target, verify the replacement set, move
+/// it in, and only then remove stale target files: a
+/// failed or empty bundle leaves the target standing
+/// whole, and the staging tree is preserved and named
+/// on failure instead of deleted as the only copy.
 fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Result<(), String> {
-    let target_dir = ctx.resolve(target);
-    let bundle_dir = PathBuf::from(format!("{}.bundle", target_dir.display()));
-    let _ = std::fs::remove_dir_all(&bundle_dir);
-    std::fs::create_dir_all(&bundle_dir)
-        .map_err(|error| io_error("cannot create", &bundle_dir, &error))?;
-    let output = run_tool(
-        ctx,
-        "kiwi-ng",
-        &[
-            "result".into(),
-            "bundle".into(),
-            "--target-dir".into(),
-            target_dir.to_string_lossy().into_owned(),
-            "--id".into(),
-            bundle_id.to_owned(),
-            "--bundle-dir".into(),
-            bundle_dir.to_string_lossy().into_owned(),
-        ],
-        &[("LANG", "en_US.UTF-8")],
-        None,
-        None,
-    )?;
-    ctx.line(output.trim_end().to_owned());
-    for name in entries(&target_dir)? {
-        let path = target_dir.join(&name);
-        if path.is_file() && !is_symlink(&path) {
-            std::fs::remove_file(&path)
-                .map_err(|error| io_error("cannot remove", &path, &error))?;
+    let target_dir = ctx.resolve(target)?;
+    let parent = target_dir.parent().unwrap_or(Path::new("."));
+    let bundle_dir = exclusive_temp_dir(parent, "kiwi-bundle")
+        .map_err(|error| io_error("cannot create bundle staging in", parent, &error))?;
+    let result = (|| -> Result<(), String> {
+        let output = run_tool(
+            ctx,
+            "kiwi-ng",
+            &[
+                "result".into(),
+                "bundle".into(),
+                "--target-dir".into(),
+                target_dir.to_string_lossy().into_owned(),
+                "--id".into(),
+                bundle_id.to_owned(),
+                "--bundle-dir".into(),
+                bundle_dir.to_string_lossy().into_owned(),
+            ],
+            &[("LANG", "en_US.UTF-8")],
+            None,
+            None,
+        )?;
+        ctx.line(output.trim_end().to_owned());
+        let movable: Vec<String> = entries(&bundle_dir)?
+            .into_iter()
+            .filter(|name| !name.ends_with(".changes.xz"))
+            .collect();
+        if movable.is_empty() {
+            return Err("kiwi bundle produced no files".into());
         }
-    }
-    let mut found = false;
-    for name in entries(&bundle_dir)? {
-        let path = bundle_dir.join(&name);
-        if name.ends_with(".changes.xz") {
-            let _ = std::fs::remove_file(&path);
-            continue;
+        // Every replacement name is judged before any
+        // target file is touched.
+        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for name in &movable {
+            let from = sanitised_bare_join(&bundle_dir, name).map_err(|error| error.to_string())?;
+            let to = sanitised_bare_join(&target_dir, name).map_err(|error| error.to_string())?;
+            moves.push((from, to));
         }
-        found = true;
-        std::fs::rename(&path, target_dir.join(&name))
-            .map_err(|error| io_error("cannot move bundle file", &path, &error))?;
+        for (from, to) in &moves {
+            std::fs::rename(from, to)
+                .map_err(|error| io_error("cannot move bundle file", from, &error))?;
+        }
+        // Replacements stand; stale plain files the
+        // bundle did not replace leave now, and only now.
+        for name in entries(&target_dir)? {
+            if movable.contains(&name) {
+                continue;
+            }
+            let path = target_dir.join(&name);
+            if path.is_file() && !is_symlink(&path) {
+                std::fs::remove_file(&path)
+                    .map_err(|error| io_error("cannot remove", &path, &error))?;
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            // Staging now holds only the dropped
+            // `.changes.xz` shape, if any.
+            std::fs::remove_dir_all(&bundle_dir)
+                .map_err(|error| io_error("cannot remove", &bundle_dir, &error))
+        }
+        Err(error) => Err(format!(
+            "{error}; bundle staging preserved at {}",
+            bundle_dir.display()
+        )),
     }
-    if !found {
-        return Err("kiwi bundle produced no files".into());
-    }
-    std::fs::remove_dir(&bundle_dir).map_err(|error| io_error("cannot remove", &bundle_dir, &error))
 }
 
 /// Introspect one container archive into package
 /// records through skopeo, umoci, and the image rpm.
 fn introspect(
-    ctx: &Context<'_>,
+    ctx: &mut Context<'_>,
     archive: &Path,
     transport: &str,
     query: PackageQuery,
@@ -633,12 +922,22 @@ fn introspect(
         let file = std::fs::File::open(archive)
             .map_err(|error| io_error("cannot open", archive, &error))?;
         let mut decoder = flate2::read::GzDecoder::new(file);
-        let mut out = std::fs::File::create(&container)
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&container)
             .map_err(|error| io_error("cannot create", &container, &error))?;
         std::io::copy(&mut decoder, &mut out)
             .map_err(|error| format!("cannot decompress {}: {error}", archive.display()))?;
     } else if name.ends_with(".tar") {
-        std::fs::copy(archive, &container)
+        let mut source = std::fs::File::open(archive)
+            .map_err(|error| io_error("cannot open", archive, &error))?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&container)
+            .map_err(|error| io_error("cannot create", &container, &error))?;
+        std::io::copy(&mut source, &mut out)
             .map_err(|error| io_error("cannot read", archive, &error))?;
     } else {
         return Err(format!("unsupported archive name {}", archive.display()));
@@ -665,7 +964,7 @@ fn introspect(
     run_tool(ctx, "umoci", &umoci_args, &[], None, None)?;
     let rootfs = tmp.0.join("unpack/rootfs");
     let qf = query.query_format().to_owned();
-    let host_query = |ctx: &Context<'_>| {
+    let host_query = |ctx: &mut Context<'_>| {
         run_tool(
             ctx,
             "rpm",
@@ -759,15 +1058,14 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
     let mut jobs: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     match &job.source {
         PackageSource::Archive { archive, transport } => {
-            let output = job
-                .output
-                .as_ref()
-                .map(|output| ctx.resolve(output))
-                .ok_or("package list job carries no output")?;
-            jobs.push((ctx.resolve(archive), transport.clone(), output));
+            let output = match &job.output {
+                Some(output) => ctx.resolve(output)?,
+                None => return Err("package list job carries no output".into()),
+            };
+            jobs.push((ctx.resolve(archive)?, transport.clone(), output));
         }
         PackageSource::KiwiSummaries { dir } => {
-            let dir = ctx.resolve(dir);
+            let dir = ctx.resolve(dir)?;
             for name in entries(&dir)? {
                 let Some(stem) = name.strip_suffix(".packages") else {
                     continue;
@@ -779,7 +1077,8 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
                     (".oci.tar.xz", "oci-archive"),
                     (".oci.tar", "oci-archive"),
                 ] {
-                    let candidate = dir.join(format!("{stem}{suffix}"));
+                    let candidate = sanitised_bare_join(&dir, &format!("{stem}{suffix}"))
+                        .map_err(|error| error.to_string())?;
                     if candidate.is_file()
                         && std::fs::metadata(&candidate)
                             .map(|meta| meta.len())
@@ -793,7 +1092,9 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
                 let (archive, transport) = archive.ok_or_else(|| {
                     format!("kiwi pkgsummaries: no container archive beside {name}")
                 })?;
-                jobs.push((archive, transport, dir.join(format!("{stem}.pkgsummaries"))));
+                let output = sanitised_bare_join(&dir, &format!("{stem}.pkgsummaries"))
+                    .map_err(|error| error.to_string())?;
+                jobs.push((archive, transport, output));
             }
             if jobs.is_empty() {
                 return Err(format!(
@@ -884,9 +1185,34 @@ fn sbom_suffix(format: &str) -> &str {
     if format == "cyclonedx" { "cdx" } else { format }
 }
 
+/// A sidecar this run published, with the pre-existing
+/// bytes it replaced when there were any: on a later
+/// failure the pre-existing file restores exactly and a
+/// sidecar this run created new is removed, so a failed
+/// generation preserves what was there and ships no
+/// partial set.
+struct MadeFile {
+    path: PathBuf,
+    replaced: Option<Vec<u8>>,
+}
+
+fn restore_made(made: &[MadeFile]) {
+    for file in made {
+        match &file.replaced {
+            Some(bytes) => {
+                let _ = write_atomic(&file.path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&file.path);
+            }
+        }
+    }
+}
+
 /// One `generate_sbom` run publishing one sidecar. The
 /// document parses as a JSON record before it
-/// publishes; an empty or non-JSON result fails.
+/// publishes; an empty or non-JSON result fails and
+/// preserves any existing sidecar as found.
 fn generate_one_sbom(
     ctx: &mut Context<'_>,
     spec: &SbomSpec,
@@ -894,7 +1220,7 @@ fn generate_one_sbom(
     source_flag: &str,
     operand: &str,
     output: &Path,
-) -> Result<(), String> {
+) -> Result<MadeFile, String> {
     if spec.exclusive && (output.exists() || is_symlink(output)) {
         return Err(format!(
             "sbom sidecar {} already exists; refusing to overwrite",
@@ -937,23 +1263,32 @@ fn generate_one_sbom(
         .get("BUILDCRAB_GENERATE_SBOM")
         .map(String::as_str)
         .unwrap_or("/usr/lib/build/generate_sbom");
+    // A failed generation preserves any existing sidecar
+    // exactly as found; only a validated document
+    // publishes over it, by rename.
+    let preserved = if output.exists() || is_symlink(output) {
+        format!("; existing {} preserved", output.display())
+    } else {
+        String::new()
+    };
     let document = match run_tool(ctx, tool, &args, &[], None, None) {
         Ok(document) => document,
         Err(error) => {
-            let _ = std::fs::remove_file(output);
-            return Err(format!("generate_sbom failed for {format}: {error}"));
+            return Err(format!(
+                "generate_sbom failed for {format}: {error}{preserved}"
+            ));
         }
     };
     if document.trim().is_empty() {
-        let _ = std::fs::remove_file(output);
-        return Err(format!("generate_sbom produced an empty {format} SBOM"));
+        return Err(format!(
+            "generate_sbom produced an empty {format} SBOM{preserved}"
+        ));
     }
     let record: serde_json::Value = match serde_json::from_str(&document) {
         Ok(record) => record,
         Err(error) => {
-            let _ = std::fs::remove_file(output);
             return Err(format!(
-                "generate_sbom produced a non-JSON {format} SBOM: {error}"
+                "generate_sbom produced a non-JSON {format} SBOM: {error}{preserved}"
             ));
         }
     };
@@ -967,7 +1302,16 @@ fn generate_one_sbom(
         })
         .to_string(),
     );
-    write_atomic(output, document.as_bytes())
+    let replaced = if is_symlink(output) {
+        None
+    } else {
+        std::fs::read(output).ok()
+    };
+    write_atomic(output, document.as_bytes())?;
+    Ok(MadeFile {
+        path: output.to_path_buf(),
+        replaced,
+    })
 }
 
 fn container_archives(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -984,7 +1328,7 @@ fn sbom_for_container_archives(
     ctx: &mut Context<'_>,
     dir: &Path,
     spec: &SbomSpec,
-    made: &mut Vec<PathBuf>,
+    made: &mut Vec<MadeFile>,
 ) -> Result<bool, String> {
     let archives = container_archives(dir)?;
     for archive in &archives {
@@ -999,8 +1343,9 @@ fn sbom_for_container_archives(
             "docker"
         };
         for format in &spec.formats {
-            let output = dir.join(format!("{stem}.{}.json", sbom_suffix(format)));
-            generate_one_sbom(
+            let output = sanitised_bare_join(dir, &format!("{stem}.{}.json", sbom_suffix(format)))
+                .map_err(|error| error.to_string())?;
+            let made_file = generate_one_sbom(
                 ctx,
                 spec,
                 format,
@@ -1008,7 +1353,7 @@ fn sbom_for_container_archives(
                 &archive.to_string_lossy(),
                 &output,
             )?;
-            made.push(output);
+            made.push(made_file);
         }
     }
     Ok(!archives.is_empty())
@@ -1019,7 +1364,7 @@ fn sbom_generate(
     target: &SbomTarget,
     spec: &SbomSpec,
 ) -> Result<(), String> {
-    let mut made: Vec<PathBuf> = Vec::new();
+    let mut made: Vec<MadeFile> = Vec::new();
     let result = (|| -> Result<(), String> {
         match target {
             SbomTarget::Archive {
@@ -1027,7 +1372,7 @@ fn sbom_generate(
                 archive_flag,
                 outputs,
             } => {
-                let archive = ctx.resolve(archive);
+                let archive = ctx.resolve(archive)?;
                 if !archive.is_file()
                     || std::fs::metadata(&archive)
                         .map(|meta| meta.len())
@@ -1037,8 +1382,8 @@ fn sbom_generate(
                     return Err(format!("archive {} is missing or empty", archive.display()));
                 }
                 for (format, output) in outputs {
-                    let output = ctx.resolve(output);
-                    generate_one_sbom(
+                    let output = ctx.resolve(output)?;
+                    let made_file = generate_one_sbom(
                         ctx,
                         spec,
                         format,
@@ -1046,12 +1391,12 @@ fn sbom_generate(
                         &archive.to_string_lossy(),
                         &output,
                     )?;
-                    made.push(output);
+                    made.push(made_file);
                 }
                 Ok(())
             }
             SbomTarget::ContainerDir { dir } => {
-                let dir = ctx.resolve(dir);
+                let dir = ctx.resolve(dir)?;
                 if sbom_for_container_archives(ctx, &dir, spec, &mut made)? {
                     Ok(())
                 } else {
@@ -1062,8 +1407,8 @@ fn sbom_generate(
                 }
             }
             SbomTarget::ImageRoot { image_root, target } => {
-                let image_root = ctx.resolve(image_root);
-                let target = ctx.resolve(target);
+                let image_root = ctx.resolve(image_root)?;
+                let target = ctx.resolve(target)?;
                 let mut stem: Option<String> = None;
                 for name in entries(&target)? {
                     if let Some(found) = name.strip_suffix(".packages") {
@@ -1078,8 +1423,12 @@ fn sbom_generate(
                     return Err(format!("image root {} is missing", image_root.display()));
                 }
                 for format in &spec.formats {
-                    let output = target.join(format!("{stem}.{}.json", sbom_suffix(format)));
-                    generate_one_sbom(
+                    let output = sanitised_bare_join(
+                        &target,
+                        &format!("{stem}.{}.json", sbom_suffix(format)),
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let made_file = generate_one_sbom(
                         ctx,
                         spec,
                         format,
@@ -1087,16 +1436,27 @@ fn sbom_generate(
                         &image_root.to_string_lossy(),
                         &output,
                     )?;
-                    made.push(output);
+                    made.push(made_file);
                 }
                 Ok(())
             }
         }
     })();
-    if result.is_err() {
-        for path in &made {
-            let _ = std::fs::remove_file(path);
-        }
+    if result.is_err() && !made.is_empty() {
+        // A later format failing restores any
+        // pre-existing sidecar this run replaced and
+        // removes sidecars it created new.
+        ctx.line(
+            serde_json::json!({
+                "record": "sbom-generate",
+                "restored": made
+                    .iter()
+                    .map(|file| file.path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string(),
+        );
+        restore_made(&made);
     }
     result
 }
@@ -1107,19 +1467,19 @@ fn kiwi_container_postprocess(
     containerinfo: &serde_json::Value,
     sbom: Option<&SbomSpec>,
 ) -> Result<(), String> {
-    let dir = ctx.resolve(dir);
+    let dir = ctx.resolve(dir)?;
     if !dir.is_dir() {
         return Err(format!("target directory {} is missing", dir.display()));
     }
-    let mut made: Vec<PathBuf> = Vec::new();
+    let mut made: Vec<MadeFile> = Vec::new();
     let result = (|| -> Result<(), String> {
         for name in entries(&dir)? {
             if !(name.ends_with(".docker.tar.xz") || name.ends_with(".oci.tar.xz")) {
                 continue;
             }
-            let xz = dir.join(&name);
+            let xz = sanitised_bare_join(&dir, &name).map_err(|error| error.to_string())?;
             let tar_name = name.strip_suffix(".xz").unwrap_or(&name);
-            let tar = dir.join(tar_name);
+            let tar = sanitised_bare_join(&dir, tar_name).map_err(|error| error.to_string())?;
             if tar.exists() || is_symlink(&tar) {
                 return Err(format!(
                     "both {} and {} exist; refusing to overwrite",
@@ -1127,24 +1487,21 @@ fn kiwi_container_postprocess(
                     xz.display()
                 ));
             }
-            let tmp = temp_path(&dir, "uncompress");
+            // The tool publishes through its own exclusive
+            // temp beside the target; a failure leaves the
+            // `.xz` and any existing name standing.
             let uncompress =
-                run_tool(ctx, "xzdec", &[], &[], Some(&xz), Some(&tmp)).and_then(|_| {
-                    if std::fs::metadata(&tmp).map(|meta| meta.len()).unwrap_or(0) == 0 {
+                run_tool(ctx, "xzdec", &[], &[], Some(&xz), Some(&tar)).and_then(|_| {
+                    if std::fs::metadata(&tar).map(|meta| meta.len()).unwrap_or(0) == 0 {
                         Err(format!(
                             "uncompressing {} produced an empty archive",
                             xz.display()
                         ))
                     } else {
-                        std::fs::rename(&tmp, &tar)
-                            .map_err(|error| io_error("cannot publish", &tar, &error))
+                        Ok(())
                     }
                 });
-            if let Err(error) = uncompress {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::remove_file(&tar);
-                return Err(error);
-            }
+            uncompress?;
             set_mode(&tar, 0o644)?;
             let xz_sidecar = PathBuf::from(format!("{}.sha256", xz.display()));
             if xz_sidecar.exists() {
@@ -1173,7 +1530,8 @@ fn kiwi_container_postprocess(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let stem = name.strip_suffix(".tar").unwrap_or(&name);
-            let info = dir.join(format!("{stem}.containerinfo"));
+            let info = sanitised_bare_join(&dir, &format!("{stem}.containerinfo"))
+                .map_err(|error| error.to_string())?;
             if info.exists() || is_symlink(&info) {
                 return Err(format!(
                     "containerinfo {} already exists; refusing to overwrite",
@@ -1186,17 +1544,28 @@ fn kiwi_container_postprocess(
             }
             ctx.line(serde_json::json!({"containerinfo_record": record}).to_string());
             write_atomic(&info, render_containerinfo(&record).as_bytes())?;
-            made.push(info);
+            made.push(MadeFile {
+                path: info,
+                replaced: None,
+            });
         }
         if let Some(spec) = sbom {
             sbom_for_container_archives(ctx, &dir, spec, &mut made)?;
         }
         Ok(())
     })();
-    if result.is_err() {
-        for path in &made {
-            let _ = std::fs::remove_file(path);
-        }
+    if result.is_err() && !made.is_empty() {
+        ctx.line(
+            serde_json::json!({
+                "record": "kiwi-container-postprocess",
+                "restored": made
+                    .iter()
+                    .map(|file| file.path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string(),
+        );
+        restore_made(&made);
     }
     result
 }
@@ -1236,7 +1605,10 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
         if entry_type.is_dir() {
             members.push((path, true, spool));
         } else if entry_type.is_file() {
-            let mut out = std::fs::File::create(&spool)
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&spool)
                 .map_err(|error| io_error("cannot create", &spool, &error))?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|error| format!("cannot read archive member {path}: {error}"))?;
@@ -1258,10 +1630,16 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
             archive.display()
         ));
     }
-    let out_path = temp_path(archive.parent().unwrap_or(Path::new(".")), "archive");
+    let (out_path, out) =
+        exclusive_temp_file(archive.parent().unwrap_or(Path::new(".")), "archive")
+            .map_err(|error| io_error("cannot create", archive, &error))?;
     let write = (|| -> Result<(), String> {
-        let out = std::fs::File::create(&out_path)
-            .map_err(|error| io_error("cannot create", &out_path, &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|error| io_error("cannot create", &out_path, &error))?;
+        }
         let mut builder = tar::Builder::new(out);
         for (path, is_dir, spool) in &members {
             let mut header = tar::Header::new_gnu();
@@ -1301,7 +1679,7 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
 }
 
 fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
-    let dir = ctx.resolve(dir);
+    let dir = ctx.resolve(dir)?;
     if !dir.is_dir() {
         return Err(format!("target directory {} is missing", dir.display()));
     }
@@ -1313,59 +1691,103 @@ fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Resul
         ));
     }
     for archive in &archives {
-        retar_pinned(archive, epoch)?;
+        if let Err(error) = retar_pinned(archive, epoch) {
+            ctx.line(
+                serde_json::json!({
+                    "record": "archive-pin",
+                    "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "retar": "skipped-as-found",
+                    "detail": error,
+                })
+                .to_string(),
+            );
+        }
         let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
         if sidecar.exists() || is_symlink(&sidecar) {
             if !sidecar.is_file() || is_symlink(&sidecar) {
-                return Err(format!(
-                    "sha256 sidecar {} is not a regular file; refusing",
-                    sidecar.display()
-                ));
+                ctx.line(
+                    serde_json::json!({
+                        "record": "archive-pin",
+                        "sidecar": sidecar.file_name().map(|name| name.to_string_lossy().into_owned()),
+                        "sha256": "skipped-as-found",
+                        "detail": "sidecar is not a regular file",
+                    })
+                    .to_string(),
+                );
+            } else {
+                write_sha256_sidecar(archive)?;
             }
-            write_sha256_sidecar(archive)?;
         }
     }
-    pin_top_level(&dir, epoch)?;
+    let (pinned, skipped) = pin_top_level(&dir, epoch)?;
+    record_pin(ctx, &dir, pinned, skipped);
     Ok(())
 }
 
+/// One machine record for a pin pass: what pinned and
+/// every as-found shape left standing, named. A pin
+/// never fails on an as-found shape and never skips one
+/// silently.
+fn record_pin(ctx: &mut Context<'_>, dir: &Path, pinned: usize, skipped: Vec<String>) {
+    ctx.line(
+        serde_json::json!({
+            "record": "output-pin",
+            "dir": dir.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "pinned": pinned,
+            "skipped_as_found": skipped,
+        })
+        .to_string(),
+    );
+}
+
+fn hardlinked(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.nlink() > 1)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Pin every top-level regular file in `dir` mode 0644
-/// and the epoch mtime; directories and symlinks stay.
-/// Returns how many files pinned.
-fn pin_top_level(dir: &Path, epoch: u64) -> Result<usize, String> {
+/// and the epoch mtime. Directories stay; symlinks,
+/// special files, and hardlinked files (a shared inode
+/// pinning would stamp through another name) stay as
+/// found and are named in the returned skip list.
+/// Returns how many files pinned and the skip list.
+fn pin_top_level(dir: &Path, epoch: u64) -> Result<(usize, Vec<String>), String> {
     let mut pinned = 0;
+    let mut skipped = Vec::new();
     for name in entries(dir)? {
         let path = dir.join(&name);
-        if is_symlink(&path) || path.is_dir() {
+        if is_symlink(&path) {
+            skipped.push(format!("{name}: symlink left as found"));
+            continue;
+        }
+        if path.is_dir() {
             continue;
         }
         if !path.is_file() {
-            return Err(format!(
-                "output {} is not a regular file; refusing",
-                path.display()
-            ));
+            skipped.push(format!("{name}: not a regular file, left as found"));
+            continue;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::metadata(&path)
-                .map(|meta| meta.nlink())
-                .unwrap_or(1)
-                > 1
-            {
-                return Err(format!(
-                    "output {} is hardlinked; refusing to pin the shared inode",
-                    path.display()
-                ));
-            }
+        if hardlinked(&path) {
+            skipped.push(format!("{name}: hardlinked, shared inode left as found"));
+            continue;
         }
         pin_file(&path, epoch)?;
         pinned += 1;
     }
     if pinned == 0 {
-        return Err(format!("no output files in {}", dir.display()));
+        skipped.push("no output files pinned".to_owned());
     }
-    Ok(pinned)
+    Ok((pinned, skipped))
 }
 
 fn output_pin(
@@ -1375,18 +1797,27 @@ fn output_pin(
     tree: bool,
 ) -> Result<(), String> {
     for (index, dir) in dirs.iter().enumerate() {
-        let dir = ctx.resolve(dir);
+        let dir = ctx.resolve(dir)?;
         if !dir.is_dir() {
-            return Err(format!("output directory {} is missing", dir.display()));
+            if index == 0 {
+                return Err(format!("output directory {} is missing", dir.display()));
+            }
+            // The beside directory may carry nothing in
+            // the container shape; recorded, not silent.
+            record_pin(
+                ctx,
+                &dir,
+                0,
+                vec!["beside directory missing, left as found".to_owned()],
+            );
+            continue;
         }
         if tree {
-            pin_tree(&dir, epoch)?;
-        } else if index == 0 {
-            pin_top_level(&dir, epoch)?;
+            let (pinned, skipped) = pin_tree(&dir, epoch)?;
+            record_pin(ctx, &dir, pinned, skipped);
         } else {
-            // The beside directory pins what it carries;
-            // empty is the container shape.
-            let _ = pin_top_level(&dir, epoch);
+            let (pinned, skipped) = pin_top_level(&dir, epoch)?;
+            record_pin(ctx, &dir, pinned, skipped);
         }
     }
     Ok(())
@@ -1395,62 +1826,66 @@ fn output_pin(
 /// Productcompose tree pin: top-level modes pin, every
 /// file/directory/symlink mtime stamps at the epoch
 /// except a hardlinked tree file, whose shared inode
-/// stays the pool's.
-fn pin_tree(dir: &Path, epoch: u64) -> Result<(), String> {
-    fn walk(path: &Path, epoch: u64, top: bool) -> Result<usize, String> {
+/// stays the pool's. As-found shapes that cannot pin
+/// (top-level symlink or hardlink, special file) stay
+/// standing and are named in the skip list instead of
+/// failing the pin whole.
+fn pin_tree(dir: &Path, epoch: u64) -> Result<(usize, Vec<String>), String> {
+    fn walk(
+        path: &Path,
+        epoch: u64,
+        top: bool,
+        pinned: &mut usize,
+        skipped: &mut Vec<String>,
+    ) -> Result<usize, String> {
         let mut found = 0;
         for name in entries(path)? {
             let child = path.join(&name);
             found += 1;
             if is_symlink(&child) {
                 if top {
-                    return Err(format!(
-                        "productcompose output {} is a symlink; refusing",
-                        child.display()
-                    ));
+                    skipped.push(format!("{name}: top-level symlink left as found"));
+                } else {
+                    set_mtime(&child, epoch)?;
+                    *pinned += 1;
                 }
-                set_mtime(&child, epoch)?;
             } else if child.is_dir() {
                 if top {
                     set_mode(&child, 0o755)?;
                 }
-                walk(&child, epoch, false)?;
+                walk(&child, epoch, false, pinned, skipped)?;
                 set_mtime(&child, epoch)?;
+                *pinned += 1;
             } else if child.is_file() {
-                #[cfg(unix)]
-                let hardlinked = {
-                    use std::os::unix::fs::MetadataExt;
-                    std::fs::metadata(&child)
-                        .map(|meta| meta.nlink() > 1)
-                        .unwrap_or(false)
-                };
-                #[cfg(not(unix))]
-                let hardlinked = false;
-                if top {
-                    if hardlinked {
-                        return Err(format!(
-                            "productcompose output {} is hardlinked; refusing to pin the shared inode",
+                if hardlinked(&child) {
+                    // The shared inode is the pool's; the
+                    // name stays exactly as found.
+                    if skipped.len() < 100 {
+                        skipped.push(format!(
+                            "{}: hardlinked, shared inode left as found",
                             child.display()
                         ));
                     }
+                    continue;
+                }
+                if top {
                     set_mode(&child, 0o644)?;
                 }
-                if !hardlinked {
-                    set_mtime(&child, epoch)?;
-                }
+                set_mtime(&child, epoch)?;
+                *pinned += 1;
             } else {
-                return Err(format!(
-                    "productcompose output carries a special file {}; refusing",
-                    child.display()
-                ));
+                skipped.push(format!("{name}: special file left as found"));
             }
         }
         Ok(found)
     }
-    if walk(dir, epoch, true)? == 0 {
-        return Err(format!("no productcompose output in {}", dir.display()));
+    let mut pinned = 0;
+    let mut skipped = Vec::new();
+    if walk(dir, epoch, true, &mut pinned, &mut skipped)? == 0 {
+        skipped.push("no productcompose output pinned".to_owned());
     }
-    set_mtime(dir, epoch)
+    set_mtime(dir, epoch)?;
+    Ok((pinned, skipped))
 }
 
 fn milestone_stamps(
@@ -1459,7 +1894,7 @@ fn milestone_stamps(
     milestone: &str,
     epoch: Option<u64>,
 ) -> Result<(), String> {
-    let dir = ctx.resolve(dir);
+    let dir = ctx.resolve(dir)?;
     for name in entries(&dir)? {
         let path = dir.join(&name);
         let stem = if let Some(stem) = name.strip_suffix(".iso") {
@@ -1472,8 +1907,10 @@ fn milestone_stamps(
             None
         };
         let Some(stem) = stem else { continue };
-        let stamp = dir.join(format!("{stem}.milestone"));
-        let _ = std::fs::remove_file(&stamp);
+        let stamp = sanitised_bare_join(&dir, &format!("{stem}.milestone"))
+            .map_err(|error| error.to_string())?;
+        // Publish by rename over any existing stamp; a
+        // failed write leaves the old stamp standing.
         write_atomic(&stamp, format!("{milestone}\n").as_bytes())?;
         if let Some(epoch) = epoch {
             pin_file(&stamp, epoch)?;
@@ -1487,9 +1924,7 @@ mod tests {
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
-        let path = temp_path(&std::env::temp_dir(), name);
-        std::fs::create_dir_all(&path).unwrap();
-        path
+        exclusive_temp_dir(&std::env::temp_dir(), name).unwrap()
     }
 
     fn posix(path: &str) -> PosixPath {
@@ -1617,5 +2052,149 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn sbom_failure_preserves_existing_sidecar() {
+        let root = temp_root("sbom-preserve");
+        std::fs::write(root.join("image.docker.tar"), b"tar").unwrap();
+        std::fs::write(root.join("image.docker.cdx.json"), b"existing").unwrap();
+        let env = BTreeMap::from([(
+            "BUILDCRAB_GENERATE_SBOM".to_owned(),
+            "/bin/false".to_owned(),
+        )]);
+        let error = run_image_operation(
+            &ImageOperation::SbomGenerate {
+                target: SbomTarget::Archive {
+                    archive: posix("/image.docker.tar"),
+                    archive_flag: "--container-docker-archive".into(),
+                    outputs: vec![("cyclonedx".into(), posix("/image.docker.cdx.json"))],
+                },
+                spec: SbomSpec {
+                    dist: None,
+                    configdir: None,
+                    arch: None,
+                    vcs: None,
+                    disturl: None,
+                    buildtime: None,
+                    no_files_generation: false,
+                    formats: vec!["cyclonedx".into()],
+                    exclusive: false,
+                },
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("preserved"), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("image.docker.cdx.json")).unwrap(),
+            b"existing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_pin_records_as_found_shapes() {
+        let root = temp_root("pin-as-found");
+        let dir = root.join("OTHER");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plain"), b"x").unwrap();
+        std::fs::write(dir.join("shared"), b"y").unwrap();
+        std::fs::hard_link(dir.join("shared"), dir.join("shared-alias")).unwrap();
+        std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
+        let env = BTreeMap::new();
+        let log = run_image_operation(
+            &ImageOperation::OutputPin {
+                dirs: vec![posix("/OTHER"), posix("/beside")],
+                epoch: 1_767_225_600,
+                tree: false,
+            },
+            &root,
+            &env,
+        )
+        .unwrap();
+        assert!(log.contains("skipped_as_found"), "{log}");
+        assert!(log.contains("link: symlink left as found"), "{log}");
+        assert!(log.contains("hardlinked"), "{log}");
+        assert!(log.contains("beside directory missing"), "{log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_escaping_root_refuses() {
+        let root = temp_root("ancestor-escape");
+        let outside = temp_root("ancestor-outside");
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let env = BTreeMap::new();
+        let error = run_image_operation(
+            &ImageOperation::OutputPin {
+                dirs: vec![posix("/escape/sub")],
+                epoch: 1_767_225_600,
+                tree: false,
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn kiwi_bundle_failure_preserves_target() {
+        let root = temp_root("bundle-preserve");
+        let target = root.join("kiwi");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("image.raw"), b"only copy").unwrap();
+        let env = BTreeMap::new();
+        let error = run_image_operation(
+            &ImageOperation::KiwiBundle {
+                target: posix("/kiwi"),
+                bundle_id: "test".into(),
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("bundle staging preserved"), "{error}");
+        assert_eq!(
+            std::fs::read(target.join("image.raw")).unwrap(),
+            b"only copy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tool_separates_stderr_and_times_out() {
+        let output = run_bounded_tool(
+            "sh",
+            &["-c".into(), "echo out; echo err >&2".into()],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "out\n");
+        assert_eq!(output.stderr, "err\n");
+        let error = run_bounded_tool(
+            "sh",
+            &["-c".into(), "sleep 5".into()],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_millis(100),
+            None,
+        )
+        .err()
+        .expect("timeout is an error");
+        assert!(error.contains("timed out"), "{error}");
     }
 }

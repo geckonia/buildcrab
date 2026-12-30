@@ -73,10 +73,10 @@ impl PublishSet {
             ("arch", &self.arch),
         ] {
             validate_name(field, value)?;
-            if value.contains(['/', '\\']) {
+            if value.contains(['/', '\\']) || value == "." || value == ".." {
                 return Err(SchedulerError::InvalidField {
                     field,
-                    reason: "must not contain a path separator",
+                    reason: "must be a single path component",
                 });
             }
         }

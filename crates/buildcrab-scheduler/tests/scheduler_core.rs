@@ -178,6 +178,70 @@ fn dispatch_names_why_a_job_cannot_run() {
     );
 }
 
+#[test]
+fn dispatch_missing_capability_names_smallest_missing_set_across_workers() {
+    let mut needs = job("needs", 1, &[]);
+    needs.constraints.capabilities =
+        BTreeSet::from(["gpu".to_owned(), "nvme".to_owned(), "rdma".to_owned()]);
+    let mut gpu_only = worker("gpu-only", "x86_64", 8192, false);
+    gpu_only.capabilities = BTreeSet::from(["gpu".to_owned()]);
+    let mut most = worker("most", "x86_64", 8192, false);
+    most.capabilities = BTreeSet::from(["gpu".to_owned(), "nvme".to_owned()]);
+    // The worker missing the fewest capabilities is listed last, so
+    // the reason cannot be the first worker's missing set.
+    let workers = vec![worker("none", "x86_64", 8192, false), gpu_only, most];
+    let plan = dispatch(&[needs], &workers).unwrap();
+    assert!(plan.assignments.is_empty());
+    assert_eq!(
+        plan.unassigned[&JobId::new("needs").unwrap()],
+        UnassignedReason::MissingCapability(BTreeSet::from(["rdma".to_owned()]))
+    );
+
+    // Equal-size missing sets resolve deterministically to the
+    // lexicographically smallest set.
+    let mut tie = job("tie", 1, &[]);
+    tie.constraints.capabilities = BTreeSet::from(["cuda".to_owned(), "gpu".to_owned()]);
+    let mut has_cuda = worker("has-cuda", "x86_64", 8192, false);
+    has_cuda.capabilities = BTreeSet::from(["cuda".to_owned()]);
+    let mut has_gpu = worker("has-gpu", "x86_64", 8192, false);
+    has_gpu.capabilities = BTreeSet::from(["gpu".to_owned()]);
+    let plan = dispatch(&[tie], &[has_cuda, has_gpu]).unwrap();
+    assert_eq!(
+        plan.unassigned[&JobId::new("tie").unwrap()],
+        UnassignedReason::MissingCapability(BTreeSet::from(["cuda".to_owned()]))
+    );
+}
+
+#[test]
+fn dispatch_all_eligible_workers_busy_when_taken_this_round() {
+    let ready = vec![job("first", 2, &[]), job("second", 1, &[])];
+    // The only eligible worker starts free; it is busy for the
+    // second job solely because it took the first job this round.
+    let workers = vec![worker("only", "x86_64", 8192, false)];
+    let plan = dispatch(&ready, &workers).unwrap();
+    assert_eq!(plan.assignments.len(), 1);
+    assert_eq!(plan.assignments[0].job, JobId::new("first").unwrap());
+    assert_eq!(plan.assignments[0].worker, "only");
+    assert_eq!(
+        plan.unassigned[&JobId::new("second").unwrap()],
+        UnassignedReason::AllEligibleWorkersBusy
+    );
+}
+
+#[test]
+fn dispatch_best_fit_breaks_memory_ties_by_disk() {
+    let mut roomy = worker("aaa-roomy", "x86_64", 8192, false);
+    roomy.disk_mib = 200_000;
+    let mut snug = worker("zzz-snug", "x86_64", 8192, false);
+    snug.disk_mib = 50_000;
+    // Equal memory: the smaller-disk worker wins despite being
+    // listed second and sorting later by id.
+    let plan = dispatch(&[job("plain", 1, &[])], &[roomy, snug]).unwrap();
+    assert_eq!(plan.assignments.len(), 1);
+    assert_eq!(plan.assignments[0].worker, "zzz-snug");
+    assert!(plan.unassigned.is_empty());
+}
+
 fn artifact(name: &str, size: u64, sha: &str) -> Artifact {
     Artifact {
         file_name: name.to_owned(),
@@ -286,4 +350,27 @@ fn deserialized_job_ids_and_publish_targets_are_validated() {
     let mut bad = publish_set(vec![artifact("a.rpm", 1, SHA_A)]);
     bad.project = "home/example".to_owned();
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn publish_target_fields_refuse_dot_components() {
+    for field in ["project", "repository", "arch"] {
+        for bad in [".", ".."] {
+            let mut set = publish_set(vec![artifact("a.rpm", 1, SHA_A)]);
+            match field {
+                "project" => set.project = bad.to_owned(),
+                "repository" => set.repository = bad.to_owned(),
+                _ => set.arch = bad.to_owned(),
+            }
+            assert!(
+                matches!(
+                    set.validate(),
+                    Err(SchedulerError::InvalidField { field: f, .. }) if f == field
+                ),
+                "{field}={bad:?} must be refused"
+            );
+            assert!(set.canonical_index().is_err());
+            assert!(publish_decision(None, &set).is_err());
+        }
+    }
 }

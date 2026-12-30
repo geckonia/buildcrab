@@ -12,10 +12,15 @@
 //! The build command passes `--disable-download` and needs the
 //! manifest sources as local files. A plan therefore binds the
 //! manifest runtime, SDK, and runtime version to the request
-//! distro and release, and refuses archive/file URL sources:
-//! the delegated manifest still names the URL, and no offline
-//! rewrite of it to a local file is modelled. Resolved runtime/SDK
-//! dependencies staged as `.flatpak` bundles install offline
+//! distro and release. An active archive/file URL source is
+//! declared for host-side materialization and plans offline:
+//! the materialized file stages beside the manifest and the
+//! builder runs over a staged copy of the manifest naming it
+//! as a local `path` instead of the URL, every other source
+//! key (`sha256`, `dest`, `dest-filename`, ...) preserved.
+//! Inactive URL sources are not built and stage nothing.
+//! Resolved runtime/SDK dependencies staged as `.flatpak`
+//! bundles install offline
 //! into the prepared root's flatpak system directory
 //! (`var/lib/flatpak`); the install and builder steps pin
 //! every flatpak installation directory inside the root
@@ -114,8 +119,8 @@ use std::sync::Arc;
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency, Input,
-    InputSource, Output, PlanContext, RecipeBackend, inside_sources, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
+    staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -1022,18 +1027,35 @@ impl FlatpakBackend {
         validate_request_fields(request, self.supported_request_fields())?;
         validate_dependency_flags(request, CLOSURE_DEPENDENCY_FLAGS)?;
         validate_distro_settings(request, &[])?;
-        let manifest = load_manifest(request)?;
+        let (manifest, manifest_text, manifest_format) = load_manifest_with_text(request)?;
         let declaration = declaration(&manifest, request)?;
         validate_runtime_binding(&manifest, request)?;
-        validate_offline_sources(&manifest, request.arch())?;
         let recipe = validated_recipe(request)?;
+        // Active URL sources plan offline through a staged
+        // rewritten manifest; without any, the delegated
+        // manifest is the recipe as written.
+        let rewrite = offline_rewrite(
+            &manifest,
+            &manifest_text,
+            manifest_format,
+            request,
+            &recipe,
+            &declaration,
+        )?;
+        let manifest = match &rewrite {
+            Some(rewrite) => &rewrite.manifest,
+            None => &manifest,
+        };
         // The engine stages the source tree under the layout
         // sources directory; build steps run at the root, so the
         // manifest, build, repo, and bundle paths are all
         // layout-derived root-relative paths. An OBS layout
         // (TOPDIR sources/build/other) plans the bundle under
         // TOPDIR/OTHER, not a fixed root-level OTHER.
-        let manifest_path = request.root_layout().sources().join(&recipe);
+        let manifest_path = match &rewrite {
+            Some(rewrite) => rewrite.manifest_path.clone(),
+            None => request.root_layout().sources().join(&recipe),
+        };
         // The bwrap shim is written only in the rpm-closure
         // shape, so its directory is reserved only there:
         // a staged-bundle or no-dependency layout may place
@@ -1043,8 +1065,8 @@ impl FlatpakBackend {
         let reserve_shim = validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure;
         let paths = LayoutPaths::from_layout(request.root_layout(), reserve_shim)?;
         let (builder, bundle) =
-            builder_and_bundle_commands(&manifest, request, &manifest_path, &paths)?;
-        let install = runtime_install_plan(&manifest, request, &paths)?;
+            builder_and_bundle_commands(manifest, request, &manifest_path, &paths)?;
+        let install = runtime_install_plan(manifest, request, &paths)?;
         let mut directories = vec![
             paths.other_dir.clone(),
             request.root_layout().build().to_owned(),
@@ -1102,7 +1124,7 @@ impl FlatpakBackend {
             format!(
                 "{}/{}",
                 paths.other_posix,
-                bundle_file_name(&manifest, request.release())?
+                bundle_file_name(manifest, request.release())?
             ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
@@ -1114,21 +1136,29 @@ impl FlatpakBackend {
         let mut build_steps = reproducible_clean_steps(request, &paths, builder_step.run_as)?;
         build_steps.push(builder_step);
         build_steps.push(bundle_step);
-        let mut plan = BuildPlan::new(declaration, context.mode())
+        let mut config_files = Vec::new();
+        let mut staging = Vec::new();
+        if let Some(rewrite) = rewrite {
+            config_files.push(rewrite.config);
+            staging = rewrite.staging;
+        }
+        if closure {
+            config_files.push(ConfigFile {
+                path: PathBuf::from(BWRAP_SHIM_PATH.trim_start_matches('/')),
+                contents: BWRAP_NO_USERNS_SHIM.to_owned(),
+                mode: 0o755,
+            });
+        }
+        let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install.map_or_else(
                 || InstallPlan::new(Vec::new()).expect("empty install plan is valid"),
                 |install| install.plan,
             ))
+            .with_config_files(config_files)
+            .with_staging(staging)
             .with_directories(directories)
             .with_build_steps(build_steps)
             .with_artifact_specs(vec![spec]);
-        if closure {
-            plan = plan.with_config_files(vec![ConfigFile {
-                path: PathBuf::from(BWRAP_SHIM_PATH.trim_start_matches('/')),
-                contents: BWRAP_NO_USERNS_SHIM.to_owned(),
-                mode: 0o755,
-            }]);
-        }
         plan.validate()?;
         Ok(plan)
     }
@@ -1316,9 +1346,11 @@ fn provider_flatpak_plan(
     }
     let manifest = load_manifest(request)?;
     let declaration = declaration(&manifest, request)?;
+    // Staging is skipped in this mode, so a declared URL
+    // input refuses here: no materialized file or rewritten
+    // manifest can reach the wrapper.
     provider_declaration_check(&declaration, "flatpak")?;
     validate_runtime_binding(&manifest, request)?;
-    validate_offline_sources(&manifest, request.arch())?;
     let recipe = validated_recipe(request)?;
     let manifest_path = request.root_layout().sources().join(&recipe);
     let paths = LayoutPaths::from_layout(request.root_layout(), false)?;
@@ -1685,6 +1717,15 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
 /// reading, so a symlinked recipe cannot pull a manifest from
 /// outside the tree.
 fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
+    load_manifest_with_text(request).map(|(manifest, _, _)| manifest)
+}
+
+/// The parsed manifest with its text and format: planning
+/// rewrites active URL sources in a staged copy of the
+/// text, so the plan reads the manifest once.
+fn load_manifest_with_text(
+    request: &BuildRequest,
+) -> Result<(Manifest, String, ManifestFormat), BackendError> {
     let recipe = validated_recipe(request)?;
     let format = ManifestFormat::from_path(&recipe)?;
     // Physical containment before reading, shared with every
@@ -1694,7 +1735,8 @@ fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
     let content = std::fs::read_to_string(&path).map_err(|err| {
         BackendError::InvalidRecipe(format!("cannot read flatpak manifest: {err}"))
     })?;
-    parse_manifest(format, &content)
+    let manifest = parse_manifest(format, &content)?;
+    Ok((manifest, content, format))
 }
 
 /// Declaration for a parsed manifest: runtime/SDK build
@@ -2896,14 +2938,365 @@ fn validate_runtime_binding(
     }
 }
 
-/// Refuse active archive/file URL sources in a build plan. The
-/// manifest is delegated verbatim and the builder runs
-/// `--disable-download`, so a URL source would need a modelled
-/// offline rewrite of the manifest URL to a local file; staging
-/// a materialized file beside the manifest is not that rewrite.
-/// Declaration still declares the URL input for host-side
-/// materialization. Inactive modules and sources are not built
-/// and do not block the plan.
+/// A staged offline rewrite of the manifest: the effective
+/// manifest with active URL sources localised, the staging
+/// entries for their materialized files, and the rewritten
+/// manifest as a config file beside the recipe.
+struct OfflineRewrite {
+    manifest: Manifest,
+    staging: Vec<StagingEntry>,
+    config: ConfigFile,
+    manifest_path: PathBuf,
+}
+
+/// Rewrite active archive/file URL sources to staged local
+/// files. The materialized file for each distinct active
+/// URL stages beside the manifest under a claimed name no
+/// source-tree or declared local file carries, and a staged
+/// copy of the manifest names that file as the source
+/// `path` in place of the `url`, every other key preserved.
+/// The rewritten text must re-parse to the effective
+/// manifest; a manifest shape the rewrite cannot carry
+/// whole (a merge-key source, a non-string key) refuses
+/// instead of building from a different manifest than the
+/// recipe describes. Inactive sources stage nothing; one
+/// naming an active URL localises with it, any other stays
+/// as written for the builder to skip. `None` when no
+/// active URL source exists: the recipe delegates as
+/// written.
+fn offline_rewrite(
+    manifest: &Manifest,
+    text: &str,
+    format: ManifestFormat,
+    request: &BuildRequest,
+    recipe: &Path,
+    declaration: &Declaration,
+) -> Result<Option<OfflineRewrite>, BackendError> {
+    let mut urls: Vec<String> = Vec::new();
+    for module in &manifest.modules {
+        collect_active_urls(module, request.arch(), &mut urls)?;
+    }
+    if urls.is_empty() {
+        return Ok(None);
+    }
+    let base = recipe.parent().unwrap_or(Path::new("")).to_owned();
+    // Names beside the manifest the staged files must not
+    // claim: declared local inputs there, whether or not
+    // the caller staged them, and each name claimed here.
+    // A name already in the source tree is likewise taken:
+    // staging over it would overwrite a staged source file.
+    let mut taken: Vec<String> = declaration
+        .inputs
+        .iter()
+        .filter_map(|input| match &input.source {
+            InputSource::File(path) if path.parent() == Some(base.as_path()) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let claim = |taken: &mut Vec<String>, candidate: String| -> String {
+        let mut name = candidate.clone();
+        let mut attempt = 0;
+        while taken.iter().any(|seen| seen == &name)
+            || request
+                .sources()
+                .join(&base)
+                .join(&name)
+                .symlink_metadata()
+                .is_ok()
+        {
+            attempt += 1;
+            name = format!(".buildcrab-{attempt}-{candidate}");
+        }
+        taken.push(name.clone());
+        name
+    };
+    let staged: Vec<(String, String)> = urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| {
+            let name = claim(&mut taken, staged_source_name(url, index));
+            (url.clone(), name)
+        })
+        .collect();
+    let extension = recipe
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("yaml");
+    let stem = recipe
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| stem.len() + extension.len() + 20 <= 255)
+        .unwrap_or(".buildcrab-manifest");
+    let rewritten_name = claim(&mut taken, format!("{stem}.buildcrab-offline.{extension}"));
+    manifest::validate_source_path("rewritten manifest", Path::new(&rewritten_name))?;
+
+    // The effective manifest: every source naming a staged
+    // URL localises, active or not, so the delegated argv
+    // judgement and the rewritten text agree.
+    let mut effective = manifest.clone();
+    let mut typed_rewritten = 0;
+    for module in &mut effective.modules {
+        typed_rewritten += localise_module_sources(module, &staged);
+    }
+    let rewritten = rewrite_manifest_text(text, format, &staged, typed_rewritten)?;
+    let rewritten = match format {
+        // The BuildVersion comment is an OBS extension the
+        // bundle name already judged; carry it on the
+        // staged copy so nothing reading it sees a
+        // different manifest.
+        ManifestFormat::Yaml => {
+            format!("#!BuildVersion: {}\n{rewritten}", manifest.build_version)
+        }
+        ManifestFormat::Json => rewritten,
+    };
+    if parse_manifest(format, &rewritten)? != effective {
+        return Err(BackendError::Unsupported(
+            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
+        ));
+    }
+    let staging = staged
+        .iter()
+        .enumerate()
+        .map(|(index, (url, name))| StagingEntry {
+            label: format!("flatpak-source-{index}"),
+            source: StagingSource::Materialized(url.clone()),
+            destination: join_validated(request.root_layout().sources(), &base.join(name)),
+        })
+        .collect();
+    let manifest_path =
+        join_validated(request.root_layout().sources(), &base.join(&rewritten_name));
+    Ok(Some(OfflineRewrite {
+        manifest: effective,
+        staging,
+        config: ConfigFile {
+            path: manifest_path.clone(),
+            contents: rewritten,
+            mode: 0o644,
+        },
+        manifest_path,
+    }))
+}
+
+/// Distinct active archive/file URL sources, in manifest
+/// order. Inactive modules and sources are not built and
+/// stage nothing.
+fn collect_active_urls(
+    module: &Module,
+    arch: &str,
+    urls: &mut Vec<String>,
+) -> Result<(), BackendError> {
+    if !module.is_active(arch) {
+        return Ok(());
+    }
+    for nested in &module.modules {
+        collect_active_urls(nested, arch, urls)?;
+    }
+    for source in &module.sources {
+        if source.is_active(arch)
+            && matches!(source.kind.as_str(), "archive" | "file")
+            && let InputSource::Url(url) = archive_input(module, source, Path::new(""))?
+            && !urls.iter().any(|seen| seen == &url)
+        {
+            urls.push(url);
+        }
+    }
+    Ok(())
+}
+
+/// The staged file name for a materialized URL source: the
+/// URL file name under a claimed prefix, so the builder
+/// still judges the archive shape by its name and two URLs
+/// sharing a file name stage apart. A URL with no usable
+/// file name stages under a plain name carrying its
+/// extension suffix when it has one.
+fn staged_source_name(url: &str, index: usize) -> String {
+    let segment = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_owned))
+        })
+        .unwrap_or_default();
+    let usable = !segment.is_empty()
+        && segment.len() <= 180
+        && segment != "."
+        && segment != ".."
+        && !segment.contains(['/', '\\'])
+        && !segment.chars().any(char::is_control);
+    if usable {
+        format!(".buildcrab-source-{index}-{segment}")
+    } else {
+        let suffix = segment
+            .find('.')
+            .map(|dot| &segment[dot..])
+            .filter(|suffix| {
+                suffix.len() <= 40
+                    && suffix.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '~')
+                    })
+            })
+            .unwrap_or_default();
+        format!(".buildcrab-source-{index}{suffix}")
+    }
+}
+
+/// Localise every source naming a staged URL in the typed
+/// manifest, returning how many rewrote.
+fn localise_module_sources(module: &mut Module, staged: &[(String, String)]) -> usize {
+    let mut rewritten = 0;
+    for nested in &mut module.modules {
+        rewritten += localise_module_sources(nested, staged);
+    }
+    for source in &mut module.sources {
+        if let Some(url) = &source.url
+            && let Some((_, name)) = staged.iter().find(|(staged_url, _)| staged_url == url)
+        {
+            source.url = None;
+            source.path = Some(name.clone());
+            rewritten += 1;
+        }
+    }
+    rewritten
+}
+
+/// The manifest text with every staged URL source localised,
+/// through a generic value so every unmodelled key carries
+/// over. The rewrite count must match the typed manifest:
+/// a source the generic walk cannot reach whole refuses
+/// instead of delegating a manifest still naming the URL.
+fn rewrite_manifest_text(
+    text: &str,
+    format: ManifestFormat,
+    staged: &[(String, String)],
+    expected: usize,
+) -> Result<String, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(
+            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
+        )
+    };
+    let mut value: serde_json::Value = match format {
+        ManifestFormat::Json => serde_json::from_str(text).map_err(|_| refuse())?,
+        ManifestFormat::Yaml => {
+            let value: yaml_serde::Value =
+                yaml_serde::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| refuse())?;
+            yaml_to_json(value)?
+        }
+    };
+    let rewritten = value
+        .get_mut("modules")
+        .map(|modules| rewrite_json_modules(modules, staged))
+        .unwrap_or(0);
+    if rewritten != expected {
+        return Err(refuse());
+    }
+    match format {
+        ManifestFormat::Json => serde_json::to_string_pretty(&value)
+            .map(|text| format!("{text}\n"))
+            .map_err(|_| refuse()),
+        ManifestFormat::Yaml => yaml_serde::to_string(&value).map_err(|_| refuse()),
+    }
+}
+
+/// Localise staged URL sources in a generic module list,
+/// returning how many rewrote.
+fn rewrite_json_modules(modules: &mut serde_json::Value, staged: &[(String, String)]) -> usize {
+    let Some(modules) = modules.as_array_mut() else {
+        return 0;
+    };
+    let mut rewritten = 0;
+    for module in modules {
+        let Some(module) = module.as_object_mut() else {
+            continue;
+        };
+        if let Some(nested) = module.get_mut("modules") {
+            rewritten += rewrite_json_modules(nested, staged);
+        }
+        if let Some(sources) = module
+            .get_mut("sources")
+            .and_then(|sources| sources.as_array_mut())
+        {
+            for source in sources {
+                let Some(source) = source.as_object_mut() else {
+                    continue;
+                };
+                let name = source
+                    .get("url")
+                    .and_then(|url| url.as_str())
+                    .and_then(|url| {
+                        staged
+                            .iter()
+                            .find(|(staged_url, _)| staged_url == url)
+                            .map(|(_, name)| name.clone())
+                    });
+                if let Some(name) = name {
+                    source.remove("url");
+                    source.insert("path".into(), serde_json::Value::String(name));
+                    rewritten += 1;
+                }
+            }
+        }
+    }
+    rewritten
+}
+
+/// A YAML value as a JSON value, refusing shapes JSON
+/// cannot carry whole (non-string keys, tagged values)
+/// instead of dropping them from the staged manifest.
+fn yaml_to_json(value: yaml_serde::Value) -> Result<serde_json::Value, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(
+            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
+        )
+    };
+    Ok(match value {
+        yaml_serde::Value::Null => serde_json::Value::Null,
+        yaml_serde::Value::Bool(value) => serde_json::Value::Bool(value),
+        yaml_serde::Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                serde_json::Value::Number(value.into())
+            } else if let Some(value) = number.as_u64() {
+                serde_json::Value::Number(value.into())
+            } else if let Some(value) = number.as_f64() {
+                serde_json::Number::from_f64(value)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(refuse)?
+            } else {
+                return Err(refuse());
+            }
+        }
+        yaml_serde::Value::String(value) => serde_json::Value::String(value),
+        yaml_serde::Value::Sequence(values) => serde_json::Value::Array(
+            values
+                .into_iter()
+                .map(yaml_to_json)
+                .collect::<Result<_, _>>()?,
+        ),
+        yaml_serde::Value::Mapping(mapping) => {
+            let mut object = serde_json::Map::new();
+            for (key, value) in mapping {
+                let yaml_serde::Value::String(key) = key else {
+                    return Err(refuse());
+                };
+                object.insert(key, yaml_to_json(value)?);
+            }
+            serde_json::Value::Object(object)
+        }
+        yaml_serde::Value::Tagged(_) => return Err(refuse()),
+    })
+}
+
+/// Refuse active archive/file URL sources in delegated argv
+/// construction. Argv alone stages nothing, so a manifest
+/// still naming a URL cannot build offline under
+/// `--disable-download`; a build plan rewrites active URL
+/// sources to staged local files first and passes the
+/// rewritten manifest here. Inactive modules and sources
+/// are not built and do not block the argv.
 fn validate_offline_sources(manifest: &Manifest, arch: &str) -> Result<(), BackendError> {
     fn check_module(module: &Module, arch: &str) -> Result<(), BackendError> {
         if !module.is_active(arch) {
@@ -2924,8 +3317,8 @@ fn validate_offline_sources(manifest: &Manifest, arch: &str) -> Result<(), Backe
             {
                 return Err(BackendError::Unsupported(format!(
                     "flatpak module {:?}: {} source URL is not supported \
-                     offline; no modelled rewrite of the manifest URL to \
-                     a local file",
+                     offline in delegated argv; a build plan stages the \
+                     materialized file and rewrites the manifest first",
                     module.name, source.kind
                 )));
             }
@@ -2989,9 +3382,10 @@ pub fn bundle_file_name(
 /// Delegated `flatpak-builder` argv for a root-relative manifest
 /// path, building in `build_dir` and exporting to `repo_dir`
 /// (both root-relative, layout-derived by the caller).
-/// `--disable-download` keeps the build offline, so active
-/// archive/file URL sources are refused: no offline rewrite of
-/// the manifest URL to a local file is modelled.
+/// `--disable-download` keeps the build offline, so a
+/// manifest still naming an active archive/file URL source
+/// is refused here; a build plan passes the staged
+/// rewritten manifest instead.
 /// `--disable-rofiles-fuse` drops the FUSE cache mount, which
 /// container roots commonly cannot provide. No signing argument
 /// is constructed.
@@ -5137,7 +5531,7 @@ modules:
     }
 
     #[test]
-    fn declared_output_honours_release_and_archive_url_refuses_plan() {
+    fn declared_output_honours_release_and_archive_url_plans_offline() {
         let dir =
             std::env::temp_dir().join(format!("buildcrab-flatpak-dest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5162,13 +5556,32 @@ modules:
             declaration.outputs[0].name,
             "OTHER/org.example.App-0-2.flatpak"
         );
-        // The archive URL source has no modelled offline rewrite,
-        // dest/dest-filename notwithstanding: the plan refuses
-        // instead of staging the materialized file beside the
-        // manifest and planning a download.
-        let err = plan(&backend, &request).unwrap_err();
-        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
-        assert!(err.to_string().contains("offline"), "{err}");
+        // The archive URL source plans offline: the
+        // materialized file stages beside the manifest and
+        // the staged manifest names it as a local path,
+        // dest/dest-filename preserved.
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 1);
+        assert_eq!(
+            built.staging()[0].source,
+            StagingSource::Materialized("https://example.org/app.tar.gz".into())
+        );
+        let staged_name = built.staging()[0]
+            .destination
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(staged_name.ends_with("app.tar.gz"), "{staged_name}");
+        let rewritten = &built.config_files()[0].contents;
+        assert!(rewritten.contains(&staged_name), "{rewritten}");
+        assert!(rewritten.contains("dest: vendor"), "{rewritten}");
+        assert!(
+            rewritten.contains("dest-filename: renamed.tar.gz"),
+            "{rewritten}"
+        );
+        assert!(!rewritten.contains("https://example.org"), "{rewritten}");
         // A lone SDK dependency without its runtime bundle
         // refuses naming the missing runtime ref.
         std::fs::write(dir.join("flatpak.yaml"), LOCAL_YAML).unwrap();
@@ -5795,6 +6208,48 @@ modules:
     }
 
     #[test]
+    fn rpm_closure_url_source_stages_rewrite_beside_shim() {
+        // The OBS closure shape with a URL source carries
+        // both config files: the rewritten manifest and
+        // the bwrap shim, plus the materialized staging.
+        let backend = FlatpakBackend::default();
+        let content = LOCAL_YAML.replace(
+            "  - type: file\n    path: hello.txt\n",
+            "  - type: archive\n    url: https://example.org/app.tar.gz\n",
+        );
+        let (dir, request) = write_manifest("closure-url", &content, bound_request());
+        let request = request.with_dependencies(
+            [
+                dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 1);
+        let config = built.config_files();
+        assert_eq!(config.len(), 2);
+        assert!(
+            config.iter().any(|file| file
+                .path
+                .to_str()
+                .unwrap()
+                .ends_with(".buildcrab-offline.yaml")),
+            "{config:?}"
+        );
+        assert!(
+            config.iter().any(
+                |file| file.path.as_path() == Path::new("usr/lib/buildcrab/bwrap-no-userns.py")
+            ),
+            "{config:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn shipped_bwrap_shim_matches_harness_copy() {
         // One shim, two copies: the shipped const and the
         // harness file the shim tests exercise. Only the
@@ -6063,31 +6518,32 @@ modules:
     }
 
     #[test]
-    fn archive_url_source_fails_closed_in_plan() {
+    fn archive_url_source_plans_offline_via_staged_manifest() {
         let backend = FlatpakBackend::default();
-        // The delegated manifest still names the https URL and
-        // the builder runs --disable-download; staging a
-        // materialized file beside the manifest is not a modelled
-        // offline rewrite, so the plan refuses instead of
-        // planning a download or a missing-source build.
-        for (label, extra) in [
+        // An active archive/file URL source is declared for
+        // host-side materialization and plans offline: the
+        // materialized file stages beside the manifest and
+        // the builder runs over a staged manifest naming it
+        // as a local path, --disable-download unchanged.
+        for (label, extra, url) in [
             (
                 "archive-url",
                 "  - type: archive\n    url: https://example.org/app.tar.gz\n",
+                "https://example.org/app.tar.gz",
             ),
             (
                 "file-url",
                 "  - type: file\n    url: https://example.org/app.txt\n",
+                "https://example.org/app.txt",
             ),
             (
                 "archive-url-and-path",
                 "  - type: archive\n    url: https://example.org/app.tar.gz\n    path: app.tar.gz\n",
+                "https://example.org/app.tar.gz",
             ),
         ] {
             let content = LOCAL_YAML.replace("  - type: file\n    path: hello.txt\n", extra);
             let (dir, request) = write_manifest(label, &content, bound_request());
-            // Declaration still declares the URL input for
-            // host-side materialization.
             let declaration = backend.declare(&request).unwrap();
             assert!(
                 declaration
@@ -6097,25 +6553,72 @@ modules:
                 "{label}: {:?}",
                 declaration.inputs
             );
-            let err = plan(&backend, &request).unwrap_err();
-            assert!(
-                matches!(err, BackendError::Unsupported(_)),
-                "{label}: {err}"
+            let built = plan(&backend, &request).unwrap();
+            assert_eq!(built.staging().len(), 1, "{label}");
+            assert_eq!(
+                built.staging()[0].source,
+                StagingSource::Materialized(url.into()),
+                "{label}"
             );
-            assert!(err.to_string().contains("offline"), "{label}: {err}");
+            assert!(
+                built.staging()[0].destination.starts_with("SOURCES"),
+                "{label}: {:?}",
+                built.staging()[0].destination
+            );
+            // The builder argv names the staged rewritten
+            // manifest, whose contents name the staged file
+            // as a local path and no longer name the URL.
+            let config = built.config_files();
+            assert_eq!(config.len(), 1, "{label}");
+            let builder_args: Vec<String> = built.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            // Argv carries the POSIX form of the staged
+            // manifest path on every platform.
+            let config_posix = buildcrab_core::backend::posix_path(&config[0].path).unwrap();
+            assert_eq!(
+                builder_args.last().map(String::as_str),
+                Some(config_posix.as_str()),
+                "{label}: {builder_args:?}"
+            );
+            assert!(builder_args.iter().any(|arg| arg == "--disable-download"));
+            let staged_name = built.staging()[0]
+                .destination
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(config[0].contents.contains(staged_name), "{label}");
+            assert!(!config[0].contents.contains(url), "{label}");
+            // The rewritten manifest re-parses to the same
+            // modelled surface with the source localised.
+            let reparsed = parse_manifest(ManifestFormat::Yaml, &config[0].contents).unwrap();
+            assert_eq!(reparsed.app_id, "org.example.App", "{label}");
+            assert_eq!(reparsed.modules[0].sources[0].url, None, "{label}");
+            assert_eq!(
+                reparsed.modules[0].sources[0].path.as_deref(),
+                Some(staged_name),
+                "{label}"
+            );
             std::fs::remove_dir_all(&dir).unwrap();
         }
-        // Nested active module URL sources refuse the same way;
-        // inactive ones are not built and do not block the plan.
+        // Nested active module URL sources stage the same
+        // way; inactive ones are not built, stage nothing,
+        // and do not block the plan.
         let nested = LOCAL_YAML.replace(
             "  - type: file\n    path: hello.txt\n",
             "  - type: file\n    path: hello.txt\n  modules:\n  - name: lib\n    sources:\n    - type: archive\n      url: https://example.org/lib.tar.gz\n",
         );
         let (dir, request) = write_manifest("nested-url", &nested, bound_request());
-        assert!(matches!(
-            plan(&backend, &request),
-            Err(BackendError::Unsupported(_))
-        ));
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 1);
+        assert_eq!(
+            built.staging()[0].source,
+            StagingSource::Materialized("https://example.org/lib.tar.gz".into())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         let inactive = LOCAL_YAML.replace(
             "  - type: file\n    path: hello.txt\n",
@@ -6123,7 +6626,73 @@ modules:
         )
             + "- name: off\n  disabled: true\n  sources:\n  - type: archive\n    url: https://example.org/off.tar.gz\n";
         let (dir, request) = write_manifest("inactive-url", &inactive, bound_request());
-        assert!(plan(&backend, &request).is_ok());
+        let built = plan(&backend, &request).unwrap();
+        assert!(built.staging().is_empty());
+        assert!(built.config_files().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Two distinct URLs sharing a file name stage under
+        // distinct names; the same URL twice stages once.
+        let colliding = LOCAL_YAML.replace(
+            "  - type: file\n    path: hello.txt\n",
+            "  - type: archive\n    url: https://example.org/a/app.tar.gz\n  - type: archive\n    url: https://example.org/b/app.tar.gz\n  - type: archive\n    url: https://example.org/a/app.tar.gz\n",
+        );
+        let (dir, request) = write_manifest("colliding-url", &colliding, bound_request());
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 2);
+        assert_ne!(
+            built.staging()[0].destination,
+            built.staging()[1].destination
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn json_manifest_url_source_plans_offline() {
+        let backend = FlatpakBackend::default();
+        let content = r#"{
+  "app-id": "org.example.App",
+  "runtime": "org.example.Platform",
+  "runtime-version": "1",
+  "sdk": "org.example.Sdk",
+  "command": "app",
+  "appstream-compose": false,
+  "modules": [{
+    "name": "app",
+    "buildsystem": "simple",
+    "build-commands": ["install -D hello.txt /app/hello.txt"],
+    "sources": [{"type": "archive", "url": "https://example.org/app.tar.gz", "sha256": "abc"}]
+  }]
+}
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-flatpak-json-url-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flatpak.json"), content).unwrap();
+        let request = bound_request()
+            .with_recipe("flatpak.json")
+            .unwrap()
+            .with_sources(dir.clone())
+            .unwrap();
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 1);
+        let config = built.config_files();
+        assert_eq!(config.len(), 1);
+        assert!(
+            config[0].path.to_str().unwrap().ends_with(".json"),
+            "{:?}",
+            config[0].path
+        );
+        let reparsed = parse_manifest(ManifestFormat::Json, &config[0].contents).unwrap();
+        assert_eq!(reparsed.modules[0].sources[0].url, None);
+        assert!(reparsed.modules[0].sources[0].path.is_some());
+        assert!(
+            config[0].contents.contains("\"sha256\": \"abc\"")
+                || config[0].contents.contains("\"sha256\":\"abc\"")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

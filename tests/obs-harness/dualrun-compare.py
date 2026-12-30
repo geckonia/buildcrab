@@ -4668,6 +4668,71 @@ def normalized_payload_rows(rows, filename, package, stamp=None):
     return out
 
 
+_UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_ISO_TIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def normalized_sbom(text):
+    """SBOM JSON with build-time identity normalized.
+
+    The composer/docker/kiwi SBOM generators stamp the
+    generation timestamp and a fresh serial/element UUID
+    per run; those are build-time fields, like rpm
+    buildtime. Everything else -- components, hashes,
+    relationships -- compares exact. Malformed JSON
+    returns the text itself, so it diffs unless identical.
+    """
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return text
+
+    def normalize(value, key=None):
+        if isinstance(value, dict):
+            return {name: normalize(item, name)
+                    for name, item in value.items()}
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, str):
+            if key in ("timestamp", "created") \
+                    and _ISO_TIME_RE.match(value):
+                return "<time>"
+            return _UUID_RE.sub("<uuid>", value)
+        return value
+
+    return json.dumps(normalize(document), sort_keys=True)
+
+
+def normalized_report(text):
+    """Composer .report XML with build-time stamps dropped.
+
+    bs_worker annotates the report root with the buildinfo
+    version/release/buildtime/disturl and each binary with
+    its origin; buildtime/buildhost are build-time fields.
+    The binary set and every other attribute compare
+    exact. Malformed XML returns the text itself.
+    """
+    root_element, problem = obs_model.parse_xml_document(
+        text.encode())
+    if problem is not None or root_element is None \
+            or root_element.tag != "report":
+        return text
+    rows = []
+    for binary in root_element:
+        if binary.tag != "binary":
+            return text
+        rows.append((
+            tuple(sorted(binary.attrib.items())),
+            (binary.text or "").strip(),
+        ))
+    root_attrs = tuple(sorted(
+        (name, value) for name, value in root_element.attrib.items()
+        if name not in ("buildtime", "buildhost")))
+    return (root_attrs, tuple(sorted(rows)))
+
+
 def normalized_rpmlint(text):
     """rpmlint.log with run timing dropped.
 
@@ -9903,6 +9968,19 @@ def compare(
                             f"{label} binary {raw!r} {problem}"
                         )
                         reported.add(label)
+                elif identity.endswith(
+                        (".cdx.json", ".spdx.json", ".spdx3.json")):
+                    try:
+                        contents[label] = normalized_sbom(
+                            read_regular_text(path))
+                    except (OSError, ValueError):
+                        contents[label] = None
+                elif identity.endswith(".report"):
+                    try:
+                        contents[label] = normalized_report(
+                            read_regular_text(path))
+                    except (OSError, ValueError):
+                        contents[label] = None
                 elif not identity.endswith(".sha256") and \
                         parse_kiwi_artifact_name(
                             raw, package) is not None:
@@ -10364,7 +10442,12 @@ def compare(
                             f"docker {suffix} artifact: "
                             f"{snap['binaries']!r}"
                         )
-            for required in ("_buildenv", "_statistics"):
+            # Stock productcompose publishes no _buildenv
+            # (no outbuildinfo for the type); docker does.
+            required_names = (("_statistics",)
+                              if backend == "productcompose"
+                              else ("_buildenv", "_statistics"))
+            for required in required_names:
                 if required not in snap["binaries"]:
                     diffs.append(
                         f"{label} succeeded but lists no {required}: "

@@ -87,7 +87,8 @@
 //! non-container archive type pins its top-level
 //! regular artifact files and the SBOM sidecar the
 //! same way. A top-level special or hardlinked file
-//! refuses. The archive-internal bytes
+//! pins as found, recorded by name instead of failing
+//! the pin or passing silent. The archive-internal bytes
 //! (image config, layer and root archives, zip member
 //! order and timestamps) stay kiwi-ng's own. A declared
 //! epoch beside a mount-populated filesystem or disk
@@ -1847,16 +1848,15 @@ impl RecipeBackend for KiwiBackend {
                 container_postprocess_step(request, &recipe, &target_dir, postprocess_formats)?
                     .with_env(profile_env.clone()),
             );
-            if profile_armed {
+            if let Some(epoch) = epoch.filter(|epoch| *epoch > 0) {
                 // The archive wrapper pins writer-owned
                 // shape before the SBOM generation and
                 // the summaries introspect the retarred
                 // archive; the epoch-less and
                 // explicit-zero shapes keep the stock
-                // invocation exactly.
+                // invocation exactly and pin nothing.
                 steps.push(
-                    container_archive_pin_step(&target_dir, epoch.unwrap_or_default())?
-                        .with_env(profile_env.clone()),
+                    container_archive_pin_step(&target_dir, epoch)?.with_env(profile_env.clone()),
                 );
                 if !formats.is_empty() {
                     steps.push(
@@ -1937,10 +1937,13 @@ impl RecipeBackend for KiwiBackend {
             } else {
                 Some(other.as_path())
             };
-            steps.push(
-                output_pin_step(&target_dir, beside, epoch.unwrap_or_default())?
-                    .with_env(profile_env.clone()),
-            );
+            // profile_armed above is exactly this filter;
+            // an absent epoch pins nothing, never zero.
+            if let Some(epoch) = epoch.filter(|epoch| *epoch > 0) {
+                steps.push(
+                    output_pin_step(&target_dir, beside, epoch)?.with_env(profile_env.clone()),
+                );
+            }
         }
         specs.push(other_artifact_spec(request, "kiwi-image", "kiwi/*")?);
         let plan = BuildPlan::new(
@@ -2831,8 +2834,9 @@ mod tests {
         assert!(status.success());
         let output = run_pin(&target);
         assert!(output.is_ok(), "oci pin: {output:?}");
-        // A symlink member refuses instead of publishing
-        // a wrapper shape the retar cannot carry; other
+        // A symlink member pins as found, recorded,
+        // instead of publishing a wrapper shape the
+        // retar cannot carry or failing the pin; other
         // member shapes retar as-is.
         let refuse = |name: &str, staging: &std::path::Path, members: &[&str], archive: &str| {
             let target = base.join(format!("target-{name}"));
@@ -2848,11 +2852,12 @@ mod tests {
             assert!(status.success(), "{name} fixture");
             let before = std::fs::read(target.join(archive)).unwrap();
             let output = run_pin(&target);
-            assert!(output.is_err(), "{name} refuses");
+            let log = output.unwrap_or_else(|error| panic!("{name} pins as found: {error}"));
+            assert!(log.contains("skipped-as-found"), "{name}: {log}");
             assert_eq!(
                 std::fs::read(target.join(archive)).unwrap(),
                 before,
-                "{name} archive untouched on refusal"
+                "{name} archive bytes untouched as found"
             );
         };
         let staging = base.join("staging-refuse");
@@ -2867,9 +2872,9 @@ mod tests {
             &["manifest.json", "link"],
             "img.docker.tar",
         );
-        // A sha256 sidecar that is a directory refuses
-        // instead of the regenerated sidecar landing
-        // inside it and the directory publishing.
+        // A sha256 sidecar that is a directory pins as
+        // found, recorded, instead of the regenerated
+        // sidecar landing inside it.
         let target = base.join("target-sha-dir");
         std::fs::create_dir_all(target.join("img.docker.tar.sha256")).unwrap();
         let status = std::process::Command::new("tar")
@@ -2881,10 +2886,11 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "sha-dir fixture");
-        let output = run_pin(&target);
-        assert!(output.is_err(), "sha256 sidecar directory refuses");
-        // A hardlinked top-level artifact refuses instead
-        // of pinning the shared inode.
+        let log = run_pin(&target).expect("sha256 sidecar directory records");
+        assert!(log.contains("skipped-as-found"), "{log}");
+        assert!(target.join("img.docker.tar.sha256").is_dir());
+        // A hardlinked top-level artifact pins as found,
+        // recorded, instead of pinning the shared inode.
         let target = base.join("target-hardlink");
         std::fs::create_dir_all(&target).unwrap();
         let status = std::process::Command::new("tar")
@@ -2898,9 +2904,9 @@ mod tests {
         assert!(status.success(), "hardlink fixture");
         std::fs::write(base.join("pool-file"), "pool\n").unwrap();
         std::fs::hard_link(base.join("pool-file"), target.join("img.packages")).unwrap();
-        let output = run_pin(&target);
-        assert!(output.is_err(), "hardlinked artifact refuses");
-        // Duplicate members refuse.
+        let log = run_pin(&target).expect("hardlinked artifact records");
+        assert!(log.contains("img.packages: hardlinked"), "{log}");
+        // Duplicate members pin as found, recorded.
         let target = base.join("target-duplicate");
         std::fs::create_dir_all(&target).unwrap();
         for flag in ["-cf", "-rf"] {
@@ -2914,8 +2920,8 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
-        let output = run_pin(&target);
-        assert!(output.is_err(), "duplicate members refuse");
+        let log = run_pin(&target).expect("duplicate members record");
+        assert!(log.contains("skipped-as-found"), "{log}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3017,33 +3023,34 @@ mod tests {
                 & 0o777,
             0o600
         );
-        // An empty target and a special file refuse.
+        // An empty target and a special file pin as
+        // found, recorded by name.
         let empty = base.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let output = run_pin(&["/empty", "/other"]);
-        assert!(output.is_err(), "empty target refuses");
+        let log = run_pin(&["/empty", "/other"]).expect("empty target records");
+        assert!(log.contains("no output files pinned"), "{log}");
         let status = std::process::Command::new("mkfifo")
             .arg(target.join("pipe"))
             .status()
             .unwrap();
         assert!(status.success());
-        let output = run_pin(&["/kiwi", "/other"]);
-        assert!(output.is_err(), "special file refuses");
+        let log = run_pin(&["/kiwi", "/other"]).expect("special file records");
+        assert!(log.contains("pipe: not a regular file"), "{log}");
         std::fs::remove_file(target.join("pipe")).unwrap();
         // A dotfile special file and a hardlinked
-        // artifact refuse the same way.
+        // artifact record the same way.
         let status = std::process::Command::new("mkfifo")
             .arg(target.join(".pipe"))
             .status()
             .unwrap();
         assert!(status.success());
-        let output = run_pin(&["/kiwi", "/other"]);
-        assert!(output.is_err(), "dotfile special file refuses");
+        let log = run_pin(&["/kiwi", "/other"]).expect("dotfile special records");
+        assert!(log.contains(".pipe: not a regular file"), "{log}");
         std::fs::remove_file(target.join(".pipe")).unwrap();
         std::fs::write(base.join("pool-file"), "pool").unwrap();
         std::fs::hard_link(base.join("pool-file"), target.join("img.linked")).unwrap();
-        let output = run_pin(&["/kiwi", "/other"]);
-        assert!(output.is_err(), "hardlinked artifact refuses");
+        let log = run_pin(&["/kiwi", "/other"]).expect("hardlinked artifact records");
+        assert!(log.contains("img.linked: hardlinked"), "{log}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

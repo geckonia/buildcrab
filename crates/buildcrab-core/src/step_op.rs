@@ -11,7 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::image_operation::{TOOL_TIMEOUT, run_bounded_tool};
 use crate::install::{ExecutorError, Step, StepOp, StepOutcome};
+use crate::paths::{
+    contained_ancestors, exclusive_temp_dir, exclusive_temp_file, sanitised_bare_join,
+    sanitised_join,
+};
 use crate::runner::PosixPath;
 
 /// Run one op step against `root` (the prepared root as
@@ -105,8 +110,38 @@ fn record_outcome(record: serde_json::Value) -> StepOutcome {
     }
 }
 
-fn under(root: &Path, path: &PosixPath) -> PathBuf {
-    root.join(path.relative())
+/// Resolve a root-relative path, refusing a symlinked
+/// ancestor below the root that resolves outside it:
+/// host-side ops never follow a planted ancestor link
+/// out of the prepared root.
+fn under(root: &Path, path: &PosixPath) -> Result<PathBuf, String> {
+    let joined = root.join(path.relative());
+    contained_ancestors(root, &joined).map_err(|error| error.to_string())?;
+    Ok(joined)
+}
+
+/// Sanitised join below a checked base, as a step error.
+fn join_under(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    sanitised_join(base, relative).map_err(|error| error.to_string())
+}
+
+fn bare_under(base: &Path, name: &str) -> Result<PathBuf, String> {
+    sanitised_bare_join(base, name).map_err(|error| error.to_string())
+}
+
+/// Remove a tree this op owns without following a
+/// planted symlink at its root: a link is unlinked
+/// itself, never emptied through.
+fn remove_tree_plain(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -114,39 +149,40 @@ fn read_text(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
-/// Write `bytes` to `path` at `mode`, replacing the name
-/// through a sibling temp file so a planted symlink at
-/// the destination is replaced, never written through.
+/// Write `bytes` to `path` at `mode`, publishing through
+/// an exclusive private sibling temp file so a planted
+/// symlink at the destination (or at a guessed temp
+/// name) is replaced, never written through, and a
+/// failed write leaves the existing file standing.
 fn write_plain(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("buildcrab-tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let (tmp, mut file) = exclusive_temp_file(&parent, "write")
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     let write = (|| -> std::io::Result<()> {
-        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
         file.sync_all()
     })();
+    drop(file);
     if let Err(error) = write {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot write {}: {error}", path.display()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot publish {}: {error}", path.display()));
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|error| format!("cannot publish {}: {error}", path.display()))
+    Ok(())
 }
 
 fn copy_plain(source: &Path, destination: &Path, mode: u32) -> Result<(), String> {
@@ -338,7 +374,7 @@ fn deb_epoch(
     changelog: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog), env);
+    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
     let mut outcome = record_outcome(serde_json::json!({
         "record": "deb-epoch",
         "changelog": changelog.as_str(),
@@ -369,8 +405,8 @@ fn deb_build_date_pin(
     changelog: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog), env);
-    let beside = under(root, source_dir)
+    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
+    let beside = under(root, source_dir)?
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
@@ -595,32 +631,25 @@ fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn tool_decompress(program: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Write as _;
-    let mut child = std::process::Command::new(program)
-        .args(["-dc"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("host {program} cannot run: {error}"))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let input = data.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let mut out = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .read_to_end(&mut out);
-    let _ = writer.join();
-    let status = child
-        .wait()
-        .map_err(|error| format!("host {program} failed: {error}"))?;
-    read.map_err(|error| format!("host {program} output unreadable: {error}"))?;
-    if status.success() {
-        Ok(out)
+    let output = run_bounded_tool(
+        program,
+        &["-dc".to_owned()],
+        &[],
+        Some(data.to_vec()),
+        None,
+        None,
+        TOOL_TIMEOUT,
+        None,
+    )
+    .map_err(|error| format!("host {program}: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
     } else {
-        Err(format!("host {program} exited with {status}"))
+        Err(format!(
+            "host {program} exited with {}: {}",
+            output.status,
+            output.stderr.trim()
+        ))
     }
 }
 
@@ -713,9 +742,8 @@ fn deb_baselibs(
     pairs: &[crate::install::BaselibsPairOp],
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog), env);
-    let epoch = epoch.unwrap_or(0);
-    let dir = under(root, artifact_dir);
+    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
+    let dir = under(root, artifact_dir)?;
     let mut generated: Vec<serde_json::Value> = Vec::new();
     for pair in pairs {
         let prefix = format!("{}_", pair.package);
@@ -747,22 +775,55 @@ fn deb_baselibs(
                 "detail": detail,
             })
         };
-        let [deb] = candidates.as_slice() else {
-            generated.push(note(
-                "skipped",
-                format!("found {} candidate .deb files", candidates.len()),
-            ));
-            continue;
+        // A declared pair whose package is absent is
+        // missing by name, never a generic skip.
+        let deb = match candidates.as_slice() {
+            [] => {
+                generated.push(note(
+                    "missing",
+                    format!(
+                        "declared baselibs package {} ({}) not found: no {prefix}*{suffix} in {}",
+                        pair.package,
+                        pair.arch,
+                        dir.display()
+                    ),
+                ));
+                continue;
+            }
+            [deb] => deb,
+            many => {
+                generated.push(note(
+                    "ambiguous",
+                    format!(
+                        "declared baselibs package {} ({}) matches {} candidate .deb files: {}",
+                        pair.package,
+                        pair.arch,
+                        many.len(),
+                        many.iter()
+                            .filter_map(|path| path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+                continue;
+            }
         };
         match repackage_baselibs(deb, &dir, pair, epoch) {
             Ok(output) => generated.push(note("generated", output)),
-            Err(error) => generated.push(note("skipped", error)),
+            Err(error) => generated.push(note("failed", error)),
         }
     }
     Ok(record_outcome(serde_json::json!({
         "record": "deb-baselibs",
         "epoch": epoch,
         "inputs": fields,
+        "notes": if epoch.is_none() {
+            vec!["no epoch declared or derivable; member mtimes left as found"]
+        } else {
+            Vec::new()
+        },
         "pairs": generated,
     })))
 }
@@ -771,8 +832,11 @@ fn repackage_baselibs(
     deb: &Path,
     dir: &Path,
     pair: &crate::install::BaselibsPairOp,
-    epoch: u64,
+    epoch: Option<u64>,
 ) -> Result<String, String> {
+    // No epoch: clamp at u64::MAX, which preserves every
+    // member mtime as found instead of stamping zero.
+    let clamp = epoch.unwrap_or(u64::MAX);
     let bytes =
         std::fs::read(deb).map_err(|error| format!("cannot read {}: {error}", deb.display()))?;
     let members = parse_ar(&bytes)?;
@@ -787,6 +851,7 @@ fn repackage_baselibs(
         .find(|entry| entry.path.trim_start_matches("./") == "control" && entry.kind.is_file())
         .ok_or_else(|| "no control file in control.tar".to_owned())?;
     let control_text = String::from_utf8_lossy(&control_entry.data).into_owned();
+    let control_mtime = control_entry.mtime;
     let version = control_text
         .lines()
         .find_map(|line| line.strip_prefix("Version: "))
@@ -796,7 +861,8 @@ fn repackage_baselibs(
         "{}-{}_{}_{}.deb",
         pair.package, pair.targettype, version, pair.targetarch
     );
-    if dir.join(&output).exists() {
+    let output_path = bare_under(dir, &output)?;
+    if output_path.exists() || std::fs::symlink_metadata(&output_path).is_ok() {
         return Err(format!("{output} already exists; left as found"));
     }
     // Rewrite control: rename, force architecture, reset
@@ -851,20 +917,20 @@ fn repackage_baselibs(
         entries.push(TarEntryData {
             path: "./postinst".to_owned(),
             mode: 0o755,
-            mtime: epoch,
+            mtime: epoch.unwrap_or(control_mtime),
             kind: tar::EntryType::Regular,
             link: None,
             data: b"#!/bin/sh".to_vec(),
         });
     }
-    let new_control = gzip_bytes(&write_tar(&entries, epoch)?, 9)?;
+    let new_control = gzip_bytes(&write_tar(&entries, clamp)?, 9)?;
     let mut out_members: Vec<ArMember> = Vec::new();
     for member in &members {
         if member.name.starts_with("control.tar") {
             out_members.push(ArMember {
                 name: "control.tar.gz".to_owned(),
                 mode: member.mode,
-                mtime: epoch,
+                mtime: epoch.unwrap_or(member.mtime),
                 data: new_control.clone(),
             });
         } else {
@@ -876,7 +942,7 @@ fn repackage_baselibs(
             });
         }
     }
-    write_plain(&dir.join(&output), &write_ar(&out_members, epoch), 0o644)?;
+    write_plain(&output_path, &write_ar(&out_members, clamp), 0o644)?;
     Ok(output)
 }
 
@@ -885,23 +951,37 @@ fn deb_origtar(
     source_dir: &PosixPath,
     entries: &[crate::install::OrigtarEntryOp],
 ) -> Result<StepOutcome, String> {
-    let source = under(root, source_dir);
+    let source = under(root, source_dir)?;
     let beside = source
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
+    let origtar_dir = bare_under(&source, "build.origtar")?;
     let mut exported: Vec<serde_json::Value> = Vec::new();
+    let mut all_exported = true;
     for entry in entries {
-        let tar_path = source.join("build.origtar").join(&entry.tar);
-        let output_path = beside.join(&entry.output);
-        let status = if output_path.exists() {
-            "skipped: output already exists beside the source root".to_owned()
-        } else if !is_plain_file(&tar_path) {
-            "skipped: tarball is not a regular file".to_owned()
-        } else {
-            match export_origtar(&source, &tar_path, entry, &output_path) {
-                Ok(how) => how,
-                Err(error) => format!("skipped: {error}"),
+        let status = (|| -> Result<String, String> {
+            let tar_path = bare_under(&origtar_dir, &entry.tar)?;
+            let output_path = bare_under(&beside, &entry.output)?;
+            if output_path.exists() || std::fs::symlink_metadata(&output_path).is_ok() {
+                return Err(format!(
+                    "output {} already exists beside the source root; left as found",
+                    entry.output
+                ));
+            }
+            if !is_plain_file(&tar_path) {
+                return Err(format!(
+                    "declared tarball {} is missing: not a regular file in build.origtar",
+                    entry.tar
+                ));
+            }
+            export_origtar(&source, &origtar_dir, &tar_path, entry, &output_path)
+        })();
+        let status = match status {
+            Ok(how) => how,
+            Err(error) => {
+                all_exported = false;
+                format!("failed: {error}")
             }
         };
         exported.push(serde_json::json!({
@@ -911,17 +991,31 @@ fn deb_origtar(
             "status": status,
         }));
     }
-    // The directory leaves the tree so the source build
-    // does not carry it, as stock removes it.
-    let _ = std::fs::remove_dir_all(source.join("build.origtar"));
+    // The directory leaves the tree only after every
+    // declared export stands beside the source. On any
+    // failure it is the only copy of the tarballs and
+    // deltas and stays, named in the record.
+    let removed = if all_exported {
+        remove_tree_plain(&origtar_dir);
+        std::fs::symlink_metadata(&origtar_dir).is_err()
+    } else {
+        false
+    };
     Ok(record_outcome(serde_json::json!({
         "record": "deb-origtar",
         "exports": exported,
+        "build_origtar_removed": removed,
+        "build_origtar_preserved": if removed {
+            None
+        } else {
+            Some(origtar_dir.to_string_lossy().into_owned())
+        },
     })))
 }
 
 fn export_origtar(
     source: &Path,
+    origtar_dir: &Path,
     tar_path: &Path,
     entry: &crate::install::OrigtarEntryOp,
     output_path: &Path,
@@ -934,61 +1028,101 @@ fn export_origtar(
     };
     // Delta form: recreate the tarball from its single
     // top directory, then pristine-tar gentar as typed
-    // argv. A host without pristine-tar records the skip
-    // and exports the gzipped tarball as found.
-    let delta_path = source.join("build.origtar").join(delta);
+    // argv. The delta recreates the exact original
+    // bytes; a host without pristine-tar, a failing
+    // gentar, or a tarball shape the delta cannot apply
+    // to refuses naming it, as stock recreation fails
+    // there too, instead of exporting a gzipped
+    // substitute under the delta's name.
+    let delta_path = bare_under(origtar_dir, delta)?;
+    if !is_plain_file(&delta_path) {
+        return Err(format!(
+            "declared pristine-tar delta {delta} is missing: not a regular file in build.origtar"
+        ));
+    }
     let bytes = std::fs::read(tar_path)
         .map_err(|error| format!("cannot read {}: {error}", tar_path.display()))?;
     let members = read_tar(&bytes)?;
     let tops: BTreeSet<&str> = members
         .iter()
         .filter_map(|member| member.path.split('/').next())
-        .filter(|top| !top.is_empty() && *top != ".")
+        .filter(|top| !top.is_empty() && *top != "." && *top != "..")
         .collect();
     if tops.len() != 1 {
-        write_plain(output_path, &gzip_bytes(&bytes, 9)?, 0o644)?;
-        return Ok(format!(
-            "exported gzipped; tarball carries {} top directories, delta not applied",
+        return Err(format!(
+            "tarball carries {} top directories; the pristine-tar delta form needs exactly one, refusing a gzipped substitute",
             tops.len()
         ));
     }
-    let tmp = source.join(format!(".buildcrab-origtar-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)
-        .map_err(|error| format!("cannot create {}: {error}", tmp.display()))?;
-    let recreated = tmp.join("recreated.tar");
+    let tmp = exclusive_temp_dir(source, "origtar")
+        .map_err(|error| format!("cannot create origtar staging: {error}"))?;
     let result = (|| -> Result<String, String> {
-        extract_tar_entries(&members, &tmp)?;
+        let (extracted, notes) = extract_tar_entries(&members, &tmp)?;
+        if !notes.is_empty() || extracted != members.len() {
+            return Err(format!(
+                "tarball members diverge from a faithful recreation ({}); refusing the delta form",
+                notes.join("; ")
+            ));
+        }
         let top = tops.iter().next().expect("one top");
+        let top_dir = bare_under(&tmp, top)?;
         let mut top_entries = Vec::new();
-        collect_tree(&tmp.join(top), Path::new(top), &mut top_entries)?;
-        write_plain(&recreated, &write_tar(&top_entries, u64::MAX)?, 0o644)?;
-        let status = std::process::Command::new("pristine-tar")
-            .arg("gentar")
-            .arg(&delta_path)
-            .arg(output_path)
-            .current_dir(&tmp)
-            .env("PRISTINE_TAR_TMP", &tmp)
-            .status();
-        match status {
-            Ok(status) if status.success() && output_path.exists() => {
+        collect_tree(&top_dir, Path::new(top), &mut top_entries)?;
+        write_plain(
+            &tmp.join("recreated.tar"),
+            &write_tar(&top_entries, u64::MAX)?,
+            0o644,
+        )?;
+        let output = run_bounded_tool(
+            "pristine-tar",
+            &[
+                "gentar".to_owned(),
+                delta_path.to_string_lossy().into_owned(),
+                output_path.to_string_lossy().into_owned(),
+            ],
+            &[(
+                "PRISTINE_TAR_TMP".to_owned(),
+                tmp.to_string_lossy().into_owned(),
+            )],
+            None,
+            None,
+            None,
+            TOOL_TIMEOUT,
+            Some(&tmp),
+        );
+        // gentar writes the output name directly; a
+        // partial file from a failed run is this op's
+        // own and leaves, the declared inputs stay.
+        let discard_partial = |output_path: &Path| {
+            if is_plain_file(output_path) {
+                let _ = std::fs::remove_file(output_path);
+            }
+        };
+        match output {
+            Ok(output) if output.status.success() && is_plain_file(output_path) => {
                 Ok("exported through pristine-tar delta".to_owned())
             }
-            Ok(status) => {
-                write_plain(output_path, &gzip_bytes(&bytes, 9)?, 0o644)?;
-                Ok(format!(
-                    "exported gzipped; pristine-tar exited with {status}"
+            Ok(output) if output.status.success() => {
+                discard_partial(output_path);
+                Err("pristine-tar gentar produced no output file; refusing".to_owned())
+            }
+            Ok(output) => {
+                discard_partial(output_path);
+                Err(format!(
+                    "pristine-tar gentar exited with {}: {}; refusing a gzipped substitute",
+                    output.status,
+                    output.stderr.trim()
                 ))
             }
             Err(error) => {
-                write_plain(output_path, &gzip_bytes(&bytes, 9)?, 0o644)?;
-                Ok(format!(
-                    "exported gzipped; host pristine-tar cannot run: {error}"
+                discard_partial(output_path);
+                Err(format!(
+                    "host pristine-tar cannot run: {error}; the delta form refuses naming the tool"
                 ))
             }
         }
     })();
-    let _ = std::fs::remove_dir_all(&tmp);
+    remove_tree_plain(&tmp);
     result
 }
 
@@ -1042,36 +1176,86 @@ fn resolve_member(destination: &Path, relative: &str) -> Result<String, String> 
     Err(format!("tar member {relative} symlink loop"))
 }
 
-/// Extract tar entries below `destination`, refusing
-/// only entries that would write outside it. Device,
-/// fifo, and other special members are skipped; hardlink
-/// members link to their resolved target inside the
-/// destination; special mode bits strip.
-fn extract_tar_entries(entries: &[TarEntryData], destination: &Path) -> Result<(), String> {
-    extract_tar_entries_mode(entries, destination, false)
+/// Extract tar entries below `destination` for the deb
+/// ops, where member shape is judged fail-closed: a
+/// member that would write outside the destination or
+/// traverses a symlink member refuses naming the
+/// divergence. Duplicate members, special shapes, and
+/// stripped special mode bits record in the returned
+/// notes instead of passing silent. Hardlink members
+/// link to their resolved target inside the
+/// destination.
+fn extract_tar_entries(
+    entries: &[TarEntryData],
+    destination: &Path,
+) -> Result<(usize, Vec<String>), String> {
+    extract_tar_entries_mode(entries, destination, false, true)
 }
 
 fn extract_tar_entries_mode(
     entries: &[TarEntryData],
     destination: &Path,
     resolve_symlinks: bool,
-) -> Result<(), String> {
+    strict: bool,
+) -> Result<(usize, Vec<String>), String> {
+    let mut extracted = 0usize;
+    let mut notes: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let note = |notes: &mut Vec<String>, message: String| {
+        if notes.len() < 100 {
+            notes.push(message);
+        }
+    };
     for entry in entries {
         let relative = entry.path.trim_start_matches("./");
         if relative.is_empty() {
             continue;
         }
+        if entry.kind != tar::EntryType::Directory && !seen.insert(relative.to_owned()) {
+            note(
+                &mut notes,
+                format!("duplicate member {relative} extracted as found"),
+            );
+        }
+        if entry.mode & 0o7000 != 0 {
+            note(
+                &mut notes,
+                format!(
+                    "member {relative} special mode {:o} stripped",
+                    entry.mode & 0o7000
+                ),
+            );
+        }
         if relative.starts_with('/') {
-            return Err(format!("tar member {} escapes the destination", entry.path));
+            if strict {
+                return Err(format!("tar member {relative} escapes the destination"));
+            }
+            note(
+                &mut notes,
+                format!("member {relative} skipped: absolute path escapes the destination"),
+            );
+            continue;
         }
         if !resolve_symlinks && traverses_symlink(destination, relative) {
-            return Err(format!(
-                "tar member {} traverses symlink member",
-                entry.path
-            ));
+            if strict {
+                return Err(format!("tar member {relative} traverses symlink member"));
+            }
+            note(
+                &mut notes,
+                format!("member {relative} skipped: traverses symlink member"),
+            );
+            continue;
         }
-        let resolved = resolve_member(destination, relative)
-            .map_err(|_| format!("tar member {} traverses symlink member", entry.path))?;
+        let resolved = match resolve_member(destination, relative) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if strict {
+                    return Err(error);
+                }
+                note(&mut notes, format!("member {relative} skipped: {error}"));
+                continue;
+            }
+        };
         if resolved.is_empty() {
             continue;
         }
@@ -1094,6 +1278,7 @@ fn extract_tar_entries_mode(
                         std::fs::Permissions::from_mode(entry.mode & 0o777),
                     );
                 }
+                extracted += 1;
             }
             tar::EntryType::Symlink => {
                 if let Some(parent) = target.parent() {
@@ -1114,17 +1299,42 @@ fn extract_tar_entries_mode(
                     std::os::unix::fs::symlink(link, &target)
                         .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
                 }
+                extracted += 1;
             }
             tar::EntryType::Link => {
                 let Some(link) = &entry.link else {
-                    return Err(format!("tar member {} hardlink has no target", entry.path));
+                    if strict {
+                        return Err(format!("tar member {relative} hardlink has no target"));
+                    }
+                    note(
+                        &mut notes,
+                        format!("member {relative} skipped: hardlink has no target"),
+                    );
+                    continue;
                 };
                 let link_relative = link.trim_start_matches("./");
                 if link_relative.starts_with('/') {
-                    return Err(format!("tar member {} escapes the destination", entry.path));
+                    if strict {
+                        return Err(format!("tar member {relative} escapes the destination"));
+                    }
+                    note(
+                        &mut notes,
+                        format!(
+                            "member {relative} skipped: hardlink target escapes the destination"
+                        ),
+                    );
+                    continue;
                 }
-                let source_resolved = resolve_member(destination, link_relative)
-                    .map_err(|_| format!("tar member {} traverses symlink member", entry.path))?;
+                let source_resolved = match resolve_member(destination, link_relative) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        if strict {
+                            return Err(format!("tar member {relative} traverses symlink member"));
+                        }
+                        note(&mut notes, format!("member {relative} skipped: {error}"));
+                        continue;
+                    }
+                };
                 let source = destination.join(&source_resolved);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)
@@ -1146,6 +1356,7 @@ fn extract_tar_entries_mode(
                         source.display()
                     )
                 })?;
+                extracted += 1;
             }
             kind if kind.is_file() => {
                 if std::fs::symlink_metadata(&target)
@@ -1156,17 +1367,22 @@ fn extract_tar_entries_mode(
                         .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
                 }
                 write_plain(&target, &entry.data, entry.mode & 0o777)?;
+                extracted += 1;
             }
-            _ => {}
+            _ => {
+                note(&mut notes, format!("special member {relative} skipped"));
+            }
         }
     }
-    Ok(())
+    if notes.len() == 100 {
+        notes.push("further extraction divergence notes truncated".to_owned());
+    }
+    Ok((extracted, notes))
 }
 
 /// Extract a staged bootstrap/runtime tarball as found,
-/// recording member shapes. A member that cannot extract
-/// inside the destination is skipped and recorded; the
-/// rest of the archive still extracts.
+/// recording member shapes and every divergence the
+/// extraction makes (skipped, duplicate, stripped).
 fn tar_extract(
     root: &Path,
     label: &str,
@@ -1174,8 +1390,8 @@ fn tar_extract(
     dest: &PosixPath,
     excludes: &[String],
 ) -> Result<StepOutcome, String> {
-    let archive_path = under(root, archive);
-    let dest_path = under(root, dest);
+    let archive_path = under(root, archive)?;
+    let dest_path = under(root, dest)?;
     let bytes = std::fs::read(&archive_path).map_err(|error| {
         format!(
             "cannot read {label} archive {}: {error}",
@@ -1187,11 +1403,9 @@ fn tar_extract(
     std::fs::create_dir_all(&dest_path)
         .map_err(|error| format!("cannot create {}: {error}", dest_path.display()))?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut notes: Vec<String> = Vec::new();
+    let mut kept: Vec<TarEntryData> = Vec::new();
     let mut excluded = 0usize;
-    let mut extracted = 0usize;
-    for entry in &entries {
+    for entry in entries {
         let relative = entry.path.trim_start_matches("./").trim_end_matches('/');
         if excludes.iter().any(|exclude| exclude == relative) {
             excluded += 1;
@@ -1205,30 +1419,16 @@ fn tar_extract(
             _ => "special",
         };
         *counts.entry(kind.to_owned()).or_default() += 1;
-        if kind != "directory" && !seen.insert(relative.to_owned()) {
-            notes.push(format!("duplicate member {relative} extracted as found"));
-        }
-        if entry.mode & 0o7000 != 0 {
-            notes.push(format!(
-                "member {relative} special mode {:o} stripped",
-                entry.mode & 0o7000
-            ));
-        }
-        if kind == "special" {
-            notes.push(format!("special member {relative} skipped"));
-            continue;
-        }
-        match extract_tar_entries_mode(std::slice::from_ref(entry), &dest_path, true) {
-            Ok(()) => extracted += 1,
-            Err(error) => notes.push(format!("member {relative} skipped: {error}")),
-        }
+        kept.push(entry);
     }
+    let members = kept.len() + excluded;
+    let (extracted, notes) = extract_tar_entries_mode(&kept, &dest_path, true, false)?;
     Ok(record_outcome(serde_json::json!({
         "record": "tar-extract",
         "label": label,
         "archive": archive.as_str(),
         "dest": dest.as_str(),
-        "members": entries.len(),
+        "members": members,
         "extracted": extracted,
         "excluded": excluded,
         "kinds": counts,
@@ -1332,18 +1532,29 @@ fn apk_repro_record(
         root.join("usr/share/abuild/default.conf"),
         root.join("etc/abuild.conf"),
     ];
+    let mut notes: Vec<String> = Vec::new();
     if let Some(userdir) = env.get("ABUILD_USERDIR") {
         // Resolved against the root by the executor; a
-        // value still naming the in-root path joins here.
-        let userdir = Path::new(userdir);
-        let userdir = if userdir.starts_with(root) {
-            userdir.to_path_buf()
+        // value still naming the in-root path joins here,
+        // sanitised so it cannot escape the root.
+        let userdir_path = Path::new(userdir);
+        let judged = if userdir_path.starts_with(root) {
+            contained_ancestors(root, &userdir_path.join("abuild.conf"))
+                .map(|()| userdir_path.join("abuild.conf"))
+                .map_err(|error| error.to_string())
         } else {
-            root.join(userdir.strip_prefix("/").unwrap_or(userdir))
+            userdir
+                .strip_prefix('/')
+                .ok_or_else(|| "ABUILD_USERDIR is not an in-root path".to_owned())
+                .and_then(|relative| join_under(root, relative))
+                .and_then(|dir| bare_under(&dir, "abuild.conf"))
         };
-        configs.push(userdir.join("abuild.conf"));
+        match judged {
+            Ok(config) => configs.push(config),
+            Err(error) => notes.push(format!("ABUILD_USERDIR skipped: {error}")),
+        }
     }
-    configs.push(under(root, recipe_dir).join(".abuild"));
+    configs.push(bare_under(&under(root, recipe_dir)?, ".abuild")?);
     let mut assignments: Vec<serde_json::Value> = Vec::new();
     for config in &configs {
         let Ok(text) = std::fs::read_to_string(config) else {
@@ -1381,6 +1592,7 @@ fn apk_repro_record(
         "config_assignments": assignments,
         "pigz": pigz,
         "gzip_symlink_target": gzip_target,
+        "notes": notes,
     })))
 }
 
@@ -1391,7 +1603,7 @@ fn install_helper(
 ) -> Result<StepOutcome, String> {
     let helper =
         helper.ok_or_else(|| "executor knows no engine helper binary to install".to_owned())?;
-    let target = under(root, destination);
+    let target = under(root, destination)?;
     copy_plain(helper, &target, 0o755)?;
     Ok(record_outcome(serde_json::json!({
         "record": "install-helper",
@@ -1437,8 +1649,12 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Extract a newc cpio archive below `destination`.
-fn extract_newc(bytes: &[u8], destination: &Path) -> Result<Vec<String>, String> {
+/// Members that escape, traverse a symlink, or carry a
+/// non-file shape are skipped and recorded, never
+/// silent.
+fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let mut names = Vec::new();
+    let mut notes = Vec::new();
     let mut offset = 0usize;
     while offset + 110 <= bytes.len() {
         let header = &bytes[offset..offset + 110];
@@ -1470,29 +1686,43 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<Vec<String>, String>
             break;
         }
         let relative = name.trim_start_matches("./");
-        if relative.is_empty()
-            || relative.starts_with('/')
-            || relative.split('/').any(|component| component == "..")
-        {
+        if relative.is_empty() {
+            continue;
+        }
+        if relative.starts_with('/') || relative.split('/').any(|component| component == "..") {
+            notes.push(format!(
+                "member {relative} skipped: escapes the destination"
+            ));
             continue;
         }
         if traverses_symlink(destination, relative) {
+            notes.push(format!(
+                "member {relative} skipped: traverses a symlink member"
+            ));
             continue;
         }
-        let target = destination.join(relative);
+        let target = join_under(destination, relative)?;
         match mode & 0o170000 {
             0o040000 => {
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
             }
             0o100000 => {
+                if mode & 0o7000 != 0 {
+                    notes.push(format!(
+                        "member {relative} special mode {:o} stripped",
+                        mode & 0o7000
+                    ));
+                }
                 write_plain(&target, &bytes[data_start..data_end], mode & 0o777)?;
                 names.push(relative.to_owned());
             }
-            _ => {}
+            _ => {
+                notes.push(format!("special member {relative} skipped"));
+            }
         }
     }
-    Ok(names)
+    Ok((names, notes))
 }
 
 struct Manifest {
@@ -1518,12 +1748,12 @@ fn deb_transform(
     build_dir: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let src = under(root, sources_dir);
-    let build = under(root, build_dir);
-    let out = build.join("deb-transform");
-    let staging = build.join("deb-debian");
-    let origtree = build.join("deb-orig");
-    let manifest_text = read_text(&out.join("manifest"))?;
+    let src = under(root, sources_dir)?;
+    let build = under(root, build_dir)?;
+    let out = bare_under(&build, "deb-transform")?;
+    let staging = bare_under(&build, "deb-debian")?;
+    let origtree = bare_under(&build, "deb-orig")?;
+    let manifest_text = read_text(&bare_under(&out, "manifest")?)?;
     let mut manifest = Manifest {
         values: BTreeMap::new(),
     };
@@ -1546,7 +1776,7 @@ fn deb_transform(
     let mut notes: Vec<String> = Vec::new();
 
     for dir in [&staging, &origtree, &build.join("deb-source")] {
-        let _ = std::fs::remove_dir_all(dir);
+        remove_tree_plain(dir);
     }
     std::fs::create_dir_all(staging.join("debian"))
         .and_then(|()| std::fs::create_dir_all(&origtree))
@@ -1557,27 +1787,43 @@ fn deb_transform(
     // converts it. A zstd archive arrives as base64 plain
     // tar converted at declaration.
     let mut zip_tree: Option<PathBuf> = None;
+    let orig_path = bare_under(&out, &orig)?;
+    let artifact_path = bare_under(&out, &artifact)?;
+    let dsc_path = bare_under(&out, &dsc)?;
     let orig_bytes: Vec<u8> = if let Some(converted) = manifest.get("tar-converted") {
-        let plain = base64_decode(&read_text(&out.join(converted))?)?;
+        let plain = base64_decode(&read_text(&join_under(&out, converted)?)?)?;
         gzip_bytes(&plain, 9)?
     } else if tarfile.ends_with(".tar.gz") || tarfile.ends_with(".tgz") {
-        std::fs::read(src.join(&tarfile))
+        std::fs::read(join_under(&src, &tarfile)?)
             .map_err(|error| format!("cannot read {tarfile}: {error}"))?
     } else if tarfile.ends_with(".zip") {
-        let tmp = build.join("deb-zip-tmp");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)
-            .map_err(|error| format!("cannot create {}: {error}", tmp.display()))?;
-        let status = std::process::Command::new("unzip")
-            .args(["-q", "-o", "-d"])
-            .arg(&tmp)
-            .arg("--")
-            .arg(src.join(&tarfile))
-            .status()
-            .map_err(|error| format!("host unzip cannot run: {error}"))?;
-        if !status.success() {
+        let tmp = exclusive_temp_dir(&build, "deb-zip")
+            .map_err(|error| format!("cannot create zip staging: {error}"))?;
+        let archive = join_under(&src, &tarfile)?;
+        let output = run_bounded_tool(
+            "unzip",
+            &[
+                "-q".to_owned(),
+                "-o".to_owned(),
+                "-d".to_owned(),
+                tmp.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                archive.to_string_lossy().into_owned(),
+            ],
+            &[],
+            None,
+            None,
+            None,
+            TOOL_TIMEOUT,
+            None,
+        )
+        .map_err(|error| format!("host unzip: {error}"))?;
+        if !output.status.success() {
+            remove_tree_plain(&tmp);
             return Err(format!(
-                "cannot extract {tarfile}: unzip exited with {status}"
+                "cannot extract {tarfile}: unzip exited with {}: {}",
+                output.status,
+                output.stderr.trim()
             ));
         }
         let mut entries = Vec::new();
@@ -1585,7 +1831,7 @@ fn deb_transform(
         zip_tree = Some(tmp);
         gzip_bytes(&write_tar(&entries, u64::MAX)?, 9)?
     } else {
-        let raw = std::fs::read(src.join(&tarfile))
+        let raw = std::fs::read(join_under(&src, &tarfile)?)
             .map_err(|error| format!("cannot read {tarfile}: {error}"))?;
         let plain = if tarfile.ends_with(".tar.bz2") {
             tool_decompress("bzip2", &raw)?
@@ -1596,7 +1842,7 @@ fn deb_transform(
         };
         gzip_bytes(&plain, 9)?
     };
-    write_plain(&out.join(&orig), &orig_bytes, 0o644)?;
+    write_plain(&orig_path, &orig_bytes, 0o644)?;
 
     // Judge by record, extract as-is: member shapes are
     // named in the record, extraction refuses only what
@@ -1612,21 +1858,33 @@ fn deb_transform(
                 .next()
                 .map(str::to_owned)
         })
-        .filter(|top| !top.is_empty())
+        .filter(|top| !top.is_empty() && *top != "..")
         .collect();
     notes.push(format!(
         "orig archive: {} members, top directories {:?}",
         orig_entries.len(),
         tops
     ));
-    extract_tar_entries(&orig_entries, &origtree)?;
+    let (_, divergence) = extract_tar_entries(&orig_entries, &origtree)?;
+    notes.extend(
+        divergence
+            .into_iter()
+            .map(|note| format!("orig archive divergence: {note}")),
+    );
     let top = tops.iter().next().cloned().unwrap_or_default();
-    let origroot = origtree.join(&top);
+    let origroot = if top.is_empty() {
+        origtree.clone()
+    } else {
+        bare_under(&origtree, &top)?
+    };
 
     let mut debtar_files: BTreeSet<String> = BTreeSet::new();
     let mut provided_files: BTreeSet<String> = BTreeSet::new();
     if quilt && origroot.join("debian").is_dir() {
-        copy_tree(&origroot.join("debian"), &staging.join("debian"))?;
+        notes.extend(copy_tree(
+            &origroot.join("debian"),
+            &staging.join("debian"),
+        )?);
     }
     // Debian archives overlay the debian/ tree in order.
     for row in manifest.rows("debtar") {
@@ -1637,9 +1895,9 @@ fn deb_transform(
             .find(|row| row.first() == Some(name))
             .and_then(|row| row.get(1))
         {
-            Some(converted) => base64_decode(&read_text(&out.join(converted))?)?,
+            Some(converted) => base64_decode(&read_text(&join_under(&out, converted)?)?)?,
             None => {
-                let raw = std::fs::read(src.join(name))
+                let raw = std::fs::read(join_under(&src, name)?)
                     .map_err(|error| format!("cannot read {name}: {error}"))?;
                 if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
                     gunzip_bytes(&raw)?
@@ -1656,11 +1914,14 @@ fn deb_transform(
         };
         let entries = read_tar(&archive_bytes)?;
         notes.push(format!("debian archive {name}: {} members", entries.len()));
-        let tmp = build.join("deb-debtar-tmp");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)
-            .map_err(|error| format!("cannot create {}: {error}", tmp.display()))?;
-        extract_tar_entries(&entries, &tmp)?;
+        let tmp = exclusive_temp_dir(&build, "deb-debtar")
+            .map_err(|error| format!("cannot create debian archive staging: {error}"))?;
+        let (_, divergence) = extract_tar_entries(&entries, &tmp)?;
+        notes.extend(
+            divergence
+                .into_iter()
+                .map(|note| format!("debian archive {name} divergence: {note}")),
+        );
         let (from, prefix) = if tmp.join("debian").is_dir() {
             (tmp.join("debian"), "debian")
         } else {
@@ -1673,13 +1934,19 @@ fn deb_transform(
                 debtar_files.insert(file.path.clone());
             }
         }
-        copy_tree(&from, &staging.join("debian"))?;
-        let _ = std::fs::remove_dir_all(&tmp);
+        notes.extend(copy_tree(&from, &staging.join("debian"))?);
+        remove_tree_plain(&tmp);
     }
     if manifest.get("obscpio").is_some() {
-        let bytes = std::fs::read(src.join("debian.obscpio"))
+        let bytes = std::fs::read(bare_under(&src, "debian.obscpio")?)
             .map_err(|error| format!("cannot read debian.obscpio: {error}"))?;
-        for name in extract_newc(&bytes, &staging)? {
+        let (names, divergence) = extract_newc(&bytes, &staging)?;
+        notes.extend(
+            divergence
+                .into_iter()
+                .map(|note| format!("debian.obscpio divergence: {note}")),
+        );
+        for name in names {
             debtar_files.insert(name);
         }
     }
@@ -1691,10 +1958,11 @@ fn deb_transform(
                 "{name} exists in both a debian archive and the package sources; overlay wins"
             ));
         }
+        let from = join_under(&src, name)?;
         copy_plain(
-            &src.join(name),
-            &staging.join("debian").join(suffix),
-            file_mode(&src.join(name)),
+            &from,
+            &join_under(&staging, &format!("debian/{suffix}"))?,
+            file_mode(&from),
         )?;
         provided_files.insert(format!("debian/{suffix}"));
     }
@@ -1705,11 +1973,8 @@ fn deb_transform(
                 "extra file {name} duplicates an earlier file; it wins"
             ));
         }
-        copy_plain(
-            &src.join(name),
-            &staging.join(name),
-            file_mode(&src.join(name)),
-        )?;
+        let from = join_under(&src, name)?;
+        copy_plain(&from, &join_under(&staging, name)?, file_mode(&from))?;
         provided_files.insert(name.clone());
     }
 
@@ -1736,20 +2001,28 @@ fn deb_transform(
         );
     }
     let (epoch, epoch_fields) = effective_epoch(&changelog_path, env);
-    let epoch = epoch.unwrap_or(0);
+    // No epoch declared or derivable: changelog and
+    // member mtimes stay exactly as found instead of
+    // stamping the zero epoch, and nothing exports.
+    let clamp = epoch.unwrap_or(u64::MAX);
+    if epoch.is_none() {
+        notes.push("no epoch declared or derivable; changelog and mtimes left as found".to_owned());
+    }
     if let Some(tmp) = &zip_tree {
         let mut entries = Vec::new();
         collect_tree(tmp, Path::new("."), &mut entries)?;
         write_plain(
-            &out.join(&orig),
-            &gzip_bytes(&write_tar(&entries, epoch)?, 9)?,
+            &orig_path,
+            &gzip_bytes(&write_tar(&entries, clamp)?, 9)?,
             0o644,
         )?;
-        let _ = std::fs::remove_dir_all(tmp);
+        remove_tree_plain(tmp);
     }
-    let changelog_text = read_text(&changelog_path)?;
-    let rewritten_changelog = rewrite_changelog(&changelog_text, &source, &version, epoch);
-    write_plain(&changelog_path, rewritten_changelog.as_bytes(), 0o644)?;
+    if let Some(epoch) = epoch {
+        let changelog_text = read_text(&changelog_path)?;
+        let rewritten_changelog = rewrite_changelog(&changelog_text, &source, &version, epoch);
+        write_plain(&changelog_path, rewritten_changelog.as_bytes(), 0o644)?;
+    }
     if !staging.join("debian/control").exists() && !origroot.join("debian/control").exists() {
         notes.push("no debian/control from overlay or tarball".to_owned());
     }
@@ -1772,10 +2045,11 @@ fn deb_transform(
             {
                 notes.push(format!("patch {patch} duplicates an earlier file; it wins"));
             }
+            let from = join_under(&src, patch_source)?;
             copy_plain(
-                &src.join(patch_source),
-                &staging.join("debian/patches").join(patch),
-                file_mode(&src.join(patch_source)),
+                &from,
+                &join_under(&staging, &format!("debian/patches/{patch}"))?,
+                file_mode(&from),
             )?;
             provided_files.insert(format!("debian/patches/{patch}"));
         }
@@ -1789,8 +2063,8 @@ fn deb_transform(
         let mut entries = Vec::new();
         collect_tree(&staging, Path::new("."), &mut entries)?;
         write_plain(
-            &out.join(&artifact),
-            &gzip_bytes(&write_tar(&entries, epoch)?, 9)?,
+            &artifact_path,
+            &gzip_bytes(&write_tar(&entries, clamp)?, 9)?,
             0o644,
         )?;
     } else {
@@ -1804,7 +2078,7 @@ fn deb_transform(
         files.sort_by(|a, b| a.path.cmp(&b.path));
         for file in files {
             let relative = file.path.trim_start_matches("./");
-            let old_path = origroot.join(relative);
+            let old_path = join_under(&origroot, relative).unwrap_or_else(|_| origroot.clone());
             let old = std::fs::read(&old_path).ok();
             if old.as_deref() == Some(file.data.as_slice()) {
                 continue;
@@ -1837,15 +2111,11 @@ fn deb_transform(
                 continue;
             };
             let level: usize = level.parse().unwrap_or(1);
-            let text = read_text(&src.join(patch))?;
+            let text = read_text(&join_under(&src, patch)?)?;
             diff.push_str(&rewrite_patch_headers(&text, level, &top));
         }
         if !diff.is_empty() {
-            write_plain(
-                &out.join(&artifact),
-                &gzip_bytes(diff.as_bytes(), 9)?,
-                0o644,
-            )?;
+            write_plain(&artifact_path, &gzip_bytes(diff.as_bytes(), 9)?, 0o644)?;
         }
     }
 
@@ -1853,10 +2123,10 @@ fn deb_transform(
     // the .dsc skeleton and place orig/artifact beside
     // the extracted tree.
     let mut generated = vec![orig.clone()];
-    if out.join(&artifact).exists() {
+    if artifact_path.exists() {
         generated.push(artifact.clone());
     }
-    let mut dsc_text = read_text(&out.join(&dsc))?;
+    let mut dsc_text = read_text(&dsc_path)?;
     for (field, algorithm) in [
         ("Checksums-Sha1", "sha1"),
         ("Checksums-Sha256", "sha256"),
@@ -1864,7 +2134,7 @@ fn deb_transform(
     ] {
         dsc_text.push_str(&format!("{field}:\n"));
         for file in &generated {
-            let bytes = std::fs::read(out.join(file))
+            let bytes = std::fs::read(bare_under(&out, file)?)
                 .map_err(|error| format!("cannot read {file}: {error}"))?;
             dsc_text.push_str(&format!(
                 " {} {} {file}\n",
@@ -1873,10 +2143,10 @@ fn deb_transform(
             ));
         }
     }
-    write_plain(&out.join(&dsc), dsc_text.as_bytes(), 0o644)?;
-    copy_plain(&out.join(&orig), &build.join(&orig), 0o644)?;
-    if out.join(&artifact).exists() {
-        copy_plain(&out.join(&artifact), &build.join(&artifact), 0o644)?;
+    write_plain(&dsc_path, dsc_text.as_bytes(), 0o644)?;
+    copy_plain(&orig_path, &bare_under(&build, &orig)?, 0o644)?;
+    if artifact_path.exists() {
+        copy_plain(&artifact_path, &bare_under(&build, &artifact)?, 0o644)?;
     }
     let mut outcome = record_outcome(serde_json::json!({
         "record": "debtransform",
@@ -1888,17 +2158,34 @@ fn deb_transform(
         "generated": generated,
         "notes": notes,
     }));
-    outcome
-        .exported_env
-        .insert("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string());
+    if let Some(epoch) = epoch {
+        outcome
+            .exported_env
+            .insert("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string());
+    }
     Ok(outcome)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_tree(from: &Path, to: &Path) -> Result<Vec<String>, String> {
+    // A symlinked source or destination root would copy
+    // through the link out of the tree; nested links and
+    // special shapes skip with a note instead of silence.
+    for path in [from, to] {
+        if std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "copy tree root {} is a symlink; refusing to copy through it",
+                path.display()
+            ));
+        }
+    }
     std::fs::create_dir_all(to)
         .map_err(|error| format!("cannot create {}: {error}", to.display()))?;
     let entries = std::fs::read_dir(from)
         .map_err(|error| format!("cannot read {}: {error}", from.display()))?;
+    let mut notes = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot read {}: {error}", from.display()))?;
         let source = entry.path();
@@ -1906,12 +2193,17 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
         let metadata = std::fs::symlink_metadata(&source)
             .map_err(|error| format!("cannot stat {}: {error}", source.display()))?;
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            copy_tree(&source, &destination)?;
+            notes.extend(copy_tree(&source, &destination)?);
         } else if metadata.is_file() && !metadata.file_type().is_symlink() {
             copy_plain(&source, &destination, file_mode(&source))?;
+        } else {
+            notes.push(format!(
+                "copy tree member {} skipped as found",
+                source.display()
+            ));
         }
     }
-    Ok(())
+    Ok(notes)
 }
 
 /// Bring the changelog top entry to `version` with the
@@ -2031,21 +2323,39 @@ fn deb_overlay(
     source_dir: &PosixPath,
     overlays: &[String],
 ) -> Result<StepOutcome, String> {
-    let dir = under(root, source_dir);
+    let dir = under(root, source_dir)?;
     let mut moved = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
     for name in overlays {
         let suffix = name.strip_prefix("debian.").unwrap_or(name);
-        let from = dir.join(name);
-        let to = dir.join("debian").join(suffix);
+        let judged = (|| -> Result<(PathBuf, PathBuf), String> {
+            Ok((
+                bare_under(&dir, name)?,
+                join_under(&dir, &format!("debian/{suffix}"))?,
+            ))
+        })();
+        let (from, to) = match judged {
+            Ok(pair) => pair,
+            Err(error) => {
+                skipped.push(serde_json::json!({"name": name, "detail": error}));
+                continue;
+            }
+        };
         if is_plain_file(&from) {
             copy_plain(&from, &to, file_mode(&from))?;
             let _ = std::fs::remove_file(&from);
             moved.push(name.clone());
+        } else {
+            skipped.push(serde_json::json!({
+                "name": name,
+                "detail": "declared overlay is missing: not a regular file",
+            }));
         }
     }
     Ok(record_outcome(serde_json::json!({
         "record": "deb-overlay",
         "moved": moved,
+        "skipped": skipped,
     })))
 }
 
@@ -2055,13 +2365,32 @@ fn deb_linked_sources(
     artifact_dir: &PosixPath,
     files: &[String],
 ) -> Result<StepOutcome, String> {
-    let src = under(root, sources_dir);
-    let dest = under(root, artifact_dir);
+    let src = under(root, sources_dir)?;
+    let dest = under(root, artifact_dir)?;
     let mut linked = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
     for name in files {
-        let from = src.join(name);
-        let to = dest.join(name);
-        if is_plain_file(&from) && !to.exists() {
+        let judged = (|| -> Result<(PathBuf, PathBuf), String> {
+            Ok((join_under(&src, name)?, join_under(&dest, name)?))
+        })();
+        let (from, to) = match judged {
+            Ok(pair) => pair,
+            Err(error) => {
+                skipped.push(serde_json::json!({"name": name, "detail": error}));
+                continue;
+            }
+        };
+        if !is_plain_file(&from) {
+            skipped.push(serde_json::json!({
+                "name": name,
+                "detail": "declared source file is missing: not a regular file",
+            }));
+        } else if to.exists() || std::fs::symlink_metadata(&to).is_ok() {
+            skipped.push(serde_json::json!({
+                "name": name,
+                "detail": "destination already exists; left as found",
+            }));
+        } else {
             copy_plain(&from, &to, file_mode(&from))?;
             linked.push(name.clone());
         }
@@ -2069,6 +2398,7 @@ fn deb_linked_sources(
     Ok(record_outcome(serde_json::json!({
         "record": "deb-linked-sources",
         "linked": linked,
+        "skipped": skipped,
     })))
 }
 
@@ -2078,16 +2408,17 @@ fn deb_obscpio(
     extracted: &PosixPath,
     remove_archive: bool,
 ) -> Result<StepOutcome, String> {
-    let archive = under(root, archive_dir).join("debian.obscpio");
+    let archive = bare_under(&under(root, archive_dir)?, "debian.obscpio")?;
     let bytes = std::fs::read(&archive)
         .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
-    let names = extract_newc(&bytes, &under(root, extracted))?;
-    if remove_archive {
+    let (names, notes) = extract_newc(&bytes, &under(root, extracted)?)?;
+    if remove_archive && is_plain_file(&archive) {
         let _ = std::fs::remove_file(&archive);
     }
     Ok(record_outcome(serde_json::json!({
         "record": "deb-obscpio-overlay",
         "files": names,
+        "notes": notes,
         "archive_removed": remove_archive,
     })))
 }
@@ -2099,7 +2430,7 @@ fn deb_stamp(
     version: &str,
     stamped: &str,
 ) -> Result<StepOutcome, String> {
-    let changelog = under(root, extracted).join("debian/changelog");
+    let changelog = join_under(&under(root, extracted)?, "debian/changelog")?;
     let text = read_text(&changelog)?;
     let prefix = format!("{source} ({version})");
     let (rewritten, applied) = match text.strip_prefix(&prefix) {
@@ -2123,11 +2454,7 @@ mod tests {
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("buildcrab-step-op-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        exclusive_temp_dir(&std::env::temp_dir(), name).unwrap()
     }
 
     #[test]
@@ -2296,6 +2623,150 @@ mod tests {
         assert!(outcome.output.contains("\"key\":\"TZ\""));
         assert!(outcome.output.contains("\"agrees\":false"));
         assert!(outcome.output.contains("\"pigz\":\"usr/bin/pigz\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn baselibs_missing_declared_pair_records_missing_by_name() {
+        let root = temp_root("baselibs-missing");
+        std::fs::create_dir_all(root.join("src/debian")).unwrap();
+        std::fs::write(
+            root.join("src/debian/changelog"),
+            "hello (1.0-1) unstable; urgency=medium\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n",
+        )
+        .unwrap();
+        let outcome = deb_baselibs(
+            &root,
+            &PosixPath::root(),
+            &PosixPath::new("/src/debian/changelog").unwrap(),
+            &[crate::install::BaselibsPairOp {
+                package: "libhello".to_owned(),
+                arch: "amd64".to_owned(),
+                targetarch: "i386".to_owned(),
+                targettype: "32bit".to_owned(),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("\"status\":\"missing\""),
+            "{}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("libhello_*_amd64.deb"),
+            "{}",
+            outcome.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn origtar_failure_preserves_the_only_copy() {
+        let root = temp_root("origtar-preserve");
+        let source = root.join("src");
+        std::fs::create_dir_all(source.join("build.origtar")).unwrap();
+        std::fs::write(source.join("build.origtar/hello.tar"), b"tar").unwrap();
+        // Output already exists: export fails, the
+        // directory and its tarball stay.
+        std::fs::write(root.join("hello.tar.gz"), b"old").unwrap();
+        let outcome = deb_origtar(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &[crate::install::OrigtarEntryOp {
+                tar: "hello.tar".to_owned(),
+                delta: None,
+                output: "hello.tar.gz".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(outcome.output.contains("failed:"), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("\"build_origtar_removed\":false"),
+            "{}",
+            outcome.output
+        );
+        assert!(source.join("build.origtar/hello.tar").is_file());
+        assert_eq!(std::fs::read(root.join("hello.tar.gz")).unwrap(), b"old");
+        // A declared tarball that is absent records
+        // missing by name and also preserves.
+        let outcome = deb_origtar(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &[crate::install::OrigtarEntryOp {
+                tar: "absent.tar".to_owned(),
+                delta: Some("absent.tar.gz.delta".to_owned()),
+                output: "absent.tar.gz".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            outcome
+                .output
+                .contains("declared tarball absent.tar is missing"),
+            "{}",
+            outcome.output
+        );
+        assert!(source.join("build.origtar/hello.tar").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_extraction_records_divergence() {
+        let root = temp_root("tar-divergence");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let entry = |path: &str, kind: tar::EntryType, mode: u32| TarEntryData {
+            path: path.to_owned(),
+            mode,
+            mtime: 5,
+            kind,
+            link: None,
+            data: b"x".to_vec(),
+        };
+        let entries = vec![
+            entry("plain", tar::EntryType::Regular, 0o644),
+            entry("plain", tar::EntryType::Regular, 0o644),
+            entry("../escape", tar::EntryType::Regular, 0o644),
+            entry("/absolute", tar::EntryType::Regular, 0o644),
+            entry("fifo", tar::EntryType::Fifo, 0o644),
+            entry("suid", tar::EntryType::Regular, 0o4755),
+        ];
+        // Bootstrap shape: skip and record. Deb shape:
+        // the same escape refuses naming the divergence.
+        assert!(
+            extract_tar_entries(&entries, &dest)
+                .unwrap_err()
+                .contains("escapes the destination")
+        );
+        let (extracted, notes) = extract_tar_entries_mode(&entries, &dest, true, false).unwrap();
+        assert_eq!(extracted, 3);
+        let joined = notes.join("\n");
+        assert!(joined.contains("duplicate member plain"), "{joined}");
+        assert!(joined.contains("../escape"), "{joined}");
+        assert!(joined.contains("/absolute"), "{joined}");
+        assert!(joined.contains("special member fifo"), "{joined}");
+        assert!(joined.contains("special mode 4000 stripped"), "{joined}");
+        assert!(!root.join("escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_plain_replaces_symlink_never_writes_through() {
+        let root = temp_root("write-symlink");
+        let outside = root.join("outside");
+        std::fs::write(&outside, b"old").unwrap();
+        let dest = root.join("dest");
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        write_plain(&dest, b"new", 0o644).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"old");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(
+            !std::fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

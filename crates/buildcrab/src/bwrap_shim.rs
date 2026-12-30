@@ -19,13 +19,17 @@
 //! does not recognise from argv before processing the
 //! stream's fd-referencing options, so `--file`,
 //! `--bind-data`, `--ro-bind-data`, and `--ro-bind-fd`
-//! payloads materialise to files in a private directory
-//! and bind by path instead; `--bind-fd` passes through
-//! as found (write-through/directory semantics cannot be
-//! copied) and bwrap decides. An option outside the arity
-//! table passes the remainder through verbatim, recorded
-//! on stderr as a JSON record, rather than refusing:
-//! validation is recorded, the sandbox runs as found.
+//! payloads materialise to files in an exclusive private
+//! directory and bind by path instead; `--bind-fd`
+//! passes through as found (write-through/directory
+//! semantics cannot be copied) and bwrap decides. An
+//! option outside the arity table is recorded on stderr
+//! as a JSON record and its remainder still filters:
+//! every user-namespace option anywhere before `--` is
+//! dropped (with its argument), `--unshare-all` expands,
+//! and a nested `--args` stream is dropped, because an
+//! unknown option's arity must never smuggle a user
+//! namespace past the shim. The rest runs as found.
 //!
 //! Known limits against a supervisor design: when
 //! payloads materialise the shim spawns bwrap and waits,
@@ -107,8 +111,11 @@ mod unix {
         b"--unshare-user",
         b"--unshare-user-try",
         b"--disable-userns",
+        b"--assert-userns-disabled",
     ];
-    const DROP_WITH_ARG: &[&[u8]] = &[b"--uid", b"--gid"];
+    // Every option that only applies inside (or joins) a
+    // user namespace, with its argument.
+    const DROP_WITH_ARG: &[&[u8]] = &[b"--uid", b"--gid", b"--userns", b"--userns2"];
     const UNSHARE_ALL: &[&[u8]] = &[
         b"--unshare-ipc",
         b"--unshare-pid",
@@ -176,12 +183,18 @@ mod unix {
             (b"--info-fd", 1),
             (b"--json-status-fd", 1),
             (b"--lock-file", 1),
-            (b"--userns", 1),
-            (b"--userns2", 1),
             (b"--pidns", 1),
             (b"--exec-label", 1),
             (b"--file-label", 1),
             (b"--argv0", 1),
+            (b"--overlay", 2),
+            (b"--tmp-overlay", 2),
+            (b"--ro-overlay", 2),
+            (b"--overlay-src", 1),
+            (b"--chmod", 2),
+            (b"--add-seccomp-fd", 1),
+            (b"--help", 0),
+            (b"--version", 0),
         ];
         table
             .iter()
@@ -199,25 +212,61 @@ mod unix {
         );
     }
 
-    /// Drop/expand the user-namespace options. An unknown
-    /// option (or a bare argument before `--`) passes the
-    /// remainder through verbatim, recorded.
+    /// Drop/expand the user-namespace options anywhere
+    /// before `--`. An unknown option (or a bare argument
+    /// before `--`) is recorded and scanning continues
+    /// token by token: its unknown arity must not smuggle
+    /// a later `--unshare-user`/`--uid`/`--userns` (or a
+    /// nested `--args` stream carrying them) past the
+    /// shim, so those tokens drop wherever they appear,
+    /// with their argument, and `--unshare-all` expands
+    /// wherever it appears.
     pub(super) fn filtered(args: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let mut kept = Vec::new();
         let mut index = 0;
+        let mut unknown = false;
         while index < args.len() {
             let arg = &args[index];
             if arg == b"--" {
                 kept.extend_from_slice(&args[index..]);
                 break;
             }
+            if DROP.contains(&arg.as_slice()) {
+                index += 1;
+                continue;
+            }
+            if DROP_WITH_ARG.contains(&arg.as_slice()) || arg == b"--args" {
+                if arg == b"--args" {
+                    note("nested --args stream dropped".to_owned());
+                }
+                // Drop the option and its argument; a
+                // following `--` is the command separator,
+                // not an argument.
+                index += 1;
+                if index < args.len() && args[index] != b"--" {
+                    index += 1;
+                }
+                continue;
+            }
+            if arg == b"--unshare-all" {
+                kept.extend(UNSHARE_ALL.iter().map(|name| name.to_vec()));
+                index += 1;
+                continue;
+            }
+            if unknown {
+                kept.push(arg.clone());
+                index += 1;
+                continue;
+            }
             let Some(arity) = arity(arg) else {
                 note(format!(
-                    "unmodelled bwrap option {:?} passed through as found",
+                    "unmodelled bwrap option {:?} passed through as found; remainder still filtered",
                     String::from_utf8_lossy(&arg[..arg.len().min(32)])
                 ));
-                kept.extend_from_slice(&args[index..]);
-                break;
+                unknown = true;
+                kept.push(arg.clone());
+                index += 1;
+                continue;
             };
             if arity > 0 && index + arity >= args.len() {
                 note(format!(
@@ -227,11 +276,7 @@ mod unix {
                 kept.extend_from_slice(&args[index..]);
                 break;
             }
-            if arg == b"--unshare-all" {
-                kept.extend(UNSHARE_ALL.iter().map(|name| name.to_vec()));
-            } else if !DROP.contains(&arg.as_slice()) && !DROP_WITH_ARG.contains(&arg.as_slice()) {
-                kept.extend_from_slice(&args[index..index + 1 + arity]);
-            }
+            kept.extend_from_slice(&args[index..index + 1 + arity]);
             index += 1 + arity;
         }
         kept
@@ -249,7 +294,9 @@ mod unix {
             }
             match arity(arg) {
                 Some(arity) => index += 1 + arity,
-                None => break,
+                // Unknown arity: keep scanning token by
+                // token instead of stopping blind.
+                None => index += 1,
             }
         }
         false
@@ -419,16 +466,24 @@ mod unix {
                         )?);
                     }
                     if private_dir.is_none() {
-                        let dir = std::env::temp_dir()
-                            .join(format!("bwrap-private-{}", std::process::id()));
-                        std::fs::create_dir_all(&dir)
-                            .map_err(|error| format!("cannot materialise arguments: {error}"))?;
-                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                            .map_err(|error| format!("cannot materialise arguments: {error}"))?;
+                        // Exclusive private directory: a
+                        // planted symlink at a guessed name
+                        // is never followed or reused.
+                        let dir = buildcrab_core::exclusive_temp_dir(
+                            &std::env::temp_dir(),
+                            "bwrap-private",
+                        )
+                        .map_err(|error| format!("cannot materialise arguments: {error}"))?;
                         private_dir = Some(dir);
                     }
                     let dir = private_dir.clone().expect("created above");
-                    let path = dir.join(format!("bwrap-data-{}", created.len()));
+                    // Exclusive private payload file at
+                    // mode 0600, widened only where the
+                    // bind shape below declares it.
+                    let (path, mut target) =
+                        buildcrab_core::exclusive_temp_file(&dir, "bwrap-data")
+                            .map_err(|error| format!("cannot materialise arguments: {error}"))?;
+                    created.push(path.clone());
                     {
                         let mut source = std::fs::File::open(format!("/proc/self/fd/{fd}"))
                             .map_err(|error| {
@@ -437,9 +492,6 @@ mod unix {
                                     String::from_utf8_lossy(arg)
                                 )
                             })?;
-                        let mut target = std::fs::File::create(&path)
-                            .map_err(|error| format!("cannot materialise arguments: {error}"))?;
-                        created.push(path.clone());
                         std::io::copy(&mut source, &mut target).map_err(|error| {
                             format!(
                                 "{} descriptor cannot be read: {error}",
@@ -447,6 +499,7 @@ mod unix {
                             )
                         })?;
                     }
+                    drop(target);
                     let bind: &[u8] = if arg.starts_with(b"--ro-") || arg == b"--file" {
                         b"--ro-bind"
                     } else {
@@ -480,8 +533,13 @@ mod unix {
                 }
                 previous_option = Some(arg.clone());
                 let Some(arity) = arity(arg) else {
-                    materialised.extend_from_slice(&stream[index..]);
-                    break;
+                    // Unknown arity: copy one token and
+                    // keep scanning, so a later fd payload
+                    // option still materialises instead of
+                    // reaching bwrap with a closed fd.
+                    materialised.push(arg.clone());
+                    index += 1;
+                    continue;
                 };
                 let end = (index + 1 + arity).min(stream.len());
                 materialised.extend_from_slice(&stream[index..end]);
@@ -501,10 +559,12 @@ mod unix {
                 return Err(error);
             }
         };
-        // Rewrite the args stream on a fresh descriptor.
-        let args_path = std::env::temp_dir().join(format!("bwrap-args-{}", std::process::id()));
-        let mut args_file = std::fs::File::create(&args_path)
-            .map_err(|error| format!("cannot materialise arguments: {error}"))?;
+        // Rewrite the args stream on a fresh exclusive
+        // private descriptor; the name unlinks before
+        // exec so no other process can open it by path.
+        let (args_path, mut args_file) =
+            buildcrab_core::exclusive_temp_file(&std::env::temp_dir(), "bwrap-args")
+                .map_err(|error| format!("cannot materialise arguments: {error}"))?;
         if !stream.is_empty() {
             let mut bytes = Vec::new();
             for arg in &stream {
@@ -591,6 +651,50 @@ mod unix {
                     "--unshare-pid"
                 ])),
                 args(&["--frobnicate", "x", "--unshare-pid"])
+            );
+        }
+
+        #[test]
+        fn filter_drops_userns_anywhere_after_unknown() {
+            assert_eq!(
+                filtered(&args(&[
+                    "--frobnicate",
+                    "x",
+                    "--unshare-user",
+                    "--uid",
+                    "1000",
+                    "--userns",
+                    "3",
+                    "--userns2",
+                    "4",
+                    "--disable-userns",
+                    "--args",
+                    "5",
+                    "--unshare-all",
+                    "--",
+                    "cmd",
+                    "--unshare-user",
+                ])),
+                args(&[
+                    "--frobnicate",
+                    "x",
+                    "--unshare-ipc",
+                    "--unshare-pid",
+                    "--unshare-net",
+                    "--unshare-uts",
+                    "--unshare-cgroup-try",
+                    "--",
+                    "cmd",
+                    "--unshare-user",
+                ])
+            );
+        }
+
+        #[test]
+        fn filter_drops_userns_fd_options_in_known_shape() {
+            assert_eq!(
+                filtered(&args(&["--userns", "3", "--unshare-pid", "--", "cmd"])),
+                args(&["--unshare-pid", "--", "cmd"])
             );
         }
     }

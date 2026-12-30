@@ -4790,8 +4790,9 @@ mod tests {
             "{out:?}"
         );
         assert!(sidecars.iter().all(|sidecar| !sidecar.exists()));
-        // Tool failure fails the step and removes a stale
-        // sidecar instead of shipping it.
+        // Tool failure fails the step and preserves a
+        // pre-existing sidecar exactly as found instead
+        // of deleting the only copy.
         std::fs::write(&sidecars[0], "stale").unwrap();
         let out = run("fail");
         assert!(out.is_err(), "tool failure must fail");
@@ -4801,7 +4802,7 @@ mod tests {
                 .contains("generate_sbom failed for cyclonedx"),
             "{out:?}"
         );
-        assert!(!sidecars[0].exists());
+        assert_eq!(std::fs::read_to_string(&sidecars[0]).unwrap(), "stale");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

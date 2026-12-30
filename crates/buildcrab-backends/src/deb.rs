@@ -78,8 +78,10 @@
 //! does, and a control-form `build.origtar` directory is
 //! exported beside the source root before the build: each
 //! tarball gzips to the artifact directory, or recreates
-//! through its pristine-tar delta when one is present, and
-//! the directory leaves the tree. A `baselibs-deb.conf`
+//! through its pristine-tar delta when one is present
+//! (refusing naming the tool when the host cannot apply
+//! it), and the directory leaves the tree only after
+//! every declared export stands. A `baselibs-deb.conf`
 //! beside either form forces baselibs in stock: where no
 //! named output has a target it is the no-op stock makes of
 //! it, and a named `32bit`/`64bit` target generates the
@@ -4304,10 +4306,12 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
 
 /// The `build.origtar` export step for the control form:
 /// the typed `DebOrigtar` op exports each tarball beside
-/// the source root before the build, through its
-/// pristine-tar delta where the host tool applies it and
-/// gzipped as found otherwise, recording which; the
-/// directory then leaves the tree.
+/// the source root before the build, gzipped or
+/// recreated through its pristine-tar delta; a delta the
+/// host tool cannot apply refuses naming the tool
+/// instead of exporting a gzipped substitute, and the
+/// directory leaves the tree only after every declared
+/// export stands, staying as the only copy on failure.
 fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, BackendError> {
     Ok(Step::op(
         "deb-origtar",
@@ -8024,8 +8028,9 @@ mod tests {
         // The overlay op replaces regular base files and
         // creates missing ones. A destination symlink is
         // replaced itself, never followed; an ancestor
-        // symlink member is skipped and recorded by absence
-        // from the file list; a directory where a file lands
+        // symlink member is skipped and recorded in the
+        // divergence notes, absent from the file list; a
+        // directory where a file lands
         // fails the op. The outside tree is untouched.
         let bytes = obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
@@ -8100,7 +8105,14 @@ mod tests {
         assert_eq!(output.exit_code, Some(0), "{}", output.output);
         assert!(!root.join("elsewhere/series").exists());
         assert!(
-            !output.output.contains("debian/patches/series"),
+            output
+                .output
+                .contains("member debian/patches/series skipped"),
+            "{}",
+            output.output
+        );
+        assert!(
+            !output.output.contains("\"debian/patches/series\""),
             "{}",
             output.output
         );

@@ -335,8 +335,12 @@ pub enum StepOp {
         pairs: Vec<BaselibsPairOp>,
     },
     /// Export `build.origtar` tarballs beside a source
-    /// directory, through pristine-tar deltas where the
-    /// host tool is present, gzipped otherwise.
+    /// directory: gzipped, or recreated through a
+    /// pristine-tar delta, which refuses naming the tool
+    /// when the host cannot apply it instead of exporting
+    /// a gzipped substitute. The directory leaves the
+    /// tree only after every declared export stands; on
+    /// failure it stays as the only copy, recorded.
     DebOrigtar {
         source_dir: PosixPath,
         entries: Vec<OrigtarEntryOp>,

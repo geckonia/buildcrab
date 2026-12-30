@@ -56,7 +56,8 @@ Both patches touch only `src/backend/bs_worker`.
   whose outcome disagrees with the exit code is stated; the
   stock exit judgement stands until the typed contract
   replaces it.
-- A record is collected only as a regular non-symlink file
+- A record is collected only as a regular non-symlink,
+  non-hardlink file
   canonically contained in the build root (the
   `OTHER/rpmcrab.json` fallback: in the result directory),
   within its size bound (verdict 16 MiB, rpmcrab 256 MiB),
@@ -67,8 +68,13 @@ Both patches touch only `src/backend/bs_worker`.
   errors/warnings/filtered/packages/specfiles/exit_code
   summary or the absent/broken status document (null
   summary, `status`, numeric `exit_code`). A symlinked
-  `OTHER` or collection target refuses the copy. Refusals
-  are stated in the log, never silent.
+  `OTHER` refuses the copy; a symlinked or hardlinked
+  collection target is unlinked first, never written
+  through. The manifest `.new` name is unlinked before
+  writing for the same reason, and follow-up
+  carry-forward copies only plain regular files into a
+  non-symlink `OTHER`, unlinking the target name first.
+  Refusals are stated in the log, never silent.
 - A missing `rpmcrab.json` is stated and the `rpmlint.log`
   fallback stands. The summary line prints
   errors/warnings/filtered — the real summary fields; the

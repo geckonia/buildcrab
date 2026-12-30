@@ -108,25 +108,179 @@ struct ShellCounts {
     harness: BTreeMap<String, usize>,
 }
 
-fn production_head(text: &str) -> &str {
-    // The test module sits behind a cfg(test) attribute at
-    // column zero; only the production head before it counts.
-    // A cfg(test) helper item earlier in the file does not
-    // truncate the production code after it.
+/// The production text of a source file: every
+/// `#[cfg(test)] mod ... { ... }` span removed, the
+/// production code before and after it kept. A test
+/// module mid-file does not hide the production code
+/// after it from the gate, and a cfg(test) helper item
+/// does not truncate anything. A test module whose
+/// braces do not balance keeps its text (fail closed:
+/// shell in it counts rather than vanishing).
+fn production_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut offset = 0;
-    let mut previous_cfg_test = None;
-    for line in text.split_inclusive('\n') {
+    let mut cfg_test_at: Option<usize> = None;
+    let mut cfg_test_out_len = 0usize;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
         if trimmed.starts_with("#[cfg(") && trimmed.contains("test") {
-            previous_cfg_test = Some(offset);
-        } else if previous_cfg_test.is_some() && trimmed.starts_with("mod ") {
-            return &text[..previous_cfg_test.unwrap()];
-        } else if !trimmed.starts_with("#[") {
-            previous_cfg_test = None;
+            if cfg_test_at.is_none() {
+                cfg_test_out_len = out.len();
+            }
+            cfg_test_at = Some(offset);
+            out.push_str(line);
+        } else if cfg_test_at.is_some()
+            && (trimmed.starts_with("mod ") || trimmed.starts_with("pub mod "))
+        {
+            // The module declaration: a `mod name;` file
+            // module is one line; a `mod name {` body
+            // runs to its balancing brace.
+            let rest = &text[offset..];
+            match test_module_span(rest) {
+                Some(span) => {
+                    // Drop the attribute lines already
+                    // emitted for this module, then the
+                    // module itself.
+                    out.truncate(cfg_test_out_len.min(out.len()));
+                    out.push('\n');
+                    let mut consumed = 0usize;
+                    let mut last_line = line;
+                    while consumed < span {
+                        consumed += last_line.len();
+                        if consumed >= span {
+                            break;
+                        }
+                        match lines.next() {
+                            Some(next) => last_line = next,
+                            None => break,
+                        }
+                    }
+                    // Production text after the closing
+                    // brace on the same line stays.
+                    let remainder = span - (consumed - last_line.len());
+                    if remainder < last_line.len() {
+                        out.push_str(&last_line[remainder..]);
+                    }
+                    offset += consumed;
+                    cfg_test_at = None;
+                    continue;
+                }
+                None => {
+                    out.push_str(line);
+                    cfg_test_at = None;
+                }
+            }
+        } else {
+            out.push_str(line);
+            if !trimmed.starts_with("#[") {
+                cfg_test_at = None;
+            }
         }
         offset += line.len();
     }
-    text
+    out
+}
+
+/// Byte span of a `mod name { ... }` or `mod name;`
+/// declaration at the head of `text`, braces balanced
+/// past string, raw-string, char, and comment content.
+/// `None` when the braces never balance.
+fn test_module_span(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    // The declaration head, to its `{` or `;`.
+    while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b';' {
+        return Some(i + 1);
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'\'' => {
+                // A char literal `'x'` / `'\\''`, never a
+                // lifetime `'a`: only skip when the
+                // closing quote follows the char shape.
+                if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
+                    i += 4;
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut comment_depth = 1usize;
+                while i < bytes.len() && comment_depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'r' if bytes.get(i + 1) == Some(&b'"')
+                || (bytes.get(i + 1) == Some(&b'#')
+                    && bytes[i + 1..].iter().take_while(|b| **b == b'#').count() > 0
+                    && bytes.get(
+                        i + 1 + bytes[i + 1..].iter().take_while(|b| **b == b'#').count(),
+                    ) == Some(&b'"')) =>
+            {
+                // A raw string r"..." / r#"..."#: skip to
+                // its closing quote and hashes.
+                let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
+                i += 2 + hashes;
+                while i < bytes.len() {
+                    if bytes[i] == b'"'
+                        && bytes[i + 1..].iter().take(hashes).all(|b| *b == b'#')
+                        && bytes[i + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// A shell program spelling: a bare shell name, or a path
@@ -266,7 +420,8 @@ fn count_shell_literals(head: &str) -> usize {
 }
 
 fn count_production(text: &str) -> BTreeMap<&'static str, usize> {
-    let head = production_head(text);
+    let head = production_text(text);
+    let head = head.as_str();
     let mut counts = BTreeMap::new();
     let script_consts = count_script_identifiers(head);
     if script_consts > 0 {
@@ -1728,6 +1883,17 @@ mod tests {
         assert_eq!(counts.get("script-const"), Some(&1));
         assert_eq!(counts.get("shell-literal"), Some(&1));
         assert_eq!(counts.get("shell-invocation"), Some(&1));
+        // Production code after the test module counts
+        // too: the module span is removed, not the rest
+        // of the file. Braces inside strings and
+        // comments in the module do not end it early.
+        let text = format!(
+            "#[cfg(test)]\nmod tests {{ const A{SCRIPT_SUFFIX}: &str = \"}}\"; /* }} */ }}\n{script}\n{shell}\n"
+        );
+        let counts = count_production(&text);
+        assert_eq!(counts.get("script-const"), Some(&1), "{counts:?}");
+        assert_eq!(counts.get("shell-literal"), Some(&1), "{counts:?}");
+        assert_eq!(counts.get("shell-invocation"), Some(&1), "{counts:?}");
     }
 
     #[test]

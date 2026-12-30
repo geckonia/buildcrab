@@ -6611,6 +6611,27 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         Ok(typed) => typed,
         Err(message) => {
             eprintln!("{}", sanitize_log_field(&message));
+            // A manifest refusal still writes the refusal
+            // verdict to the worker-named verdict path:
+            // the manifest is what is broken, so its
+            // verdict_file cannot be trusted, but the
+            // environment path the worker exported can --
+            // unless it names the manifest itself or the
+            // rpmcrab path, which would overwrite a record
+            // the refusal is about.
+            let named = |name: &str| env.get(name).map(|value| absolutize(env, Path::new(value)));
+            if let Some(verdict) = named("BUILDCRAB_VERDICT")
+                && named("BUILDCRAB_MANIFEST").as_deref() != Some(verdict.as_path())
+                && named("BUILDCRAB_RPMCRAB_JSON").as_deref() != Some(verdict.as_path())
+            {
+                write_typed_refusal(
+                    &TypedRecords {
+                        verdict: Some(verdict),
+                        rpmcrab: None,
+                    },
+                    &message,
+                );
+            }
             return 1;
         }
     };
@@ -9242,6 +9263,19 @@ mod tests {
             assert!(copy_typed_rpmcrab(&records, &root).is_err());
             assert!(!dir.path().join("elsewhere").exists());
         }
+        // A broken manifest refuses before the root is
+        // touched, and the refusal verdict still lands
+        // at the worker-named verdict path; the broken
+        // manifest itself is never overwritten.
+        fs::write(&manifest, "not json\n").unwrap();
+        let verdict_path = dir.path().join(".build.verdict.json");
+        fs::remove_file(&verdict_path).unwrap();
+        let code = run_with_env(&args, &registry().unwrap(), &test_env);
+        assert_eq!(code, 1);
+        let verdict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        assert_eq!(verdict["outcome"], "failure", "{verdict}");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "not json\n");
     }
 
     fn env(cwd: &Path) -> Env {

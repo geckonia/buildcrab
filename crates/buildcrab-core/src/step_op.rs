@@ -1078,8 +1078,110 @@ fn export_origtar(
         }
         let top = tops.iter().next().expect("one top");
         let top_dir = bare_under(&tmp, top)?;
-        let mut top_entries = Vec::new();
-        collect_tree(&top_dir, Path::new(top), &mut top_entries)?;
+        // Faithful recreation is judged, not assumed:
+        // the extracted tree's member set (paths, kinds,
+        // symlink targets, mtimes) must match the
+        // tarball's, or the delta form refuses naming
+        // the divergence instead of gentar applying a
+        // delta to a different tree. A hardlink group
+        // compares as files: which name the filesystem
+        // walk meets first is arbitrary, the shared
+        // inode is the shape.
+        let mut recreated = Vec::new();
+        collect_tree(&top_dir, Path::new(top), &mut recreated)?;
+        // The top directory's own member, when the
+        // tarball carries one, is part of the set;
+        // collect_tree walks its children.
+        if let Some(member) = members.iter().find(|member| {
+            member.kind == tar::EntryType::Directory
+                && member.path.trim_start_matches("./").trim_end_matches('/') == *top
+        }) {
+            recreated.push(TarEntryData {
+                path: format!("{top}/"),
+                mode: member.mode,
+                mtime: std::fs::metadata(&top_dir)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(member.mtime),
+                kind: tar::EntryType::Directory,
+                link: None,
+                data: Vec::new(),
+            });
+        }
+        let normalized = |entries: &[TarEntryData]| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let class = match entry.kind {
+                        tar::EntryType::Directory => "directory",
+                        tar::EntryType::Symlink => "symlink",
+                        tar::EntryType::Link => "file",
+                        kind if kind.is_file() => "file",
+                        _ => "special",
+                    };
+                    (
+                        entry
+                            .path
+                            .trim_start_matches("./")
+                            .trim_end_matches('/')
+                            .to_owned(),
+                        class,
+                        if entry.kind == tar::EntryType::Symlink {
+                            entry.link.clone()
+                        } else {
+                            None
+                        },
+                        entry.mtime,
+                    )
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let member_set = normalized(&members);
+        // An implicit parent directory the tarball
+        // carries no member for is a filesystem
+        // necessity of the unpack, not a divergence:
+        // the recreated tar below carries the member
+        // set exactly, without it.
+        let recreated_set: BTreeSet<_> = normalized(&recreated)
+            .into_iter()
+            .filter(|(path, class, ..)| {
+                *class != "directory"
+                    || member_set.iter().any(|(member, ..)| member == path)
+                    || !member_set
+                        .iter()
+                        .any(|(member, ..)| member.starts_with(&format!("{path}/")))
+            })
+            .collect();
+        if member_set != recreated_set {
+            let missing: Vec<&String> = member_set
+                .difference(&recreated_set)
+                .map(|(path, ..)| path)
+                .collect();
+            let extra: Vec<&String> = recreated_set
+                .difference(&member_set)
+                .map(|(path, ..)| path)
+                .collect();
+            return Err(format!(
+                "recreated tree diverges from the tarball members (missing {missing:?}, extra {extra:?}); refusing the delta form"
+            ));
+        }
+        // The recreated tar carries the tarball's own
+        // member set exactly -- mtimes, hardlink
+        // members naming their target, modes -- now
+        // that the extracted tree is judged to match it.
+        let top_entries: Vec<TarEntryData> = members
+            .iter()
+            .map(|member| TarEntryData {
+                path: member.path.clone(),
+                mode: member.mode,
+                mtime: member.mtime,
+                kind: member.kind,
+                link: member.link.clone(),
+                data: member.data.clone(),
+            })
+            .collect();
         write_plain(
             &tmp.join("recreated.tar"),
             &write_tar(&top_entries, u64::MAX)?,
@@ -1192,6 +1294,36 @@ fn resolve_member(destination: &Path, relative: &str) -> Result<String, String> 
     Err(format!("tar member {relative} symlink loop"))
 }
 
+/// Stamp one extracted member's mtime without
+/// following a symlink member to its target.
+fn set_member_mtime(path: &Path, mtime: u64) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let times = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: mtime as i64,
+                tv_nsec: 0,
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: mtime as i64,
+                tv_nsec: 0,
+            },
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &times,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mtime);
+    }
+    Ok(())
+}
+
 /// Extract tar entries below `destination` for the deb
 /// ops, where member shape is judged fail-closed: a
 /// member that would write outside the destination or
@@ -1217,6 +1349,13 @@ fn extract_tar_entries_mode(
     let mut extracted = 0usize;
     let mut notes: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Member mtimes (and directory modes) stamp after
+    // every member lands: writing children into a
+    // directory moves its mtime, and a hardlink shares
+    // its target's inode, so an in-order stamp would
+    // be overwritten by later members.
+    let mut stamps: Vec<(PathBuf, u64, bool, u32)> = Vec::new();
+    let mut inode_mtimes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let note = |notes: &mut Vec<String>, message: String| {
         if notes.len() < 100 {
             notes.push(message);
@@ -1286,14 +1425,7 @@ fn extract_tar_entries_mode(
                 }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(
-                        &target,
-                        std::fs::Permissions::from_mode(entry.mode & 0o777),
-                    );
-                }
+                stamps.push((target, entry.mtime, true, entry.mode & 0o777));
                 extracted += 1;
             }
             tar::EntryType::Symlink => {
@@ -1315,6 +1447,7 @@ fn extract_tar_entries_mode(
                     std::os::unix::fs::symlink(link, &target)
                         .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
                 }
+                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
                 extracted += 1;
             }
             tar::EntryType::Link => {
@@ -1372,6 +1505,23 @@ fn extract_tar_entries_mode(
                         source.display()
                     )
                 })?;
+                // One inode carries one mtime: a hardlink
+                // member stamped differently from its
+                // target member cannot recreate faithfully
+                // and records the divergence.
+                if let Some(target_mtime) = inode_mtimes.get(&source)
+                    && *target_mtime != entry.mtime
+                {
+                    note(
+                        &mut notes,
+                        format!(
+                            "hardlink member {relative} mtime {} diverges from its target mtime {target_mtime}",
+                            entry.mtime
+                        ),
+                    );
+                }
+                inode_mtimes.insert(target.clone(), entry.mtime);
+                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
                 extracted += 1;
             }
             kind if kind.is_file() => {
@@ -1383,11 +1533,58 @@ fn extract_tar_entries_mode(
                         .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
                 }
                 write_plain(&target, &entry.data, entry.mode & 0o777)?;
+                inode_mtimes.insert(target.clone(), entry.mtime);
+                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
                 extracted += 1;
             }
             _ => {
                 note(&mut notes, format!("special member {relative} skipped"));
             }
+        }
+    }
+    // Stamp member mtimes faithfully: files and
+    // symlinks in member order, then directories
+    // deepest first with their modes, so no later
+    // write moves a stamped directory.
+    let mut dir_stamps: Vec<&(PathBuf, u64, bool, u32)> =
+        stamps.iter().filter(|stamp| stamp.2).collect();
+    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.0.components().count()));
+    for (path, mtime, is_dir, mode) in stamps.iter().filter(|stamp| !stamp.2).chain(dir_stamps) {
+        if *is_dir {
+            #[cfg(not(unix))]
+            {
+                let _ = mode;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Err(error) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+                {
+                    if strict {
+                        return Err(format!(
+                            "cannot stamp directory mode {}: {error}",
+                            path.display()
+                        ));
+                    }
+                    note(
+                        &mut notes,
+                        format!("directory {} mode not stamped: {error}", path.display()),
+                    );
+                }
+            }
+        }
+        if let Err(error) = set_member_mtime(path, *mtime) {
+            if strict {
+                return Err(format!(
+                    "cannot stamp member mtime {}: {error}",
+                    path.display()
+                ));
+            }
+            note(
+                &mut notes,
+                format!("member {} mtime not stamped: {error}", path.display()),
+            );
         }
     }
     if notes.len() == 100 {
@@ -1473,8 +1670,22 @@ fn decompress_archive(
     }
 }
 
-/// Collect a tree as tar entries under `prefix`.
+/// Collect a tree as tar entries under `prefix`. A
+/// hardlinked file collects once as a regular member
+/// and again as a link member naming the first, so a
+/// recreated tar carries the link shape, not two
+/// copies of the data.
 fn collect_tree(dir: &Path, prefix: &Path, entries: &mut Vec<TarEntryData>) -> Result<(), String> {
+    let mut seen_inodes: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    collect_tree_inner(dir, prefix, entries, &mut seen_inodes)
+}
+
+fn collect_tree_inner(
+    dir: &Path,
+    prefix: &Path,
+    entries: &mut Vec<TarEntryData>,
+    seen_inodes: &mut BTreeMap<(u64, u64), String>,
+) -> Result<(), String> {
     let mut children: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -1516,17 +1727,40 @@ fn collect_tree(dir: &Path, prefix: &Path, entries: &mut Vec<TarEntryData>) -> R
                 link: None,
                 data: Vec::new(),
             });
-            collect_tree(&child, &relative, entries)?;
+            collect_tree_inner(&child, &relative, entries, seen_inodes)?;
         } else if metadata.is_file() {
-            entries.push(TarEntryData {
-                path: relative_text,
-                mode: file_mode(&child),
-                mtime,
-                kind: tar::EntryType::Regular,
-                link: None,
-                data: std::fs::read(&child)
-                    .map_err(|error| format!("cannot read {}: {error}", child.display()))?,
-            });
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+            };
+            #[cfg(not(unix))]
+            let inode: Option<(u64, u64)> = None;
+            if let Some(inode) = inode
+                && let Some(first) = seen_inodes.get(&inode)
+            {
+                entries.push(TarEntryData {
+                    path: relative_text,
+                    mode: file_mode(&child),
+                    mtime,
+                    kind: tar::EntryType::Link,
+                    link: Some(first.clone()),
+                    data: Vec::new(),
+                });
+            } else {
+                if let Some(inode) = inode {
+                    seen_inodes.insert(inode, relative_text.clone());
+                }
+                entries.push(TarEntryData {
+                    path: relative_text,
+                    mode: file_mode(&child),
+                    mtime,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: std::fs::read(&child)
+                        .map_err(|error| format!("cannot read {}: {error}", child.display()))?,
+                });
+            }
         }
     }
     Ok(())
@@ -1951,7 +2185,7 @@ fn deb_transform(
         let mut files = Vec::new();
         collect_tree(&from, Path::new(prefix), &mut files)?;
         for file in &files {
-            if file.kind.is_file() {
+            if file.kind.is_file() || file.kind == tar::EntryType::Link {
                 debtar_files.insert(file.path.clone());
             }
         }
@@ -2432,15 +2666,27 @@ fn deb_obscpio(
     let archive = bare_under(&under(root, archive_dir)?, "debian.obscpio")?;
     let bytes = std::fs::read(&archive)
         .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
-    let (names, notes) = extract_newc(&bytes, &under(root, extracted)?)?;
-    if remove_archive && is_plain_file(&archive) {
-        let _ = std::fs::remove_file(&archive);
+    let (names, mut notes) = extract_newc(&bytes, &under(root, extracted)?)?;
+    // The record states what actually happened to the
+    // archive, not what was declared: a removal that
+    // did not happen (not a plain file, remove failed)
+    // records false and names why.
+    let mut archive_removed = false;
+    if remove_archive {
+        if is_plain_file(&archive) {
+            match std::fs::remove_file(&archive) {
+                Ok(()) => archive_removed = std::fs::symlink_metadata(&archive).is_err(),
+                Err(error) => notes.push(format!("debian.obscpio archive not removed: {error}")),
+            }
+        } else {
+            notes.push("debian.obscpio archive not removed: not a plain file".to_owned());
+        }
     }
     Ok(record_outcome(serde_json::json!({
         "record": "deb-obscpio-overlay",
         "files": names,
         "notes": notes,
-        "archive_removed": remove_archive,
+        "archive_removed": archive_removed,
     })))
 }
 
@@ -2770,6 +3016,167 @@ mod tests {
         assert!(joined.contains("special member fifo"), "{joined}");
         assert!(joined.contains("special mode 4000 stripped"), "{joined}");
         assert!(!root.join("escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_recreation_preserves_mtimes_and_hardlinks() {
+        let root = temp_root("tar-faithful");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let entry = |path: &str,
+                     kind: tar::EntryType,
+                     mode: u32,
+                     mtime: u64,
+                     link: Option<&str>,
+                     data: &[u8]| TarEntryData {
+            path: path.to_owned(),
+            mode,
+            mtime,
+            kind,
+            link: link.map(str::to_owned),
+            data: data.to_vec(),
+        };
+        let entries = vec![
+            entry("top/", tar::EntryType::Directory, 0o755, 100, None, b""),
+            entry(
+                "top/file",
+                tar::EntryType::Regular,
+                0o644,
+                200,
+                None,
+                b"data",
+            ),
+            entry(
+                "top/alias",
+                tar::EntryType::Link,
+                0o644,
+                200,
+                Some("top/file"),
+                b"",
+            ),
+            entry(
+                "top/link",
+                tar::EntryType::Symlink,
+                0o777,
+                300,
+                Some("file"),
+                b"",
+            ),
+        ];
+        let (extracted, notes) = extract_tar_entries(&entries, &dest).unwrap();
+        assert_eq!(extracted, 4);
+        assert!(notes.is_empty(), "{notes:?}");
+        // The recreated set carries the member mtimes
+        // and the hardlink as a link member naming the
+        // first file, not a second copy.
+        let mut recreated = Vec::new();
+        collect_tree(&dest.join("top"), Path::new("top"), &mut recreated).unwrap();
+        let by_path: BTreeMap<&str, &TarEntryData> = recreated
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        assert_eq!(by_path["top/file"].mtime, 200);
+        assert_eq!(by_path["top/alias"].mtime, 200);
+        // One name collects as the regular member, the
+        // other as a link naming it; which is first is
+        // the walk's order, the shared inode is not.
+        let links: Vec<(&str, &str)> = recreated
+            .iter()
+            .filter(|entry| entry.kind == tar::EntryType::Link)
+            .map(|entry| (entry.path.as_str(), entry.link.as_deref().unwrap()))
+            .collect();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert!(
+            links[0] == ("top/alias", "top/file") || links[0] == ("top/file", "top/alias"),
+            "{links:?}"
+        );
+        assert_eq!(by_path["top/link"].kind, tar::EntryType::Symlink);
+        assert_eq!(by_path["top/link"].mtime, 300);
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(dest.join("top")).unwrap().mtime(),
+            100,
+            "directory mtime stamped after its children landed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obscpio_archive_removed_records_what_happened() {
+        let root = temp_root("obscpio-removed");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        // One regular member plus the trailer, newc shape.
+        let member = |name: &str, mode: u32, data: &[u8]| {
+            let mut bytes = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1,
+                mode,
+                0,
+                0,
+                1,
+                0,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0
+            )
+            .into_bytes();
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes.extend_from_slice(data);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes
+        };
+        let mut archive = member("debian/control", 0o100644, b"Source: x\n");
+        archive.extend(member("TRAILER!!!", 0, b""));
+        // A symlinked archive is not a plain file: the
+        // declared removal does not happen and the
+        // record says so instead of echoing the flag.
+        std::fs::write(root.join("real.obscpio"), &archive).unwrap();
+        std::os::unix::fs::symlink(root.join("real.obscpio"), root.join("src/debian.obscpio"))
+            .unwrap();
+        let outcome = deb_obscpio(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &PosixPath::new("/out").unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("\"archive_removed\":false"),
+            "{}",
+            outcome.output
+        );
+        assert!(outcome.output.contains("not removed"), "{}", outcome.output);
+        assert!(root.join("src/debian.obscpio").exists());
+        // A plain archive removes and records true.
+        std::fs::remove_file(root.join("src/debian.obscpio")).unwrap();
+        std::fs::write(root.join("src/debian.obscpio"), &archive).unwrap();
+        let outcome = deb_obscpio(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &PosixPath::new("/out").unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("\"archive_removed\":true"),
+            "{}",
+            outcome.output
+        );
+        assert!(!root.join("src/debian.obscpio").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

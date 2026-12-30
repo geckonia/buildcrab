@@ -2002,8 +2002,15 @@ impl PreparedOutputCapture {
     /// files and frame the outcome output for the build
     /// log. The files land whatever the step's exit
     /// status or signal, preserving the verdict; a
-    /// timed-out step publishes nothing, its partial
-    /// output framed alone. The primary file carries the
+    /// timed-out step publishes nothing and clears any
+    /// stale declared files, its partial output framed
+    /// alone, so a previous report never passes as this
+    /// step's. An incomplete spool likewise publishes
+    /// nothing and clears the stale set instead of
+    /// falling back to the bounded retention or the
+    /// partial spool as if whole. The declared files
+    /// publish as one set: a failure staging or
+    /// committing any of them leaves none standing. The primary file carries the
     /// full spooled stdout (rendered, under a declared
     /// render) with stderr after it; the machine
     /// artifact carries the raw stdout verbatim. A
@@ -2019,10 +2026,15 @@ impl PreparedOutputCapture {
         use std::io::Read as _;
         if outcome.timed_out {
             self.cleanup_spool();
-            return StepOutcome {
-                output: self.framed(&outcome.output),
-                ..outcome
-            };
+            let mut output = self.framed(&outcome.output);
+            for failure in self.clear_declared() {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str(&failure);
+                output.push('\n');
+            }
+            return StepOutcome { output, ..outcome };
         }
         let mut problems: Vec<String> = Vec::new();
         // Render observations recorded in the outcome and
@@ -2032,6 +2044,12 @@ impl PreparedOutputCapture {
         // either way; the tool's exit is the verdict.
         let mut notes: Vec<String> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
+        // An incomplete spool (creation or write failed,
+        // or it cannot be read back) suppresses
+        // publication below: the bounded retention and
+        // the partial spool are log replay only, never
+        // the published report.
+        let mut spool_incomplete = outcome.spool_error.is_some();
         if let Some(error) = &outcome.spool_error {
             problems.push(format!(
                 "{}: captured output spool incomplete: {error}",
@@ -2044,6 +2062,7 @@ impl PreparedOutputCapture {
         let spool = match self.open_spool() {
             Ok(spool) => spool,
             Err(message) => {
+                spool_incomplete = true;
                 problems.push(format!("{}: {message}", self.step_id));
                 None
             }
@@ -2062,6 +2081,7 @@ impl PreparedOutputCapture {
                             Box::new(clone.chain(std::io::Cursor::new(stderr.into_bytes())))
                         }
                         Err(error) => {
+                            spool_incomplete = true;
                             problems.push(format!(
                                 "{}: cannot read capture spool: {error}",
                                 self.step_id
@@ -2075,6 +2095,7 @@ impl PreparedOutputCapture {
                     (Some(file_decl), Some(file)) => match file.try_clone() {
                         Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
                         Err(error) => {
+                            spool_incomplete = true;
                             failures.push(format!(
                                 "{}: cannot read capture spool for machine artifact {}: {error}",
                                 self.step_id, file_decl.path
@@ -2106,6 +2127,7 @@ impl PreparedOutputCapture {
                         {
                             Ok(_) => bytes,
                             Err(error) => {
+                                spool_incomplete = true;
                                 problems.push(format!(
                                     "{}: cannot read capture spool: {error}",
                                     self.step_id
@@ -2120,6 +2142,7 @@ impl PreparedOutputCapture {
                     (Some(file_decl), Some(file)) => match file.try_clone() {
                         Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
                         Err(error) => {
+                            spool_incomplete = true;
                             failures.push(format!(
                                 "{}: cannot read capture spool for machine artifact {}: {error}",
                                 self.step_id, file_decl.path
@@ -2194,19 +2217,18 @@ impl PreparedOutputCapture {
             }
         };
         let mut machine = machine;
-        if let (Some(file), Some(content)) = (&self.machine, machine.as_mut())
-            && let Err(message) = self.write_exclusive(file, content.as_mut())
-        {
-            failures.push(format!(
-                "{}: cannot publish captured output to {}: {message}",
-                self.step_id, file.path
-            ));
-        }
-        if let Err(message) = self.write_exclusive(&self.primary, primary.as_mut()) {
-            failures.push(format!(
-                "{}: cannot publish captured output to {}: {message}",
-                self.step_id, self.primary.path
-            ));
+        if spool_incomplete {
+            // No fallback publication: clear the stale
+            // set so absence, not a truncated or previous
+            // report, is what the declared names carry.
+            failures.extend(self.clear_declared());
+        } else {
+            let mut files: Vec<(&PreparedCaptureFile, &mut dyn std::io::Read)> = Vec::new();
+            if let (Some(file), Some(content)) = (&self.machine, machine.as_mut()) {
+                files.push((file, content.as_mut()));
+            }
+            files.push((&self.primary, primary.as_mut()));
+            failures.extend(self.publish_files(files));
         }
         self.cleanup_spool();
         let mut output = self.framed(&replay);
@@ -2256,8 +2278,8 @@ impl PreparedOutputCapture {
     /// noted skip always has.
     fn publish_note(&self, note: &str, exit_code: i32, status: &str) -> StepOutcome {
         self.cleanup_spool();
-        let mut failures: Vec<String> = Vec::new();
-        if let Some(file) = &self.machine {
+        let mut machine_content: Option<std::io::Cursor<Vec<u8>>> = None;
+        if let Some(_file) = &self.machine {
             let document = match self.capture.render {
                 CaptureRender::RpmcrabJson => {
                     serde_json::json!({
@@ -2273,21 +2295,15 @@ impl PreparedOutputCapture {
                 }
                 CaptureRender::Verbatim => note.to_owned(),
             };
-            let mut content = std::io::Cursor::new(document.into_bytes());
-            if let Err(message) = self.write_exclusive(file, &mut content) {
-                failures.push(format!(
-                    "{}: cannot publish captured output to {}: {message}",
-                    self.step_id, file.path
-                ));
-            }
+            machine_content = Some(std::io::Cursor::new(document.into_bytes()));
         }
         let mut content = std::io::Cursor::new(note.as_bytes().to_vec());
-        if let Err(message) = self.write_exclusive(&self.primary, &mut content) {
-            failures.push(format!(
-                "{}: cannot publish captured output to {}: {message}",
-                self.step_id, self.primary.path
-            ));
+        let mut files: Vec<(&PreparedCaptureFile, &mut dyn std::io::Read)> = Vec::new();
+        if let (Some(file), Some(machine_content)) = (&self.machine, machine_content.as_mut()) {
+            files.push((file, machine_content));
         }
+        files.push((&self.primary, &mut content));
+        let failures = self.publish_files(files);
         let mut output = note.to_owned();
         for failure in &failures {
             if !output.ends_with('\n') {
@@ -2372,24 +2388,119 @@ impl PreparedOutputCapture {
         }
     }
 
-    /// Write `content` to one declared capture file
+    /// Publish the declared files as one set: every file
+    /// stages to a private temp first, then every staged
+    /// temp commits. A staging or commit failure
+    /// discards the temps and clears every declared
+    /// leaf, so neither a partial new set nor a stale
+    /// previous file stands under a declared name.
+    fn publish_files(
+        &self,
+        files: Vec<(&PreparedCaptureFile, &mut dyn std::io::Read)>,
+    ) -> Vec<String> {
+        let mut staged: Vec<(&PreparedCaptureFile, StagedCapture)> = Vec::new();
+        for (file, content) in files {
+            match self.stage_exclusive(file, content) {
+                Ok(temp) => staged.push((file, temp)),
+                Err(message) => {
+                    for (file, temp) in staged {
+                        self.discard_staged(file, &temp);
+                    }
+                    let mut failures = vec![format!(
+                        "{}: cannot publish captured output to {}: {message}",
+                        self.step_id, file.path
+                    )];
+                    failures.extend(self.clear_declared());
+                    return failures;
+                }
+            }
+        }
+        let mut pending = staged.into_iter();
+        while let Some((file, temp)) = pending.next() {
+            if let Err(message) = self.commit_staged(file, &temp) {
+                self.discard_staged(file, &temp);
+                for (file, temp) in pending {
+                    self.discard_staged(file, &temp);
+                }
+                let mut failures = vec![format!(
+                    "{}: cannot publish captured output to {}: {message}",
+                    self.step_id, file.path
+                )];
+                failures.extend(self.clear_declared());
+                return failures;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Clear every declared capture leaf, through the
+    /// validated parent only: a swapped parent refuses
+    /// and nothing in the new directory is touched.
+    /// Returns one failure line per leaf that could not
+    /// clear.
+    fn clear_declared(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        let mut files = vec![&self.primary];
+        if let Some(machine) = &self.machine {
+            files.push(machine);
+        }
+        for file in files {
+            if let Err(message) = self.clear_declared_file(file) {
+                failures.push(format!(
+                    "{}: cannot clear stale captured output {}: {message}",
+                    self.step_id, file.path
+                ));
+            }
+        }
+        failures
+    }
+
+    #[cfg(unix)]
+    fn clear_declared_file(&self, file: &PreparedCaptureFile) -> Result<(), String> {
+        let (_, identity) = open_capture_parent(&self.root, &file.parent_components, false)
+            .map_err(|message| {
+                format!("capture directory changed while the step ran: {message}")
+            })?;
+        if identity != file.parent_identity {
+            return Err("capture directory changed while the step ran".to_owned());
+        }
+        match rustix::fs::unlinkat(&file.parent, &file.leaf, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(format!("cannot remove capture file: {error}")),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn clear_declared_file(&self, file: &PreparedCaptureFile) -> Result<(), String> {
+        let target = self
+            .root
+            .join(file.parent_components.join("/"))
+            .join(&file.leaf);
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                Err("capture file is not a regular file".to_owned())
+            }
+            Ok(_) => std::fs::remove_file(&target)
+                .map_err(|error| format!("cannot remove capture file: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot judge capture file: {error}")),
+        }
+    }
+
+    /// Stage `content` for one declared capture file
     /// exclusively: a private temp in the validated
     /// parent directory, canonical mode and epoch mtime
-    /// pinned on the temp, then the leaf removed and the
-    /// temp hard-linked into its place, so a symlink
-    /// planted at the leaf while the step ran is
-    /// replaced as a link, never written through, and a
-    /// replant between removal and link refuses instead
-    /// of clobbering. The parent directory must still be
-    /// the validated inode by path; a swapped parent
-    /// refuses before anything in the new directory is
-    /// touched.
+    /// pinned on the temp. The parent directory must
+    /// still be the validated inode by path; a swapped
+    /// parent refuses before anything in the new
+    /// directory is touched. [`Self::commit_staged`]
+    /// links the temp into the leaf's place.
     #[cfg(unix)]
-    fn write_exclusive(
+    fn stage_exclusive(
         &self,
         file: &PreparedCaptureFile,
         content: &mut dyn std::io::Read,
-    ) -> Result<(), String> {
+    ) -> Result<StagedCapture, String> {
         use std::os::unix::fs::PermissionsExt;
         let (_, identity) = open_capture_parent(&self.root, &file.parent_components, false)
             .map_err(|message| {
@@ -2417,7 +2528,7 @@ impl PreparedOutputCapture {
         )
         .map_err(|error| format!("cannot create capture temp: {error}"))?;
         let mut temp = std::fs::File::from(temp);
-        let publish = (|| -> Result<(), String> {
+        let staged = (|| -> Result<(), String> {
             std::io::copy(content, &mut temp)
                 .map_err(|error| format!("cannot write capture temp: {error}"))?;
             temp.set_permissions(std::fs::Permissions::from_mode(0o644))
@@ -2436,45 +2547,102 @@ impl PreparedOutputCapture {
                 rustix::fs::futimens(&temp, &times)
                     .map_err(|error| format!("cannot pin capture mtime: {error}"))?;
             }
-            drop(temp);
-            match rustix::fs::unlinkat(&file.parent, &file.leaf, rustix::fs::AtFlags::empty()) {
-                Ok(()) => {}
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(error) => {
-                    return Err(format!("cannot replace capture file: {error}"));
-                }
-            }
-            rustix::fs::linkat(
-                &file.parent,
-                &temp_name,
-                &file.parent,
-                &file.leaf,
-                rustix::fs::AtFlags::empty(),
-            )
-            .map_err(|error| format!("cannot publish capture file exclusively: {error}"))?;
             Ok(())
         })();
-        let _ = rustix::fs::unlinkat(&file.parent, &temp_name, rustix::fs::AtFlags::empty());
-        publish
+        drop(temp);
+        if let Err(message) = staged {
+            let _ = rustix::fs::unlinkat(&file.parent, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(message);
+        }
+        Ok(StagedCapture { temp_name })
     }
 
-    /// Platforms without descriptor-relative opens publish
+    /// Commit one staged temp: the leaf removed and the
+    /// temp hard-linked into its place, so a symlink
+    /// planted at the leaf while the step ran is
+    /// replaced as a link, never written through, and a
+    /// replant between removal and link refuses instead
+    /// of clobbering.
+    #[cfg(unix)]
+    fn commit_staged(
+        &self,
+        file: &PreparedCaptureFile,
+        staged: &StagedCapture,
+    ) -> Result<(), String> {
+        match rustix::fs::unlinkat(&file.parent, &file.leaf, rustix::fs::AtFlags::empty()) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                return Err(format!("cannot replace capture file: {error}"));
+            }
+        }
+        rustix::fs::linkat(
+            &file.parent,
+            &staged.temp_name,
+            &file.parent,
+            &file.leaf,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(|error| format!("cannot publish capture file exclusively: {error}"))?;
+        let _ = rustix::fs::unlinkat(
+            &file.parent,
+            &staged.temp_name,
+            rustix::fs::AtFlags::empty(),
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn discard_staged(&self, file: &PreparedCaptureFile, staged: &StagedCapture) {
+        let _ = rustix::fs::unlinkat(
+            &file.parent,
+            &staged.temp_name,
+            rustix::fs::AtFlags::empty(),
+        );
+    }
+
+    /// Platforms without descriptor-relative opens stage
     /// by path under the same shape judgements; the
     /// parent-swap binding is the Unix form above.
     #[cfg(not(unix))]
-    fn write_exclusive(
+    fn stage_exclusive(
         &self,
         file: &PreparedCaptureFile,
         content: &mut dyn std::io::Read,
-    ) -> Result<(), String> {
+    ) -> Result<StagedCapture, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let directory = self.root.join(file.parent_components.join("/"));
-        let target = directory.join(&file.leaf);
+        let temp_path = directory.join(format!(
+            ".{}.capture-{}-{}",
+            file.leaf,
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|error| format!("cannot create capture temp: {error}"))?;
+        if let Err(error) = std::io::copy(content, &mut out) {
+            drop(out);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("cannot write capture temp: {error}"));
+        }
+        Ok(StagedCapture { temp_path })
+    }
+
+    #[cfg(not(unix))]
+    fn commit_staged(
+        &self,
+        file: &PreparedCaptureFile,
+        staged: &StagedCapture,
+    ) -> Result<(), String> {
+        let target = self
+            .root
+            .join(file.parent_components.join("/"))
+            .join(&file.leaf);
         match std::fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                std::fs::remove_file(&target)
-                    .map_err(|error| format!("cannot replace capture file: {error}"))?;
-            }
-            Ok(metadata) if !metadata.is_file() => {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 return Err("capture file is not a regular file".to_owned());
             }
             Ok(_) => {
@@ -2484,15 +2652,22 @@ impl PreparedOutputCapture {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot judge capture file: {error}")),
         }
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|error| format!("cannot write capture file: {error}"))?;
-        std::io::copy(content, &mut out)
-            .map_err(|error| format!("cannot write capture file: {error}"))?;
-        Ok(())
+        std::fs::rename(&staged.temp_path, &target)
+            .map_err(|error| format!("cannot publish capture file: {error}"))
     }
+
+    #[cfg(not(unix))]
+    fn discard_staged(&self, _file: &PreparedCaptureFile, staged: &StagedCapture) {
+        let _ = std::fs::remove_file(&staged.temp_path);
+    }
+}
+
+/// One staged capture temp awaiting commit.
+struct StagedCapture {
+    #[cfg(unix)]
+    temp_name: String,
+    #[cfg(not(unix))]
+    temp_path: std::path::PathBuf,
 }
 
 /// Render the human lint report from an rpmcrab
@@ -4343,6 +4518,71 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("spool"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_timeout_and_spool_failure_clear_the_stale_set() {
+        use std::io::Write as _;
+        let root = capture_root("stale-set");
+        let log = root.join("OTHER/rpmlint.log");
+        let machine = root.join("OTHER/rpmcrab.json");
+        // A timed-out step publishes nothing and clears
+        // the previous report set, never leaving it to
+        // pass as this step's.
+        std::fs::write(&log, "stale\n").unwrap();
+        std::fs::write(&machine, "stale\n").unwrap();
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.publish(StepOutcome {
+            timed_out: true,
+            output: "partial\n".to_owned(),
+            ..Default::default()
+        });
+        assert!(outcome.timed_out);
+        assert!(!log.exists(), "stale log survived a timeout");
+        assert!(!machine.exists(), "stale machine artifact survived");
+        // An incomplete spool publishes neither the
+        // bounded-retention fallback nor the partial
+        // spool, and clears the stale set.
+        std::fs::write(&log, "stale\n").unwrap();
+        std::fs::write(&machine, "stale\n").unwrap();
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(b"partial").unwrap();
+        }
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(64),
+            output: "bounded replay\n".to_owned(),
+            spool_error: Some("cannot spool captured output: full".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("spool incomplete"),
+            "{}",
+            outcome.output
+        );
+        assert!(!log.exists(), "fallback published over a failed spool");
+        assert!(
+            !machine.exists(),
+            "partial set published over a failed spool"
+        );
+        // A partial set never stands: the machine
+        // artifact commits, the primary leaf is a planted
+        // directory whose commit refuses, and the
+        // committed machine artifact clears again.
+        std::fs::write(&machine, "stale\n").unwrap();
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        std::fs::create_dir(&log).unwrap();
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: RPMCRAB_JSON.to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(!machine.exists(), "partial set left the machine artifact");
         let _ = std::fs::remove_dir_all(&root);
     }
 

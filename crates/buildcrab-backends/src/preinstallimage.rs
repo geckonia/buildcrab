@@ -1030,13 +1030,14 @@ impl RecipeBackend for PreinstallImageBackend {
         .with_run_as(RunAs::Root)
         .with_sys_chroot(true)
         .with_env(profile_env.clone());
-        if request.source_date_epoch().is_some() {
-            // Under a declared epoch the records
+        if matches!(request.source_date_epoch(), Some(epoch) if epoch > 0) {
+            // Under a nonzero declared epoch the records
             // directory and files are tar members, so
             // their modes pin to the canonical umask
             // instead of the ambient one; the epoch-less
-            // shape stays stock exactly. Declared, not
-            // a shell prefix.
+            // and explicit-zero shapes stay stock exactly,
+            // as the closure install steps beside them
+            // do. Declared, not a shell prefix.
             records_step = records_step.with_umask(0o022);
         }
         // Under a declared epoch the tar spelling pins
@@ -2187,6 +2188,21 @@ mod tests {
         assert!(info.contains("test ! -L"), "{info}");
         assert!(!info.contains("chmod"), "{info}");
         assert!(!info.contains("touch"), "{info}");
+
+        // Explicit zero epoch: no umask anywhere, as
+        // the closure install steps arm none on zero.
+        let zero = request.clone().with_source_date_epoch(0).unwrap();
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&zero, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.install()
+                .steps()
+                .iter()
+                .chain(plan.build_steps())
+                .all(|step| step.umask.is_none()),
+            "epoch-zero plan declares no umask"
+        );
 
         // Declared epoch: every step carries the canonical
         // environment, install steps included, the tar

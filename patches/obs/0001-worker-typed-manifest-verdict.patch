@@ -1,6 +1,6 @@
 --- a/src/backend/bs_worker
 +++ b/src/backend/bs_worker
-@@ -3907,6 +3907,184 @@
+@@ -3907,6 +3907,199 @@
  
  $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
  
@@ -37,10 +37,14 @@
 +  my $ok = eval {
 +    require JSON::XS;
 +    my $json = JSON::XS->new->canonical(1)->utf8(1);
++    # A planted symlink or hardlink at the .new name is
++    # unlinked, never written through.
++    unlink("$path.new");
 +    writestr("$path.new", $path, $json->encode($manifest) . "\n");
 +    1;
 +  };
 +  if (!$ok) {
++    unlink("$path.new");
 +    print "buildcrab manifest: not written ($@); stock argv fallback\n";
 +    return undef;
 +  }
@@ -57,6 +61,9 @@
 +  return (undef, 'absent') unless @st && $st[7];
 +  return (undef, 'symlink') if -l _;
 +  return (undef, 'not a regular file') unless -f _;
++  # A hardlink's other name can sit outside the root;
++  # its content is not the record this build wrote.
++  return (undef, 'hardlink') if $st[3] > 1;
 +  return (undef, 'oversized') if $st[7] > $max;
 +  require Cwd;
 +  my $canon = Cwd::abs_path($path);
@@ -82,8 +89,16 @@
 +    print "buildcrab $name: OTHER is a symlink; not collected\n";
 +    return 0;
 +  }
++  if (-e "$resultdir/OTHER" && !-d "$resultdir/OTHER") {
++    print "buildcrab $name: OTHER is not a directory; not collected\n";
++    return 0;
++  }
 +  mkdir_p("$resultdir/OTHER");
-+  unlink("$resultdir/OTHER/$name") if -l "$resultdir/OTHER/$name";
++  # The target name is unlinked first, whatever shape
++  # it has: a symlink or hardlink there is never
++  # written through by the copy.
++  my @tst = lstat("$resultdir/OTHER/$name");
++  unlink("$resultdir/OTHER/$name") if @tst && !-d _;
 +  my $ok = eval { BSUtil::cp($path, "$resultdir/OTHER/$name"); 1 };
 +  if (!$ok) {
 +    print "buildcrab $name: collection failed ($@)\n";
@@ -185,14 +200,15 @@
  sub dobuild {
    my ($buildinfo) = @_;
  
-@@ -4302,7 +4480,19 @@
+@@ -4302,7 +4495,20 @@
      mkdir_p("$srcdir/repos");
      BSUtil::touch("$srcdir/repos/.pkgsummaries");
    }
 +  my $buildcrab_manifest = buildcrab_write_manifest($buildinfo);
 +  # A previous build's records never pass as this
-+  # build's: unlink (never follow) before the engine
-+  # runs, so a stock engine leaves them absent.
++  # build's: unlink (never follow, symlink or hardlink
++  # alike) before the engine runs, so a stock engine
++  # leaves them absent.
 +  unlink("$buildroot/.build.verdict.json");
 +  unlink("$buildroot/.build.rpmcrab.json");
 +  {
@@ -206,7 +222,7 @@
  
    print "\n";
    print BSUtil::isotime(time()).": finished '$packid' for project '$projid' repository '$repoid' arch '$arch'";
-@@ -4338,6 +4528,8 @@
+@@ -4338,6 +4544,8 @@
    }
    $resultdir = "$buildroot/.build.packages";
  

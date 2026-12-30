@@ -2294,9 +2294,11 @@ impl RecipeBackend for ProductComposeBackend {
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_run_as(run_as)
             .with_env(profile_env.clone());
-        if request.source_date_epoch().is_some() {
+        if matches!(request.source_date_epoch(), Some(epoch) if epoch > 0) {
             // Declared, not wrapped in shell: the
-            // executor sets the canonical mask.
+            // executor sets the canonical mask. An
+            // explicit zero epoch arms no umask, as the
+            // closure install steps beside it do not.
             composer = composer.with_umask(0o022);
         }
         let mut steps = vec![composer];
@@ -2715,6 +2717,21 @@ packagesets:
         // epoch pin.
         assert!(script(&plan).contains("epoch: None"), "{}", script(&plan));
         assert!(script(&plan).contains("Beta1"), "{}", script(&plan));
+
+        // Explicit zero epoch: no umask anywhere, as
+        // the closure install steps arm none on zero.
+        let zero = request.clone().with_source_date_epoch(0).unwrap();
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&zero, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.install()
+                .steps()
+                .iter()
+                .chain(plan.build_steps())
+                .all(|step| step.umask.is_none()),
+            "epoch-zero plan declares no umask"
+        );
 
         // Declared epoch: the field is honoured instead of
         // refusing, the closure install steps and every

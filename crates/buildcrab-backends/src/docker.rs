@@ -210,7 +210,11 @@
 //! container executor's cap-drop=ALL seccomp profile
 //! gates the chroot syscall even nested, so it scopes
 //! CAP_SYS_CHROOT to that invocation), the output
-//! shape unchanged. The stock
+//! shape unchanged. A chroot that cannot execute the
+//! image rpm (a foreign-arch image) falls back to the
+//! host rpm over the unpacked rootfs, as the kiwi
+//! summaries introspection does, so a cross-platform
+//! build does not fail at the sidecar. The stock
 //! `repos/UPLOAD/packages` copy shape refuses by
 //! name: the `obs_pkg_mgr` shapes creating it refuse
 //! above. `Dockerfile.<flavor>` recipes
@@ -218,9 +222,14 @@
 //! request variant at init.
 //!
 //! The recipe scan is bounded to instruction keywords at
-//! line start: parser directives, line continuations,
-//! and heredocs refuse instead of being approximated.
-//! Recipe semantics stay podman's.
+//! line start, judged on logical lines joined at the
+//! escape character as the builder joins them
+//! (comment and blank lines inside a continuation
+//! drop out; an `escape` parser directive at the top
+//! of the file selects the backtick). The `syntax`
+//! and `check` frontend directives and heredocs
+//! refuse instead of being approximated. Recipe
+//! semantics stay podman's.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,
@@ -657,6 +666,162 @@ fn env_instruction_carriers(rest: &str) -> Vec<EnvCarrier> {
     carriers
 }
 
+/// The recipe's logical lines, joined at the escape
+/// character as the builder joins them before
+/// judging: an instruction line ending in the escape
+/// character (trailing whitespace after it trimmed,
+/// as the builder's continuation shape allows)
+/// continues on the next line with nothing inserted,
+/// comment and blank lines inside a continuation drop
+/// out, and a comment's own trailing escape does not
+/// continue it. The escape character is the backslash
+/// unless an `escape` parser directive at the very
+/// top of the file selects the backtick; a
+/// directive-shaped line after any comment, blank
+/// line, or instruction (the `#!` directives
+/// included) is a comment to the builder and changes
+/// nothing. The `syntax` and `check` frontend
+/// directives in directive position refuse by name:
+/// the offline podman build has no frontend to
+/// select. A `#!` directive inside a continuation
+/// refuses instead of guessing whether stock
+/// registers it there.
+fn logical_lines(text: &str) -> Result<Vec<String>, BackendError> {
+    let mut escape = '\\';
+    let mut escape_seen = false;
+    let mut platform_seen = false;
+    let mut directive_phase = true;
+    let mut lines = Vec::new();
+    let mut pending: Option<String> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(mut joined) = pending.take() {
+            if trimmed.is_empty() {
+                pending = Some(joined);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                if trimmed.starts_with("#!") {
+                    return Err(unsupported(
+                        "docker #! directive inside a line continuation is not \
+                         modelled; refusing"
+                            .into(),
+                    ));
+                }
+                pending = Some(joined);
+                continue;
+            }
+            joined.push_str(raw);
+            pending = match continuation_prefix(&joined, escape) {
+                Some(prefix) => Some(prefix),
+                None => {
+                    lines.push(joined);
+                    None
+                }
+            };
+            continue;
+        }
+        if directive_phase {
+            match parser_directive(raw) {
+                Some(("escape", value)) => {
+                    if escape_seen {
+                        return Err(unsupported(
+                            "docker escape parser directive repeats; refusing".into(),
+                        ));
+                    }
+                    escape_seen = true;
+                    let mut chars = value.chars();
+                    escape = match (chars.next(), chars.as_str()) {
+                        (Some('\\'), rest)
+                            if rest.is_empty() || rest.starts_with(char::is_whitespace) =>
+                        {
+                            '\\'
+                        }
+                        (Some('`'), rest)
+                            if rest.is_empty() || rest.starts_with(char::is_whitespace) =>
+                        {
+                            '`'
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "docker escape parser directive is not a modelled \
+                                 escape character; refusing"
+                                    .into(),
+                            ));
+                        }
+                    };
+                    continue;
+                }
+                Some(("syntax" | "check", _)) => {
+                    return Err(unsupported(
+                        "docker parser directive is not modelled; refusing".into(),
+                    ));
+                }
+                // The builder's platform directive stays
+                // in directive position; the plan pins
+                // `--platform` from the request arch, so
+                // the value judges nothing here. A
+                // repeat refuses, as the builder errors
+                // on it.
+                Some(("platform", _)) => {
+                    if platform_seen {
+                        return Err(unsupported(
+                            "docker platform parser directive repeats; refusing".into(),
+                        ));
+                    }
+                    platform_seen = true;
+                    continue;
+                }
+                _ => directive_phase = false,
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        match continuation_prefix(raw, escape) {
+            Some(prefix) => pending = Some(prefix),
+            None => lines.push(raw.to_owned()),
+        }
+    }
+    if let Some(joined) = pending {
+        lines.push(joined);
+    }
+    Ok(lines)
+}
+
+/// The line with its continuation escape removed,
+/// when it ends in the escape character after
+/// trailing whitespace.
+fn continuation_prefix(line: &str, escape: char) -> Option<String> {
+    line.trim_end().strip_suffix(escape).map(str::to_owned)
+}
+
+/// A parser directive at the top of the file:
+/// `# name=value` anchored at the line start, name
+/// case-insensitive, whitespace around the name and
+/// `=` permitted, as the builder reads it. A known
+/// name returns its static spelling; an unknown
+/// directive-shaped line returns the empty name, and
+/// any other shape is a comment.
+fn parser_directive(line: &str) -> Option<(&'static str, &str)> {
+    let rest = line.strip_prefix('#')?.trim_start_matches([' ', '\t']);
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim_end_matches([' ', '\t']);
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let value = value.trim();
+    for known in ["escape", "syntax", "check", "platform"] {
+        if name.eq_ignore_ascii_case(known) {
+            return Some((known, value));
+        }
+    }
+    Some(("", value))
+}
+
 fn parse_docker(
     text: &str,
     scheduler_release: Option<&str>,
@@ -687,13 +852,8 @@ fn parse_docker(
     let mut nosquash = false;
     let mut sbom_no_files_generation = false;
     let mut env_carriers: Vec<EnvCarrier> = Vec::new();
-    for line in text.lines() {
+    for line in logical_lines(text)? {
         let line = line.trim();
-        if line.ends_with('\\') {
-            return Err(unsupported(
-                "docker line continuation is not modelled; refusing".into(),
-            ));
-        }
         if let Some(directive) = line.strip_prefix("#!") {
             let (key, value) = match directive.split_once(':') {
                 Some((key, value)) => (key.trim(), value.trim()),
@@ -785,11 +945,6 @@ fn parse_docker(
             continue;
         }
         if line.is_empty() || line.starts_with('#') {
-            if line.starts_with("# syntax=") || line.starts_with("# escape=") {
-                return Err(unsupported(
-                    "docker parser directive is not modelled; refusing".into(),
-                ));
-            }
             continue;
         }
         let (instruction, rest) = match line.split_once(char::is_whitespace) {
@@ -970,12 +1125,39 @@ fn parse_docker(
                 }
             }
             "RUN" => {
+                // Leading flags reaching outside the
+                // modelled offline build (mounts,
+                // network, host secrets or ssh agents,
+                // security entitlements, devices) refuse
+                // by name instead of reaching podman
+                // unjudged. Only flag position before the
+                // command judges, exact flag or
+                // flag=value: a command argument spelling
+                // the same words is the command's own.
                 if rest
                     .split_whitespace()
-                    .any(|token| token.starts_with("--mount") || token.starts_with("--network"))
+                    .take_while(|token| token.starts_with("--"))
+                    .any(|token| {
+                        [
+                            "--mount",
+                            "--network",
+                            "--secret",
+                            "--ssh",
+                            "--security",
+                            "--device",
+                        ]
+                        .iter()
+                        .any(|flag| {
+                            token == *flag
+                                || token
+                                    .strip_prefix(flag)
+                                    .is_some_and(|rest| rest.starts_with('='))
+                        })
+                    })
                 {
                     return Err(unsupported(
-                        "docker RUN --mount/--network flag is not modelled; refusing".into(),
+                        "docker RUN mount/network/secret/ssh/security/device flag is not modelled; refusing"
+                            .into(),
                     ));
                 }
                 let lower = rest.to_ascii_lowercase();
@@ -1235,7 +1417,10 @@ fn pkgsummaries_requested(request: &BuildRequest) -> Result<bool, BackendError> 
 /// summaries while the plain-saved base container
 /// stays `docker-archive` -- umoci unpack, `rpm -qa`
 /// with the stock query formats, chrooting into the
-/// image rpm when it carries one) but fail-closed:
+/// image rpm when it carries one and falling back
+/// to the host rpm over the unpacked rootfs when
+/// the chroot cannot execute it, as the kiwi
+/// summaries script does) but fail-closed:
 /// the stock script exits 0 with an empty sidecar
 /// when skopeo/umoci are missing (probed) and the
 /// stock recipe ignores its exit status, so a missing
@@ -1257,7 +1442,12 @@ fn pkgsummaries_requested(request: &BuildRequest) -> Result<bool, BackendError> 
 /// unless CAP_SYS_CHROOT rides this invocation
 /// (podman grants it ambient/effective to the build
 /// user, so the judgement is a scoped chroot
-/// capability in the disposable invocation).
+/// capability in the disposable invocation). A
+/// chroot failure (a foreign-arch image rpm) or a
+/// missing `unshare` falls back to the host
+/// `rpm --root` query over the same rootfs, as the
+/// kiwi summaries script falls back; only both
+/// queries failing fails the step.
 /// Values travel as positional
 /// parameters, never interpolated; an empty
 /// base/summaries argument skips that sidecar. The
@@ -1293,11 +1483,11 @@ fn packages_step(
         >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"skopeo cannot read $archive\"; }; \
         umoci unpack --rootless --image \"$tmp/image:latest\" \"$tmp/unpack\" \
         >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"umoci cannot unpack $archive\"; }; \
-        if test -x \"$tmp/unpack/rootfs/usr/bin/rpm\"; then \
-        command -v unshare >/dev/null 2>&1 \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail 'unshare is not installed in the build root'; }; \
+        if test -x \"$tmp/unpack/rootfs/usr/bin/rpm\" \
+        && command -v unshare >/dev/null 2>&1; then \
         unshare --user --map-root-user \
-        chroot \"$tmp/unpack/rootfs\" rpm -qa --qf \"$qf\" > \"$tmp/out\" \
+        chroot \"$tmp/unpack/rootfs\" rpm -qa --qf \"$qf\" > \"$tmp/out\" 2>/dev/null \
+        || rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\" \
         || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"rpm query failed for $archive\"; }; \
         else \
         rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\" \
@@ -2431,6 +2621,219 @@ mod tests {
     }
 
     #[test]
+    fn line_continuations_join_before_judging() {
+        // Ordinary RUN/COPY continuations are the most
+        // common Dockerfile shape: logical lines join
+        // before judging, comment and blank lines inside
+        // a continuation drop out, a comment's trailing
+        // escape does not continue it, and the escape
+        // directive at the top of the file selects the
+        // continuation character.
+        let backend = DockerBackend::new();
+        for text in [
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             COPY app \\\n    /app\nRUN echo hello \\\n    world\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN echo hello \\\n# a comment\n\n    world\nCOPY app /app\n",
+            "# comment \\\n#!BuildTag: example/app:latest\n\
+             FROM scratch\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN echo hello \\   \n    world\nCOPY app /app\n",
+            "ARG BASE=example/app:\\\nlatest\n\
+             #!BuildTag: example/app:latest\nFROM $BASE\nCOPY app /app\n",
+            "# escape=`\n#!BuildTag: example/app:latest\n\
+             FROM scratch\nCOPY app C:\\\nRUN echo hello `\n    world\n",
+            "# escape=\\\n#!BuildTag: example/app:latest\n\
+             FROM scratch\nRUN echo hello \\\n    world\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             # syntax=docker/dockerfile:1\nCOPY app /app\n",
+            // Command arguments spelling RUN flag words
+            // are the command's own, not builder flags.
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN smartctl --device=ata /dev/sda\nCOPY app /app\n",
+            "# platform=linux\n# escape=`\n\
+             #!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN echo hello `\n    world\nCOPY app /app\n",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", text);
+            assert!(backend.declare(&request).is_ok(), "{text}");
+        }
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             COPY app \\\n    /app\nRUN echo hello \\\n    world\n",
+        );
+        assert!(
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_ok()
+        );
+        // Joined lines judge whole: a refused shape split
+        // across a continuation still refuses.
+        for text in [
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN zypper \\\n    install foo\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN echo \\\n    zypper install foo\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN zypper \\  \n    install foo\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             COPY \\\n    --from=builder /x /y\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN \\\n    --mount=type=cache echo hi\nCOPY app /app\n",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN \\\n    --ssh=default echo hi\nCOPY app /app\n",
+            // The syntax/check frontend directives and a
+            // malformed or repeated escape directive
+            // refuse by name instead of being approximated.
+            "# syntax=docker/dockerfile:1\n\
+             #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n",
+            "# check=skip=JSONArgsRecommended\n\
+             #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n",
+            "# escape=x\n#!BuildTag: example/app:latest\n\
+             FROM scratch\nCOPY app /app\n",
+            "# escape=`\n# escape=\\\n\
+             #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n",
+            "# platform=linux\n# platform=linux\n\
+             #!BuildTag: example/app:latest\nFROM scratch\nCOPY app /app\n",
+            // An escape directive after the #! directives
+            // is a comment to the builder, so the backtick
+            // does not join the FROM line.
+            "#!BuildTag: example/app:latest\n# escape=`\n\
+             FROM example/app:`\nlatest\nCOPY app /app\n",
+            // A #! directive inside a continuation is not
+            // a modelled shape.
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             RUN echo hello \\\n#!BuildName: app\n    world\nCOPY app /app\n",
+        ] {
+            let (_dir, request) = request_with("Dockerfile", text);
+            assert!(backend.declare(&request).is_err(), "{text}");
+        }
+        // An ENV carrier split across a continuation
+        // judges at its joined value under a declared
+        // epoch.
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             ENV TZ=\\\nUTC\nCOPY app /app\n",
+        );
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(backend.declare(&request).is_ok());
+        let (_dir, request) = request_with(
+            "Dockerfile",
+            "#!BuildTag: example/app:latest\nFROM scratch\n\
+             ENV TZ=\\\nEurope/Prague\nCOPY app /app\n",
+        );
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        assert!(backend.declare(&request).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packages_script_falls_back_to_host_rpm() {
+        // A foreign-arch image rpm cannot execute in the
+        // chroot; the sidecar introspection falls back
+        // to the host rpm over the unpacked rootfs, as
+        // the kiwi summaries script does, instead of
+        // failing the cross-platform build at the
+        // sidecar. Both queries failing still fails the
+        // step and leaves no sidecar.
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, request) = request_with("Dockerfile", RECIPE);
+        let plan = DockerBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "docker-packages")
+            .expect("docker-packages step")
+            .command
+            .args()[1]
+            .resolve("");
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-docker-packages-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub("skopeo", "exit 0");
+        stub(
+            "umoci",
+            "mkdir -p \"$5/rootfs/usr/bin\"; \
+             printf '#!/bin/sh\\necho image-rpm\\n' \
+             > \"$5/rootfs/usr/bin/rpm\"; chmod +x \"$5/rootfs/usr/bin/rpm\"",
+        );
+        stub("unshare", "shift 2; exec \"$@\"");
+        stub(
+            "chroot",
+            "root=$1; shift 2; exec \"$root/usr/bin/rpm\" \"$@\"",
+        );
+        stub("rpm", "echo host-rpm-fallback");
+        let archive = dir.join("image.tar");
+        std::fs::write(&archive, "archive").unwrap();
+        let packages = dir.join("image.packages");
+        let summaries = dir.join("image.pkgsummaries");
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &script, "buildcrab-docker-packages"])
+                .arg(&archive)
+                .arg(&packages)
+                .args(["", ""])
+                .arg(&summaries)
+                .arg("docker-archive")
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .output()
+                .unwrap()
+        };
+        // The image rpm answers when it can execute.
+        let out = run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&packages).unwrap(), "image-rpm\n");
+        assert_eq!(std::fs::read_to_string(&summaries).unwrap(), "image-rpm\n");
+        // A chroot that cannot execute the image rpm
+        // (foreign arch) falls back to the host rpm for
+        // every sidecar the step introspects.
+        stub("chroot", "exit 127");
+        let out = run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&packages).unwrap(),
+            "host-rpm-fallback\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&summaries).unwrap(),
+            "host-rpm-fallback\n"
+        );
+        // Both queries failing fails the step and leaves
+        // no sidecar behind.
+        stub("rpm", "exit 1");
+        std::fs::remove_file(&packages).unwrap();
+        let out = run();
+        assert!(!out.status.success(), "both rpm queries failing must fail");
+        assert!(!packages.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn package_summaries_enablement_generates_sidecar() {
         // Stock writes <stem>.pkgsummaries when summaries
         // are enabled; generation is modelled, so
@@ -3522,7 +3925,7 @@ mod tests {
             ),
             (
                 format!("{RECIPE}RUN --mount=type=secret,id=x true\n"),
-                "--mount",
+                "mount/network/secret",
             ),
             (
                 format!("{RECIPE}ADD https://example.invalid/app.tar /app.tar\n"),

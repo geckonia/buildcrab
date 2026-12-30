@@ -14,6 +14,13 @@
 //! [`crate::rpm::scan`]: spliced section names, generation by
 //! mechanism, comment-line definition side effects, and macro
 //! taint are modelled there once for every consumer.
+//!
+//! The section boundary is the scan's, not the shared
+//! model's literal changelog-section reading: the old
+//! section ends at the next real section header, an
+//! indented spelling is body text, and scan hazards
+//! refuse anywhere in the file. `docs/design.md` states
+//! the boundary; the differential test pins it.
 
 use buildcrab_core::backend::BackendError;
 
@@ -704,5 +711,63 @@ mod tests {
             let error = stamp_changelog(SPEC, changelog).unwrap_err();
             assert!(error.to_string().contains(needle), "{changelog:?}: {error}");
         }
+    }
+
+    #[test]
+    fn literal_changelog_model_boundary() {
+        // The shared model's literal changelog section
+        // against the stamp boundary. Agreement on the
+        // plain, guarded, and argument-carrying shapes;
+        // divergence exactly where scan policy decides,
+        // which is why the boundary stays here
+        // (docs/design.md).
+        let literal = |spec: &str| {
+            opensuse_spec_model::document::parse_document(spec)
+                .changelog()
+                .map(|section| section.is_literal())
+        };
+        // Plain section: literal, and the stamp replaces it.
+        assert_eq!(literal(SPEC), Some(true));
+        assert!(stamp_changelog(SPEC, CHANGELOG).is_ok());
+        // Guarded and argument-carrying: hazard under the
+        // literal reading, refusal under the stamp.
+        for spec in [
+            "Name: d\n%if 1\n%changelog\n- old\n%endif\n",
+            "Name: d\n%changelog foo\n- old\n",
+        ] {
+            assert_eq!(literal(spec), Some(false), "{spec:?}");
+            assert!(stamp_changelog(spec, CHANGELOG).is_err(), "{spec:?}");
+        }
+        // Literal under the model, refused by the stamp:
+        // generation, include, and glued-%dnl hazards are
+        // the consumer scan's, unnamed by the literal
+        // reading.
+        for spec in [
+            "Name: d\n%include other.spec\n%changelog\n- old\n",
+            "Name: d\n%{lua:print(1)}\n%changelog\n- old\n",
+            "Name: d\n%{?foo}%dnl \\\n%changelog\n- old\n",
+        ] {
+            assert_eq!(literal(spec), Some(true), "{spec:?}");
+            assert!(stamp_changelog(spec, CHANGELOG).is_err(), "{spec:?}");
+        }
+        // A section after the old changelog is a literal
+        // hazard (the literal body runs to end of
+        // document); the stamp ends the old section there
+        // and keeps the following section.
+        let tail = "Name: d\n%changelog\n- old\n%package sub\nSummary: sub\n";
+        assert_eq!(literal(tail), Some(false));
+        let stamped = stamp_changelog(tail, CHANGELOG).unwrap();
+        assert!(
+            stamped.contains("%package sub\nSummary: sub\n"),
+            "{stamped}"
+        );
+        assert!(!stamped.contains("- old"), "{stamped}");
+        // An indented spelling is the directive under the
+        // literal reading and body text under the stamp:
+        // kept verbatim, with the stamped section appended.
+        let indented = "Name: d\n %changelog\n- old\n";
+        assert_eq!(literal(indented), Some(true));
+        let stamped = stamp_changelog(indented, CHANGELOG).unwrap();
+        assert!(stamped.contains(" %changelog\n- old\n"), "{stamped}");
     }
 }

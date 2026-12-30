@@ -117,6 +117,57 @@ table below is remaining scope.
 | Scheduling, dispatch, constraints | OBS bs_scheduler / bs_dispatch |
 | Source/binary transport, result upload | bs_worker |
 
+### Spec document model boundary
+
+Literal spec grammar is `opensuse-spec-model`: bare-name
+classification, macro-construct interior and spans,
+definition grammar, rpm-provided macro facts. Line
+formation for judgement is the rpm backend scan
+(`crates/buildcrab-backends/src/rpm/scan.rs`), one
+whole-file pass shared by changelog stamping, the
+declaration summary, expected artifacts, and baselibs
+validation. It guarantees, per physical line: kind
+(normal, comment, `%dnl`, definition, definition
+continuation), directive and column-0 section reading,
+conditional depth, and per-target hazards for anything
+that can introduce a `%changelog` or `%package` section
+the literal text does not show — generation by
+mechanism, spliced names, includes, tainted
+invocations — plus include presence, literal `%package`
+header positions (including `%dnl`-consumed ones), and
+conditional balance. Consumers refuse or represent from
+that result.
+
+The model's document continuation and changelog-section
+readings are not adopted; the scan is the final shape
+for both. Those readings are literal by design: a glued
+`%dnl` records no continuation because consumption
+depends on whether the preceding construct expands to
+text, conditions are recorded unevaluated, macro bodies
+are not registered, and generation, include, and taint
+hazards stay with the consumer. The scan's line
+formation is exactly that judgement integrated:
+definedness-dependent glued `%dnl`, branch-dead
+registration suppression, definition-body joining for
+taint registration, and side-effect judgement on
+consumed lines. Reading continuation standing from the
+model would delete none of it and add a second line
+enumeration to reconcile where the model declines to
+decide. The changelog boundary differs likewise: the
+stamp ends the old section at the next real section
+header and keeps that section, refuses scan hazards
+anywhere in the file, and treats an indented
+`%changelog` as body text; the literal section runs to
+end of document, accepts an indented spelling as the
+directive, and names no generation hazard. Adoption is
+revisited only when a model reading guarantees the
+scan's judgement inputs — expansion-dependent
+consumption, evaluated branch state, registration — and
+a differential proves net deletion in the scan or the
+stamp. Differential tests pin the current boundary:
+agreement where the literal reading decides, divergence
+exactly where expansion policy decides.
+
 ### Pluggable backends
 
 Recipe formats are backends behind a trait/registry in the core

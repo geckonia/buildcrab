@@ -505,6 +505,7 @@ def decompress_capped(name, data):
         # dictionary is unreadable evidence, not an OOM.
         def make_decompressor():
             return lzma.LZMADecompressor(
+                format=lzma.FORMAT_XZ,
                 memlimit=tar_model.MAX_LZMA_DECODER_BYTES)
     elif name.endswith(".bz2"):
         make_decompressor = bz2.BZ2Decompressor

@@ -786,6 +786,47 @@ try:
     refuses("v.pkg.tar.gz",
             gzip.compress(plain1) + b"\0" * 4,
             "not a readable tar")
+    # The name suffix pins the encoding: an .xz artifact
+    # in lzma-alone encoding (which the default
+    # FORMAT_AUTO decoder accepts) refuses, as does
+    # every other encoding under a mismatched suffix;
+    # each suffix reads its own encoding whole.
+    _encodings = {
+        "gz": gzip.compress(plain1, mtime=0),
+        "xz": lzma.compress(plain1, format=lzma.FORMAT_XZ),
+        "bz2": bz2.compress(plain1),
+        "lzma": lzma.compress(
+            plain1, format=lzma.FORMAT_ALONE),
+    }
+    for _suffix, _encoded in _encodings.items():
+        assert extract_mod.decompress_capped(
+            f"v.tar.{_suffix}", _encoded) == plain1, _suffix
+        for _other_suffix in _encodings:
+            if _other_suffix == _suffix:
+                continue
+            try:
+                extract_mod.decompress_capped(
+                    f"v.tar.{_other_suffix}", _encoded)
+            except Exception as error:
+                assert "not a readable tar" in str(error), \
+                    (_other_suffix, _suffix, error)
+            else:
+                raise AssertionError(
+                    f"{_suffix} encoding read as "
+                    f".{_other_suffix}")
+    # The .apk suffix is the gzip spelling: it reads
+    # gzip whole and refuses the xz/lzma-alone encodings.
+    assert extract_mod.decompress_capped(
+        "v.apk", _encodings["gz"]) == plain1
+    for _suffix in ("xz", "lzma"):
+        try:
+            extract_mod.decompress_capped(
+                "v.apk", _encodings[_suffix])
+        except Exception as error:
+            assert "not a readable tar" in str(error), error
+        else:
+            raise AssertionError(
+                f"{_suffix} encoding read as .apk")
     # An xz stream declaring a dictionary past the
     # evidence bound refuses as unreadable, however
     # small its output: decoder working memory is

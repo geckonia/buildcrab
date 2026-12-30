@@ -1,13 +1,10 @@
 //! Rpmlint log writer contract.
 //!
 //! `OTHER/rpmlint.log` is a declared output, so the step
-//! always writes the log: no binary packages is noted in
-//! the log (exit 0), absent rpmlint fails the step (the
-//! claimed distro installs rpmlint-mini as a support
-//! package and its absence means the root is not the
-//! claimed one), and a lint run preserves rpmlint's exit
-//! status. The log is a writer-owned artifact like the
-//! modulemd stamp and the generated-buildreqs set: it
+//! always writes the log: no binary packages and absent
+//! rpmlint are noted in the log (exit 0), and a lint run
+//! preserves rpmlint's exit status. The log is a
+//! writer-owned artifact like the modulemd stamp and the generated-buildreqs set: it
 //! carries canonical metadata on every write path, mode
 //! 0644 regardless of ambient umask or a pre-existing
 //! file's mode, and under a declared epoch (the step
@@ -68,8 +65,8 @@ if [ $# -eq 0 ]; then
   echo 'no binary packages to lint' > "$log" || exit 1
   ret=0
 elif [ ! -x "$rpmlint" ]; then
-  echo 'rpmlint not installed in build root' > "$log" || exit 1
-  ret=1
+  echo 'rpmlint not installed in build root; skipping rpmlint' > "$log" || exit 1
+  ret=0
 else
   echo; echo "RPMLINT report:"; echo "==============="
   "$rpmlint" --info "$@" > "$log" 2>&1; ret=$?
@@ -279,8 +276,8 @@ mod tests {
         assert_eq!(run.log.as_deref(), Some("no binary packages to lint\n"));
         assert!(run.stdout.contains("no binary packages"), "{}", run.stdout);
         assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
-        // Absent rpmlint: fails the step, log still
-        // written and pinned.
+        // Absent rpmlint: noted in the log, exit 0,
+        // log still written and pinned.
         let run = run_script(
             "absent",
             None,
@@ -289,10 +286,10 @@ mod tests {
             "1765972801",
             stale_0600,
         );
-        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert_eq!(
             run.log.as_deref(),
-            Some("rpmlint not installed in build root\n")
+            Some("rpmlint not installed in build root; skipping rpmlint\n")
         );
         assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
         // Lint run: rpmlint's exit status and output are

@@ -7199,11 +7199,21 @@ fn build_request(
     // build user's home; every other backend keeps the
     // collection TOPDIR shape. OTHER stays in TOPDIR either
     // way: `_statistics` and rpmlint collection read it there.
+    // Productcompose output is the stock PRODUCT directory:
+    // bs_worker annotates `.report` files there with the
+    // buildinfo version/release/buildtime/disturl and binary
+    // origins, so composer output in OTHER would publish a
+    // bare report stock never produces.
     let topdir = if backend == "rpm" { RPM_TOPDIR } else { TOPDIR };
+    let other = if backend == "productcompose" {
+        format!("{TOPDIR}/PRODUCT")
+    } else {
+        format!("{TOPDIR}/OTHER")
+    };
     let layout = RootLayout::new(context.root.clone())
         .and_then(|layout| layout.with_sources(format!("{topdir}/SOURCES")))
         .and_then(|layout| layout.with_build(format!("{topdir}/BUILD")))
-        .and_then(|layout| layout.with_other(format!("{TOPDIR}/OTHER")))
+        .and_then(|layout| layout.with_other(other))
         .and_then(|layout| layout.with_rpms(format!("{topdir}/RPMS")))
         .and_then(|layout| layout.with_srpms(format!("{topdir}/SRPMS")))
         .and_then(|layout| layout.with_home("home/abuild"))

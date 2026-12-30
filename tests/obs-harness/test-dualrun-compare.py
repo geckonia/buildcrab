@@ -11043,5 +11043,42 @@ _root, _problem = _obs_model.parse_xml_document(
 assert _problem is None, _problem
 assert _obs_model.buildinfo_modelled(_root, _expect) is False
 
+# SBOM/report build-time normalization: generation
+# timestamp, serial UUIDs and report buildtime normalize;
+# component/binary changes still diff.
+_sbom_a = (
+    '{"bomFormat":"CycloneDX","serialNumber":'
+    '"urn:uuid:dab2dbe8-d776-58eb-b669-f9a89dfdf12d",'
+    '"metadata":{"timestamp":"2026-12-30T07:46:02Z"},'
+    '"components":[{"name":"demo","hashes":'
+    '[{"alg":"SHA-256","content":"abc"}]}]}')
+_sbom_b = _sbom_a.replace(
+    "dab2dbe8-d776-58eb-b669-f9a89dfdf12d",
+    "56f723dd-637e-54ee-8066-2fb47fea8189").replace(
+    "2026-12-30T07:46:02Z", "2026-12-30T07:49:20Z")
+assert compare_mod.normalized_sbom(_sbom_a) == \
+    compare_mod.normalized_sbom(_sbom_b)
+assert compare_mod.normalized_sbom(_sbom_a) != \
+    compare_mod.normalized_sbom(
+        _sbom_b.replace('"abc"', '"def"'))
+assert compare_mod.normalized_sbom("not json") == "not json"
+_report_a = (
+    '<report version="1.0" release="1.2" '
+    'buildtime="1798616762" disturl="obs://x/p/s/abc-demo">'
+    '<binary name="content" version="1.0" release="1.1" '
+    'binaryarch="aarch64" project="p" repository="s" '
+    'package="content" arch="aarch64">'
+    'obs://p/s/aarch64/content-1.0-1.1.aarch64.rpm'
+    '</binary></report>')
+_report_b = _report_a.replace(
+    'buildtime="1798616762"', 'buildtime="1798616950"')
+assert compare_mod.normalized_report(_report_a) == \
+    compare_mod.normalized_report(_report_b)
+assert compare_mod.normalized_report(_report_a) != \
+    compare_mod.normalized_report(
+        _report_b.replace('version="1.0" release="1.1"',
+                          'version="2.0" release="1.1"', 1))
+assert compare_mod.normalized_report("not xml") == "not xml"
+
 print("dualrun compare tests passed")
 sys.exit(0)

@@ -8722,6 +8722,54 @@ try:
         _package, diffs = compare_mod.compare(
             stock, engine, backend="apk")
         assert not diffs, (_label, diffs)
+    # An unsafe listed .apk name is never opened: the
+    # loader diffs it, and content/meta outside the
+    # snapshot must not be read or echoed in index diffs.
+    stock = write_format_snapshot(tmp / "apk-unsafe-stock", "apk")
+    engine = write_format_snapshot(tmp / "apk-unsafe-engine", "apk")
+    add_apk_waived(engine)
+    _real = "buildcrab-hello-1.0-r0.apk"
+    _unsafe = "../" + _real
+    (engine / _real).write_bytes(
+        (engine / "files" / _real).read_bytes())
+    (engine / (_real + ".meta")).write_text(
+        (engine / "apk" / (_real + ".meta")).read_text().replace(
+            "Corpus package", "OUTSIDE-SNAPSHOT-MARKER"))
+    for _listing, _row in (
+            ("binaries.txt", _unsafe + "\n"),
+            ("binaries.tsv", _unsafe + "\t123\t1766000000\n")):
+        with open(engine / _listing, "a") as _handle:
+            _handle.write(_row)
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="apk")
+    assert any("not a safe relative path" in d for d in diffs), diffs
+    assert not any(
+        "OUTSIDE-SNAPSHOT-MARKER" in d for d in diffs), diffs
+    # Aggregate package evidence is total-capped: once
+    # the cap trips, later packages are not read at all
+    # and the cap diffs once, not per package.
+    _two = ["_buildenv", "_statistics",
+            "buildcrab-hello-1.0-r0.apk",
+            "buildcrab-other-1.0-r0.apk"]
+    stock = write_format_snapshot(
+        tmp / "apk-aggregate-stock", "apk", binaries=_two)
+    engine = write_format_snapshot(
+        tmp / "apk-aggregate-engine", "apk", binaries=_two)
+    add_apk_waived(engine)
+    _pkg = engine / "files" / "buildcrab-hello-1.0-r0.apk"
+    _meta = engine / "apk" / "buildcrab-hello-1.0-r0.apk.meta"
+    _cap = _pkg.stat().st_size + _meta.stat().st_size - 1
+    assert _cap >= max(
+        (engine / "files" / "APKINDEX.tar.gz").stat().st_size,
+        (engine / "files" / APK_TEST_KEY_NAME).stat().st_size)
+    _saved_cap = compare_mod.MAX_EVIDENCE_BYTES
+    compare_mod.MAX_EVIDENCE_BYTES = _cap
+    try:
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="apk")
+    finally:
+        compare_mod.MAX_EVIDENCE_BYTES = _saved_cap
+    assert sum("aggregate" in d for d in diffs) == 1, diffs
     # Install-script evidence: a changed script digest
     # between arms diffs (the corpus extra hook's shape).
     script_stock = frame_apk(

@@ -10366,10 +10366,13 @@ def compare(
                 # must not be read from outside the
                 # snapshot or echoed in index diffs.
                 # Retained package evidence is total-capped
-                # at the evidence cap, not per package.
+                # at the evidence cap, not per package:
+                # once the cap trips, later packages are
+                # not read at all.
                 content = None
                 meta = None
-                if safe_binary_name(name):
+                if safe_binary_name(name) and \
+                        retained <= MAX_EVIDENCE_BYTES:
                     try:
                         content = read_regular_bytes(
                             engine["dir"] / "files" / name)

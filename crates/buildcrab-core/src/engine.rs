@@ -5727,6 +5727,191 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn preinstall_image_blank_fields_apply_judged_values() {
+        // Blank numeric header fields judge as zero and
+        // extraction applies the judged values, never the
+        // tar extractor's defaults or its zero-mtime
+        // rewrite. (A root engine refuses blank ownership
+        // on files and symlinks at init instead; the test
+        // engine is not root.)
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for shape in [
+            "blank-mode",
+            "blank-uid",
+            "blank-gid",
+            "blank-mtime",
+            "zero-mtime",
+        ] {
+            let fixture = make_fixture();
+            let image = fixture.dir.path().join("image.tar");
+            {
+                let file = fs::File::create(&image).unwrap();
+                let mut builder = tar::Builder::new(file);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(4);
+                header.set_mode(0o644);
+                header.set_mtime(if shape == "zero-mtime" {
+                    0
+                } else {
+                    1_700_000_000
+                });
+                match shape {
+                    "blank-mode" => header.as_old_mut().mode = [b' '; 8],
+                    "blank-uid" => header.as_old_mut().uid = [b' '; 8],
+                    "blank-gid" => header.as_old_mut().gid = [b' '; 8],
+                    "blank-mtime" => header.as_old_mut().mtime = [b' '; 12],
+                    _ => {}
+                }
+                let name = b"usr/file";
+                header.as_old_mut().name[..name.len()].copy_from_slice(name);
+                header.set_cksum();
+                builder.append(&header, &b"data"[..]).unwrap();
+                // A symlink with blank ownership and mtime
+                // takes the judged zero mtime too.
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.as_old_mut().uid = [b' '; 8];
+                header.as_old_mut().mtime = [b' '; 12];
+                let name = b"usr/link";
+                header.as_old_mut().name[..name.len()].copy_from_slice(name);
+                let target = b"file";
+                header.as_old_mut().linkname[..target.len()].copy_from_slice(target);
+                header.set_cksum();
+                builder.append(&header, &b""[..]).unwrap();
+                builder.finish().unwrap();
+            }
+            let request = fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Success, "{shape}: {verdict:?}");
+            let root = fixture.request.root_layout().root();
+            let file = fs::metadata(root.join("usr/file")).unwrap();
+            let want_mode = if shape == "blank-mode" { 0 } else { 0o644 };
+            assert_eq!(file.mode() & 0o7777, want_mode, "{shape}");
+            let want_mtime = if matches!(shape, "blank-mtime" | "zero-mtime") {
+                0
+            } else {
+                1_700_000_000
+            };
+            assert_eq!(file.mtime(), want_mtime, "{shape}");
+            let link = fs::symlink_metadata(root.join("usr/link")).unwrap();
+            assert_eq!(link.mtime(), 0, "{shape}");
+            fs::set_permissions(root.join("usr/file"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn preinstall_image_pax_overrides_refuse_before_root() {
+        // Pax uid/gid/mtime overrides extraction cannot
+        // apply refuse at init instead of extracting header
+        // values in their place, root untouched.
+        for key in ["uid", "gid", "mtime"] {
+            let fixture = make_fixture();
+            let image = fixture.dir.path().join("image.tar");
+            {
+                let file = fs::File::create(&image).unwrap();
+                let mut builder = tar::Builder::new(file);
+                let value = if key == "mtime" {
+                    "1700000000.5"
+                } else {
+                    "1000"
+                };
+                let mut record = format!(" {key}={value}\n");
+                record = format!("{}{record}", record.len() + 2);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::XHeader);
+                header.set_size(record.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "pax", record.as_bytes())
+                    .unwrap();
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(4);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "usr/file", &b"data"[..])
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            let root = fixture.request.root_layout().root().to_owned();
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let request = fixture
+                .request
+                .clone()
+                .with_root_preparation(RootPreparation::Clean)
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{key}: {verdict:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{key}: refused image touched the root"
+            );
+        }
+    }
+
+    #[test]
+    fn preinstall_image_zstd_checksum_mismatch_refuses_before_root() {
+        // The ruzstd encoder writes a content checksum;
+        // flipping a stored checksum byte must refuse at
+        // init like stock zstd, never extract silently.
+        let fixture = make_fixture();
+        let plain = fixture.dir.path().join("image.tar");
+        write_preinstall_tar(
+            &plain,
+            &[("usr/lib/file", tar::EntryType::Regular, b"data", None)],
+        );
+        let bytes = fs::read(&plain).unwrap();
+        let mut out = ruzstd::encoding::compress_to_vec(
+            &bytes[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let last = out.len() - 1;
+        out[last] ^= 0xff;
+        let image = fixture.dir.path().join("image.tar.zst");
+        fs::write(&image, out).unwrap();
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_root_preparation(RootPreparation::Clean)
+            .with_preinstall_image(&image)
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
+    }
+
     #[test]
     fn multiline_diagnostic_preserved_in_verdict_and_summarized_in_stage() {
         let fixture = make_fixture();

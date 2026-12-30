@@ -25,7 +25,8 @@
 //! inside the root they resolve against the root, and
 //! extraction never follows them. Multi-member gzip and
 //! concatenated zstd frames decompress whole, as stock
-//! decompressors read them; trailing bytes after the tar
+//! decompressors read them, and a zstd frame carrying a
+//! content checksum verifies against it; trailing bytes after the tar
 //! end or the compression stream refuse instead of
 //! extracting a partial root as success. Modes, mtimes, and
 //! extended attributes are preserved (directory mode,
@@ -34,7 +35,13 @@
 //! children and child creation does not move its mtime);
 //! ownership is preserved when the engine runs as root and
 //! otherwise extracted as the engine user, the stock tar
-//! rule for a non-root extraction.
+//! rule for a non-root extraction. Blank numeric header
+//! fields judge as zero and extraction applies the judged
+//! values, never the tar extractor's defaults (blank
+//! ownership on a file or symlink refuses for a root
+//! engine, whose extractor would error on it
+//! mid-extraction); pax uid/gid/mtime overrides refuse
+//! instead of extracting header values in their place.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -91,6 +98,19 @@ impl Read for ZstdFrames {
                     return Ok(read);
                 }
                 let decoder = self.decoder.take().expect("decoder present");
+                // A frame carrying a content checksum
+                // verifies against it, as stock zstd
+                // refuses a mismatch: ruzstd reads the
+                // stored checksum but leaves the comparison
+                // to the caller.
+                if let Some(stored) = decoder.decoder.get_checksum_from_data()
+                    && decoder.decoder.get_calculated_checksum() != Some(stored)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "zstd frame content checksum does not match its content",
+                    ));
+                }
                 self.source = Some(decoder.into_inner());
                 continue;
             }
@@ -207,6 +227,11 @@ struct Member {
     mtime: u64,
     uid: u32,
     gid: u32,
+    /// A blank numeric field (judged zero) or a zero mtime:
+    /// the tar extractor defaults, errors on, or rewrites
+    /// those, so extraction applies the judged values
+    /// itself after unpacking.
+    apply_judged: bool,
 }
 
 fn normalize_relative(path: &Path) -> Option<PathBuf> {
@@ -286,6 +311,13 @@ fn judge_member<R: Read>(
                          a root missing them"
                     )));
                 }
+                if matches!(key, "uid" | "gid" | "mtime") {
+                    return Err(unsupported(format!(
+                        "preinstall_image {image:?} entry {entry_path:?} carries \
+                         a pax {key} override, which extraction cannot apply; \
+                         refusing a root judged on header values instead"
+                    )));
+                }
                 if key.starts_with("SCHILY.xattr.") && !kind.is_file() {
                     return Err(unsupported(format!(
                         "preinstall_image {image:?} entry {entry_path:?} carries \
@@ -325,18 +357,26 @@ fn judge_member<R: Read>(
         ))
     };
     // A blank numeric field reads as zero, as stock tar
-    // reads it; a non-blank unreadable one refuses.
+    // reads it; a non-blank unreadable one refuses. The
+    // tar extractor defaults or errors on blank fields
+    // (and rewrites a zero mtime to one), so a member
+    // carrying either takes the judged values from the
+    // fixup in extraction instead.
     let blank = |range: std::ops::Range<usize>| {
         header.as_bytes()[range]
             .iter()
             .all(|byte| *byte == 0 || *byte == b' ')
     };
-    let mode = if blank(100..108) {
+    let blank_mode = blank(100..108);
+    let blank_uid = blank(108..116);
+    let blank_gid = blank(116..124);
+    let blank_mtime = blank(136..148);
+    let mode = if blank_mode {
         0
     } else {
         header.mode().map_err(|error| field("mode", error))?
     } & 0o7777;
-    let mtime = if blank(136..148) {
+    let mtime = if blank_mtime {
         0
     } else {
         header.mtime().map_err(|error| field("mtime", error))?
@@ -347,7 +387,7 @@ fn judge_member<R: Read>(
              outside the representable range"
         )));
     }
-    let uid = u32::try_from(if blank(108..116) {
+    let uid = u32::try_from(if blank_uid {
         0
     } else {
         header.uid().map_err(|error| field("uid", error))?
@@ -358,7 +398,7 @@ fn judge_member<R: Read>(
              representable range"
         ))
     })?;
-    let gid = u32::try_from(if blank(116..124) {
+    let gid = u32::try_from(if blank_gid {
         0
     } else {
         header.gid().map_err(|error| field("gid", error))?
@@ -369,6 +409,24 @@ fn judge_member<R: Read>(
              representable range"
         ))
     })?;
+    // Blank ownership on a file or symlink refuses for a
+    // root engine: extraction preserves ownership there
+    // through the tar extractor, which errors on the blank
+    // field mid-extraction, after the root is cleaned.
+    // Non-root extraction takes the engine user, the stock
+    // rule, and directories and special nodes take the
+    // judged zero in their fixups.
+    #[cfg(unix)]
+    if (blank_uid || blank_gid)
+        && (kind.is_file() || kind.is_symlink())
+        && rustix::process::geteuid().is_root()
+    {
+        return Err(unsupported(format!(
+            "preinstall_image {image:?} entry {entry_path:?} carries a blank \
+             ownership field, which a root engine cannot extract \
+             consistently; refusing"
+        )));
+    }
     let mut hard_link_target = None;
     if kind.is_hard_link() || kind.is_symlink() {
         let target = entry.link_name().map_err(|error| {
@@ -442,6 +500,7 @@ fn judge_member<R: Read>(
         mtime,
         uid,
         gid,
+        apply_judged: blank_mode || blank_uid || blank_gid || blank_mtime || mtime == 0,
     })
 }
 
@@ -782,6 +841,27 @@ pub(crate) fn extract_image(image: &Path, root: &Path) -> Result<(), BackendErro
                         member.path
                     )));
                 }
+                // Blank numeric fields and a zero mtime
+                // take the judged values here: unpacking
+                // defaults or errors on the blanks and
+                // rewrites zero mtime. A hard link shares
+                // its target's inode, so the target's
+                // values stand and none apply.
+                #[cfg(unix)]
+                if member.apply_judged && (member.kind.is_file() || member.kind.is_symlink()) {
+                    chown_as_root(&destination, member.uid, member.gid, &member.path, image)?;
+                    if member.kind.is_file() {
+                        set_mode_and_mtime(
+                            &destination,
+                            member.mode,
+                            member.mtime,
+                            &member.path,
+                            image,
+                        )?;
+                    } else {
+                        set_mtime(&destination, member.mtime, &member.path, image)?;
+                    }
+                }
                 Ok(())
             }
         }
@@ -878,6 +958,16 @@ fn set_mode_and_mtime(
             ))
         },
     )?;
+    set_mtime(destination, mtime, member_path, image)
+}
+
+#[cfg(unix)]
+fn set_mtime(
+    destination: &Path,
+    mtime: u64,
+    member_path: &Path,
+    image: &Path,
+) -> Result<(), BackendError> {
     let times = rustix::fs::Timestamps {
         last_access: rustix::fs::Timespec {
             tv_sec: 0,

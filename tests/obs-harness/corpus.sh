@@ -184,10 +184,12 @@ require_loopback_base_url() {
             # missing or failing interpreter refuses by
             # name instead of reporting a valid ::1 as
             # non-loopback; the refused value stays out
-            # of every diagnostic. The snippet exits 1
-            # only for an invalid or non-loopback
-            # address, 2 when its imports fail, and any
-            # other status is an interpreter failure.
+            # of every diagnostic. The snippet exits 0
+            # for ::1 and 3 only for an invalid or
+            # non-loopback address; any other status
+            # (1/2/126/... from a python3 that fails to
+            # start or import) is an interpreter
+            # failure, never aliased to invalid-address.
             if ! command -v python3 >/dev/null 2>&1; then
                 echo "$caller: python3 is required to validate an IPv6 loopback base URL; refusing" >&2
                 return 1
@@ -201,12 +203,12 @@ except Exception:
 try:
     address = ipaddress.IPv6Address(sys.argv[1])
 except ValueError:
-    sys.exit(1)
-sys.exit(0 if address == ipaddress.IPv6Address("::1") else 1)
+    sys.exit(3)
+sys.exit(0 if address == ipaddress.IPv6Address("::1") else 3)
 ' "$host" 2>/dev/null || python_status=$?
             case "$python_status" in
                 0) ;;
-                1)
+                3)
                     echo "$refuse" >&2
                     return 1
                     ;;

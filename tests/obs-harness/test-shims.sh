@@ -1287,6 +1287,35 @@ fi
 if grep -qF "[::1]" "$tmp/loopback-url.out"; then
     fail_test "missing-python3 refusal echoed the refused value"
 fi
+# A python3 that fails to start (exit 1, e.g. a broken
+# PYTHONHOME) must not alias the invalid-address case:
+# a valid ::1 refuses naming the interpreter failure,
+# never as a non-loopback URL, without echoing it.
+mkdir -p "$tmp/failing-python-bin"
+for tool in dirname tr; do
+    ln -s "$(command -v "$tool")" "$tmp/failing-python-bin/$tool"
+done
+cat >"$tmp/failing-python-bin/python3" <<'STUB'
+#!/bin/sh
+exit 1
+STUB
+chmod +x "$tmp/failing-python-bin/python3"
+if env PATH="$tmp/failing-python-bin" \
+    "GEECTL_LIVE_URL=http://[::1]:3000" \
+    BACKEND_CONTAINER=none \
+    "$(command -v bash)" "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/loopback-url.out" 2>&1; then
+    fail_test "provision-fixture accepted an IPv6 base URL with a failing python3"
+fi
+grep -qF "provision-fixture (GEECTL_LIVE_URL): python3 failed to validate an IPv6 loopback base URL; refusing" \
+    "$tmp/loopback-url.out" \
+    || fail_test "failing-python3 refusal unnamed: $(cat "$tmp/loopback-url.out")"
+if grep -qF "is not a loopback" "$tmp/loopback-url.out"; then
+    fail_test "failing python3 reported as a non-loopback URL"
+fi
+if grep -qF "[::1]" "$tmp/loopback-url.out"; then
+    fail_test "failing-python3 refusal echoed the refused value"
+fi
 # FRONTEND_PORT rides into the same base URL in the
 # driver and stand-up: a port value carrying userinfo
 # syntax refuses there too, before any request or

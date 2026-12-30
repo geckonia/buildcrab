@@ -3497,13 +3497,200 @@ fn check_dsc_cross_fields(
     Ok(())
 }
 
+/// The archive member judge shared by the steps that
+/// extract recipe archive content in the root
+/// (debtransform orig/debian/zip archives, the
+/// `build.origtar` delta tarball): shell functions
+/// judging the member list by type and name together
+/// before any extraction, so a symlink member with a
+/// later member through it, a hard link naming anything
+/// but an earlier regular file member, a special file,
+/// a setuid/setgid mode, an absolute or traversal name,
+/// and a member changing an earlier member type all
+/// refuse before the extractor writes anything, whatever
+/// the extractor version would do with the shape. The
+/// name list and the verbose listing correlate by member
+/// order; a listing that does not parse or does not
+/// match its name list refuses. Kinds: `orig` (one
+/// top-level directory, links modelled, prints the top),
+/// `debtar` (regular files and directories only), `zip`
+/// (like `orig` without the top-level rule, judged
+/// before conversion).
+const ARCHIVE_JUDGE_SH: &str = r#"judge_members() {
+  awk -v kind="$1" -v label="$2" -v names="$3" '
+    function refuse(message) {
+      print label ": " message > "/dev/stderr"
+      bad = 1
+      exit 1
+    }
+    function normalize(name,    count, parts, i, out) {
+      if (substr(name, 1, 1) == "/") {
+        refuse("member " name " is an absolute path")
+      }
+      count = split(name, parts, "/")
+      out = ""
+      for (i = 1; i <= count; i++) {
+        if (parts[i] == "" || parts[i] == ".") continue
+        if (parts[i] == "..") {
+          refuse("member " name " carries a traversal component")
+        }
+        out = (out == "") ? parts[i] : out "/" parts[i]
+      }
+      return out
+    }
+    function check_ancestors(path, name,    count, parts, i, prefix) {
+      count = split(path, parts, "/")
+      prefix = ""
+      for (i = 1; i < count; i++) {
+        prefix = (prefix == "") ? parts[i] : prefix "/" parts[i]
+        if (prefix in symlinks) {
+          refuse("member " name " traverses symlink member " prefix)
+        }
+        if ((prefix in seen) && seen[prefix] != "d") {
+          refuse("member " name " is under non-directory member " prefix)
+        }
+        if (!(prefix in seen)) seen[prefix] = "d"
+      }
+    }
+    BEGIN {
+      count = 0
+      while ((getline line < names) > 0) {
+        count++
+        member[count] = line
+      }
+      close(names)
+      judged = 0
+      footer = -1
+      top = ""
+    }
+    {
+      line = $0
+      if (kind == "zip") {
+        if (line ~ /^Archive:/ || line ~ /^Zip file size:/ || line == "") next
+        if (line ~ /^[0-9]+ files?,/) {
+          split(line, fields, " ")
+          footer = fields[1] + 0
+          next
+        }
+      }
+      space = index(line, " ")
+      if (space == 0) refuse("unparsable archive listing line")
+      mode = substr(line, 1, space - 1)
+      if (mode !~ /^[A-Za-z?-][rwxstSTa-]+$/ || length(mode) < 7 || length(mode) > 10) {
+        refuse("unparsable member mode in archive listing")
+      }
+      judged++
+      if (judged > count) {
+        refuse("archive listing carries more members than its name list")
+      }
+      name = member[judged]
+      if (name == "") refuse("archive carries a member with an empty name")
+      type = substr(mode, 1, 1)
+      if (length(mode) == 10 && (substr(mode, 4, 1) ~ /[sS]/ || substr(mode, 7, 1) ~ /[sS]/)) {
+        refuse("member " name " carries a setuid or setgid mode")
+      }
+      slash = (substr(name, length(name), 1) == "/")
+      if (type == "?") type = slash ? "d" : "-"
+      if (kind == "zip" && type == "-" && slash) type = "d"
+      if (kind != "zip" && type != "d" && slash) {
+        refuse("member " name " is not a directory but names a directory path")
+      }
+      if (kind == "debtar") {
+        if (type != "-" && type != "d") {
+          refuse("member " name " has type " type "; debian archives carry only regular files and directories")
+        }
+      } else if (kind == "zip") {
+        if (type != "-" && type != "d" && type != "l") {
+          refuse("member " name " has type " type "; source archives carry only regular files, directories, and symlinks")
+        }
+      } else if (type != "-" && type != "d" && type != "l" && type != "h") {
+        refuse("member " name " has type " type "; source archives carry only regular files, directories, and links")
+      }
+      path = normalize(name)
+      if (path == "") {
+        if (type != "d") {
+          refuse("member " name " names the extraction root but is not a directory")
+        }
+        next
+      }
+      if (kind == "orig") {
+        split(path, fields, "/")
+        if (top == "") top = fields[1]
+        else if (fields[1] != top) {
+          refuse("member " name " is outside the single top-level directory " top)
+        }
+        if (path == top && type != "d") {
+          refuse("top-level member " name " is not a directory")
+        }
+      }
+      check_ancestors(path, name)
+      if (path in seen) {
+        if (seen[path] != type) {
+          refuse("member " name " changes the type of an earlier member")
+        }
+        if (type == "l" || type == "h") {
+          refuse("member " name " duplicates an earlier link member")
+        }
+      }
+      if (type == "h") {
+        rest = line
+        if (!match(rest, /^[^ ]+ +[^ ]+ +[0-9]+ +[0-9-]+ +[0-9:]+ +/)) {
+          refuse("unparsable hard link member " name)
+        }
+        rest = substr(rest, RLENGTH + 1)
+        prefix = name " link to "
+        if (substr(rest, 1, length(prefix)) != prefix) {
+          refuse("unparsable hard link member " name)
+        }
+        target = normalize(substr(rest, length(prefix) + 1))
+        if (!(target in regular)) {
+          refuse("hard link member " name " does not name an earlier regular file member")
+        }
+      }
+      seen[path] = type
+      if (type == "l") symlinks[path] = 1
+      if (type == "-") regular[path] = 1
+    }
+    END {
+      if (bad) exit 1
+      if (judged != count) {
+        refuse("archive listing does not match its name list")
+      }
+      if (kind == "zip" && footer != judged) {
+        refuse("archive listing does not match its member count")
+      }
+      if (kind == "orig") {
+        if (top == "") refuse("archive carries no top-level directory")
+        print top
+      }
+    }' "$4"
+}
+judge_tar() {
+  tar --quoting-style=escape -tf "$2" > "$4.names" \
+    || { echo "cannot list $3" >&2; return 1; }
+  tar --quoting-style=escape --numeric-owner -tvf "$2" > "$4.verbose" \
+    || { echo "cannot list $3" >&2; return 1; }
+  judge_members "$1" "$3" "$4.names" "$4.verbose"
+}
+judge_zip() {
+  unzip -Z1 -- "$2" > "$4.names" \
+    || { echo "cannot list $3" >&2; return 1; }
+  unzip -Z -l -- "$2" > "$4.verbose" \
+    || { echo "cannot list $3" >&2; return 1; }
+  judge_members "$1" "$3" "$4.names" "$4.verbose"
+}
+"#;
+
 /// The in-root debtransform step: generate the source
 /// package the declaration modelled (orig tarball, diff or
 /// debian tarball, rewritten `.dsc` with checksums) under
 /// the layout build directory, where the extract step then
 /// unpacks it with `dpkg-source`. Archive contents are
-/// judged here, where they can be read: traversal entries,
-/// links and special files in a debian archive, a debian
+/// judged here, where they can be read, by type and name
+/// together before any extraction (see
+/// `ARCHIVE_JUDGE_SH`): traversal entries, a member
+/// through a symlink member, links and special files in
+/// a debian archive, a debian
 /// file present in both an archive and as a sibling, binary
 /// content in the diff form, and a missing or mismatched
 /// changelog/control all fail naming the construct. Values
@@ -3537,7 +3724,8 @@ clamped_tar() {
     --mtime="@$SOURCE_DATE_EPOCH" --clamp-mtime \
     --pax-option=delete=atime,delete=ctime "$@"
 }
-src=$1; build=$2; manifest=$3
+"#;
+    const SCRIPT_BODY: &str = r#"src=$1; build=$2; manifest=$3
 get() { awk -F '\t' -v k="$1" '$1 == k { print $2; exit }' "$manifest"; }
 format=$(get format); source=$(get source); version=$(get version)
 tarfile=$(get tar); orig=$(get orig); artifact=$(get artifact); dsc=$(get dsc)
@@ -3566,8 +3754,10 @@ case $tarfile in
   *.tar.zst) gzip -n -c "$tarpath" > "$out/$orig" ;;
   *.zip)
     command -v unzip >/dev/null 2>&1 || fail "unzip not in build root; cannot convert $tarfile"
+    judge_zip zip "$tarpath" "$tarfile" "$out/.zip-list" \
+      || fail "source archive $tarfile refused by member judging"
     mkdir -p "$build/deb-zip-tmp"
-    unzip -q -d "$build/deb-zip-tmp" -- "$tarpath" \
+    unzip -q -o -d "$build/deb-zip-tmp" -- "$tarpath" \
       || fail "cannot extract $tarfile"
     (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n > "$out/$orig") \
       || fail "cannot convert $tarfile"
@@ -3579,18 +3769,13 @@ case $tarfile in
     zip_converted=1 ;;
   *) fail "source archive $tarfile is not modelled" ;;
 esac
-# Judge the orig archive: one top-level directory, no
-# traversal or absolute entries. The debian/ tree it may
-# already carry is the overlay base.
-tar -tf "$out/$orig" > "$out/.orig-list" || fail "cannot list $tarfile"
-top=$(awk '
-  { name = $0; sub(/^\.\//, "", name); if (name == "") next;
-    if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) exit 1;
-    split(name, parts, "/");
-    if (top == "") top = parts[1];
-    else if (parts[1] != top) exit 1 }
-  END { if (top == "") exit 1; print top }' "$out/.orig-list") \
-  || fail "source archive $tarfile does not carry a single top-level directory"
+# Judge the orig archive by type and name before
+# extraction: one top-level directory, no traversal or
+# absolute entries, no member through a symlink member.
+# The debian/ tree it may already carry is the overlay
+# base.
+top=$(judge_tar orig "$out/$orig" "$tarfile" "$out/.orig-list") \
+  || fail "source archive $tarfile refused by member judging"
 [ "$top" != debian ] || fail "source archive $tarfile top-level directory is debian/"
 tar -xf "$out/$orig" -C "$origtree" --no-same-owner \
   || fail "cannot extract $tarfile"
@@ -3630,10 +3815,8 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
       || fail "cannot decode converted $name"
     archive=$out/.debtar-plain
   fi
-  tar -tf "$archive" > "$out/.debtar-list" || fail "cannot list $name"
-  awk '{ name = $0; sub(/^\.\//, "", name); if (name == "") next;
-         if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) exit 1 }' \
-    "$out/.debtar-list" || fail "debian archive $name carries a traversal entry"
+  judge_tar debtar "$archive" "$name" "$out/.debtar-list" \
+    || fail "debian archive $name refused by member judging"
   tmp=$build/deb-debtar-tmp; rm -rf "$tmp"; mkdir -p "$tmp"
   tar -xf "$archive" -C "$tmp" --no-same-owner \
     || fail "cannot extract debian archive $name"
@@ -3956,7 +4139,7 @@ cp "$out/$orig" "$build/$orig"
 if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
 "#;
     let script = format!(
-        "{SCRIPT_HEAD}{EPOCH_DERIVE_SCRIPT}\n\
+        "{SCRIPT_HEAD}{ARCHIVE_JUDGE_SH}{SCRIPT_BODY}{EPOCH_DERIVE_SCRIPT}\n\
          buildcrab_derive_epoch \"$staging/debian/changelog\"\n{SCRIPT_TAIL}"
     );
     let mut step = Step::build(
@@ -4636,54 +4819,68 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
 /// stock exports it before moving the source tree: through
 /// its pristine-tar delta when one is present, gzipped
 /// otherwise, and the directory then leaves the tree so the
-/// source build does not carry it. The delta form extracts
-/// the tarball to a fresh temporary directory and recreates
-/// from its single top directory, as stock does; a root
-/// without `pristine-tar`, a tarball without exactly one top
-/// directory, and an export name already present beside the
-/// source root refuse naming the construct. Values travel
-/// as positional parameters, tar/delta/output triples with
-/// an empty delta for the gzip form, never interpolated.
+/// source build does not carry it. The delta form judges
+/// the tarball members by type and name (see
+/// `ARCHIVE_JUDGE_SH`), extracts it to a fresh temporary
+/// directory, and recreates from its single top directory,
+/// as stock does; a root without `pristine-tar`, a tarball
+/// without exactly one top directory, and an export name
+/// already present beside the source root refuse naming
+/// the construct. Values travel as positional parameters,
+/// tar/delta/output triples with an empty delta for the
+/// gzip form, never interpolated.
 fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; umask 0022; \
-        fail() { echo \"build.origtar export: $1\" >&2; exit 1; }; \
-        test -d build.origtar || fail 'no build.origtar directory'; \
-        test ! -L build.origtar || fail 'build.origtar is a symlink'; \
-        root=$PWD; \
-        while [ $# -ge 3 ]; do \
-        tar=$1; delta=$2; output=$3; shift 3; \
-        test -f \"build.origtar/$tar\" || fail \"$tar is not a regular file\"; \
-        test ! -L \"build.origtar/$tar\" || fail \"$tar is a symlink\"; \
-        test ! -e \"../$output\" || fail \"$output already exists beside the source root\"; \
-        test ! -L \"../$output\" || fail \"$output is a symlink beside the source root\"; \
-        if [ -n \"$delta\" ]; then \
-        test -f \"build.origtar/$delta\" || fail \"$delta is not a regular file\"; \
-        test ! -L \"build.origtar/$delta\" || fail \"$delta is a symlink\"; \
-        command -v pristine-tar >/dev/null 2>&1 \
-        || fail 'pristine-tar is not installed in the build root'; \
-        tmp=$(mktemp -d \"$root/.buildcrab-origtar.XXXXXX\") \
-        || fail 'cannot create a temporary directory'; \
-        tar -xf \"build.origtar/$tar\" -C \"$tmp\" \
-        || { rm -rf \"$tmp\"; fail \"cannot extract $tar\"; }; \
-        count=0; top=; \
-        for entry in \"$tmp\"/* \"$tmp\"/.[!.]*; do \
-        [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue; \
-        count=$((count + 1)); top=$entry; done; \
-        if [ \"$count\" -ne 1 ] || [ ! -d \"$top\" ] || [ -L \"$top\" ]; then \
-        rm -rf \"$tmp\"; \
-        fail \"$tar does not carry exactly one top directory\"; fi; \
-        (cd \"$top\" && pristine-tar gentar \"$root/build.origtar/$delta\" \
-        \"$root/../$output\") \
-        || { rm -rf \"$tmp\"; fail \"pristine-tar recreation of $output failed\"; }; \
-        rm -rf \"$tmp\"; \
-        else \
-        gzip -n -c \"build.origtar/$tar\" > \"../$output\" \
-        || fail \"cannot gzip $tar\"; \
-        fi; \
-        test -f \"../$output\" || fail \"$output was not exported\"; \
-        done; \
-        rm -rf build.origtar";
-    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-origtar".into()];
+    const SCRIPT_HEAD: &str = r#"set -eu; umask 0022
+fail() { echo "build.origtar export: $1" >&2; exit 1; }
+"#;
+    const SCRIPT_BODY: &str = r#"test -d build.origtar || fail 'no build.origtar directory'
+test ! -L build.origtar || fail 'build.origtar is a symlink'
+root=$PWD
+while [ $# -ge 3 ]; do
+  tar=$1; delta=$2; output=$3; shift 3
+  test -f "build.origtar/$tar" || fail "$tar is not a regular file"
+  test ! -L "build.origtar/$tar" || fail "$tar is a symlink"
+  test ! -e "../$output" || fail "$output already exists beside the source root"
+  test ! -L "../$output" || fail "$output is a symlink beside the source root"
+  if [ -n "$delta" ]; then
+    test -f "build.origtar/$delta" || fail "$delta is not a regular file"
+    test ! -L "build.origtar/$delta" || fail "$delta is a symlink"
+    command -v pristine-tar >/dev/null 2>&1 \
+      || fail 'pristine-tar is not installed in the build root'
+    list=$(mktemp "$root/.buildcrab-origtar-list.XXXXXX") \
+      || fail 'cannot create a temporary file'
+    if ! judge_tar orig "build.origtar/$tar" "$tar" "$list" >/dev/null; then
+      rm -f "$list" "$list.names" "$list.verbose"
+      fail "$tar refused by member judging"
+    fi
+    rm -f "$list" "$list.names" "$list.verbose"
+    tmp=$(mktemp -d "$root/.buildcrab-origtar.XXXXXX") \
+      || fail 'cannot create a temporary directory'
+    tar -xf "build.origtar/$tar" -C "$tmp" --no-same-owner \
+      || { rm -rf "$tmp"; fail "cannot extract $tar"; }
+    count=0; top=
+    for entry in "$tmp"/* "$tmp"/.[!.]*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      count=$((count + 1)); top=$entry
+    done
+    if [ "$count" -ne 1 ] || [ ! -d "$top" ] || [ -L "$top" ]; then
+      rm -rf "$tmp"
+      fail "$tar does not carry exactly one top directory"
+    fi
+    (cd "$top" && pristine-tar gentar "$root/build.origtar/$delta" \
+      "$root/../$output") \
+      || { rm -rf "$tmp"; fail "pristine-tar recreation of $output failed"; }
+    rm -rf "$tmp"
+  else
+    gzip -n -c "build.origtar/$tar" > "../$output" \
+      || fail "cannot gzip $tar"
+  fi
+  test -f "../$output" || fail "$output was not exported"
+done
+rm -rf build.origtar
+"#;
+    let script = format!("{SCRIPT_HEAD}{ARCHIVE_JUDGE_SH}{SCRIPT_BODY}");
+    let mut args = vec!["-c".into(), script, "deb-origtar".into()];
     for entry in entries {
         args.push(entry.tar.clone());
         args.push(entry.delta.clone().unwrap_or_default());
@@ -5388,47 +5585,89 @@ fn lintian_step(artifact_dir: &Path, exact_changes: Option<String>) -> Result<St
     Ok(step)
 }
 
-/// The sbuild `--dist` value for the request target: a
-/// modelled Debian codename or suite, from the distro id
-/// itself (`trixie`) or from the `debian`/`Debian` id with
-/// its release (`13` or `trixie`), and the modelled Ubuntu
-/// codenames from `ubuntu`/`Ubuntu` with its release. A
-/// missing or unmodelled mapping refuses naming the target:
-/// sbuild selects its chroot tarball and archive by dist, so
-/// guessing one builds against a different distribution.
-fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
-    const CODENAMES: &[&str] = &[
-        "bullseye",
-        "bookworm",
-        "trixie",
-        "forky",
-        "sid",
-        "unstable",
-        "testing",
-        "stable",
-        "oldstable",
-    ];
+/// The sbuild `--dist` value for the request target.
+/// A codename-shaped value (alphabetic segments joined
+/// by hyphens, `trixie`, `bookworm-backports`) passes
+/// through to sbuild from the distro id itself or from
+/// a `debian`/`ubuntu` id with its release: sbuild
+/// selects its chroot tarball and archive by dist and
+/// fails closed on a dist it does not carry, so an
+/// older or newer codename needs no local allowlist.
+/// A numeric release maps only where the codename is
+/// known (`debian` `13`, `ubuntu` `24.04`); an unknown
+/// numeric shape, a family id with no release, a
+/// release codename known to belong to the other
+/// family (`debian` with `jammy`), and an id/release
+/// pair naming different distributions refuse naming
+/// the target instead of guessing one.
+fn sbuild_dist(request: &BuildRequest) -> Result<String, BackendError> {
+    fn codename_shape(value: &str) -> Option<String> {
+        let lower = value.to_ascii_lowercase();
+        let shaped = lower.len() >= 2
+            && lower.split('-').all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+            });
+        shaped.then_some(lower)
+    }
+    fn numeric_codename(family: &str, release: &str) -> Option<&'static str> {
+        match (family, release) {
+            ("debian", "11") => Some("bullseye"),
+            ("debian", "12") => Some("bookworm"),
+            ("debian", "13") => Some("trixie"),
+            ("debian", "14") => Some("forky"),
+            ("ubuntu", "22.04") => Some("jammy"),
+            ("ubuntu", "24.04") => Some("noble"),
+            ("ubuntu", "25.04") => Some("plucky"),
+            _ => None,
+        }
+    }
+    fn codename(value: &str) -> Option<String> {
+        codename_shape(value).filter(|name| name != "debian" && name != "ubuntu")
+    }
+    fn known_family(name: &str) -> Option<&'static str> {
+        match name.split('-').next().unwrap_or_default() {
+            "bullseye" | "bookworm" | "trixie" | "forky" | "sid" | "unstable" | "testing"
+            | "stable" | "oldstable" | "experimental" => Some("debian"),
+            "jammy" | "noble" | "plucky" => Some("ubuntu"),
+            _ => None,
+        }
+    }
     let id = request.distro().id();
     let release = request.distro().release();
-    let mapped = match (id, release) {
-        (codename, None) if CODENAMES.contains(&codename) => {
-            CODENAMES.iter().find(|known| **known == codename).copied()
-        }
-        (codename, Some(release)) if CODENAMES.contains(&codename) && codename == release => {
-            CODENAMES.iter().find(|known| **known == codename).copied()
-        }
-        ("debian" | "Debian", Some("11" | "bullseye")) => Some("bullseye"),
-        ("debian" | "Debian", Some("12" | "bookworm")) => Some("bookworm"),
-        ("debian" | "Debian", Some("13" | "trixie")) => Some("trixie"),
-        ("debian" | "Debian", Some("14" | "forky")) => Some("forky"),
-        ("ubuntu" | "Ubuntu", Some("22.04" | "jammy")) => Some("jammy"),
-        ("ubuntu" | "Ubuntu", Some("24.04" | "noble")) => Some("noble"),
-        ("ubuntu" | "Ubuntu", Some("25.04" | "plucky")) => Some("plucky"),
-        _ => None,
+    let family = id.to_ascii_lowercase();
+    let mapped = if family == "debian" || family == "ubuntu" {
+        release.and_then(|release| {
+            numeric_codename(&family, release)
+                .map(str::to_owned)
+                .or_else(|| {
+                    if release
+                        .bytes()
+                        .next()
+                        .is_some_and(|byte| byte.is_ascii_digit())
+                    {
+                        None
+                    } else {
+                        codename(release)
+                            .filter(|name| known_family(name).is_none_or(|known| known == family))
+                    }
+                })
+        })
+    } else {
+        codename(id).and_then(|name| match release {
+            None => Some(name),
+            Some(release)
+                if codename(release).as_deref() == Some(name.as_str())
+                    || numeric_codename("debian", release) == Some(name.as_str())
+                    || numeric_codename("ubuntu", release) == Some(name.as_str()) =>
+            {
+                Some(name)
+            }
+            Some(_) => None,
+        })
     };
     mapped.ok_or_else(|| {
         BackendError::Unsupported(format!(
-            "deb distro {id:?} release {:?} has no modelled sbuild --dist \
+            "deb distro {id:?} release {:?} has no sbuild --dist \
              mapping; provider-owns-root refuses instead of building against \
              a guessed distribution",
             release.unwrap_or_default()
@@ -7124,6 +7363,82 @@ mod tests {
     }
 
     #[test]
+    fn provider_owns_root_sbuild_dist_codename_passthrough() {
+        use buildcrab_core::contract::DistroConfig;
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let provider = |distro: DistroConfig| {
+            DebBackend::new().plan(&PlanContext::new(
+                &request.clone().with_distro(distro),
+                ExecutionMode::ProviderOwnsRoot,
+            ))
+        };
+        let distro = |id: &str, release: Option<&str>| {
+            let config = DistroConfig::new(id).unwrap();
+            match release {
+                Some(release) => config.with_release(release).unwrap(),
+                None => config,
+            }
+        };
+        // Codename-shaped targets pass through to sbuild,
+        // which fails closed on a dist it does not carry:
+        // older and newer codenames, suites, and
+        // capitalised spellings need no local allowlist,
+        // and a numeric release naming the same codename
+        // agrees with it.
+        for (id, release, dist) in [
+            ("buster", None, "buster"),
+            ("debian", Some("buster"), "buster"),
+            ("Debian", Some("Buster"), "buster"),
+            ("resolute", None, "resolute"),
+            ("ubuntu", Some("resolute"), "resolute"),
+            ("bookworm-backports", None, "bookworm-backports"),
+            ("debian", Some("bookworm-backports"), "bookworm-backports"),
+            ("Trixie", None, "trixie"),
+            ("sid", None, "sid"),
+            ("jammy", Some("22.04"), "jammy"),
+            ("trixie", Some("13"), "trixie"),
+            ("debian", Some("sid"), "sid"),
+            ("ubuntu", Some("plucky"), "plucky"),
+            ("example", None, "example"),
+        ] {
+            let plan = provider(distro(id, release))
+                .unwrap_or_else(|error| panic!("{id}/{release:?} plans: {error}"));
+            let args = plan.build_steps()[1]
+                .command
+                .resolved_args("/buildroot")
+                .unwrap();
+            assert!(
+                args.contains(&format!("--dist={dist}")),
+                "{id}/{release:?}: {args:?}"
+            );
+        }
+        // Unknown numeric shapes, a family id naming
+        // itself as its release, and id/release pairs
+        // naming different distributions refuse.
+        for (id, release) in [
+            ("debian", Some("10")),
+            ("ubuntu", Some("26.04")),
+            ("debian", Some("debian")),
+            ("ubuntu", Some("ubuntu")),
+            ("DEBIAN", None),
+            ("13", None),
+            ("trixie", Some("bookworm")),
+            ("trixie", Some("12")),
+            ("debian", Some("jammy")),
+            ("ubuntu", Some("trixie")),
+            ("debian", Some("noble-backports")),
+        ] {
+            let error = provider(distro(id, release)).unwrap_err();
+            assert!(
+                error.to_string().contains("--dist"),
+                "{id}/{release:?}: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn provider_owns_root_refuses_unhonourable_shapes() {
         use buildcrab_core::contract::{DependencyRef, DistroConfig};
         let (dir, request) =
@@ -7131,15 +7446,21 @@ mod tests {
         let provider = |request: &BuildRequest| {
             DebBackend::new().plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
         };
-        // Unknown dist mapping and a debian target with no
-        // release refuse naming the dist.
+        // A family target with no release and an unknown
+        // numeric release refuse naming the dist: the
+        // codename for a numeric shape is not guessed.
         for distro in [
             DistroConfig::new("debian").unwrap(),
+            DistroConfig::new("ubuntu").unwrap(),
             DistroConfig::new("debian")
                 .unwrap()
                 .with_release("99")
                 .unwrap(),
-            DistroConfig::new("example").unwrap(),
+            DistroConfig::new("ubuntu")
+                .unwrap()
+                .with_release("20.04")
+                .unwrap(),
+            DistroConfig::new("debian-13").unwrap(),
         ] {
             let error = provider(&request.clone().with_distro(distro)).unwrap_err();
             assert!(error.to_string().contains("--dist"), "{error}");
@@ -11460,7 +11781,15 @@ mod tests {
         orig_links: &[(&str, &str)],
     ) -> (PathBuf, std::process::Output) {
         run_transform_inner(
-            dsc, files, tarball, orig_files, orig_links, false, None, None,
+            dsc,
+            files,
+            tarball,
+            orig_files,
+            orig_links,
+            false,
+            None,
+            None,
+            &[],
         )
     }
 
@@ -11475,6 +11804,7 @@ mod tests {
         corrupt_bz2: bool,
         obscpio: Option<&[u8]>,
         declared_epoch: Option<&str>,
+        prebuilt: &[(&str, &[u8])],
     ) -> (PathBuf, std::process::Output) {
         use std::os::unix::fs::PermissionsExt;
         let (dir, request) = transform_fixture(dsc, files);
@@ -11489,45 +11819,50 @@ mod tests {
         let script = step.command.args()[1].to_string();
         let program = step.command.program().to_owned();
         let orig_src = dir.join("orig-src");
-        for (name, content) in orig_files {
-            let path = orig_src.join("hello-1.0").join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-        for (name, target) in orig_links {
-            let path = orig_src.join("hello-1.0").join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(target, path).unwrap();
-        }
-        if tarball.ends_with(".zip") {
-            write_stored_zip(&dir.join(tarball), &orig_src);
-        } else {
-            let status = std::process::Command::new("tar")
-                .args([if corrupt_bz2 {
-                    "-cjf"
-                } else if tarball.ends_with(".tar") {
-                    "-cf"
-                } else {
-                    "-czf"
-                }])
-                .arg(dir.join(tarball))
-                .arg("-C")
-                .arg(&orig_src)
-                .arg("hello-1.0")
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        if corrupt_bz2 {
-            // Corrupt the stream tail: the tar payload still
-            // decompresses whole, so only the decompressor's
-            // own exit status carries the failure.
-            let mut data = std::fs::read(dir.join(tarball)).unwrap();
-            let index = data.len() - 5;
-            data[index] ^= 0xff;
-            std::fs::write(dir.join(tarball), data).unwrap();
+        if !prebuilt.iter().any(|(name, _)| *name == tarball) {
+            for (name, content) in orig_files {
+                let path = orig_src.join("hello-1.0").join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            for (name, target) in orig_links {
+                let path = orig_src.join("hello-1.0").join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(target, path).unwrap();
+            }
+            if tarball.ends_with(".zip") {
+                write_stored_zip(&dir.join(tarball), &orig_src);
+            } else {
+                let status = std::process::Command::new("tar")
+                    .args([if corrupt_bz2 {
+                        "-cjf"
+                    } else if tarball.ends_with(".tar") {
+                        "-cf"
+                    } else {
+                        "-czf"
+                    }])
+                    .arg(dir.join(tarball))
+                    .arg("-C")
+                    .arg(&orig_src)
+                    .arg("hello-1.0")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            if corrupt_bz2 {
+                // Corrupt the stream tail: the tar payload still
+                // decompresses whole, so only the decompressor's
+                // own exit status carries the failure.
+                let mut data = std::fs::read(dir.join(tarball)).unwrap();
+                let index = data.len() - 5;
+                data[index] ^= 0xff;
+                std::fs::write(dir.join(tarball), data).unwrap();
+            }
         }
         let _ = std::fs::remove_dir_all(&orig_src);
+        for (name, bytes) in prebuilt {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
         let build = dir.join("build");
         let transform_dir = build.join("deb-transform");
         std::fs::create_dir_all(&transform_dir).unwrap();
@@ -12878,6 +13213,7 @@ mod tests {
             false,
             None,
             Some("1767225600"),
+            &[],
         );
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -12915,6 +13251,7 @@ mod tests {
             true,
             None,
             None,
+            &[],
         );
         assert!(
             !output.status.success(),
@@ -12978,6 +13315,7 @@ mod tests {
             false,
             Some(&bytes),
             None,
+            &[],
         );
         assert!(
             output.status.success(),
@@ -13015,6 +13353,7 @@ mod tests {
             false,
             Some(&bytes),
             None,
+            &[],
         );
         assert!(!output.status.success());
         assert!(
@@ -13033,6 +13372,36 @@ mod tests {
     /// must cap the former and preserve the latter.
     #[cfg(target_os = "linux")]
     fn write_stored_zip(path: &Path, root: &Path) {
+        fn collect(root: &Path, dir: &Path, entries: &mut Vec<(String, u32, Vec<u8>)>) {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            names.sort();
+            for entry in names {
+                let rel = entry
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if entry.is_dir() {
+                    entries.push((format!("{rel}/"), 0o40755, Vec::new()));
+                    collect(root, &entry, entries);
+                } else {
+                    entries.push((rel, 0o100644, std::fs::read(&entry).unwrap()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        collect(root, root, &mut entries);
+        std::fs::write(path, zip_bytes(&entries)).unwrap();
+    }
+
+    /// Stored-zip bytes for raw `(name, mode, content)`
+    /// members in the given order, so a symlink member
+    /// and a member through it can be planted exactly.
+    #[cfg(target_os = "linux")]
+    fn zip_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xffff_ffffu32;
             for byte in data {
@@ -13047,31 +13416,9 @@ mod tests {
             }
             !crc
         }
-        fn collect(root: &Path, dir: &Path, entries: &mut Vec<(String, bool, Vec<u8>)>) {
-            let mut names: Vec<_> = std::fs::read_dir(dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            names.sort();
-            for entry in names {
-                let rel = entry
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                if entry.is_dir() {
-                    entries.push((format!("{rel}/"), true, Vec::new()));
-                    collect(root, &entry, entries);
-                } else {
-                    entries.push((rel, false, std::fs::read(&entry).unwrap()));
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        collect(root, root, &mut entries);
         let mut zip = Vec::new();
         let mut central = Vec::new();
-        for (name, is_dir, data) in &entries {
+        for (name, mode, data) in entries {
             let (dos_date, dos_time) = if name.ends_with("old.txt") {
                 (((2020 - 1980) << 9) | (1 << 5) | 2, 12 << 11)
             } else {
@@ -13079,7 +13426,6 @@ mod tests {
             };
             let crc = crc32(data);
             let offset = zip.len() as u32;
-            let mode: u32 = if *is_dir { 0o40755 } else { 0o100644 };
             zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
             zip.extend_from_slice(&20u16.to_le_bytes());
             zip.extend_from_slice(&0u16.to_le_bytes());
@@ -13122,7 +13468,349 @@ mod tests {
         zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
         zip.extend_from_slice(&central_offset.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
-        std::fs::write(path, zip).unwrap();
+        zip
+    }
+
+    /// Ustar bytes for raw `(name, typeflag, mode,
+    /// linkname, content)` members in the given order,
+    /// so a symlink member and a member through it can
+    /// be planted exactly as an archive would carry
+    /// them.
+    #[cfg(target_os = "linux")]
+    fn tar_bytes(members: &[(&str, u8, u32, &str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, typeflag, mode, link, content) in members {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+            header[136..148].copy_from_slice(format!("{:011o}\0", 1_704_067_200u32).as_bytes());
+            header[156] = *typeflag;
+            header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            for byte in &mut header[148..156] {
+                *byte = b' ';
+            }
+            let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+            header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(content);
+            let padding = (512 - content.len() % 512) % 512;
+            tar.resize(tar.len() + padding, 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        tar
+    }
+
+    // Linux-only: runs the build-root script on the
+    // test host (GNU tar/unzip spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn debtransform_member_judging_refuses_planted_symlink_escapes() {
+        // A symlink member with a later member through it
+        // refuses before extraction in every archive the
+        // transform extracts (orig tar, debian tar, zip),
+        // and the file outside the extraction tree the
+        // member names is untouched. A hard link naming
+        // an outside file and a setuid member refuse the
+        // same way; an internal symlink and a hard link
+        // to an earlier regular file member build.
+        let outside = std::env::temp_dir().join(format!(
+            "buildcrab-deb-escape-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "original\n").unwrap();
+        let target = outside.to_str().unwrap().to_owned();
+        let refused = |output: &std::process::Output, needle: &str| {
+            assert!(!output.status.success(), "escape transformed");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(needle), "{needle}: {stderr}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
+        };
+
+        // Orig tar: symlink member, then a file through it.
+        let dsc = TRANSFORM_DSC.replace(
+            "DEBTRANSFORM-TAR: hello-1.0.tar.gz",
+            "DEBTRANSFORM-TAR: hello-1.0.tar",
+        );
+        let tar = tar_bytes(&[
+            ("hello-1.0/", b'5', 0o755, "", b""),
+            ("hello-1.0/escape", b'2', 0o777, &target, b""),
+            ("hello-1.0/escape/victim.txt", b'0', 0o644, "", b"pwned\n"),
+        ]);
+        let (dir, output) = run_transform_inner(
+            &dsc,
+            &[
+                ("hello-1.0.tar", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.tar",
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            &[("hello-1.0.tar", &tar)],
+        );
+        refused(&output, "traverses symlink member");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Debian tar: the same shape under debian/.
+        let quilt = TRANSFORM_DSC
+            .replace("Format: 1.0", "Format: 3.0 (quilt)")
+            .replace(
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
+                "DEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-FILES-TAR: debian.tar\n",
+            );
+        let debtar = tar_bytes(&[
+            ("debian/", b'5', 0o755, "", b""),
+            ("debian/escape", b'2', 0o777, &target, b""),
+            ("debian/escape/victim.txt", b'0', 0o644, "", b"pwned\n"),
+        ]);
+        let (dir, output) = run_transform_inner(
+            &quilt,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.tar", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.tar.gz",
+            &[("src/hello.txt", "hello\n")],
+            &[],
+            false,
+            None,
+            None,
+            &[("debian.tar", &debtar)],
+        );
+        refused(&output, "debian archives carry only regular files");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Zip: judged before unzip extracts anything, and
+        // an absolute member refuses instead of being
+        // silently rewritten into the tree.
+        let zip_dsc = TRANSFORM_DSC.replace(
+            "DEBTRANSFORM-TAR: hello-1.0.tar.gz",
+            "DEBTRANSFORM-TAR: hello-1.0.zip",
+        );
+        let zip = zip_bytes(&[
+            ("hello-1.0/".into(), 0o40755, Vec::new()),
+            (
+                "hello-1.0/escape".into(),
+                0o120777,
+                target.clone().into_bytes(),
+            ),
+            (
+                "hello-1.0/escape/victim.txt".into(),
+                0o100644,
+                b"pwned\n".to_vec(),
+            ),
+        ]);
+        let (dir, output) = run_transform_inner(
+            &zip_dsc,
+            &[
+                ("hello-1.0.zip", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.zip",
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            &[("hello-1.0.zip", &zip)],
+        );
+        refused(&output, "traverses symlink member");
+        let _ = std::fs::remove_dir_all(dir);
+        let absolute = zip_bytes(&[
+            (
+                victim.to_str().unwrap().into(),
+                0o100644,
+                b"pwned\n".to_vec(),
+            ),
+            ("hello-1.0/ok.txt".into(), 0o100644, b"ok\n".to_vec()),
+        ]);
+        let (dir, output) = run_transform_inner(
+            &zip_dsc,
+            &[
+                ("hello-1.0.zip", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.zip",
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            &[("hello-1.0.zip", &absolute)],
+        );
+        refused(&output, "is an absolute path");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Hard link to an outside file, then a regular
+        // member at the same path; and a setuid member.
+        for members in [
+            vec![
+                ("hello-1.0/", b'5', 0o755, "", b"".as_slice()),
+                (
+                    "hello-1.0/victim.txt",
+                    b'1',
+                    0o644,
+                    victim.to_str().unwrap(),
+                    b"".as_slice(),
+                ),
+                (
+                    "hello-1.0/victim.txt",
+                    b'0',
+                    0o644,
+                    "",
+                    b"pwned\n".as_slice(),
+                ),
+            ],
+            vec![
+                ("hello-1.0/", b'5', 0o755, "", b"".as_slice()),
+                ("hello-1.0/setuid", b'0', 0o4755, "", b"x".as_slice()),
+            ],
+        ] {
+            let tar = tar_bytes(&members);
+            let (dir, output) = run_transform_inner(
+                &dsc,
+                &[
+                    ("hello-1.0.tar", "opaque"),
+                    ("debian.control", TRANSFORM_CONTROL),
+                    ("debian.changelog", TRANSFORM_CHANGELOG),
+                ],
+                "hello-1.0.tar",
+                &[],
+                &[],
+                false,
+                None,
+                None,
+                &[("hello-1.0.tar", &tar)],
+            );
+            refused(&output, "refused by member judging");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Benign links build: an internal symlink and a
+        // hard link to an earlier regular file member.
+        let tar = tar_bytes(&[
+            ("hello-1.0/", b'5', 0o755, "", b""),
+            ("hello-1.0/real.txt", b'0', 0o644, "", b"hello\n"),
+            ("hello-1.0/link", b'2', 0o777, "real.txt", b""),
+            ("hello-1.0/hard", b'1', 0o644, "hello-1.0/real.txt", b""),
+        ]);
+        let (dir, output) = run_transform_inner(
+            &dsc,
+            &[
+                ("hello-1.0.tar", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.tar",
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            &[("hello-1.0.tar", &tar)],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    // Linux-only: runs the build-root script on the
+    // test host (GNU tar spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn control_origtar_delta_judges_members_before_extraction() {
+        // The delta form extracts the tarball in the
+        // root: a symlink member with a later member
+        // through it refuses before extraction, the
+        // outside file is untouched, and no export lands
+        // beside the source root.
+        use std::os::unix::fs::PermissionsExt;
+        let outside = std::env::temp_dir().join(format!(
+            "buildcrab-deb-origtar-escape-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "original\n").unwrap();
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let origtar = dir.join("build.origtar");
+        std::fs::create_dir(&origtar).unwrap();
+        let tar = tar_bytes(&[
+            ("hello-1.0/", b'5', 0o755, "", b""),
+            (
+                "hello-1.0/escape",
+                b'2',
+                0o777,
+                outside.to_str().unwrap(),
+                b"",
+            ),
+            ("hello-1.0/escape/victim.txt", b'0', 0o644, "", b"pwned\n"),
+        ]);
+        std::fs::write(origtar.join("hello_1.0.orig.tar"), tar).unwrap();
+        std::fs::write(origtar.join("hello_1.0.orig.tar.xz.delta"), "delta").unwrap();
+        let stub = dir.join("stubbin");
+        std::fs::create_dir(&stub).unwrap();
+        let pristine = stub.join("pristine-tar");
+        std::fs::write(&pristine, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&pristine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exported = dir.parent().unwrap().join("hello_1.0.orig.tar.xz");
+        let _ = std::fs::remove_file(&exported);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[0];
+        assert_eq!(step.id, "deb-origtar");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&args[1])
+            .args(&args[2..])
+            .current_dir(&dir)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "escape exported");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("traverses symlink member"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
+        assert!(!exported.exists(), "export landed beside the source root");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     // Linux-only: runs the build-root script on the
@@ -13171,6 +13859,7 @@ mod tests {
             false,
             None,
             Some("1704067200"),
+            &[],
         );
         assert!(
             output.status.success(),
@@ -13222,6 +13911,7 @@ mod tests {
                 false,
                 None,
                 declared,
+                &[],
             );
             assert!(
                 output.status.success(),

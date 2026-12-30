@@ -766,7 +766,11 @@ pub trait StepExecutor {
     /// The default refuses every set field by name: an
     /// executor that cannot honour a field must refuse it
     /// instead of silently building under a different user
-    /// or limit than the caller asked for.
+    /// or limit than the caller asked for. The engine
+    /// announces the fields on every run, so a reused
+    /// executor resets each field to its construction
+    /// default when the request sets none, never keeping a
+    /// previous request's value.
     fn apply_executor_fields(&mut self, fields: &ExecutorFields) -> Result<(), ExecutorError> {
         match fields.first_set() {
             Some(field) => Err(ExecutorError::unsupported(format!(

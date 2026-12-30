@@ -1567,7 +1567,7 @@ impl RecipeBackend for FlatpakBackend {
         // declared source_date_epoch arms the reproducible
         // profile on the builder and bundle steps in both
         // execution modes.
-        &["release", "metadata", "source_date_epoch"]
+        &["release", "metadata", "source_date_epoch", "jobs"]
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
@@ -7027,7 +7027,7 @@ modules:
         );
         assert_eq!(
             backend.supported_request_fields(),
-            ["release", "metadata", "source_date_epoch"]
+            ["release", "metadata", "source_date_epoch", "jobs"]
         );
         assert_eq!(backend.capabilities(), ["flatpak"]);
         assert_eq!(

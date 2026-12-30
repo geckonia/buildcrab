@@ -261,6 +261,22 @@ pub(crate) const IMAGE_EPOCH_REQUEST_FIELDS: &[&str] = &[
     "source_date_epoch",
 ];
 
+/// Request fields the preinstallimage backend honours: the
+/// image epoch fields plus `jobs`, which sets the zstd
+/// compression thread count in its plan. The other image
+/// backends (docker, kiwi, productcompose) model no
+/// parallelism for their tools, so `jobs` refuses there by
+/// name through the shared field validation instead of
+/// being silently ignored.
+pub(crate) const PREINSTALLIMAGE_REQUEST_FIELDS: &[&str] = &[
+    "metadata",
+    "release",
+    "variant",
+    "sbom",
+    "source_date_epoch",
+    "jobs",
+];
+
 /// Package-summaries enablement for a container backend:
 /// the request field, or the staged stock marker
 /// `repos/.pkgsummaries` judged as stock `test -e`
@@ -2135,6 +2151,41 @@ mod tests {
                 .supported_request_fields()
                 .contains(&"sbom")
         );
+    }
+
+    #[test]
+    fn jobs_request_field_honoured_or_refused_per_backend() {
+        use buildcrab_core::backend::RecipeBackend;
+        // jobs is consumed by the package backends and by
+        // preinstallimage compression; the image backends
+        // with no modelled parallelism refuse it by name
+        // through the shared field validation instead of
+        // silently ignoring it.
+        for fields in [
+            RpmBackend::new().supported_request_fields(),
+            DebBackend::new().supported_request_fields(),
+            ArchBackend::new().supported_request_fields(),
+            ApkBackend::new().supported_request_fields(),
+            FlatpakBackend::default().supported_request_fields(),
+            crate::preinstallimage::PreinstallImageBackend::new().supported_request_fields(),
+        ] {
+            assert!(fields.contains(&"jobs"), "{fields:?}");
+        }
+        for fields in [
+            DockerBackend::new().supported_request_fields(),
+            KiwiBackend::new().supported_request_fields(),
+            crate::productcompose::ProductComposeBackend::new().supported_request_fields(),
+        ] {
+            assert!(!fields.contains(&"jobs"), "{fields:?}");
+        }
+        let request =
+            request("x86_64", "openSUSE:Factory").with_jobs(std::num::NonZeroU32::new(4).unwrap());
+        let error = buildcrab_core::backend::validate_request_fields(
+            &request,
+            KiwiBackend::new().supported_request_fields(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("jobs"), "{error}");
     }
 
     #[test]

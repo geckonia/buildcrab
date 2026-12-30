@@ -13,6 +13,8 @@ br = "br"
 bd = "bd"
 # POSIX open flag name (O_WRONLY).
 wronly = "wronly"
+# POSIX mode constant name (S_IWOTH, rustix Mode::WOTH).
+woth = "woth"
 # Time-zone abbreviation in .changes headings (stock offset +05:30).
 ist = "ist"
 # Bash OPTIND name split by a glob char class in a test spelling.

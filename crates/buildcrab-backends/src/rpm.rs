@@ -2548,6 +2548,7 @@ impl RecipeBackend for RpmBackend {
             "baselibs_internal",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
+            "jobs",
         ]
     }
 

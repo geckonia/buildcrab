@@ -226,6 +226,11 @@ pub struct RootExecutor {
     home: PathBuf,
     build_uid: u32,
     build_gid: u32,
+    /// Construction identity, restored when a request sets
+    /// no build user so a reused executor never keeps a
+    /// previous request's.
+    default_build_uid: u32,
+    default_build_gid: u32,
     /// Engine marker (root-relative path and content) to
     /// replant before the first step when absent: engine
     /// Clean deletes it with the old root content, and the
@@ -1203,6 +1208,8 @@ impl RootExecutor {
             home,
             build_uid,
             build_gid,
+            default_build_uid: build_uid,
+            default_build_gid: build_gid,
             engine_marker: None,
             chroot_build_steps: None,
             ownership_prepared: false,
@@ -1680,9 +1687,15 @@ pub(crate) fn refuse_unhonourable_executor_fields(
 impl StepExecutor for RootExecutor {
     fn apply_executor_fields(&mut self, fields: &ExecutorFields) -> Result<(), ExecutorError> {
         refuse_unhonourable_executor_fields(fields)?;
-        if let Some(user) = fields.build_user {
-            self.build_uid = user.uid();
-            self.build_gid = user.gid();
+        match fields.build_user {
+            Some(user) => {
+                self.build_uid = user.uid();
+                self.build_gid = user.gid();
+            }
+            None => {
+                self.build_uid = self.default_build_uid;
+                self.build_gid = self.default_build_gid;
+            }
         }
         Ok(())
     }
@@ -3614,8 +3627,8 @@ mod tests {
         let mut executor = RootExecutor::new(
             dir.path().to_owned(),
             dir.path().join("home/abuild"),
-            DEFAULT_BUILD_UID,
-            DEFAULT_BUILD_GID,
+            1234,
+            1235,
         );
         executor
             .apply_executor_fields(&ExecutorFields {
@@ -3624,6 +3637,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!((executor.build_uid, executor.build_gid), (1000, 1001));
+        // A reused executor resets to its construction
+        // identity when the next request sets no build
+        // user, never keeping the previous request's.
+        executor
+            .apply_executor_fields(&ExecutorFields::default())
+            .unwrap();
+        assert_eq!((executor.build_uid, executor.build_gid), (1234, 1235));
         for (fields, name) in [
             (
                 ExecutorFields {

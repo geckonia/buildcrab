@@ -1895,11 +1895,12 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
         // The image is a caller file the engine extracts into
         // the root: it must not be cleaned with the root,
         // truncated by the log, or overwritten by artifact
-        // return, and the whole archive judges at init so a
-        // refused image writes nothing.
+        // return. The archive itself judges whole in the
+        // backend-init snapshot validation, once per engine
+        // run and before the root is prepared, so a refused
+        // image writes nothing without a second decompression
+        // pass here.
         validate_caller_file("preinstall_image", image)?;
-        crate::preinstall::validate_image(image)
-            .map_err(|error| Failure::unsupported(error.to_string()))?;
         let resolved = physical(image, "preinstall_image")?;
         for (area_what, area_path, area_resolved) in &areas {
             if *area_what == "source tree" {
@@ -3249,7 +3250,7 @@ mod tests {
                 extra_staging: Vec::new(),
                 extra_config: Vec::new(),
                 outputs: None,
-                supported_fields: &[],
+                supported_fields: &["jobs"],
                 supported_flags: &[],
                 recipe_name: None,
             }
@@ -4968,7 +4969,7 @@ mod tests {
         assert!(executor.ran.is_empty());
 
         let mut backend = FakeBackend::new(Behavior::Success);
-        backend.supported_fields = &["variant"];
+        backend.supported_fields = &["variant", "jobs"];
         let mut executor = make_executor(&fixture, Behavior::Success);
         let verdict = run(&request, &registry(backend), &mut executor);
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
@@ -5096,6 +5097,21 @@ mod tests {
         };
         for (field, request) in cases {
             check(field, &[], None, ErrorKind::Unsupported, &request);
+        }
+        // jobs refuses by name on a backend that does not
+        // declare it: the fixture request carries jobs and
+        // the fake backend declares it, so strip the
+        // declaration for this row.
+        {
+            let mut backend = FakeBackend::new(Behavior::Success);
+            backend.claimed = &[];
+            backend.supported_fields = &[];
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(&base, &registry(backend), &mut executor);
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+            let diagnostic = verdict.diagnostic().unwrap_or_default();
+            assert!(diagnostic.contains("jobs"), "{diagnostic}");
+            assert!(executor.ran.is_empty());
         }
         // Contradictory flag combinations refuse at init even
         // when the backend declares both flags supported.
@@ -5372,13 +5388,43 @@ mod tests {
                 &b""[..],
                 Some("../../etc/passwd"),
             )],
+            // Hard link to a member the archive never planted.
+            vec![(
+                "usr/hard",
+                tar::EntryType::Link,
+                &b""[..],
+                Some("usr/missing"),
+            )],
+            // Directory over a planted symlink.
+            vec![
+                ("usr/link", tar::EntryType::Symlink, &b""[..], Some("lib")),
+                ("usr/link", tar::EntryType::Directory, &b""[..], None),
+            ],
+            // Member under a planted regular file.
+            vec![
+                ("usr/file", tar::EntryType::Regular, &b"x"[..], None),
+                ("usr/file/evil", tar::EntryType::Regular, &b"x"[..], None),
+            ],
+            // Regular file over a planted directory.
+            vec![
+                ("usr/dir", tar::EntryType::Directory, &b""[..], None),
+                ("usr/dir", tar::EntryType::Regular, &b"x"[..], None),
+            ],
         ] {
             let fixture = make_fixture();
             let image = fixture.dir.path().join("image.tar");
             write_preinstall_tar(&image, &entries);
+            // A refused image deletes and writes nothing:
+            // the pre-existing root content survives even
+            // under Clean, because the whole member
+            // sequence judges at init.
+            let root = fixture.request.root_layout().root().to_owned();
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
             let request = fixture
                 .request
                 .clone()
+                .with_root_preparation(RootPreparation::Clean)
                 .with_preinstall_image(&image)
                 .unwrap();
             let mut executor = make_executor(&fixture, Behavior::Success);
@@ -5391,6 +5437,16 @@ mod tests {
                 verdict.outcome(),
                 Outcome::Failure,
                 "{entries:?}: {verdict:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{entries:?}: refused image touched the root"
+            );
+            assert_eq!(
+                fs::read_dir(&root).unwrap().count(),
+                1,
+                "{entries:?}: refused image wrote into the root"
             );
             let diagnostic = verdict.diagnostic().unwrap_or_default();
             assert!(
@@ -5448,6 +5504,227 @@ mod tests {
             assert!(diagnostic.contains("preinstall_image"), "{diagnostic}");
             assert!(executor.ran.is_empty());
         }
+    }
+
+    #[test]
+    fn preinstall_image_multi_stream_forms_extract_whole() {
+        // Multi-member gzip and concatenated zstd frames
+        // are valid stock streams: the tar spans the
+        // stream boundary and extracts whole, never a
+        // partial root reported as success.
+        for form in ["gzip", "zstd"] {
+            let fixture = make_fixture();
+            let plain = fixture.dir.path().join("image.tar");
+            write_preinstall_tar(
+                &plain,
+                &[
+                    ("usr/lib/first", tar::EntryType::Regular, b"first", None),
+                    ("usr/lib/second", tar::EntryType::Regular, b"second", None),
+                ],
+            );
+            let bytes = fs::read(&plain).unwrap();
+            let split = bytes.len() / 2;
+            let image = fixture.dir.path().join(format!("image.tar.{form}"));
+            match form {
+                "gzip" => {
+                    let mut out = Vec::new();
+                    for part in [&bytes[..split], &bytes[split..]] {
+                        let mut encoder = flate2::write::GzEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        std::io::Write::write_all(&mut encoder, part).unwrap();
+                        out.extend(encoder.finish().unwrap());
+                    }
+                    fs::write(&image, out).unwrap();
+                }
+                _ => {
+                    let mut out = Vec::new();
+                    for part in [&bytes[..split], &bytes[split..]] {
+                        out.extend(ruzstd::encoding::compress_to_vec(
+                            part,
+                            ruzstd::encoding::CompressionLevel::Fastest,
+                        ));
+                    }
+                    fs::write(&image, out).unwrap();
+                }
+            }
+            let request = fixture
+                .request
+                .clone()
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Success, "{form}: {verdict:?}");
+            let root = fixture.request.root_layout().root();
+            assert_eq!(
+                fs::read_to_string(root.join("usr/lib/first")).unwrap(),
+                "first",
+                "{form}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("usr/lib/second")).unwrap(),
+                "second",
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn preinstall_image_trailing_garbage_refuses_before_root() {
+        for form in ["plain", "gzip", "zstd"] {
+            let fixture = make_fixture();
+            let plain = fixture.dir.path().join("image.tar");
+            write_preinstall_tar(
+                &plain,
+                &[("usr/lib/file", tar::EntryType::Regular, b"data", None)],
+            );
+            let bytes = fs::read(&plain).unwrap();
+            let image = fixture.dir.path().join(format!("image.{form}"));
+            let mut out = match form {
+                "gzip" => {
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+                    encoder.finish().unwrap()
+                }
+                "zstd" => ruzstd::encoding::compress_to_vec(
+                    &bytes[..],
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                ),
+                _ => bytes,
+            };
+            out.extend_from_slice(b"trailing garbage");
+            fs::write(&image, out).unwrap();
+            let root = fixture.request.root_layout().root().to_owned();
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let request = fixture
+                .request
+                .clone()
+                .with_root_preparation(RootPreparation::Clean)
+                .with_preinstall_image(&image)
+                .unwrap();
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{form}: {verdict:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{form}: refused image touched the root"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preinstall_image_dir_and_special_fixups_apply() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = make_fixture();
+        let image = fixture.dir.path().join("image.tar");
+        {
+            let file = fs::File::create(&image).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let mut append =
+                |name: &str, kind: tar::EntryType, mode: u32, mtime: u64, data: &[u8]| {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(kind);
+                    header.set_size(data.len() as u64);
+                    header.set_mode(mode);
+                    header.set_mtime(mtime);
+                    header.set_cksum();
+                    builder.append_data(&mut header, name, data).unwrap();
+                };
+            append("./", tar::EntryType::Directory, 0o751, 1_700_000_001, b"");
+            append("usr/", tar::EntryType::Directory, 0o500, 1_700_000_002, b"");
+            append(
+                "usr/file",
+                tar::EntryType::Regular,
+                0o644,
+                1_700_000_003,
+                b"data",
+            );
+            append("dev/pipe", tar::EntryType::Fifo, 0o666, 1_700_000_004, b"");
+            builder.finish().unwrap();
+        }
+        let request = fixture
+            .request
+            .clone()
+            .with_preinstall_image(&image)
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        let root = fixture.request.root_layout().root();
+        // The root directory entry applies to the root.
+        assert_eq!(fs::metadata(root).unwrap().mode() & 0o777, 0o751);
+        // The read-only directory still received its child,
+        // and its mode and mtime land after extraction.
+        assert_eq!(fs::read_to_string(root.join("usr/file")).unwrap(), "data");
+        let usr = fs::metadata(root.join("usr")).unwrap();
+        assert_eq!(usr.mode() & 0o777, 0o500);
+        assert_eq!(usr.mtime(), 1_700_000_002);
+        // The fifo keeps its mode past the umask and its mtime.
+        let pipe = fs::metadata(root.join("dev/pipe")).unwrap();
+        assert_eq!(pipe.mode() & 0o777, 0o666);
+        assert_eq!(pipe.mtime(), 1_700_000_004);
+        fs::set_permissions(root.join("usr"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn preinstall_image_malformed_pax_refuses_before_root() {
+        let fixture = make_fixture();
+        let image = fixture.dir.path().join("image.tar");
+        {
+            let file = fs::File::create(&image).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let pax: &[u8] = b"99 SCHILY.acl.access=user::rwx\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::XHeader);
+            header.set_size(pax.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "pax", pax).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/file", &b"data"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_root_preparation(RootPreparation::Clean)
+            .with_preinstall_image(&image)
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
     }
 
     #[test]
@@ -5533,6 +5810,12 @@ mod tests {
         }
         fn distro_setting_keys(&self) -> &'static [&'static str] {
             self.0.distro_setting_keys()
+        }
+        fn supported_request_fields(&self) -> &'static [&'static str] {
+            self.0.supported_request_fields()
+        }
+        fn supported_dependency_flags(&self) -> &'static [&'static str] {
+            self.0.supported_dependency_flags()
         }
         fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
             self.0.declare(request)

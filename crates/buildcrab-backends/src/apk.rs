@@ -130,7 +130,7 @@ impl RecipeBackend for ApkBackend {
         // not stamp it into pkgrel). A declared
         // source_date_epoch arms the reproducible profile on
         // the abuild step; provider-owns-root refuses it.
-        &["checks", "metadata", "release", "source_date_epoch"]
+        &["checks", "metadata", "release", "source_date_epoch", "jobs"]
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {

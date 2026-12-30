@@ -58,12 +58,17 @@
 //! taken as the next token's argument; `--flag=value` on a
 //! no-argument flag, an unknown option, and a missing argument all
 //! exit 1 with the obs-build message shape before the root is
-//! touched.
+//! touched. A bare `--` ends option parsing (stock GetOptions):
+//! every later token is a recipe, which is how a recipe named
+//! like a reserved JSON token (`info`/`run`) or a flag is built.
+//! A repeated scalar flag is stock GetOptions last-wins; flag
+//! combinations that would drop one of two different settings
+//! refuse naming both.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -544,6 +549,65 @@ fn looks_like_url(value: &str) -> bool {
     value.starts_with("//") || url::Url::parse(value).is_ok()
 }
 
+/// Caller-file read caps. Each named file is a small text
+/// input (a dependency list, a changelog, a buildconfig, a
+/// recipe probed for identity); the cap sits well past any
+/// real instance and refuses naming the file instead of
+/// materialising an unbounded caller file whole.
+pub(crate) const MAX_RPMLIST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CHANGES_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BUILDCONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RECIPE_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a caller text file whole, capped: the opened
+/// descriptor is judged (regular file, length), and the
+/// read itself is bounded one byte past the cap so a file
+/// growing under the read still refuses naming the bound.
+pub(crate) fn read_bytes_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read {what} {}: not a regular file; refusing",
+            path.display()
+        ));
+    }
+    if metadata.len() > cap {
+        return Err(format!(
+            "cannot read {what} {}: {} bytes exceeds the {cap} byte cap; refusing",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "cannot read {what} {}: exceeds the {cap} byte cap; refusing",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// [`read_bytes_capped`] as UTF-8 text; invalid UTF-8
+/// refuses naming the file, never transcoded by guess.
+pub(crate) fn read_text_capped(path: &Path, cap: u64, what: &str) -> Result<String, String> {
+    let bytes = read_bytes_capped(path, cap, what)?;
+    String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "cannot read {what} {} as UTF-8 text: {error}; refusing",
+            path.display()
+        )
+    })
+}
+
 /// Replace control characters (including CR/LF) in a value
 /// interpolated into a log line, so a field cannot forge lines.
 fn sanitize_log_field(value: &str) -> String {
@@ -558,10 +622,15 @@ fn sanitize_log_field(value: &str) -> String {
 pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
     let mut out = ObsArgs::default();
     let mut index = 0;
+    let mut positional_only = false;
     while index < args.len() {
         let token = &args[index];
         index += 1;
-        if !token.starts_with('-') {
+        if !positional_only && token == "--" {
+            positional_only = true;
+            continue;
+        }
+        if positional_only || !token.starts_with('-') {
             if token.is_empty() {
                 return Err(refuse(
                     "empty recipe argument; refusing instead of using the \
@@ -1101,6 +1170,75 @@ fn help_text(env: &Env) -> String {
          \x20             Write OTHER/_statistics timing lines.\n\n\
          \x20 --norootforbuild\n\
          \x20             Force building with user 'abuild'.\n\n\
+         Modelled build parameters (a value flag takes --flag=value\n\
+         or --flag value; repeating a scalar flag, the last value wins,\n\
+         as stock GetOptions; combinations that would drop a setting\n\
+         refuse naming both):\n\n\
+         \x20 --configdir DIR   Directory bare --dist names resolve under.\n\
+         \x20 --hostarch ARCH   Host architecture (default: --arch).\n\
+         \x20 --uid UID:GID     Build user identity.\n\
+         \x20 --release RELEASE Release stamped on built packages.\n\
+         \x20 --buildflavor FLAVOR Multibuild flavor.\n\
+         \x20 --obs-package NAME OBS package name.\n\
+         \x20 --disturl URL     Distribution URL stamp.\n\
+         \x20 --incarnation N   Worker incarnation stamp.\n\
+         \x20 --buildtime EPOCH Build time stamp.\n\
+         \x20 --vcs TEXT        Source revision stamp.\n\
+         \x20 --reason TEXT     Build reason stamp.\n\
+         \x20 --jobs N          Parallel jobs (alias shape: --threads N).\n\
+         \x20 --threads N       Parallel jobs; must agree with --jobs.\n\
+         \x20 --define TEXT     Macro define; repeatable.\n\
+         \x20 --with FEATURE    Enable a build feature; repeatable.\n\
+         \x20 --without FEATURE Disable a build feature; repeatable.\n\
+         \x20 --extra-packs NAMES Extra packages to install; repeatable.\n\
+         \x20 --target TARGET   Build target selection.\n\
+         \x20 --stage STAGE     Build stage selection.\n\
+         \x20 --buildtool-opt OPT Build tool option; repeatable.\n\
+         \x20 --debuginfo       Generate debuginfo packages.\n\
+         \x20 --baselibs        Refused: baselibs generation is\n\
+         \x20                   --baselibs-internal only.\n\
+         \x20 --checks          Run checks (the default).\n\
+         \x20 --no-timestamps   Log lines without timestamps.\n\
+         \x20 --sccache         Enable the sccache compiler cache.\n\
+         \x20 --ccache=sccache / --ccache-type sccache\n\
+         \x20                   sccache spelling of the cache; bare\n\
+         \x20                   --ccache needs --ccache-type=sccache,\n\
+         \x20                   any other cache type refuses.\n\
+         \x20 --sccache-uri FILE Placed sccache store file.\n\
+         \x20 --sccache-archive FILE Placed sccache store archive.\n\
+         \x20 --ccache-create-archive Write the sccache store back.\n\
+         \x20 --oldpackages DIR Previous packages directory; repeatable.\n\
+         \x20 --repos-directory DIR Placed repositories directory.\n\
+         \x20 --kiwi-parameter PARAM Scheduler kiwi parameter; repeatable,\n\
+         \x20                   judged whole for a kiwi recipe.\n\
+         \x20 --copy-sources-asis Stage sources as-is.\n\
+         \x20 --linksources     Link sources into the root.\n\
+         \x20 --signdummy       Plant the stock dummy sign stub.\n\
+         \x20 --verbose WHAT    Verbose class (vm/all; others warn).\n\
+         \x20 --vm-type TYPE    none/chroot/podman/docker/nspawn accepted\n\
+         \x20                   as inert plumbing; VM types refuse.\n\
+         \x20 --vm-memory MIB   Memory limit.\n\
+         \x20 --vm-disk-size MIB Disk limit (plus --vm-swap-size).\n\
+         \x20 --vm-swap-size MIB Swap size added to the disk limit.\n\n\
+         Inert VM plumbing is accepted, ignored, and logged by name:\n\
+         --vm-disk, --vm-swap, --vm-disk-filesystem,\n\
+         --vm-disk-filesystem-options, --vm-disk-mount-options,\n\
+         --vm-disk-clean, --vm-use-mkfs-copyin, --vm-hugetlbfs,\n\
+         --vm-kernel, --vm-initrd, --vm-cmdline, --vm-user,\n\
+         --vm-watchdog, --cachedir.\n\n\
+         Refused by name: VM isolation flags (--kvm, --xen, --qemu,\n\
+         --lxc, and kin), --shell and kin, solving/fetching flags\n\
+         (--repo, --rpms, --obs, --list-state), --verify,\n\
+         --nosignature, --icecream, --overlay, --rsync-src/dest,\n\
+         and recipe modes with no backend slot. Unknown options\n\
+         exit 1. The full surface contract is docs/integration.md\n\
+         in the source tree.\n\n\
+         A first argument of `info` or `run` selects the JSON\n\
+         surface (buildcrab info <info.json>, buildcrab run\n\
+         <request.json> <verdict.json>), so a recipe literally\n\
+         named info or run builds after a bare -- : buildcrab -- run\n\
+         A bare -- anywhere ends option parsing; every later\n\
+         argument is a recipe.\n\n\
          VM isolation and --shell do not exist: isolation is the\n\
          container/Pod the caller runs.\n\n\
          Remember to have fun!\n"
@@ -2355,8 +2493,7 @@ fn flatpak_manifest_runtime(view: &Path, recipe: &Recipe) -> Result<(String, Str
     let path = view.join(&recipe.relative);
     let format = buildcrab_backends::flatpak::ManifestFormat::from_path(&recipe.relative)
         .map_err(|error| error.to_string())?;
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read flatpak manifest {}: {error}", path.display()))?;
+    let content = read_text_capped(&path, MAX_RECIPE_PROBE_BYTES, "flatpak manifest")?;
     let manifest = buildcrab_backends::flatpak::parse_manifest(format, &content)
         .map_err(|error| error.to_string())?;
     Ok((manifest.runtime, manifest.runtime_version))
@@ -2514,8 +2651,7 @@ fn resolve_distro(
     };
     let distro = DistroConfig::new(id.clone()).ok();
     if let Some(file) = file {
-        let text = fs::read_to_string(&file)
-            .map_err(|error| format!("cannot read buildconfig {}: {error}", file.display()))?;
+        let text = read_text_capped(&file, MAX_BUILDCONFIG_BYTES, "buildconfig")?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let config = parse_buildconfig_for_arch(text, arch)
             .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
@@ -2685,10 +2821,14 @@ fn sbom_config_travels(
     }
     match backend {
         "docker" => true,
-        "kiwi" => std::fs::read_to_string(view.path.join(&recipe.relative))
-            .ok()
-            .and_then(|text| buildcrab_backends::kiwi::kiwi_container_type(&text, arch).ok())
-            .unwrap_or(false),
+        "kiwi" => read_text_capped(
+            &view.path.join(&recipe.relative),
+            MAX_RECIPE_PROBE_BYTES,
+            "kiwi recipe",
+        )
+        .ok()
+        .and_then(|text| buildcrab_backends::kiwi::kiwi_container_type(&text, arch).ok())
+        .unwrap_or(false),
         _ => false,
     }
 }
@@ -3293,7 +3433,7 @@ struct Rpmlist {
 /// and inline comments refuse instead of being approximated or
 /// silently overwritten; refused values are never echoed.
 fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("cannot read rpmlist: {error}"))?;
+    let text = read_text_capped(path, MAX_RPMLIST_BYTES, "rpmlist")?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut deps: Vec<DependencyRef> = Vec::new();
     let mut flag_lists: Vec<(&str, Vec<String>)> = Vec::new();
@@ -6917,16 +7057,13 @@ fn changelog_from_changes(
     // `.changes` stock refuses outright (`unknown changelog
     // format`). Refusing at this boundary keeps the stock
     // net outcome -- no build -- with the file named.
-    let text = fs::read_to_string(&changes_path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::InvalidData {
-            format!(
-                "cannot read .changes {} as UTF-8 text: {error}; \
-                 legacy-encoded .changes is refused, not transcoded; refusing",
-                changes_path.display()
-            )
-        } else {
-            format!("cannot read .changes {}: {error}", changes_path.display())
-        }
+    let bytes = read_bytes_capped(&changes_path, MAX_CHANGES_BYTES, ".changes")?;
+    let text = String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "cannot read .changes {} as UTF-8 text: {error}; \
+             legacy-encoded .changes is refused, not transcoded; refusing",
+            changes_path.display()
+        )
     })?;
     let email_only = email_only_headings(distro)?;
     let (converted, epoch) = crate::changes::convert_changes_with_epoch(&text, email_only)
@@ -7840,18 +7977,27 @@ fn finish(
 }
 
 /// Collect a directory and everything under it without following
-/// symlinks, for chowning copied layout content.
-fn collect_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+/// symlinks, for chowning copied layout content. An unreadable
+/// directory or entry refuses naming it: skipping it would
+/// leave that subtree root-owned and fail the build later on
+/// permissions with no pointer to the skipped directory.
+fn collect_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     out.push(dir.to_owned());
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() && !kind.is_symlink() => collect_paths(&path, out),
-                _ => out.push(path),
-            }
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+        if kind.is_dir() && !kind.is_symlink() {
+            collect_paths(&path, out)?;
+        } else {
+            out.push(path);
         }
     }
+    Ok(())
 }
 
 /// Render the TOPDIR layout for a completed engine run. The root
@@ -7939,7 +8085,7 @@ fn write_layout(
             .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
         copy_tree(&context.oldpackages[index], &target, false)?;
         let _ = dir;
-        collect_paths(&target, &mut chown);
+        collect_paths(&target, &mut chown)?;
     }
     if verdict.unchanged() {
         let build_marker = root.join(".build/.same_result_marker");
@@ -9284,6 +9430,109 @@ mod tests {
             run_with_env(&args, &registry().unwrap(), &env(dir.path())),
             0
         );
+    }
+
+    #[test]
+    fn help_lists_modelled_flags_and_reserved_tokens() {
+        let text = help_text(&env(Path::new("/tmp")));
+        for flag in [
+            "--configdir",
+            "--hostarch",
+            "--uid",
+            "--release",
+            "--buildflavor",
+            "--obs-package",
+            "--disturl",
+            "--incarnation",
+            "--buildtime",
+            "--vcs",
+            "--reason",
+            "--jobs",
+            "--threads",
+            "--define",
+            "--with",
+            "--without",
+            "--extra-packs",
+            "--target",
+            "--stage",
+            "--buildtool-opt",
+            "--debuginfo",
+            "--baselibs",
+            "--checks",
+            "--sccache",
+            "--ccache-type",
+            "--sccache-uri",
+            "--sccache-archive",
+            "--ccache-create-archive",
+            "--oldpackages",
+            "--repos-directory",
+            "--kiwi-parameter",
+            "--copy-sources-asis",
+            "--linksources",
+            "--signdummy",
+            "--verbose",
+            "--vm-type",
+            "--vm-memory",
+            "--vm-disk-size",
+            "--vm-swap-size",
+            "--no-timestamps",
+        ] {
+            assert!(text.contains(flag), "help omits {flag}");
+        }
+        assert!(text.contains("`info` or `run`"), "{text}");
+        assert!(text.contains("-- run"), "{text}");
+        assert!(text.contains("last value wins"), "{text}");
+    }
+
+    #[test]
+    fn double_dash_ends_option_parsing() {
+        // A recipe literally named like a reserved JSON token
+        // or a flag is reachable after `--`, stock GetOptions
+        // style; flags before it still parse.
+        let parsed = parse_ok(&["--root", "/r", "--arch=x86_64", "--", "run"]);
+        assert_eq!(parsed.root.as_deref(), Some("/r"));
+        assert_eq!(parsed.recipes, ["run"]);
+        assert_eq!(parse_ok(&["--", "info"]).recipes, ["info"]);
+        assert_eq!(parse_ok(&["--", "--help"]).recipes, ["--help"]);
+        // Duplicate scalar flags are stock GetOptions
+        // last-wins, pinned here beside the help text.
+        assert_eq!(
+            parse_ok(&["--arch=x86_64", "--arch=aarch64", "demo.spec"])
+                .arch
+                .as_deref(),
+            Some("aarch64")
+        );
+    }
+
+    #[test]
+    fn oversized_rpmlist_refuses_naming_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("rpmlist");
+        fs::write(&list, "x".repeat(16 * 1024 * 1024 + 1)).unwrap();
+        let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
+        assert!(error.contains("rpmlist"), "{error}");
+        assert!(error.contains("cap"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_paths_names_an_unreadable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("file"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged runner reads through mode 000; the
+        // refusal shape is only observable unprivileged.
+        if fs::read_dir(&locked).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let mut out = Vec::new();
+        let error = collect_paths(dir.path(), &mut out).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(error.contains("locked"), "{error}");
     }
 
     #[test]

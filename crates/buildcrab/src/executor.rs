@@ -2167,7 +2167,17 @@ impl StepExecutor for RootExecutor {
         // a step outcome with the helper's exit code.
         #[cfg(target_os = "linux")]
         if let Some(denial) = &denial_file {
-            let report = std::fs::read_to_string(denial.path()).unwrap_or_default();
+            // The report is one short line the helper writes;
+            // read it capped so a step that found the path
+            // cannot materialise an unbounded file here.
+            let report = std::fs::File::open(denial.path())
+                .and_then(|file| {
+                    use std::io::Read;
+                    let mut text = String::new();
+                    file.take(64 * 1024).read_to_string(&mut text)?;
+                    Ok(text)
+                })
+                .unwrap_or_default();
             if let Some((kind, message)) = report.split_once('\t') {
                 let message = message.trim_end().to_owned();
                 return Err(match kind {

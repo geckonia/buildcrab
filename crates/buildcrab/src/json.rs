@@ -7,6 +7,7 @@
 //! contract-mismatched request — and exits 0 only on a success
 //! verdict. No other exit codes exist on this surface.
 
+#[cfg(test)]
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +17,12 @@ use buildcrab_core::contract::{ErrorKind, Verdict, parse_request};
 use buildcrab_core::engine;
 
 use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
+use crate::obs::read_text_capped;
+
+/// Request read cap: contract bounds keep a real request far
+/// below this; an oversized file refuses with a stable
+/// verdict instead of materialising whole.
+const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Write JSON atomically: a temporary file in the same directory,
 /// renamed over the target, so a reader never sees a truncated
@@ -84,7 +91,7 @@ pub fn run_info(path: &Path, registry: &Registry) -> i32 {
 /// the verdict path is writable; exit 0 iff the verdict outcome is
 /// success.
 pub fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) -> i32 {
-    let verdict = match fs::read_to_string(request_path) {
+    let verdict = match read_text_capped(request_path, MAX_REQUEST_BYTES, "request") {
         Ok(text) => match parse_request(&text, engine::ENGINE_VERSION) {
             Ok(request) => {
                 let layout = request.root_layout();
@@ -111,11 +118,9 @@ pub fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) ->
             }
             Err(verdict) => *verdict,
         },
-        Err(error) => Verdict::stable_refusal(
-            engine::ENGINE_VERSION,
-            ErrorKind::InvalidRequest,
-            format!("cannot read request {}: {error}", request_path.display()),
-        ),
+        Err(message) => {
+            Verdict::stable_refusal(engine::ENGINE_VERSION, ErrorKind::InvalidRequest, message)
+        }
     };
     let success = verdict.is_success();
     match write_json(verdict_path, &verdict) {
@@ -208,6 +213,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing/info.json");
         assert_eq!(run_info(&path, &registry().unwrap()), 1);
+    }
+
+    #[test]
+    fn oversized_request_refuses_naming_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = dir.path().join("request.json");
+        let verdict = dir.path().join("verdict.json");
+        fs::write(&request, " ".repeat(16 * 1024 * 1024 + 1)).unwrap();
+        assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
+        let text = value.to_string();
+        assert!(text.contains("cap"), "{text}");
     }
 
     #[test]

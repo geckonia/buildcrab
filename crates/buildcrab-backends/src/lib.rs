@@ -2356,11 +2356,13 @@ mod tests {
                 .unwrap()
                 .with_preinstall(preinstall)
         };
-        let request = request("x86_64", "openSUSE:Factory").with_dependencies(
-            [dependency("bash", true), dependency("coreutils", false)]
-                .into_iter()
-                .collect(),
-        );
+        let request = request("x86_64", "openSUSE:Factory")
+            .with_dependencies(
+                [dependency("bash", true), dependency("coreutils", false)]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
         // No judged epoch: no step environment and the
         // stock rpm command shape on either phase.
         let steps = rpm_closure_install_steps(&request, None).unwrap();
@@ -2628,7 +2630,9 @@ mod tests {
             .unwrap()
             .with_noinstall(true)
             .with_runscripts(true);
-        let request = request.with_dependencies([dependency].into_iter().collect());
+        let request = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let error = validate_dependency_flags(&request, &["noinstall", "runscripts"]).unwrap_err();
         assert!(error.to_string().contains("runscripts"), "{error}");
     }

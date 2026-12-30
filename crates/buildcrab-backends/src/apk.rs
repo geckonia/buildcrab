@@ -1458,25 +1458,29 @@ mod tests {
         assert!(ApkBackend::new().validate_init(&released).is_err());
         // A resolved dependency refuses: rootbld has no
         // local-package flag. Flags refuse naming the flag.
-        let resolved = request().with_dependencies(
-            [DependencyRef::new("build-base")
-                .unwrap()
-                .with_location("deps/build-base.apk")
-                .unwrap()]
-            .into_iter()
-            .collect(),
-        );
+        let resolved = request()
+            .with_dependencies(
+                [DependencyRef::new("build-base")
+                    .unwrap()
+                    .with_location("deps/build-base.apk")
+                    .unwrap()]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&resolved).unwrap_err();
         assert!(error.to_string().contains("local-package"), "{error}");
-        let flagged = request().with_dependencies(
-            [DependencyRef::new("musl")
-                .unwrap()
-                .with_preinstall(true)
-                .with_location("deps/musl.apk")
-                .unwrap()]
-            .into_iter()
-            .collect(),
-        );
+        let flagged = request()
+            .with_dependencies(
+                [DependencyRef::new("musl")
+                    .unwrap()
+                    .with_preinstall(true)
+                    .with_location("deps/musl.apk")
+                    .unwrap()]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&flagged).unwrap_err();
         assert!(error.to_string().contains("preinstall"), "{error}");
         // The distro id case does not select a different
@@ -1572,7 +1576,8 @@ mod tests {
             .with_location("linux-headers-6.14-r0.apk")
             .unwrap();
         let resolved = request()
-            .with_dependencies([preinstall, vminstall, bulk, skipped].into_iter().collect());
+            .with_dependencies([preinstall, vminstall, bulk, skipped].into_iter().collect())
+            .unwrap();
         let built = plan(&resolved).unwrap();
         let steps = built.install().steps();
         assert_eq!(steps.len(), 5, "{steps:?}");
@@ -1640,32 +1645,37 @@ mod tests {
         // A resolved dependency without a staged location
         // refuses: the engine never fetches.
         let unlocated = request()
-            .with_dependencies([DependencyRef::new("musl").unwrap()].into_iter().collect());
+            .with_dependencies([DependencyRef::new("musl").unwrap()].into_iter().collect())
+            .unwrap();
         assert!(plan(&unlocated).is_err());
         // runscripts is honoured by `apk add` itself,
         // which runs package scripts during install.
-        let runscripts = request().with_dependencies(
-            [DependencyRef::new("musl")
-                .unwrap()
-                .with_runscripts(true)
-                .with_location("musl-1.2.5-r0.apk")
-                .unwrap()]
-            .into_iter()
-            .collect(),
-        );
+        let runscripts = request()
+            .with_dependencies(
+                [DependencyRef::new("musl")
+                    .unwrap()
+                    .with_runscripts(true)
+                    .with_location("musl-1.2.5-r0.apk")
+                    .unwrap()]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         assert!(plan(&runscripts).is_ok());
         // A vminstall-only dependency (busybox/coreutils in
         // apk.conf) unpacks in the bootstrap before initdb,
         // as on rpm/arch/deb, not first in the apk add.
-        let vminstall = request().with_dependencies(
-            [DependencyRef::new("busybox")
-                .unwrap()
-                .with_vminstall(true)
-                .with_location("busybox-1.37.0-r0.apk")
-                .unwrap()]
-            .into_iter()
-            .collect(),
-        );
+        let vminstall = request()
+            .with_dependencies(
+                [DependencyRef::new("busybox")
+                    .unwrap()
+                    .with_vminstall(true)
+                    .with_location("busybox-1.37.0-r0.apk")
+                    .unwrap()]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let built = plan(&vminstall).unwrap();
         let steps = built.install().steps();
         assert_eq!(steps[0].command.program(), "sh", "{steps:?}");

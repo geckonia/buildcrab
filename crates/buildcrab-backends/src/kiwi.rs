@@ -2729,11 +2729,14 @@ mod tests {
                     .unwrap()
                     .with_preinstall(preinstall)
             };
-            request.clone().with_dependencies(
-                [dependency("bash", true), dependency("coreutils", false)]
-                    .into_iter()
-                    .collect(),
-            )
+            request
+                .clone()
+                .with_dependencies(
+                    [dependency("bash", true), dependency("coreutils", false)]
+                        .into_iter()
+                        .collect(),
+                )
+                .unwrap()
         };
         let assert_canonical = |request: &BuildRequest| {
             let request = with_closure_deps(request);
@@ -3037,7 +3040,9 @@ mod tests {
                     .with_location("deps/bash.rpm")
                     .unwrap(),
             ];
-            request.with_dependencies(deps.into_iter().collect())
+            request
+                .with_dependencies(deps.into_iter().collect())
+                .unwrap()
         };
         let install_envs = |request: &BuildRequest| {
             let plan = KiwiBackend::new()

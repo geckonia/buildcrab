@@ -3116,7 +3116,9 @@ mod tests {
         // differing metadata stamp.
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
         let request = with_buildflags(
-            request.with_dependencies([base_dependency()].into_iter().collect()),
+            request
+                .with_dependencies([base_dependency()].into_iter().collect())
+                .unwrap(),
             &["sbom:spdx"],
         )
         .with_sbom(
@@ -3189,7 +3191,9 @@ mod tests {
         // wall time or a differing metadata stamp.
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
         let request = with_buildflags(
-            request.with_dependencies([base_dependency()].into_iter().collect()),
+            request
+                .with_dependencies([base_dependency()].into_iter().collect())
+                .unwrap(),
             &["sbom:spdx", "container-timestamp:1767225600"],
         )
         .with_sbom(
@@ -3971,7 +3975,9 @@ mod tests {
             "cross plan must pin the target platform, not build host-arch"
         );
         let dependency = buildcrab_core::contract::DependencyRef::new("bash").unwrap();
-        let with_deps = request.with_dependencies([dependency].into_iter().collect());
+        let with_deps = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let error = DockerBackend::new()
             .plan(&PlanContext::new(&with_deps, ExecutionMode::EngineRoot))
             .unwrap_err();
@@ -4009,7 +4015,9 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap_err();
         assert!(error.to_string().contains("base image"), "{error}");
-        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        let resolved = request
+            .with_dependencies([base_dependency()].into_iter().collect())
+            .unwrap();
         assert!(backend.validate_init(&resolved).is_ok());
         let plan = backend
             .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
@@ -4061,7 +4069,8 @@ mod tests {
         ] {
             let resolved = request
                 .clone()
-                .with_dependencies([dependency].into_iter().collect());
+                .with_dependencies([dependency].into_iter().collect())
+                .unwrap();
             assert!(backend.validate_init(&resolved).is_err());
             let error = backend
                 .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
@@ -4080,14 +4089,16 @@ mod tests {
             Some("latest")
         );
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
-        let duplicated = request.with_dependencies(
-            [
-                base_dependency(),
-                base_dependency().with_location("other.tar.gz").unwrap(),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let duplicated = request
+            .with_dependencies(
+                [
+                    base_dependency(),
+                    base_dependency().with_location("other.tar.gz").unwrap(),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = DockerBackend::new()
             .plan(&PlanContext::new(&duplicated, ExecutionMode::EngineRoot))
             .unwrap_err();
@@ -4516,7 +4527,9 @@ mod tests {
         // With a base image the basepackages sidecar
         // introspects the staged base archive.
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
-        let resolved = request.with_dependencies([base_dependency()].into_iter().collect());
+        let resolved = request
+            .with_dependencies([base_dependency()].into_iter().collect())
+            .unwrap();
         let declared = backend.declare(&resolved).unwrap();
         assert!(
             declared
@@ -4794,7 +4807,9 @@ mod tests {
             std::fs::create_dir_all(dir.join("repos")).unwrap();
             std::fs::write(dir.join("repos/.pkgsummaries"), "").unwrap();
             let request = flagged(
-                &request.with_dependencies([base_dependency()].into_iter().collect()),
+                &request
+                    .with_dependencies([base_dependency()].into_iter().collect())
+                    .unwrap(),
                 &[
                     &format!("container-compression-format:{compression}"),
                     "sbom:spdx",
@@ -5158,7 +5173,9 @@ mod tests {
             .with_noinstall(true)
             .with_location("hello.tar")
             .unwrap();
-        let resolved = request.with_dependencies([dependency].into_iter().collect());
+        let resolved = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let plan = DockerBackend::new()
             .plan(&PlanContext::new(&resolved, ExecutionMode::EngineRoot))
             .unwrap();
@@ -5221,6 +5238,7 @@ mod tests {
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
         let request = request
             .with_dependencies([base_dependency()].into_iter().collect())
+            .unwrap()
             .with_metadata(
                 buildcrab_core::contract::BuildMetadata::default()
                     .with_buildtime(1_700_000_000)
@@ -5330,6 +5348,7 @@ mod tests {
             let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
             let request = request
                 .with_dependencies([base_dependency()].into_iter().collect())
+                .unwrap()
                 .with_metadata(
                     buildcrab_core::contract::BuildMetadata::default()
                         .with_container_annotation(annotation_with(refname)),
@@ -5356,6 +5375,7 @@ mod tests {
             let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
             let request = request
                 .with_dependencies([base_dependency()].into_iter().collect())
+                .unwrap()
                 .with_metadata(
                     buildcrab_core::contract::BuildMetadata::default()
                         .with_buildtime(1_700_000_000)
@@ -5391,6 +5411,7 @@ mod tests {
             &["dockerarg:BASE=registry.example.invalid/base:1.2"],
         )
         .with_dependencies([base_dependency()].into_iter().collect())
+        .unwrap()
         .with_metadata(
             buildcrab_core::contract::BuildMetadata::default()
                 .with_container_annotation(annotation()),

@@ -65,7 +65,7 @@
 //! combinations that would drop one of two different settings
 //! refuse naming both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
@@ -3471,8 +3471,13 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
     let text = read_text_capped(path, MAX_RPMLIST_BYTES, "rpmlist")?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut deps: Vec<DependencyRef> = Vec::new();
+    // Name to position in `deps`: duplicate checks and
+    // flag/digest attachment stay indexed, never a scan
+    // per dependency over the whole closure.
+    let mut dep_index: HashMap<String, usize> = HashMap::new();
     let mut flag_lists: Vec<(&str, Vec<String>)> = Vec::new();
     let mut hdrmd5: Vec<(String, String)> = Vec::new();
+    let mut hdrmd5_names: HashSet<String> = HashSet::new();
     let mut preinstall_image = None;
     let mut dist = None;
     for (index, line) in text.lines().enumerate() {
@@ -3501,12 +3506,11 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 // (runscripts:/noinstall:/installonly: with
                 // no names); an empty list flags nothing.
                 let names: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
-                let mut seen: Vec<&str> = Vec::new();
+                let mut seen: HashSet<&str> = HashSet::new();
                 for name in &names {
-                    if seen.contains(&name.as_str()) {
+                    if !seen.insert(name.as_str()) {
                         return Err(format!("{at}: {head} names a package twice; refusing"));
                     }
-                    seen.push(name);
                 }
                 flag_lists.push((flag, names));
             }
@@ -3521,7 +3525,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
             }
             "rpmid:" => match rest.split_once(':') {
                 Some((name, id)) if !name.is_empty() && !id.is_empty() => {
-                    if hdrmd5.iter().any(|(existing, _)| existing == name) {
+                    if !hdrmd5_names.insert(name.to_owned()) {
                         return Err(format!("{at}: duplicate rpmid: entry; refusing"));
                     }
                     hdrmd5.push((name.to_owned(), id.to_owned()));
@@ -3556,6 +3560,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 }
                 push_dep(
                     &mut deps,
+                    &mut dep_index,
                     dep_with_file(name, file, &at, env)?.with_sysroot(true),
                     &at,
                 )?;
@@ -3571,21 +3576,28 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                     // Provided by the preinstall image; no placed file.
                     push_dep(
                         &mut deps,
+                        &mut dep_index,
                         DependencyRef::new(head)
                             .map_err(|error| format!("{at}: {error}"))?
                             .with_noinstall(true),
                         &at,
                     )?;
                 } else {
-                    push_dep(&mut deps, dep_with_file(head, rest, &at, env)?, &at)?;
+                    push_dep(
+                        &mut deps,
+                        &mut dep_index,
+                        dep_with_file(head, rest, &at, env)?,
+                        &at,
+                    )?;
                 }
             }
         }
     }
     for (flag, names) in &flag_lists {
         for name in names {
-            match deps.iter_mut().find(|dep| dep.name() == name) {
-                Some(dep) => {
+            match dep_index.get(name).copied() {
+                Some(index) => {
+                    let dep = &mut deps[index];
                     let updated = std::mem::replace(
                         dep,
                         DependencyRef::new("placeholder").expect("static name is valid"),
@@ -3604,20 +3616,23 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                     // by name instead of dropping it.
                     let dep = DependencyRef::new(name.clone())
                         .map_err(|error| format!("rpmlist: {error}"))?;
-                    deps.push(match *flag {
+                    let dep = match *flag {
                         "preinstall" => dep.with_preinstall(true),
                         "vminstall" => dep.with_vminstall(true),
                         "runscripts" => dep.with_runscripts(true),
                         "noinstall" => dep.with_noinstall(true),
                         _ => dep.with_installonly(true),
-                    });
+                    };
+                    dep_index.insert(name.clone(), deps.len());
+                    deps.push(dep);
                 }
             }
         }
     }
     for (name, id) in hdrmd5 {
-        match deps.iter_mut().find(|dep| dep.name() == name) {
-            Some(dep) => {
+        match dep_index.get(&name).copied() {
+            Some(index) => {
+                let dep = &mut deps[index];
                 let updated = std::mem::replace(
                     dep,
                     DependencyRef::new("placeholder").expect("static name is valid"),
@@ -3631,10 +3646,9 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
             }
         }
     }
-    let mut dependencies = DepSet::new();
-    for dep in deps {
-        dependencies.insert(dep);
-    }
+    // Bulk conversion: hash-indexed dedup and the
+    // request dependency bound, judged at parse.
+    let dependencies = DepSet::try_from(deps).map_err(|error| format!("rpmlist: {error}"))?;
     Ok(Rpmlist {
         dependencies,
         preinstall_image,
@@ -3656,6 +3670,7 @@ fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), Str
     let text =
         std::str::from_utf8(meta).map_err(|_| ".build.meta is not UTF-8; refusing".to_owned())?;
     let mut digests: Vec<(&str, &str)> = Vec::new();
+    let mut digest_by_name: HashMap<&str, &str> = HashMap::new();
     for (index, line) in text.lines().enumerate() {
         let mut fields = line.split_whitespace();
         let (Some(md5), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
@@ -3669,7 +3684,7 @@ fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), Str
             // the package being built, not a dependency.
             continue;
         }
-        if digests.iter().any(|(existing, _)| *existing == name) {
+        if digest_by_name.insert(name, md5).is_some() {
             return Err(format!(".build.meta records {name} twice; refusing"));
         }
         digests.push((name, md5));
@@ -3678,8 +3693,8 @@ fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), Str
         std::mem::replace(&mut rpmlist.dependencies, DepSet::new()).into();
     let mut updated = Vec::with_capacity(dependencies.len());
     for dep in dependencies {
-        match digests.iter().find(|(name, _)| *name == dep.name()) {
-            Some((_, md5)) => {
+        match digest_by_name.get(dep.name()) {
+            Some(md5) => {
                 if let Some(existing) = dep.hdrmd5() {
                     if existing != *md5 {
                         return Err(format!(
@@ -3698,8 +3713,9 @@ fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), Str
             None => updated.push(dep),
         }
     }
+    let updated_names: HashSet<&str> = updated.iter().map(|dep| dep.name()).collect();
     for (name, _) in &digests {
-        if !updated.iter().any(|dep| dep.name() == *name) {
+        if !updated_names.contains(name) {
             return Err(format!(
                 ".build.meta records {name}, which the rpmlist does not resolve; refusing"
             ));
@@ -3711,10 +3727,16 @@ fn apply_build_meta_hdrmd5(rpmlist: &mut Rpmlist, meta: &[u8]) -> Result<(), Str
 
 /// Add a dependency, refusing a second entry for the same name
 /// instead of letting one silently win.
-fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Result<(), String> {
-    if deps.iter().any(|existing| existing.name() == dep.name()) {
+fn push_dep(
+    deps: &mut Vec<DependencyRef>,
+    dep_index: &mut HashMap<String, usize>,
+    dep: DependencyRef,
+    at: &str,
+) -> Result<(), String> {
+    if dep_index.contains_key(dep.name()) {
         return Err(format!("{at}: duplicate dependency; refusing"));
     }
+    dep_index.insert(dep.name().to_owned(), deps.len());
     deps.push(dep);
     Ok(())
 }
@@ -6297,36 +6319,40 @@ fn stage_worker_inputs(
     let rpmlist = match rpmlist {
         Some(mut rpmlist) => {
             if dependency_stage.iter().any(Option::is_some) {
-                let mut dependencies = DepSet::new();
-                for (index, (dependency, stage)) in rpmlist
+                // Bulk rebuild through `collect`: dedup
+                // stays hash-indexed over the whole
+                // closure, never a scan per dependency.
+                let staged: Vec<DependencyRef> = rpmlist
                     .dependencies
                     .iter()
                     .zip(&dependency_stage)
                     .enumerate()
-                {
-                    let dependency = match stage {
-                        Some(location) => {
-                            let file_name = location.file_name().ok_or_else(|| {
-                                "dependency location names no file; refusing".to_owned()
-                            })?;
-                            // Unique per dependency: two staged
-                            // files sharing a basename are
-                            // different inputs, never one file.
-                            let staged = temp
-                                .path()
-                                .join("pkgs")
-                                .join(format!("{index}-{}", file_name.to_string_lossy()));
-                            stage_file(location, &staged)?;
-                            dependency
-                                .clone()
-                                .with_location(staged)
-                                .map_err(|error| error.to_string())?
-                        }
-                        None => dependency.clone(),
-                    };
-                    dependencies.insert(dependency);
-                }
-                rpmlist.dependencies = dependencies;
+                    .map(
+                        |(index, (dependency, stage))| -> Result<DependencyRef, String> {
+                            match stage {
+                                Some(location) => {
+                                    let file_name = location.file_name().ok_or_else(|| {
+                                        "dependency location names no file; refusing".to_owned()
+                                    })?;
+                                    // Unique per dependency: two staged
+                                    // files sharing a basename are
+                                    // different inputs, never one file.
+                                    let staged = temp
+                                        .path()
+                                        .join("pkgs")
+                                        .join(format!("{index}-{}", file_name.to_string_lossy()));
+                                    stage_file(location, &staged)?;
+                                    dependency
+                                        .clone()
+                                        .with_location(staged)
+                                        .map_err(|error| error.to_string())
+                                }
+                                None => Ok(dependency.clone()),
+                            }
+                        },
+                    )
+                    .collect::<Result<_, _>>()?;
+                rpmlist.dependencies = staged.into_iter().collect();
             }
             Some(rpmlist)
         }
@@ -7476,7 +7502,9 @@ fn build_request(
         request = request.with_sbom(sbom_config(args, env, rpmlist_dist.as_deref())?);
     }
     if let Some(rpmlist) = rpmlist {
-        request = request.with_dependencies(rpmlist.dependencies);
+        request = request
+            .with_dependencies(rpmlist.dependencies)
+            .map_err(|error| error.to_string())?;
         if let Some(image) = rpmlist.preinstall_image {
             request = request
                 .with_preinstall_image(image)
@@ -12899,6 +12927,22 @@ mod tests {
         fs::write(&list, format!("\u{feff}gcc {}\n", pkg.display())).unwrap();
         let parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
         assert_eq!(parsed.dependencies.len(), 1);
+    }
+
+    #[test]
+    fn rpmlist_oversized_closure_refuses() {
+        // An rpmlist closure past the request dependency
+        // bound refuses at parse instead of building a
+        // request the contract would reject.
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("rpmlist");
+        let mut text = String::new();
+        for index in 0..65537 {
+            text.push_str(&format!("pkg{index} /deps/pkg{index}.rpm\n"));
+        }
+        fs::write(&list, text).unwrap();
+        let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
+        assert!(error.contains("dependencies"), "{error}");
     }
 
     #[test]

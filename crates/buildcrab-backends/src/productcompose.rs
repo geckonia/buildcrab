@@ -2779,11 +2779,13 @@ packagesets:
                     .unwrap()
                     .with_preinstall(preinstall)
             };
-            request.with_dependencies(
-                [dependency("bash", true), dependency("coreutils", false)]
-                    .into_iter()
-                    .collect(),
-            )
+            request
+                .with_dependencies(
+                    [dependency("bash", true), dependency("coreutils", false)]
+                        .into_iter()
+                        .collect(),
+                )
+                .unwrap()
         };
         let plan = ProductComposeBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))

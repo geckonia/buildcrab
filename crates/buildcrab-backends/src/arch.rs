@@ -10594,7 +10594,9 @@ mod tests {
             .unwrap()
             .with_location("cmake.pkg.tar.zst")
             .unwrap();
-        let request = request.with_dependencies([preinstall, bulk].into_iter().collect());
+        let request = request
+            .with_dependencies([preinstall, bulk].into_iter().collect())
+            .unwrap();
         let plan = ArchBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -10782,6 +10784,7 @@ mod tests {
             .unwrap();
         let request = request
             .with_dependencies([local].into_iter().collect())
+            .unwrap()
             .with_jobs(NonZeroU32::new(8).unwrap())
             .with_checks(false);
         let plan = ArchBackend::new()
@@ -10896,20 +10899,24 @@ mod tests {
         }
         // Dependency flags and a locationless resolved
         // dependency refuse naming the flag / -I.
-        let flagged = request.clone().with_dependencies(
-            [DependencyRef::new("glibc")
-                .unwrap()
-                .with_preinstall(true)
-                .with_location("deps/glibc.pkg.tar.zst")
-                .unwrap()]
-            .into_iter()
-            .collect(),
-        );
+        let flagged = request
+            .clone()
+            .with_dependencies(
+                [DependencyRef::new("glibc")
+                    .unwrap()
+                    .with_preinstall(true)
+                    .with_location("deps/glibc.pkg.tar.zst")
+                    .unwrap()]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let error = provider(&flagged).unwrap_err();
         assert!(error.to_string().contains("preinstall"), "{error}");
         let locationless = request
             .clone()
-            .with_dependencies([DependencyRef::new("glibc").unwrap()].into_iter().collect());
+            .with_dependencies([DependencyRef::new("glibc").unwrap()].into_iter().collect())
+            .unwrap();
         let error = provider(&locationless).unwrap_err();
         assert!(error.to_string().contains("-I"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
@@ -11043,7 +11050,9 @@ mod tests {
             .with_runscripts(true)
             .with_location("glibc.pkg.tar.zst")
             .unwrap();
-        let request = request.with_dependencies([dependency].into_iter().collect());
+        let request = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let error = ArchBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap_err();

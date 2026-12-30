@@ -1612,7 +1612,9 @@ mod tests {
                 .with_noinstall(true)
                 .with_sysroot(true),
         ] {
-            let req = request().with_dependencies([dependency].into_iter().collect());
+            let req = request()
+                .with_dependencies([dependency].into_iter().collect())
+                .unwrap();
             let error = validate_dependency_flags(
                 &req,
                 &[
@@ -1641,6 +1643,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             )
+            .unwrap()
             .with_extra_packages(vec!["gcc".into()])
             .unwrap();
         assert!(validate_request_fields(&req, &[]).is_ok());
@@ -1650,6 +1653,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             )
+            .unwrap()
             .with_extra_packages(vec!["gcc".into()])
             .unwrap();
         let error = validate_request_fields(&req, &[]).unwrap_err();
@@ -1659,6 +1663,7 @@ mod tests {
         // name refuses in the builder.
         let request = request()
             .with_dependencies([DependencyRef::new("gcc").unwrap()].into_iter().collect())
+            .unwrap()
             .with_extra_packages(vec!["gcc".into()])
             .unwrap();
         assert!(validate_request_fields(&request, &[]).is_ok());
@@ -2165,20 +2170,22 @@ mod tests {
     #[test]
     fn staged_dependencies_keep_order_and_paths() {
         use crate::contract::DependencyRef;
-        let req = request().with_dependencies(
-            [
-                DependencyRef::new("gcc")
-                    .unwrap()
-                    .with_location("packages/gcc-1.pkg")
-                    .unwrap(),
-                DependencyRef::new("glibc")
-                    .unwrap()
-                    .with_location("packages/glibc.pkg")
-                    .unwrap(),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let req = request()
+            .with_dependencies(
+                [
+                    DependencyRef::new("gcc")
+                        .unwrap()
+                        .with_location("packages/gcc-1.pkg")
+                        .unwrap(),
+                    DependencyRef::new("glibc")
+                        .unwrap()
+                        .with_location("packages/glibc.pkg")
+                        .unwrap(),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
         let staged = staged_dependencies(&req).unwrap();
         let shape: Vec<(usize, &str, PathBuf)> = staged
             .iter()

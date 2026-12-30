@@ -2878,7 +2878,8 @@ stray prose
                 [dependency("bash", true), dependency("coreutils", false)]
                     .into_iter()
                     .collect(),
-            );
+            )
+            .unwrap();
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -3955,7 +3956,8 @@ stray prose
         let request = request()
             .with_sources(dir.clone())
             .unwrap()
-            .with_dependencies([preinstall, scriptlets].into_iter().collect());
+            .with_dependencies([preinstall, scriptlets].into_iter().collect())
+            .unwrap();
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -6139,7 +6141,9 @@ data:
             .with_installonly(true)
             .with_location("gcc.rpm")
             .unwrap();
-        let request = request.with_dependencies([dependency].into_iter().collect());
+        let request = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -6149,7 +6153,9 @@ data:
             .with_vminstall(true)
             .with_location("grep.rpm")
             .unwrap();
-        let request = request.with_dependencies([dependency].into_iter().collect());
+        let request = request
+            .with_dependencies([dependency].into_iter().collect())
+            .unwrap();
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();

@@ -3528,6 +3528,7 @@ mod tests {
         )
         .unwrap()
         .with_dependencies(dependencies)
+        .unwrap()
         .with_required_capabilities(vec!["fake-cap".into()])
         .unwrap()
         .with_materialized_inputs(vec![MaterializedInput::new(URL, materialized).unwrap()])
@@ -5056,11 +5057,13 @@ mod tests {
             ),
             (
                 "preinstall",
-                base.clone().with_dependencies(
-                    [DependencyRef::new("gcc").unwrap().with_preinstall(true)]
-                        .into_iter()
-                        .collect(),
-                ),
+                base.clone()
+                    .with_dependencies(
+                        [DependencyRef::new("gcc").unwrap().with_preinstall(true)]
+                            .into_iter()
+                            .collect(),
+                    )
+                    .unwrap(),
             ),
         ];
         // The diagnostic must name the refused field itself,
@@ -5136,7 +5139,8 @@ mod tests {
         ] {
             let request = base
                 .clone()
-                .with_dependencies([dependency].into_iter().collect());
+                .with_dependencies([dependency].into_iter().collect())
+                .unwrap();
             check(
                 field,
                 &["preinstall", "runscripts", "noinstall"],
@@ -5171,6 +5175,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                 )
+                .unwrap()
                 .with_extra_packages(vec!["gcc".into()])
                 .unwrap(),
         );
@@ -6246,7 +6251,20 @@ mod tests {
             .metrics
             .record("stage.build", Duration::from_millis(5));
         state.metrics.increment("bad name");
+        // A colliding variant recorded before the canonical
+        // spelling, an empty name, and an over-long name:
+        // every aggregate reaches the verdict counters
+        // under a bounded identifier, none folded into
+        // engine.counter_error.
+        state.metrics.increment("builds.demo ok");
+        state.metrics.increment("builds.demo_ok");
+        state.metrics.increment("builds.demo_ok");
+        state.metrics.increment("");
+        state
+            .metrics
+            .increment(&format!("builds.{}.ok", "a".repeat(200)));
         let counters = state.counters();
+        assert_eq!(counters.len(), 7, "{counters:?}");
         assert!(
             counters
                 .iter()
@@ -6256,7 +6274,23 @@ mod tests {
         assert!(
             counters
                 .iter()
-                .any(|counter| counter.name() == "bad_name" && counter.count() == 1),
+                .any(|counter| counter.name().starts_with("bad_name.x") && counter.count() == 1),
+            "{counters:?}"
+        );
+        assert!(
+            counters
+                .iter()
+                .any(|counter| counter.name() == "builds.demo_ok" && counter.count() == 2),
+            "{counters:?}"
+        );
+        assert!(
+            counters.iter().any(|counter| {
+                counter.name().starts_with("builds.demo_ok.x") && counter.count() == 1
+            }),
+            "{counters:?}"
+        );
+        assert!(
+            counters.iter().all(|counter| counter.name().len() <= 128),
             "{counters:?}"
         );
         assert!(
@@ -6879,8 +6913,12 @@ mod tests {
         .unwrap();
         let result = validate_staging_destinations(&request, &mutants_plan(vec![], vec![], vec![]));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        let error = result.unwrap_err();
-        assert!(error.diagnostic.contains("locked"), "{error:?}");
+        // A privileged process reads a mode-000 directory,
+        // so the refusal is permission-dependent.
+        if !running_as_root(fixture.dir.path()) {
+            let error = result.unwrap_err();
+            assert!(error.diagnostic.contains("locked"), "{error:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -7083,7 +7121,7 @@ mod tests {
                 .with_location(&inside_sources)
                 .unwrap(),
         );
-        let request = fixture.request.clone().with_dependencies(deps);
+        let request = fixture.request.clone().with_dependencies(deps).unwrap();
         assert!(validate_paths(&request).is_ok());
         let root = fixture.request.root_layout().root().to_owned();
         fs::create_dir_all(&root).unwrap();
@@ -7096,7 +7134,7 @@ mod tests {
                 .with_location(&inside_root)
                 .unwrap(),
         );
-        let request = fixture.request.clone().with_dependencies(deps);
+        let request = fixture.request.clone().with_dependencies(deps).unwrap();
         let error = validate_paths(&request).unwrap_err();
         assert!(error.diagnostic.contains("overlaps"), "{error:?}");
     }

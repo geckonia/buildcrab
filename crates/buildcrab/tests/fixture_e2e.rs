@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_backends::rpm::RpmConfig;
 use buildcrab_backends::{
@@ -423,7 +422,6 @@ fn copy_generated(source: &Path, target: &Path, version: &str) {
 
 #[test]
 fn fixture_cases_detect_declare_and_plan() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus");
     for (index, case) in CASES.iter().enumerate() {
         // The .dsc checksums pin its tarball, so that case
@@ -433,11 +431,11 @@ fn fixture_cases_detect_declare_and_plan() {
         } else {
             &["1.2.3", "2.0.0"][..]
         } {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "buildcrab-fixture-{}-{index}-{id}",
-                std::process::id()
-            ));
+            let temp = tempfile::Builder::new()
+                .prefix(&format!("buildcrab-fixture-{index}-"))
+                .tempdir()
+                .expect("fixture temp dir");
+            let dir = temp.path().to_owned();
             let sources = dir.join("src");
             copy_generated(&corpus.join(case.fixture), &sources, version);
             let distro = match case.distro_release {
@@ -578,7 +576,7 @@ fn fixture_cases_detect_declare_and_plan() {
                     case.fixture
                 );
             }
-            let _ = fs::remove_dir_all(&dir);
+            drop(temp);
         }
     }
 }
@@ -591,13 +589,12 @@ fn modulemd_fixture_declares_and_plans_stamp() {
     // artifact, and plans the stamp step after rpmlint.
     // An exotic stream identity refuses declare and plan
     // naming the field instead of stamping it.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus");
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "buildcrab-fixture-modulemd-{}-{id}",
-        std::process::id()
-    ));
+    let temp = tempfile::Builder::new()
+        .prefix("buildcrab-fixture-modulemd-")
+        .tempdir()
+        .expect("fixture temp dir");
+    let dir = temp.path().to_owned();
     let sources = dir.join("src");
     copy_generated(&corpus.join("rpm/modulemd"), &sources, "1.2.3");
     let request = BuildRequest::new(
@@ -654,7 +651,7 @@ fn modulemd_fixture_declares_and_plans_stamp() {
         .plan(&PlanContext::new(&request, backend.default_mode()))
         .unwrap_err();
     assert!(error.to_string().contains("data.stream"), "{error}");
-    let _ = fs::remove_dir_all(&dir);
+    drop(temp);
 }
 
 #[test]

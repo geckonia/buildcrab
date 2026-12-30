@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_core::Stage;
 use buildcrab_core::backend::BuildCommand;
@@ -716,31 +715,34 @@ impl ProcessExecutor for LogExecutor {
     }
 }
 
-static ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// A fresh per-case directory under the system temp dir,
 /// holding the prepared root, sources, staged deps, and
-/// outputs. Kept when `BUILDCRAB_E2E_KEEP=1`, removed on
-/// drop otherwise. The root tree carries subuid-owned files
-/// from the container, so removal falls back to
-/// `podman unshare rm`.
+/// outputs: a `tempfile` directory (random suffix), so no
+/// pre-planted symlink at a predictable path is followed and
+/// a stale tree from a killed run is never reused. Kept when
+/// `BUILDCRAB_E2E_KEEP=1`, removed on drop otherwise. The
+/// root tree carries subuid-owned files from the container,
+/// so removal falls back to `podman unshare rm`.
 struct CaseRoot {
     path: PathBuf,
+    temp: Option<tempfile::TempDir>,
 }
 
 impl CaseRoot {
     fn new(case: &Case) -> Self {
-        let unique = ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "buildcrab-e2e-{}-{}-{}-{unique}",
-            case.backend,
-            case.fixture.replace('/', "-"),
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create case root");
-        let path = path.canonicalize().expect("canonicalize case root");
-        Self { path }
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(
+                "buildcrab-e2e-{}-{}-",
+                case.backend,
+                case.fixture.replace('/', "-")
+            ))
+            .tempdir()
+            .expect("create case root");
+        let path = temp.path().canonicalize().expect("canonicalize case root");
+        Self {
+            path,
+            temp: Some(temp),
+        }
     }
 }
 
@@ -748,6 +750,9 @@ impl Drop for CaseRoot {
     fn drop(&mut self) {
         if std::env::var("BUILDCRAB_E2E_KEEP").as_deref() == Ok("1") {
             eprintln!("keeping case root {}", self.path.display());
+            if let Some(temp) = self.temp.take() {
+                let _ = temp.keep();
+            }
             return;
         }
         if fs::remove_dir_all(&self.path).is_err() {
@@ -1747,10 +1752,11 @@ fn kiwi_broken_fails_closed() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn engine_setgroups_drop_and_denial() {
     let binary = env!("CARGO_BIN_EXE_buildcrab");
-    let dir = std::env::temp_dir().join(format!("buildcrab-e2e-setgroups-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create setgroups e2e dir");
-    let report = dir.join("report");
+    let temp = tempfile::Builder::new()
+        .prefix("buildcrab-e2e-setgroups-")
+        .tempdir()
+        .expect("create setgroups e2e dir");
+    let report = temp.path().join("report");
     fs::write(&report, "").expect("create report file");
     #[cfg(unix)]
     {
@@ -1818,7 +1824,7 @@ fn engine_setgroups_drop_and_denial() {
         report_text.starts_with("unsupported\tunsupported: setgroups([]) denied"),
         "{report_text}"
     );
-    let _ = fs::remove_dir_all(&dir);
+    drop(temp);
 }
 
 /// Adversarial container isolation proof: untrusted recipe code

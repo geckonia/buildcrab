@@ -1154,9 +1154,9 @@ PATH="$saved_path"
 # The argument after --noproxy must be exactly '*':
 # independent greps would pass with another option
 # separating the flag from its value.
-awk 'prev == "--noproxy" { found = ($0 == "*"); exit }
+awk 'prev == "--noproxy" { seen = 1; if ($0 != "*") bad = 1 }
      { prev = $0 }
-     END { exit !found }' "$tmp/curl-argv" \
+     END { exit !(seen && !bad) }' "$tmp/curl-argv" \
     || fail_test "curl_bounded --noproxy is not followed by exactly '*'"
 export HARNESS_DEADLINE_EPOCH=1999999995
 if budget_bound_seconds 5 2>/dev/null; then
@@ -7909,6 +7909,7 @@ STUB
 chmod +x "$fetch_tmp/curl-bin/curl"
 fetch_argv_case() {
     # $1 = REAL_CORPUS_BASE_URL value, empty for unset
+    rm -f "$fetch_tmp/fetch-argv"
     if [ -n "$1" ]; then
         env REAL_CORPUS_BASE_URL="$1" \
             PATH="$fetch_tmp/curl-bin:$PATH" \
@@ -7926,7 +7927,8 @@ fetch_argv_case() {
     fi
     grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
         || fail_test "fetch argv case $1 did not reach the digest check: $(cat "$fetch_tmp/out")"
-    grep -q 'cowsay-3.8.4-1.6.src.rpm$' "$fetch_tmp/fetch-argv" \
+    grep -qE '/cowsay-3\.8\.4-1\.6\.src\.rpm$' \
+        "$fetch_tmp/fetch-argv" \
         || fail_test "fetch argv case $1 does not name the pinned file"
 }
 fetch_argv_case ""
@@ -7938,14 +7940,14 @@ if grep -qxE -- '--noproxy(=.*)?' "$fetch_tmp/fetch-argv"; then
     fail_test "fetch-real-corpus bypasses the proxy for a public mirror"
 fi
 fetch_argv_case "file://$fetch_tmp/base"
-awk 'prev == "--noproxy" { found = ($0 == "*"); exit }
+awk 'prev == "--noproxy" { seen = 1; if ($0 != "*") bad = 1 }
      { prev = $0 }
-     END { exit !found }' "$fetch_tmp/fetch-argv" \
+     END { exit !(seen && !bad) }' "$fetch_tmp/fetch-argv" \
     || fail_test "fetch-real-corpus local fixture --noproxy is not followed by exactly '*'"
 fetch_argv_case "http://127.0.0.1:9/base"
-awk 'prev == "--noproxy" { found = ($0 == "*"); exit }
+awk 'prev == "--noproxy" { seen = 1; if ($0 != "*") bad = 1 }
      { prev = $0 }
-     END { exit !found }' "$fetch_tmp/fetch-argv" \
+     END { exit !(seen && !bad) }' "$fetch_tmp/fetch-argv" \
     || fail_test "fetch-real-corpus loopback fixture --noproxy is not followed by exactly '*'"
 # Lookalike and userinfo hosts are public downloads and
 # keep the proxy; the loopback spellings the harness
@@ -7954,7 +7956,12 @@ awk 'prev == "--noproxy" { found = ($0 == "*"); exit }
 for lookalike in "http://127.evil.example.invalid/base" \
         "http://127.0.0.1@evil.example.invalid/base" \
         "http://[::1]@evil.example.invalid/base" \
-        "http://[::1].evil.example.invalid/base"; do
+        "http://[::1].evil.example.invalid/base" \
+        "http://localhost:9@evil.example.invalid/base" \
+        "http://127.0.0.1:9@evil.example.invalid/base" \
+        "http://[::1]:9@evil.example.invalid/base" \
+        "http://localhost:@evil.example.invalid/base" \
+        "http://localhost:abc@evil.example.invalid/base"; do
     fetch_argv_case "$lookalike"
     if grep -qxE -- '--noproxy(=.*)?' "$fetch_tmp/fetch-argv"; then
         fail_test "fetch-real-corpus bypasses the proxy for lookalike $lookalike"
@@ -7966,9 +7973,9 @@ for loopback in "http://LOCALHOST:9/base" \
         "http://[::1]:9/base" \
         "http://[0:0:0:0:0:0:0:1]:9/base"; do
     fetch_argv_case "$loopback"
-    awk 'prev == "--noproxy" { found = ($0 == "*"); exit }
+    awk 'prev == "--noproxy" { seen = 1; if ($0 != "*") bad = 1 }
          { prev = $0 }
-         END { exit !found }' \
+         END { exit !(seen && !bad) }' \
         "$fetch_tmp/fetch-argv" \
         || fail_test "fetch-real-corpus loopback $loopback does not go direct"
 done

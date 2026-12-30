@@ -194,14 +194,15 @@ PYEOF
         # download and a public mirror keep the proxy the
         # network requires (HTTPS_PROXY).
         proxy_args=()
-        # Judge the host the way require_loopback_base_url
-        # does (case-insensitive scheme/host, localhost.
-        # and the expanded ::1 accepted, userinfo and
-        # lookalike hosts not loopback): the host must end
-        # at a port, path, or end-of-string boundary.
+        # Bound the host the way require_loopback_base_url
+        # bounds it (case-insensitive scheme/host,
+        # localhost. and the expanded ::1 accepted): the
+        # host ends at a numeric port, a path, or
+        # end-of-string, so userinfo and lookalike hosts
+        # are not loopback.
         base_lower="$(printf '%s' "${REAL_CORPUS_BASE_URL:-}" \
             | tr '[:upper:]' '[:lower:]')"
-        if [[ "$base_lower" == file://* ]] || [[ "$base_lower" =~ ^https?://(localhost\.?|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\]|\[0:0:0:0:0:0:0:1\])([:/]|$) ]]; then
+        if [[ "$base_lower" == file://* ]] || [[ "$base_lower" =~ ^https?://(localhost\.?|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\]|\[0:0:0:0:0:0:0:1\])(:[0-9]*)?(/|$) ]]; then
             proxy_args=(--noproxy '*')
         fi
         curl ${proxy_args[@]+"${proxy_args[@]}"} \

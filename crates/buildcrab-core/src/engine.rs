@@ -12,15 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
 use crate::artifacts::{
-    ArtifactError, ArtifactSnapshot, collect_partial_fresh, snapshot_artifacts,
+    ArtifactError, ArtifactSnapshot, collect_partial_fresh, copy_hashing_sha256, snapshot_artifacts,
 };
 use crate::backend::{
     BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
@@ -1580,28 +1577,45 @@ fn validate_staging_destinations(request: &BuildRequest, plan: &BuildPlan) -> Re
     {
         let mut stack = vec![PathBuf::new()];
         while let Some(relative) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(request.sources().join(&relative)) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+            let directory = request.sources().join(&relative);
+            // An unreadable subtree refuses naming the
+            // directory: skipping it would leave the
+            // reserved-name judgement unmade for everything
+            // under it and fail later on staging instead.
+            let entries = std::fs::read_dir(&directory).map_err(|error| {
+                Failure::unsupported(format!(
+                    "cannot read source directory {directory:?} for the reserved \
+                     sccache judgement: {error}"
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    Failure::unsupported(format!(
+                        "cannot read source directory {directory:?} entry for the \
+                         reserved sccache judgement: {error}"
+                    ))
+                })?;
                 let child = relative.join(entry.file_name());
                 let destination = layout.sources().join(&child);
                 let exact_reserved = reserved.contains(&destination);
                 let under_reserved = reserved
                     .iter()
                     .any(|path| destination.starts_with(path) && destination != *path);
-                let exact_not_file = exact_reserved
-                    && !entry
-                        .file_type()
-                        .map(|kind| kind.is_file() && !kind.is_symlink())
-                        .unwrap_or(false);
+                let kind = entry.file_type().map_err(|error| {
+                    Failure::unsupported(format!(
+                        "cannot judge source entry {:?} for the reserved sccache \
+                         judgement: {error}",
+                        directory.join(entry.file_name())
+                    ))
+                })?;
+                let exact_not_file = exact_reserved && !(kind.is_file() && !kind.is_symlink());
                 if under_reserved || exact_not_file {
                     return Err(Failure::unsupported(format!(
                         "source destination {destination:?} sits under a reserved \
                          sccache path"
                     )));
                 }
-                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                if kind.is_dir() {
                     stack.push(child);
                 }
             }
@@ -2824,22 +2838,11 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
 fn hash_file(path: &Path) -> Result<String, Failure> {
     let mut file = fs::File::open(path)
         .map_err(|error| Failure::engine(format!("cannot open {}: {error}", path.display())))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| Failure::engine(format!("cannot read {}: {error}", path.display())))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    // The one hashing copy, through a sink: the digest
+    // covers exactly the bytes read.
+    let (_, sha256) = copy_hashing_sha256(&mut file, &mut std::io::sink())
+        .map_err(|error| Failure::engine(format!("cannot read {}: {error}", path.display())))?;
+    Ok(sha256)
 }
 
 /// The two rename phases of artifact publication, named
@@ -6851,6 +6854,33 @@ mod tests {
             validate_staging_destinations(&fixture.request, &mutants_plan(vec![], vec![], vec![]))
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_staging_source_tree_unreadable_subtree_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = make_fixture();
+        let locked = fixture.request.sources().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let layout = RootLayout::new(fixture.request.root_layout().root())
+            .unwrap()
+            .with_other("SOURCES/other")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap();
+        let result = validate_staging_destinations(&request, &mutants_plan(vec![], vec![], vec![]));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.diagnostic.contains("locked"), "{error:?}");
     }
 
     #[cfg(unix)]

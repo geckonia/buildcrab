@@ -2153,6 +2153,11 @@ mod tests {
         );
         assert!(compress.contains("gzip \"$1\""), "{compress}");
         assert!(!compress.contains("gzip -n"), "{compress}");
+        let info = script(&plan, "preinstallimage-info");
+        assert!(info.contains("rm -f"), "{info}");
+        assert!(info.contains("set -C"), "{info}");
+        assert!(!info.contains("chmod"), "{info}");
+        assert!(!info.contains("touch"), "{info}");
 
         // Declared epoch: every step carries the canonical
         // environment, install steps included, the tar

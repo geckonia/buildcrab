@@ -22,9 +22,11 @@
 //! scalar values across conditional branches, `NoSource:` /
 //! `NoPatch:` exclusions whose number is a macro, the declarative
 //! `BuildSystem:` / `BuildOption:` tags, which generate build
-//! scripts and dependencies, `ExclusiveOS:` / `ExcludeOS:`
-//! restrictions, and per-subpackage `Version:` / `Release:` /
-//! `Epoch:` values. `BuildPreReq:` is the legacy `BuildRequires:`
+//! scripts and dependencies, `ExclusiveOS:` /
+//! `ExcludeOS:` restrictions the Linux target violates,
+//! and per-subpackage `Version:` / `Release:` /
+//! `Epoch:` values. `BuildPreReq:` is the legacy
+//! `BuildRequires:`
 //! alias and is modelled as such. Lua inside shell sections is
 //! not declaration input; `rpmbuild` executes it at build time.
 
@@ -245,6 +247,8 @@ struct Partial {
     conditional_depth: usize,
     exclusive_arch: Vec<String>,
     exclude_arch: Vec<String>,
+    exclusive_os: Vec<String>,
+    exclude_os: Vec<String>,
     build_requires: Vec<Dependency>,
     build_conflicts: Vec<Dependency>,
     inputs: Vec<SpecInput>,
@@ -750,9 +754,6 @@ fn nesting_past_bound(source: &str) -> bool {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
-    // Non-ASCII whitespace is not a separator rpm
-    // recognises; the parser invents tags/defines from it
-    // and can panic splitting inside it. Refuse.
     // Dependency atoms with non-ASCII characters panic
     // rpm-spec's byte-index slicing; refuse before it.
     // Covers every dependency tag, qualified forms, and
@@ -797,14 +798,8 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             ));
         }
     }
-    if source
-        .chars()
-        .any(|c| c.is_whitespace() && !is_rpm_whitespace(c))
-    {
-        return Err(BackendError::InvalidRecipe(
-            "spec contains non-ASCII whitespace; refusing".into(),
-        ));
-    }
+    let scan = crate::rpm::scan::scan_spec(source);
+    refuse_declaration_grammar_gaps(source, &scan)?;
     // The parser recurses on nested constructs; refuse
     // pathological nesting before it can overflow.
     if nesting_past_bound(source) {
@@ -812,9 +807,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             "unsupported construct: macro nesting past 512".into(),
         ));
     }
-    let scan = crate::rpm::scan::scan_spec(source);
-    let parser_source = rewrite_negated_conditional_statements(source, &scan);
-    let result = rpm_spec::parser::parse_str(&parser_source);
+    let result = rpm_spec::parser::parse_str(source);
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser
     // could not recognize at the top level or inside a `%package`
@@ -863,6 +856,23 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
 
     let mut partial = Partial::default();
     walk_items(&result.spec.items, &mut partial, source)?;
+    // OS restrictions accumulate across repeated tags;
+    // membership is case-insensitive as rpm judges it.
+    let names_linux = |values: &[String]| {
+        values
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("linux"))
+    };
+    if !partial.exclusive_os.is_empty() && !names_linux(&partial.exclusive_os) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: ExclusiveOS: tag excludes the Linux target OS".into(),
+        ));
+    }
+    if names_linux(&partial.exclude_os) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: ExcludeOS: tag excludes the Linux target OS".into(),
+        ));
+    }
 
     // A modelled bare statement inside a `%package` body is
     // a line the parser AST drops with a warning; the model
@@ -2165,45 +2175,216 @@ pub(crate) fn modelled_stored_definition_line(line: &str) -> bool {
         )
 }
 
-/// The parser does not represent the `%{?!name:...}`
-/// conditional spelling rpm accepts beside `%{!?name:...}`:
-/// it drops the line with warnings. In declaration position
-/// the spelling is rewritten to the represented form before
-/// parsing, at the same length, so the statement reaches
-/// the model above and diagnostic spans still name the
-/// original line. Body sections keep their text: the line
-/// there is section content, not a statement.
-fn rewrite_negated_conditional_statements(
+/// Declaration-position grammar the parser does not
+/// represent refuses instead of being rewritten or
+/// refused whole-spec:
+///
+/// - The `%{?!name:...}` conditional spelling rpm accepts
+///   beside `%{!?name:...}`: the parser drops or mangles
+///   it, so a declaration carrying it fails closed naming
+///   the spelling. Section bodies keep their text: the
+///   line there is section content rpmbuild expands, not
+///   a statement the summary carries.
+/// - Non-ASCII whitespace in declaration separator
+///   position (before a tag colon, or on a directive
+///   line): not a separator rpm recognises, and the
+///   parser invents tags/defines from it. In tag values
+///   and section bodies it is text rpm accepts.
+fn refuse_declaration_grammar_gaps(
     source: &str,
     scan: &crate::rpm::scan::SpecScan<'_>,
-) -> String {
+) -> Result<(), BackendError> {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     if lines.len() != scan.lines.len() {
-        return source.to_owned();
+        // The scan and the source disagree on line shape;
+        // judge nothing rather than misjudge a body line.
+        return Ok(());
     }
+    let non_ascii_ws = |text: &str| {
+        text.chars()
+            .any(|c| c.is_whitespace() && !is_rpm_whitespace(c))
+    };
+    let negated = || {
+        BackendError::Unsupported(
+            "unsupported construct: %{?!name:...} conditional spelling in \
+             declaration position; the parser does not represent it"
+                .into(),
+        )
+    };
+    let separator = || {
+        BackendError::InvalidRecipe(
+            "spec declaration contains non-ASCII whitespace in separator \
+             position; refusing"
+                .into(),
+        )
+    };
+    // Tag values that are free text: non-ASCII whitespace
+    // there is text rpm accepts. Every other declaration
+    // value is tokens the parser would split on it where
+    // rpm does not.
+    const TEXT_TAGS: &[&str] = &[
+        "summary",
+        "group",
+        "license",
+        "url",
+        "vendor",
+        "packager",
+        "distribution",
+        "buildroot",
+        "prefix",
+        "docdir",
+        "bugurl",
+        "disturl",
+        "vcs",
+    ];
     let mut declaration = true;
-    let mut rewritten = String::with_capacity(source.len());
+    let mut in_list = false;
+    let mut text_continuation = false;
     for (line, scanned) in lines.iter().zip(&scan.lines) {
         if let Some(section) = scanned.section {
-            declaration = section == "package";
-            rewritten.push_str(line);
+            // A section header is token position whole-line:
+            // `%package <NBSP>devel` invents a subpackage
+            // rpm does not declare.
+            let header = line.split(" #").next().unwrap_or(line);
+            if non_ascii_ws(header) {
+                return Err(separator());
+            }
+            declaration = matches!(section, "package" | "sourcelist" | "patchlist");
+            in_list = matches!(section, "sourcelist" | "patchlist");
             continue;
         }
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if declaration
-            && !matches!(scanned.kind, LineKind::Comment | LineKind::Dnl)
-            && trimmed.starts_with("%{?!")
-            && balanced_construct(trimmed.trim_end())
-        {
-            let indent = line.len() - trimmed.len();
-            rewritten.push_str(&line[..indent]);
-            rewritten.push_str("%{!?");
-            rewritten.push_str(&trimmed[4..]);
-        } else {
-            rewritten.push_str(line);
+        if !declaration {
+            continue;
         }
+        if in_list
+            && line
+                .trim_ascii_start()
+                .strip_prefix('%')
+                .is_some_and(|rest| {
+                    let word: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    matches!(
+                        word.as_str(),
+                        "dnl"
+                            | "define"
+                            | "global"
+                            | "undefine"
+                            | "if"
+                            | "ifarch"
+                            | "ifnarch"
+                            | "ifos"
+                            | "ifnos"
+                            | "elif"
+                            | "elifarch"
+                            | "elifos"
+                            | "else"
+                            | "endif"
+                            | "include"
+                            | "echo"
+                            | "warn"
+                            | "error"
+                            | "load"
+                            | "dump"
+                            | "trace"
+                            | "bcond"
+                            | "bcond_with"
+                            | "bcond_without"
+                            | "package"
+                            | "description"
+                            | "files"
+                            | "changelog"
+                            | "prep"
+                            | "build"
+                            | "install"
+                            | "check"
+                            | "clean"
+                            | "sourcelist"
+                            | "patchlist"
+                    )
+                })
+        {
+            // The parser carries directive lines in a list
+            // section as list entries; refuse instead of
+            // staging them as sources or patches.
+            return Err(BackendError::Unsupported(
+                "unsupported construct: directive line in %sourcelist/%patchlist; \
+                 the parser carries it as a list entry"
+                    .into(),
+            ));
+        }
+        match scanned.kind {
+            LineKind::Dnl => continue,
+            LineKind::Comment => {
+                // Comment text is inert, but a definition
+                // spelled through the unrepresented
+                // conditional can execute where rpm expands
+                // comment macros; that shape refuses.
+                if line.contains("%{?!")
+                    && ["%define", "%global", "%undefine"]
+                        .iter()
+                        .any(|word| line.contains(word))
+                {
+                    return Err(negated());
+                }
+                continue;
+            }
+            LineKind::DefinitionContinuation => {
+                if line.contains("%{?!") {
+                    return Err(negated());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if line.contains("%{?!") {
+            return Err(negated());
+        }
+        let trimmed = line.trim_ascii_start();
+        let separator_area = if let Some(rest) = trimmed
+            .strip_prefix("%define")
+            .or_else(|| trimmed.strip_prefix("%global"))
+            .or_else(|| trimmed.strip_prefix("%undefine"))
+            .filter(|rest| rest.starts_with([' ', '\t', '-']))
+        {
+            // Directive and name are separator position;
+            // the value after them is text.
+            let name_area = skip_define_options(rest).rest.trim_ascii_start();
+            let name_end = name_area
+                .find([' ', '\t'])
+                .map_or(line.len(), |index| line.len() - name_area.len() + index);
+            &line[..name_end]
+        } else if trimmed.starts_with("%{") {
+            // A bare conditional statement: separator
+            // position ends at its colon, the body is text.
+            line.split_once(':').map_or(*line, |(before, _)| before)
+        } else if trimmed.starts_with('%') {
+            line
+        } else {
+            match line.split_once(':') {
+                Some((before, _))
+                    if TEXT_TAGS.iter().any(|tag| {
+                        before
+                            .trim()
+                            .split('(')
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(tag))
+                    }) =>
+                {
+                    before
+                }
+                _ => line,
+            }
+        };
+        if !text_continuation && non_ascii_ws(separator_area) {
+            return Err(separator());
+        }
+        // A backslash-continued text value stays text.
+        text_continuation = line.trim_end_matches(['\n', '\r']).ends_with('\\')
+            && separator_area.len() < line.len();
     }
-    rewritten
+    Ok(())
 }
 
 fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result<(), BackendError> {
@@ -2725,19 +2906,23 @@ fn walk_preamble(
         Tag::ExcludeArch if package.is_none() => partial
             .exclude_arch
             .extend(arch_values("ExcludeArch", item)?),
-        // The summary carries no OS restriction and the request
-        // names no target OS, so the restriction cannot be
-        // represented or verified; it fails closed like the arch
-        // restrictions the summary cannot verify.
+        // The target OS is Linux: restrictions accumulate
+        // across repeated tags as rpm appends them, and
+        // the accumulated list is judged after the walk.
+        // A macro value cannot be verified and refuses.
         Tag::ExclusiveOS | Tag::ExcludeOS => {
             let tag = tag_name(&item.tag);
-            // Still validate the value shape (an empty tag is
-            // invalid, not merely unsupported); the values
-            // themselves are not echoed.
-            arch_values(&tag, item)?;
-            return Err(BackendError::Unsupported(format!(
-                "unsupported construct: {tag}: tag; declaration does not carry OS restrictions"
-            )));
+            let values = arch_values(&tag, item)?;
+            if values.iter().any(|value| value.contains('%')) {
+                return Err(BackendError::Unsupported(format!(
+                    "unsupported construct: {tag}: tag carries macros; the OS \
+                     restriction cannot be verified without expansion"
+                )));
+            }
+            match item.tag {
+                Tag::ExclusiveOS => partial.exclusive_os.extend(values),
+                _ => partial.exclude_os.extend(values),
+            }
         }
         Tag::BuildRequires => partial
             .build_requires
@@ -3435,6 +3620,82 @@ echo gcc
     }
 
     #[test]
+    fn spec_refusal_narrowing_and_os_judgement() {
+        // ExclusiveOS/ExcludeOS satisfied by the Linux target
+        // accept; restrictions excluding Linux refuse.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: windows linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExcludeOS: windows\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nExclusiveOS: linux\n",
+        ] {
+            parse_spec(source).unwrap();
+        }
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: windows\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExcludeOS: linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: %{_target_os}\n",
+        ] {
+            assert!(parse_spec(source).is_err(), "{source:?}");
+        }
+        // Non-ASCII whitespace in section bodies and tag
+        // values is text rpm accepts; in declaration
+        // separator position it still refuses.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: hello\u{a0}world\n\n%description\nhello\u{a0}world\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%changelog\n* Mon Jan 01 2024 a - 1-1\n- hello\u{a0}world\n",
+            "# hello\u{a0}world\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n",
+        ] {
+            parse_spec(source).unwrap();
+        }
+        for source in [
+            "Na\u{a0}me: demo\nVersion: 1\nRelease: 1\nSummary: x\n",
+            "%define\u{a0}flavor plain\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n",
+        ] {
+            assert!(parse_spec(source).is_err(), "{source:?}");
+        }
+        // The %{?!name:...} spelling in declaration position
+        // refuses instead of being rewritten; in a section
+        // body it is section content.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n%{?!flavor:%global flavor plain}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\nSource0: demo%{?!flavor:-plain}.tar.gz\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            assert!(error.to_string().contains("%{?!"), "{error}");
+        }
+        parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%description\n%{?!flavor:plain}\n",
+        )
+        .unwrap();
+        // OS membership is case-insensitive and repeated
+        // tags accumulate.
+        parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: Linux\n").unwrap();
+        parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: windows\nExclusiveOS: linux\n",
+        )
+        .unwrap();
+        assert!(parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExcludeOS: LINUX\n").is_err());
+        // Token-position non-ASCII whitespace refuses;
+        // sourcelist entries are declaration.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: windows\u{a0}linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%package \u{a0}devel\nSummary: y\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%sourcelist\ndemo%{?!flavor:-plain}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: x\n\n%sourcelist\n%dnl a comment\ndemo.tar.gz\n",
+            "%define -e greeting\u{a0}hello\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n",
+        ] {
+            assert!(parse_spec(source).is_err(), "{source:?}");
+        }
+        parse_spec(
+            "%define greeting hello\u{a0}world\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n",
+        )
+        .unwrap();
+        parse_spec("# %{?!flavor:plain}\nName: demo\nVersion: 1\nRelease: 1\nSummary: x\n")
+            .unwrap();
+    }
+
+    #[test]
     fn empty_tags_fail() {
         for source in [
             "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires:\n",
@@ -4119,17 +4380,14 @@ echo gcc
 
     #[test]
     fn bare_macro_statements_modelled_metadata_and_guards() {
-        // Conditional-define guards in both conditional
-        // spellings, a value guard whose macro is used as a
+        // Conditional-define guards in the represented
+        // spelling, a value guard whose macro is used as a
         // %files path, and the system metadata macros expand
         // to runtime metadata or a stored value: none of them
         // declares build inputs, packages, or identity, so
         // the summary carries the literal declaration and no
         // parser warning for the modelled lines.
         for spec in [
-            format!(
-                "%{{?!perl_requires:%define perl_requires() Requires: perl = %{{perl_version}}}}\n{HEAD}BuildRequires: perl\n%{{perl_requires}}\n"
-            ),
             format!(
                 "%{{!?_udevrulesdir: %global _udevrulesdir %(pkg-config --variable=udevdir udev)/rules.d }}\n{HEAD}%{{?systemd_requires}}\n%files\n%{{_udevrulesdir}}/90-demo.rules\n"
             ),
@@ -4142,7 +4400,6 @@ echo gcc
             ),
             format!("{HEAD}%{{define:demo_requires Requires: demo-lib}}\n%{{?demo_requires}}\n"),
             format!("{HEAD}%{{?with_demo:Requires: demo-lib}}\n"),
-            format!("{HEAD}%{{?!with_demo:Requires: demo-lib}}\n"),
             format!(
                 "{HEAD}%package sub\nSummary: sub\n%{{?systemd_requires}}\nBuildArch: noarch\n"
             ),
@@ -4175,7 +4432,7 @@ echo gcc
             );
         }
         let summary = parse_spec(&format!(
-            "%{{?!perl_requires:%define perl_requires() Requires: perl = %{{perl_version}}}}\n{HEAD}BuildRequires: perl\n%{{perl_requires}}\n"
+            "%{{!?perl_requires:%define perl_requires() Requires: perl = %{{perl_version}}}}\n{HEAD}BuildRequires: perl\n%{{perl_requires}}\n"
         ))
         .unwrap();
         assert_eq!(
@@ -4377,12 +4634,12 @@ echo gcc
                 "unsupported construct: Release: tag inside a %package body",
             ),
             (
-                format!("{HEAD}ExclusiveOS: linux\n"),
-                "unsupported construct: ExclusiveOS: tag",
+                format!("{HEAD}ExclusiveOS: windows\n"),
+                "unsupported construct: ExclusiveOS: tag excludes the Linux target OS",
             ),
             (
-                format!("{HEAD}ExcludeOS: windows\n"),
-                "unsupported construct: ExcludeOS: tag",
+                format!("{HEAD}ExcludeOS: linux\n"),
+                "unsupported construct: ExcludeOS: tag excludes the Linux target OS",
             ),
         ] {
             let error = parse_spec(&source).unwrap_err();

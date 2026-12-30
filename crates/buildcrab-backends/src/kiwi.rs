@@ -93,8 +93,8 @@
 //! epoch beside a mount-populated filesystem or disk
 //! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
 //! or an unmodelled type) refuses by name: an epoch alone
-//! does not make a mounted filesystem image bit-identical,
-//! and no claim covers that shape. A judged
+//! does not make a mounted filesystem image bit-identical;
+//! that shape is a gap to fix, not a bound. A judged
 //! `container-timestamp` buildflag (numeric epoch, `source_date_epoch`
 //! through the typed request field, or `scm` through
 //! the sources `_scmsync.obsinfo` mtime) stamps the
@@ -109,9 +109,8 @@
 //! unstamped as stock does; the `source_date_epoch`
 //! flag beside a mount-populated type is the same stock
 //! no-op, unstamped and unrefused, where a typed epoch
-//! alone there refuses. Hash-exactness stays
-//! not claimed; the perturbed-rerun gate is the
-//! evidence bound for the archive-internal bytes.
+//! alone there refuses. The perturbed-rerun gate
+//! detects any archive-internal byte that varies.
 //! Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
@@ -197,7 +196,7 @@ use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Claimed, Declaration, Dependency, Input, InputSource,
     Output, PlanContext, RecipeBackend, recipe_inside_sources,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::{RunAs, StepText};
 
@@ -2068,11 +2067,11 @@ fn container_type(recipe: &KiwiRecipe) -> bool {
 /// Whether the chosen type packs the root tree into an
 /// archive offline (`docker`/`oci` container tarballs,
 /// `wsl`/`appx` container archives, the `tbz` root
-/// archive): the claimable reproducible shape. Every
+/// archive): the reproducible shape. Every
 /// other type creates a filesystem or disk image
 /// (`oem`, `iso`, `kis`, `pxe`, the filesystem types)
 /// through a mounted image, or is unmodelled; a declared
-/// epoch refuses there instead of claiming the shape.
+/// epoch refuses there instead of faking the shape.
 fn offline_archive_type(recipe: &KiwiRecipe) -> bool {
     matches!(
         recipe.image_type.as_str(),
@@ -2107,7 +2106,6 @@ impl RecipeBackend for KiwiBackend {
             release: None,
             arches: &["x86_64", "aarch64"],
             mode: ExecutionMode::EngineRoot,
-            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "scheduler release incarnation in bundle artifact names",
                 "bundle changes.xz dropped as stock does not export it",

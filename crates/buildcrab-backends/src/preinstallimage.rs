@@ -92,7 +92,7 @@
 //! that differ only past an `=` in the name spell the
 //! same pax keyword and refuse instead of sorting. An
 //! epoch-less plan is the stock shape exactly; no
-//! epoch is invented and no tuple gains a claim.
+//! epoch is invented.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,

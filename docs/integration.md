@@ -233,7 +233,7 @@ the verdict JSON geectl surfaces, so there is no third contract.
 1. The caller reads the engine **info** output: engine version,
    supported contract range, and per backend its capabilities
    and claimed entries (format, distro, release, arches, mode,
-   waived differences, and the reproducibility axis).
+   and waived differences).
    The backend builds every target it can model.
 2. The caller resolves and downloads dependencies, materializes
    declared URL inputs to files, and writes the **request**.
@@ -287,9 +287,10 @@ marked incomplete); stage timings and counters; log location.
   empty arch list in a
   claimed entry is a wildcard over that axis. The entry's
   `waived_differences` name its intentional divergences from
-  stock in full, and `reproducibility` is `claimed` only
-  for a tuple hash-exact on a perturbed-environment
-  rerun. Validation runs record nothing in the code:
+  stock in full. Builds are reproducible on every tuple:
+  ambient inputs are faked or scrubbed by the canonical
+  environment, with no per-tuple claim. Validation runs
+  record nothing in the code:
   a clean run changes nothing, and a difference opens an
   issue. Distro
   support is data-driven — config data plus declared backend

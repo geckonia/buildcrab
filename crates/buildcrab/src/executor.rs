@@ -14,16 +14,25 @@
 //! as root or as the build user is refused when the engine process
 //! cannot assume that identity, never silently downgraded.
 //!
-//! Each step runs in its own process group. A timeout kills
-//! the group and the direct child, and output readers are
-//! joined with a deadline, so a grandchild holding the pipes
-//! cannot hang the engine: reader failures and truncation
-//! are recorded in the step output, never discarded
-//! silently. A descendant that leaves the group with
-//! `setsid` is outside that kill and can outlive the step
-//! inside the per-build container or Pod, racing later
-//! steps in the root; containing it is the caller-owned
-//! isolation boundary's job, not the step kill's.
+//! Each step runs in its own process group and, where the
+//! deployment delegates a writable cgroup v2 subtree to the
+//! engine, in its own child cgroup of the engine's cgroup.
+//! The helper places itself in the step cgroup before it
+//! drops identity or execs the step program, so every
+//! descendant inherits membership — including one that
+//! leaves the process group with `setsid`. A timeout kills
+//! the whole cgroup (`cgroup.kill`), and finishing a step
+//! kills any cgroup survivor before the outcome is
+//! recorded, so no descendant outlives the step to race
+//! later steps in the root. Where no subtree is delegated
+//! (creating the child cgroup is denied), containment is
+//! the process group alone and a `setsid` descendant is
+//! outside that kill: delegation is a deployment
+//! requirement for the stronger bound, stated in
+//! `docs/design.md`. Output readers are joined with a
+//! deadline, so a grandchild holding the pipes cannot hang
+//! the engine: reader failures and truncation are recorded
+//! in the step output, never discarded silently.
 //!
 //! Identity: the engine owns the drop, never the container
 //! runtime. A step whose identity differs from the engine's
@@ -1606,10 +1615,240 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Read
     receiver
 }
 
-/// Kill the step's process group (Unix) and the direct
-/// child. A descendant that left the group with `setsid`
-/// is not reached.
-fn kill_step(child: &mut std::process::Child) {
+/// Per-step cgroup v2 containment, where the deployment
+/// delegates a writable subtree to the engine. The step
+/// cgroup is a child of the engine's own cgroup; the helper
+/// moves itself into it before exec, so membership is
+/// inherited by every descendant and survives `setsid`.
+/// Killing is by membership (`cgroup.kill`, falling back
+/// to signalling every pid in `cgroup.procs`), which no
+/// process-group escape evades. A step running as root
+/// inside the Pod could move itself out of a root-owned
+/// cgroup; it already holds every other escape there, so
+/// containment binds the build-user steps it exists for.
+#[cfg(target_os = "linux")]
+struct StepCgroup {
+    dir: PathBuf,
+    finished: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct StepCgroup;
+
+#[cfg(target_os = "linux")]
+impl StepCgroup {
+    /// Create the step cgroup under the engine's own
+    /// cgroup, or `None` when no subtree is delegated
+    /// (creation denied) — the caller then contains by
+    /// process group alone.
+    fn create() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        // Lossy: a non-UTF8 byte elsewhere in the mount
+        // table must not cost containment.
+        let mountinfo =
+            String::from_utf8_lossy(&std::fs::read("/proc/self/mountinfo").ok()?).into_owned();
+        // Ordered candidates: a read-only runtime mount
+        // can shadow the writable delegated mount at the
+        // same root, so creation falls through candidates
+        // instead of degrading on the first refusal.
+        for parent in own_cgroup_dirs(&own, &mountinfo) {
+            for _ in 0..16 {
+                let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let dir = parent.join(format!("buildcrab-step-{}-{seq}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {
+                        return Some(Self {
+                            dir,
+                            finished: false,
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        None
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Kill every member by cgroup membership.
+    fn kill(&self) {
+        if std::fs::write(self.dir.join("cgroup.kill"), "1").is_ok() {
+            return;
+        }
+        // Pre-5.14 kernels have no cgroup.kill: signal
+        // every listed member; repeat once for members
+        // forked between the listing and the signals.
+        for _ in 0..2 {
+            let Ok(procs) = std::fs::read_to_string(self.dir.join("cgroup.procs")) else {
+                return;
+            };
+            let mut any = false;
+            for line in procs.lines() {
+                if let Some(pid) = line
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+                {
+                    any = true;
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
+    /// Kill survivors, wait bounded for the cgroup to
+    /// empty, and remove it. A cgroup that will not empty
+    /// or remove is left for the caller's Pod teardown;
+    /// its members have still been killed.
+    fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    /// Bounded empty-and-remove, shared by the explicit
+    /// finish and `Drop` so every early return after
+    /// creation (wait errors included) empties the group
+    /// before removal instead of leaving a populated
+    /// directory behind. Runs once: the success path
+    /// finishes explicitly and the drop that follows is
+    /// a no-op.
+    fn finish_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let populated = std::fs::read_to_string(self.dir.join("cgroup.events"))
+                .map(|events| events.lines().any(|line| line.trim() == "populated 1"))
+                .unwrap_or(false);
+            if !populated || Instant::now() >= deadline {
+                break;
+            }
+            // Re-kill while populated: a descendant forked
+            // after the first cgroup.kill iteration is a
+            // member too and must not outlive the step.
+            self.kill();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// Every early-return path after creation runs the same
+/// bounded empty-and-remove as the explicit finish.
+#[cfg(target_os = "linux")]
+impl Drop for StepCgroup {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
+}
+
+/// The engine's own cgroup v2 directory: the `0::/path`
+/// line of `/proc/self/cgroup` names the path inside the
+/// v2 hierarchy, and `/proc/self/mountinfo` names where
+/// that hierarchy is mounted (the unified mount, or
+/// `/sys/fs/cgroup/unified` on a hybrid host) and which
+/// subtree the mount roots at. Empty on a v1-only or
+/// malformed listing, no cgroup2 mount, or a mount whose
+/// root does not contain the engine's cgroup. Empty
+/// means no candidate: the caller then contains by
+/// process group alone.
+#[cfg(target_os = "linux")]
+fn own_cgroup_dirs(proc_self_cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
+    let Some(own) = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+    else {
+        return Vec::new();
+    };
+    if !own.starts_with('/') || own.split('/').any(|part| part == "..") {
+        return Vec::new();
+    }
+    // Longest matching mount root first: a delegated
+    // subtree mount is more specific than the hierarchy
+    // mount beside it. Writable before read-only at the
+    // same root, so a read-only runtime mount does not
+    // shadow the writable delegated mount.
+    let mut candidates: Vec<(usize, bool, PathBuf)> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        if after.split_whitespace().next() != Some("cgroup2") {
+            continue;
+        }
+        let fields: Vec<&str> = before.split_whitespace().collect();
+        let (Some(root), Some(mount_point), Some(options)) =
+            (fields.get(3), fields.get(4), fields.get(5))
+        else {
+            continue;
+        };
+        let writable = options.split(',').any(|option| option == "rw");
+        let root = unescape_mountinfo(root);
+        let Some(relative) = own
+            .strip_prefix(root.trim_end_matches('/'))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        else {
+            continue;
+        };
+        let dir =
+            PathBuf::from(unescape_mountinfo(mount_point)).join(relative.trim_start_matches('/'));
+        candidates.push((root.len(), writable, dir));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    candidates.into_iter().map(|(_, _, dir)| dir).collect()
+}
+
+/// Mountinfo escapes space, tab, newline and backslash
+/// as octal (`\040` and friends) in root and mount
+/// point fields.
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && let Some(octal) = field.get(index + 1..index + 4)
+            && octal.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+            && let Ok(value) = u8::from_str_radix(octal, 8)
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(not(target_os = "linux"))]
+impl StepCgroup {
+    fn create() -> Option<Self> {
+        None
+    }
+    fn kill(&self) {}
+    fn finish(self) {}
+}
+
+/// Kill the step: whole cgroup where contained, plus the
+/// process group (Unix) and the direct child either way.
+fn kill_step(child: &mut std::process::Child, cgroup: Option<&StepCgroup>) {
+    if let Some(cgroup) = cgroup {
+        cgroup.kill();
+    }
     #[cfg(unix)]
     {
         if let Some(pid) = i32::try_from(child.id())
@@ -1657,7 +1896,7 @@ fn collect_reader(
 /// inside the per-build container or Pod the caller created:
 /// its memory limit is that container's cgroup limit and its
 /// disk is the caller's storage, neither resizable from
-/// inside (no cgroup delegation in the Pod design), so
+/// inside (step-cgroup delegation does not resize the Pod), so
 /// `memory_bytes`/`disk_bytes` are the caller's isolation
 /// sizing, refused here instead of silently building under
 /// whatever limit the caller happened to set. An executor
@@ -1971,8 +2210,25 @@ impl StepExecutor for RootExecutor {
         // payload's own ./proc and ./sys entries.
         let mount_root =
             self.chroot_build_steps.is_some() && mounts_root_for_phase(step.phase) && !step.host;
+        // Per-step cgroup containment where a subtree is
+        // delegated. Placement happens in the helper before
+        // exec, so a contained step always routes through
+        // it; a same-identity step keeps its identity and
+        // groups there (`--keep-identity`), only placement
+        // is added. Without a helper binary the step runs
+        // direct under process-group containment alone.
+        #[cfg(target_os = "linux")]
+        let mut step_cgroup = StepCgroup::create();
+        #[cfg(not(target_os = "linux"))]
+        let mut step_cgroup: Option<StepCgroup> = StepCgroup::create();
+        #[cfg(target_os = "linux")]
+        if self.helper.is_none()
+            && let Some(cgroup) = step_cgroup.take()
+        {
+            cgroup.finish();
+        }
         let mut command;
-        if same_identity && !chroot && !mount_root {
+        if same_identity && !chroot && !mount_root && step_cgroup.is_none() {
             command = Command::new(effective.program());
             command.args(&args).env_clear().envs(&env);
         } else {
@@ -2023,6 +2279,16 @@ impl StepExecutor for RootExecutor {
                     entry.push("=");
                     entry.push(value);
                     command.arg(entry);
+                }
+                if let Some(cgroup) = &step_cgroup {
+                    command.arg("--step-cgroup").arg(cgroup.dir());
+                }
+                if same_identity && !chroot && !mount_root {
+                    // Routed through the helper solely for
+                    // cgroup placement: keep identity and
+                    // groups. Chroot/mount steps keep the
+                    // drop sequence they always ran.
+                    command.arg("--keep-identity");
                 }
                 if chroot {
                     command
@@ -2085,6 +2351,9 @@ impl StepExecutor for RootExecutor {
                     && step_deadline_bounds_retry
                     && deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
             {
+                if let Some(cgroup) = step_cgroup.take() {
+                    cgroup.finish();
+                }
                 return Ok(StepOutcome {
                     exit_code: None,
                     signal: None,
@@ -2093,6 +2362,9 @@ impl StepExecutor for RootExecutor {
                 });
             }
             Err(error) => {
+                if let Some(cgroup) = step_cgroup.take() {
+                    cgroup.finish();
+                }
                 return Err(ExecutorError::spawn(format!(
                     "cannot run {:?} in {}: {error}",
                     effective.program(),
@@ -2109,7 +2381,7 @@ impl StepExecutor for RootExecutor {
                 Ok(None) => {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         timed_out = true;
-                        kill_step(&mut child);
+                        kill_step(&mut child, step_cgroup.as_ref());
                         break child.wait().map_err(|error| {
                             ExecutorError::other(format!(
                                 "cannot wait for step {:?}: {error}",
@@ -2122,7 +2394,7 @@ impl StepExecutor for RootExecutor {
                 Err(error) => {
                     // Reap and release the pipes before reporting;
                     // never abandon a running step.
-                    kill_step(&mut child);
+                    kill_step(&mut child, step_cgroup.as_ref());
                     let _ = child.wait();
                     let mut output = String::new();
                     let bound = Instant::now() + READER_JOIN_BOUND;
@@ -2151,7 +2423,7 @@ impl StepExecutor for RootExecutor {
             // recorded; kill the group so the pipes close and any
             // late output still lands within the bound. Remove the
             // premature note if the reader then completes.
-            kill_step(&mut child);
+            kill_step(&mut child, step_cgroup.as_ref());
             let bound = Instant::now() + READER_JOIN_BOUND;
             if !out_done {
                 collect_late(&out_reader, "stdout", bound, &mut output);
@@ -2159,6 +2431,13 @@ impl StepExecutor for RootExecutor {
             if !err_done {
                 collect_late(&err_reader, "stderr", bound, &mut output);
             }
+        }
+        // No descendant outlives the step: kill cgroup
+        // survivors (a `setsid` grandchild that closed the
+        // pipes and kept running) before recording the
+        // outcome, and remove the step cgroup.
+        if let Some(cgroup) = step_cgroup.take() {
+            cgroup.finish();
         }
         // The drop helper reports a denied identity sequence or
         // a failed exec through its report file, opened before
@@ -2302,6 +2581,26 @@ fn exec_helper(args: &[OsString]) -> i32 {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
     };
+    let mut step_cgroup: Option<OsString> = None;
+    let mut keep_identity = false;
+    let mut rest = rest;
+    loop {
+        match rest.first().map(OsString::as_os_str) {
+            Some(token) if token == std::ffi::OsStr::new("--step-cgroup") => {
+                let (Some(dir), Some(tail)) = (rest.get(1), rest.get(2..)) else {
+                    eprintln!("unsupported: malformed {EXEC_AS_TOKEN} step-cgroup");
+                    return 125;
+                };
+                step_cgroup = Some(dir.clone());
+                rest = tail;
+            }
+            Some(token) if token == std::ffi::OsStr::new("--keep-identity") => {
+                keep_identity = true;
+                rest = &rest[1..];
+            }
+            _ => break,
+        }
+    }
     let (mount_root, rest) =
         if rest.first().map(OsString::as_os_str) == Some(std::ffi::OsStr::new("--mount-root")) {
             let (Some(root), Some(rest)) = (rest.get(1), rest.get(2..)) else {
@@ -2344,6 +2643,25 @@ fn exec_helper(args: &[OsString]) -> i32 {
             return 125;
         }
     };
+    // Place this process in the step cgroup before any
+    // mount, chroot, or identity drop: the path is a host
+    // path the chroot would hide, placement needs the
+    // engine identity's write access, and every descendant
+    // of the step program then inherits membership. A
+    // denied placement refuses the step instead of running
+    // it uncontained under a containment promise.
+    if let Some(dir) = &step_cgroup {
+        let procs = PathBuf::from(dir).join("cgroup.procs");
+        if let Err(error) = std::fs::write(&procs, std::process::id().to_string()) {
+            let _ = writeln!(
+                report,
+                "unsupported\tunsupported: placing the step in its cgroup \
+                 {dir:?} denied: {error}; refusing instead of running \
+                 uncontained"
+            );
+            return 125;
+        }
+    }
     if let Some(root) = &mount_root {
         // Install-step shape: proc/sys/dev mounted into the root
         // in this private namespace, no chroot -- the package
@@ -2375,7 +2693,26 @@ fn exec_helper(args: &[OsString]) -> i32 {
             return 125;
         }
     }
-    if let Err(message) = drop_identity(uid, gid) {
+    if keep_identity {
+        // Same-identity step routed here only for cgroup
+        // placement: verify the named identity is this
+        // process's own and keep its supplementary groups,
+        // exactly as the direct path would.
+        let actual = (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        );
+        if actual != (uid, uid, gid, gid) {
+            let _ = writeln!(
+                report,
+                "unsupported\tunsupported: keep-identity helper named \
+                 {uid}:{gid} but runs as {actual:?}; refusing"
+            );
+            return 125;
+        }
+    } else if let Err(message) = drop_identity(uid, gid) {
         let _ = writeln!(report, "unsupported\t{message}");
         return 125;
     }
@@ -3503,6 +3840,155 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.exit_code, Some(7));
         assert!(!outcome.timed_out);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_cgroup_dir_parses_unified_line_only() {
+        let unified = "36 25 0:32 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/kubepods.slice/pod123\n", unified),
+            vec![PathBuf::from("/sys/fs/cgroup/kubepods.slice/pod123")]
+        );
+        assert_eq!(
+            own_cgroup_dirs("0::/\n", unified),
+            vec![PathBuf::from("/sys/fs/cgroup")]
+        );
+        // Hybrid host: v2 mounted at unified beside v1
+        // hierarchies; the 0:: path resolves under it.
+        let hybrid = "30 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+                      31 25 0:28 / /sys/fs/cgroup/unified rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/pod123\n", hybrid),
+            vec![PathBuf::from("/sys/fs/cgroup/unified/pod123")]
+        );
+        // A mount rooted at a subtree: the engine path
+        // resolves relative to that root, and the longest
+        // matching root wins over the hierarchy mount.
+        let subtree = "36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n\
+                       37 36 0:32 /kubepods.slice /run/delegated rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/kubepods.slice/pod123\n", subtree),
+            vec![
+                PathBuf::from("/run/delegated/pod123"),
+                PathBuf::from("/sys/fs/cgroup/kubepods.slice/pod123")
+            ]
+        );
+        // A mount whose root does not contain the engine
+        // cgroup never names it; sibling prefixes do not
+        // match on a partial component.
+        let only_subtree = "37 36 0:32 /kubepods.slice /run/delegated rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/other/pod\n", only_subtree),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            own_cgroup_dirs("0::/kubepods.slice2/pod\n", subtree),
+            vec![PathBuf::from("/sys/fs/cgroup/kubepods.slice2/pod")]
+        );
+        // A read-only runtime mount listed first does not
+        // shadow the writable delegated mount at the same
+        // root (private cgroupns Pod shape), and a
+        // read-only subtree mount does not outrank the
+        // writable hierarchy mount for creation order
+        // beyond its root length: candidates carry both,
+        // writable first at equal root.
+        let ro_first = "36 25 0:32 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup ro\n\
+                        37 25 0:32 / /run/delegated rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/\n", ro_first),
+            vec![
+                PathBuf::from("/run/delegated"),
+                PathBuf::from("/sys/fs/cgroup")
+            ]
+        );
+        let ro_subtree = "36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n\
+                          37 36 0:32 /kubepods.slice /run/ro-subtree ro - cgroup2 cgroup ro\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/kubepods.slice/pod123\n", ro_subtree),
+            vec![
+                PathBuf::from("/run/ro-subtree/pod123"),
+                PathBuf::from("/sys/fs/cgroup/kubepods.slice/pod123")
+            ]
+        );
+        // Octal escapes in root and mount point resolve.
+        let escaped = "36 25 0:32 /my\\040slice /run/my\\040mount rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            own_cgroup_dirs("0::/my slice/pod\n", escaped),
+            vec![PathBuf::from("/run/my mount/pod")]
+        );
+        // v1 hierarchies, traversal and a missing cgroup2
+        // mount never name a subtree.
+        assert_eq!(
+            own_cgroup_dirs("12:memory:/pod\n", unified),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            own_cgroup_dirs("0::/../etc\n", unified),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(own_cgroup_dirs("", unified), Vec::<PathBuf>::new());
+        assert_eq!(own_cgroup_dirs("0::/pod\n", ""), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn step_cgroup_kill_writes_cgroup_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cgroup.kill"), "").unwrap();
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        let cgroup = StepCgroup {
+            dir: dir.path().to_owned(),
+            finished: false,
+        };
+        cgroup.kill();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cgroup.kill")).unwrap(),
+            "1"
+        );
+        // finish kills again and tries removal; a fake
+        // directory with files cannot be removed the way
+        // a real cgroup directory can.
+        cgroup.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn step_cgroup_drop_waits_for_empty() {
+        // Early returns drop the cgroup without an explicit
+        // finish: the drop runs the same bounded
+        // empty-and-remove, waiting while populated instead
+        // of removing (and failing) immediately.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cgroup.kill"), "").unwrap();
+        std::fs::write(
+            dir.path().join("cgroup.events"),
+            "populated 1
+",
+        )
+        .unwrap();
+        let events = dir.path().join("cgroup.events");
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(
+                events,
+                "populated 0
+",
+            )
+            .unwrap();
+        });
+        let cgroup = StepCgroup {
+            dir: dir.path().to_owned(),
+            finished: false,
+        };
+        let started = Instant::now();
+        drop(cgroup);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        flip.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cgroup.kill")).unwrap(),
+            "1"
+        );
     }
 
     #[test]

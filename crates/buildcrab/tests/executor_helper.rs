@@ -20,7 +20,15 @@ const BUILD_UID: &str = "399";
 const BUILD_GID: &str = "399";
 
 fn current_uid() -> u32 {
-    let output = Command::new("id").arg("-u").output().unwrap();
+    current_id("-u")
+}
+
+fn current_gid() -> u32 {
+    current_id("-g")
+}
+
+fn current_id(flag: &str) -> u32 {
+    let output = Command::new("id").arg(flag).output().unwrap();
     String::from_utf8(output.stdout)
         .unwrap()
         .trim()
@@ -155,4 +163,67 @@ fn step_env_is_not_live_in_the_drop_helper() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn step_cgroup_placement_and_keep_identity() {
+    // Fake step cgroup: placement is a pid write to
+    // cgroup.procs before exec, so the step program sees
+    // its own pid already recorded there. Keep-identity
+    // keeps the engine identity and groups.
+    let dir = ProbeDir::new("cgroup");
+    let cgroup = dir.path.join("step-cgroup");
+    fs::create_dir_all(&cgroup).unwrap();
+    fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+    let uid = current_uid().to_string();
+    let gid = current_gid().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
+        .arg("--buildcrab-exec-as")
+        .arg(&uid)
+        .arg(&gid)
+        .arg(&dir.report)
+        .arg("1")
+        .arg("PATH=/usr/bin:/bin")
+        .arg("--step-cgroup")
+        .arg(&cgroup)
+        .arg("--keep-identity")
+        .arg("--")
+        .args(["sh", "-c", "echo $$; id -u"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        fs::read_to_string(cgroup.join("cgroup.procs")).unwrap(),
+        lines[0],
+        "helper placed itself before exec"
+    );
+    assert_eq!(lines[1], uid);
+    assert_eq!(dir.report_text(), "");
+
+    // Denied placement refuses instead of running
+    // uncontained: no cgroup.procs to write.
+    let missing = dir.path.join("no-such-cgroup");
+    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
+        .arg("--buildcrab-exec-as")
+        .arg(&uid)
+        .arg(&gid)
+        .arg(&dir.report)
+        .arg("0")
+        .arg("--step-cgroup")
+        .arg(&missing)
+        .arg("--keep-identity")
+        .arg("--")
+        .args(["true"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(
+        dir.report_text().contains("uncontained"),
+        "{}",
+        dir.report_text()
+    );
 }

@@ -42,6 +42,7 @@ implemented set is in scope.
 | Worker fleet | Kubernetes replaces VM fleet management: no VM images, no bespoke worker hosts |
 | Per build | One Pod: arch node pool, resource limits, no network, ephemeral storage, Pod security context isolating untrusted source builds |
 | Engine | The binary runs as root inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return. `RootExecutor` is the deployment executor; the per-step container executor is a library and test shape only |
+| Step containment | The Pod delegates a writable cgroup v2 subtree to the engine (its own cgroup must be writable: systemd `Delegate=yes` locally, a writable cgroup mount in the Pod). Each step then runs in its own child cgroup, placed by the helper before exec, and timeout/finish kills the whole cgroup — a descendant that leaves the process group with `setsid` does not outlive the step. Without delegation the executor contains by process group alone |
 | Local builds | podman/docker under geectl; same engine, no cluster |
 | Docker/podman recipes | podman/docker build delegated, nested where the recipe requires it |
 

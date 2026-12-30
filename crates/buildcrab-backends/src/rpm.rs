@@ -2516,21 +2516,10 @@ fn rpmcrab_missing_program(config: &RpmConfig, request: &BuildRequest) -> Missin
                 .to_owned(),
         )
     };
-    let macro_count = |name: &str| {
-        config
-            .macros()
-            .get(name)
-            .and_then(|value| value.trim().parse::<u64>().ok())
-    };
-    if let Some(sle_version) = macro_count("sle_version") {
-        return if sle_version >= 150_000 {
-            fail()
-        } else {
-            skip()
-        };
-    }
-    if let Some(suse_version) = macro_count("suse_version") {
-        return if suse_version >= 1500 { fail() } else { skip() };
+    match buildconfig::rpmcrab_provisioned_macro_identity(config.macros()) {
+        Some(true) => return fail(),
+        Some(false) => return skip(),
+        None => {}
     }
     let distro = request.distro();
     let id = distro.id();

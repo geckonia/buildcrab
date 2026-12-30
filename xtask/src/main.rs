@@ -408,33 +408,71 @@ struct Waiver {
     reason: String,
 }
 
+/// The rpmcrab machine document as the core publishes
+/// it: a full report (`program`, `version`, `packages`,
+/// `checks`, `duration_secs`, `findings`, `summary`) or
+/// the absent/broken status document (`program`,
+/// `status`, `exit_code`, empty `findings`, null
+/// `summary`, `note`). Unknown fields are the tool's to
+/// add and never refuse the compare, as in the core
+/// render; version and duration are not judged.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LintReport {
+    program: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    packages: Option<u64>,
+    #[serde(default)]
+    checks: Option<u64>,
     findings: Vec<LintFinding>,
-    summary: LintSummary,
+    summary: Option<LintSummary>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+}
+
+impl LintReport {
+    fn validate(&self) -> Result<(), String> {
+        if self.program != "rpmcrab" {
+            return Err(format!("program is {:?}, not rpmcrab", self.program));
+        }
+        match (&self.status, &self.summary) {
+            (None, Some(_))
+                if self.version.is_some() && self.packages.is_some() && self.checks.is_some() =>
+            {
+                Ok(())
+            }
+            (Some(status), None) if !status.is_empty() && self.exit_code.is_some() => Ok(()),
+            _ => {
+                Err("neither a full rpmcrab report nor an absent/broken status document".to_owned())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(deny_unknown_fields)]
 struct LintFinding {
+    level: String,
     check: String,
-    severity: String,
     package: String,
-    path: String,
-    message: String,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    details: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct LintSummary {
-    #[serde(default)]
     errors: u64,
-    #[serde(default)]
     warnings: u64,
-    #[serde(default)]
-    info: u64,
-    tool_version: String,
+    filtered: u64,
+    packages: u64,
+    specfiles: u64,
+    exit_code: i64,
 }
 
 struct Capture {
@@ -464,10 +502,12 @@ fn load_capture(dir: &Path) -> Result<Capture, String> {
     let lint_path = dir.join("rpmcrab.json");
     let lint = if lint_path.is_file() {
         let text = read_text(&lint_path)?;
-        Some(
-            serde_json::from_str::<LintReport>(&text)
-                .map_err(|error| format!("parse {}: {error}", lint_path.display()))?,
-        )
+        let report = serde_json::from_str::<LintReport>(&text)
+            .map_err(|error| format!("parse {}: {error}", lint_path.display()))?;
+        report
+            .validate()
+            .map_err(|error| format!("parse {}: {error}", lint_path.display()))?;
+        Some(report)
     } else {
         None
     };
@@ -652,6 +692,13 @@ fn compare_captures(left: &Capture, right: &Capture) -> Vec<String> {
             }
             if left_lint.summary != right_lint.summary {
                 diffs.push("rpmcrab.summary: summaries differ".to_owned());
+            }
+            if left_lint.status != right_lint.status || left_lint.exit_code != right_lint.exit_code
+            {
+                diffs.push("rpmcrab.status: status documents differ".to_owned());
+            }
+            if left_lint.packages != right_lint.packages || left_lint.checks != right_lint.checks {
+                diffs.push("rpmcrab.counts: package/check counts differ".to_owned());
             }
         }
     }
@@ -1505,7 +1552,9 @@ mod tests {
         dir
     }
 
-    const LINT: &str = r#"{"findings":[{"check":"a","severity":"warning","package":"hello","path":"hello.rpm","message":"m"}],"summary":{"errors":0,"warnings":1,"info":0,"tool_version":"1"}}"#;
+    // The real core-published shape, verbatim fields.
+    const LINT: &str = r#"{"program":"rpmcrab","version":"0.4.8","packages":2,"checks":48,"duration_secs":0.1,"findings":[{"level":"W","check":"no-url-tag","package":"hello","arch":"noarch","line":null,"details":[]}],"summary":{"errors":0,"warnings":1,"filtered":0,"packages":2,"specfiles":0,"exit_code":0}}"#;
+    const LINT_ABSENT: &str = r#"{"program":"rpmcrab","status":"absent","exit_code":0,"findings":[],"summary":null,"note":"rpmcrab not installed in build root; skipping rpmcrab"}"#;
 
     #[test]
     fn compare_clean_and_differences() {
@@ -1535,6 +1584,30 @@ mod tests {
             &load_capture(no_lint.path()).unwrap(),
         );
         assert_eq!(diffs, ["rpmcrab.json: missing on the right"]);
+
+        // The absent/broken status document compares as
+        // itself, and against a full report it differs.
+        let absent_left = capture_dir(b"payload", Some(LINT_ABSENT));
+        let absent_right = capture_dir(b"payload", Some(LINT_ABSENT));
+        let diffs = compare_captures(
+            &load_capture(absent_left.path()).unwrap(),
+            &load_capture(absent_right.path()).unwrap(),
+        );
+        assert!(diffs.is_empty(), "{diffs:?}");
+        let diffs = compare_captures(
+            &load_capture(left.path()).unwrap(),
+            &load_capture(absent_left.path()).unwrap(),
+        );
+        assert!(
+            diffs.iter().any(|diff| diff.starts_with("rpmcrab.")),
+            "{diffs:?}"
+        );
+        // An invented shape is a parse error, never a pass.
+        let invented = capture_dir(
+            b"payload",
+            Some(r#"{"findings":[],"summary":{"errors":0,"warnings":0,"info":0}}"#),
+        );
+        assert!(load_capture(invented.path()).is_err());
 
         let empty = tempfile::tempdir().unwrap();
         let diffs = compare_captures(

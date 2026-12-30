@@ -1,6 +1,6 @@
 --- a/src/backend/bs_worker
 +++ b/src/backend/bs_worker
-@@ -3907,6 +3907,97 @@
+@@ -3907,6 +3907,184 @@
  
  $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
  
@@ -9,7 +9,13 @@
 +# and rpmcrab.json records when the engine writes them.
 +# Absence is the stock fallback, stated in the log, never
 +# silent: exit code and log judgement stay authoritative
-+# until a verdict is present and parses.
++# until a verdict is present and parses. A record is
++# collected only when it is a regular non-symlink file
++# canonically contained in the build root (or, for the
++# OTHER fallback, the result directory), within its size
++# bound, and matching the typed schema; anything else is
++# stated and not collected, so a build-planted symlink or
++# a forged document never reaches the result.
 +
 +sub buildcrab_write_manifest {
 +  my ($buildinfo) = @_;
@@ -41,17 +47,74 @@
 +  return $path;
 +}
 +
++# ($path, undef) when $path is a collectable typed
++# record under $root within $max bytes; (undef, $reason)
++# otherwise, with $reason 'absent' for a missing or
++# empty file.
++sub buildcrab_typed_file {
++  my ($path, $root, $max) = @_;
++  my @st = lstat($path);
++  return (undef, 'absent') unless @st && $st[7];
++  return (undef, 'symlink') if -l _;
++  return (undef, 'not a regular file') unless -f _;
++  return (undef, 'oversized') if $st[7] > $max;
++  require Cwd;
++  my $canon = Cwd::abs_path($path);
++  my $rootcanon = Cwd::abs_path($root);
++  return (undef, 'unresolvable') unless defined $canon && defined $rootcanon;
++  return (undef, 'outside its root')
++    unless substr($canon, 0, length($rootcanon) + 1) eq "$rootcanon/";
++  return ($path, undef);
++}
++
++sub buildcrab_count {
++  my ($value) = @_;
++  return defined $value && !ref($value) && $value =~ /^-?[0-9]+$/;
++}
++
++# Collect $path as OTHER/$name under $resultdir. A
++# symlinked OTHER or a symlinked target refuses: the
++# copy never writes through a planted link.
++sub buildcrab_collect {
++  my ($resultdir, $path, $name) = @_;
++  return 1 unless -d $resultdir;
++  if (-l "$resultdir/OTHER") {
++    print "buildcrab $name: OTHER is a symlink; not collected\n";
++    return 0;
++  }
++  mkdir_p("$resultdir/OTHER");
++  unlink("$resultdir/OTHER/$name") if -l "$resultdir/OTHER/$name";
++  my $ok = eval { BSUtil::cp($path, "$resultdir/OTHER/$name"); 1 };
++  if (!$ok) {
++    print "buildcrab $name: collection failed ($@)\n";
++    return 0;
++  }
++  return 1;
++}
++
 +sub buildcrab_consume_typed_result {
 +  my ($resultdir, $ret) = @_;
-+  my $verdict_path = "$buildroot/.build.verdict.json";
-+  if (-s $verdict_path) {
++  my ($verdict_path, $verdict_why) = buildcrab_typed_file(
++    "$buildroot/.build.verdict.json", $buildroot, 16 * 1024 * 1024);
++  if ($verdict_path) {
 +    my $verdict = eval {
 +      require JSON::XS;
 +      JSON::XS::decode_json(readstr($verdict_path));
 +    };
-+    if ($verdict && ref($verdict) eq 'HASH' && $verdict->{'outcome'}) {
++    if ($verdict && ref($verdict) eq 'HASH'
++        && buildcrab_count($verdict->{'contract_version'})
++        && $verdict->{'contract_version'} == 1
++        && defined $verdict->{'outcome'}
++        && ($verdict->{'outcome'} eq 'success'
++            || $verdict->{'outcome'} eq 'failure')
++        && defined $verdict->{'stage'} && !ref($verdict->{'stage'})
++        && length($verdict->{'stage'})
++        && defined $verdict->{'engine_version'}
++        && !ref($verdict->{'engine_version'})
++        && (!defined $verdict->{'manifest'}
++            || ref($verdict->{'manifest'}) eq 'HASH')) {
 +      my $outcome = $verdict->{'outcome'};
-+      my $stage = $verdict->{'stage'} || '-';
++      my $stage = $verdict->{'stage'};
 +      print "buildcrab verdict: outcome $outcome stage $stage\n";
 +      my $exit_success = ($ret == 0 || $ret == 2 * 256) ? 1 : 0;
 +      if ($ret != 9 * 256
@@ -59,62 +122,91 @@
 +        print "buildcrab verdict: outcome $outcome disagrees with "
 +          . "exit code " . ($ret / 256) . "; stock exit judgement stands\n";
 +      }
-+      if (-d $resultdir) {
-+        mkdir_p("$resultdir/OTHER");
-+        BSUtil::cp($verdict_path, "$resultdir/OTHER/verdict.json");
-+      }
++      buildcrab_collect($resultdir, $verdict_path, 'verdict.json');
 +    } else {
-+      print "buildcrab verdict: present but unparsable; "
++      print "buildcrab verdict: present but unparsable or off-schema; "
 +        . "stock exit judgement stands\n";
 +    }
-+  } else {
++  } elsif ($verdict_why eq 'absent') {
 +    print "buildcrab verdict: absent; stock exit judgement stands\n";
++  } else {
++    print "buildcrab verdict: refused ($verdict_why); "
++      . "stock exit judgement stands\n";
 +  }
-+  my $lint_path = "$buildroot/.build.rpmcrab.json";
-+  $lint_path = "$resultdir/OTHER/rpmcrab.json"
-+    if !-s $lint_path && -s "$resultdir/OTHER/rpmcrab.json";
-+  if (-s $lint_path) {
++  my ($lint_path, $lint_why) = buildcrab_typed_file(
++    "$buildroot/.build.rpmcrab.json", $buildroot, 256 * 1024 * 1024);
++  if (!$lint_path && $lint_why eq 'absent') {
++    ($lint_path, $lint_why) = buildcrab_typed_file(
++      "$resultdir/OTHER/rpmcrab.json", $resultdir, 256 * 1024 * 1024);
++  }
++  if ($lint_path) {
 +    my $lint = eval {
 +      require JSON::XS;
 +      JSON::XS::decode_json(readstr($lint_path));
 +    };
-+    if ($lint && ref($lint) eq 'HASH' && ref($lint->{'summary'}) eq 'HASH') {
-+      my $summary = $lint->{'summary'};
-+      print "rpmcrab.json: errors " . ($summary->{'errors'} || 0)
-+        . " warnings " . ($summary->{'warnings'} || 0)
-+        . " info " . ($summary->{'info'} || 0) . "\n";
-+      if (-d $resultdir && $lint_path ne "$resultdir/OTHER/rpmcrab.json") {
-+        mkdir_p("$resultdir/OTHER");
-+        BSUtil::cp($lint_path, "$resultdir/OTHER/rpmcrab.json");
-+      }
++    my $summary = ($lint && ref($lint) eq 'HASH') ? $lint->{'summary'} : undef;
++    if ($lint && ref($lint) eq 'HASH'
++        && defined $lint->{'program'} && $lint->{'program'} eq 'rpmcrab'
++        && ref($lint->{'findings'}) eq 'ARRAY'
++        && ref($summary) eq 'HASH'
++        && buildcrab_count($summary->{'errors'})
++        && buildcrab_count($summary->{'warnings'})
++        && buildcrab_count($summary->{'filtered'})
++        && buildcrab_count($summary->{'packages'})
++        && buildcrab_count($summary->{'specfiles'})
++        && buildcrab_count($summary->{'exit_code'})) {
++      print "rpmcrab.json: errors $summary->{'errors'}"
++        . " warnings $summary->{'warnings'}"
++        . " filtered $summary->{'filtered'}\n";
++      buildcrab_collect($resultdir, $lint_path, 'rpmcrab.json')
++        if $lint_path ne "$resultdir/OTHER/rpmcrab.json";
++    } elsif ($lint && ref($lint) eq 'HASH'
++        && defined $lint->{'program'} && $lint->{'program'} eq 'rpmcrab'
++        && ref($lint->{'findings'}) eq 'ARRAY'
++        && !defined $summary
++        && defined $lint->{'status'} && !ref($lint->{'status'})
++        && length($lint->{'status'})
++        && buildcrab_count($lint->{'exit_code'})) {
++      # The absent/broken status document: no summary
++      # exists to print, the status is the record.
++      print "rpmcrab.json: status $lint->{'status'}\n";
++      buildcrab_collect($resultdir, $lint_path, 'rpmcrab.json')
++        if $lint_path ne "$resultdir/OTHER/rpmcrab.json";
 +    } else {
-+      print "rpmcrab.json: present but unparsable; rpmlint.log fallback stands\n";
++      print "rpmcrab.json: present but unparsable or off-schema; "
++        . "rpmlint.log fallback stands\n";
 +    }
-+  } else {
++  } elsif ($lint_why eq 'absent') {
 +    print "rpmcrab.json: absent; rpmlint.log fallback stands\n";
++  } else {
++    print "rpmcrab.json: refused ($lint_why); rpmlint.log fallback stands\n";
 +  }
 +}
-+
  sub dobuild {
    my ($buildinfo) = @_;
  
-@@ -4302,7 +4393,14 @@
+@@ -4302,7 +4480,19 @@
      mkdir_p("$srcdir/repos");
      BSUtil::touch("$srcdir/repos/.pkgsummaries");
    }
--  qsystem(@args);
 +  my $buildcrab_manifest = buildcrab_write_manifest($buildinfo);
++  # A previous build's records never pass as this
++  # build's: unlink (never follow) before the engine
++  # runs, so a stock engine leaves them absent.
++  unlink("$buildroot/.build.verdict.json");
++  unlink("$buildroot/.build.rpmcrab.json");
 +  {
 +    local $ENV{'BUILDCRAB_MANIFEST'} = $buildcrab_manifest
 +      if $buildcrab_manifest;
 +    local $ENV{'BUILDCRAB_VERDICT'} = "$buildroot/.build.verdict.json";
 +    local $ENV{'BUILDCRAB_RPMCRAB_JSON'} = "$buildroot/.build.rpmcrab.json";
+-  qsystem(@args);
 +    qsystem(@args);
 +  }
  
    print "\n";
    print BSUtil::isotime(time()).": finished '$packid' for project '$projid' repository '$repoid' arch '$arch'";
-@@ -4338,6 +4436,8 @@
+@@ -4338,6 +4528,8 @@
    }
    $resultdir = "$buildroot/.build.packages";
  

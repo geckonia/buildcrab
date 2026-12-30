@@ -6255,6 +6255,59 @@ try:
         gzip.compress(root_tar_bytes(plain)))
     assert problem is None and flipped_rows == plain_rows, \
         (flipped_rows, plain_rows)
+    # A hardlink chain through another hardlink
+    # canonicalizes to the same rows as direct links to
+    # the payload-carrying member.
+    chained = [
+        {"name": "usr/bin/a", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+        {"name": "usr/bin/b", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/a", "mode": 0o755},
+        {"name": "usr/bin/c", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/b", "mode": 0o755},
+    ]
+    direct = [
+        {"name": "usr/bin/a", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+        {"name": "usr/bin/b", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/a", "mode": 0o755},
+        {"name": "usr/bin/c", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/a", "mode": 0o755},
+    ]
+    chained_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(chained)))
+    assert problem is None, problem
+    direct_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(direct)))
+    assert problem is None and chained_rows == direct_rows, \
+        (chained_rows, direct_rows)
+    # Same with the payload on the last-sorting name and
+    # members in forward-reference order: the canonical
+    # representative is a hardlink, its payload still
+    # resolves through the chain to the root.
+    chained = [
+        {"name": "usr/bin/a", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/b", "mode": 0o755},
+        {"name": "usr/bin/b", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/z", "mode": 0o755},
+        {"name": "usr/bin/z", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+    ]
+    direct = [
+        {"name": "usr/bin/a", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/z", "mode": 0o755},
+        {"name": "usr/bin/b", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/z", "mode": 0o755},
+        {"name": "usr/bin/z", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+    ]
+    chained_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(chained)))
+    assert problem is None, problem
+    direct_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(direct)))
+    assert problem is None and chained_rows == direct_rows, \
+        (chained_rows, direct_rows)
     # libarchive strips base64 padding: a real bsdtar
     # archive carries LIBARCHIVE.xattr values unpadded
     # whenever the xattr length is not a multiple of

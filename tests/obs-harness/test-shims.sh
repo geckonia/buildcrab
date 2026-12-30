@@ -21,6 +21,11 @@ fail_test() {
     exit 1
 }
 
+# Permission bits, GNU or BSD stat.
+mode_of() {
+    stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
 # The binary rpm stub compresses with zstd unconditionally.
 command -v zstd >/dev/null 2>&1 \
     || fail_test "zstd is required but not installed"
@@ -563,10 +568,10 @@ bash "$HARNESS_DIR/mknod-bind-shim.sh" -m 640 "$tmp/dev/loop99" b 7 99 2>"$tmp/m
 grep -q "plain file" "$tmp/mknod.log"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" --mode 640 "$tmp/dev/loop98" b 7 98 2>/dev/null
 [ -f "$tmp/dev/loop98" ] || fail_test "mknod --mode separate-arg form lost the target"
-[ "$(stat -c %a "$tmp/dev/loop98")" = "640" ] \
+[ "$(mode_of "$tmp/dev/loop98")" = "640" ] \
     || fail_test "mknod --mode 640 did not apply the mode"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" --mode=600 "$tmp/dev/loop97" b 7 97 2>/dev/null
-[ "$(stat -c %a "$tmp/dev/loop97")" = "600" ] \
+[ "$(mode_of "$tmp/dev/loop97")" = "600" ] \
     || fail_test "mknod --mode=600 did not apply the mode"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" -m640 -- "$tmp/dev/loop96" b 7 96 2>/dev/null
 [ -f "$tmp/dev/loop96" ] || fail_test "mknod target after -- lost"

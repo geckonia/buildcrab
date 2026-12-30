@@ -8223,14 +8223,31 @@ def _preinstallimage_root_rows(rows):
     generated databases keep shape without bytes.
     """
     by_name = {row[0]: row for row in rows}
-    # Hardlink group members per payload-carrying name.
+    # Hardlink groups keyed by the regular-file root each
+    # member resolves to: a chain through other hardlinks
+    # (c -> b -> a) is the same group as direct links to
+    # the root, exactly as source_tarball_rows judges it.
+    targets = {row[0]: row[6] for row in rows
+               if row[1] == "hardlink"}
+    roots = {}
+    for name in targets:
+        chain = []
+        seen = set()
+        current = name
+        while current in targets and current not in roots \
+                and current not in seen:
+            chain.append(current)
+            seen.add(current)
+            current = targets[current]
+        root = roots.get(current, current)
+        for node in chain:
+            roots[node] = root
     groups = {}
-    for row in rows:
-        if row[1] == "hardlink":
-            groups.setdefault(row[6], []).append(row[0])
+    for name, root in roots.items():
+        groups.setdefault(root, []).append(name)
     canonical = {}
-    for target, members in groups.items():
-        names = sorted([target, *members])
+    for root, members in groups.items():
+        names = sorted([root, *members])
         for member in names:
             canonical[member] = names[0]
     normalized = []
@@ -8280,11 +8297,7 @@ def _preinstallimage_root_rows(rows):
             row = (*row[:6], "generated")
         if name in canonical:
             representative = canonical[name]
-            payload = by_name[
-                next(target for target, members
-                     in groups.items()
-                     if name == target
-                     or name in members)]
+            payload = by_name[roots.get(name, name)]
             if name == representative:
                 row = (name, "file", row[2], row[3], row[4],
                        row[5], payload[6], payload[7])

@@ -4264,6 +4264,46 @@ for retained_line in \
     grep -qxF "$retained_line" "$i586_aux_config" \
         || fail_test "continued auxiliary _config drops $retained_line: $(cat "$i586_aux_config")"
 done
+# The RegistryURL strip is the factory-i586 kernel
+# auxiliary's alone: a top-level RegistryURL supplied to
+# a non-i586 auxiliary (flatpak) survives whole in the
+# uploaded config, continuation body included, and no
+# kernel ExportFilter is appended beside it. Unconditional
+# stripping fails here.
+printf '%s\n' \
+    'Prefer: pkg' \
+    "RegistryURL: https://registry.example.invalid \\" \
+    'continued-registry-body' \
+    'Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    ':Macros' > "$tmp/flatpak-registryurl.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-registryurl" "$HARNESS_DIR" \
+    "$tmp/flatpak-registryurl.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "stubbed flatpak RegistryURL provision failed: $(cat "$tmp/prov-flatpak-registryurl.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak-registryurl" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "flatpak RegistryURL provision sent no auxiliary _config"
+for retained_line in \
+    'Prefer: pkg' \
+    "RegistryURL: https://registry.example.invalid \\" \
+    'continued-registry-body' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse'; do
+    grep -qxF "$retained_line" "$aux_config_body" \
+        || fail_test "flatpak auxiliary _config drops $retained_line: $(cat "$aux_config_body")"
+done
+if grep -q '^ExportFilter:' "$aux_config_body"; then
+    fail_test "flatpak auxiliary _config carries the kernel ExportFilter: $(cat "$aux_config_body")"
+fi
 # A retained kernel auxiliary whose download failed
 # transiently recovers inside the auxiliary wait: the
 # wait requests the kernel auxiliary recheck (and
@@ -8465,7 +8505,8 @@ assert "kernel auxiliary repository; refusing" not in provision
 # its awk reduction is byte-bounded, never truncated into
 # the upload.
 assert "trap cleanup_temp_files EXIT" in provision
-assert 'rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp"' in provision
+assert 'rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp" "$arch_tmp"' in provision
+assert ".stripped" not in provision
 assert "trap - EXIT" not in provision
 assert "bytes > 16777216" in provision
 assert 'validate_config_file "$aux_conf"' in provision

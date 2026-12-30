@@ -78,9 +78,11 @@ esac
 # never be written through or lose the report to an
 # unlinked inode.
 tmp=$(mktemp "$dir/.rpmlint.log.XXXXXX") || exit 1
-tmp_id=$(inode_id "$tmp") || exit 1
+# The cleanup trap installs before the temp is
+# identified, so a stat failure cannot leak it.
 parent_changed=
 trap 'if [ -z "$parent_changed" ]; then rm -f "$tmp"; fi' EXIT
+tmp_id=$(inode_id "$tmp") || exit 1
 # A legacyversion baselibs artifact reaches the step as
 # its dated-release glob pattern; expand pattern
 # arguments in-root, leaving an unmatched pattern literal

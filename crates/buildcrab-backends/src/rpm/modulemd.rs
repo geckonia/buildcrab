@@ -1819,8 +1819,19 @@ awk -v artifacts="$work/artifacts" -v licenses="$work/licenses.sorted" '
   }
 ' "$template" > "$work/out" || exit 1
 [ -s "$work/out" ] || { echo "modulemd: stamped document is empty; refusing" >&2; exit 1; }
-mkdir -p "$(dirname "$out")" || exit 1
-cat "$work/out" > "$out" || exit 1
+outdir=$(dirname "$out")
+[ -L "$outdir" ] && { echo "modulemd: output directory is a symlink: $outdir" >&2; exit 1; }
+mkdir -p "$outdir" || exit 1
+[ -L "$outdir" ] && { echo "modulemd: output directory is a symlink: $outdir" >&2; exit 1; }
+# Publish exclusively: the rpm queries above run recipe-
+# adjacent tooling, so a symlink planted at the output
+# meanwhile must never be stamped through. Removing the
+# writer-owned output and creating it with noclobber
+# refuses a replant instead of truncating its target; a
+# pre-existing regular output is replaced as before.
+rm -f "$out" || exit 1
+(set -C; cat "$work/out" > "$out") || exit 1
+[ -f "$out" ] && [ ! -L "$out" ] || { echo "modulemd: output is not a regular file: $out" >&2; exit 1; }
 chmod 644 "$out" || exit 1
 if [ -n "$epoch_mtime" ]; then
   # GNU touch takes @epoch; BSD touch takes an ISO
@@ -2595,7 +2606,7 @@ data:
             epoch: &str,
             epoch_mtime: &str,
             setup: impl Fn(&std::path::Path),
-        ) -> (bool, String, Option<(u32, u64)>) {
+        ) -> (bool, String, Option<(u32, u64, bool)>) {
             let dir = std::env::temp_dir().join(format!(
                 "buildcrab-modulemd-stamp-{case}-{}",
                 std::process::id()
@@ -2610,7 +2621,7 @@ data:
             let stub = dir.join("bin/rpm");
             std::fs::write(
                 &stub,
-                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+                format!("#!/bin/sh\nif [ -e {0}/plant ]; then mkdir -p {0}/topdir/OTHER; printf 'stale\\n' > {0}/target.yaml; rm -f {0}/topdir/OTHER/_modulemd.yaml; ln -s {0}/target.yaml {0}/topdir/OTHER/_modulemd.yaml; fi\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n", dir.display()),
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2648,6 +2659,9 @@ data:
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs(),
+                    std::fs::symlink_metadata(&out)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false),
                 )
             });
             let _ = std::fs::remove_dir_all(&dir);
@@ -2662,11 +2676,11 @@ data:
             std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
         });
         assert!(ok, "epoch stamp: {stderr}");
-        assert_eq!(metadata, Some((0o644, 1_765_972_801)));
+        assert_eq!(metadata, Some((0o644, 1_765_972_801, false)));
         // Epoch alone derives the same clamp (epoch+1).
         let (ok, stderr, metadata) = run("epoch-only", "1765972800", "", |_| {});
         assert!(ok, "epoch-only stamp: {stderr}");
-        assert_eq!(metadata, Some((0o644, 1_765_972_801)));
+        assert_eq!(metadata, Some((0o644, 1_765_972_801, false)));
         // No epoch: mode still canonical, mtime unpinned.
         let (ok, stderr, metadata) = run("no-epoch", "", "", |out| {
             std::fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -2674,7 +2688,7 @@ data:
             std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600)).unwrap();
         });
         assert!(ok, "epoch-less stamp: {stderr}");
-        assert_eq!(metadata.map(|(mode, _)| mode), Some(0o644));
+        assert_eq!(metadata.map(|(mode, _, _)| mode), Some(0o644));
         // Leading zeros are decimal, never octal: 010
         // derives mtime 11, 08 derives 9, and a zero-padded
         // mtime clamps to its decimal value.
@@ -2686,7 +2700,7 @@ data:
         ] {
             let (ok, stderr, metadata) = run(case, epoch, epoch_mtime, |_| {});
             assert!(ok, "{case}: {stderr}");
-            assert_eq!(metadata, Some((0o644, mtime)), "{case}");
+            assert_eq!(metadata, Some((0o644, mtime, false)), "{case}");
         }
         // Non-numeric epoch environment refuses by name,
         // both variables validated when present (a valid
@@ -2726,7 +2740,7 @@ data:
             );
             assert_eq!(
                 metadata,
-                Some((0o600, 1_234_567_890)),
+                Some((0o600, 1_234_567_890, false)),
                 "{case}: refusal must precede the stamp"
             );
         }
@@ -2738,6 +2752,24 @@ data:
             std::os::unix::fs::symlink(&target, out).unwrap();
         });
         assert!(!ok && stderr.contains("symlink"), "symlinked out: {stderr}");
+        // A symlink planted at the output while the rpm
+        // queries run is never stamped through: publish
+        // replaces it exclusively and the target is intact.
+        let (ok, stderr, metadata) = run("replanted-out", "1765972800", "1765972801", |out| {
+            std::fs::write(
+                out.parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("plant"),
+                "",
+            )
+            .unwrap();
+        });
+        assert!(ok, "replanted out stamps: {stderr}");
+        assert_eq!(metadata, Some((0o644, 1_765_972_801, false)));
     }
 
     // The stamp script fails closed on an artifact tree it

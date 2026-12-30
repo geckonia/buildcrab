@@ -1809,23 +1809,17 @@ impl RecipeBackend for KiwiBackend {
         let epoch = kiwi_epoch(request, &recipe)?;
         let profile_env = reproducible_step_env(epoch)?;
         let profile_armed = matches!(epoch, Some(epoch) if epoch > 0);
-        let command = if profile_armed {
-            let mut wrapped = vec![
-                StepText::literal("-c"),
-                StepText::literal("umask 0022; exec \"$@\""),
-                StepText::literal("kiwi-ng"),
-                StepText::literal("kiwi-ng"),
-            ];
-            wrapped.extend(args);
-            BuildCommand::new_typed("sh", wrapped)?
-        } else {
-            BuildCommand::new_typed("kiwi-ng", args)?
-        };
-        let step = Step::build("kiwi-ng", command)
+        let command = BuildCommand::new_typed("kiwi-ng", args)?;
+        let mut step = Step::build("kiwi-ng", command)
             .with_run_as(RunAs::Root)
             .with_devtmpfs(!offline_archive_type(&recipe))
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(profile_env.clone());
+        if profile_armed {
+            // Declared, not wrapped in shell: the
+            // executor sets the canonical mask.
+            step = step.with_umask(0o022);
+        }
         let summaries = summaries_for(request, &recipe)?;
         let mut steps = Vec::new();
         if let Some(prep) = repos_prep_step(request, &repositories)? {
@@ -2511,15 +2505,8 @@ mod tests {
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap();
             let step = &plan.build_steps()[0];
-            assert_eq!(step.command.program(), "sh", "{image_type}");
-            let args: Vec<String> = step
-                .command
-                .args()
-                .iter()
-                .map(|arg| arg.resolve(""))
-                .collect();
-            assert_eq!(args[1], "umask 0022; exec \"$@\"", "{image_type}");
-            assert_eq!(args[3], "kiwi-ng", "{image_type}");
+            assert_eq!(step.command.program(), "kiwi-ng", "{image_type}");
+            assert_eq!(step.umask, Some(0o022), "{image_type} umask");
             assert_eq!(
                 step.env.get("TZ").map(|value| value.resolve("")).as_deref(),
                 Some("UTC"),

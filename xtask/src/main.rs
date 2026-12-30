@@ -73,15 +73,31 @@ fn root_from(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
 // shell-gate
 //
 // Production embedded shell is counted per file and pattern:
-// `*_SCRIPT` identifiers, shell program literals, and shell
-// programs passed to the typed-argv constructor. Harness shell
-// is counted in lines per script. The allowlist records the
-// exact counts; any difference fails, so a removal must shrink
-// the allowlist in the same change and an addition cannot land
-// without growing it in review.
+// `*_SCRIPT` identifiers, shell program path literals, and
+// shell programs passed to a typed-argv or process
+// constructor -- bare names, bin paths, `concat!` joins,
+// and identifiers bound to a shell literal in the same
+// file all count, so spelling the program around the
+// literal does not bypass the gate. The scan covers crate
+// sources, crate `build.rs` files, and this xtask: shell
+// hidden in build or harness code counts like shell in a
+// backend. Harness shell is counted in lines per script
+// anywhere in the tree outside corpus recipes. The
+// allowlist records the exact counts and only shrinks: a
+// removal shrinks its entry in the same change, and a
+// count past the allowlist is growth, refused outright --
+// new shell flips to a typed argv invocation or a typed
+// executor operation instead of growing the list. The
+// `--print` rendering refuses growth the same way, so it
+// can only ever render a shrink.
 
 const SCRIPT_SUFFIX: &str = "_SCRIPT";
-const SHELL_PROGRAMS: [&str; 2] = [concat!("/bin/", "sh"), concat!("/bin/", "bash")];
+const SHELL_NAMES: [&str; 4] = [
+    concat!("s", "h"),
+    concat!("ba", "sh"),
+    concat!("da", "sh"),
+    concat!("z", "sh"),
+];
 const TYPED_CONSTRUCTOR: &str = concat!("new_", "typed");
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -113,6 +129,142 @@ fn production_head(text: &str) -> &str {
     text
 }
 
+/// A shell program spelling: a bare shell name, or a path
+/// whose final component is one (`/usr/bin/...` and any
+/// other directory alike).
+fn is_shell_program(text: &str) -> bool {
+    let name = text.rsplit('/').next().unwrap_or(text);
+    SHELL_NAMES.contains(&name) && (text == name || text.contains('/'))
+}
+
+/// The string literal at the head of `text`, unescaped
+/// only as far as shell spellings need (no escape in a
+/// shell name or bin path survives judgement either way:
+/// an escaped spelling simply does not match, and the
+/// invocation scan still sees the constructor).
+fn head_literal(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some((&rest[..end], &rest[end + 1..]))
+}
+
+/// The literals a `concat!` at the head of `text` joins,
+/// when every argument is a string literal.
+fn head_concat_literals(text: &str) -> Option<Vec<&str>> {
+    let rest = text.strip_prefix("concat!")?.trim_start();
+    let rest = rest.strip_prefix('(')?;
+    let mut literals = Vec::new();
+    let mut rest = rest.trim_start();
+    loop {
+        if let Some(tail) = rest.strip_prefix(')') {
+            let _ = tail;
+            return Some(literals);
+        }
+        let (literal, tail) = head_literal(rest)?;
+        literals.push(literal);
+        rest = tail.trim_start();
+        if let Some(tail) = rest.strip_prefix(',') {
+            rest = tail.trim_start();
+        }
+    }
+}
+
+/// Whether the expression at the head of `text` spells a
+/// shell program: a literal, a `concat!` join of literals
+/// (or a join carrying a shell fragment beside a
+/// non-literal argument, which still spells shell around
+/// the gate), or an identifier bound to one in `bound`.
+fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
+    let text = text.trim_start().trim_start_matches('&').trim_start();
+    if let Some((literal, _)) = head_literal(text) {
+        return is_shell_program(literal);
+    }
+    if text.starts_with("concat!") {
+        if let Some(literals) = head_concat_literals(text) {
+            return is_shell_program(&literals.concat());
+        }
+        // A join with a non-literal argument: any shell
+        // fragment literal in it is shell spelled around
+        // the gate.
+        let mut rest = text;
+        while let Some(open) = rest.find('"') {
+            let Some((literal, tail)) = head_literal(&rest[open..]) else {
+                break;
+            };
+            if is_shell_program(literal) || literal.ends_with("/bin/") || literal == "/bin/" {
+                return true;
+            }
+            rest = tail;
+            if rest.starts_with(')') {
+                break;
+            }
+        }
+        return false;
+    }
+    let ident: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+        .collect();
+    let name = ident.rsplit(':').next().unwrap_or(&ident);
+    bound.contains(name)
+}
+
+/// Identifiers bound to a shell spelling in this file:
+/// `const`/`static`/`let` bindings whose value is a shell
+/// literal or a `concat!` join spelling one. A constructor
+/// handed such an identifier counts as a shell invocation.
+fn shell_bindings(head: &str) -> BTreeSet<String> {
+    let mut bound = BTreeSet::new();
+    for line in head.lines() {
+        let trimmed = line.trim_start();
+        let rest = ["const ", "static ", "let ", "let mut "]
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix));
+        let Some(rest) = rest else { continue };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let Some((_, value)) = rest.split_once('=') else {
+            continue;
+        };
+        if spells_shell(value.trim_start(), &bound) {
+            bound.insert(name);
+        }
+    }
+    bound
+}
+
+/// Shell program path literals in `head`, longest spelling
+/// first so a `/usr/bin/...` path counts once, never also
+/// as its `/bin/...` tail.
+fn count_shell_literals(head: &str) -> usize {
+    let mut paths: Vec<String> = Vec::new();
+    for name in SHELL_NAMES {
+        paths.push(format!("/usr/bin/{name}"));
+        paths.push(format!("/bin/{name}"));
+    }
+    paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    let mut count = 0;
+    let mut rest = head;
+    while !rest.is_empty() {
+        match paths.iter().find(|path| rest.starts_with(path.as_str())) {
+            Some(path) => {
+                count += 1;
+                rest = &rest[path.len()..];
+            }
+            None => {
+                let step = rest.chars().next().map_or(1, char::len_utf8);
+                rest = &rest[step..];
+            }
+        }
+    }
+    count
+}
+
 fn count_production(text: &str) -> BTreeMap<&'static str, usize> {
     let head = production_head(text);
     let mut counts = BTreeMap::new();
@@ -120,29 +272,43 @@ fn count_production(text: &str) -> BTreeMap<&'static str, usize> {
     if script_consts > 0 {
         counts.insert("script-const", script_consts);
     }
-    let shell_literals: usize = SHELL_PROGRAMS
-        .iter()
-        .map(|program| head.matches(program).count())
-        .sum();
+    let shell_literals = count_shell_literals(head);
     if shell_literals > 0 {
         counts.insert("shell-literal", shell_literals);
     }
-    let mut shell_invocations = head.matches("::new(\"sh\"").count();
+    // Every constructor spelling: the process and
+    // typed-argv constructors by name (an aliased
+    // `Command as Cmd` import counts under its alias),
+    // and the typed constructor by its own name. A
+    // path constructor naming a shell path is a
+    // declaration, not an invocation.
+    let bound = shell_bindings(head);
+    let mut constructors = vec!["Command::new".to_owned(), TYPED_CONSTRUCTOR.to_owned()];
     let mut search = head;
-    while let Some(index) = search.find(TYPED_CONSTRUCTOR) {
-        let rest = search[index + TYPED_CONSTRUCTOR.len()..].trim_start();
-        if let Some(rest) = rest.strip_prefix('(') {
-            let rest = rest.trim_start();
-            let shell = SHELL_PROGRAMS
-                .iter()
-                .any(|program| rest.starts_with(&format!("\"{program}\"")))
-                || rest.starts_with("\"sh\"")
-                || rest.starts_with("\"bash\"");
-            if shell {
+    while let Some(index) = search.find("Command as ") {
+        let rest = &search[index + "Command as ".len()..];
+        let alias: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !alias.is_empty() {
+            constructors.push(format!("{alias}::new"));
+        }
+        search = rest;
+    }
+    let mut shell_invocations = 0;
+    for constructor in &constructors {
+        let constructor = constructor.as_str();
+        let mut search = head;
+        while let Some(index) = search.find(constructor) {
+            let rest = search[index + constructor.len()..].trim_start();
+            if let Some(rest) = rest.strip_prefix('(')
+                && spells_shell(rest, &bound)
+            {
                 shell_invocations += 1;
             }
+            search = &search[index + constructor.len()..];
         }
-        search = &search[index + TYPED_CONSTRUCTOR.len()..];
     }
     if shell_invocations > 0 {
         counts.insert("shell-invocation", shell_invocations);
@@ -189,13 +355,19 @@ fn count_script_identifiers(text: &str) -> usize {
 
 fn collect_shell_counts(root: &Path) -> Result<ShellCounts, String> {
     let mut counts = ShellCounts::default();
-    let crates = root.join("crates");
+    // Production Rust: crate sources, crate build scripts,
+    // and this xtask. A `build.rs` or xtask shell invocation
+    // is embedded shell like any backend's.
     let mut rust_files = Vec::new();
-    collect_files(&crates, "rs", &mut rust_files)?;
+    collect_files(&root.join("crates"), "rs", &mut rust_files)?;
+    collect_files(&root.join("xtask/src"), "rs", &mut rust_files)?;
     rust_files.sort();
     for file in rust_files {
         let relative = relative_path(root, &file);
-        if !relative.contains("/src/") {
+        let production = relative.contains("/src/")
+            || relative.starts_with("xtask/src/")
+            || (relative.starts_with("crates/") && relative.ends_with("/build.rs"));
+        if !production {
             continue;
         }
         let text = read_text(&file)?;
@@ -203,19 +375,19 @@ fn collect_shell_counts(root: &Path) -> Result<ShellCounts, String> {
             counts.production.insert((relative.clone(), pattern), count);
         }
     }
-    for dir in ["tests/obs-harness", "scripts"] {
-        let mut scripts = Vec::new();
-        collect_files(&root.join(dir), "sh", &mut scripts)?;
-        scripts.sort();
-        for file in scripts {
-            let relative = relative_path(root, &file);
-            // Corpus recipes are inherent shell, not harness glue.
-            if relative.contains("/corpus/") {
-                continue;
-            }
-            let text = read_text(&file)?;
-            counts.harness.insert(relative, text.lines().count());
+    // Harness shell anywhere in the tree: a script moved
+    // out of the harness directories still counts. Corpus
+    // recipes are inherent shell, not harness glue.
+    let mut scripts = Vec::new();
+    collect_files(root, "sh", &mut scripts)?;
+    scripts.sort();
+    for file in scripts {
+        let relative = relative_path(root, &file);
+        if relative.contains("/corpus/") || relative.contains("/e2e-corpus/") {
+            continue;
         }
+        let text = read_text(&file)?;
+        counts.harness.insert(relative, text.lines().count());
     }
     Ok(counts)
 }
@@ -233,6 +405,14 @@ fn collect_files(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) -> Result<
             .file_type()
             .map_err(|error| format!("stat {}: {error}", path.display()))?;
         if kind.is_dir() {
+            // Build output and version control are not
+            // sources, however much shell they carry.
+            if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("target" | ".git")
+            ) {
+                continue;
+            }
             collect_files(&path, extension, out)?;
         } else if path.extension().is_some_and(|ext| ext == extension) {
             out.push(path);
@@ -256,8 +436,10 @@ fn render_allowlist(counts: &ShellCounts) -> String {
     let mut out = String::new();
     out.push_str(
         "# Exact embedded-shell and harness-shell counts.\n\
-         # A removal shrinks its entry in the same change;\n\
-         # an addition fails until the entry grows in review.\n",
+         # This list only shrinks: a removal shrinks its entry\n\
+         # in the same change, and a count past an entry is\n\
+         # growth, refused -- new shell flips to a typed argv\n\
+         # invocation or a typed executor operation instead.\n",
     );
     for ((path, pattern), count) in &counts.production {
         let _ = writeln!(out, "production {path} {pattern} {count}");
@@ -281,6 +463,11 @@ fn parse_allowlist(text: &str) -> Result<ShellCounts, String> {
             return Err(bad());
         }
         let count: usize = fields[3].parse().map_err(|_| bad())?;
+        if count == 0 {
+            // A zero entry is a growth surface kept open:
+            // a shrunk-away count leaves the list.
+            return Err(bad());
+        }
         match fields[0] {
             "production" => {
                 let pattern: &'static str = match fields[2] {
@@ -310,34 +497,61 @@ fn parse_allowlist(text: &str) -> Result<ShellCounts, String> {
     Ok(counts)
 }
 
-fn shell_gate_diff(actual: &ShellCounts, allowed: &ShellCounts) -> Vec<String> {
-    let mut diffs = Vec::new();
-    let keys: BTreeSet<&(String, &'static str)> = actual
-        .production
-        .keys()
-        .chain(allowed.production.keys())
-        .collect();
-    for key in keys {
-        let actual_count = actual.production.get(key).copied().unwrap_or(0);
-        let allowed_count = allowed.production.get(key).copied().unwrap_or(0);
-        if actual_count != allowed_count {
-            diffs.push(format!(
-                "production {} {}: counted {actual_count}, allowlist {allowed_count}",
-                key.0, key.1
+/// Every count past the allowlist: growth, refused. The
+/// allowlist only shrinks, so there is no rendering or
+/// review step that legitimises one of these.
+fn shell_growth(actual: &ShellCounts, allowed: &ShellCounts) -> Vec<String> {
+    let mut growth = Vec::new();
+    for ((path, pattern), count) in &actual.production {
+        let allowed_count = allowed
+            .production
+            .get(&(path.clone(), *pattern))
+            .copied()
+            .unwrap_or(0);
+        if *count > allowed_count {
+            growth.push(format!(
+                "production {path} {pattern}: counted {count}, allowlist \
+                 {allowed_count}; growth refused, flip the shell to a typed \
+                 invocation or operation"
             ));
         }
     }
-    let paths: BTreeSet<&String> = actual
-        .harness
-        .keys()
-        .chain(allowed.harness.keys())
-        .collect();
-    for path in paths {
-        let actual_lines = actual.harness.get(path).copied().unwrap_or(0);
+    for (path, lines) in &actual.harness {
         let allowed_lines = allowed.harness.get(path).copied().unwrap_or(0);
-        if actual_lines != allowed_lines {
+        if *lines > allowed_lines {
+            growth.push(format!(
+                "harness {path} lines: counted {lines}, allowlist \
+                 {allowed_lines}; growth refused, move the judgement into \
+                 the xtask"
+            ));
+        }
+    }
+    growth
+}
+
+fn shell_gate_diff(actual: &ShellCounts, allowed: &ShellCounts) -> Vec<String> {
+    let mut diffs = shell_growth(actual, allowed);
+    // What remains is shrink not yet recorded: the removal
+    // shrinks its entry in the same change.
+    for ((path, pattern), allowed_count) in &allowed.production {
+        let actual_count = actual
+            .production
+            .get(&(path.clone(), *pattern))
+            .copied()
+            .unwrap_or(0);
+        if actual_count < *allowed_count {
             diffs.push(format!(
-                "harness {path} lines: counted {actual_lines}, allowlist {allowed_lines}"
+                "production {path} {pattern}: counted {actual_count}, allowlist \
+                 {allowed_count}; shrink the allowlist entry with the removal"
+            ));
+        }
+    }
+    for (path, allowed_lines) in &allowed.harness {
+        let actual_lines = actual.harness.get(path).copied().unwrap_or(0);
+        if actual_lines < *allowed_lines {
+            diffs.push(format!(
+                "harness {path} lines: counted {actual_lines}, allowlist \
+                 {allowed_lines}; shrink the allowlist entry with the removal"
             ));
         }
     }
@@ -365,7 +579,21 @@ fn shell_gate_command(args: &[String]) -> Result<u8, String> {
         }
     }
     if print {
-        print!("{}", render_allowlist(&collect_shell_counts(&root)?));
+        let actual = collect_shell_counts(&root)?;
+        // Rendering is for recording a shrink. Against an
+        // existing allowlist, growth refuses here too, so
+        // `--print` can never be the step that grows it.
+        if allowlist.is_file() {
+            let allowed = parse_allowlist(&read_text(&allowlist)?)?;
+            let growth = shell_growth(&actual, &allowed);
+            if !growth.is_empty() {
+                for line in &growth {
+                    eprintln!("shell-gate: {line}");
+                }
+                return Ok(1);
+            }
+        }
+        print!("{}", render_allowlist(&actual));
         return Ok(0);
     }
     let diffs = shell_gate(&root, &allowlist)?;
@@ -377,8 +605,7 @@ fn shell_gate_command(args: &[String]) -> Result<u8, String> {
             eprintln!("shell-gate: {diff}");
         }
         eprintln!(
-            "shell-gate: {} difference(s); shrink the allowlist with a removal, \
-             never grow it for new shell",
+            "shell-gate: {} difference(s); the allowlist only shrinks",
             diffs.len()
         );
         Ok(1)
@@ -531,6 +758,44 @@ fn load_capture(dir: &Path) -> Result<Capture, String> {
     })
 }
 
+/// The lint diff between two captures, judged whether
+/// or not a verdict is present: a missing verdict is a
+/// difference, and it never masks the lint difference
+/// beside it.
+fn lint_diffs(left: &Capture, right: &Capture) -> Vec<String> {
+    let mut diffs = Vec::new();
+    match (&left.lint, &right.lint) {
+        (None, None) => {}
+        (Some(_), None) => diffs.push("rpmcrab.json: missing on the right".to_owned()),
+        (None, Some(_)) => diffs.push("rpmcrab.json: missing on the left".to_owned()),
+        (Some(left_lint), Some(right_lint)) => {
+            let mut left_findings: Vec<&LintFinding> = left_lint.findings.iter().collect();
+            let mut right_findings: Vec<&LintFinding> = right_lint.findings.iter().collect();
+            left_findings.sort();
+            right_findings.sort();
+            if left_findings != right_findings {
+                diffs.push(format!(
+                    "rpmcrab.findings: left {} finding(s), right {} finding(s), \
+                     records differ",
+                    left_findings.len(),
+                    right_findings.len()
+                ));
+            }
+            if left_lint.summary != right_lint.summary {
+                diffs.push("rpmcrab.summary: summaries differ".to_owned());
+            }
+            if left_lint.status != right_lint.status || left_lint.exit_code != right_lint.exit_code
+            {
+                diffs.push("rpmcrab.status: status documents differ".to_owned());
+            }
+            if left_lint.packages != right_lint.packages || left_lint.checks != right_lint.checks {
+                diffs.push("rpmcrab.counts: package/check counts differ".to_owned());
+            }
+        }
+    }
+    diffs
+}
+
 fn compare_captures(left: &Capture, right: &Capture) -> Vec<String> {
     let mut diffs = Vec::new();
     let (Some(left_verdict), Some(right_verdict)) = (&left.verdict, &right.verdict) else {
@@ -540,6 +805,7 @@ fn compare_captures(left: &Capture, right: &Capture) -> Vec<String> {
         if right.verdict.is_none() {
             diffs.push("verdict: missing on the right".to_owned());
         }
+        diffs.extend(lint_diffs(left, right));
         return diffs;
     };
     let mut field = |name: &str, left_value: String, right_value: String| {
@@ -673,35 +939,7 @@ fn compare_captures(left: &Capture, right: &Capture) -> Vec<String> {
             }
         }
     }
-    match (&left.lint, &right.lint) {
-        (None, None) => {}
-        (Some(_), None) => diffs.push("rpmcrab.json: missing on the right".to_owned()),
-        (None, Some(_)) => diffs.push("rpmcrab.json: missing on the left".to_owned()),
-        (Some(left_lint), Some(right_lint)) => {
-            let mut left_findings: Vec<&LintFinding> = left_lint.findings.iter().collect();
-            let mut right_findings: Vec<&LintFinding> = right_lint.findings.iter().collect();
-            left_findings.sort();
-            right_findings.sort();
-            if left_findings != right_findings {
-                diffs.push(format!(
-                    "rpmcrab.findings: left {} finding(s), right {} finding(s), \
-                     records differ",
-                    left_findings.len(),
-                    right_findings.len()
-                ));
-            }
-            if left_lint.summary != right_lint.summary {
-                diffs.push("rpmcrab.summary: summaries differ".to_owned());
-            }
-            if left_lint.status != right_lint.status || left_lint.exit_code != right_lint.exit_code
-            {
-                diffs.push("rpmcrab.status: status documents differ".to_owned());
-            }
-            if left_lint.packages != right_lint.packages || left_lint.checks != right_lint.checks {
-                diffs.push("rpmcrab.counts: package/check counts differ".to_owned());
-            }
-        }
-    }
+    diffs.extend(lint_diffs(left, right));
     diffs
 }
 
@@ -1480,8 +1718,8 @@ mod tests {
     fn shell_gate_counts_production_only() {
         let script = format!("const FOO{}: &str = \"x\";", SCRIPT_SUFFIX);
         let shell = format!(
-            "let a = BuildCommand::{}(\"{}\", vec![]);",
-            TYPED_CONSTRUCTOR, SHELL_PROGRAMS[0]
+            "let a = BuildCommand::{}(\"/bin/{}\", vec![]);",
+            TYPED_CONSTRUCTOR, SHELL_NAMES[0]
         );
         let text = format!(
             "{script}\n{shell}\n#[cfg(test)]\nmod tests {{ const BAR{SCRIPT_SUFFIX}: &str = \"y\"; }}"
@@ -1490,6 +1728,36 @@ mod tests {
         assert_eq!(counts.get("script-const"), Some(&1));
         assert_eq!(counts.get("shell-literal"), Some(&1));
         assert_eq!(counts.get("shell-invocation"), Some(&1));
+    }
+
+    #[test]
+    fn shell_gate_counts_bypass_spellings() {
+        // Every spelling around the plain literal counts:
+        // bare names through either constructor, bin paths
+        // under either prefix, a `concat!` join, and an
+        // identifier bound to a shell literal.
+        let sh = SHELL_NAMES[0];
+        let bash = SHELL_NAMES[1];
+        let dash = SHELL_NAMES[2];
+        let text = format!(
+            "fn f() {{\n\
+             let a = Command::new(\"{bash}\");\n\
+             let b = Command::new(\"/usr/bin/{sh}\");\n\
+             let c = BuildCommand::new(\"{dash}\", vec![]);\n\
+             let d = Command::new(concat!(\"/bin/\", \"{sh}\"));\n\
+             const PROG: &str = \"{bash}\";\n\
+             let e = Command::new(PROG);\n\
+             let f = Command::new(\"rpm\");\n\
+             let g = PosixPath::new(\"/bin/{sh}\");\n\
+             }}\n"
+        );
+        let counts = count_production(&text);
+        assert_eq!(counts.get("shell-invocation"), Some(&5), "{counts:?}");
+        // The /usr/bin path counts once, never also as
+        // its /bin tail; the path-constructor declaration
+        // beside it is the second literal, not an
+        // invocation.
+        assert_eq!(counts.get("shell-literal"), Some(&2), "{counts:?}");
     }
 
     #[test]
@@ -1510,7 +1778,24 @@ mod tests {
             .insert(("crates/x/src/lib.rs".to_owned(), "script-const"), 1);
         let diffs = shell_gate_diff(&shrunk, &counts);
         assert_eq!(diffs.len(), 2, "{diffs:?}");
+        assert!(
+            diffs
+                .iter()
+                .all(|diff| diff.contains("shrink the allowlist")),
+            "{diffs:?}"
+        );
+        // The reverse direction is growth, refused by name.
+        let diffs = shell_gate_diff(&counts, &shrunk);
+        assert_eq!(diffs.len(), 2, "{diffs:?}");
+        assert!(
+            diffs.iter().all(|diff| diff.contains("growth refused")),
+            "{diffs:?}"
+        );
         assert!(parse_allowlist("production only three fields").is_err());
+        assert!(
+            parse_allowlist("production crates/x/src/lib.rs script-const 0").is_err(),
+            "a zero entry is malformed"
+        );
     }
 
     fn capture_dir(artifact: &[u8], lint: Option<&str>) -> tempfile::TempDir {
@@ -1614,7 +1899,15 @@ mod tests {
             &load_capture(left.path()).unwrap(),
             &load_capture(empty.path()).unwrap(),
         );
-        assert_eq!(diffs, ["verdict: missing on the right"]);
+        // A missing verdict never masks the lint diff
+        // beside it.
+        assert_eq!(
+            diffs,
+            [
+                "verdict: missing on the right",
+                "rpmcrab.json: missing on the right"
+            ]
+        );
     }
 
     #[test]

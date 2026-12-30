@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::image_operation::{TOOL_TIMEOUT, run_bounded_tool};
-use crate::install::{ExecutorError, Step, StepOp, StepOutcome};
+use crate::install::{ExecutorError, Step, StepOp, StepOutcome, typed_tool_env};
 use crate::paths::{
     contained_ancestors, exclusive_temp_dir, exclusive_temp_file, sanitised_bare_join,
     sanitised_join,
@@ -50,7 +50,7 @@ pub fn run_op(
         StepOp::DebOrigtar {
             source_dir,
             entries,
-        } => deb_origtar(root, source_dir, entries),
+        } => deb_origtar(root, source_dir, entries, env),
         StepOp::DebTransform {
             sources_dir,
             build_dir,
@@ -82,7 +82,7 @@ pub fn run_op(
             archive,
             dest,
             excludes,
-        } => tar_extract(root, label, archive, dest, excludes),
+        } => tar_extract(root, label, archive, dest, excludes, env),
     };
     match result {
         Ok(outcome) => Ok(outcome),
@@ -610,7 +610,11 @@ fn gunzip_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Decompress a control/data tar member by name suffix.
 /// xz/bzip2 members go through the host tool as typed
 /// argv; the record names the tool when it is absent.
-fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+fn decompress_member(
+    name: &str,
+    data: &[u8],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
     if name.ends_with(".gz") {
         gunzip_bytes(data)
     } else if name.ends_with(".zst") {
@@ -622,19 +626,24 @@ fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|error| format!("zstd decode failed: {error}"))?;
         Ok(out)
     } else if name.ends_with(".xz") {
-        tool_decompress("xz", data)
+        tool_decompress("xz", data, env)
     } else if name.ends_with(".bz2") {
-        tool_decompress("bzip2", data)
+        tool_decompress("bzip2", data, env)
     } else {
         Ok(data.to_vec())
     }
 }
 
-fn tool_decompress(program: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+fn tool_decompress(
+    program: &str,
+    data: &[u8],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
+    let envs: Vec<(String, String)> = typed_tool_env(env).into_iter().collect();
     let output = run_bounded_tool(
         program,
         &["-dc".to_owned()],
-        &[],
+        &envs,
         Some(data.to_vec()),
         None,
         None,
@@ -810,7 +819,7 @@ fn deb_baselibs(
                 continue;
             }
         };
-        match repackage_baselibs(deb, &dir, pair, epoch) {
+        match repackage_baselibs(deb, &dir, pair, epoch, env) {
             Ok(output) => generated.push(note("generated", output)),
             Err(error) => generated.push(note("failed", error)),
         }
@@ -833,6 +842,7 @@ fn repackage_baselibs(
     dir: &Path,
     pair: &crate::install::BaselibsPairOp,
     epoch: Option<u64>,
+    env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     // No epoch: clamp at u64::MAX, which preserves every
     // member mtime as found instead of stamping zero.
@@ -844,7 +854,7 @@ fn repackage_baselibs(
         .iter()
         .find(|member| member.name.starts_with("control.tar"))
         .ok_or_else(|| "no control.tar member".to_owned())?;
-    let control_tar = decompress_member(&control.name, &control.data)?;
+    let control_tar = decompress_member(&control.name, &control.data, env)?;
     let mut entries = read_tar(&control_tar)?;
     let control_entry = entries
         .iter()
@@ -950,6 +960,7 @@ fn deb_origtar(
     root: &Path,
     source_dir: &PosixPath,
     entries: &[crate::install::OrigtarEntryOp],
+    env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
     let source = under(root, source_dir)?;
     let beside = source
@@ -975,7 +986,7 @@ fn deb_origtar(
                     entry.tar
                 ));
             }
-            export_origtar(&source, &origtar_dir, &tar_path, entry, &output_path)
+            export_origtar(&source, &origtar_dir, &tar_path, entry, &output_path, env)
         })();
         let status = match status {
             Ok(how) => how,
@@ -1019,6 +1030,7 @@ fn export_origtar(
     tar_path: &Path,
     entry: &crate::install::OrigtarEntryOp,
     output_path: &Path,
+    env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let Some(delta) = &entry.delta else {
         let bytes = std::fs::read(tar_path)
@@ -1080,10 +1092,14 @@ fn export_origtar(
                 delta_path.to_string_lossy().into_owned(),
                 output_path.to_string_lossy().into_owned(),
             ],
-            &[(
-                "PRISTINE_TAR_TMP".to_owned(),
-                tmp.to_string_lossy().into_owned(),
-            )],
+            &{
+                let mut envs: Vec<(String, String)> = typed_tool_env(env).into_iter().collect();
+                envs.push((
+                    "PRISTINE_TAR_TMP".to_owned(),
+                    tmp.to_string_lossy().into_owned(),
+                ));
+                envs
+            },
             None,
             None,
             None,
@@ -1389,6 +1405,7 @@ fn tar_extract(
     archive: &PosixPath,
     dest: &PosixPath,
     excludes: &[String],
+    env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
     let archive_path = under(root, archive)?;
     let dest_path = under(root, dest)?;
@@ -1398,7 +1415,7 @@ fn tar_extract(
             archive_path.display()
         )
     })?;
-    let plain = decompress_archive(archive.as_str(), &bytes)?;
+    let plain = decompress_archive(archive.as_str(), &bytes, env)?;
     let entries = read_tar(&plain)?;
     std::fs::create_dir_all(&dest_path)
         .map_err(|error| format!("cannot create {}: {error}", dest_path.display()))?;
@@ -1438,17 +1455,21 @@ fn tar_extract(
 
 /// Decompress a staged tarball by magic, falling back to
 /// the name suffix; plain tar passes through.
-fn decompress_archive(name: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn decompress_archive(
+    name: &str,
+    bytes: &[u8],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         gunzip_bytes(bytes)
     } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        decompress_member("archive.zst", bytes)
+        decompress_member("archive.zst", bytes, env)
     } else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
-        tool_decompress("xz", bytes)
+        tool_decompress("xz", bytes, env)
     } else if bytes.starts_with(b"BZh") {
-        tool_decompress("bzip2", bytes)
+        tool_decompress("bzip2", bytes, env)
     } else {
-        decompress_member(name, bytes)
+        decompress_member(name, bytes, env)
     }
 }
 
@@ -1810,7 +1831,7 @@ fn deb_transform(
                 "--".to_owned(),
                 archive.to_string_lossy().into_owned(),
             ],
-            &[],
+            &typed_tool_env(env).into_iter().collect::<Vec<_>>(),
             None,
             None,
             None,
@@ -1834,9 +1855,9 @@ fn deb_transform(
         let raw = std::fs::read(join_under(&src, &tarfile)?)
             .map_err(|error| format!("cannot read {tarfile}: {error}"))?;
         let plain = if tarfile.ends_with(".tar.bz2") {
-            tool_decompress("bzip2", &raw)?
+            tool_decompress("bzip2", &raw, env)?
         } else if tarfile.ends_with(".tar.xz") {
-            tool_decompress("xz", &raw)?
+            tool_decompress("xz", &raw, env)?
         } else {
             raw
         };
@@ -1902,11 +1923,11 @@ fn deb_transform(
                 if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
                     gunzip_bytes(&raw)?
                 } else if name.ends_with(".tar.bz2") {
-                    tool_decompress("bzip2", &raw)?
+                    tool_decompress("bzip2", &raw, env)?
                 } else if name.ends_with(".tar.xz") {
-                    tool_decompress("xz", &raw)?
+                    tool_decompress("xz", &raw, env)?
                 } else if name.ends_with(".tar.zst") {
-                    decompress_member(name, &raw)?
+                    decompress_member(name, &raw, env)?
                 } else {
                     raw
                 }
@@ -2677,6 +2698,7 @@ mod tests {
                 delta: None,
                 output: "hello.tar.gz".to_owned(),
             }],
+            &BTreeMap::new(),
         )
         .unwrap();
         assert!(outcome.output.contains("failed:"), "{}", outcome.output);
@@ -2697,6 +2719,7 @@ mod tests {
                 delta: Some("absent.tar.gz.delta".to_owned()),
                 output: "absent.tar.gz".to_owned(),
             }],
+            &BTreeMap::new(),
         )
         .unwrap();
         assert!(

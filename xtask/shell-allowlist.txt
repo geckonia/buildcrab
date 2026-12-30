@@ -1,24 +1,23 @@
 # Exact embedded-shell and harness-shell counts.
-# A removal shrinks its entry in the same change;
-# an addition fails until the entry grows in review.
+# This list only shrinks: a removal shrinks its entry
+# in the same change, and a count past an entry is
+# growth, refused -- new shell flips to a typed argv
+# invocation or a typed executor operation instead.
 production crates/buildcrab-backends/src/deb.rs shell-invocation 1
 production crates/buildcrab-backends/src/deb.rs shell-literal 1
-production crates/buildcrab-backends/src/kiwi.rs shell-invocation 1
-production crates/buildcrab-backends/src/lib.rs shell-invocation 1
 production crates/buildcrab-backends/src/preinstallimage.rs shell-invocation 4
-production crates/buildcrab-backends/src/productcompose.rs shell-invocation 1
 production crates/buildcrab-backends/src/rpm.rs script-const 8
 production crates/buildcrab-backends/src/rpm.rs shell-invocation 4
 production crates/buildcrab-backends/src/rpm.rs shell-literal 5
 production crates/buildcrab-backends/src/rpm/baselibs.rs script-const 1
 production crates/buildcrab-backends/src/rpm/genbuildreqs.rs script-const 1
 production crates/buildcrab-backends/src/rpm/modulemd.rs script-const 2
-production crates/buildcrab-core/src/step_op.rs shell-literal 1
 production crates/buildcrab-core/src/contract.rs shell-literal 1
 production crates/buildcrab-core/src/install.rs shell-invocation 1
 production crates/buildcrab-core/src/install.rs shell-literal 1
 production crates/buildcrab-core/src/runner.rs shell-literal 2
 production crates/buildcrab-core/src/sccache.rs shell-invocation 3
+production crates/buildcrab-core/src/step_op.rs shell-literal 1
 production crates/buildcrab/src/executor.rs shell-literal 1
 harness scripts/bump-version-stale-check-test.sh lines 1040
 harness scripts/bump-version.sh lines 554

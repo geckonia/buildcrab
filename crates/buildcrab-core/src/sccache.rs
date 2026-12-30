@@ -23,6 +23,24 @@
 //! files/directories under component-clean relative names —
 //! refuse as [`BackendError::Unsupported`] naming the
 //! construct.
+//!
+//! The setup and wrapup steps are embedded shell by
+//! justification, counted in the shell allowlist: the
+//! sccache daemon, its socket, and the cache directory
+//! live inside the prepared root under the build user,
+//! in the chroot or container namespace the build ran
+//! in, and stopping the daemon, verifying it gone,
+//! unpacking and packing the cache with the root's
+//! `tar`/`find`, and reading its statistics are
+//! in-root acts. A typed op runs in the engine process
+//! on the host side of the root, where that daemon and
+//! socket do not exist; flipping these would stop
+//! nothing and pack a cache the daemon may still be
+//! mutating. They flip when a typed in-root operation
+//! mechanism exists; until then the scripts stay fixed
+//! text with paths as positional parameters, never
+//! interpolated. The profile script is the stock
+//! login-shell surface itself, inherent shell.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -231,9 +231,14 @@ impl Context<'_> {
 }
 
 /// Run one operation against the prepared root
-/// directory. `env` is the step environment, resolved;
-/// external tools inherit it beside the engine
-/// environment. The returned text is the step log.
+/// directory. `env` is the step environment alone,
+/// resolved against the host root
+/// ([`crate::install::typed_step_env`]); external
+/// tools run with exactly that plus the engine `PATH`
+/// when the step declares none
+/// ([`crate::install::typed_tool_env`]), never the
+/// ambient engine environment. The returned text is
+/// the step log.
 pub fn run_image_operation(
     operation: &ImageOperation,
     root: &Path,
@@ -505,6 +510,7 @@ pub(crate) fn run_bounded_tool(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    command.env_clear();
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -669,10 +675,8 @@ fn run_tool(
     stdin_file: Option<&Path>,
     stdout_file: Option<&Path>,
 ) -> Result<String, String> {
-    let mut envs: Vec<(String, String)> = ctx
-        .env
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
+    let mut envs: Vec<(String, String)> = crate::install::typed_tool_env(ctx.env)
+        .into_iter()
         .collect();
     for (key, value) in extra_env {
         envs.push(((*key).to_owned(), (*value).to_owned()));

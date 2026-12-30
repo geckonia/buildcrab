@@ -1162,19 +1162,20 @@ fn collect_symlink(
 /// real path. Ordinary root links — `usr/lib64` to `lib` under
 /// a recursive spec, dangling links, absolute file links —
 /// collect everything they shadow through the real path and
-/// are ignored. An absolute target is judged in root terms
-/// first (`/opt/pkg/bin` naming the root's own
-/// `opt/pkg/bin`, the meaning it carries inside the build
-/// root), whatever the host has at that path: a host-dangling
-/// or host-file target does not make an in-root directory's
-/// descendants any less missed. Only when no in-root
-/// directory answers does the host target judge the link, so
-/// an absolute link naming a host directory outside the root
+/// are ignored. The target is judged in root terms first
+/// (`/opt/pkg/bin` naming the root's own `opt/pkg/bin`, the
+/// meaning it carries inside the build root), resolving
+/// nested links in root terms too, whatever the host has at
+/// those paths: a host-dangling or host-file target does not
+/// make an in-root directory's descendants any less missed,
+/// and an in-root file answers the link even where the host
+/// path is a directory. Only when the in-root target is
+/// absent does the host target judge the link, so an
+/// absolute link naming a host directory outside the root
 /// still escapes. Nothing is read through the link either
-/// way. A target that cannot be canonicalized for a reason
-/// other than absence (missing, through a file, looping)
-/// may hide a descendant and fails collection instead of
-/// reading as dangling.
+/// way. A target that cannot be resolved for a reason other
+/// than absence (missing, looping) may hide a descendant
+/// and fails collection instead of reading as dangling.
 fn collect_unmatched_symlink(
     canonical_root: &Path,
     relative: &Path,
@@ -1219,13 +1220,11 @@ fn collect_unmatched_symlink(
     };
     let absolute = canonical_root.join(relative);
     let raw_target = std::fs::read_link(&absolute).map_err(|err| io(relative, err))?;
-    if let Ok(in_root) = raw_target.strip_prefix("/") {
-        match canonical_root.join(in_root).canonicalize() {
-            Ok(real) if real.is_dir() => return judge_dir(&real),
-            Ok(_) => {}
-            Err(error) if dangling(&error) => {}
-            Err(error) => return Err(io(relative, error)),
-        }
+    match resolve_in_root(canonical_root, relative, &raw_target) {
+        RootResolution::Directory(real) => return judge_dir(&canonical_root.join(real)),
+        RootResolution::NonDirectory => return Ok(()),
+        RootResolution::Absent => {}
+        RootResolution::Indeterminate(error) => return Err(io(relative, error)),
     }
     match absolute.canonicalize() {
         Ok(target) if target.is_dir() => judge_dir(&target),
@@ -1235,21 +1234,150 @@ fn collect_unmatched_symlink(
     }
 }
 
+/// Where a symlink target lands judged in root terms: the
+/// resolution a process inside the build root would see,
+/// with absolute targets (the link's own and any nested
+/// link's) naming paths below the root and `..` clamped at
+/// the root. Host canonicalization cannot answer this: it
+/// follows a nested absolute link out of the root, judging
+/// an in-root directory as a host escape (or, host-absent,
+/// as dangling) and an in-root file by whatever directory
+/// the host keeps at that path.
+enum RootResolution {
+    /// The target is this real directory below the root
+    /// (empty for the root itself); coverage judges it.
+    Directory(PathBuf),
+    /// The target is a file or other non-directory below
+    /// the root, or passes through one: no descendant can
+    /// hide below it in root terms.
+    NonDirectory,
+    /// No in-root target answers (a component is missing,
+    /// or links loop): the host target judges the link, so
+    /// an absolute link naming a host directory outside the
+    /// root still escapes.
+    Absent,
+    /// Resolution failed for a reason other than absence
+    /// (permission, I/O): a descendant may hide behind it.
+    Indeterminate(std::io::Error),
+}
+
+fn resolve_in_root(canonical_root: &Path, relative: &Path, raw_target: &Path) -> RootResolution {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    enum Pending {
+        Normal(OsString),
+        Parent,
+        Current,
+    }
+    // The components of one link target, or `None` for a
+    // spelling with no root-terms meaning (a Windows
+    // prefix), which leaves judgement to the host target.
+    fn pending(target: &Path) -> Option<VecDeque<Pending>> {
+        let mut queue = VecDeque::new();
+        for component in target.components() {
+            match component {
+                Component::RootDir => {}
+                Component::CurDir => queue.push_back(Pending::Current),
+                Component::ParentDir => queue.push_back(Pending::Parent),
+                Component::Normal(name) => queue.push_back(Pending::Normal(name.to_owned())),
+                Component::Prefix(_) => return None,
+            }
+        }
+        Some(queue)
+    }
+
+    // Real directory components below the root resolved so
+    // far. The walk never traverses a symlinked directory,
+    // so a relative target starts from real components.
+    let mut resolved: Vec<OsString> = if raw_target.is_absolute() {
+        Vec::new()
+    } else {
+        relative
+            .parent()
+            .map(|parent| {
+                parent
+                    .components()
+                    .filter_map(|component| match component {
+                        Component::Normal(name) => Some(name.to_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let Some(mut queue) = pending(raw_target) else {
+        return RootResolution::Absent;
+    };
+    // The kernel's nested-link bound: past it the target
+    // loops, which reads as dangling exactly as the host
+    // canonicalization's ELOOP does.
+    let mut expansions = 0;
+    while let Some(next) = queue.pop_front() {
+        match next {
+            Pending::Current => {}
+            Pending::Parent => {
+                resolved.pop();
+            }
+            Pending::Normal(name) => {
+                let mut candidate = canonical_root.to_owned();
+                candidate.extend(&resolved);
+                candidate.push(&name);
+                let metadata = match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return RootResolution::Absent;
+                    }
+                    Err(error) => return RootResolution::Indeterminate(error),
+                };
+                if metadata.file_type().is_symlink() {
+                    expansions += 1;
+                    if expansions > 40 {
+                        return RootResolution::Absent;
+                    }
+                    let target = match std::fs::read_link(&candidate) {
+                        Ok(target) => target,
+                        Err(error) => return RootResolution::Indeterminate(error),
+                    };
+                    if target.is_absolute() {
+                        resolved.clear();
+                    }
+                    let Some(mut head) = pending(&target) else {
+                        return RootResolution::Absent;
+                    };
+                    head.extend(queue);
+                    queue = head;
+                } else if metadata.is_dir() {
+                    resolved.push(name);
+                } else {
+                    return RootResolution::NonDirectory;
+                }
+            }
+        }
+    }
+    RootResolution::Directory(resolved.into_iter().collect())
+}
+
 /// Canonicalization failed because no directory answers:
 /// the target is absent, sits under a file, or loops. Any
 /// other failure (permission, I/O) may hide a descendant.
 fn dangling(error: &std::io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ELOOP) {
-        return true;
-    }
-    false
+    let looped = {
+        #[cfg(unix)]
+        {
+            error.raw_os_error() == Some(libc::ELOOP)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    looped
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
 }
 
 fn hash_file(
@@ -2525,6 +2653,82 @@ mod tests {
                 ],
             );
             assert_eq!(paths(&manifest), ["opt/pkg/bin/x.rpm"]);
+        }
+
+        #[test]
+        fn absolute_symlink_to_in_root_file_ignores_host_directory() {
+            // The link names a host directory, but in root
+            // terms the same spelling is a plain file: no
+            // descendant can hide below it inside the build
+            // root, so the host directory does not make it
+            // an escape. A looping link likewise dangles in
+            // root terms and is ignored.
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.txt", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            let in_root_file = parent
+                .path()
+                .join("root")
+                .join(parent.path().strip_prefix("/").unwrap())
+                .join("outside");
+            std::fs::create_dir_all(in_root_file.parent().unwrap()).unwrap();
+            std::fs::write(&in_root_file, b"file").unwrap();
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/bin"),
+            )
+            .unwrap();
+            symlink("loop", parent.path().join("root/loop")).unwrap();
+            let manifest = collect_ok(
+                &parent.path().join("root"),
+                &[
+                    spec("rpm", "RPMS/*.rpm"),
+                    spec("rpm", "bin/*.rpm").optional(),
+                    spec("rpm", "loop/*.rpm").optional(),
+                ],
+            );
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+        }
+
+        #[test]
+        fn nested_absolute_symlink_resolves_in_root_terms() {
+            // bin -> /opt/pkg/bin with opt -> /srv inside
+            // the root names the root's own srv/pkg/bin.
+            // Host canonicalization follows opt out of the
+            // root and judges the host path instead —
+            // dangling here, an escape where the host keeps
+            // a directory there — missing that the in-root
+            // descendant collects only through the link
+            // spelling. The relative spelling of the same
+            // link judges identically.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "srv/pkg/bin/x.rpm", b"x");
+            symlink("/srv", dir.path().join("opt")).unwrap();
+            symlink("/opt/pkg/bin", dir.path().join("bin")).unwrap();
+            symlink("opt/pkg/bin", dir.path().join("bin2")).unwrap();
+            for pattern in ["bin/*.rpm", "bin2/*.rpm"] {
+                let err = collect(
+                    dir.path(),
+                    "demo",
+                    &[spec("rpm", pattern).optional()],
+                    &Metrics::new(),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                    "{pattern}: {err}"
+                );
+            }
+            // Covered in root terms: the descendant
+            // collects through its real path.
+            let manifest = collect_ok(
+                dir.path(),
+                &[
+                    spec("rpm", "bin/*.rpm").optional(),
+                    spec("rpm", "srv/pkg/bin/*.rpm"),
+                ],
+            );
+            assert_eq!(paths(&manifest), ["srv/pkg/bin/x.rpm"]);
         }
 
         #[test]

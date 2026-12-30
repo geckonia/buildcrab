@@ -665,6 +665,10 @@ impl BuildConfig {
         out
     }
 
+    fn rpmcrab_provisioned_identity(&self) -> bool {
+        rpmcrab_provisioned_macro_identity(&self.macros) == Some(true)
+    }
+
     /// The solver/root hints, without the macro environment.
     /// Every list that provisions a package into the root
     /// (support, vminstall, preinstall, runscripts, keep,
@@ -682,9 +686,22 @@ impl BuildConfig {
     /// conflicting the stock tool says nothing about
     /// rpmcrab. The parsed config and its rendering stay
     /// stock verbatim; only the derived provisioning
-    /// hints translate.
+    /// hints translate, and only where the buildconfig
+    /// identity proves the distro provisions rpmcrab
+    /// (`sle_version` 150000+, `suse_version` 1500+:
+    /// Leap 15 / SLE 15 and later, Tumbleweed, SLFO).
+    /// An old identity (SLE 12, Leap 42 era) or no
+    /// identity carries no rpmcrab package to provision:
+    /// the stock names stay verbatim, matching the
+    /// noted-skip lint policy for those roots instead of
+    /// rewriting provisioning onto a package the distro
+    /// does not carry.
     pub fn solver_hints(&self) -> SolverHints {
-        fn provisioned(packages: &[String]) -> Vec<String> {
+        let translate = self.rpmcrab_provisioned_identity();
+        let provisioned = |packages: &[String]| -> Vec<String> {
+            if !translate {
+                return packages.to_vec();
+            }
             let mut out: Vec<String> = Vec::new();
             for package in packages {
                 let package = match package.as_str() {
@@ -696,7 +713,7 @@ impl BuildConfig {
                 }
             }
             out
-        }
+        };
         SolverHints {
             substitutes: self
                 .substitutes
@@ -734,6 +751,26 @@ impl BuildConfig {
             registry_url: self.registry_url.clone(),
         }
     }
+}
+
+/// Macro identity for rpmcrab provisioning, shared by
+/// the provisioning translation and the missing-program
+/// policy so the two never disagree: `Some(true)` where
+/// the macros prove a distro that provisions rpmcrab
+/// (`sle_version` 150000+, `suse_version` 1500+),
+/// `Some(false)` where they prove an old distro
+/// (SLE 12, Leap 42 era), `None` where they prove
+/// neither.
+pub fn rpmcrab_provisioned_macro_identity(macros: &MacroSet) -> Option<bool> {
+    let count = |name: &str| {
+        macros
+            .get(name)
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    };
+    if let Some(sle_version) = count("sle_version") {
+        return Some(sle_version >= 150_000);
+    }
+    count("suse_version").map(|suse_version| suse_version >= 1500)
 }
 
 /// Merge a buildconfig's macros into the backend config and
@@ -1233,7 +1270,10 @@ Macros:
              Runscripts: rpmlint\n\
              Keep: rpmlint-mini\n\
              Substitute: lint-tool rpmlint-mini\n\
-             Ignore: rpmlint\n",
+             Ignore: rpmlint\n\
+             Macros:\n\
+             %suse_version 1550\n\
+             :Macros\n",
         )
         .unwrap();
         let hints = lint.solver_hints();
@@ -1250,6 +1290,30 @@ Macros:
         assert_eq!(hints.ignore, ["rpmlint"]);
         assert_eq!(lint.support, ["rpmlint-mini", "rpmlint-strict"]);
         assert_eq!(lint.required_for_build, ["rpmlint"]);
+        // Old or unknown identity: no rewrite. SLE 12 /
+        // Leap 42 era and an identity-less buildconfig
+        // provision the stock names verbatim; there is
+        // no rpmcrab package there to provision.
+        for macros in [
+            "Macros:\n%sle_version 120500\n:Macros\n",
+            "Macros:\n%suse_version 1315\n:Macros\n",
+            "",
+        ] {
+            let old = parse_buildconfig(&format!(
+                "Support: rpmlint-mini rpmlint-strict\n\
+                 Preinstall: rpmlint rpmlint-mini\n\
+                 Requiredforbuild: rpmlint\n{macros}"
+            ))
+            .unwrap();
+            let hints = old.solver_hints();
+            assert_eq!(
+                hints.support,
+                ["rpmlint-mini", "rpmlint-strict"],
+                "{macros}"
+            );
+            assert_eq!(hints.preinstall, ["rpmlint", "rpmlint-mini"], "{macros}");
+            assert_eq!(hints.required_for_build, ["rpmlint"], "{macros}");
+        }
         // Directive names are case-insensitive.
         let lower = parse_buildconfig("prefer: x\nVMINSTALL: y\nfileprovides: /bin/x x\n").unwrap();
         assert_eq!(lower.prefer, ["x"]);

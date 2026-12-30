@@ -146,6 +146,12 @@ const SUPPORTED_ENV: &[&str] = &[
     // build instead of perturbing or silently not
     // perturbing (Env::payload_dir_order).
     "BUILDCRAB_PAYLOAD_DIR_ORDER",
+    // Typed worker interface (patches/obs): the worker
+    // manifest and the verdict/rpmcrab record paths the
+    // engine writes for collection.
+    "BUILDCRAB_MANIFEST",
+    "BUILDCRAB_VERDICT",
+    "BUILDCRAB_RPMCRAB_JSON",
     "BUILD_RPM_BUILD_STAGE",
     // Read only when a docker/kiwi container-timestamp
     // buildflag names it, as the stock recipes read the
@@ -5958,6 +5964,9 @@ struct BuildContext {
     /// scheduler refuses a success claim without meta, so
     /// it is read before the run and restored in layout.
     build_meta: Option<Vec<u8>>,
+    /// Worker-named typed record paths, when the typed
+    /// interface is in use.
+    typed_records: TypedRecords,
     /// Caller working directory relative paths resolve
     /// against, as injected; never the process cwd.
     cwd: PathBuf,
@@ -6367,12 +6376,249 @@ fn stage_worker_inputs(
     })
 }
 
+/// Typed record paths the OBS worker named for this
+/// build (`BUILDCRAB_MANIFEST` / `BUILDCRAB_VERDICT` /
+/// `BUILDCRAB_RPMCRAB_JSON`, patches/obs). The engine
+/// is the producer: it reads and validates the manifest
+/// before the root is touched, writes the verdict JSON
+/// to the verdict path on every build outcome including
+/// init refusal, and copies the staged
+/// `OTHER/rpmcrab.json` to the rpmcrab path when the
+/// lint step produced one. Absent variables keep the
+/// stock argv surface exactly.
+#[derive(Debug, Clone, Default)]
+struct TypedRecords {
+    verdict: Option<PathBuf>,
+    rpmcrab: Option<PathBuf>,
+}
+
+fn typed_records(env: &Env) -> Result<TypedRecords, String> {
+    let named = |name: &str| env.get(name).map(|value| absolutize(env, Path::new(value)));
+    let mut verdict = named("BUILDCRAB_VERDICT");
+    let mut rpmcrab = named("BUILDCRAB_RPMCRAB_JSON");
+    if let Some(manifest_path) = named("BUILDCRAB_MANIFEST") {
+        // The manifest sits in the root the build may
+        // clean, so it is read and judged now, before
+        // adoption. A symlinked or non-regular manifest
+        // refuses: the worker writes a regular file.
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "BUILDCRAB_MANIFEST {} is not a regular file; refusing",
+                    manifest_path.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat BUILDCRAB_MANIFEST {}: {error}; refusing",
+                    manifest_path.display()
+                ));
+            }
+        }
+        let text = read_text_capped(&manifest_path, 64 * 1024, "buildcrab manifest")?;
+        let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "BUILDCRAB_MANIFEST {} is not a JSON document: {error}; refusing",
+                manifest_path.display()
+            )
+        })?;
+        let field = |name: &str| manifest.get(name);
+        let bare_name = |name: &str| -> Result<String, String> {
+            let value = field(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    format!("buildcrab manifest carries no {name:?} file name; refusing")
+                })?;
+            if value.is_empty()
+                || value.contains(['/', '\\', '\0'])
+                || value == "."
+                || value == ".."
+            {
+                return Err(format!(
+                    "buildcrab manifest {name:?} {value:?} is not a bare file name; refusing"
+                ));
+            }
+            Ok(value.to_owned())
+        };
+        if field("contract_version").and_then(serde_json::Value::as_u64) != Some(1)
+            || field("kind").and_then(serde_json::Value::as_str) != Some("obs-job-manifest")
+            || field("fallback").and_then(serde_json::Value::as_str) != Some("stock-argv")
+        {
+            return Err(
+                "buildcrab manifest is not contract_version 1 obs-job-manifest \
+                 with stock-argv fallback; refusing"
+                    .to_owned(),
+            );
+        }
+        for name in [
+            "project",
+            "package",
+            "repository",
+            "arch",
+            "hostarch",
+            "file",
+            "srcmd5",
+        ] {
+            if let Some(value) = field(name)
+                && !value.is_string()
+                && !value.is_null()
+            {
+                return Err(format!(
+                    "buildcrab manifest field {name:?} is not a string; refusing"
+                ));
+            }
+        }
+        let parent = manifest_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_owned);
+        // The manifest names the record files; the
+        // environment paths must agree with those names,
+        // and a manifest alone derives both paths beside
+        // itself.
+        for (slot, name) in [(&mut verdict, "verdict_file"), (&mut rpmcrab, "lint_file")] {
+            let file_name = bare_name(name)?;
+            match slot {
+                Some(path) => {
+                    if path.file_name().and_then(OsStr::to_str) != Some(file_name.as_str()) {
+                        return Err(format!(
+                            "typed record path {} disagrees with manifest {name:?} \
+                             {file_name:?}; refusing",
+                            path.display()
+                        ));
+                    }
+                }
+                None => *slot = Some(parent.join(file_name)),
+            }
+        }
+        if verdict.as_deref() == Some(manifest_path.as_path())
+            || rpmcrab.as_deref() == Some(manifest_path.as_path())
+        {
+            return Err("typed record path names the manifest itself; refusing".to_owned());
+        }
+    }
+    if verdict.is_some() && verdict == rpmcrab {
+        return Err(
+            "BUILDCRAB_VERDICT and BUILDCRAB_RPMCRAB_JSON name the same path; refusing".to_owned(),
+        );
+    }
+    Ok(TypedRecords { verdict, rpmcrab })
+}
+
+/// Write the verdict document to the worker-named path,
+/// atomically and never through a planted symlink.
+fn write_typed_verdict(records: &TypedRecords, verdict: &Verdict) -> Result<(), String> {
+    let Some(path) = &records.verdict else {
+        return Ok(());
+    };
+    let mut text = serde_json::to_string_pretty(verdict)
+        .map_err(|error| format!("cannot serialize verdict for {}: {error}", path.display()))?;
+    text.push('\n');
+    atomic_write_no_symlink(path, text.as_bytes())
+        .map_err(|message| format!("cannot write typed verdict: {message}"))
+}
+
+/// Best-effort refusal verdict for failures before the
+/// build context exists; the caller reports the failure
+/// either way.
+fn write_typed_refusal(records: &TypedRecords, message: &str) {
+    let verdict = Verdict::stable_refusal(
+        engine::ENGINE_VERSION,
+        ErrorKind::InvalidRequest,
+        message.to_owned(),
+    );
+    if let Err(error) = write_typed_verdict(records, &verdict) {
+        eprintln!("{}", sanitize_log_field(&error));
+    }
+}
+
+/// Copy the staged `OTHER/rpmcrab.json` to the
+/// worker-named rpmcrab path, streamed (the machine
+/// document can pass the render bound), atomically,
+/// never through a symlink at either end. No staged
+/// document (a non-rpm recipe, an init refusal) copies
+/// nothing; the worker states the absence.
+fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String> {
+    let Some(target) = &records.rpmcrab else {
+        return Ok(());
+    };
+    let source = root.join(TOPDIR).join("OTHER/rpmcrab.json");
+    match fs::symlink_metadata(&source) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(format!(
+                "staged rpmcrab document {} is not a regular file; refusing to copy it",
+                source.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot stat staged rpmcrab document {}: {error}",
+                source.display()
+            ));
+        }
+    }
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to write typed rpmcrab document through symlinked path {}",
+                target.display()
+            ));
+        }
+        Ok(_) | Err(_) => {}
+    }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_owned);
+    let mut temp = tempfile::NamedTempFile::new_in(&parent).map_err(|error| {
+        format!(
+            "cannot write typed rpmcrab document {}: {error}",
+            target.display()
+        )
+    })?;
+    let mut input = fs::File::open(&source).map_err(|error| {
+        format!(
+            "cannot read staged rpmcrab document {}: {error}",
+            source.display()
+        )
+    })?;
+    std::io::copy(&mut input, &mut temp)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|error| {
+            format!(
+                "cannot write typed rpmcrab document {}: {error}",
+                target.display()
+            )
+        })?;
+    temp.persist(target).map_err(|error| {
+        format!(
+            "cannot write typed rpmcrab document {}: {}",
+            target.display(),
+            error.error
+        )
+    })?;
+    Ok(())
+}
+
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     let started = Instant::now();
+    // The typed worker contract is judged before the
+    // root is touched: a broken manifest refuses here,
+    // never silently falls back.
+    let typed = match typed_records(env) {
+        Ok(typed) => typed,
+        Err(message) => {
+            eprintln!("{}", sanitize_log_field(&message));
+            return 1;
+        }
+    };
     let root = match root_path(args, env) {
         Ok(root) => root,
         Err(message) => {
             eprintln!("{}", sanitize_log_field(&message));
+            write_typed_refusal(&typed, &message);
             return 1;
         }
     };
@@ -6387,6 +6633,10 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 if !store_at_statistics_early(args, env, &root) {
                     clear_statistics_if_marked(&root);
                 }
+                write_typed_refusal(
+                    &typed,
+                    &format!("cannot resolve logfile {logfile}: {error}"),
+                );
                 return 1;
             }
         },
@@ -6416,6 +6666,10 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             if !store_at_statistics_early(args, env, &root) {
                 clear_statistics_if_marked(&root);
             }
+            write_typed_refusal(
+                &typed,
+                &format!("cannot create engine log staging file: {error}"),
+            );
             return 1;
         }
     };
@@ -6449,6 +6703,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         // Read only after the root state is validated below:
         // an unmarked root's .build.meta is never read.
         build_meta: None,
+        typed_records: typed.clone(),
         cwd: env.cwd.clone(),
     };
     // Everything that can refuse at init is validated before the
@@ -8036,6 +8291,36 @@ fn finish(
     ) {
         eprintln!("{message}");
     }
+    // The typed records are the producer half of the
+    // worker interface: the verdict document (a refusal
+    // verdict on init refusal) and the staged rpmcrab
+    // document land at the worker-named paths. A record
+    // that cannot be written is named and flips a
+    // success code: the worker must not collect a
+    // success whose typed record never landed.
+    let typed_verdict;
+    let verdict_document = match verdict {
+        Some(verdict) => verdict,
+        None => {
+            typed_verdict = Verdict::stable_refusal(
+                engine::ENGINE_VERSION,
+                ErrorKind::InvalidRequest,
+                init_error.unwrap_or("init refusal").to_owned(),
+            );
+            &typed_verdict
+        }
+    };
+    for result in [
+        write_typed_verdict(&context.typed_records, verdict_document),
+        copy_typed_rpmcrab(&context.typed_records, &context.root),
+    ] {
+        if let Err(message) = result {
+            eprintln!("{}", sanitize_log_field(&message));
+            if matches!(code, 0 | 2) {
+                code = 1;
+            }
+        }
+    }
     i32::from(code)
 }
 
@@ -8873,6 +9158,90 @@ mod tests {
             Some("demo-1.2.tar.gz")
         );
         assert_eq!(declared_url_file_name("https://example.invalid/"), None);
+    }
+
+    #[test]
+    fn typed_records_read_manifest_and_write_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join(".build.manifest.json");
+        fs::write(
+            &manifest,
+            r#"{"contract_version":1,"kind":"obs-job-manifest","project":"home:x","package":"demo","repository":"standard","arch":"x86_64","hostarch":"x86_64","file":"demo.spec","srcmd5":"abc","verdict_file":".build.verdict.json","lint_file":".build.rpmcrab.json","fallback":"stock-argv"}"#,
+        )
+        .unwrap();
+        let mut test_env = env(dir.path());
+        test_env.vars.insert(
+            "BUILDCRAB_MANIFEST".to_owned(),
+            manifest.to_str().unwrap().to_owned(),
+        );
+        test_env.vars.insert(
+            "BUILDCRAB_VERDICT".to_owned(),
+            dir.path()
+                .join(".build.verdict.json")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+        test_env.vars.insert(
+            "BUILDCRAB_RPMCRAB_JSON".to_owned(),
+            dir.path()
+                .join(".build.rpmcrab.json")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+        // Manifest and environment agree: paths resolve.
+        let records = typed_records(&test_env).unwrap();
+        assert_eq!(
+            records.verdict.as_deref(),
+            Some(dir.path().join(".build.verdict.json").as_path())
+        );
+        // A disagreeing environment path refuses.
+        let mut disagreeing = env(dir.path());
+        disagreeing.vars.clone_from(&test_env.vars);
+        disagreeing.vars.insert(
+            "BUILDCRAB_VERDICT".to_owned(),
+            dir.path().join("other.json").to_str().unwrap().to_owned(),
+        );
+        assert!(typed_records(&disagreeing).is_err());
+        // An init refusal still writes the verdict record.
+        let root = dir.path().join("root");
+        let args: Vec<String> = [
+            "--root",
+            root.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "absent.spec",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        let code = run_with_env(&args, &registry().unwrap(), &test_env);
+        assert_eq!(code, 1);
+        let verdict: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join(".build.verdict.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verdict["outcome"], "failure", "{verdict}");
+        assert_eq!(verdict["contract_version"], 1, "{verdict}");
+        // The staged rpmcrab document copies to the named
+        // path; a symlinked target refuses.
+        let other = root.join(TOPDIR).join("OTHER");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("rpmcrab.json"), "{\"program\":\"rpmcrab\"}\n").unwrap();
+        copy_typed_rpmcrab(&records, &root).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".build.rpmcrab.json")).unwrap(),
+            "{\"program\":\"rpmcrab\"}\n"
+        );
+        #[cfg(unix)]
+        {
+            let target = dir.path().join(".build.rpmcrab.json");
+            fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), &target).unwrap();
+            assert!(copy_typed_rpmcrab(&records, &root).is_err());
+            assert!(!dir.path().join("elsewhere").exists());
+        }
     }
 
     fn env(cwd: &Path) -> Env {
@@ -16399,6 +16768,7 @@ BuildFlags: sbom:spdx
             protected_oldpackages: Vec::new(),
             _staged_inputs: None,
             build_meta: None,
+            typed_records: TypedRecords::default(),
         }
     }
 

@@ -1871,6 +1871,13 @@ impl PreparedOutputCapture {
             };
         }
         let mut problems: Vec<String> = Vec::new();
+        // Render observations recorded in the outcome and
+        // log without failing the lint verdict: the bound,
+        // a summary inconsistency, an unmodelled level.
+        // The machine artifact carries the document whole
+        // either way; the tool's exit is the verdict.
+        let mut notes: Vec<String> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
         if let Some(error) = &outcome.spool_error {
             problems.push(format!(
                 "{}: captured output spool incomplete: {error}",
@@ -1911,10 +1918,16 @@ impl PreparedOutputCapture {
                     None => Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes())),
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
-                    (Some(_), Some(file)) => file
-                        .try_clone()
-                        .map(|clone| Box::new(clone) as Box<dyn std::io::Read>)
-                        .ok(),
+                    (Some(file_decl), Some(file)) => match file.try_clone() {
+                        Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
+                        Err(error) => {
+                            failures.push(format!(
+                                "{}: cannot read capture spool for machine artifact {}: {error}",
+                                self.step_id, file_decl.path
+                            ));
+                            None
+                        }
+                    },
                     (Some(_), None) => Some(Box::new(std::io::Cursor::new(
                         outcome.output.clone().into_bytes(),
                     ))),
@@ -1950,10 +1963,16 @@ impl PreparedOutputCapture {
                     None => outcome.output.clone().into_bytes(),
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
-                    (Some(_), Some(file)) => file
-                        .try_clone()
-                        .map(|clone| Box::new(clone) as Box<dyn std::io::Read>)
-                        .ok(),
+                    (Some(file_decl), Some(file)) => match file.try_clone() {
+                        Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
+                        Err(error) => {
+                            failures.push(format!(
+                                "{}: cannot read capture spool for machine artifact {}: {error}",
+                                self.step_id, file_decl.path
+                            ));
+                            None
+                        }
+                    },
                     (Some(_), None) => {
                         raw_fallback = raw.clone();
                         Some(Box::new(std::io::Cursor::new(raw_fallback)))
@@ -1961,7 +1980,7 @@ impl PreparedOutputCapture {
                     (None, _) => None,
                 };
                 let rendered = if raw.len() as u64 > RENDER_BOUND {
-                    problems.push(format!(
+                    notes.push(format!(
                         "{}: rpmcrab JSON report past the {RENDER_BOUND} byte render \
                          bound; the machine artifact carries it whole",
                         self.step_id
@@ -1974,25 +1993,19 @@ impl PreparedOutputCapture {
                     match render_rpmcrab_report(&raw, &outcome.stderr, outcome.exit_code) {
                         Ok((report, inconsistency)) => {
                             if let Some(inconsistency) = inconsistency {
-                                // A summary that disagrees
-                                // with the step verdict is a
-                                // present-but-broken tool,
-                                // named and failed where the
-                                // verdict was a lint verdict;
-                                // a fatal tool exit keeps its
-                                // own verdict.
-                                if matches!(outcome.exit_code, Some(0) | Some(64)) {
-                                    problems.push(format!(
-                                        "{}: rpmcrab report inconsistent: {inconsistency}",
-                                        self.step_id
-                                    ));
-                                } else {
-                                    problems.push(format!(
-                                        "{}: rpmcrab report inconsistent: {inconsistency} \
-                                         (tool exit preserved)",
-                                        self.step_id
-                                    ));
-                                }
+                                // Recorded, never a verdict
+                                // change: the summary
+                                // disagreement is named in
+                                // the log and outcome, the
+                                // machine document stands
+                                // whole, and the lint exit
+                                // (0 or 64) or a fatal tool
+                                // exit keeps its verdict.
+                                notes.push(format!(
+                                    "{}: rpmcrab report inconsistent: {inconsistency} \
+                                     (recorded; tool exit preserved)",
+                                    self.step_id
+                                ));
                             }
                             report
                         }
@@ -2027,7 +2040,6 @@ impl PreparedOutputCapture {
             }
         };
         let mut machine = machine;
-        let mut failures: Vec<String> = Vec::new();
         if let (Some(file), Some(content)) = (&self.machine, machine.as_mut())
             && let Err(message) = self.write_exclusive(file, content.as_mut())
         {
@@ -2044,12 +2056,13 @@ impl PreparedOutputCapture {
         }
         self.cleanup_spool();
         let mut output = self.framed(&replay);
-        // Spool and inconsistency problems fail a lint
-        // verdict; a fatal tool exit already carries its
-        // verdict and keeps it, with the problem named.
+        // Spool problems fail a lint verdict; a fatal
+        // tool exit already carries its verdict and keeps
+        // it, with the problem named. Render notes never
+        // change the verdict.
         let mut exit_code = outcome.exit_code;
         let mut signal = outcome.signal;
-        for problem in problems.iter().chain(failures.iter()) {
+        for problem in notes.iter().chain(problems.iter()).chain(failures.iter()) {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
             }
@@ -2424,7 +2437,9 @@ pub fn render_rpmcrab_report(
             "W" => warning_records += 1,
             "I" => {}
             other => {
-                return Err(format!("rpmcrab finding level {other:?} is not modelled"));
+                inconsistencies.push(format!(
+                    "finding level {other:?} is not modelled; recorded as-is"
+                ));
             }
         }
         let check = text_field(
@@ -3890,15 +3905,37 @@ mod tests {
             std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap(),
             "not json\n"
         );
-        // A summary disagreeing with the records is broken
-        // the same way, never rendered as a clean verdict.
+        // A summary disagreeing with the records is
+        // recorded in the outcome; the lint verdict
+        // stands and the machine document is whole.
         let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
         let outcome = capture.publish(StepOutcome {
             exit_code: Some(64),
             output: RPMCRAB_JSON.replace("\"warnings\": 1", "\"warnings\": 2"),
             ..Default::default()
         });
-        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert_eq!(outcome.exit_code, Some(64), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("rpmcrab report inconsistent"),
+            "{}",
+            outcome.output
+        );
+        // An unmodelled finding level renders as-is and
+        // is recorded, never a verdict change.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: RPMCRAB_JSON.replace("\"level\": \"W\"", "\"level\": \"X\""),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("not modelled"),
+            "{}",
+            outcome.output
+        );
+        let log = std::fs::read_to_string(root.join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("demo.noarch: X: no-url-tag"), "{log}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

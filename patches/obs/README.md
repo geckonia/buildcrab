@@ -17,12 +17,18 @@ Both patches touch only `src/backend/bs_worker`.
 
 1. `0001-worker-typed-manifest-verdict.patch` — the worker
    writes `.build.manifest.json` in the build root beside the
-   stock argv invocation, exports `BUILDCRAB_MANIFEST`,
+   stock argv invocation, unlinks any previous build's
+   records, exports `BUILDCRAB_MANIFEST`,
    `BUILDCRAB_VERDICT`, and `BUILDCRAB_RPMCRAB_JSON` for the
    engine invocation, and after the build consumes
    `.build.verdict.json` and `.build.rpmcrab.json` when the
    engine wrote them, collecting them as `OTHER/verdict.json`
-   and `OTHER/rpmcrab.json`.
+   and `OTHER/rpmcrab.json`. The engine is the producer: it
+   validates the manifest before touching the root, writes
+   the verdict document to `BUILDCRAB_VERDICT` on every
+   outcome including init refusal, and copies the staged
+   `OTHER/rpmcrab.json` to `BUILDCRAB_RPMCRAB_JSON` when the
+   lint step produced one.
 2. `0002-worker-typed-records-collection.patch` — follow-up
    builds carry `verdict.json` and `rpmcrab.json` forward
    with `rpmlint.log`, and provenance subjects exclude the
@@ -38,13 +44,30 @@ Both patches touch only `src/backend/bs_worker`.
   ignores the manifest and the environment builds exactly as
   before.
 - A missing verdict is stated in the worker log and the
-  stock exit-code judgement stands. An unparsable verdict is
-  stated and not collected. A verdict whose outcome
-  disagrees with the exit code is stated; the stock exit
-  judgement stands until the typed contract replaces it.
+  stock exit-code judgement stands. An unparsable or
+  off-schema verdict is stated and not collected. A verdict
+  whose outcome disagrees with the exit code is stated; the
+  stock exit judgement stands until the typed contract
+  replaces it.
+- A record is collected only as a regular non-symlink file
+  canonically contained in the build root (the
+  `OTHER/rpmcrab.json` fallback: in the result directory),
+  within its size bound (verdict 16 MiB, rpmcrab 256 MiB),
+  and matching the typed schema: verdict
+  `contract_version` 1, `outcome` `success`/`failure`,
+  non-empty `stage`, `engine_version`; rpmcrab `program`
+  `rpmcrab` with either a numeric
+  errors/warnings/filtered/packages/specfiles/exit_code
+  summary or the absent/broken status document (null
+  summary, `status`, numeric `exit_code`). A symlinked
+  `OTHER` or collection target refuses the copy. Refusals
+  are stated in the log, never silent.
 - A missing `rpmcrab.json` is stated and the `rpmlint.log`
-  fallback stands. `rpmlint.log` and `TIME_rpmlint` are not
-  renamed or removed by this patchset.
+  fallback stands. The summary line prints
+  errors/warnings/filtered — the real summary fields; the
+  status document prints its status. `rpmlint.log` and
+  `TIME_rpmlint` are not renamed or removed by this
+  patchset.
 - The build-result UI does not consume the typed records in
   this patchset. Collection and the worker log are the only
   consumers.

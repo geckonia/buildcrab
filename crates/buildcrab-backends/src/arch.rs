@@ -262,7 +262,7 @@ use buildcrab_core::backend::{
     InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
     recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode, ReproducibilityClaim};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
@@ -9828,7 +9828,7 @@ fn provider_arch_target(request: &BuildRequest) -> Result<(), BackendError> {
 /// The arch reproducible profile environment for the
 /// makepkg steps, when an epoch is declared. Without a
 /// declared epoch the map is empty and no profile is
-/// invented; that shape carries no reproducibility claim.
+/// invented.
 fn reproducible_step_env(
     request: &BuildRequest,
 ) -> Result<BTreeMap<String, StepText>, BackendError> {
@@ -10061,7 +10061,6 @@ impl RecipeBackend for ArchBackend {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            reproducibility: ReproducibilityClaim::NotClaimed,
             waived_differences: &[
                 "pkgrel scheduler stamp pinned on the engine arm; stock leaves the recipe pkgrel (parity-compat)",
                 "scheduler release incarnation in binary names and modelled meta fields",

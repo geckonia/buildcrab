@@ -32,10 +32,10 @@ Full scope — what is to be implemented and what is left behind as crust:
 Integration with geectl and OBS:
 [`docs/integration.md`](docs/integration.md).
 
-Engine info reports each backend's parity and reproducibility
-records machine-readably; reproducibility `claimed` means
-hash-exact on a
-perturbed-environment rerun with zero normalization. Where
+Engine info reports each backend's parity record
+machine-readably. Builds are reproducible on every tuple:
+identical declared inputs produce hash-exact artifacts, with
+ambient inputs faked or scrubbed. Where
 stock suse-build output is not reproducible, buildcrab
 diverges to the reproducible behaviour instead of matching
 stock, and names the difference in `waived_differences`.

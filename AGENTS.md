@@ -15,6 +15,7 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 - Regenerate `man/` and `completions/` with the generator and commit the result; CI fails on drift. Generated files are listed in `.narration-allowlist`; a new generated file gets an entry there.
 - Version bumps go through `scripts/bump-version.sh X.Y.Z`; never edit version surfaces by hand.
 - New behaviour gets a test. Tests live at the proper level; don't duplicate coverage buildcrab already has.
+- Embedded shell is allowlisted in `xtask/shell-allowlist.txt` and only shrinks: engine logic is a typed argv invocation, a typed executor operation, or inherent recipe shell. `cargo xtask shell-gate` judges the counts; a removal shrinks its entry in the same change. Host-side harness judgement lives in the xtask (`compare`, `corpus-check`, `classify-argv`, `dev-validate`), not in new shell.
 
 ## Rules that bind this repo
 

@@ -3787,6 +3787,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtask"
+version = "0.1.1"
+dependencies = [
+ "buildcrab-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "yaml_serde"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

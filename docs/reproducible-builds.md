@@ -447,10 +447,11 @@ stay executor-owned.
   compression steps carry the canonical build
   environment, tar member mtimes clamp
   to the declared epoch (older intentional mtimes
-  preserved) with numeric owners, compression pins to
-  one zstd thread instead of the stock `-T0` core
-  count, and `preinstallimage.info` and
-  `preinstallimage.tar.zst` pin mode 0644 and the epoch
+  preserved) with numeric owners, zstd compression
+  pins to one thread instead of the stock `-T0` core
+  count and gzip drops its header name/mtime, and
+  `preinstallimage.info` and the compressed archive
+  pin mode 0644 and the epoch
   mtime. The profile tar spelling is GNU tar only:
   bytewise member sort, pax atime/ctime deleted, POSIX
   ACLs and the `user.*` and `security.capability`

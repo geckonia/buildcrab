@@ -116,10 +116,11 @@ Preinstallimage dual-runs on `tumbleweed` (x86_64) and
 the same way, each leg with its own project and
 repository identity; a foreign arch on either
 preinstallimage leg refuses by name. The modelled
-engine archive is `preinstallimage.tar.zst` only:
-a stock gzip fallback name, and an engine gzip
-name beside it, report as differences, never
-waived host-compression choices.
+engine archive follows the stock compression
+choice in the root closure (`preinstallimage.tar.zst`
+with zstd present, `preinstallimage.tar.gz`
+otherwise); the comparator pairs archive payload
+rows across either name on either arm.
 
 Backends: rpm, deb, arch, flatpak,
 apk, kiwi, preinstallimage, docker, and

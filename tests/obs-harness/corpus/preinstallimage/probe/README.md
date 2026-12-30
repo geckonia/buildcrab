@@ -99,11 +99,9 @@ under its own name, refuses instead of tarring a
 record set stock would never produce), the tar tool
 is chosen by
 root presence where stock chooses by host presence,
-and compression pins
-the stock-preferred `zstd -19` shape so the declared
-`preinstallimage.tar.zst` name is static, where stock
-compresses on the host and falls back to gzip without
-zstd.
+and compression makes the stock choice in the root
+closure (`zstd -19` when zstd is present, gzip
+otherwise), where stock compresses on the host.
 
 The corpus legs are wired: the preinstallimage backend
 in `corpus.sh` (smoke hello/unresolvable, full adds

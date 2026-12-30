@@ -548,14 +548,14 @@ BACKEND_DESCRIPTORS = {
         "project": "buildcrab:stage2-kiwi",
         "aux_project": "buildcrab:stage2-kiwi-tw",
     },
-    # Unclaimed: the archive/info names are
-    # the stock shape (host-compressed tar beside the
-    # info file). The modelled engine shape is the
-    # zstd name only; the stock gzip fallback name is
-    # not claimed or waived. The archive compares by
-    # root payload rows and the info file by modelled
-    # line shape; a name, payload, or shape difference
-    # reports, never normalizes away.
+    # The archive/info names are the stock shape
+    # (compressed tar beside the info file): stock
+    # chooses zstd or gzip on the host, the engine in
+    # the root closure, so either archive name is the
+    # modelled shape on either arm. The archive
+    # compares by root payload rows and the info file
+    # by modelled line shape; a payload or shape
+    # difference reports, never normalizes away.
     "preinstallimage": {
         "recipe": "_preinstallimage",
         "buildtype": "preinstallimage",
@@ -8000,9 +8000,10 @@ def _root_archive_stream(archive_file, name):
 
     The compression is pinned by the modelled name:
     stock compresses on the host with zstd when present,
-    else gzip, and the modelled core writes gzip. A
-    plain tar or the other compression under either name
-    is malformed evidence, not a shape to sniff past.
+    else gzip, and the modelled core makes the same
+    choice in the root closure. A plain tar or the
+    other compression under either name is malformed
+    evidence, not a shape to sniff past.
     """
     if name is not None and name.endswith(".tar.gz"):
         return _DecompressorStream(
@@ -9401,10 +9402,10 @@ def compare(
                 snap["result"].get("package") or package)
             if backend == "preinstallimage" and name in \
                     PREINSTALLIMAGE_ARCHIVES:
-                # One archive identity across the host
-                # compression choice, so payload rows pair
-                # zst against gz; the name difference
-                # itself reports below, never normalizes.
+                # One archive identity across the
+                # compression choice (stock host, engine
+                # closure), so payload rows pair zst
+                # against gz.
                 key = "preinstallimage.tar"
             if key in mapping:
                 diffs.append(
@@ -9413,30 +9414,6 @@ def compare(
                 )
             mapping[key] = name
         normalized[label] = mapping
-    if backend == "preinstallimage":
-        stock_archive = normalized["stock"].get(
-            "preinstallimage.tar")
-        engine_archive = normalized["engine"].get(
-            "preinstallimage.tar")
-        if engine_archive is not None \
-                and engine_archive != \
-                "preinstallimage.tar.zst":
-            # The claim scope is the zstd shape only:
-            # an engine gzip name is a difference even
-            # beside a stock gzip name, never a waived
-            # host-compression choice.
-            diffs.append(
-                "engine preinstallimage archive name is "
-                "not the modelled zstd shape: "
-                f"{engine_archive!r}")
-        if stock_archive is not None \
-                and engine_archive is not None \
-                and stock_archive != engine_archive:
-            diffs.append(
-                "preinstallimage archive name differs: "
-                f"stock {stock_archive!r} engine "
-                f"{engine_archive!r} (host compression "
-                "choice)")
     if sorted(normalized["stock"]) != sorted(normalized["engine"]):
         only_stock = sorted(
             set(normalized["stock"]) - set(normalized["engine"])

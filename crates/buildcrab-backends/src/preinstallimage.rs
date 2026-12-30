@@ -51,24 +51,25 @@
 //! header digests (the worker `.build.meta` values, or
 //! rpmlist `rpmid:` entries, for the files stock
 //! computes the digest from while installing), and
-//! compress the tar with
-//! `zstd -19`, so the publisher sees
-//! `preinstallimage.tar.zst` beside
+//! compress the tar the stock way: `zstd -19` when
+//! zstd is present, gzip otherwise, so the publisher
+//! sees `preinstallimage.tar.zst` or
+//! `preinstallimage.tar.gz` beside
 //! `preinstallimage.info` under the layout other
-//! directory. Stock compresses on the host and falls
-//! back to gzip when the host has no zstd; the modelled
-//! core pins the stock-preferred zstd shape so the
-//! declared output name is static, and a root closure
-//! without zstd fails the compression step instead of
-//! silently publishing the other name.
+//! directory. Stock chooses on the host; the modelled
+//! core chooses in the root closure, the only tool
+//! surface it runs on. A closure with neither tool
+//! fails the compression step, and exactly one
+//! archive name is produced.
 //!
 //! A declared `source_date_epoch` arms the reproducible
 //! profile: the canonical build environment travels on
 //! the closure install steps and the records, tar, info,
 //! and compression steps, tar member mtimes clamp to the
 //! epoch (older intentional mtimes preserved) with
-//! numeric owners, compression pins to one zstd thread
-//! instead of every core, and the writer-owned artifacts
+//! numeric owners, zstd compression pins to one thread
+//! instead of every core and gzip drops its header
+//! name/mtime, and the writer-owned artifacts
 //! pin mode 0644 and the epoch mtime. The profile tar
 //! spelling is GNU tar only (bytewise member sort, pax
 //! atime/ctime deleted, POSIX ACLs and the `user.*` and
@@ -738,7 +739,7 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
         dependencies: recipe.requires.clone(),
         outputs: vec![
             Output {
-                name: "preinstallimage.tar.zst".into(),
+                name: "preinstallimage.tar".into(),
                 kind: "preinstallimage".into(),
                 name_is_placeholder: false,
             },
@@ -1120,22 +1121,41 @@ impl RecipeBackend for PreinstallImageBackend {
         .with_env(profile_env.clone());
         // Stock compresses on the host with
         // `zstd --no-progress --rm -19 -T0` when zstd is
-        // present, else gzip. The modelled core pins the
-        // zstd shape (see the module doc): the step fails
-        // closed when the root closure carries no zstd
-        // instead of publishing the gzip name the static
-        // declaration does not carry.
-        // Under the profile compression pins to one
-        // thread (stock -T0 follows the CPU count, and
-        // zstd frame bytes vary with the thread count)
-        // and the archive pins mode 0644 and the epoch
-        // mtime instead of ambient umask and wall time.
+        // present, else plain gzip; the modelled core
+        // makes the same choice in the root closure (see
+        // the module doc). A present-but-failing zstd
+        // fails the step, as stock, never falls through
+        // to gzip; a closure with neither tool fails
+        // closed. The final checks pin exactly one
+        // archive name beside no uncompressed tar.
+        // Under the profile zstd pins to one thread
+        // (stock -T0 follows the CPU count, and zstd
+        // frame bytes vary with the thread count), gzip
+        // drops its header name/mtime, and the archive
+        // pins mode 0644 and the epoch mtime instead of
+        // ambient umask and wall time.
         let compress_script = match request.source_date_epoch() {
             Some(epoch) => format!(
-                "rm -f \"$1.zst\" \"$1.gz\" && zstd --no-progress --rm -19 -T1 \"$1\" \
-                 && chmod 0644 \"$1.zst\" && touch -d @{epoch} \"$1.zst\""
+                "rm -f \"$1.zst\" \"$1.gz\" && \
+                 if command -v zstd >/dev/null 2>&1; then \
+                 echo \"Compressing preinstallimage using 'zstd'.\" && \
+                 zstd --no-progress --rm -19 -T1 \"$1\" && out=\"$1.zst\"; \
+                 else echo \"Compressing preinstallimage using 'gzip'.\" && \
+                 gzip -n \"$1\" && out=\"$1.gz\"; fi && \
+                 chmod 0644 \"$out\" && touch -d @{epoch} \"$out\" && \
+                 test ! -e \"$1\" && test -f \"$out\" && test ! -L \"$out\" && \
+                 {{ test \"$out\" != \"$1.zst\" || test ! -e \"$1.gz\"; }} && \
+                 {{ test \"$out\" != \"$1.gz\" || test ! -e \"$1.zst\"; }}"
             ),
-            None => "rm -f \"$1.zst\" \"$1.gz\" && exec zstd --no-progress --rm -19 -T0 \"$1\""
+            None => "rm -f \"$1.zst\" \"$1.gz\" && \
+                     if command -v zstd >/dev/null 2>&1; then \
+                     echo \"Compressing preinstallimage using 'zstd'.\" && \
+                     zstd --no-progress --rm -19 -T0 \"$1\" && out=\"$1.zst\"; \
+                     else echo \"Compressing preinstallimage using 'gzip'.\" && \
+                     gzip \"$1\" && out=\"$1.gz\"; fi && \
+                     test ! -e \"$1\" && test -f \"$out\" && test ! -L \"$out\" && \
+                     { test \"$out\" != \"$1.zst\" || test ! -e \"$1.gz\"; } && \
+                     { test \"$out\" != \"$1.gz\" || test ! -e \"$1.zst\"; }"
                 .to_owned(),
         };
         let compress_step = Step::build(
@@ -1158,7 +1178,7 @@ impl RecipeBackend for PreinstallImageBackend {
             .with_directories(vec![other])
             .with_build_steps(vec![records_step, tar_step, info_step, compress_step])
             .with_artifact_specs(vec![
-                other_artifact_spec(request, "preinstallimage", "preinstallimage.tar.zst")?,
+                other_artifact_spec(request, "preinstallimage", "preinstallimage.tar.{zst,gz}")?,
                 other_artifact_spec(request, "preinstallimage-info", "preinstallimage.info")?,
             ]);
         plan.validate()?;
@@ -1246,16 +1266,11 @@ mod tests {
         assert!(
             plan.artifact_specs()[0]
                 .pattern()
-                .ends_with("preinstallimage.tar.zst"),
-            "publisher artifact is the stock zstd name: {}",
+                .ends_with("preinstallimage.tar.{zst,gz}"),
+            "publisher artifact is the stock zstd/gzip name: {}",
             plan.artifact_specs()[0].pattern()
         );
-        assert!(
-            plan.artifact_specs()
-                .iter()
-                .all(|spec| !spec.pattern().contains(".tar.gz")),
-            "the gzip fallback name is outside the claim scope"
-        );
+        assert_eq!(declared.outputs[0].name, "preinstallimage.tar");
     }
 
     fn declared_deps(text: &str) -> Vec<String> {
@@ -1562,7 +1577,8 @@ mod tests {
         // and pseudo-filesystem entries excluded, and the
         // engine layout directories excluded under the
         // default layout. The archive is uncompressed; the
-        // compression step pins stock `zstd -19`.
+        // compression step models the stock zstd/gzip
+        // choice.
         let tar_args = plan.build_steps()[1].command.args();
         let script = tar_args
             .iter()
@@ -1592,8 +1608,10 @@ mod tests {
         assert!(
             compress_args
                 .iter()
-                .any(|arg| arg.contains("zstd --no-progress --rm -19 -T0")),
-            "compression pins the stock zstd shape: {compress_args:?}"
+                .any(|arg| arg.contains("command -v zstd")
+                    && arg.contains("zstd --no-progress --rm -19 -T0")
+                    && arg.contains("gzip \"$1\"")),
+            "compression models the stock zstd/gzip choice: {compress_args:?}"
         );
     }
 
@@ -1971,6 +1989,107 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[cfg(unix)]
+    #[test]
+    fn compress_script_models_stock_zstd_gzip_choice() {
+        // The stock choice, judged in the root closure:
+        // zstd present compresses with zstd, absent
+        // falls back to gzip, neither fails closed, and
+        // a failing zstd never falls through to gzip.
+        // Exactly one archive name survives each shape.
+        let (_dir, request) = request_with_deps(RECIPE, vec![dep("bash", Some(BASH_MD5))]);
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = plan.build_steps()[3]
+            .command
+            .args()
+            .iter()
+            .find(|arg| arg.contains("command -v zstd"))
+            .expect("compress script")
+            .to_string();
+        let run = |tools: &[(&str, &str)]| {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-preinstallimage-compress-{}-{:?}-{}",
+                std::process::id(),
+                std::thread::current().id(),
+                tools
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join("-")
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // rm is the one unconditional external tool.
+            let rm = ["/bin/rm", "/usr/bin/rm"]
+                .into_iter()
+                .find(|path| std::path::Path::new(path).exists())
+                .expect("host rm");
+            std::os::unix::fs::symlink(rm, bin.join("rm")).unwrap();
+            for (name, body) in tools {
+                let path = bin.join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(
+                    &path,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let archive = dir.join("preinstallimage.tar");
+            std::fs::write(&archive, b"tar-bytes").unwrap();
+            // Stale archives from an earlier shape go first.
+            std::fs::write(dir.join("preinstallimage.tar.zst"), b"stale").unwrap();
+            std::fs::write(dir.join("preinstallimage.tar.gz"), b"stale").unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .arg("sh")
+                .arg(&archive)
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            let names: Vec<String> = [
+                "preinstallimage.tar",
+                "preinstallimage.tar.zst",
+                "preinstallimage.tar.gz",
+            ]
+            .into_iter()
+            .filter(|name| dir.join(name).exists())
+            .map(str::to_owned)
+            .collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            (output, names)
+        };
+        let zstd =
+            "#!/bin/sh\nfor last; do :; done\nprintf zstd > \"$last.zst\"\nrm -f \"$last\"\n";
+        let gzip = "#!/bin/sh\nfor last; do :; done\nprintf gzip > \"$last.gz\"\nrm -f \"$last\"\n";
+        let (output, names) = run(&[("zstd", zstd), ("gzip", gzip)]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(names, ["preinstallimage.tar.zst"]);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("using 'zstd'"));
+        let (output, names) = run(&[("gzip", gzip)]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(names, ["preinstallimage.tar.gz"]);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("using 'gzip'"));
+        let (output, _names) = run(&[]);
+        assert!(!output.status.success(), "neither tool must fail closed");
+        let (output, _names) = run(&[("zstd", "#!/bin/sh\nexit 3\n"), ("gzip", gzip)]);
+        assert!(
+            !output.status.success(),
+            "failing zstd must not fall through to gzip"
+        );
+    }
+
     #[test]
     fn declared_epoch_arms_the_reproducible_profile() {
         // Epoch-less: the stock shape exactly, no step
@@ -2006,9 +2125,13 @@ mod tests {
             "epoch-less plan declares no xattr ordering"
         );
         assert!(!script(&plan, "preinstallimage-records").contains("umask"));
+        let compress = script(&plan, "preinstallimage-compress");
         assert!(
-            script(&plan, "preinstallimage-compress").contains("zstd --no-progress --rm -19 -T0")
+            compress.contains("zstd --no-progress --rm -19 -T0"),
+            "{compress}"
         );
+        assert!(compress.contains("gzip \"$1\""), "{compress}");
+        assert!(!compress.contains("gzip -n"), "{compress}");
 
         // Declared epoch: every step carries the canonical
         // environment, install steps included, the tar
@@ -2016,8 +2139,9 @@ mod tests {
         // owners under GNU tar only (bytewise sort, pax
         // atime/ctime deleted, ACLs and payload extended
         // attributes archived, no bsdtar fallback),
-        // compression pins to one thread, and the
-        // writer-owned artifacts pin mode and epoch mtime.
+        // zstd pins to one thread, gzip drops its header
+        // name/mtime, and the writer-owned artifacts pin
+        // mode and epoch mtime.
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
         let plan = PreinstallImageBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
@@ -2087,6 +2211,7 @@ mod tests {
             "{compress}"
         );
         assert!(!compress.contains("-T0"), "{compress}");
+        assert!(compress.contains("gzip -n \"$1\""), "{compress}");
         assert!(compress.contains("chmod 0644"), "{compress}");
         assert!(compress.contains("touch -d @1767225600"), "{compress}");
     }

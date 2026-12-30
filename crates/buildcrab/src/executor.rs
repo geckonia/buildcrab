@@ -162,6 +162,7 @@ pub(crate) const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
 /// block, and every other mode dies naming the shape.
 /// It signs nothing; the caller replaces the dummy
 /// signatures after return.
+#[cfg(unix)]
 const SIGNDUMMY_PROGRAM: &str = r#"#!/usr/bin/perl
 # Dummy sign stub: writes the fixed dummy signature
 # shape product builds expect; real signing is the

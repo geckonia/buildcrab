@@ -177,13 +177,17 @@ require_loopback_base_url() {
                     return 1
                     ;;
             esac
-            case "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" in
-                ::1|0:0:0:0:0:0:0:1) ;;
-                *)
-                    echo "$refuse" >&2
-                    return 1
-                    ;;
-            esac
+            # Any spelling of ::1 is loopback (0::1,
+            # 0000::0001, the expanded form): canonicalize
+            # rather than enumerate spellings.
+            if ! python3 -c '
+import ipaddress, sys
+sys.exit(0 if ipaddress.IPv6Address(sys.argv[1]) ==
+         ipaddress.IPv6Address("::1") else 1)
+' "$host" 2>/dev/null; then
+                echo "$refuse" >&2
+                return 1
+            fi
             ;;
         *\[*|*\]*)
             echo "$refuse" >&2
@@ -254,6 +258,36 @@ require_loopback_base_url() {
             ;;
     esac
     printf '%s://%s\n' "$scheme" "$authority"
+}
+
+# fixture_base_is_local <url>: succeeds when a fixture
+# download base names this machine -- a file:// URL or a
+# loopback http(s) authority, fixture path allowed -- so
+# the fetch goes direct instead of through the ambient
+# proxy. The authority judgement is
+# require_loopback_base_url's, shared: invalid octets,
+# empty/out-of-range ports, userinfo and lookalike hosts
+# are not local. Anything else keeps the proxy; this
+# never refuses the fetch itself.
+fixture_base_is_local() {
+    local url="$1" scheme rest authority
+    case "$url" in
+        ''|*[[:space:]]*|*[[:cntrl:]]*|*\\*)
+            return 1
+            ;;
+    esac
+    case "$url" in
+        *://*) ;;
+        *) return 1 ;;
+    esac
+    scheme="$(printf '%s' "${url%%://*}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$scheme" = file ]; then
+        return 0
+    fi
+    rest="${url#*://}"
+    authority="${rest%%[/?#]*}"
+    require_loopback_base_url fixture-base \
+        "$scheme://$authority" >/dev/null 2>&1
 }
 
 # The aggregate wait budget default per tier, single-sourced

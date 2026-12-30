@@ -66,15 +66,62 @@ pub const NAMES_TMP: &str = ".sccache/.buildcrab-valid.names";
 
 const PROFILE_PATH: &str = "etc/profile.d/build_sccache.sh";
 
-const PROFILE: &str = "\
-export CARGO_INCREMENTAL=false
-export RUSTC_WRAPPER=sccache
-export CC=\"sccache cc\"
-export CXX=\"sccache c++\"
-export SCCACHE_SERVER_UDS=\"/tmp/sccache.sock\"
-export SCCACHE_DIR=\"${SCCACHE_DIR:-/.sccache}\"
-export SCCACHE_CACHE_SIZE=\"1280M\"
-";
+/// Stock cache size, as obs-build arms it. A declared
+/// disk smaller than twice this caps the cache at half
+/// the disk, so a small-disk request never arms a cache
+/// that crowds out the root it shares the disk with; the
+/// floor keeps the size a shape sccache accepts on a disk
+/// too small to build on either way.
+const STOCK_CACHE_SIZE_MIB: u64 = 1280;
+const MIN_CACHE_SIZE_MIB: u64 = 16;
+
+/// The literal exports both surfaces carry: the profile
+/// script for login shells and the step environment.
+/// One table, so the two cannot drift. The third column
+/// is the profile quoting. `SCCACHE_DIR` and
+/// `SCCACHE_CACHE_SIZE` follow from the request and are
+/// appended by both renderers.
+const LITERAL_EXPORTS: &[(&str, &str, bool)] = &[
+    ("CARGO_INCREMENTAL", "false", false),
+    ("RUSTC_WRAPPER", "sccache", false),
+    ("CC", "sccache cc", true),
+    ("CXX", "sccache c++", true),
+    ("SCCACHE_SERVER_UDS", "/tmp/sccache.sock", true),
+];
+
+/// Cache size for one request, in sccache's `NM` form.
+fn cache_size(request: &BuildRequest) -> String {
+    let mib = match request.disk_bytes() {
+        Some(disk) => {
+            (disk.get() / (2 * 1024 * 1024)).clamp(MIN_CACHE_SIZE_MIB, STOCK_CACHE_SIZE_MIB)
+        }
+        None => STOCK_CACHE_SIZE_MIB,
+    };
+    format!("{mib}M")
+}
+
+/// Profile script contents for one request. The cache
+/// directory preserves an executor-resolved value (mount
+/// prefix included) and only defaults to the
+/// root-relative path for a bare login shell.
+fn profile_contents(request: &BuildRequest) -> String {
+    let mut contents = String::new();
+    for (name, value, quoted) in LITERAL_EXPORTS {
+        if *quoted {
+            contents.push_str(&format!("export {name}=\"{value}\"\n"));
+        } else {
+            contents.push_str(&format!("export {name}={value}\n"));
+        }
+    }
+    contents.push_str(&format!(
+        "export SCCACHE_DIR=\"${{SCCACHE_DIR:-/{CACHE_DIR}}}\"\n"
+    ));
+    contents.push_str(&format!(
+        "export SCCACHE_CACHE_SIZE=\"{}\"\n",
+        cache_size(request)
+    ));
+    contents
+}
 
 /// Validated sccache request shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,29 +197,27 @@ pub fn declare_dependency(
 
 /// Profile script config file carrying the stock exports for
 /// login shells inside the root.
-pub fn profile_file() -> ConfigFile {
+pub fn profile_file(request: &BuildRequest) -> ConfigFile {
     ConfigFile {
         path: PathBuf::from(PROFILE_PATH),
-        contents: PROFILE.into(),
+        contents: profile_contents(request),
         mode: 0o644,
     }
 }
 
-fn env() -> Result<BTreeMap<String, StepText>, BackendError> {
+fn env(request: &BuildRequest) -> Result<BTreeMap<String, StepText>, BackendError> {
     let cache = PosixPath::new(format!("/{CACHE_DIR}"))
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-    Ok(BTreeMap::from([
-        ("CARGO_INCREMENTAL".into(), StepText::literal("false")),
-        ("RUSTC_WRAPPER".into(), StepText::literal("sccache")),
-        ("CC".into(), StepText::literal("sccache cc")),
-        ("CXX".into(), StepText::literal("sccache c++")),
-        (
-            "SCCACHE_SERVER_UDS".into(),
-            StepText::literal("/tmp/sccache.sock"),
-        ),
-        ("SCCACHE_DIR".into(), StepText::root_path(cache)),
-        ("SCCACHE_CACHE_SIZE".into(), StepText::literal("1280M")),
-    ]))
+    let mut env: BTreeMap<String, StepText> = LITERAL_EXPORTS
+        .iter()
+        .map(|(name, value, _)| ((*name).into(), StepText::literal(*value)))
+        .collect();
+    env.insert("SCCACHE_DIR".into(), StepText::root_path(cache));
+    env.insert(
+        "SCCACHE_CACHE_SIZE".into(),
+        StepText::literal(cache_size(request)),
+    );
+    Ok(env)
 }
 
 fn root_path(relative: &Path) -> Result<StepText, BackendError> {
@@ -222,7 +267,7 @@ const STOP_SERVER: &str = "set -eu; \
        return 1; \
      }; ";
 
-fn setup_step() -> Result<Step, BackendError> {
+fn setup_step(request: &BuildRequest) -> Result<Step, BackendError> {
     // Fixed script; paths arrive as argv, never interpolated.
     // A server left by an earlier build is stopped and
     // verified gone before the cache is touched, so it
@@ -298,7 +343,7 @@ fn setup_step() -> Result<Step, BackendError> {
             ],
         )?,
     )
-    .with_env(env()?))
+    .with_env(env(request)?))
 }
 
 fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, BackendError> {
@@ -334,7 +379,7 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
                 ],
             )?,
         )
-        .with_env(env()?)
+        .with_env(env(request)?)
         .with_always_run(true));
     }
     let other = request.root_layout().other().to_owned();
@@ -436,7 +481,7 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
             ],
         )?,
     )
-    .with_env(env()?)
+    .with_env(env(request)?)
     .with_always_run(true))
 }
 
@@ -614,7 +659,7 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
             "sccache store archive {path:?} is not a plain file"
         )));
     }
-    // Headroom over the declared 1280M cache size: the
+    // Headroom over the stock cache size: the
     // archive the engine itself produces carries a 512-byte
     // header, longname blocks (entry names are capped at
     // 1024 bytes below), and padding per entry on top of
@@ -891,8 +936,8 @@ pub fn apply(plan: BuildPlan, request: &BuildRequest) -> Result<BuildPlan, Backe
         )));
     }
     validate_no_collision(&plan, request, sccache.create_archive)?;
-    let cache_env = env()?;
-    let mut build_steps = vec![setup_step()?];
+    let cache_env = env(request)?;
+    let mut build_steps = vec![setup_step(request)?];
     for step in plan.build_steps() {
         let mut step = step.clone();
         for (key, value) in &cache_env {
@@ -915,7 +960,7 @@ pub fn apply(plan: BuildPlan, request: &BuildRequest) -> Result<BuildPlan, Backe
     build_steps.push(wrapup_step(request, sccache.create_archive)?);
 
     let mut config_files = plan.config_files().to_vec();
-    config_files.push(profile_file());
+    config_files.push(profile_file(request));
     let mut directories = plan.directories().to_vec();
     if !directories.iter().any(|dir| dir == Path::new(CACHE_DIR)) {
         directories.push(PathBuf::from(CACHE_DIR));
@@ -1066,6 +1111,42 @@ mod tests {
             "{}",
             plan.config_files()[0].contents
         );
+    }
+
+    #[test]
+    fn small_disk_caps_cache_size_in_env_and_profile() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_disk_bytes(std::num::NonZeroU64::new(512 * 1024 * 1024).unwrap());
+        let plan = apply(plan(), &request).unwrap();
+        let build = &plan.build_steps()[1];
+        assert_eq!(build.env["SCCACHE_CACHE_SIZE"].resolve(""), "256M");
+        // Setup and wrapup arm the same size: the daemon
+        // they start or stop reads it from their env too.
+        for step in [&plan.build_steps()[0], &plan.build_steps()[2]] {
+            assert_eq!(step.env["SCCACHE_CACHE_SIZE"].resolve(""), "256M");
+        }
+        assert!(
+            plan.config_files()[0]
+                .contents
+                .contains("SCCACHE_CACHE_SIZE=\"256M\""),
+            "{}",
+            plan.config_files()[0].contents
+        );
+        // Every profile export matches the step env value,
+        // the cache directory default aside.
+        for line in plan.config_files()[0].contents.lines() {
+            let (name, value) = line
+                .strip_prefix("export ")
+                .unwrap()
+                .split_once('=')
+                .unwrap();
+            let value = value.trim_matches('"');
+            if name != "SCCACHE_DIR" {
+                assert_eq!(build.env[name].resolve(""), value, "{name}");
+            }
+        }
     }
 
     #[test]
@@ -2853,7 +2934,7 @@ mod tests {
         let plan = BuildPlan::new(plan().declaration().clone(), ExecutionMode::EngineRoot)
             .with_build_steps(vec![
                 Step::build("rpmbuild", BuildCommand::new("rpmbuild", vec![]).unwrap())
-                    .with_env(env().unwrap()),
+                    .with_env(env(&capable_request()).unwrap()),
             ])
             .with_artifact_specs(plan().artifact_specs().to_vec());
         let plan = apply(plan, &capable_request()).unwrap();

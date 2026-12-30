@@ -374,7 +374,7 @@ fail() {
 expected_result() {
     # The corpus baseline shape the stock arm must reproduce,
     # single-sourced in corpus.sh.
-    corpus_expected_result "$1"
+    corpus_expected_result "$BACKEND" "$1"
 }
 
 obs_xml() {
@@ -2157,7 +2157,8 @@ run_arm() {
         return 0
     fi
     for pkg in "${PACKAGES[@]}"; do
-        if [ "$pkg" = buildcrab-unresolvable ]; then
+        if [ "$pkg" = buildcrab-unresolvable ] \
+            && [ "$(expected_result "$pkg")" = unresolvable ]; then
             CAPTURES_BEFORE="$arm_captures_before"
             # wait_unresolvable records requested_at at its
             # rebuild request; clear any prior package's.

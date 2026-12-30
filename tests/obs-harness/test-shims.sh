@@ -7153,10 +7153,14 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status preinstallimage)" = ok ] || exit 1
     [ "$(backend_status docker)" = ok ] || exit 1
     [ "$(backend_status productcompose)" = ok ] || exit 1
-    [ "$(unresolvable_dep productcompose)" = \
-        baseiso-buildcrab-nonexistent-dependency ] || exit 1
     [ "$(unresolvable_dep rpm)" = \
         buildcrab-nonexistent-dependency ] || exit 1
+    # Productcompose product deps dispatch as noinstall:
+    # its unresolvable shape is a dispatched failure.
+    [ "$(corpus_expected_result productcompose \
+        buildcrab-unresolvable)" = failed ] || exit 1
+    [ "$(corpus_expected_result rpm \
+        buildcrab-unresolvable)" = unresolvable ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -7192,7 +7196,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ "${PACKAGES[*]}" = "$pkgs" ] || exit 1
         for pkg in "${PACKAGES[@]}"; do
             real_package "$backend" "$pkg" || exit 1
-            [ "$(corpus_expected_result "$pkg")" = succeeded ] || exit 1
+            [ "$(corpus_expected_result "$backend" "$pkg")" = succeeded ] || exit 1
             FILES=()
             package_files "$backend" "$pkg" || exit 1
             [ "${FILES[0]}" = "$(backend_recipe "$backend" "$pkg")" ] || exit 1
@@ -7518,14 +7522,14 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! validate_fixture_identity deb tumbleweed 'x86_64;evil' 2>/dev/null || exit 1
     [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
     [ "$(backend_recipe rpm buildcrab-flavor:extra)" = "buildcrab-flavor.spec" ] || exit 1
-    [ "$(corpus_expected_result buildcrab-flavor:extra)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-flavor:extra)" = succeeded ] || exit 1
     # Only the declared flavor is a succeeded control:
     # any other flavor, even an empty one, stays unknown.
-    [ "$(corpus_expected_result buildcrab-flavor:evil)" = unknown ] || exit 1
-    [ "$(corpus_expected_result buildcrab-flavor:)" = unknown ] || exit 1
-    [ "$(corpus_expected_result buildcrab-flavor)" = unknown ] || exit 1
-    [ "$(corpus_expected_result buildcrab-genbuildreqs)" = succeeded ] || exit 1
-    [ "$(corpus_expected_result buildcrab-modulemd)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-flavor:evil)" = unknown ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-flavor:)" = unknown ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-flavor)" = unknown ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-genbuildreqs)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-modulemd)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
@@ -7642,8 +7646,8 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         2>/dev/null || exit 1
     [ "${PACKAGES[*]}" = sentinel ] || exit 1
     ! tier_packages rpm bogus || exit 1
-    [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
-    [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-extra)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result rpm buildcrab-unresolvable)" = unresolvable ] || exit 1
 ) || fail_test "corpus backend dimension checks failed"
 # The real-corpus fetch refuses an unknown package and a
 # download that does not match the pinned digest, before

@@ -5,10 +5,11 @@
 # release version and every member manifest inherits it, so a bump
 # moves that one line, the internal dependency floors in the
 # buildcrab and buildcrab-backends manifests, the
-# lock entries and
+# lock entries, the OBS `_service` under packaging/obs/, and
 # the generated man pages and completions. A stale copy
 # of any surface's old version on a release surface (root markdown,
-# docs/, completions/, man/, scripts/) fails the bump, as does a
+# docs/, completions/, man/, packaging/, scripts/) fails the
+# bump, as does a
 # binary hit (fail-closed); an unrelated version string that merely
 # equals this repo's in source, tests or .github/ passes, and a
 # longer version that merely contains the old one passes. A fail
@@ -21,7 +22,8 @@
 # man pages and completions, so the script reaches the stale check
 # without a network fetch or a real build. A floor or lock entry
 # lagging the workspace version synchronizes; one ahead of the
-# target refuses. A manifest carrying a literal version instead of
+# target refuses. The `_service` pin likewise synchronizes when
+# lagging and refuses when ahead of the manifest. A manifest carrying a literal version instead of
 # inheriting, a missing workspace version, and an internal floor in
 # a form the script does not own fail closed before any edit. The
 # surfaces the script edits or prunes must be tracked regular
@@ -109,7 +111,7 @@ make_fixture() {
   local dir="$1"
   mkdir -p "$dir/scripts" "$dir/man" "$dir/completions" "$dir/docs" \
     "$dir/crates/buildcrab" "$dir/crates/buildcrab-core" \
-    "$dir/crates/buildcrab-backends"
+    "$dir/crates/buildcrab-backends" "$dir/packaging/obs"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   cat > "$dir/Cargo.toml" <<'EOF'
 [workspace]
@@ -169,6 +171,19 @@ EOF
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.bash"
   printf '# buildcrab completions\n' > "$dir/completions/_buildcrab"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.fish"
+  cat > "$dir/packaging/obs/_service" <<'EOF'
+<services>
+    <service name="tar_scm" mode="manual">
+        <param name="revision">v9.9.9</param>
+    </service>
+    <service name="cargo_vendor" mode="manual">
+        <param name="srcdir">buildcrab-9.9.9.tar.zst</param>
+    </service>
+    <service name="cargo_audit" mode="manual">
+        <param name="srcdir">buildcrab-9.9.9.tar.zst</param>
+    </service>
+</services>
+EOF
   printf '# buildcrab\n' > "$dir/README.md"
   printf '# design\n' > "$dir/docs/design.md"
   (cd "$dir" && git init -q -b main && git add -A \
@@ -197,6 +212,9 @@ make_real_tree() {
   # prove this script against the real surfaces.
   mkdir -p "$dir/scripts"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
+  # The OBS `_service` under test, tracked or not, for the same reason.
+  mkdir -p "$dir/packaging/obs"
+  cp "${REPO_ROOT}/packaging/obs/_service" "$dir/packaging/obs/_service"
   (cd "$dir" && git init -q -b main && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm real-tree)
 }
@@ -274,6 +292,12 @@ assert_bumped() {
     failures=1
     return
   fi
+  if ! grep -F -q "<param name=\"revision\">v$version</param>" "$dir/packaging/obs/_service" \
+    || [ "$(grep -c -F "<param name=\"srcdir\">buildcrab-$version.tar.zst</param>" "$dir/packaging/obs/_service")" -ne 2 ]; then
+    echo "FAIL: packaging/obs/_service does not name $version" >&2
+    failures=1
+    return
+  fi
   echo "ok: bumped surfaces carry $version"
 }
 
@@ -303,6 +327,31 @@ if [ -e "$dir/man/buildcrab-old.1" ] || [ -e "$dir/completions/buildcrab-old.bas
 else
   echo "ok: stale generated assets pruned"
 fi
+
+# A lagging `_service` pin synchronizes with the bump; one ahead of
+# the manifest refuses before any edit, tree clean.
+dir="${TMP}/service-lagging"
+make_fixture "$dir"
+sed -i.bak 's/9\.9\.9/9.9.8/g' "$dir/packaging/obs/_service"
+rm -f "$dir/packaging/obs/_service.bak"
+plant "$dir" "lagging _service"
+run_case "lagging _service synchronizes" pass "$dir"
+assert_bumped "$dir"
+
+dir="${TMP}/service-ahead"
+make_fixture "$dir"
+sed -i.bak 's/9\.9\.9/9.9.11/g' "$dir/packaging/obs/_service"
+rm -f "$dir/packaging/obs/_service.bak"
+plant "$dir" "ahead _service"
+run_case "_service ahead of manifest refuses" fail "$dir" \
+  "refusing to rewind _service 9.9.11"
+
+dir="${TMP}/service-missing"
+make_fixture "$dir"
+rm "$dir/packaging/obs/_service"
+plant "$dir" "missing _service"
+run_case "missing _service refuses" fail "$dir" \
+  "packaging/obs/_service is missing or not a regular file"
 
 # A stale copy on any release surface fails.
 for surface in README.md docs/design.md scripts/deploy.sh; do

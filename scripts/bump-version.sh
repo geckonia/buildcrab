@@ -11,14 +11,16 @@
 # in crates/buildcrab/Cargo.toml (buildcrab-backends and
 # buildcrab-core) and crates/buildcrab-backends/Cargo.toml
 # (buildcrab-core), the buildcrab, buildcrab-backends and
-# buildcrab-core entries in Cargo.lock, and
-# the generated man pages and shell
+# buildcrab-core entries in Cargo.lock, the OBS package `_service`
+# under packaging/obs/ (it names the release tag in the tar_scm
+# revision and the release tarball in the cargo_vendor/cargo_audit
+# srcdirs), and the generated man pages and shell
 # completions under man/ and completions/ (the man pages stamp the
 # version in their `.TH` header). README.md, AGENTS.md and docs/
 # carry no version copy. The stale check below is scoped to the
 # release surfaces — the places this repo publishes its own version
-# (root markdown, docs/, completions/, man/ and scripts/) — and
-# confirms no old version copy survives there; code, tests and CI
+# (root markdown, docs/, completions/, man/, packaging/ and
+# scripts/) — and confirms no old version copy survives there; code, tests and CI
 # configuration carry unrelated versions that can equal this repo's
 # by coincidence, so they are not grepped for the old version. The
 # script rewrites the manifest surfaces and regenerates the assets,
@@ -71,7 +73,7 @@ fi
 # only regular files directly under man/ and completions/.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  Cargo.lock; do
+  Cargo.lock packaging/obs/_service; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
     exit 1
@@ -84,7 +86,7 @@ for asset_dir in man completions; do
   fi
 done
 for component in crates crates/buildcrab crates/buildcrab-core \
-  crates/buildcrab-backends; do
+  crates/buildcrab-backends packaging packaging/obs; do
   if [ -L "$component" ]; then
     echo "refusing to bump: $component is a symlink" >&2
     exit 1
@@ -93,7 +95,7 @@ done
 # A symlinked release surface evades the stale check (git grep does
 # not follow it) and a symlinked asset directory component writes
 # through; refuse every tracked symlink on the release surfaces.
-symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man scripts \
+symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man packaging scripts \
   | awk '$1 == "120000" { print $4 }')
 if [ -n "$symlinked_surfaces" ]; then
   echo "refusing to bump: symlinked release surfaces:" >&2
@@ -114,7 +116,7 @@ fi
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
   Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  man completions)
+  man completions packaging/obs/_service)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
@@ -150,6 +152,7 @@ cleanup() {
     git checkout -- crates/buildcrab-core/Cargo.toml 2>/dev/null || true
     git checkout -- crates/buildcrab-backends/Cargo.toml 2>/dev/null || true
     git checkout -- Cargo.lock 2>/dev/null || true
+    git checkout -- packaging/obs/_service 2>/dev/null || true
     if [ "$assets_touched" -eq 1 ]; then
       # The regenerated assets are restored the same way. The tree
       # was clean at entry (see the precondition above), so any
@@ -289,6 +292,24 @@ if ! version_gt "$new" "$old"; then
   echo "refusing to move $old to $new: the version only moves forward" >&2
   exit 1
 fi
+# The OBS `_service` names the release tag and the release tarball,
+# so it is a version surface too — rewritten, never edited by hand:
+# the tar_scm revision and both srcdirs move to the new version.
+# Its current version is read from the file itself, not from the
+# manifest: the file is the source of truth for its own content.
+# The pin tracks the manifest's release line — a _service ahead of
+# the manifest is refused, never silently rewound; a lagging one
+# synchronizes like the floors below.
+service_old=$(sed -n 's/.*<param name="revision">v\([0-9][0-9.]*\)<\/param>.*/\1/p' packaging/obs/_service)
+if [ "$(printf '%s' "$service_old" | grep -c . || true)" -ne 1 ] || ! [[ "$service_old" =~ $semver ]]; then
+  echo "no single X.Y.Z tar_scm revision found in packaging/obs/_service (got '$service_old')" >&2
+  exit 1
+fi
+if version_gt "$service_old" "$old"; then
+  echo "refusing to rewind _service $service_old to $new: the _service only moves forward with the manifest (manifest is $old)" >&2
+  exit 1
+fi
+
 # The floor and the lock entries move with the workspace version,
 # but they can lag it when a workspace bump lands beside a floor or
 # lockfile that has not moved yet. Synchronize each surface from its
@@ -329,6 +350,12 @@ subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:sp
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$backends_floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$core_floor_old_re\"/\1\"$new\"/" crates/buildcrab-backends/Cargo.toml
+service_old_re=${service_old//./\\.}
+subst "s|<param name=\"revision\">v$service_old_re</param>|<param name=\"revision\">v$new</param>|" packaging/obs/_service
+# Anchored to the full srcdir param: a global tarball-name
+# substitution could rewrite a non-srcdir occurrence (a header
+# comment naming the tarball, say).
+subst "s|<param name=\"srcdir\">buildcrab-$service_old_re\\.tar\\.zst</param>|<param name=\"srcdir\">buildcrab-$new.tar.zst</param>|g" packaging/obs/_service
 
 # Updating only the workspace crates by name moves only their lock
 # entries; dependencies stay put. Anything more (a newer cargo
@@ -357,15 +384,19 @@ buildcrab_toml_diff=$(diff_lines crates/buildcrab/Cargo.toml)
 core_toml_diff=$(diff_lines crates/buildcrab-core/Cargo.toml)
 backends_toml_diff=$(diff_lines crates/buildcrab-backends/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
+service_diff=$(diff_lines packaging/obs/_service)
+expected_service=0
+[ "$service_old" != "$new" ] && expected_service=3
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
 if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$buildcrab_toml_diff" != "$(printf '%s\t%s' "$expected_buildcrab_floors" "$expected_buildcrab_floors")" ] \
   || [ "$core_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$backends_toml_diff" != "$(printf '%s\t%s' "$expected_core_floor" "$expected_core_floor")" ] \
-  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml Cargo.lock >&2
+  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ] \
+  || [ "$service_diff" != "$(printf '%s\t%s' "$expected_service" "$expected_service")" ]; then
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff Cargo.lock=$lock_diff packaging/obs/_service=$service_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml Cargo.lock packaging/obs/_service >&2
   exit 1
 fi
 
@@ -428,6 +459,35 @@ if ! grep -F -q "\"buildcrab $new\"" man/buildcrab.1; then
   exit 1
 fi
 
+# The `_service` must name the new tag and the new tarball in both
+# srcdirs. Per-service anchored counts: each service block carries
+# exactly one srcdir naming the new tarball — a file-wide count
+# passes with two vendor srcdirs and zero audit entries. The file
+# is split at service boundaries first so a minified layout still
+# splits one service per line, and occurrences are counted with
+# index, not grep -c, so two srcdirs on one line count as two.
+service_revision=$(sed -n 's/.*<param name="revision">\(v[^<]*\)<\/param>.*/\1/p' packaging/obs/_service)
+service_srcdir_count() { # service-name
+  sed -e 's|<service |\n<service |g' -e 's|</service>|</service>\n|g' packaging/obs/_service \
+    | awk -v name="$1" -v needle="<param name=\"srcdir\">buildcrab-$new.tar.zst</param>" '
+      function count_occurrences(str, n,   c, i) {
+        c = 0
+        while ((i = index(str, n)) > 0) { c++; str = substr(str, i + length(n)) }
+        return c
+      }
+      index($0, "<service name=\"" name "\"") > 0 { in_service = 1 }
+      in_service { total += count_occurrences($0, needle) }
+      in_service && index($0, "</service>") > 0 { in_service = 0 }
+      END { print total + 0 }
+    '
+}
+vendor_srcdirs=$(service_srcdir_count cargo_vendor)
+audit_srcdirs=$(service_srcdir_count cargo_audit)
+if [ "$service_revision" != "v$new" ] || [ "$vendor_srcdirs" != "1" ] || [ "$audit_srcdirs" != "1" ]; then
+  echo "version mismatch in packaging/obs/_service: revision=$service_revision cargo_vendor srcdirs=$vendor_srcdirs cargo_audit srcdirs=$audit_srcdirs (expected v$new and 1 each)" >&2
+  exit 1
+fi
+
 # Surfaces can start diverged from the workspace version, so there
 # is no single old version: run the stale check for each distinct
 # surface old, skipping a surface already at the target (its version
@@ -435,7 +495,7 @@ fi
 # bump).
 #
 # The grep is scoped to the release surfaces (root markdown, docs/,
-# completions/, man/, scripts/): the places this repo publishes its
+# completions/, man/, packaging/, scripts/): the places this repo publishes its
 # own version. It is deliberately not repo-wide. Source, tests and
 # .github/ carry unrelated version strings — a dependency pin, a
 # fixture, an action version — that can equal this repo's version by
@@ -461,7 +521,7 @@ check_stale_version() {
   # After it, a dot counts as a boundary only when no digit follows
   # the dot: a sentence-ending `vX.Y.Z.` is a stale copy, while
   # `X.Y.Z.1` is a longer version that merely contains the old one.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man scripts >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man packaging scripts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -489,7 +549,7 @@ check_stale_version() {
   # content only, so the tracked filenames get the same whole-token
   # check. A filename the prune above already removed from the
   # worktree is gone, not stale, and is skipped.
-  git ls-files -z -- ':(glob)*.md' docs completions man scripts >"$stale_tmp"
+  git ls-files -z -- ':(glob)*.md' docs completions man packaging scripts >"$stale_tmp"
   local filename filename_re stale_name=0
   filename_re="(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)"
   while IFS= read -r -d '' filename; do
@@ -529,7 +589,7 @@ check_stale_version() {
 }
 seen_olds=" "
 for check_old in "$old" "$floor_old" "$backends_floor_old" "$core_floor_old" "$locked_old" \
-  "$core_locked_old" "$backends_locked_old"; do
+  "$core_locked_old" "$backends_locked_old" "$service_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

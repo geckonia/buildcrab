@@ -5038,7 +5038,7 @@ while [ $# -ge 3 ]; do
     # absent before judging/extraction, and a name planted
     # meanwhile refuses instead of being overwritten or
     # written through.
-    ln "$tmp/output" "../$output" \
+    ln -T "$tmp/output" "../$output" \
       || { rm -rf "$tmp"; fail "$output already exists beside the source root"; }
     rm -rf "$tmp"
   else
@@ -5473,10 +5473,10 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     [ -f \"$ctmp\" ] && [ ! -L \"$ctmp\" ] \
     || { rm -f \"$tmp\" \"$ctmp\"; fail 'Build-Date pin temp file exists'; }; \
     chmod 0644 \"$ctmp\" || { rm -f \"$tmp\" \"$ctmp\"; fail 'cannot pin .changes mode'; }; \
-    rm -f \"$buildinfo\" && ln \"$tmp\" \"$buildinfo\" \
+    rm -f \"$buildinfo\" && ln -T \"$tmp\" \"$buildinfo\" \
     || fail 'cannot replace .buildinfo with the pinned copy'; \
     rm -f \"$tmp\"; \
-    rm -f \"$changes\" && ln \"$ctmp\" \"$changes\" \
+    rm -f \"$changes\" && ln -T \"$ctmp\" \"$changes\" \
     || fail 'cannot replace .changes with the recomputed copy'; \
     rm -f \"$ctmp\"; };";
 
@@ -5593,7 +5593,7 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
         && test ! -L debian/changelog.buildcrab-tmp \
         || fail \"stamp temp file is a symlink\"; \
         rm -f debian/changelog \
-        && ln debian/changelog.buildcrab-tmp debian/changelog \
+        && ln -T debian/changelog.buildcrab-tmp debian/changelog \
         || fail \"cannot replace debian/changelog with the stamped copy\"; \
         rm -f debian/changelog.buildcrab-tmp; \
         test \"$(dpkg-parsechangelog -S Version)\" = \"$3\" \
@@ -5724,7 +5724,7 @@ const BASELIBS_SCRIPT: &str = "
         chmod 755 \"$tmp/root/DEBIAN/postinst\" ;; esac; \
         dpkg-deb --build \"$tmp/root\" \"$tmp/output.deb\" >/dev/null \
         || { rm -rf \"$tmp\"; fail \"cannot build $output\"; }; \
-        ln \"$tmp/output.deb\" \"$output\" \
+        ln -T \"$tmp/output.deb\" \"$output\" \
         || { rm -rf \"$tmp\"; fail \"$output already exists\"; }; \
         rm -rf \"$tmp\"; \
         test -f \"$output\" && test ! -L \"$output\" \

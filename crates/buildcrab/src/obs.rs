@@ -2831,8 +2831,11 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
     "gcc_version",
 ];
 
-/// Kiwi scheduler solver macros judged exactly in
-/// `buildconfig_settings`: `%qemu_tools` feeds the
+/// Scheduler solver macros judged exactly in
+/// `buildconfig_settings` for the backends whose
+/// project config layers over the Tumbleweed auxiliary
+/// config (kiwi, docker, productcompose):
+/// `%qemu_tools` feeds the
 /// kiwi-image:iso Substitute and is arch-matched
 /// (`qemu-tools` on the arches whose config defines it
 /// so, `%nil` elsewhere); `%image_package_conflicts`
@@ -2844,10 +2847,10 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
 /// Tumbleweed config's toolchain preference macros
 /// (lua/php/ffmpeg/ruby/python/rust prefs and friends)
 /// are judged by name and plain token shape. All are solver data
-/// already reflected in the rpmlist, with no kiwi-ng
-/// consumer: the judged shape neither travels nor
+/// already reflected in the rpmlist, with no
+/// consumer in those backends: the judged shape neither travels nor
 /// refuses, any other value refuses naming the macro.
-fn judged_kiwi_solver_macro(line: &str, name: &str, arch: &str) -> bool {
+fn judged_solver_macro(line: &str, name: &str, arch: &str) -> bool {
     // The macro parser renders a nil definition as
     // %{nil}; the source spelling is %nil. Both are the
     // same judged empty value.
@@ -3159,9 +3162,10 @@ fn buildconfig_settings(
             // apply them to. The scheduler toolchain version
             // (gcc_version) is the same shape: only a spec
             // macro environment consumes it, and the stock
-            // non-spec backends ignore it. The kiwi solver
-            // macros are judged exactly beside them
-            // (judged_kiwi_solver_macro). Any other macro
+            // non-spec backends ignore it. The scheduler
+            // solver macros are judged exactly beside
+            // them for the auxiliary-config backends
+            // (judged_solver_macro). Any other macro
             // definition refuses naming it, never dropped
             // unverified.
             let mut in_body = false;
@@ -3225,8 +3229,10 @@ fn buildconfig_settings(
                         if SCHEDULER_IDENTITY_MACROS.contains(&name)
                             && !(build_type == BuildType::Kiwi && eager_reference) => {}
                     Some(name)
-                        if build_type == BuildType::Kiwi
-                            && judged_kiwi_solver_macro(trimmed, name, arch) => {}
+                        if matches!(
+                            build_type,
+                            BuildType::Kiwi | BuildType::Docker | BuildType::ProductCompose
+                        ) && judged_solver_macro(trimmed, name, arch) => {}
                     Some(name) => {
                         return Err(format!(
                             "buildconfig macro {name} is not modelled for the {} backend; refusing",
@@ -3241,18 +3247,29 @@ fn buildconfig_settings(
                     }
                 }
             }
-            if build_type == BuildType::Kiwi {
+            if matches!(
+                build_type,
+                BuildType::Kiwi | BuildType::Docker | BuildType::ProductCompose
+            ) {
+                // Release/optflags are auxiliary-config
+                // solver data with no consumer in these
+                // backends, like the judged macros above;
+                // only BuildFlags travel, for the shared
+                // validator and the docker/kiwi policies.
                 settings.retain(|(key, _)| *key == "buildflags");
             }
             return Ok(settings);
         }
         settings.push(("macros", values));
     }
-    if build_type == BuildType::Kiwi {
+    if matches!(
+        build_type,
+        BuildType::Kiwi | BuildType::Docker | BuildType::ProductCompose
+    ) {
         // Optflags are scheduler solver data with no
-        // kiwi-ng consumer, like the judged macros
-        // above; only BuildFlags travel, for the
-        // shared validator.
+        // consumer in these backends, like the judged
+        // macros above; only BuildFlags travel, for
+        // the shared validator.
         settings.retain(|(key, _)| *key == "buildflags");
     }
     Ok(settings)
@@ -15910,17 +15927,33 @@ mod tests {
         )
         .unwrap();
         buildconfig_settings(&config, "x86_64", BuildType::Kiwi).unwrap();
-        // Sibling non-spec backends keep refusing both
-        // macros: the allowance is the kiwi solver shape,
+        // Docker and productcompose layer over the same
+        // auxiliary config, so the judged shape neither
+        // travels nor refuses there either, and only
+        // BuildFlags travel as settings. Sibling
+        // non-spec backends keep refusing both macros:
+        // the allowance is the auxiliary solver shape,
         // not a general non-spec pass. Spec still travels
         // them as ordinary macros.
-        let config = parse_buildconfig_for_arch(&judged("qemu-tools"), "x86_64").unwrap();
+        let layered = format!(
+            "Release: <CI_CNT>.<B_CNT>
+Optflags: x86_64 -O2
+BuildFlags: sbom:spdx
+{}",
+            judged("qemu-tools")
+        );
+        let config = parse_buildconfig_for_arch(&layered, "x86_64").unwrap();
+        for build_type in [BuildType::Docker, BuildType::ProductCompose] {
+            let settings = buildconfig_settings(&config, "x86_64", build_type).unwrap();
+            assert!(
+                settings.len() == 1 && settings[0].0 == "buildflags",
+                "{build_type:?}: solver macros must not travel: {settings:?}"
+            );
+        }
         for build_type in [
             BuildType::Dsc,
             BuildType::Arch,
             BuildType::Apk,
-            BuildType::Docker,
-            BuildType::ProductCompose,
             BuildType::Other("other"),
         ] {
             assert!(

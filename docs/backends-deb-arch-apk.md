@@ -356,8 +356,12 @@ unstamped), which refuses without a scheduler
 release. An in-root transform step generates the stock source package — orig tarball
 (converted to gzip), a `1.0` diff or quilt debian tarball,
 and the rewritten `.dsc` with checksums — judging archive
-contents there: traversal entries, links or special files
-in a debian archive or in the upstream `debian/` tree, a
+contents there by member type and name together before
+any extraction: traversal or absolute entries, a member
+through a symlink member, a hard link naming anything
+but an earlier regular file member, a setuid/setgid
+member, links or special files in a debian archive or
+in the upstream `debian/` tree, a
 file present in both an archive and as a sibling, a
 generated series colliding with a sibling or extra file,
 a provided `debian/source/format` naming a format other
@@ -603,10 +607,14 @@ the root layout, materialized inputs, a declared URL input,
 sccache, and a root preparation other than init. Provider
 requests build through the wrapper plans.
 
-- deb: `sbuild --chroot-mode=unshare` with `--dist` mapped
-  from the request distro (a codename/suite id, `debian`
-  11-14, or `ubuntu` 22.04/24.04/25.04; anything else
-  refuses naming the dist), `--arch`, `--arch-any`,
+- deb: `sbuild --chroot-mode=unshare` with `--dist` from
+  the request distro (a codename/suite-shaped id or
+  `debian`/`ubuntu` release passes through to sbuild,
+  which fails closed on a dist it does not carry; a
+  numeric release maps only where its codename is known
+  — `debian` 11-14, `ubuntu` 22.04/24.04/25.04 — and an
+  unknown numeric shape refuses naming the dist),
+  `--arch`, `--arch-any`,
   `--arch-all`, `--no-source`, and `--build-dir` at the
   layout other directory. The `debian/control` form passes
   the source directory with `--no-clean-source` (sbuild runs

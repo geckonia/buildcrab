@@ -4592,6 +4592,24 @@ stray prose
         RpmBackend::new()
             .declaration(&arch_request("i686"), &summary)
             .unwrap();
+        // A definition on a %dnl continuation line
+        // executes in rpm (mid-text and indented alike),
+        // so the shared logical lines both consumers
+        // judge preserve it: the profile scan refuses
+        // the non-profile value here, and the shadow
+        // list records it through the same recognition
+        // (the main scan refuses the shape outright).
+        // Only the %dnl line's own tail above is inert.
+        for source in [
+            "foo %dnl comment \\\n%global want_reproducible_builds 0\nName: demo\n",
+            "  %dnl comment \\\n%global want_reproducible_builds 0\nName: demo\n",
+            "%description\nfoo %dnl comment \\\n%global want_reproducible_builds 0\n",
+        ] {
+            assert!(
+                validate_spec_reproducible_profile(source, 1_765_972_800).is_err(),
+                "{source:?}"
+            );
+        }
         // Deterministic %ifarch %package: exists on the
         // matching arch, absent on the other, and expected
         // artifacts follow.

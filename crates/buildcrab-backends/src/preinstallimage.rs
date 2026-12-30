@@ -1110,7 +1110,9 @@ impl RecipeBackend for PreinstallImageBackend {
                  && test -f \"$1\" && test ! -L \"$1\" && chmod 0644 \"$1\" \
                  && touch -d @{epoch} \"$1\""
             ),
-            None => "rm -f \"$1\" && (set -C; printf %s \"$2\" > \"$1\")".to_owned(),
+            None => "rm -f \"$1\" && (set -C; printf %s \"$2\" > \"$1\") \
+                     && test -f \"$1\" && test ! -L \"$1\""
+                .to_owned(),
         };
         let info_step = Step::build(
             "preinstallimage-info",
@@ -2156,6 +2158,11 @@ mod tests {
         let info = script(&plan, "preinstallimage-info");
         assert!(info.contains("rm -f"), "{info}");
         assert!(info.contains("set -C"), "{info}");
+        // The regular non-symlink postcondition holds
+        // epoch-less too, independently of timestamp
+        // handling.
+        assert!(info.contains("test -f"), "{info}");
+        assert!(info.contains("test ! -L"), "{info}");
         assert!(!info.contains("chmod"), "{info}");
         assert!(!info.contains("touch"), "{info}");
 

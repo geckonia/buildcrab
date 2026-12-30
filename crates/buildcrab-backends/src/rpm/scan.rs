@@ -387,54 +387,35 @@ enum ContinuationKind {
     /// continuation line joins while it ends in a
     /// backslash.
     Chain,
-    /// A consuming `%dnl`: exactly one continuation line
-    /// is discarded with it, whatever that line ends in.
-    ConsumeOne,
 }
 
 /// Whether `line` joins its backslash continuation for
 /// directive recognition, and how: a definition keyword
 /// at a delimiter, complete or split before its name
-/// (`%global \` with the name on the next line), chains;
-/// a consuming `%dnl` -- reached after literal text, in
-/// a comment, or indented -- discards exactly one
-/// continuation line. A standalone `%dnl` does not
-/// continue, and a definition in its discarded tail
-/// joins nothing, so the next line judges on its own.
-/// One byte scan judges complete and incomplete forms
-/// alike; no owned directive is built for the test. A
-/// glued name (`%globalize`) carries no definition.
+/// (`%global \` with the name on the next line), chains.
+/// A top-level `%dnl` discards only its own line's tail:
+/// a definition on the continuation line still executes
+/// in rpm (mid-text, indented, and comment forms alike),
+/// so the `%dnl` line joins nothing and the next line
+/// judges on its own, while a definition in the same
+/// line's discarded tail stays discarded. One byte scan
+/// judges complete and incomplete forms alike; no owned
+/// directive is built for the test. A glued name
+/// (`%globalize`) carries no definition.
 fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
-    let indented = line.starts_with(|c: char| c.is_ascii_whitespace());
     let mut index = 0;
     let mut nesting = CaptureNesting::default();
     let mut saw_definition = false;
-    let mut saw_construct = false;
-    let mut literal = false;
-    // Bytes before this offset are a construct name (or
-    // an undefine argument), never literal text before a
-    // %dnl: the construct may expand to nothing.
-    let mut name_until = 0;
     while index < line.len() {
         let byte = line.as_bytes()[index];
         if byte != b'%' {
             nesting.observe(byte);
-            if nesting.is_top_level()
-                && index >= name_until
-                && !byte.is_ascii_whitespace()
-                && !matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']')
-            {
-                literal = true;
-            }
             index += 1;
             continue;
         }
         // `%%` is an escaped percent, literal text where
         // it stands; the second percent starts nothing.
         if line.as_bytes().get(index + 1) == Some(&b'%') {
-            if nesting.is_top_level() {
-                literal = true;
-            }
             index += 2;
             continue;
         }
@@ -442,10 +423,8 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
             // A plain definition body captures the tail
             // and chains: it returns Chain below before
             // any %dnl in its body is reached.
-            let consuming = literal || (indented && !saw_construct);
-            return consuming.then_some(ContinuationKind::ConsumeOne);
+            return None;
         }
-        saw_construct = true;
         if nesting.open_capture(line.as_bytes().get(index + 1)) {
             index += 2;
             continue;
@@ -455,11 +434,6 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
             Some(inner) => (true, inner),
             None => (false, rest),
         };
-        let named = inner.trim_start_matches(['?', '!']);
-        let name_len = named
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(named.len());
-        name_until = index + 1 + (inner.len() - named.len()) + name_len;
         for keyword in ["define", "global", "undefine"] {
             let Some(after) = inner.strip_prefix(keyword) else {
                 continue;
@@ -474,15 +448,6 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
             if !braced && keyword != "undefine" && nesting.is_top_level() {
                 return Some(ContinuationKind::Chain);
             }
-            if !braced && keyword == "undefine" {
-                let tail = skip_define_options(after).rest;
-                let argument = tail.trim_ascii_start();
-                let argument_len = argument
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(argument.len());
-                name_until =
-                    index + 1 + keyword.len() + (after.len() - argument.len()) + argument_len;
-            }
             saw_definition = true;
         }
         index += 1;
@@ -494,8 +459,10 @@ fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
 /// backslash continuations join as
 /// `definition_continuation_kind` judges, so a directive
 /// split before or inside its name judges as the one
-/// directive rpm reads, and a consuming `%dnl` discards
-/// exactly its one continuation line. Only an odd number
+/// directive rpm reads, and a `%dnl` line joins nothing:
+/// its discarded tail is its own line only, and a
+/// definition on the continuation line judges on its
+/// own. Only an odd number
 /// of backslashes at exact end of line continues; a
 /// standalone comment or other non-definition line does
 /// not continue whatever it ends with, so joining never
@@ -524,10 +491,6 @@ pub(crate) fn definition_logical_lines(source: &str) -> Vec<String> {
                 } else {
                     logical_lines.push(logical);
                 }
-            }
-            Some((mut logical, ContinuationKind::ConsumeOne)) => {
-                logical.push_str(line);
-                logical_lines.push(logical);
             }
             None => match (definition_continuation_kind(line), head) {
                 (Some(kind), Some(head)) => pending = Some((head.to_owned(), kind)),
@@ -575,9 +538,9 @@ fn definition_may_continue(line: &str) -> bool {
         // capture is stored text and discards nothing, so
         // a multiline definition after the capture still
         // consumes its continuation. A plain definition
-        // before the %dnl returned above, and a consuming
-        // %dnl takes exactly one line in the caller, never
-        // a chain.
+        // before the %dnl returned above; the caller
+        // guards the continuation line as text, never as
+        // a definition chain.
         if nesting.is_top_level() && is_plain_dnl(&line[index..]) {
             return false;
         }
@@ -13964,10 +13927,12 @@ mod tests {
             names("%{?x:%dnl} %global b two"),
             vec![("global", "b".to_owned(), "two".to_owned())]
         );
-        // A standalone %dnl does not continue: the next
-        // line's definition judges on its own. A mid-text
-        // or indented %dnl consumes exactly one
-        // continuation line, and the line after it judges.
+        // A %dnl discards only its own line's tail: the
+        // continuation line's definition still executes
+        // in rpm, standalone, mid-text, indented, and in
+        // a comment alike, and judges on its own line.
+        // The same line's discarded tail stays discarded
+        // (asserted above).
         let logical_names = |source: &str| {
             definition_logical_lines(source)
                 .iter()
@@ -13981,7 +13946,26 @@ mod tests {
         );
         assert_eq!(
             logical_names("foo %dnl comment \\\n%global b two\n%global c three\n"),
-            vec!["c".to_owned()]
+            vec!["b".to_owned(), "c".to_owned()]
+        );
+        assert_eq!(
+            logical_names("%description\nfoo %dnl comment \\\n%global probe_value defined\n"),
+            vec!["probe_value".to_owned()]
+        );
+        assert_eq!(
+            logical_names("# foo %dnl comment \\\n%global b two\n"),
+            vec!["b".to_owned()]
+        );
+        // An undefine on the continuation line executes
+        // too, and a definition after a %dnl on that line
+        // itself stays in its discarded tail.
+        assert_eq!(
+            logical_names("foo %dnl comment \\\n%undefine b\n"),
+            vec!["b".to_owned()]
+        );
+        assert_eq!(
+            logical_names("foo %dnl comment \\\nbar %dnl %global b two\n"),
+            Vec::<String>::new()
         );
         assert_eq!(
             logical_names("foo %dnl comment \\\nbar \\\n%global c three\n"),
@@ -13989,7 +13973,7 @@ mod tests {
         );
         assert_eq!(
             logical_names("  %dnl comment \\\n%global b two\n"),
-            Vec::<String>::new()
+            vec!["b".to_owned()]
         );
         assert_eq!(
             logical_names("%{global a one} %dnl comment \\\n%global b two\n"),
@@ -14223,7 +14207,7 @@ mod tests {
             );
             assert_eq!(
                 definition_continuation_kind(&format!("foo {capture} %dnl comment")),
-                Some(ContinuationKind::ConsumeOne),
+                None,
                 "{capture:?}"
             );
         }

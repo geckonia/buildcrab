@@ -2478,18 +2478,17 @@ fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
         return false;
     }
     if !exotic {
-        if prefix.contains(char::is_whitespace) {
-            return false;
-        }
-        // Literal text outside brace spans is tag-name
-        // text only: a URL, an assignment, or a script
-        // word before the colon cannot restart as a tag.
+        // Literal text outside macro spans is tag-name
+        // text only: whitespace, a URL, an assignment, or
+        // a script word before the colon cannot restart
+        // as a tag. Inside a span of either kind the text
+        // is the splice itself -- shell or lua words and
+        // their whitespace included -- so a spliced
+        // `%(echo BuildArch)` or `%{lua: print(...)}` tag
+        // still may restart the parse.
         let spans = macro_spans(prefix);
         for (index, byte) in prefix.bytes().enumerate() {
-            if spans
-                .iter()
-                .any(|span| span.kind == MacroKind::Brace && span.span.contains(&index))
-            {
+            if spans.iter().any(|span| span.span.contains(&index)) {
                 continue;
             }
             if !(byte.is_ascii_alphanumeric()
@@ -13525,6 +13524,20 @@ mod tests {
             ),
             vec![PackagePresence::Conditional]
         );
+        // Shell and lua splices carry whitespace inside
+        // the macro span: the tag name they splice is
+        // still a possible BuildArch restart.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\n%(echo BuildArch): noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\nBuild%(echo Arch): noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%{lua: print(\"BuildArch\")}: noarch\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
         // A definition carrying a URL is no restart tag:
         // the percent before the URL colon does not leave
         // the earlier conditional uncertain.

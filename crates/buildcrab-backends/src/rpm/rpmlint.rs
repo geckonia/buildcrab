@@ -16,10 +16,12 @@
 //! symlinked / non-regular pre-existing log refuses,
 //! both before anything is written; a pin failure fails
 //! the step instead of publishing ambient metadata.
-//! Publication is bound to the validated log directory:
-//! a parent swapped while rpmlint runs refuses before
-//! the log is removed or published, never redirecting
-//! the report into the new directory.
+//! Publication and the report replay are bound to the
+//! validated log directory and the temp file created in
+//! it: a parent swapped while rpmlint runs refuses
+//! before the report is read back, the log is removed,
+//! or anything is published, never redirecting the
+//! report into the new directory.
 
 /// In-root rpmlint script. Arguments: log path, log
 /// directory, then the packages to lint.
@@ -53,14 +55,14 @@ while case "$dir" in */) true;; *) false;; esac; do dir=${dir%/}; done
 [ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
 mkdir -p "$dir" || exit 1
 [ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
-# The validated directory identity publication binds
-# to: device and inode, by GNU or BSD stat spelling.
-dir_id() {
+# The validated path identity publication binds to:
+# device and inode, by GNU or BSD stat spelling.
+inode_id() {
   id=$(stat -c '%d:%i' "$1" 2>/dev/null) || id=$(stat -f '%d:%i' "$1" 2>/dev/null) || return 1
   case "$id" in *[!0-9:]*|:*|*:|*:*:*) return 1;; esac
   printf '%s' "$id"
 }
-validated_dir=$(dir_id "$dir") || { echo "rpmlint: cannot identify log directory: $dir" >&2; exit 1; }
+validated_dir=$(inode_id "$dir") || { echo "rpmlint: cannot identify log directory: $dir" >&2; exit 1; }
 case "$log" in
   "$dir"/*) leaf=${log#"$dir"/} ;;
   /*) if [ "$dir" = / ]; then leaf=${log#/}; else leaf=; fi ;;
@@ -76,6 +78,7 @@ esac
 # never be written through or lose the report to an
 # unlinked inode.
 tmp=$(mktemp "$dir/.rpmlint.log.XXXXXX") || exit 1
+tmp_id=$(inode_id "$tmp") || exit 1
 parent_changed=
 trap 'if [ -z "$parent_changed" ]; then rm -f "$tmp"; fi' EXIT
 # A legacyversion baselibs artifact reaches the step as
@@ -109,27 +112,38 @@ fi
 # the lint verdict: a pin failure fails the step, it
 # never replaces a lint failure with success or the
 # reverse.
-cat "$tmp"
-[ -n "$linted" ] && echo
 pin=0
-# Refuse a changed parent before removing or publishing
-# the log: the directory path must still name the
-# validated inode, and publication then runs inside
-# that directory by leaf name, so a swap after the
-# check cannot redirect the log either.
-if [ -L "$dir" ] || [ "$(dir_id "$dir")" != "$validated_dir" ]; then
+# Refuse a changed parent before replaying the report
+# or removing or publishing the log: the directory path
+# must still name the validated inode, and replay and
+# publication then run inside that directory by leaf
+# name, so a swap after the check cannot redirect the
+# report or the log either. A failed cd leaves the
+# path unbound, so the trap must not remove by it.
+if [ -L "$dir" ] || [ "$(inode_id "$dir")" != "$validated_dir" ]; then
   parent_changed=1
   echo "rpmlint: log directory changed while rpmlint ran: $dir" >&2
   pin=1
 elif ! cd "$dir"; then
+  parent_changed=1
   pin=1
-elif [ "$(dir_id .)" != "$validated_dir" ]; then
+elif [ "$(inode_id .)" != "$validated_dir" ]; then
   parent_changed=1
   echo "rpmlint: log directory changed while rpmlint ran: $dir" >&2
   pin=1
 else
   tmp="./${tmp##*/}"
   log="./$leaf"
+fi
+# The temp leaf inside the validated directory must
+# still be the file mktemp created, never a planted
+# replacement read back or published in its place.
+if [ $pin -eq 0 ] && { [ -L "$tmp" ] || [ ! -f "$tmp" ] || [ "$(inode_id "$tmp")" != "$tmp_id" ]; }; then
+  pin=1
+fi
+if [ $pin -eq 0 ]; then
+  cat "$tmp" || pin=1
+  [ -n "$linted" ] && echo
 fi
 if [ $pin -eq 0 ]; then
   rm -f "$log" || pin=1
@@ -201,7 +215,7 @@ mod tests {
                 std::fs::write(
                     &stub,
                     format!(
-                        "#!/bin/sh\nif [ -e {0}/plant-parent ]; then mv {0}/OTHER {0}/OTHER-moved; mkdir {0}/OTHER; printf 'planted\\n' > {0}/OTHER/rpmlint.log; fi\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target.log; rm -f {0}/OTHER/rpmlint.log; ln -s {0}/target.log {0}/OTHER/rpmlint.log; fi\necho \"stub rpmlint output: $@\"\nexit {ret}\n",
+                        "#!/bin/sh\nif [ -e {0}/plant-parent ]; then mv {0}/OTHER {0}/OTHER-moved; mkdir {0}/OTHER; printf 'planted\\n' > {0}/OTHER/rpmlint.log; printf 'planted-report\\n' > {0}/target.log; for f in {0}/OTHER-moved/.rpmlint.log.*; do ln -s {0}/target.log \"{0}/OTHER/${{f##*/}}\"; done; fi\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target.log; rm -f {0}/OTHER/rpmlint.log; ln -s {0}/target.log {0}/OTHER/rpmlint.log; fi\necho \"stub rpmlint output: $@\"\nexit {ret}\n",
                         dir.display()
                     ),
                 )
@@ -502,6 +516,10 @@ mod tests {
         assert!(run.stderr.contains("changed"), "{}", run.stderr);
         assert_eq!(run.log.as_deref(), Some("planted\n"));
         assert!(!run.log_is_symlink);
+        // The report replay binds to the validated
+        // directory too: a temp leaf planted in the new
+        // directory is never read back by path.
+        assert!(!run.stdout.contains("planted-report"), "{}", run.stdout);
         let run = run_script("directory-log", Some(0), &[], "", "", |log| {
             std::fs::create_dir_all(log).unwrap();
         });

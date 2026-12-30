@@ -2048,6 +2048,27 @@ PYEOF
     fi
 }
 
+repro_cpu_proposal() {
+    # The first two allowed CPUs as a comma list, one CPU
+    # as a lone id, or nothing when the count is unknown.
+    # A host without an affinity API (macOS) proposes from
+    # its reported CPU count: 0,1 at two or more, the lone
+    # 0 at exactly one, so a single-CPU host is reported
+    # as such instead of unreadable.
+    budget_run_bounded 30 python3 -c '
+import os
+affinity = getattr(os, "sched_getaffinity", None)
+if affinity is not None:
+    print(",".join(str(cpu) for cpu in sorted(affinity(0))[:2]))
+else:
+    count = os.cpu_count() or 0
+    if count >= 2:
+        print("0,1")
+    elif count == 1:
+        print("0")
+'
+}
+
 run_arm() {
     # $1 = arm name, $2 = engine target inside the worker,
     # $3 = repro perturbation (baseline|perturbed, repro
@@ -2063,19 +2084,13 @@ run_arm() {
     # CPUs 0 and 1 exist. A host without an affinity API
     # (macOS, where the worker is a Linux container in a
     # VM) proposes CPUs 0 and 1 when it reports at least
-    # two CPUs; worker-entry still verifies the effective
-    # mask inside the worker and refuses a pin that does
-    # not land, so the proposal is never taken on trust.
+    # two CPUs, and the lone CPU 0 at exactly one;
+    # worker-entry still verifies the effective mask
+    # inside the worker and refuses a pin that does not
+    # land, so the proposal is never taken on trust.
     local repro_cpus=""
     if [ -n "${3:-}" ]; then
-        repro_cpus="$(budget_run_bounded 30 python3 -c '
-import os
-affinity = getattr(os, "sched_getaffinity", None)
-if affinity is not None:
-    print(",".join(str(cpu) for cpu in sorted(affinity(0))[:2]))
-elif (os.cpu_count() or 0) >= 2:
-    print("0,1")
-')" || repro_cpus=""
+        repro_cpus="$(repro_cpu_proposal)" || repro_cpus=""
         case "$repro_cpus" in
             *,*) ;;
             *)

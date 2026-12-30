@@ -4451,6 +4451,40 @@ impl StepExecutor for ContainerExecutor {
         step: &Step,
         timeout: Option<std::time::Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A typed image operation runs in the engine
+        // process against the host root directory, host
+        // step or not: the engine is the host side of
+        // the bind mount, and no container or shell
+        // substitutes for the operation.
+        if let Some(operation) = &step.image_operation {
+            let mut env = self.base_env.clone();
+            for (key, value) in &step.env {
+                env.insert(
+                    key.clone(),
+                    value.resolve(&self.root.host_root.to_string_lossy()),
+                );
+            }
+            return Ok(
+                match crate::image_operation::run_image_operation(
+                    operation,
+                    &self.root.host_root,
+                    &env,
+                ) {
+                    Ok(output) => StepOutcome {
+                        exit_code: Some(0),
+                        signal: None,
+                        output,
+                        timed_out: false,
+                    },
+                    Err(error) => StepOutcome {
+                        exit_code: Some(1),
+                        signal: None,
+                        output: format!("{}: {error}\n", step.id),
+                        timed_out: false,
+                    },
+                },
+            );
+        }
         // A host step runs on the engine host; this
         // executor runs every step in a container, so it
         // refuses instead of substituting the container

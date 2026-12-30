@@ -192,15 +192,16 @@ use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::declaration::{
     AuxiliaryPackages, MediumDeclaration, MediumDisposition, RepositoryLayering,
 };
+use buildcrab_core::image_operation::ImageOperation;
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::{RunAs, StepText};
 use serde::Deserialize;
 
 use super::{
     BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS,
-    other_artifact_spec, package_identity, read_recipe, rpm_install_plan, staged_recipe_dir,
-    validate_bare_name, validate_buildflags, validate_distro_settings, validate_image_init,
-    validate_image_plan, workdir,
+    operation_step, other_artifact_spec, package_identity, read_recipe, rpm_install_plan,
+    staged_recipe_dir, validate_bare_name, validate_buildflags, validate_distro_settings,
+    validate_image_init, validate_image_plan, workdir,
 };
 
 /// The productcompose build options judged whole from
@@ -2132,83 +2133,22 @@ fn reproducible_step_env(
     }
 }
 
-/// The output pin script under a declared epoch, run
-/// after the composer and before the milestone writer:
-/// the writer-owned output shape pins instead of
-/// publishing ambient wall time and modes. Every file,
-/// directory, and symlink mtime in the output stamps
-/// at the epoch, except a tree file hardlinked to the
-/// package pool (`-links +1`), whose mtime is the
-/// shared inode's and stays the pool's instead of
-/// mutating an input; top-level regular files
-/// (iso, report, checksums) pin mode 0644 and
-/// top-level directories (the product tree) 0755,
-/// while tree file modes stay the composer's under
-/// the canonical umask. A special file anywhere in
-/// the output, a top-level symlink or hardlinked
-/// regular file (its mode pin would mutate the shared
-/// inode and its mtime pin skips hardlinks), or an
-/// empty output refuses instead of publishing an
-/// unmodelled shape.
-/// The tree file contents, iso, and report bytes stay
-/// product-composer's own. GNU touch takes @epoch; BSD
-/// touch takes the ISO form BSD date derives,
-/// roundtrip-checked so a GNU date cannot pin a wrong
-/// time, as the milestone writer spells it. Values
-/// travel as positional parameters, never interpolated.
-const OUTPUT_PIN_SCRIPT: &str = "set -eu; \
-    fail() { echo \"productcompose output-pin: $1\" >&2; exit 1; }; \
-    dir=$1; epoch=$2; \
-    test -d \"$dir\" || fail \"output directory $dir is missing\"; \
-    stamp_tmp=$(mktemp) || fail 'cannot create a temporary file'; \
-    if touch -d @\"$epoch\" \"$stamp_tmp\" 2>/dev/null; then stamp=@$epoch; \
-    else iso=$(date -u -r \"$epoch\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
-    && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
-    = \"$epoch\" && stamp=$iso \
-    || { rm -f \"$stamp_tmp\"; fail 'cannot derive the epoch stamp'; }; fi; \
-    rm -f \"$stamp_tmp\"; \
-    special=$(find \"$dir\" ! -type f ! -type d ! -type l -print) \
-    || fail \"cannot walk productcompose output $dir\"; \
-    test -z \"$special\" \
-    || fail \"productcompose output carries a special file; refusing\"; \
-    found=0; \
-    for file in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do \
-    test -e \"$file\" || test -L \"$file\" || continue; \
-    if test -L \"$file\"; then \
-    fail \"productcompose output $file is a symlink; refusing\"; fi; \
-    if test -d \"$file\"; then continue; fi; \
-    test -f \"$file\" \
-    || fail \"productcompose output $file is not a regular file or directory; refusing\"; \
-    test -z \"$(find \"$file\" -maxdepth 0 -links +1 -print)\" \
-    || fail \"productcompose output $file is hardlinked; refusing to pin the shared inode\"; done; \
-    for file in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do \
-    test -e \"$file\" || test -L \"$file\" || continue; \
-    if test -d \"$file\"; then \
-    chmod 0755 \"$file\" || fail \"cannot pin mode of $file\"; \
-    else chmod 0644 \"$file\" || fail \"cannot pin mode of $file\"; fi; \
-    found=$((found + 1)); done; \
-    test \"$found\" -gt 0 || fail \"no productcompose output in $dir\"; \
-    find \"$dir\" -type f -links 1 -exec touch -d \"$stamp\" -- {} + \
-    || fail 'cannot pin productcompose output file mtimes'; \
-    find \"$dir\" -type d -exec touch -d \"$stamp\" -- {} + \
-    || fail 'cannot pin productcompose output directory mtimes'; \
-    find \"$dir\" -type l -exec touch -h -d \"$stamp\" -- {} + \
-    || fail 'cannot pin productcompose output symlink mtimes'";
-
+/// The output pin as a typed operation under a
+/// declared epoch, run after the composer and before
+/// the milestone writer: every file, directory, and
+/// symlink mtime in the output tree stamps at the
+/// epoch except a tree file hardlinked to the package
+/// pool, top-level regular files pin mode 0644 and
+/// top-level directories 0755.
 fn output_pin_step(other: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
-    Ok(Step::build(
+    operation_step(
         "productcompose-output-pin",
-        BuildCommand::new_typed(
-            "sh",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(OUTPUT_PIN_SCRIPT),
-                StepText::literal("buildcrab-productcompose-output-pin"),
-                StepText::root_path(workdir(other)?),
-                StepText::literal(epoch.to_string()),
-            ],
-        )?,
-    ))
+        ImageOperation::OutputPin {
+            dirs: vec![workdir(other)?],
+            epoch,
+            tree: true,
+        },
+    )
 }
 
 fn declaration(request: &BuildRequest, recipe: &ProductRecipe) -> Declaration {
@@ -2380,67 +2320,20 @@ impl RecipeBackend for ProductComposeBackend {
             );
         }
         if let Some(milestone) = &recipe.milestone {
-            // Stock stamps the milestone beside every iso,
-            // report, and product directory in the output.
-            // Paths and the milestone ride as $1/$2 so no
-            // shell quoting is approximated. Under a
-            // declared epoch the writer-owned stamp pins
-            // mode 0644 and the epoch mtime. Either way a
-            // pre-existing stamp is removed first and
-            // created exclusively (noclobber), so no
-            // ambient mode or symlink target survives the
-            // write and a replanted symlink refuses
-            // instead of being written through. The stamp name derives from an output
-            // name, so a dash-leading output would read as
-            // a command option: rm and touch take the stamp
-            // after `--`, and chmod takes it `./`-prefixed
-            // (BSD chmod has no `--`). Any pin failure
-            // fails the step instead of publishing an
-            // unpinned stamp. GNU touch
-            // takes @epoch; BSD touch takes the ISO form
-            // BSD date derives, roundtrip-checked so a GNU
-            // date cannot pin a wrong time.
-            let milestone_script = match request.source_date_epoch() {
-                Some(epoch) => format!(
-                    "cd \"$1\" || exit 1; \
-                     stamp() {{ rm -f -- \"$1\" \
-                     && (set -C; printf '%s\\n' \"$2\" > \"$1\") \
-                     && test -f \"./$1\" && test ! -L \"./$1\" \
-                     && chmod 0644 \"./$1\" && {{ touch -d @{epoch} -- \"$1\" 2>/dev/null || \
-                     {{ iso=$(date -u -r {epoch} +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
-                     && test \"$(date -u -j -f %Y-%m-%dT%H:%M:%SZ \"$iso\" +%s 2>/dev/null)\" \
-                     = {epoch} && touch -d \"$iso\" -- \"$1\"; }}; }} || exit 1; }}; \
-                     for i in *; do case \"$i\" in \
-                     *.iso) stamp \"${{i%.iso}}.milestone\" \"$2\" ;; \
-                     *.report) stamp \"${{i%.report}}.milestone\" \"$2\" ;; \
-                     *) test -d \"$i\" || continue; \
-                     stamp \"$i.milestone\" \"$2\" ;; esac; done"
-                ),
-                None => "cd \"$1\" || exit 1; \
-                         stamp() { rm -f -- \"$1\" \
-                         && (set -C; printf '%s\\n' \"$2\" > \"$1\") \
-                         && test -f \"./$1\" && test ! -L \"./$1\" || exit 1; }; \
-                         for i in *; do case \"$i\" in \
-                         *.iso) stamp \"${i%.iso}.milestone\" \"$2\" ;; \
-                         *.report) stamp \"${i%.report}.milestone\" \"$2\" ;; \
-                         *) test -d \"$i\" || continue; \
-                         stamp \"$i.milestone\" \"$2\" ;; esac; done"
-                    .to_owned(),
-            };
+            // Stock stamps the milestone beside every
+            // iso, report, and product directory in the
+            // output, as a typed operation; under a
+            // declared epoch the stamp pins mode 0644
+            // and the epoch mtime.
             steps.push(
-                Step::build(
+                operation_step(
                     "productcompose-milestone",
-                    BuildCommand::new_typed(
-                        "sh",
-                        vec![
-                            StepText::literal("-c"),
-                            StepText::literal(milestone_script),
-                            StepText::literal("sh"),
-                            StepText::root_path(workdir(&other)?),
-                            StepText::literal(milestone.clone()),
-                        ],
-                    )?,
-                )
+                    ImageOperation::Milestone {
+                        dir: workdir(&other)?,
+                        milestone: milestone.clone(),
+                        epoch: request.source_date_epoch(),
+                    },
+                )?
                 .with_workdir(workdir(&staged_recipe_dir(request))?)
                 .with_run_as(run_as)
                 .with_env(profile_env),
@@ -2549,6 +2442,22 @@ packagesets:
             .iter()
             .map(|arg| arg.resolve(""))
             .collect()
+    }
+
+    fn step_record(step: &Step) -> String {
+        format!("{:?}", step.image_operation)
+    }
+
+    fn run_op(operation: &ImageOperation, root: &std::path::Path) -> Result<String, String> {
+        buildcrab_core::image_operation::run_image_operation(
+            operation,
+            root,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn posix(path: &str) -> buildcrab_core::runner::PosixPath {
+        buildcrab_core::runner::PosixPath::new(path).unwrap()
     }
 
     fn declare_error(text: &str, variant: Option<&str>) -> String {
@@ -2764,12 +2673,9 @@ packagesets:
             .unwrap();
         assert_eq!(plan.build_steps().len(), 2);
         assert_eq!(plan.build_steps()[1].id, "productcompose-milestone");
-        let args = plan_args(&request, 1);
-        assert!(args.iter().any(|arg| arg == "Beta1"), "{args:?}");
-        assert!(
-            args.iter().any(|arg| arg.contains(".milestone")),
-            "{args:?}"
-        );
+        let record = step_record(&plan.build_steps()[1]);
+        assert!(record.contains("Milestone"), "{record}");
+        assert!(record.contains("Beta1"), "{record}");
     }
 
     #[test]
@@ -2811,28 +2717,17 @@ packagesets:
             assert_eq!(step.command.program(), "rpm", "install {}", step.id);
         }
         let script = |plan: &BuildPlan| {
-            plan.build_steps()
-                .iter()
-                .find(|step| step.id == "productcompose-milestone")
-                .expect("milestone step")
-                .command
-                .args()
-                .iter()
-                .map(|arg| arg.resolve(""))
-                .collect::<Vec<_>>()
-                .join(" ")
+            step_record(
+                plan.build_steps()
+                    .iter()
+                    .find(|step| step.id == "productcompose-milestone")
+                    .expect("milestone step"),
+            )
         };
-        assert!(!script(&plan).contains("chmod"), "{}", script(&plan));
-        assert!(!script(&plan).contains("touch"), "{}", script(&plan));
-        // Epoch-less still writes exclusively: a planted
-        // symlinked stamp is replaced, never written
-        // through.
-        assert!(script(&plan).contains("rm -f --"), "{}", script(&plan));
-        assert!(script(&plan).contains("set -C"), "{}", script(&plan));
-        // The regular non-symlink postcondition holds
-        // epoch-less too, as in the timestamped branch.
-        assert!(script(&plan).contains("test -f"), "{}", script(&plan));
-        assert!(script(&plan).contains("test ! -L"), "{}", script(&plan));
+        // Epoch-less: the milestone operation carries no
+        // epoch pin.
+        assert!(script(&plan).contains("epoch: None"), "{}", script(&plan));
+        assert!(script(&plan).contains("Beta1"), "{}", script(&plan));
 
         // Declared epoch: the field is honoured instead of
         // refusing, the closure install steps and every
@@ -2899,19 +2794,10 @@ packagesets:
             assert_eq!(step.command.program(), "sh", "install {}", step.id);
         }
         let milestone = script(&plan);
-        for needle in [
-            "rm -f --",
-            "set -C",
-            "chmod 0644 \"./$1\"",
-            "touch -d @1767225600 --",
-            "touch -d \"$iso\" --",
-            ".milestone",
-        ] {
-            assert!(
-                milestone.contains(needle),
-                "milestone script carries {needle}: {milestone}"
-            );
-        }
+        assert!(
+            milestone.contains("epoch: Some(1767225600)"),
+            "milestone operation carries the epoch pin: {milestone}"
+        );
 
         // The container-only package summaries field still
         // refuses instead of dropping.
@@ -2942,17 +2828,13 @@ packagesets:
         let plan = ProductComposeBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = plan
-            .build_steps()
-            .iter()
-            .find(|step| step.id == "productcompose-milestone")
-            .expect("milestone step")
-            .command
-            .args()
-            .iter()
-            .find(|arg| arg.contains("stamp()"))
-            .expect("milestone step carries the writer script")
-            .resolve("");
+        assert!(
+            plan.build_steps()
+                .iter()
+                .any(|step| step.id == "productcompose-milestone"
+                    && step.image_operation.is_some()),
+            "milestone step carries the typed operation"
+        );
         let other = dir.join("other");
         std::fs::create_dir_all(other.join("example")).unwrap();
         std::fs::write(other.join("disc.iso"), "iso").unwrap();
@@ -2969,15 +2851,15 @@ packagesets:
             std::fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        let output = std::process::Command::new("sh")
-            .args(["-c", &script, "sh", other.to_str().unwrap(), "Beta1"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "milestone writer: {}",
-            String::from_utf8_lossy(&output.stderr)
+        let output = run_op(
+            &ImageOperation::Milestone {
+                dir: posix("/other"),
+                milestone: "Beta1".into(),
+                epoch: Some(1_767_225_600),
+            },
+            &dir,
         );
+        assert!(output.is_ok(), "milestone writer: {output:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
         assert!(!other.join("plain.txt.milestone").exists());
         for stamp in [
@@ -3033,7 +2915,17 @@ packagesets:
                 "productcompose-milestone"
             ]
         );
-        let script = plan.build_steps()[1].command.args()[1].resolve("");
+        assert!(plan.build_steps()[1].image_operation.is_some());
+        let run_pin = |name: &str| {
+            run_op(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix(&format!("/{name}"))],
+                    epoch: 1_767_225_600,
+                    tree: true,
+                },
+                &dir,
+            )
+        };
         let other = dir.join("other");
         std::fs::create_dir_all(other.join("example/repodata")).unwrap();
         std::fs::write(other.join("example/repodata/repomd.xml"), "<repomd/>").unwrap();
@@ -3088,21 +2980,8 @@ packagesets:
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let output = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &script,
-                "buildcrab-productcompose-output-pin",
-                other.to_str().unwrap(),
-                "1767225600",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "output pin: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = run_pin("other");
+        assert!(output.is_ok(), "output pin: {output:?}");
         let mode_mtime = |path: &std::path::Path| {
             let metadata = std::fs::metadata(path).unwrap();
             (
@@ -3161,17 +3040,8 @@ packagesets:
             let out = dir.join(name);
             std::fs::create_dir_all(&out).unwrap();
             setup(&out);
-            let output = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    &script,
-                    "buildcrab-productcompose-output-pin",
-                    out.to_str().unwrap(),
-                    "1767225600",
-                ])
-                .output()
-                .unwrap();
-            assert!(!output.status.success(), "{name} refuses");
+            let output = run_pin(name);
+            assert!(output.is_err(), "{name} refuses");
         };
         refuse("refuse-symlink", &|out| {
             std::fs::write(out.join("disc.iso"), "iso").unwrap();
@@ -3193,17 +3063,8 @@ packagesets:
         let out = dir.join("refuse-hardlink");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::hard_link(&pool, out.join("disc.iso")).unwrap();
-        let output = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &script,
-                "buildcrab-productcompose-output-pin",
-                out.to_str().unwrap(),
-                "1767225600",
-            ])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "top-level hardlink refuses");
+        let output = run_pin("refuse-hardlink");
+        assert!(output.is_err(), "top-level hardlink refuses");
         assert_eq!(mode_mtime(&pool).1, pool_mtime, "pool inode untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }

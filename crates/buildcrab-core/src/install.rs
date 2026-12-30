@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::contract::{BuildRequest, BuildUserRef};
+use crate::image_operation::ImageOperation;
 use crate::metrics::{Metrics, Timer, stage_metric};
 use crate::runner::{PosixPath, RunAs, StepText, validate_env};
 
@@ -246,6 +247,15 @@ pub struct Step {
     /// host or install-phase step carrying it refuses in
     /// every executor. Undeclared steps publish nothing.
     pub output_capture: Option<OutputCapture>,
+    /// A typed image-backend operation the executor runs
+    /// in the engine process against the root directory
+    /// instead of spawning `command` (which then carries
+    /// only the operation name as typed argv for plan
+    /// display). External tools the operation needs spawn
+    /// with typed argv from the engine, never a shell.
+    /// An executor that cannot reach the root directory
+    /// refuses the step instead of substituting a script.
+    pub image_operation: Option<ImageOperation>,
 }
 
 impl Step {
@@ -268,6 +278,7 @@ impl Step {
             normalize_tar_xattrs: None,
             devtmpfs: false,
             output_capture: None,
+            image_operation: None,
         }
     }
 
@@ -356,6 +367,11 @@ impl Step {
         self
     }
 
+    pub fn with_image_operation(mut self, operation: ImageOperation) -> Self {
+        self.image_operation = Some(operation);
+        self
+    }
+
     /// The command as executed: the planned command, wrapped
     /// in a login shell when the step declares one. The
     /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
@@ -417,6 +433,7 @@ impl InstallPlan {
                 });
             }
             previous = Some(phase);
+            validate_image_operation_step(step)?;
             validate_host_step(step)?;
             validate_normalize_tar_step(step)?;
             validate_output_capture_step(step)?;
@@ -451,6 +468,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         if !ids.insert(step.id.clone()) {
             return Err(PlanError::DuplicateStepId(step.id.clone()));
         }
+        validate_image_operation_step(step)?;
         validate_host_step(step)?;
         validate_normalize_tar_step(step)?;
         for (key, value) in &step.env {
@@ -461,6 +479,39 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         }
     }
     Ok(())
+}
+
+/// A typed image operation runs in the engine process:
+/// root-bound step mechanisms (install phase, login
+/// shell, nested user namespace, sys-chroot, devtmpfs,
+/// tar xattr ordering) have no operation meaning, so
+/// the combination refuses instead of one side being
+/// silently dropped. A host declaration beside an
+/// operation is the stock host-side shape and passes:
+/// the engine process is the host side either way.
+fn validate_image_operation_step(step: &Step) -> Result<(), PlanError> {
+    if step.image_operation.is_none() {
+        return Ok(());
+    }
+    let detail = if step.phase.is_some() {
+        "an install phase"
+    } else if step.login_shell {
+        "a login shell"
+    } else if step.nested_userns {
+        "a nested user namespace"
+    } else if step.sys_chroot {
+        "sys-chroot"
+    } else if step.devtmpfs {
+        "devtmpfs"
+    } else if step.normalize_tar_xattrs.is_some() {
+        "tar xattr ordering"
+    } else {
+        return Ok(());
+    };
+    Err(PlanError::InvalidHostStep {
+        step_id: step.id.clone(),
+        detail,
+    })
 }
 
 /// A host step carries no root-bound declaration: an

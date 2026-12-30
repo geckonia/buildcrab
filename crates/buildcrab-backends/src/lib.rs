@@ -2051,6 +2051,24 @@ pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
     }
 }
 
+/// A build step carrying a typed image operation: the
+/// executor runs the operation in the engine process,
+/// and the command carries only the operation name as
+/// typed argv for plan display.
+pub(crate) fn operation_step(
+    id: &str,
+    operation: buildcrab_core::image_operation::ImageOperation,
+) -> Result<Step, BackendError> {
+    Ok(Step::build(
+        id,
+        BuildCommand::new_typed(
+            "buildcrab-image-operation",
+            vec![StepText::literal(operation.name())],
+        )?,
+    )
+    .with_image_operation(operation))
+}
+
 /// Posix workdir for a root-relative directory.
 pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
     buildcrab_core::runner::PosixPath::new(format!(

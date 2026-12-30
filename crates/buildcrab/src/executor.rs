@@ -2058,6 +2058,48 @@ impl StepExecutor for RootExecutor {
         if self.chroot_build_steps.is_some() && step.phase.is_none() {
             self.prepare_build_ownership()?;
         }
+        // A typed image operation runs in the engine
+        // process against the root directory, host step
+        // or not; external tools spawn with typed argv
+        // from the engine, never a shell in the root.
+        if let Some(operation) = &step.image_operation {
+            #[cfg(not(unix))]
+            {
+                let _ = operation;
+                return Err(ExecutorError::unsupported(format!(
+                    "unsupported: step {:?} declares a typed image operation, \
+                     which is not supported on this platform",
+                    step.id
+                )));
+            }
+            #[cfg(unix)]
+            {
+                let root_prefix = self.root.to_string_lossy().into_owned();
+                let env: BTreeMap<String, String> = step
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.resolve(&root_prefix)))
+                    .collect();
+                return Ok(
+                    match buildcrab_core::image_operation::run_image_operation(
+                        operation, &self.root, &env,
+                    ) {
+                        Ok(output) => StepOutcome {
+                            exit_code: Some(0),
+                            signal: None,
+                            output,
+                            timed_out: false,
+                        },
+                        Err(error) => StepOutcome {
+                            exit_code: Some(1),
+                            signal: None,
+                            output: format!("{}: {error}\n", step.id),
+                            timed_out: false,
+                        },
+                    },
+                );
+            }
+        }
         // The step identity is set unconditionally: assuming an
         // identity the engine cannot take fails the spawn, never
         // silently downgrades the step to the engine identity.

@@ -119,7 +119,7 @@ require_backend() {
 # credentials.
 require_loopback_base_url() {
     local caller="$1" url="$2" scheme rest authority tail
-    local host port octet has_port=0
+    local host port octet has_port=0 python_status=0
     local refuse="$caller: base URL is not a loopback"
     refuse="$refuse http(s) URL; refusing"
     case "$url" in
@@ -179,15 +179,42 @@ require_loopback_base_url() {
             esac
             # Any spelling of ::1 is loopback (0::1,
             # 0000::0001, the expanded form): canonicalize
-            # rather than enumerate spellings.
-            if ! python3 -c '
-import ipaddress, sys
-sys.exit(0 if ipaddress.IPv6Address(sys.argv[1]) ==
-         ipaddress.IPv6Address("::1") else 1)
-' "$host" 2>/dev/null; then
-                echo "$refuse" >&2
+            # rather than enumerate spellings. Without
+            # python3 the address cannot be judged, so a
+            # missing or failing interpreter refuses by
+            # name instead of reporting a valid ::1 as
+            # non-loopback; the refused value stays out
+            # of every diagnostic. The snippet exits 1
+            # only for an invalid or non-loopback
+            # address, 2 when its imports fail, and any
+            # other status is an interpreter failure.
+            if ! command -v python3 >/dev/null 2>&1; then
+                echo "$caller: python3 is required to validate an IPv6 loopback base URL; refusing" >&2
                 return 1
             fi
+            python3 -c '
+import sys
+try:
+    import ipaddress
+except Exception:
+    sys.exit(2)
+try:
+    address = ipaddress.IPv6Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if address == ipaddress.IPv6Address("::1") else 1)
+' "$host" 2>/dev/null || python_status=$?
+            case "$python_status" in
+                0) ;;
+                1)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+                *)
+                    echo "$caller: python3 failed to validate an IPv6 loopback base URL; refusing" >&2
+                    return 1
+                    ;;
+            esac
             ;;
         *\[*|*\]*)
             echo "$refuse" >&2

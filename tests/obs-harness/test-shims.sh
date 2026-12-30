@@ -1227,6 +1227,7 @@ loopback_url_case "ftp://127.0.0.1:3000" "ftp"
 # octets, and out-of-range, empty, or overlong ports
 # refuse, never echoing the refused value.
 loopback_url_case "http://[::2]:3000" "::2"
+loopback_url_case "http://[::1x]:3000" "::1x"
 loopback_url_case "http://[fe80::1]:3000" "fe80"
 loopback_url_case "http://127.0.0.256:3000" "127.0.0.256"
 loopback_url_case "http://127.999.0.1:3000" "127.999.0.1"
@@ -1254,6 +1255,33 @@ loopback_accept_case "http://[::1]:3000"
 loopback_accept_case "http://[0:0:0:0:0:0:0:1]:3000"
 loopback_accept_case "http://127.0.0.2:3000"
 loopback_accept_case "http://127.255.255.254:65535"
+# Without python3 a bracketed IPv6 base URL cannot be
+# judged: a valid ::1 refuses naming the missing
+# interpreter, never as a non-loopback URL, and the
+# refused value stays out of the diagnostic. The
+# restricted PATH carries only the tools
+# provision-fixture.sh reaches before the loopback
+# gate (dirname, tr).
+mkdir -p "$tmp/no-python-bin"
+for tool in dirname tr; do
+    ln -s "$(command -v "$tool")" "$tmp/no-python-bin/$tool"
+done
+if env PATH="$tmp/no-python-bin" \
+    "GEECTL_LIVE_URL=http://[::1]:3000" \
+    BACKEND_CONTAINER=none \
+    "$(command -v bash)" "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/loopback-url.out" 2>&1; then
+    fail_test "provision-fixture accepted an IPv6 base URL without python3"
+fi
+grep -qF "provision-fixture (GEECTL_LIVE_URL): python3 is required to validate an IPv6 loopback base URL; refusing" \
+    "$tmp/loopback-url.out" \
+    || fail_test "missing-python3 refusal unnamed: $(cat "$tmp/loopback-url.out")"
+if grep -qF "is not a loopback" "$tmp/loopback-url.out"; then
+    fail_test "missing python3 reported as a non-loopback URL"
+fi
+if grep -qF "[::1]" "$tmp/loopback-url.out"; then
+    fail_test "missing-python3 refusal echoed the refused value"
+fi
 # FRONTEND_PORT rides into the same base URL in the
 # driver and stand-up: a port value carrying userinfo
 # syntax refuses there too, before any request or

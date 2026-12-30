@@ -3828,13 +3828,13 @@ impl BuildRequest {
         Ok(self)
     }
 
-    /// Set the source date epoch stamped on the build. The
-    /// epoch is a real build timestamp: zero and far-future
-    /// values are shaped input, not a reproducible-build
-    /// epoch, and refuse.
+    /// Set the source date epoch stamped on the build.
+    /// Zero is a real epoch (the explicit zero pin) and
+    /// validates as-is; only far-future values past the
+    /// plausible ceiling refuse.
     pub fn with_source_date_epoch(mut self, epoch: u64) -> Result<Self, ContractError> {
         // 2100-01-01 UTC, the plausible-epoch ceiling.
-        if epoch == 0 || epoch > 4_102_444_800 {
+        if epoch > 4_102_444_800 {
             return Err(ContractError::InvalidField {
                 field: "source_date_epoch",
                 reason: "must be a plausible epoch timestamp",
@@ -7932,9 +7932,10 @@ mod tests {
             (4, 4)
         );
 
-        // Zero and past the 2100 ceiling refuse on their
-        // own; the ceiling itself is a plausible epoch.
-        assert!(request.clone().with_source_date_epoch(0).is_err());
+        // Zero is a real epoch and validates as-is; past
+        // the 2100 ceiling refuses, the ceiling itself is
+        // a plausible epoch.
+        assert!(request.clone().with_source_date_epoch(0).is_ok());
         assert!(
             request
                 .clone()

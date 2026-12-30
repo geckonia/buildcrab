@@ -2102,6 +2102,11 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
         return True
     if name == "rpmlint.log":
         return backend == "rpm"
+    if name == "rpmcrab.json":
+        # The engine arm's machine lint artifact; a stock
+        # arm listing it diffs on the binary list, where
+        # the engine-only identity is modelled below.
+        return backend == "rpm"
     if name == "_ccache.tar":
         return backend == "rpm"
     if name == "_generated_buildreqs":
@@ -3567,15 +3572,19 @@ def rpmlint_time_report_problems(lines):
     return []
 
 
-def rpmlint_problems(text):
+def rpmlint_problems(text, label="stock"):
     """Shape errors in one rpmlint.log evidence text.
 
-    The frame (session banner, version, checks line,
-    check-time report, summary) must still be lint output,
-    not garbage both arms share: rpmlint in the stock arm,
-    rpmcrab in the engine arm, which lints with rpmcrab
-    only and keeps the stock log name.
+    The frame must be the arm's own linter, never the
+    other arm's: rpmlint in the stock arm (summary
+    badness present), rpmcrab in the engine arm, which
+    lints with rpmcrab only, keeps the stock log name,
+    and renders no badness. A frame borrowed from the
+    other arm is cross-accepted evidence, not parity.
+    The checks line sits in the header, before the
+    findings, exactly once.
     """
+    tool = "rpmcrab" if label == "engine" else "rpmlint"
     lines = text.splitlines()
     problems = []
     problem = terminator_problem(text, "rpmlint.log")
@@ -3584,27 +3593,109 @@ def rpmlint_problems(text):
     if not all(printable_line(line) for line in lines):
         problems.append("rpmlint.log carries control characters")
     if not lines or not re.fullmatch(
-        r"={10,} (?:rpmlint|rpmcrab) session starts ={10,}", lines[0]
+        rf"={{10,}} {tool} session starts ={{10,}}", lines[0]
     ):
-        problems.append("rpmlint.log lacks the session banner")
+        problems.append(
+            f"rpmlint.log lacks the {tool} session banner")
     if len(lines) < 2 or not re.fullmatch(
-        r"(?:rpmlint|rpmcrab): [0-9][A-Za-z0-9._+~^]*", lines[1]
+        rf"{tool}: [0-9][A-Za-z0-9._+~^]*", lines[1]
     ):
-        problems.append("rpmlint.log lacks the version line")
-    if not any(
-        re.fullmatch(r"checks: [0-9]+, packages: [0-9]+", line)
-        for line in lines
-    ):
-        problems.append("rpmlint.log lacks the checks line")
+        problems.append(f"rpmlint.log lacks the {tool} version line")
+    checks = [
+        index for index, line in enumerate(lines)
+        if re.fullmatch(r"checks: [0-9]+, packages: [0-9]+", line)
+    ]
+    # The header is banner, version, an optional
+    # configuration block, then the checks line; a
+    # checks-shaped finding later is a finding, and a
+    # second header checks line is garbage.
+    header_end = 2
+    if header_end < len(lines) and lines[header_end] == "configuration:":
+        header_end += 1
+        while header_end < len(lines) and \
+                lines[header_end].startswith((" ", "\t")):
+            header_end += 1
+    if checks != [header_end]:
+        problems.append("rpmlint.log lacks the header checks line")
     summary = next((line for line in reversed(lines) if line.strip()), "")
+    badness = "" if tool == "rpmcrab" else r", [0-9]+ badness"
     if not re.fullmatch(
         r" ?[0-9]+ packages and [0-9]+ specfiles checked; "
         r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered"
-        r"(?:, [0-9]+ badness)?; has taken [0-9]+\.[0-9] s ?",
+        + badness
+        + r"; has taken [0-9]+\.[0-9] s ?",
         summary,
     ):
         problems.append("rpmlint.log lacks the summary line")
     problems.extend(rpmlint_time_report_problems(lines))
+    return problems
+
+
+def rpmcrab_json_problems(text, log_text):
+    """Shape errors in the engine arm's rpmcrab.json.
+
+    The machine document is the records and typed
+    verdict summary the rendered rpmlint.log derives
+    from: program, findings whose error/warning counts
+    agree with the summary, and summary counts that
+    agree with the log summary line. An absent/broken
+    status document carries no summary and agrees with
+    a note log instead.
+    """
+    import json as _json
+
+    try:
+        document = _json.loads(text)
+    except ValueError:
+        return ["rpmcrab.json is not a JSON document"]
+    if not isinstance(document, dict):
+        return ["rpmcrab.json is not a JSON object"]
+    problems = []
+    if document.get("program") != "rpmcrab":
+        problems.append("rpmcrab.json program is not rpmcrab")
+    summary = document.get("summary")
+    if summary is None:
+        if document.get("status") not in ("absent", "broken"):
+            problems.append(
+                "rpmcrab.json carries neither summary nor status")
+        return problems
+    findings = document.get("findings")
+    if not isinstance(findings, list) or not isinstance(summary, dict):
+        return problems + ["rpmcrab.json findings/summary shape"]
+    counts = {"E": 0, "W": 0}
+    for finding in findings:
+        if not isinstance(finding, dict) or \
+                finding.get("level") not in ("E", "W", "I") or \
+                not isinstance(finding.get("check"), str) or \
+                not isinstance(finding.get("package"), str):
+            problems.append("rpmcrab.json finding record shape")
+            break
+        if finding["level"] in counts:
+            counts[finding["level"]] += 1
+    for key, level in (("errors", "E"), ("warnings", "W")):
+        if summary.get(key) != counts[level]:
+            problems.append(
+                f"rpmcrab.json summary {key} disagrees with records")
+    match = re.search(
+        r" ([0-9]+) packages and ([0-9]+) specfiles checked; "
+        r"([0-9]+) errors, ([0-9]+) warnings, ([0-9]+) filtered;",
+        log_text,
+    )
+    if match is None:
+        problems.append("rpmcrab.json beside a log with no summary")
+    else:
+        logged = [int(value) for value in match.groups()]
+        recorded = [
+            summary.get(key)
+            for key in ("packages", "specfiles", "errors",
+                        "warnings", "filtered")
+        ]
+        if logged != recorded:
+            problems.append(
+                "rpmcrab.json summary disagrees with rpmlint.log")
+    if summary.get("exit_code") not in (0, 64):
+        problems.append("rpmcrab.json summary exit_code is not a "
+                        "lint verdict")
     return problems
 
 
@@ -5734,67 +5825,91 @@ def normalized_report(text):
     return (root_attrs, tuple(sorted(rows)))
 
 
-def normalized_rpmlint(text):
+def normalized_rpmlint(text, label="stock"):
     """rpmlint.log with run timing and tool frame dropped.
 
-    The check-time report and the summary duration are how
-    long the linter took in each arm, not findings. The
-    engine arm lints with rpmcrab and the stock arm with
-    rpmlint, so the tool frame canonicalizes: session
-    banner, version line, configuration block (the config
-    paths each tool packaging spells), check count, and
-    the summary badness rpmcrab omits. Every finding and
-    the package/error/warning/filtered counts compare
-    verbatim, including anything unmodelled inside the
-    report block.
+    Canonicalization is positional, never textual: the
+    banner and version lines, the configuration block
+    directly under the version, the header checks
+    line's count, the modelled check-time report, and
+    the summary line's duration and stock badness. A
+    frame-shaped finding later in the log compares
+    verbatim, so findings cannot hide inside the frame
+    the other arm spells differently. Every finding
+    and the package/error/warning/filtered counts
+    compare verbatim, including anything unmodelled
+    inside the report block.
     """
+    lines = text.splitlines()
+    summary_at = max(
+        (index for index, line in enumerate(lines) if line.strip()),
+        default=-1,
+    )
     out = []
     in_time_report = False
     after_total = False
-    in_configuration = False
-    for line in text.splitlines():
-        if line == "configuration:":
-            in_configuration = True
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if index == 0 and re.fullmatch(
+            r"={10,} (?:rpmlint|rpmcrab) session starts ={10,}", line
+        ):
+            out.append("lint session starts")
+            index += 1
             continue
-        if in_configuration:
-            if line.startswith((" ", "\t")):
-                continue
-            in_configuration = False
+        if index == 1 and re.fullmatch(
+            r"(?:rpmlint|rpmcrab): [0-9][A-Za-z0-9._+~^]*", line
+        ):
+            out.append("lint version")
+            index += 1
+            continue
+        if index == 2 and line == "configuration:":
+            index += 1
+            while index < len(lines) and \
+                    lines[index].startswith((" ", "\t")):
+                index += 1
+            continue
+        if index <= 40 and not out[2:] and re.fullmatch(
+            r"checks: [0-9]+, packages: [0-9]+", line
+        ):
+            # The header checks line: only the check
+            # count is the tool's own; packages compare.
+            out.append(re.sub(
+                r"^checks: [0-9]+, packages: ([0-9]+)$",
+                r"checks: <count>, packages: \1",
+                line,
+            ))
+            index += 1
+            # The blank separator under the header is
+            # frame, not a finding.
+            if index < len(lines) and not lines[index].strip():
+                index += 1
+            continue
         if line == RPMLINT_TIME_HEADER:
             in_time_report = True
             after_total = False
+            index += 1
             continue
         row = RPMLINT_TIME_ROW_RE.fullmatch(line)
         if in_time_report and (line == RPMLINT_TIME_COLUMNS or row):
             after_total = bool(row) and row.group(1) == "TOTAL"
+            index += 1
             continue
         if in_time_report and after_total and not line.strip():
             in_time_report = False
             after_total = False
+            index += 1
             continue
         after_total = False
-        line = re.sub(
-            r"; has taken [0-9]+\.[0-9] s ?$",
-            "; has taken <time> s",
-            line,
-        )
-        line = re.sub(
-            r"^={10,} (?:rpmlint|rpmcrab) session starts ={10,}$",
-            "lint session starts",
-            line,
-        )
-        line = re.sub(
-            r"^(?:rpmlint|rpmcrab): [0-9][A-Za-z0-9._+~^]*$",
-            "lint version",
-            line,
-        )
-        line = re.sub(
-            r"^checks: [0-9]+, packages: ([0-9]+)$",
-            r"checks: <count>, packages: \1",
-            line,
-        )
-        line = re.sub(r", [0-9]+ badness(?=; has taken)", "", line)
+        if index == summary_at:
+            line = re.sub(r", [0-9]+ badness(?=; has taken)", "", line)
+            line = re.sub(
+                r"; has taken [0-9]+\.[0-9] s ?$",
+                "; has taken <time> s",
+                line,
+            )
         out.append(line)
+        index += 1
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
@@ -10710,6 +10825,12 @@ def compare(
         for name in snap["binaries"]:
             if label == "engine" and name in waived_engine:
                 continue
+            if label == "engine" and backend == "rpm" and \
+                    name == "rpmcrab.json":
+                # The engine-only machine lint artifact:
+                # modelled and required below, never a
+                # binary-list difference against stock.
+                continue
             key = normalized_binary_name(
                 name, stamp,
                 snap["result"].get("package") or package)
@@ -11128,7 +11249,7 @@ def compare(
                 elif identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
-                            read_regular_text(path)
+                            read_regular_text(path), label
                         )
                     except (OSError, ValueError):
                         contents[label] = None
@@ -11183,8 +11304,20 @@ def compare(
             except (OSError, ValueError):
                 rpmlint_text = None
             if rpmlint_text is not None:
-                for problem in rpmlint_problems(rpmlint_text):
+                for problem in rpmlint_problems(rpmlint_text, label):
                     diffs.append(f"{label} {problem}")
+            if label == "engine" and "rpmcrab.json" in snap["binaries"]:
+                try:
+                    json_text = read_regular_text(
+                        snap["dir"] / "files" / "rpmcrab.json"
+                    )
+                except (OSError, ValueError):
+                    json_text = None
+                if json_text is not None and rpmlint_text is not None:
+                    for problem in rpmcrab_json_problems(
+                        json_text, rpmlint_text
+                    ):
+                        diffs.append(f"{label} {problem}")
 
     skeys, sproblem = statistics_shape(stock, package, arch, backend)
     ekeys, eproblem = statistics_shape(engine, package, arch, backend)
@@ -11655,7 +11788,10 @@ def compare(
                 f"{label} succeeded but lists no source rpm of "
                 f"{arm_package!r}: {snap['binaries']!r}"
             )
-        for required in ("_buildenv", "_statistics", "rpmlint.log"):
+        required_evidence = ("_buildenv", "_statistics", "rpmlint.log")
+        if label == "engine":
+            required_evidence += ("rpmcrab.json",)
+        for required in required_evidence:
             if required not in snap["binaries"]:
                 diffs.append(
                     f"{label} succeeded but lists no {required}: "

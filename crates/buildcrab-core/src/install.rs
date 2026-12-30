@@ -66,15 +66,134 @@ impl InstallPhase {
 /// the output for the build log, framed by `header` and
 /// `footer` when declared; the file carries the output
 /// alone. A step whose program is absent from the root
-/// publishes `missing_program_note` and succeeds instead
-/// of failing to spawn, when the backend declares that
-/// absence is a noted skip rather than a broken root.
+/// publishes the declared missing-program note instead
+/// of failing to spawn: as a noted skip that succeeds,
+/// or as an explicit failure, as the backend declares
+/// for the distro it planned against. A program present
+/// but broken (a dangling symlink, a non-regular or
+/// non-executable file, a spawn failure) is never a
+/// skip: it publishes an explicit broken-program note
+/// and fails, in every executor alike. The step's full
+/// stdout spools to a private file in the capture
+/// directory while it runs, so the published report is
+/// never the bounded head-and-tail retention the build
+/// log keeps; stderr publishes after stdout. A declared
+/// machine artifact publishes the raw stdout verbatim
+/// beside the primary report, and a declared render
+/// derives the primary report from that machine form
+/// instead of publishing stdout as-is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputCapture {
     path: PosixPath,
     header: Option<String>,
     footer: Option<String>,
-    missing_program_note: Option<String>,
+    missing_program: Option<MissingProgram>,
+    machine_path: Option<PosixPath>,
+    render: CaptureRender,
+}
+
+/// What a declared output capture does when the step
+/// program is absent from the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingProgram {
+    /// Publish the note and succeed: absence is a noted
+    /// skip (an old distro carrying no such tool).
+    Skip(String),
+    /// Publish the note and fail: the root was
+    /// provisioned to carry the program, so absence is a
+    /// broken root, named as itself.
+    Fail(String),
+}
+
+impl MissingProgram {
+    pub fn note(&self) -> &str {
+        match self {
+            MissingProgram::Skip(note) | MissingProgram::Fail(note) => note,
+        }
+    }
+
+    pub fn fails(&self) -> bool {
+        matches!(self, MissingProgram::Fail(_))
+    }
+}
+
+/// How the primary capture file derives from the step's
+/// stdout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaptureRender {
+    /// Stdout verbatim, stderr after it.
+    #[default]
+    Verbatim,
+    /// Stdout is an rpmcrab `--format json` document:
+    /// the machine artifact publishes it verbatim and
+    /// the primary file renders the human report from
+    /// its records and typed verdict summary (see
+    /// [`render_rpmcrab_report`]).
+    RpmcrabJson,
+}
+
+/// The judged state of a step program where the step
+/// would resolve it, shared by every executor so absent
+/// and present-but-broken mean the same in each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramState {
+    /// No candidate exists in any shape.
+    Absent,
+    /// A regular executable file (through a symlink
+    /// when the candidate is one).
+    Present,
+    /// Present in a shape that cannot run, named.
+    Broken(String),
+}
+
+/// Judge one program candidate path: absent only when
+/// nothing is there; a dangling symlink, a non-regular
+/// file, and a file with no execute bit are present
+/// but broken, never absent. A candidate that cannot
+/// be judged is broken naming the error, never a skip.
+pub fn classify_program_path(path: &std::path::Path) -> ProgramState {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ProgramState::Absent;
+        }
+        Err(error) => {
+            return ProgramState::Broken(format!(
+                "program {} cannot be judged: {error}",
+                path.display()
+            ));
+        }
+    };
+    let target = if metadata.file_type().is_symlink() {
+        match std::fs::metadata(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ProgramState::Broken(format!(
+                    "program {} is a dangling symlink",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                return ProgramState::Broken(format!(
+                    "program {} cannot be judged: {error}",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        metadata
+    };
+    if !target.is_file() {
+        return ProgramState::Broken(format!("program {} is not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if target.permissions().mode() & 0o111 == 0 {
+            return ProgramState::Broken(format!("program {} is not executable", path.display()));
+        }
+    }
+    ProgramState::Present
 }
 
 impl OutputCapture {
@@ -85,7 +204,9 @@ impl OutputCapture {
             path,
             header: None,
             footer: None,
-            missing_program_note: None,
+            missing_program: None,
+            machine_path: None,
+            render: CaptureRender::Verbatim,
         }
     }
 
@@ -101,7 +222,35 @@ impl OutputCapture {
     /// Publish `note` and succeed when the step program is
     /// absent from the root, instead of failing to spawn.
     pub fn with_missing_program_note(mut self, note: impl Into<String>) -> Self {
-        self.missing_program_note = Some(note.into());
+        self.missing_program = Some(MissingProgram::Skip(note.into()));
+        self
+    }
+
+    /// Publish `note` and fail when the step program is
+    /// absent from the root: the root was provisioned to
+    /// carry it, so absence is explicit, never a skip.
+    pub fn with_missing_program_failure(mut self, note: impl Into<String>) -> Self {
+        self.missing_program = Some(MissingProgram::Fail(note.into()));
+        self
+    }
+
+    /// Publish the step's raw stdout verbatim at
+    /// `machine_path` beside the primary report: the
+    /// machine-readable artifact next to the human one,
+    /// under the same exclusive publish and mode/mtime
+    /// pin.
+    pub fn with_machine_artifact(mut self, machine_path: PosixPath) -> Self {
+        self.machine_path = Some(machine_path);
+        self
+    }
+
+    /// The step's stdout is an rpmcrab `--format json`
+    /// document published verbatim at `machine_path`;
+    /// the primary report renders from its records and
+    /// typed verdict summary.
+    pub fn with_rpmcrab_json(mut self, machine_path: PosixPath) -> Self {
+        self.machine_path = Some(machine_path);
+        self.render = CaptureRender::RpmcrabJson;
         self
     }
 
@@ -118,7 +267,19 @@ impl OutputCapture {
     }
 
     pub fn missing_program_note(&self) -> Option<&str> {
-        self.missing_program_note.as_deref()
+        self.missing_program.as_ref().map(MissingProgram::note)
+    }
+
+    pub fn missing_program(&self) -> Option<&MissingProgram> {
+        self.missing_program.as_ref()
+    }
+
+    pub fn machine_path(&self) -> Option<&PosixPath> {
+        self.machine_path.as_ref()
+    }
+
+    pub fn render(&self) -> CaptureRender {
+        self.render
     }
 }
 
@@ -437,7 +598,6 @@ impl InstallPlan {
             validate_host_step(step)?;
             validate_normalize_tar_step(step)?;
             validate_output_capture_step(step)?;
-            validate_output_capture_step(step)?;
             for (key, value) in &step.env {
                 validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
@@ -471,6 +631,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
         validate_image_operation_step(step)?;
         validate_host_step(step)?;
         validate_normalize_tar_step(step)?;
+        validate_output_capture_step(step)?;
         for (key, value) in &step.env {
             validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                 step_id: step.id.clone(),
@@ -595,12 +756,25 @@ fn validate_output_capture_step(step: &Step) -> Result<(), PlanError> {
     };
     let detail = if step.phase.is_some() {
         "an install phase"
-    } else if capture.path.as_str() == "/" {
+    } else if capture.path.as_str() == "/"
+        || capture
+            .machine_path
+            .as_ref()
+            .is_some_and(|path| path.as_str() == "/")
+    {
         "the root itself as the capture file"
+    } else if capture
+        .machine_path
+        .as_ref()
+        .is_some_and(|path| path == &capture.path)
+    {
+        "the machine artifact naming the capture file itself"
+    } else if capture.render == CaptureRender::RpmcrabJson && capture.machine_path.is_none() {
+        "an rpmcrab JSON render with no machine artifact to publish it at"
     } else if [
-        &capture.header,
-        &capture.footer,
-        &capture.missing_program_note,
+        capture.header.as_deref(),
+        capture.footer.as_deref(),
+        capture.missing_program_note(),
     ]
     .into_iter()
     .flatten()
@@ -724,8 +898,21 @@ pub struct StepOutcome {
     /// Combined stdout/stderr captured from the step,
     /// retained head-and-tail at
     /// [`MAX_STEP_OUTPUT_BYTES`] per stream with a
-    /// truncation marker naming dropped bytes.
+    /// truncation marker naming dropped bytes. This is
+    /// the build-log retention; a declared output
+    /// capture publishes the full spooled stdout, never
+    /// this bounded form.
     pub output: String,
+    /// The step's stderr alone, bounded as `output`:
+    /// a declared output capture publishes it after the
+    /// full stdout, and a machine-format render keeps
+    /// diagnostics out of the machine document.
+    pub stderr: String,
+    /// Writing the capture spool failed naming the
+    /// error: the published report would be incomplete,
+    /// so capture publication fails the step explicitly
+    /// instead of publishing a truncated report.
+    pub spool_error: Option<String>,
     /// The timeout expired, killing the step or ending
     /// a busy-spawn retry before it started.
     pub timed_out: bool,
@@ -747,12 +934,41 @@ pub const MAX_STEP_OUTPUT_BYTES: usize = 1024 * 1024;
 /// finished bytes carry a truncation marker naming the
 /// dropped byte count between head and tail, so failure
 /// classification markers at the end survive.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct BoundedStepOutput {
     head: Vec<u8>,
     tail: Vec<u8>,
     dropped: u64,
+    /// Full-stream spool for a declared output capture:
+    /// every chunk lands here whole while the retained
+    /// head-and-tail stays bounded for the build log.
+    spool: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+    spool_error: Option<String>,
 }
+
+impl Clone for BoundedStepOutput {
+    fn clone(&self) -> Self {
+        Self {
+            head: self.head.clone(),
+            tail: self.tail.clone(),
+            dropped: self.dropped,
+            spool: self.spool.clone(),
+            spool_error: self.spool_error.clone(),
+        }
+    }
+}
+
+impl PartialEq for BoundedStepOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.head == other.head
+            && self.tail == other.tail
+            && self.dropped == other.dropped
+            && self.spool_error == other.spool_error
+            && self.spool.is_some() == other.spool.is_some()
+    }
+}
+
+impl Eq for BoundedStepOutput {}
 
 impl BoundedStepOutput {
     const HEAD_BYTES: usize = MAX_STEP_OUTPUT_BYTES / 2;
@@ -762,8 +978,40 @@ impl BoundedStepOutput {
         Self::default()
     }
 
+    /// Spool every chunk whole to `spool` beside the
+    /// bounded retention: a declared output capture
+    /// publishes the spool, so its report is complete
+    /// however far past the retained-output bound the
+    /// step spews. A spool write failure is recorded
+    /// for [`BoundedStepOutput::take_spool_error`],
+    /// never silently dropped.
+    pub fn with_spool(mut self, spool: std::sync::Arc<std::sync::Mutex<std::fs::File>>) -> Self {
+        self.spool = Some(spool);
+        self
+    }
+
+    /// The recorded spool write failure, if any.
+    pub fn take_spool_error(&mut self) -> Option<String> {
+        self.spool_error.take()
+    }
+
     /// Record one drained chunk, discarding past the bound.
     pub fn push(&mut self, mut chunk: &[u8]) {
+        if let Some(spool) = &self.spool
+            && self.spool_error.is_none()
+        {
+            use std::io::Write;
+            let written = spool
+                .lock()
+                .map_err(|_| "capture spool lock poisoned".to_owned())
+                .and_then(|mut file| {
+                    file.write_all(chunk)
+                        .map_err(|error| format!("cannot spool captured output: {error}"))
+                });
+            if let Err(error) = written {
+                self.spool_error = Some(error);
+            }
+        }
         if self.head.len() < Self::HEAD_BYTES {
             let take = (Self::HEAD_BYTES - self.head.len()).min(chunk.len());
             self.head.extend_from_slice(&chunk[..take]);
@@ -1070,6 +1318,19 @@ pub enum CapturePreparation {
     Refused(StepOutcome),
 }
 
+/// One declared capture file prepared against the root:
+/// its parent directory pinned by identity and any
+/// pre-existing file judged a plain regular file.
+struct PreparedCaptureFile {
+    path: PosixPath,
+    parent_components: Vec<String>,
+    leaf: String,
+    #[cfg(unix)]
+    parent: std::fs::File,
+    #[cfg(unix)]
+    parent_identity: (u64, u64),
+}
+
 /// The validated capture an executor publishes through.
 /// See [`prepare_output_capture`].
 pub struct PreparedOutputCapture {
@@ -1081,24 +1342,32 @@ pub struct PreparedOutputCapture {
     #[cfg_attr(not(unix), allow(dead_code))]
     epoch_mtime: Option<u64>,
     root: std::path::PathBuf,
-    parent_components: Vec<String>,
-    leaf: String,
-    #[cfg(unix)]
-    parent: std::fs::File,
-    #[cfg(unix)]
-    parent_identity: (u64, u64),
+    primary: PreparedCaptureFile,
+    machine: Option<PreparedCaptureFile>,
+    /// The full-stdout spool, created on first use in
+    /// the primary capture directory under a private
+    /// name and removed at publish: the published
+    /// report carries every byte the step wrote, never
+    /// the bounded build-log retention.
+    spool: std::sync::Mutex<Option<CaptureSpool>>,
+}
+
+struct CaptureSpool {
+    name: String,
+    writer: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
 }
 
 /// Validate and prepare a step's declared output capture
 /// against the prepared root at `root`, before the step
 /// runs. The epoch environment validates first (both
 /// variables when present and non-empty, leading zeros
-/// decimal, never octal), then the parent directory is
-/// created below the root refusing a symlinked or
-/// non-directory component, and a symlinked or
-/// non-regular pre-existing capture file refuses: nothing
-/// is written on any refusal, and the pre-existing file
-/// keeps its content and metadata. A host or
+/// decimal, never octal, zero a real epoch), then each
+/// declared file's parent directory is created below
+/// the root refusing a symlinked or non-directory
+/// component, and a symlinked or non-regular
+/// pre-existing capture file refuses: nothing is
+/// written on any refusal, and the pre-existing files
+/// keep their content and metadata. A host or
 /// install-phase step carrying the declaration refuses
 /// here as backstop to plan validation.
 pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePreparation {
@@ -1123,27 +1392,50 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
         Ok(epoch_mtime) => epoch_mtime,
         Err(message) => return refused(format!("{}: {message}", step.id)),
     };
-    let components: Vec<String> = capture
-        .path
-        .relative()
-        .split('/')
-        .map(str::to_owned)
-        .collect();
+    let primary = match prepare_capture_file(step, root, &capture.path) {
+        Ok(prepared) => prepared,
+        Err(message) => return refused(message),
+    };
+    let machine = match &capture.machine_path {
+        Some(path) => match prepare_capture_file(step, root, path) {
+            Ok(prepared) => Some(prepared),
+            Err(message) => return refused(message),
+        },
+        None => None,
+    };
+    CapturePreparation::Ready(Box::new(PreparedOutputCapture {
+        step_id: step.id.clone(),
+        capture: capture.clone(),
+        epoch_mtime,
+        root: root.to_owned(),
+        primary,
+        machine,
+        spool: std::sync::Mutex::new(None),
+    }))
+}
+
+/// Prepare one declared capture file: parent directory
+/// created through plain directories only and pinned,
+/// pre-existing file judged plain regular.
+fn prepare_capture_file(
+    step: &Step,
+    root: &std::path::Path,
+    path: &PosixPath,
+) -> Result<PreparedCaptureFile, String> {
+    let components: Vec<String> = path.relative().split('/').map(str::to_owned).collect();
     let (leaf, parent_components) = components
         .split_last()
         .expect("a capture path below the root has a leaf");
     let leaf = leaf.clone();
     let parent_components = parent_components.to_vec();
     #[cfg(unix)]
-    let (parent, parent_identity) = match open_capture_parent(root, &parent_components, true) {
-        Ok(opened) => opened,
-        Err(message) => {
-            return refused(format!(
+    let (parent, parent_identity) =
+        open_capture_parent(root, &parent_components, true).map_err(|message| {
+            format!(
                 "{}: cannot prepare capture directory for {}: {message}",
-                step.id, capture.path
-            ));
-        }
-    };
+                step.id, path
+            )
+        })?;
     #[cfg(not(unix))]
     {
         let mut directory = root.to_owned();
@@ -1151,7 +1443,7 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
             directory.push(component);
             match std::fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return refused(format!(
+                    return Err(format!(
                         "{}: capture directory component {component:?} is a symlink; \
                          refusing",
                         step.id
@@ -1159,7 +1451,7 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
                 }
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => {
-                    return refused(format!(
+                    return Err(format!(
                         "{}: capture directory component {component:?} is not a \
                          directory; refusing",
                         step.id
@@ -1167,7 +1459,7 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Err(error) = std::fs::create_dir(&directory) {
-                        return refused(format!(
+                        return Err(format!(
                             "{}: cannot create capture directory {}: {error}",
                             step.id,
                             directory.display()
@@ -1175,7 +1467,7 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
                     }
                 }
                 Err(error) => {
-                    return refused(format!(
+                    return Err(format!(
                         "{}: cannot judge capture directory {}: {error}",
                         step.id,
                         directory.display()
@@ -1190,38 +1482,32 @@ pub fn prepare_output_capture(step: &Step, root: &std::path::Path) -> CapturePre
     let existing = root.join(parent_components.join("/")).join(&leaf);
     match std::fs::symlink_metadata(&existing) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return refused(format!(
-                "{}: capture file is a symlink: {}",
-                step.id, capture.path
-            ));
+            return Err(format!("{}: capture file is a symlink: {}", step.id, path));
         }
         Ok(metadata) if !metadata.is_file() => {
-            return refused(format!(
+            return Err(format!(
                 "{}: capture file is not a regular file: {}",
-                step.id, capture.path
+                step.id, path
             ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return refused(format!(
+            return Err(format!(
                 "{}: cannot judge capture file {}: {error}",
-                step.id, capture.path
+                step.id, path
             ));
         }
     }
-    CapturePreparation::Ready(Box::new(PreparedOutputCapture {
-        step_id: step.id.clone(),
-        capture: capture.clone(),
-        epoch_mtime,
-        root: root.to_owned(),
+    Ok(PreparedCaptureFile {
+        path: path.clone(),
         parent_components,
         leaf,
         #[cfg(unix)]
         parent,
         #[cfg(unix)]
         parent_identity,
-    }))
+    })
 }
 
 /// The epoch mtime clamp a capture publishes under: the
@@ -1244,9 +1530,14 @@ fn capture_epoch_mtime(step: &Step) -> Result<Option<u64>, String> {
         if !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(format!("{name} is not numeric: {text}"));
         }
+        // Zero is a real epoch, never an out-of-range
+        // refusal: an all-zeros value parses as 0.
         let digits = text.trim_start_matches('0');
         if digits.len() > 10 {
             return Err(format!("{name} is out of range: {text}"));
+        }
+        if digits.is_empty() {
+            return Ok(Some(0));
         }
         digits
             .parse::<u64>()
@@ -1260,48 +1551,321 @@ fn capture_epoch_mtime(step: &Step) -> Result<Option<u64>, String> {
 
 impl PreparedOutputCapture {
     /// The declared missing-program note, when the backend
-    /// declared absence a noted skip.
+    /// declared how absence publishes.
     pub fn missing_program_note(&self) -> Option<&str> {
         self.capture.missing_program_note()
     }
 
-    /// The noted-skip outcome for a step program the
-    /// executor proved absent from the root, when the
-    /// capture declares one: the note publishes as the
-    /// report and the step succeeds. `None` when no note
-    /// is declared; absence then fails as a spawn failure.
+    /// The declared missing-program policy, if any.
+    pub fn missing_program(&self) -> Option<&MissingProgram> {
+        self.capture.missing_program()
+    }
+
+    /// The full-stdout spool writer for this capture,
+    /// created private and exclusive in the primary
+    /// capture directory on first use. Executors spool
+    /// the step's stdout here whole; publication reads
+    /// it back and removes it, so the published report
+    /// is never the bounded build-log retention.
+    pub fn spool_writer(&self) -> Result<std::sync::Arc<std::sync::Mutex<std::fs::File>>, String> {
+        let mut spool = self
+            .spool
+            .lock()
+            .map_err(|_| "capture spool lock poisoned".to_owned())?;
+        if let Some(spool) = &*spool {
+            return Ok(spool.writer.clone());
+        }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            ".{}.spool-{}-{}",
+            self.primary.leaf,
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        #[cfg(unix)]
+        let file = {
+            let opened = rustix::fs::openat(
+                &self.primary.parent,
+                &name,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .map_err(|error| format!("cannot create capture spool: {error}"))?;
+            std::fs::File::from(opened)
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(
+                self.root
+                    .join(self.primary.parent_components.join("/"))
+                    .join(&name),
+            )
+            .map_err(|error| format!("cannot create capture spool: {error}"))?;
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(file));
+        *spool = Some(CaptureSpool {
+            name,
+            writer: writer.clone(),
+        });
+        Ok(writer)
+    }
+
+    /// The outcome for a step program the executor proved
+    /// absent from the root, when the capture declares a
+    /// missing-program policy: the note publishes as the
+    /// report (and as the machine artifact's status
+    /// document under an rpmcrab render), succeeding for
+    /// a noted skip and failing where the root was
+    /// provisioned to carry the program. `None` when no
+    /// policy is declared; absence then fails as a spawn
+    /// failure.
     pub fn missing_program_outcome(&self) -> Option<StepOutcome> {
-        let note = self.capture.missing_program_note.as_ref()?;
-        Some(self.publish_content(
-            StepOutcome {
-                exit_code: Some(0),
-                output: note.clone(),
-                ..Default::default()
-            },
-            false,
-        ))
+        let policy = self.capture.missing_program()?;
+        let exit_code = if policy.fails() { 1 } else { 0 };
+        Some(self.publish_note(policy.note(), exit_code, "absent"))
+    }
+
+    /// The outcome for a step program present but broken
+    /// (a dangling symlink, a non-regular or
+    /// non-executable file, a spawn failure): the
+    /// explicit note publishes as the report and the
+    /// step fails, in every executor alike — never a
+    /// noted skip, never a bare spawn error with no
+    /// report artifact.
+    pub fn broken_program_outcome(&self, reason: &str) -> StepOutcome {
+        let note = format!("{}: program present but broken: {reason}\n", self.step_id);
+        self.publish_note(&note, 1, "broken")
     }
 
     /// Publish the step's captured output as the declared
-    /// file and frame the outcome output for the build log.
-    /// The file lands whatever the step's exit status or
-    /// signal, preserving the verdict; a timed-out step
-    /// publishes nothing, its partial output framed alone.
-    /// A publication failure (the parent directory changed
+    /// files and frame the outcome output for the build
+    /// log. The files land whatever the step's exit
+    /// status or signal, preserving the verdict; a
+    /// timed-out step publishes nothing, its partial
+    /// output framed alone. The primary file carries the
+    /// full spooled stdout (rendered, under a declared
+    /// render) with stderr after it; the machine
+    /// artifact carries the raw stdout verbatim. A
+    /// publication failure (the parent directory changed
     /// while the step ran, a planted shape refuses the
     /// exclusive publish, the canonical mode/mtime pin
-    /// fails) fails the step with exit 1 instead of
-    /// publishing ambient metadata or writing through a
-    /// planted link, and the captured report still replays
-    /// in the outcome.
+    /// fails, the spool write failed) fails the step
+    /// with exit 1 instead of publishing ambient
+    /// metadata, writing through a planted link, or
+    /// publishing a truncated report as whole, and the
+    /// captured report still replays in the outcome.
     pub fn publish(&self, outcome: StepOutcome) -> StepOutcome {
+        use std::io::Read as _;
         if outcome.timed_out {
+            self.cleanup_spool();
             return StepOutcome {
                 output: self.framed(&outcome.output),
                 ..outcome
             };
         }
-        self.publish_content(outcome, true)
+        let mut problems: Vec<String> = Vec::new();
+        if let Some(error) = &outcome.spool_error {
+            problems.push(format!(
+                "{}: captured output spool incomplete: {error}",
+                self.step_id
+            ));
+        }
+        // The raw stdout source: the spool when the
+        // executor spooled, else the outcome output a
+        // fake or spool-less executor captured.
+        let spool = match self.open_spool() {
+            Ok(spool) => spool,
+            Err(message) => {
+                problems.push(format!("{}: {message}", self.step_id));
+                None
+            }
+        };
+        let raw_fallback;
+        let (mut primary, machine, replay): (
+            Box<dyn std::io::Read>,
+            Option<Box<dyn std::io::Read>>,
+            String,
+        ) = match self.capture.render {
+            CaptureRender::Verbatim => {
+                let stderr = outcome.stderr.clone();
+                let primary: Box<dyn std::io::Read> = match &spool {
+                    Some(file) => match file.try_clone() {
+                        Ok(clone) => {
+                            Box::new(clone.chain(std::io::Cursor::new(stderr.into_bytes())))
+                        }
+                        Err(error) => {
+                            problems.push(format!(
+                                "{}: cannot read capture spool: {error}",
+                                self.step_id
+                            ));
+                            Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
+                        }
+                    },
+                    None => Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes())),
+                };
+                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
+                    (Some(_), Some(file)) => file
+                        .try_clone()
+                        .map(|clone| Box::new(clone) as Box<dyn std::io::Read>)
+                        .ok(),
+                    (Some(_), None) => Some(Box::new(std::io::Cursor::new(
+                        outcome.output.clone().into_bytes(),
+                    ))),
+                    (None, _) => None,
+                };
+                (primary, machine, outcome.output.clone())
+            }
+            CaptureRender::RpmcrabJson => {
+                // The render parses the machine document;
+                // past the render bound the machine
+                // artifact still publishes whole and the
+                // primary report names the bound instead
+                // of truncating findings silently.
+                const RENDER_BOUND: u64 = 64 * 1024 * 1024;
+                let raw = match &spool {
+                    Some(file) => {
+                        use std::io::Read;
+                        let mut bytes = Vec::new();
+                        match file
+                            .try_clone()
+                            .and_then(|clone| clone.take(RENDER_BOUND + 1).read_to_end(&mut bytes))
+                        {
+                            Ok(_) => bytes,
+                            Err(error) => {
+                                problems.push(format!(
+                                    "{}: cannot read capture spool: {error}",
+                                    self.step_id
+                                ));
+                                Vec::new()
+                            }
+                        }
+                    }
+                    None => outcome.output.clone().into_bytes(),
+                };
+                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
+                    (Some(_), Some(file)) => file
+                        .try_clone()
+                        .map(|clone| Box::new(clone) as Box<dyn std::io::Read>)
+                        .ok(),
+                    (Some(_), None) => {
+                        raw_fallback = raw.clone();
+                        Some(Box::new(std::io::Cursor::new(raw_fallback)))
+                    }
+                    (None, _) => None,
+                };
+                let rendered = if raw.len() as u64 > RENDER_BOUND {
+                    problems.push(format!(
+                        "{}: rpmcrab JSON report past the {RENDER_BOUND} byte render \
+                         bound; the machine artifact carries it whole",
+                        self.step_id
+                    ));
+                    format!(
+                        "rpmcrab report too large to render; see the machine artifact\n{}",
+                        outcome.stderr
+                    )
+                } else {
+                    match render_rpmcrab_report(&raw, &outcome.stderr, outcome.exit_code) {
+                        Ok((report, inconsistency)) => {
+                            if let Some(inconsistency) = inconsistency {
+                                // A summary that disagrees
+                                // with the step verdict is a
+                                // present-but-broken tool,
+                                // named and failed where the
+                                // verdict was a lint verdict;
+                                // a fatal tool exit keeps its
+                                // own verdict.
+                                if matches!(outcome.exit_code, Some(0) | Some(64)) {
+                                    problems.push(format!(
+                                        "{}: rpmcrab report inconsistent: {inconsistency}",
+                                        self.step_id
+                                    ));
+                                } else {
+                                    problems.push(format!(
+                                        "{}: rpmcrab report inconsistent: {inconsistency} \
+                                         (tool exit preserved)",
+                                        self.step_id
+                                    ));
+                                }
+                            }
+                            report
+                        }
+                        Err(reason) => {
+                            if matches!(outcome.exit_code, Some(0) | Some(64)) {
+                                problems.push(format!(
+                                    "{}: rpmcrab present but broken: {reason}",
+                                    self.step_id
+                                ));
+                            }
+                            let mut report = format!("rpmcrab present but broken: {reason}\n");
+                            report.push_str(&String::from_utf8_lossy(&raw));
+                            if !report.ends_with('\n') {
+                                report.push('\n');
+                            }
+                            report.push_str(&outcome.stderr);
+                            report
+                        }
+                    }
+                };
+                // The build-log replay is the rendered
+                // report under the retained-output bound,
+                // never the raw machine document.
+                let mut bounded = BoundedStepOutput::new();
+                bounded.push(rendered.as_bytes());
+                let replay = String::from_utf8_lossy(&bounded.finish()).into_owned();
+                (
+                    Box::new(std::io::Cursor::new(rendered.into_bytes())),
+                    machine,
+                    replay,
+                )
+            }
+        };
+        let mut machine = machine;
+        let mut failures: Vec<String> = Vec::new();
+        if let (Some(file), Some(content)) = (&self.machine, machine.as_mut())
+            && let Err(message) = self.write_exclusive(file, content.as_mut())
+        {
+            failures.push(format!(
+                "{}: cannot publish captured output to {}: {message}",
+                self.step_id, file.path
+            ));
+        }
+        if let Err(message) = self.write_exclusive(&self.primary, primary.as_mut()) {
+            failures.push(format!(
+                "{}: cannot publish captured output to {}: {message}",
+                self.step_id, self.primary.path
+            ));
+        }
+        self.cleanup_spool();
+        let mut output = self.framed(&replay);
+        // Spool and inconsistency problems fail a lint
+        // verdict; a fatal tool exit already carries its
+        // verdict and keeps it, with the problem named.
+        let mut exit_code = outcome.exit_code;
+        let mut signal = outcome.signal;
+        for problem in problems.iter().chain(failures.iter()) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(problem);
+            output.push('\n');
+        }
+        if !failures.is_empty()
+            || (!problems.is_empty() && matches!(outcome.exit_code, Some(0) | Some(64) | None))
+        {
+            exit_code = Some(1);
+            signal = None;
+        }
+        StepOutcome {
+            exit_code,
+            signal,
+            output,
+            ..outcome
+        }
     }
 
     fn framed(&self, content: &str) -> String {
@@ -1316,71 +1880,164 @@ impl PreparedOutputCapture {
         framed
     }
 
-    fn publish_content(&self, outcome: StepOutcome, frame: bool) -> StepOutcome {
-        let content = outcome.output.clone();
-        match self.write_exclusive(content.as_bytes()) {
-            Ok(()) => StepOutcome {
-                output: if frame {
-                    self.framed(&content)
-                } else {
-                    content
-                },
-                ..outcome
-            },
-            Err(message) => {
-                let mut output = if frame {
-                    self.framed(&content)
-                } else {
-                    content
-                };
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
+    /// Publish a missing/broken-program note as the
+    /// primary report and, under a declared machine
+    /// artifact, its status document beside it. The
+    /// note replays unframed in the outcome, as the
+    /// noted skip always has.
+    fn publish_note(&self, note: &str, exit_code: i32, status: &str) -> StepOutcome {
+        self.cleanup_spool();
+        let mut failures: Vec<String> = Vec::new();
+        if let Some(file) = &self.machine {
+            let document = match self.capture.render {
+                CaptureRender::RpmcrabJson => {
+                    serde_json::json!({
+                        "program": "rpmcrab",
+                        "status": status,
+                        "exit_code": exit_code,
+                        "findings": [],
+                        "summary": null,
+                        "note": note.trim_end(),
+                    })
+                    .to_string()
+                        + "\n"
                 }
-                output.push_str(&format!(
-                    "{}: cannot publish captured output to {}: {message}\n",
-                    self.step_id, self.capture.path
+                CaptureRender::Verbatim => note.to_owned(),
+            };
+            let mut content = std::io::Cursor::new(document.into_bytes());
+            if let Err(message) = self.write_exclusive(file, &mut content) {
+                failures.push(format!(
+                    "{}: cannot publish captured output to {}: {message}",
+                    self.step_id, file.path
                 ));
-                StepOutcome {
-                    exit_code: Some(1),
-                    signal: None,
-                    output,
-                    ..outcome
-                }
             }
+        }
+        let mut content = std::io::Cursor::new(note.as_bytes().to_vec());
+        if let Err(message) = self.write_exclusive(&self.primary, &mut content) {
+            failures.push(format!(
+                "{}: cannot publish captured output to {}: {message}",
+                self.step_id, self.primary.path
+            ));
+        }
+        let mut output = note.to_owned();
+        for failure in &failures {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(failure);
+            output.push('\n');
+        }
+        StepOutcome {
+            exit_code: Some(if failures.is_empty() { exit_code } else { 1 }),
+            output,
+            ..Default::default()
         }
     }
 
-    /// Write `content` to the capture file exclusively:
-    /// a private temp in the validated parent directory,
-    /// canonical mode and epoch mtime pinned on the temp,
-    /// then the leaf removed and the temp hard-linked into
-    /// its place, so a symlink planted at the leaf while
-    /// the step ran is replaced as a link, never written
-    /// through, and a replant between removal and link
-    /// refuses instead of clobbering. The parent directory
-    /// must still be the validated inode by path; a swapped
-    /// parent refuses before anything in the new directory
-    /// is touched.
+    /// Reopen the spool for reading at publish, bound to
+    /// the validated primary directory.
+    fn open_spool(&self) -> Result<Option<std::fs::File>, String> {
+        let spool = self
+            .spool
+            .lock()
+            .map_err(|_| "capture spool lock poisoned".to_owned())?;
+        let Some(spool) = &*spool else {
+            return Ok(None);
+        };
+        // Flush the writer before reading the spool back.
+        if let Ok(writer) = spool.writer.lock() {
+            use std::io::Write;
+            let mut writer = writer;
+            let _ = writer.flush();
+        }
+        #[cfg(unix)]
+        {
+            let opened = rustix::fs::openat(
+                &self.primary.parent,
+                &spool.name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|error| format!("cannot read capture spool: {error}"))?;
+            Ok(Some(std::fs::File::from(opened)))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(
+                self.root
+                    .join(self.primary.parent_components.join("/"))
+                    .join(&spool.name),
+            )
+            .map(Some)
+            .map_err(|error| format!("cannot read capture spool: {error}"))
+        }
+    }
+
+    /// Remove the spool file; publication and every
+    /// note/timeout path leave no spool behind.
+    fn cleanup_spool(&self) {
+        let Ok(mut spool) = self.spool.lock() else {
+            return;
+        };
+        let Some(spool) = spool.take() else {
+            return;
+        };
+        drop(spool.writer);
+        #[cfg(unix)]
+        {
+            let _ = rustix::fs::unlinkat(
+                &self.primary.parent,
+                &spool.name,
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(
+                self.root
+                    .join(self.primary.parent_components.join("/"))
+                    .join(&spool.name),
+            );
+        }
+    }
+
+    /// Write `content` to one declared capture file
+    /// exclusively: a private temp in the validated
+    /// parent directory, canonical mode and epoch mtime
+    /// pinned on the temp, then the leaf removed and the
+    /// temp hard-linked into its place, so a symlink
+    /// planted at the leaf while the step ran is
+    /// replaced as a link, never written through, and a
+    /// replant between removal and link refuses instead
+    /// of clobbering. The parent directory must still be
+    /// the validated inode by path; a swapped parent
+    /// refuses before anything in the new directory is
+    /// touched.
     #[cfg(unix)]
-    fn write_exclusive(&self, content: &[u8]) -> Result<(), String> {
-        use std::io::Write;
+    fn write_exclusive(
+        &self,
+        file: &PreparedCaptureFile,
+        content: &mut dyn std::io::Read,
+    ) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
-        let (_, identity) = open_capture_parent(&self.root, &self.parent_components, false)
+        let (_, identity) = open_capture_parent(&self.root, &file.parent_components, false)
             .map_err(|message| {
                 format!("capture directory changed while the step ran: {message}")
             })?;
-        if identity != self.parent_identity {
+        if identity != file.parent_identity {
             return Err("capture directory changed while the step ran".to_owned());
         }
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp_name = format!(
             ".{}.capture-{}-{}",
-            self.leaf,
+            file.leaf,
             std::process::id(),
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let temp = rustix::fs::openat(
-            &self.parent,
+            &file.parent,
             &temp_name,
             rustix::fs::OFlags::WRONLY
                 | rustix::fs::OFlags::CREATE
@@ -1392,7 +2049,7 @@ impl PreparedOutputCapture {
         .map_err(|error| format!("cannot create capture temp: {error}"))?;
         let mut temp = std::fs::File::from(temp);
         let publish = (|| -> Result<(), String> {
-            temp.write_all(content)
+            std::io::copy(content, &mut temp)
                 .map_err(|error| format!("cannot write capture temp: {error}"))?;
             temp.set_permissions(std::fs::Permissions::from_mode(0o644))
                 .map_err(|error| format!("cannot pin capture mode: {error}"))?;
@@ -1411,7 +2068,7 @@ impl PreparedOutputCapture {
                     .map_err(|error| format!("cannot pin capture mtime: {error}"))?;
             }
             drop(temp);
-            match rustix::fs::unlinkat(&self.parent, &self.leaf, rustix::fs::AtFlags::empty()) {
+            match rustix::fs::unlinkat(&file.parent, &file.leaf, rustix::fs::AtFlags::empty()) {
                 Ok(()) => {}
                 Err(rustix::io::Errno::NOENT) => {}
                 Err(error) => {
@@ -1419,16 +2076,16 @@ impl PreparedOutputCapture {
                 }
             }
             rustix::fs::linkat(
-                &self.parent,
+                &file.parent,
                 &temp_name,
-                &self.parent,
-                &self.leaf,
+                &file.parent,
+                &file.leaf,
                 rustix::fs::AtFlags::empty(),
             )
             .map_err(|error| format!("cannot publish capture file exclusively: {error}"))?;
             Ok(())
         })();
-        let _ = rustix::fs::unlinkat(&self.parent, &temp_name, rustix::fs::AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&file.parent, &temp_name, rustix::fs::AtFlags::empty());
         publish
     }
 
@@ -1436,9 +2093,13 @@ impl PreparedOutputCapture {
     /// by path under the same shape judgements; the
     /// parent-swap binding is the Unix form above.
     #[cfg(not(unix))]
-    fn write_exclusive(&self, content: &[u8]) -> Result<(), String> {
-        let directory = self.root.join(self.parent_components.join("/"));
-        let target = directory.join(&self.leaf);
+    fn write_exclusive(
+        &self,
+        file: &PreparedCaptureFile,
+        content: &mut dyn std::io::Read,
+    ) -> Result<(), String> {
+        let directory = self.root.join(file.parent_components.join("/"));
+        let target = directory.join(&file.leaf);
         match std::fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 std::fs::remove_file(&target)
@@ -1454,9 +2115,184 @@ impl PreparedOutputCapture {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot judge capture file: {error}")),
         }
-        std::fs::write(&target, content)
-            .map_err(|error| format!("cannot write capture file: {error}"))
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| format!("cannot write capture file: {error}"))?;
+        std::io::copy(content, &mut out)
+            .map_err(|error| format!("cannot write capture file: {error}"))?;
+        Ok(())
     }
+}
+
+/// Render the human lint report from an rpmcrab
+/// `--format json` document: session banner, version,
+/// checks line, one line per finding record in document
+/// order, stderr diagnostics, and the summary line from
+/// the typed verdict summary. Returns the report and
+/// any inconsistency between the summary and the step
+/// verdict or the finding records; a document that is
+/// not the modelled shape at all is an error naming
+/// the field. Unknown extra fields are the tool's to
+/// add and never refuse the render.
+pub fn render_rpmcrab_report(
+    raw: &[u8],
+    stderr: &str,
+    step_exit: Option<i32>,
+) -> Result<(String, Option<String>), String> {
+    let document: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|error| format!("stdout is not an rpmcrab JSON document: {error}"))?;
+    let field = |name: &str| -> Result<&serde_json::Value, String> {
+        document
+            .get(name)
+            .ok_or_else(|| format!("rpmcrab JSON document carries no {name:?} field"))
+    };
+    let text_field = |value: &serde_json::Value, name: &str| -> Result<String, String> {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("rpmcrab JSON field {name:?} is not a string"))
+    };
+    let count_field = |value: &serde_json::Value, name: &str| -> Result<u64, String> {
+        value
+            .as_u64()
+            .ok_or_else(|| format!("rpmcrab JSON field {name:?} is not a count"))
+    };
+    let program = text_field(field("program")?, "program")?;
+    let version = text_field(field("version")?, "version")?;
+    let checks = count_field(field("checks")?, "checks")?;
+    let header_packages = count_field(field("packages")?, "packages")?;
+    let duration = field("duration_secs")?
+        .as_f64()
+        .ok_or_else(|| "rpmcrab JSON field \"duration_secs\" is not a number".to_owned())?;
+    let findings = field("findings")?
+        .as_array()
+        .ok_or_else(|| "rpmcrab JSON field \"findings\" is not an array".to_owned())?;
+    let summary = field("summary")?;
+    let summary_count = |name: &str| -> Result<u64, String> {
+        count_field(
+            summary
+                .get(name)
+                .ok_or_else(|| format!("rpmcrab JSON summary carries no {name:?} field"))?,
+            name,
+        )
+    };
+    let errors = summary_count("errors")?;
+    let warnings = summary_count("warnings")?;
+    let filtered = summary_count("filtered")?;
+    let packages = summary_count("packages")?;
+    let specfiles = summary_count("specfiles")?;
+    let summary_exit = summary
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "rpmcrab JSON summary carries no \"exit_code\" count".to_owned())?;
+    let mut inconsistencies: Vec<String> = Vec::new();
+    if program != "rpmcrab" {
+        inconsistencies.push(format!("program is {program:?}, not rpmcrab"));
+    }
+    if let Some(step_exit) = step_exit
+        && summary_exit != i64::from(step_exit)
+    {
+        inconsistencies.push(format!(
+            "summary exit_code {summary_exit} disagrees with step exit {step_exit}"
+        ));
+    }
+    if duration < 0.0 {
+        inconsistencies.push(format!("duration_secs {duration} is negative"));
+    }
+    let mut report = String::new();
+    report.push_str(
+        "============================ rpmcrab session starts ============================\n",
+    );
+    report.push_str(&format!("rpmcrab: {version}\n"));
+    report.push_str(&format!(
+        "checks: {checks}, packages: {header_packages}\n\n"
+    ));
+    let (mut error_records, mut warning_records) = (0u64, 0u64);
+    for finding in findings {
+        let level = text_field(
+            finding
+                .get("level")
+                .ok_or_else(|| "rpmcrab finding carries no \"level\" field".to_owned())?,
+            "level",
+        )?;
+        match level.as_str() {
+            "E" => error_records += 1,
+            "W" => warning_records += 1,
+            "I" => {}
+            other => {
+                return Err(format!("rpmcrab finding level {other:?} is not modelled"));
+            }
+        }
+        let check = text_field(
+            finding
+                .get("check")
+                .ok_or_else(|| "rpmcrab finding carries no \"check\" field".to_owned())?,
+            "check",
+        )?;
+        let package = text_field(
+            finding
+                .get("package")
+                .ok_or_else(|| "rpmcrab finding carries no \"package\" field".to_owned())?,
+            "package",
+        )?;
+        let arch = match finding.get("arch") {
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(value) => format!(".{}", text_field(value, "arch")?),
+        };
+        let line = match finding.get("line") {
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(value) => format!("{}:", count_field(value, "line")?),
+        };
+        let mut details = String::new();
+        if let Some(values) = finding.get("details") {
+            let values = values
+                .as_array()
+                .ok_or_else(|| "rpmcrab finding \"details\" is not an array".to_owned())?;
+            for value in values {
+                let detail = text_field(value, "details")?;
+                if !detail.is_empty() {
+                    details.push(' ');
+                    details.push_str(&detail);
+                }
+            }
+        }
+        report.push_str(&format!(
+            "{package}{arch}:{line} {level}: {check}{details}\n"
+        ));
+    }
+    if error_records != errors {
+        inconsistencies.push(format!(
+            "summary errors {errors} disagrees with {error_records} error records"
+        ));
+    }
+    if warning_records != warnings {
+        inconsistencies.push(format!(
+            "summary warnings {warnings} disagrees with {warning_records} warning records"
+        ));
+    }
+    if !stderr.trim().is_empty() {
+        if !findings.is_empty() {
+            report.push('\n');
+        }
+        report.push_str(stderr.trim_end_matches('\n'));
+        report.push('\n');
+    }
+    report.push_str(&format!(
+        " {packages} packages and {specfiles} specfiles checked; \
+         {errors} errors, {warnings} warnings, {filtered} filtered; \
+         has taken {:.1} s \n",
+        duration.max(0.0)
+    ));
+    Ok((
+        report,
+        if inconsistencies.is_empty() {
+            None
+        } else {
+            Some(inconsistencies.join("; "))
+        },
+    ))
 }
 
 /// Open the capture parent directory below `root`
@@ -2665,6 +3501,218 @@ mod tests {
         });
         assert!(outcome.timed_out);
         assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn rpmcrab_capture_step(missing_fails: bool) -> Step {
+        let capture = OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+            .with_frame("\nRPMLINT report:\n===============\n", "\n")
+            .with_rpmcrab_json(PosixPath::new("/OTHER/rpmcrab.json").unwrap());
+        let capture = if missing_fails {
+            capture.with_missing_program_failure(
+                "rpmcrab not installed in build root; this distro provisions rpmcrab, refusing to skip lint\n",
+            )
+        } else {
+            capture.with_missing_program_note(
+                "rpmcrab not installed in build root; skipping rpmcrab\n",
+            )
+        };
+        Step::build(
+            "rpmlint",
+            BuildCommand::new(
+                "/usr/bin/rpmcrab",
+                vec![
+                    "--info".to_owned(),
+                    "--format".to_owned(),
+                    "json".to_owned(),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_output_capture(capture)
+    }
+
+    const RPMCRAB_JSON: &str = "{\n  \"program\": \"rpmcrab\",\n  \"version\": \"0.4.8\",\n  \"packages\": 2,\n  \"checks\": 48,\n  \"duration_secs\": 0.1,\n  \"findings\": [{\"level\": \"W\", \"check\": \"no-url-tag\", \"package\": \"demo\", \"arch\": \"noarch\", \"line\": null, \"details\": []}],\n  \"summary\": {\"errors\": 0, \"warnings\": 1, \"filtered\": 0, \"packages\": 2, \"specfiles\": 0, \"exit_code\": 0}\n}\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn rpmcrab_capture_renders_log_and_publishes_machine_json() {
+        let root = capture_root("rpmcrab-render");
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: RPMCRAB_JSON.to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        // The machine artifact is the raw document whole;
+        // the log renders banner, finding, and the typed
+        // summary from its records.
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap(),
+            RPMCRAB_JSON
+        );
+        let log = std::fs::read_to_string(root.join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("rpmcrab session starts"), "{log}");
+        assert!(log.contains("rpmcrab: 0.4.8"), "{log}");
+        assert!(log.contains("checks: 48, packages: 2"), "{log}");
+        assert!(log.contains("demo.noarch: W: no-url-tag"), "{log}");
+        assert!(
+            log.contains(
+                " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, 0 filtered; has taken 0.1 s "
+            ),
+            "{log}"
+        );
+        // Unparseable machine output is present-but-broken:
+        // explicit in the log, raw in the machine artifact,
+        // and a lint verdict exit becomes a failure.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "not json\n".to_owned(),
+            stderr: "boom\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        let log = std::fs::read_to_string(root.join("OTHER/rpmlint.log")).unwrap();
+        assert!(log.contains("present but broken"), "{log}");
+        assert!(log.contains("not json"), "{log}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap(),
+            "not json\n"
+        );
+        // A summary disagreeing with the records is broken
+        // the same way, never rendered as a clean verdict.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(64),
+            output: RPMCRAB_JSON.replace("\"warnings\": 1", "\"warnings\": 2"),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_and_broken_program_publish_status_documents() {
+        let root = capture_root("missing-broken");
+        // Provisioned distro: absence fails, with the note
+        // in the log and an absent status document beside.
+        let capture = prepared_capture(&rpmcrab_capture_step(true), &root);
+        let outcome = capture.missing_program_outcome().expect("policy declared");
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.output.contains("refusing to skip lint"));
+        let document = std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap();
+        assert!(document.contains("\"status\":\"absent\""), "{document}");
+        assert!(document.contains("\"summary\":null"), "{document}");
+        // Old distro: absence is a noted skip, still with
+        // the status document, never a destroyed build.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.missing_program_outcome().expect("policy declared");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("skipping rpmcrab"));
+        // Present-but-broken fails explicitly in both.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let outcome = capture.broken_program_outcome("dangling symlink");
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.output.contains("present but broken"));
+        let document = std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap();
+        assert!(document.contains("\"status\":\"broken\""), "{document}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_spool_publishes_whole_past_the_bounded_retention() {
+        use std::io::Write as _;
+        let root = capture_root("spool-whole");
+        let capture = prepared_capture(&capture_step("", ""), &root);
+        // Past the 1 MiB bounded retention, with a marker
+        // in the middle the bounded replay drops.
+        let mut whole = vec![b'a'; 700_000];
+        whole.extend_from_slice(b"MIDDLE-MARKER\n");
+        whole.extend(vec![b'b'; 700_000]);
+        whole.push(b'\n');
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(&whole).unwrap();
+        }
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(64),
+            output: "bounded replay\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(64), "{}", outcome.output);
+        let published = std::fs::read(root.join("OTHER/rpmlint.log")).unwrap();
+        assert_eq!(published, whole);
+        // The spool never outlives publication.
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("OTHER"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("spool"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_epoch_zero_is_a_real_epoch() {
+        let root = capture_root("epoch-zero");
+        let log = root.join("OTHER/rpmlint.log");
+        for (epoch, epoch_mtime, mtime) in [("0", "", 1), ("", "0", 0), ("000", "", 1)] {
+            let capture = prepared_capture(&capture_step(epoch, epoch_mtime), &root);
+            let outcome = capture.publish(StepOutcome::exited(0));
+            assert_eq!(outcome.exit_code, Some(0), "{epoch} {epoch_mtime}");
+            assert_eq!(
+                std::fs::metadata(&log)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                mtime,
+                "{epoch} {epoch_mtime}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_state_distinguishes_absent_from_broken() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = capture_root("program-state");
+        let program = root.join("rpmcrab");
+        assert_eq!(classify_program_path(&program), ProgramState::Absent);
+        // Dangling symlink: present, broken.
+        std::os::unix::fs::symlink(root.join("gone"), &program).unwrap();
+        assert!(matches!(
+            classify_program_path(&program),
+            ProgramState::Broken(_)
+        ));
+        std::fs::remove_file(&program).unwrap();
+        // Non-executable regular file: present, broken.
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            classify_program_path(&program),
+            ProgramState::Broken(_)
+        ));
+        // Executable regular file, and a symlink to one.
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(classify_program_path(&program), ProgramState::Present);
+        let link = root.join("rpmcrab-link");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        assert_eq!(classify_program_path(&link), ProgramState::Present);
+        // Directory: present, broken.
+        assert!(matches!(
+            classify_program_path(&root.join("OTHER")),
+            ProgramState::Broken(_)
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

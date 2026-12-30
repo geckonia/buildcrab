@@ -3110,6 +3110,12 @@ pub struct ProcessOutcome {
     /// retained-output bound with a truncation marker
     /// naming dropped bytes.
     pub output: String,
+    /// The process's stderr alone, bounded as `output`.
+    pub stderr: String,
+    /// Writing a declared capture spool failed naming
+    /// the error; publication fails explicitly instead
+    /// of publishing a truncated report.
+    pub spool_error: Option<String>,
     /// The timeout expired, killing the process or
     /// ending a busy-spawn retry before it started.
     pub timed_out: bool,
@@ -3150,6 +3156,33 @@ pub trait ProcessExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
     ) -> Result<ProcessOutcome, ProcessError>;
+
+    /// Execute spooling the process's full stdout to
+    /// `spool` beside the bounded retention: a declared
+    /// output capture publishes the spool whole. The
+    /// default writes the bounded outcome output, which
+    /// is all a fake executor captured; the system
+    /// executor spools every chunk as it drains.
+    fn execute_spooled(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+        spool: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    ) -> Result<ProcessOutcome, ProcessError> {
+        let mut outcome = self.execute(invocation, timeout)?;
+        use std::io::Write;
+        let written = spool
+            .lock()
+            .map_err(|_| "capture spool lock poisoned".to_owned())
+            .and_then(|mut file| {
+                file.write_all(outcome.output.as_bytes())
+                    .map_err(|error| format!("cannot spool captured output: {error}"))
+            });
+        if let Err(error) = written {
+            outcome.spool_error = Some(error);
+        }
+        Ok(outcome)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3905,9 +3938,11 @@ pub fn kill_process_group(pid: u32) {
     let _ = pid;
 }
 
-/// One chunk from a step output reader thread.
+/// One chunk from a step output reader thread, tagged
+/// by stream so a declared capture spools stdout whole
+/// and keeps stderr apart from the machine document.
 enum OutputChunk {
-    Data(Vec<u8>),
+    Data { stdout: bool, bytes: Vec<u8> },
     ReadError(String),
     Done,
 }
@@ -3917,6 +3952,8 @@ enum OutputChunk {
 fn collect_chunks(
     receiver: &std::sync::mpsc::Receiver<OutputChunk>,
     output: &mut BoundedStepOutput,
+    stdout: &mut BoundedStepOutput,
+    stderr: &mut BoundedStepOutput,
     readers_done: &mut usize,
     readers: usize,
     wait: std::time::Duration,
@@ -3935,9 +3972,20 @@ fn collect_chunks(
             return false;
         }
         match receiver.recv_timeout(deadline - now) {
-            Ok(OutputChunk::Data(chunk)) => output.push(&chunk),
+            Ok(OutputChunk::Data {
+                stdout: is_stdout,
+                bytes,
+            }) => {
+                output.push(&bytes);
+                if is_stdout {
+                    stdout.push(&bytes);
+                } else {
+                    stderr.push(&bytes);
+                }
+            }
             Ok(OutputChunk::ReadError(message)) => {
                 output.push(message.as_bytes());
+                stderr.push(message.as_bytes());
                 *readers_done += 1;
             }
             Ok(OutputChunk::Done) => *readers_done += 1,
@@ -3952,7 +4000,16 @@ impl ProcessExecutor for SystemExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
     ) -> Result<ProcessOutcome, ProcessError> {
-        self.execute_within(invocation, timeout, ExecutorBounds::default())
+        self.execute_within(invocation, timeout, ExecutorBounds::default(), None)
+    }
+
+    fn execute_spooled(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+        spool: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    ) -> Result<ProcessOutcome, ProcessError> {
+        self.execute_within(invocation, timeout, ExecutorBounds::default(), Some(spool))
     }
 }
 
@@ -3966,6 +4023,7 @@ impl SystemExecutor {
         invocation: &Invocation,
         timeout: Option<std::time::Duration>,
         bounds: ExecutorBounds,
+        spool: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
     ) -> Result<ProcessOutcome, ProcessError> {
         use std::io::Read;
         use std::process::Stdio;
@@ -4029,6 +4087,8 @@ impl SystemExecutor {
                     exit_code: None,
                     signal: None,
                     output: String::new(),
+                    stderr: String::new(),
+                    spool_error: None,
                     timed_out: true,
                 });
             }
@@ -4071,7 +4131,10 @@ impl SystemExecutor {
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         Ok(read) => {
                             if sender
-                                .send(OutputChunk::Data(buffer[..read].to_vec()))
+                                .send(OutputChunk::Data {
+                                    stdout: name == "stdout",
+                                    bytes: buffer[..read].to_vec(),
+                                })
                                 .is_err()
                             {
                                 return;
@@ -4097,6 +4160,14 @@ impl SystemExecutor {
         // so a spewing step cannot grow engine memory or
         // block on a full pipe.
         let mut output = BoundedStepOutput::new();
+        // Stdout spools whole to a declared capture; its
+        // bounded retention here is discarded, stderr
+        // retention is reported apart from the combined.
+        let mut stdout = match spool {
+            Some(spool) => BoundedStepOutput::new().with_spool(spool),
+            None => BoundedStepOutput::new(),
+        };
+        let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let mut timed_out = false;
         let status = loop {
@@ -4111,6 +4182,8 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
+                &mut stdout,
+                &mut stderr,
                 &mut readers_done,
                 readers,
                 collect_wait,
@@ -4134,6 +4207,8 @@ impl SystemExecutor {
                                 collect_chunks(
                                     &receiver,
                                     &mut output,
+                                    &mut stdout,
+                                    &mut stderr,
                                     &mut readers_done,
                                     readers,
                                     bounds.drain_grace,
@@ -4156,6 +4231,8 @@ impl SystemExecutor {
                     collect_chunks(
                         &receiver,
                         &mut output,
+                        &mut stdout,
+                        &mut stderr,
                         &mut readers_done,
                         readers,
                         bounds.drain_grace,
@@ -4171,6 +4248,8 @@ impl SystemExecutor {
         if !collect_chunks(
             &receiver,
             &mut output,
+            &mut stdout,
+            &mut stderr,
             &mut readers_done,
             readers,
             bounds.drain_grace,
@@ -4182,6 +4261,8 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
+                &mut stdout,
+                &mut stderr,
                 &mut readers_done,
                 readers,
                 bounds.drain_grace,
@@ -4198,6 +4279,8 @@ impl SystemExecutor {
             exit_code: status.code(),
             signal,
             output: String::from_utf8_lossy(&output.finish()).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.finish()).into_owned(),
+            spool_error: stdout.take_spool_error(),
             timed_out,
         })
     }
@@ -4570,59 +4653,119 @@ impl StepExecutor for ContainerExecutor {
             CapturePreparation::Ready(capture) => Some(capture),
         };
         if let Some(capture) = &capture
-            && capture.missing_program_note().is_some()
+            && capture.missing_program().is_some()
         {
-            // Prove absence inside the image before noting
-            // the skip: a typed `test -x` probe in the same
-            // container shape, never a shell. A relative
-            // program cannot be probed this way and refuses
-            // instead of guessing from an exit code.
+            // Prove the program state inside the image
+            // before publishing any note: typed `test`
+            // probes in the same container shape, never a
+            // shell. Absent is neither `-e` nor `-L`;
+            // present but not a regular executable file
+            // is broken explicitly, never a noted skip —
+            // the same judgement the in-root executor
+            // makes host-side. A relative program cannot
+            // be probed this way and refuses instead of
+            // guessing from an exit code.
             let program = step.command.program();
             if !program.starts_with('/') {
                 return Err(ExecutorError::unsupported(format!(
-                    "unsupported: step {:?} declares a missing-program note for                      relative program {program:?}, which the container executor                      cannot prove absent; refusing",
+                    "unsupported: step {:?} declares a missing-program policy for \
+                     relative program {program:?}, which the container executor \
+                     cannot prove absent; refusing",
                     step.id
                 )));
             }
-            let mut probe_spec = spec.clone();
-            probe_spec.command =
-                BuildCommand::new("/usr/bin/test", vec!["-x".to_owned(), program.to_owned()])
+            let mut probe = |args: Vec<String>| -> Result<bool, ExecutorError> {
+                let mut probe_spec = spec.clone();
+                probe_spec.command = BuildCommand::new("/usr/bin/test", args)
                     .map_err(|error| ExecutorError::invocation(error.to_string()))?;
-            let probe_invocation = build_invocation(&probe_spec)
-                .map_err(|error| ExecutorError::invocation(error.to_string()))?;
-            let probe = self
-                .executor
-                .execute(&probe_invocation, timeout)
-                .map_err(|error| ExecutorError::spawn(error.to_string()))?;
-            match probe.exit_code {
-                Some(0) if !probe.timed_out => {}
-                Some(1) if !probe.timed_out => {
-                    if let Some(outcome) = capture.missing_program_outcome() {
-                        return Ok(outcome);
-                    }
-                }
-                _ => {
-                    return Err(ExecutorError::other(format!(
-                        "step {:?}: cannot prove program {program:?} present or                          absent in the container image: probe exited {:?}                          (signal {:?}, timed out {}): {}",
+                let probe_invocation = build_invocation(&probe_spec)
+                    .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+                let probe = self
+                    .executor
+                    .execute(&probe_invocation, timeout)
+                    .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+                match probe.exit_code {
+                    Some(0) if !probe.timed_out => Ok(true),
+                    Some(1) if !probe.timed_out => Ok(false),
+                    _ => Err(ExecutorError::other(format!(
+                        "step {:?}: cannot prove program {program:?} present or \
+                         absent in the container image: probe exited {:?} \
+                         (signal {:?}, timed out {}): {}",
                         step.id,
                         probe.exit_code,
                         probe.signal,
                         probe.timed_out,
                         probe.output.trim()
+                    ))),
+                }
+            };
+            let present = probe(vec![
+                "-e".to_owned(),
+                program.to_owned(),
+                "-o".to_owned(),
+                "-L".to_owned(),
+                program.to_owned(),
+            ])?;
+            if !present {
+                if let Some(outcome) = capture.missing_program_outcome() {
+                    return Ok(outcome);
+                }
+            } else {
+                let executable = probe(vec![
+                    "-f".to_owned(),
+                    program.to_owned(),
+                    "-a".to_owned(),
+                    "-x".to_owned(),
+                    program.to_owned(),
+                ])?;
+                if !executable {
+                    return Ok(capture.broken_program_outcome(&format!(
+                        "program {program} is present in the container image but is \
+                         not a regular executable file"
                     )));
                 }
             }
         }
         let invocation = build_invocation(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
-        let outcome = self
-            .executor
-            .execute(&invocation, timeout)
-            .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+        // A declared capture spools the step's full
+        // stdout host-side; publication never publishes
+        // the bounded retention as the report.
+        let (spool, spool_error) = match &capture {
+            Some(capture) => match capture.spool_writer() {
+                Ok(spool) => (Some(spool), None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (None, None),
+        };
+        let executed = match spool {
+            Some(spool) => self.executor.execute_spooled(&invocation, timeout, spool),
+            None => self.executor.execute(&invocation, timeout),
+        };
+        let outcome = match executed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A spawn failure beside a declared
+                // missing-program policy is a
+                // present-but-broken program (a bad
+                // interpreter, an exec format the probe
+                // cannot see): publish the explicit note
+                // instead of a bare spawn error with no
+                // report artifact.
+                if let Some(capture) = &capture
+                    && capture.missing_program().is_some()
+                {
+                    return Ok(capture.broken_program_outcome(&format!("cannot spawn: {error}")));
+                }
+                return Err(ExecutorError::spawn(error.to_string()));
+            }
+        };
         let outcome = StepOutcome {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
             output: outcome.output,
+            stderr: outcome.stderr,
+            spool_error: outcome.spool_error.or(spool_error),
             timed_out: outcome.timed_out,
         };
         let outcome = match &capture {
@@ -8210,14 +8353,23 @@ mod tests {
         // starve the timeout check behind the queue.
         let (sender, receiver) = std::sync::mpsc::channel::<OutputChunk>();
         for _ in 0..1_000_000 {
-            sender.send(OutputChunk::Data(vec![b'x'; 64])).unwrap();
+            sender
+                .send(OutputChunk::Data {
+                    stdout: true,
+                    bytes: vec![b'x'; 64],
+                })
+                .unwrap();
         }
         let mut output = BoundedStepOutput::new();
+        let mut stdout = BoundedStepOutput::new();
+        let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let started = std::time::Instant::now();
         let finished = collect_chunks(
             &receiver,
             &mut output,
+            &mut stdout,
+            &mut stderr,
             &mut readers_done,
             1,
             std::time::Duration::from_millis(10),
@@ -8379,6 +8531,7 @@ mod tests {
                     remove_wait: std::time::Duration::from_secs(30),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert!(outcome.timed_out);
@@ -8456,6 +8609,7 @@ mod tests {
                         remove_wait: std::time::Duration::from_millis(400),
                         ..ExecutorBounds::default()
                     },
+                    None,
                 )
                 .unwrap();
             assert!(outcome.timed_out, "stale_cidfile={stale_cidfile}");
@@ -9092,6 +9246,7 @@ mod tests {
                     spawn_wait: std::time::Duration::from_millis(200),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap_err();
         assert_eq!(error.kind, std::io::ErrorKind::ExecutableFileBusy);
@@ -9148,6 +9303,7 @@ mod tests {
                     remove_wait: std::time::Duration::from_millis(300),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert!(outcome.timed_out, "{outcome:?}");
@@ -9634,6 +9790,7 @@ mod tests {
                     drain_grace: std::time::Duration::from_secs(30),
                     ..ExecutorBounds::default()
                 },
+                None,
             )
             .unwrap();
         assert_eq!(outcome.exit_code, Some(0));

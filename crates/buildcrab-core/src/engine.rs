@@ -1148,6 +1148,7 @@ fn output_matches_artifact(output: &crate::backend::Output, artifact: &ArtifactR
         | "sbom"
         | "flatpak-bundle"
         | "rpmlint"
+        | "rpmcrab"
         | "modulemd"
         | "generated-buildreqs"
         | "preinstallimage-info"

@@ -191,7 +191,9 @@ impl std::fmt::Display for ReproError {
 impl std::error::Error for ReproError {}
 
 fn plausible(field: &'static str, epoch: u64) -> Result<u64, ReproError> {
-    if epoch == 0 || epoch > MAX_SOURCE_DATE_EPOCH {
+    // Zero is a real epoch and validates as-is; only
+    // past the plausible ceiling refuses.
+    if epoch > MAX_SOURCE_DATE_EPOCH {
         return Err(ReproError::ImplausibleEpoch { field, epoch });
     }
     Ok(epoch)
@@ -1193,20 +1195,32 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(future, ReproError::FutureEpoch { .. }));
-        for epoch in [0, MAX_SOURCE_DATE_EPOCH + 1] {
-            let err = derive_source_date_epoch(
+        // Zero validates as-is; past the ceiling refuses.
+        assert_eq!(
+            derive_source_date_epoch(
                 &SdeInputs {
-                    declared_epoch: Some(epoch),
+                    declared_epoch: Some(0),
                     ..SdeInputs::default()
                 },
-                u64::MAX,
+                NOW,
             )
-            .unwrap_err();
-            assert!(
-                matches!(err, ReproError::ImplausibleEpoch { .. }),
-                "{epoch}"
-            );
-        }
+            .unwrap()
+            .epoch(),
+            0
+        );
+        let epoch = MAX_SOURCE_DATE_EPOCH + 1;
+        let err = derive_source_date_epoch(
+            &SdeInputs {
+                declared_epoch: Some(epoch),
+                ..SdeInputs::default()
+            },
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ReproError::ImplausibleEpoch { .. }),
+            "{epoch}"
+        );
     }
 
     #[test]
@@ -1450,7 +1464,11 @@ mod tests {
         for key in ["HOME", "USER", "PATH", "TMPDIR"] {
             assert!(!env.contains_key(key), "{key}");
         }
-        assert!(canonical_build_environment(0).is_err());
+        // Zero is a real epoch and validates as-is.
+        assert_eq!(
+            canonical_build_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
         assert!(canonical_build_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
 
         let deb = deb_profile_environment(1_700_000_000).unwrap();
@@ -1470,7 +1488,10 @@ mod tests {
         assert_eq!(apk["SOURCE_DATE_EPOCH"], "1700000000");
         assert_eq!(apk["PACKAGER"], CANONICAL_PACKAGER);
         assert_eq!(apk["TZ"], "UTC");
-        assert!(apk_profile_environment(0).is_err());
+        assert_eq!(
+            apk_profile_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
 
         let arch = arch_profile_environment(1_700_000_000).unwrap();
         assert_eq!(arch["SOURCE_DATE_EPOCH"], "1700000000");
@@ -1483,20 +1504,29 @@ mod tests {
         assert_eq!(flatpak["SOURCE_DATE_EPOCH"], "1700000000");
         assert_eq!(flatpak["TZ"], "UTC");
         assert_eq!(flatpak["LC_ALL"], "C.UTF-8");
-        assert!(flatpak_profile_environment(0).is_err());
+        assert_eq!(
+            flatpak_profile_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
 
         let preinstall = preinstallimage_profile_environment(1_700_000_000).unwrap();
         assert_eq!(preinstall["SOURCE_DATE_EPOCH"], "1700000000");
         assert_eq!(preinstall["TZ"], "UTC");
         assert_eq!(preinstall["HOSTNAME"], CANONICAL_HOSTNAME);
-        assert!(preinstallimage_profile_environment(0).is_err());
+        assert_eq!(
+            preinstallimage_profile_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
         assert!(preinstallimage_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
 
         let productcompose = productcompose_profile_environment(1_700_000_000).unwrap();
         assert_eq!(productcompose["SOURCE_DATE_EPOCH"], "1700000000");
         assert_eq!(productcompose["TZ"], "UTC");
         assert_eq!(productcompose["HOSTNAME"], CANONICAL_HOSTNAME);
-        assert!(productcompose_profile_environment(0).is_err());
+        assert_eq!(
+            productcompose_profile_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
         assert!(productcompose_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
 
         let kiwi = kiwi_profile_environment(1_700_000_000).unwrap();
@@ -1505,7 +1535,10 @@ mod tests {
         assert_eq!(kiwi["LC_ALL"], "C.UTF-8");
         assert_eq!(kiwi["HOSTNAME"], CANONICAL_HOSTNAME);
         assert_eq!(kiwi["PYTHONHASHSEED"], "0");
-        assert!(kiwi_profile_environment(0).is_err());
+        assert_eq!(
+            kiwi_profile_environment(0).unwrap()["SOURCE_DATE_EPOCH"],
+            "0"
+        );
         assert!(kiwi_profile_environment(MAX_SOURCE_DATE_EPOCH + 1).is_err());
         // Every pinned compressor is single-threaded; the
         // stock zstd line's -T0 never survives the profile.

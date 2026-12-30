@@ -2354,66 +2354,55 @@ fn substitute_known(
         .replace("<name>", package))
 }
 
+/// The one refusal for an EVR part that cannot be judged
+/// at planning.
+fn evr_refusal(line: &str, placeholder: &str) -> BackendError {
+    directive_refusal(
+        line,
+        &format!(
+            "removes against a {placeholder} entry and the spec value is not a literal that can be judged at planning"
+        ),
+    )
+}
+
 /// A literal version/release the summary carries, for
 /// judging a `-regex` removal against an accumulated entry
 /// carrying `<version>`/`<release>`/`<evr>`: a macro value
 /// cannot be judged at planning, so the removal refuses
 /// instead of matching a guessed expansion.
-fn literal_evr_part<'a>(
-    summary: &'a SpecSummary,
-    placeholder: &str,
-    line: &str,
-) -> Result<Option<&'a str>, BackendError> {
-    let literal = |value: &'a str| {
-        (!value.is_empty()
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^')))
-        .then_some(value)
-    };
-    let value =
-        match placeholder {
-            "<version>" => literal(&summary.version),
-            "<release>" => literal(&summary.release),
-            "<evr>" => {
-                if summary.epoch.as_deref().is_some_and(|epoch| {
-                    epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit())
-                }) {
-                    None
-                } else {
-                    return Ok(None);
-                }
-            }
-            _ => None,
-        };
-    match value {
-        Some(value) => Ok(Some(value)),
-        None => Err(directive_refusal(
-            line,
-            &format!(
-                "removes against a {placeholder} entry and the spec value is not a literal that can be judged at planning"
-            ),
-        )),
-    }
-}
-
-/// A `<version>`/`<release>` value for removal matching:
-/// `literal_evr_part` errors on a non-literal value, so a
-/// missing part here refuses naming the directive instead
-/// of substituting an empty EVR part.
 fn literal_evr_value<'a>(
     summary: &'a SpecSummary,
     placeholder: &str,
     line: &str,
 ) -> Result<&'a str, BackendError> {
-    literal_evr_part(summary, placeholder, line)?.ok_or_else(|| {
-        directive_refusal(
-            line,
-            &format!(
-                "removes against a {placeholder} entry and the spec value is not a literal that can be judged at planning"
-            ),
-        )
-    })
+    let value = match placeholder {
+        "<version>" => &summary.version,
+        "<release>" => &summary.release,
+        _ => return Err(evr_refusal(line, placeholder)),
+    };
+    let literal = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'));
+    if literal {
+        Ok(value)
+    } else {
+        Err(evr_refusal(line, placeholder))
+    }
+}
+
+/// Epoch validation for an `<evr>` removal entry: a
+/// non-digit epoch cannot be judged at planning.
+fn validate_epoch(summary: &SpecSummary, line: &str) -> Result<(), BackendError> {
+    if summary
+        .epoch
+        .as_deref()
+        .is_some_and(|epoch| epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()))
+    {
+        Err(evr_refusal(line, "<evr>"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Resolve `<version>`/`<release>`/`<evr>` in one string
@@ -2427,7 +2416,7 @@ fn resolve_for_match(
 ) -> Result<String, BackendError> {
     let mut resolved = value.to_owned();
     if resolved.contains("<evr>") {
-        literal_evr_part(summary, "<evr>", line)?;
+        validate_epoch(summary, line)?;
         let version = literal_evr_value(summary, "<version>", line)?;
         let release = literal_evr_value(summary, "<release>", line)?;
         let evr = match &summary.epoch {

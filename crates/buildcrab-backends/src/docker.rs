@@ -137,7 +137,9 @@
 //! its own environment, and identity/path defaults
 //! (`HOME`, `PATH`, the UTS hostname) the base image
 //! and executor declare, stay declared-input-shaped,
-//! detected by the perturbed-rerun gate. An
+//! detected by the perturbed-rerun gate only when the
+//! chosen perturbations trigger it in the compared
+//! outputs. An
 //! epoch-less build is stock exact and
 //! carries no profile. Build
 //! arguments are modelled: each

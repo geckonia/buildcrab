@@ -33,9 +33,12 @@ Integration with geectl and OBS:
 [`docs/integration.md`](docs/integration.md).
 
 Engine info reports each backend's parity record
-machine-readably. Builds are reproducible on every tuple:
-identical declared inputs produce hash-exact artifacts, with
-ambient inputs faked or scrubbed. Where
+machine-readably. Reproducibility is the intended
+invariant on every tuple: identical declared inputs
+produce hash-exact artifacts, with ambient inputs faked
+or scrubbed; where a backend tool still writes unpinned
+internal bytes, that shape is a gap to fix, not a bound
+(see `docs/reproducible-builds.md`). Where
 stock suse-build output is not reproducible, buildcrab
 diverges to the reproducible behaviour instead of matching
 stock, and names the difference in `waived_differences`.

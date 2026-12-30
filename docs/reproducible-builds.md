@@ -1,12 +1,20 @@
 # Reproducible builds
 
-Builds are reproducible: identical declared inputs produce
-hash-exact artifacts on every tuple the engine builds, with
-ambient inputs faked or scrubbed by the canonical
-environment below. Reproducibility is engine behaviour, not
-a per-tuple claim: engine info carries no reproducibility
-axis, and no tuple needs a validation run before the
-behaviour applies. The core surface is
+Reproducibility is the intended invariant on every tuple
+the engine builds: identical declared inputs produce
+hash-exact artifacts, with ambient inputs faked or
+scrubbed by the canonical environment below. It is engine
+behaviour, not a per-tuple claim: engine info carries no
+reproducibility axis, and no tuple needs a validation run
+before the behaviour applies. That invariant is not yet
+established everywhere it applies: where a backend tool
+writes bytes the profile does not pin — productcompose
+tree, iso, and report contents, and kiwi archive-internal
+bytes (below) — those bytes stay the tool's own and can
+still vary with a tool-internal timestamp or ordering the
+environment and umask do not reach. Such a shape is a gap
+to fix as found, not a bound on the invariant and not a
+reason to gate the tuple. The core surface is
 `buildcrab-core::reproducible`; the rpm, deb, arch, apk,
 flatpak, preinstallimage, productcompose, and kiwi
 backends consume it as a profile (below). Where stock
@@ -74,7 +82,10 @@ content cannot be post-normalized semantically, and
 cryptographic randomness is never faked. Such escapes fail the
 perturbed-rerun gate or go through the escape hatch; they are
 never comparator-normalized. Clock virtualization is not part
-of the bound.
+of the bound. The gate detects only differences the chosen
+perturbations trigger in the compared outputs; a clean rerun
+does not establish that every source of variation would be
+detected.
 
 ## Hash manifest
 
@@ -390,7 +401,9 @@ stay executor-owned.
   environment, and identity/path defaults (`HOME`,
   `PATH`, the UTS hostname) the base image and
   executor declare, stay declared-input-shaped,
-  detected by the perturbed-rerun gate.
+  detected by the perturbed-rerun gate only when the
+  chosen perturbations trigger it in the compared
+  outputs.
 
 - flatpak: the builder argv carries
   `--override-source-date-epoch=<declared epoch>`,
@@ -542,4 +555,9 @@ stay executor-owned.
   judged epoch, declared or flag-only alike; an
   explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
   alone there, as on the build steps, and arms no pin.
-  The kiwi-internal shapes are outside the bound.
+  The unmodelled kiwi-internal shapes are the
+  archive-internal bytes above; the perturbed rerun
+  detects only differences its chosen perturbations
+  trigger in the compared outputs, so a clean rerun
+  does not establish that every source of
+  archive-internal variation will be detected.

@@ -2060,10 +2060,22 @@ run_arm() {
     # before recording anything): baseline pins the first
     # allowed CPU, perturbed the first two. Fewer than two
     # allowed CPUs refuses the arm instead of assuming
-    # CPUs 0 and 1 exist.
+    # CPUs 0 and 1 exist. A host without an affinity API
+    # (macOS, where the worker is a Linux container in a
+    # VM) proposes CPUs 0 and 1 when it reports at least
+    # two CPUs; worker-entry still verifies the effective
+    # mask inside the worker and refuses a pin that does
+    # not land, so the proposal is never taken on trust.
     local repro_cpus=""
     if [ -n "${3:-}" ]; then
-        repro_cpus="$(budget_run_bounded 30 python3 -c 'import os; print(",".join(str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]))')" || repro_cpus=""
+        repro_cpus="$(budget_run_bounded 30 python3 -c '
+import os
+affinity = getattr(os, "sched_getaffinity", None)
+if affinity is not None:
+    print(",".join(str(cpu) for cpu in sorted(affinity(0))[:2]))
+elif (os.cpu_count() or 0) >= 2:
+    print("0,1")
+')" || repro_cpus=""
         case "$repro_cpus" in
             *,*) ;;
             *)

@@ -821,6 +821,11 @@ binfmt_overlay_case() {
     || fail_test "emulated leg gets no binfmt overlay"
 [ -z "$(binfmt_overlay_case aarch64 aarch64)" ] \
     || fail_test "native aarch64 leg gets the binfmt overlay"
+[ -z "$(binfmt_overlay_case aarch64 arm64)" ] \
+    || fail_test "native aarch64 leg on a macOS arm64 host gets the binfmt overlay"
+[ "$(binfmt_overlay_case x86_64 arm64)" \
+    = "$HARNESS_DIR/docker-compose.worker-binfmt.yml" ] \
+    || fail_test "emulated x86_64 leg on a macOS arm64 host gets no binfmt overlay"
 [ -z "$(binfmt_overlay_case x86_64 x86_64)" ] \
     || fail_test "native x86_64 leg gets the binfmt overlay"
 for emulated in ppc64le s390x riscv64; do

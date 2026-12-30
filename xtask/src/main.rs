@@ -209,10 +209,33 @@ fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
                     None => return None,
                 }
                 (bytes.get(j) == Some(&b'\'')).then_some(j + 1)
-            } else if bytes.get(i + 2) == Some(&b'\'') {
-                Some(i + 3)
             } else {
-                None
+                // One whole char, multi-byte included:
+                // a lifetime (`'a`, `'static`) has no
+                // closing quote after its first char and
+                // does not skip. Without the width, the
+                // closing quote of `'é'` reads as the
+                // opening quote of the next literal and
+                // unbalances the span around it.
+                let first = *bytes.get(i + 1)?;
+                if first == b'\'' || first == b'\n' || first == b'\r' {
+                    return None;
+                }
+                let width = match first {
+                    0x00..=0x7f => 1,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => return None,
+                };
+                let end = i + 1 + width;
+                if bytes
+                    .get(i + 2..end)
+                    .is_none_or(|rest| rest.iter().any(|byte| !(0x80..=0xbf).contains(byte)))
+                {
+                    return None;
+                }
+                (bytes.get(end) == Some(&b'\'')).then_some(end + 1)
             }
         }
         b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -238,16 +261,20 @@ fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
             }
             Some(i)
         }
-        b'r' | b'b'
+        b'r' | b'b' | b'c'
             if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') =>
         {
             // A raw string r"..." / r#"..."# (byte form
-            // br#...# alike); a plain identifier is not.
+            // br#...# and C form cr#...# alike); a plain
+            // identifier is not. A plain byte or C
+            // string skips at its quote instead.
             let mut j = i + 1;
-            if bytes[i] == b'b' && bytes.get(j) == Some(&b'r') {
-                j += 1;
-            } else if bytes[i] == b'b' {
-                return None;
+            if matches!(bytes[i], b'b' | b'c') {
+                if bytes.get(j) == Some(&b'r') {
+                    j += 1;
+                } else {
+                    return None;
+                }
             }
             let hashes = bytes[j..].iter().take_while(|b| **b == b'#').count();
             if bytes.get(j + hashes) != Some(&b'"') {
@@ -2262,6 +2289,22 @@ mod tests {
         );
         let counts = count_production(&text);
         assert_eq!(counts.get("script-const"), Some(&1), "{counts:?}");
+        // A multi-byte char literal beside a brace char
+        // and a raw C string carrying a quote and brace
+        // do not unbalance the module span either: both
+        // literals skip whole.
+        for literal in [
+            "const C: [char; 2] = ['é','{'];",
+            "const S: &std::ffi::CStr = cr#\"\"}\"#;",
+        ] {
+            let text = format!("#[cfg(test)]\nmod tests {{ {literal} {script} }}\n{script}\n");
+            let counts = count_production(&text);
+            assert_eq!(
+                counts.get("script-const"),
+                Some(&1),
+                "{literal}: {counts:?}"
+            );
+        }
         // A leading inner test-only cfg gates the file.
         let text = format!("#![cfg(test)]\n{script}\n{shell}\n");
         assert!(count_production(&text).is_empty());

@@ -309,23 +309,17 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
             oci,
         } => {
             // Ancestors are contained; the final
-            // component is judged here. A symlinked
-            // archive pins as found, recorded, whichever
-            // way it resolves and whether or not it
-            // would retar: retar never replaces the link
-            // and the pin never chmods through it, the
-            // same record the kiwi archive pin makes.
+            // component is judged here. A symlinked,
+            // non-regular, or hardlinked archive pins as
+            // found, recorded, whichever way a link
+            // resolves and whether or not it would
+            // retar: retar never opens or replaces it
+            // and the pin never chmods or stamps through
+            // a shared inode, the same record the kiwi
+            // archive pin makes.
             let archive = ctx.resolve(archive)?;
-            if is_symlink(&archive) {
-                ctx.line(
-                    serde_json::json!({
-                        "record": "archive-pin",
-                        "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
-                        "retar": "skipped-as-found",
-                        "detail": "archive is a symlink",
-                    })
-                    .to_string(),
-                );
+            if let Some(detail) = archive_pin_skip_detail(&archive) {
+                record_archive_pin_skipped(ctx, &archive, detail.to_owned());
                 return Ok(());
             }
             ctx.contained(&archive)?;
@@ -334,15 +328,7 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
                 // as found, recorded, instead of failing
                 // the pin whole.
                 if let Err(error) = retar_pinned(&archive, *epoch) {
-                    ctx.line(
-                        serde_json::json!({
-                            "record": "archive-pin",
-                            "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
-                            "retar": "skipped-as-found",
-                            "detail": error,
-                        })
-                        .to_string(),
-                    );
+                    record_archive_pin_skipped(ctx, &archive, error);
                 }
             }
             pin_file(&archive, *epoch)
@@ -377,6 +363,41 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// Why an archive pins as found instead of retarring
+/// and pinning: a symlink (retar would replace the
+/// link, the pin would chmod through it), a
+/// non-regular file (retar would open a special file,
+/// the pin would stamp it), or a hardlink (the pin
+/// would chmod and stamp the shared inode through
+/// every other name, inside the root or outside it).
+/// A missing archive is none of these: it errors as
+/// before instead of recording as found.
+fn archive_pin_skip_detail(path: &Path) -> Option<&'static str> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        Some("archive is a symlink")
+    } else if !metadata.is_file() {
+        Some("archive is not a regular file")
+    } else if hardlinked(path) {
+        Some("archive is hardlinked, shared inode left as found")
+    } else {
+        None
+    }
+}
+
+/// One machine record for an archive left as found.
+fn record_archive_pin_skipped(ctx: &mut Context<'_>, archive: &Path, detail: String) {
+    ctx.line(
+        serde_json::json!({
+            "record": "archive-pin",
+            "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "retar": "skipped-as-found",
+            "detail": detail,
+        })
+        .to_string(),
+    );
 }
 
 /// Set `mode` without following a final symlink: a
@@ -2104,31 +2125,25 @@ fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Resul
         ));
     }
     for archive in &archives {
-        // A symlinked archive name pins as found,
-        // recorded: retar and the sidecar never read
-        // or write through it out of the directory.
+        // A symlinked, non-regular, or hardlinked
+        // archive name pins as found, recorded: retar
+        // and the sidecar never read or write through
+        // it out of the directory, open a special
+        // file, or replace a shared inode's name.
         if is_symlink(archive) || ctx.contained(archive).is_err() {
-            ctx.line(
-                serde_json::json!({
-                    "record": "archive-pin",
-                    "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
-                    "retar": "skipped-as-found",
-                    "detail": "archive is a symlink or resolves outside the root",
-                })
-                .to_string(),
+            record_archive_pin_skipped(
+                ctx,
+                archive,
+                "archive is a symlink or resolves outside the root".to_owned(),
             );
             continue;
         }
+        if let Some(detail) = archive_pin_skip_detail(archive) {
+            record_archive_pin_skipped(ctx, archive, detail.to_owned());
+            continue;
+        }
         if let Err(error) = retar_pinned(archive, epoch) {
-            ctx.line(
-                serde_json::json!({
-                    "record": "archive-pin",
-                    "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
-                    "retar": "skipped-as-found",
-                    "detail": error,
-                })
-                .to_string(),
-            );
+            record_archive_pin_skipped(ctx, archive, error);
         }
         let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
         if sidecar.exists() || is_symlink(&sidecar) {
@@ -2905,6 +2920,165 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_pin_hardlinked_records_as_found() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A hardlinked archive records skipped-as-found
+        // with and without the OCI retar: retar never
+        // replaces the shared name and the pin never
+        // chmods or stamps the shared inode, so the
+        // outside name keeps bytes, mode, and mtime.
+        for oci in [false, true] {
+            let root = temp_root(&format!("pin-hardlink-{oci}"));
+            let outside = root.parent().unwrap().join(format!(
+                "{}-outside.tar",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::write(&outside, b"outside").unwrap();
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+            set_mtime(&outside, 42).unwrap();
+            let archive = root.join("archive.tar");
+            std::fs::hard_link(&outside, &archive).unwrap();
+            let log = run_image_operation(
+                &ImageOperation::ArchivePin {
+                    archive: posix("/archive.tar"),
+                    epoch: 1_767_225_600,
+                    oci,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(log.contains("skipped-as-found"), "oci={oci}: {log}");
+            assert!(log.contains("hardlinked"), "oci={oci}: {log}");
+            assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+            let outside_meta = std::fs::metadata(&outside).unwrap();
+            assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(outside_meta.mtime(), 42);
+            let archive_meta = std::fs::metadata(&archive).unwrap();
+            assert_eq!(archive_meta.ino(), outside_meta.ino());
+            assert_eq!(archive_meta.nlink(), 2);
+            let _ = std::fs::remove_file(&outside);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_pin_non_regular_records_as_found() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        // A non-regular archive (directory or fifo)
+        // records skipped-as-found with and without the
+        // OCI retar: retar never opens it and the pin
+        // never chmods or stamps it.
+        for oci in [false, true] {
+            for shape in ["directory", "fifo"] {
+                let root = temp_root(&format!("pin-non-regular-{shape}-{oci}"));
+                let archive = root.join("archive.tar");
+                let mode = if shape == "directory" {
+                    std::fs::create_dir(&archive).unwrap();
+                    0o755
+                } else {
+                    let status = Command::new("mkfifo").arg(&archive).status().unwrap();
+                    assert!(status.success(), "mkfifo fixture failed with {status}");
+                    0o600
+                };
+                std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(mode)).unwrap();
+                set_mtime(&archive, 42).unwrap();
+                let log = run_image_operation(
+                    &ImageOperation::ArchivePin {
+                        archive: posix("/archive.tar"),
+                        epoch: 1_767_225_600,
+                        oci,
+                    },
+                    &root,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert!(log.contains("skipped-as-found"), "{shape} oci={oci}: {log}");
+                assert!(
+                    log.contains("not a regular file"),
+                    "{shape} oci={oci}: {log}"
+                );
+                let meta = std::fs::symlink_metadata(&archive).unwrap();
+                assert_eq!(meta.permissions().mode() & 0o777, mode);
+                assert_eq!(meta.mtime(), 42);
+                if shape == "directory" {
+                    assert!(meta.is_dir());
+                } else {
+                    assert!(meta.file_type().is_fifo());
+                }
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_archive_pin_hardlinked_and_non_regular_record_as_found() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        // The kiwi archive pin makes the same record:
+        // a hardlinked or non-regular archive is never
+        // retarred, opened, or replaced, and the plain
+        // artifact beside it still pins.
+        for shape in ["hardlink", "fifo"] {
+            let root = temp_root(&format!("kiwi-pin-{shape}"));
+            let dir = root.join("OTHER");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plain"), b"x").unwrap();
+            let archive = dir.join("image.oci.tar");
+            let outside = root.parent().unwrap().join(format!(
+                "{}-outside.tar",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            if shape == "hardlink" {
+                std::fs::write(&outside, b"outside").unwrap();
+                std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+                set_mtime(&outside, 42).unwrap();
+                std::fs::hard_link(&outside, &archive).unwrap();
+            } else {
+                let status = Command::new("mkfifo").arg(&archive).status().unwrap();
+                assert!(status.success(), "mkfifo fixture failed with {status}");
+                std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+                set_mtime(&archive, 42).unwrap();
+            }
+            let log = run_image_operation(
+                &ImageOperation::KiwiArchivePin {
+                    dir: posix("/OTHER"),
+                    epoch: 1_767_225_600,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(log.contains("skipped-as-found"), "{shape}: {log}");
+            if shape == "hardlink" {
+                assert!(log.contains("hardlinked"), "{shape}: {log}");
+                assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+                let outside_meta = std::fs::metadata(&outside).unwrap();
+                assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
+                assert_eq!(outside_meta.mtime(), 42);
+                assert_eq!(
+                    std::fs::metadata(&archive).unwrap().ino(),
+                    outside_meta.ino()
+                );
+            } else {
+                assert!(log.contains("not a regular file"), "{shape}: {log}");
+                let meta = std::fs::symlink_metadata(&archive).unwrap();
+                assert!(meta.file_type().is_fifo());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_eq!(meta.mtime(), 42);
+            }
+            assert_eq!(
+                std::fs::metadata(dir.join("plain")).unwrap().mtime(),
+                1_767_225_600
+            );
+            let _ = std::fs::remove_file(&outside);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[cfg(unix)]

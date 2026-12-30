@@ -1090,6 +1090,7 @@ def _gzip_members(content):
     members = []
     offset = 0
     total = 0
+    view = memoryview(content)
     while offset < len(content):
         start = offset
         if len(content) - offset < 18 \
@@ -1119,26 +1120,50 @@ def _gzip_members(content):
                 return None
             offset += 2
         decompressor = zlib.decompressobj(-15)
-        try:
-            raw = decompressor.decompress(
-                content[offset:],
-                MAX_EVIDENCE_BYTES + 1 - total,
-            )
-        except zlib.error:
+        # Feed bounded chunks from a tracked offset: many
+        # small members must not each copy the remaining
+        # bytes (or receive them back as unused_data),
+        # which is quadratic in the member count. Only
+        # unused_data's length in the final chunk matters;
+        # the trailer is read from the original buffer at
+        # the tracked offset, so a trailer split across
+        # the chunk boundary still judges exactly.
+        chunks = []
+        member_total = 0
+        while not decompressor.eof:
+            if offset >= len(content):
+                return None
+            end = min(len(content), offset + 4096)
+            try:
+                chunk = decompressor.decompress(
+                    view[offset:end],
+                    MAX_EVIDENCE_BYTES + 1 - total
+                    - member_total,
+                )
+            except zlib.error:
+                return None
+            chunks.append(chunk)
+            member_total += len(chunk)
+            if total + member_total > MAX_EVIDENCE_BYTES:
+                return None
+            if decompressor.eof:
+                offset += (end - offset) \
+                    - len(decompressor.unused_data)
+            elif decompressor.unconsumed_tail:
+                return None
+            else:
+                offset = end
+        if offset + 8 > len(content):
             return None
-        total += len(raw)
-        if total > MAX_EVIDENCE_BYTES \
-                or not decompressor.eof \
-                or decompressor.unconsumed_tail \
-                or len(decompressor.unused_data) < 8:
-            return None
-        trailer = decompressor.unused_data[:8]
+        raw = b"".join(chunks)
+        trailer = content[offset:offset + 8]
         if int.from_bytes(trailer[:4], "little") != \
                 zlib.crc32(raw) & 0xFFFFFFFF \
                 or int.from_bytes(trailer[4:], "little") != \
                 len(raw) & 0xFFFFFFFF:
             return None
-        offset = len(content) - len(decompressor.unused_data) + 8
+        offset += 8
+        total += member_total
         members.append((content[start:offset], raw))
     return members or None
 
@@ -1247,11 +1272,6 @@ def rsa_public_key(content):
             or exponent_value >= modulus_value:
         return None
     return modulus_value, exponent_value
-
-
-def pem_public_key_shape(content):
-    """A complete PEM RSA public key the verifier can use."""
-    return rsa_public_key(content) is not None
 
 
 # DigestInfo prefix for a SHA-1 digest, as openssl dgst
@@ -5324,6 +5344,7 @@ def _decompress_bounded(compressor, data):
     factories = {
         "gzip": (lambda: zlib.decompressobj(31), False),
         "xz": (lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_XZ,
             memlimit=tar_model.MAX_LZMA_DECODER_BYTES), True),
         "bzip2": (bz2.BZ2Decompressor, False),
         "lzma": (lambda: lzma.LZMADecompressor(
@@ -8785,7 +8806,12 @@ class _DecompressorStream:
             return data
         if self._input_eof:
             return b""
-        data = self._file.read(65536)
+        # Bounded input chunks, as in _gzip_members and
+        # snapshot-extract: a stream ending early in a
+        # chunk hands the rest back as unused_data, so
+        # many small concatenated streams must not each
+        # copy a large unconsumed tail.
+        data = self._file.read(4096)
         if not data:
             self._input_eof = True
         return data

@@ -1297,6 +1297,31 @@ try:
     _sig_pad[96 + 35] = 1
     _content, _problem = _spec_problem(bytes(_sig_pad))
     assert _content is None and "padding" in _problem, _problem
+    # The payload compressor tag pins the encoding: an
+    # xz-tagged payload in lzma-alone encoding (which the
+    # default FORMAT_AUTO decoder accepts) refuses, as
+    # does every other encoding under a mismatched tag;
+    # each tag reads its own encoding whole.
+    import bz2 as _bz2
+    import lzma as _lzma
+
+    _plain = b"payload bytes " * 100
+    _encodings = {
+        "gzip": gzip.compress(_plain, mtime=0),
+        "xz": _lzma.compress(_plain, format=_lzma.FORMAT_XZ),
+        "bzip2": _bz2.compress(_plain),
+        "lzma": _lzma.compress(
+            _plain, format=_lzma.FORMAT_ALONE),
+    }
+    for _tag, _encoded in _encodings.items():
+        assert compare_mod._decompress_bounded(
+            _tag, _encoded) == _plain, _tag
+        for _other_tag in _encodings:
+            if _other_tag == _tag:
+                continue
+            assert compare_mod._decompress_bounded(
+                _other_tag, _encoded) is None, \
+                (_other_tag, _tag)
 finally:
     shutil.rmtree(_srpm_tmp, ignore_errors=True)
 # A meta difference under a differing incarnation name is
@@ -9001,6 +9026,66 @@ try:
     engine = write_format_snapshot(tmp / "apk-missing-engine", "apk")
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")
     assert any("without exactly one" in d for d in diffs), diffs
+    # Gzip segment boundaries are exact however the
+    # deflate stream splits across feed chunks, and many
+    # small members cost linear work: feeding each member
+    # the whole remainder copies the unconsumed tail
+    # every time. A member whose trailer straddles a
+    # feed-chunk boundary and a large member keep their
+    # exact raw bytes and payloads, and 200k empty
+    # members before a real one read in well under the
+    # bound with the final boundary intact.
+    import time as _time
+
+    _empty_member = gzip.compress(b"", mtime=0)
+    _large_payload = bytes(range(256)) * 400
+    _large_member = gzip.compress(_large_payload, mtime=0)
+    _straddle_payload = None
+    _straddle_member = None
+    for _size in range(4000, 9000):
+        _candidate = b"".join(
+            hashlib.sha256(str(_n).encode()).digest()
+            for _n in range(_size // 32 + 1))[:_size]
+        _member = gzip.compress(_candidate, mtime=0)
+        # Header 10 + trailer 8: the deflate stream ends
+        # 1-7 bytes before a 4096 feed-chunk boundary, so
+        # the trailer splits across chunks.
+        if 4089 <= (len(_member) - 18) % 4096 <= 4095:
+            _straddle_payload = _candidate
+            _straddle_member = _member
+            break
+    assert _straddle_member is not None
+    _expected = [
+        (_empty_member, b""),
+        (_straddle_member, _straddle_payload),
+        (_large_member, _large_payload),
+        (_empty_member, b""),
+    ]
+    assert compare_mod._gzip_members(
+        b"".join(member for member, _raw in _expected)
+    ) == _expected
+    _started = _time.monotonic()
+    _many = compare_mod._gzip_members(
+        _empty_member * 200000 + _large_member)
+    assert _time.monotonic() - _started < 10, \
+        "many small gzip members are not linear"
+    assert _many is not None and len(_many) == 200001
+    assert _many[0] == (_empty_member, b"")
+    assert _many[-1] == (_large_member, _large_payload)
+    assert compare_mod._gzip_members(
+        _empty_member + b"junk") is None
+    assert compare_mod._gzip_members(
+        _large_member[:-4]) is None
+    # The streaming decoder behind the payload tags has
+    # the same bound: many small concatenated gzip
+    # streams before a real one read linear, not each
+    # copying the unconsumed tail of a large input chunk.
+    _started = _time.monotonic()
+    assert compare_mod._decompress_bounded(
+        "gzip", _empty_member * 200000 + _large_member
+    ) == _large_payload
+    assert _time.monotonic() - _started < 10, \
+        "many small concatenated streams are not linear"
     # The waived index shape is exactly the signed
     # modelled members in abuild order -- signature,
     # DESCRIPTION, APKINDEX -- each regular and non-empty:

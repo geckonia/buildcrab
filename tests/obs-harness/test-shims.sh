@@ -1244,6 +1244,19 @@ loopback_url_case "http://[::1]:65536" "65536"
 loopback_url_case "http://127.0.0.1:" "127.0.0.1:"
 loopback_url_case "http://[::1]:" "[::1]:"
 loopback_url_case "http://localhost:0" "localhost:0"
+# The provisioning validator itself, not the fixture
+# fetch (which strips the path before validating): a
+# nonempty path, query, or fragment and a
+# percent-encoded authority refuse, never echoing the
+# refused value; a lone trailing slash passes below.
+loopback_url_case "http://127.0.0.1:3000/provision-path" \
+    "provision-path"
+loopback_url_case "http://127.0.0.1:3000?provision-query" \
+    "provision-query"
+loopback_url_case "http://127.0.0.1:3000#provision-fragment" \
+    "provision-fragment"
+loopback_url_case "http://%6cocalhost:3000" "%6cocalhost"
+loopback_url_case "http://127.0.0.1%3a3000" "%3a3000"
 loopback_accept_case() {
     if env "GEECTL_LIVE_URL=$1" BACKEND_CONTAINER=none \
         FIXTURE_BACKEND=arch FIXTURE_ARCH=aarch64 \
@@ -1260,6 +1273,7 @@ loopback_accept_case "http://[::1]:3000"
 loopback_accept_case "http://[0:0:0:0:0:0:0:1]:3000"
 loopback_accept_case "http://127.0.0.2:3000"
 loopback_accept_case "http://127.255.255.254:65535"
+loopback_accept_case "http://127.0.0.1:3000/"
 # Without python3 a bracketed IPv6 base URL cannot be
 # judged: a valid ::1 refuses naming the missing
 # interpreter, never as a non-loopback URL, and the

@@ -208,6 +208,383 @@ pub(crate) fn rpm_closure_install_steps(
     Ok(install_steps)
 }
 
+/// Judged host-side tar extraction of a staged package or
+/// runtime tarball into the prepared root: the Arch and apk
+/// bootstrap unpack and the flatpak runtime/SDK unpack.
+///
+/// Stock obs-build extracts these with plain host tar and no
+/// member judging. That shape is a deliberate divergence
+/// here, not parity: a staged archive carrying an absolute
+/// or escaping symlink ancestor, an escaping hardlink, a
+/// device or fifo member, or setuid/setgid modes plants
+/// them in the prepared root (and, under a tar that follows
+/// links, outside it) before the distro tool reinstalls the
+/// closure, and a mid-extraction refusal leaves the partial
+/// tree behind. Members therefore judge whole before any
+/// extraction, against the destination's existing symlinks
+/// as well as the archive's own earlier members: relative
+/// names only, no duplicate non-directory members,
+/// regular files, directories, symlinks, and hardlinks
+/// only, hardlink
+/// targets inside the destination, and no member written
+/// through an absolute or escaping symlink. An absolute
+/// symlink leaf stays payload (`etc/mtab ->
+/// /proc/self/mounts`), a regular file replacing such a
+/// leaf in a later archive is replacement, not traversal
+/// (tar unlinks the leaf, its target unchanged), and a
+/// relative symlink resolving
+/// inside the destination stays traversable (merged-usr
+/// `lib -> usr/lib`), except a member written through an
+/// archive-carried symlink whose target carries a `..`
+/// component: GNU tar refuses to extract through a
+/// symlink it extracted itself when the target climbs
+/// (`usr/lib/link -> ../lib`, then `usr/lib/link/bar`
+/// fails `Not a directory` mid-extraction under stock
+/// too), so the judge refuses that shape whole instead
+/// of promising a traversal extraction cannot deliver.
+/// A `..`-bearing symlink already in the destination
+/// stays traversable: tar extracts through it, and the
+/// component-wise resolution above judges it inside.
+/// Extraction strips ownership and
+/// special modes (`--no-same-owner --no-same-permissions`
+/// under a pinned umask); the pacman/apk transaction that
+/// follows reinstalls every bootstrap package with its
+/// recorded owner and modes, and flatpak runtime files
+/// extract owned by the extracting user. Excluded
+/// metadata members are not judged: extraction never
+/// writes them. Extended
+/// attributes, ACLs, and file capabilities are not restored
+/// (no `--xattrs`/`--acls`), as stock extraction does not
+/// restore them either. GNU tar, awk, and GNU find are
+/// required
+/// and named when absent: the member listing shape and
+/// stream semantics the judge reads are GNU tar's, and an
+/// unjudged extraction is never substituted. Values travel
+/// as positional parameters, never interpolated.
+pub(crate) fn judged_tar_extract_step(
+    id: String,
+    phase: InstallPhase,
+    label: &str,
+    archive: StepText,
+    dest: StepText,
+    compression: &str,
+    excludes: &[&str],
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = r#"set -eu
+LC_ALL=C; export LC_ALL
+umask 022
+fail() { echo "tar-extract: $1" >&2; exit 1; }
+label=$1; archive=$2; dest=$3; compression=$4; shift 4
+case "$(tar --version 2>/dev/null)" in
+  *'GNU tar'*) ;;
+  *) fail "GNU tar is not installed; refusing to extract $label without member judging" ;;
+esac
+command -v awk >/dev/null 2>&1 \
+  || fail "awk is not installed; refusing to extract $label without member judging"
+command -v find >/dev/null 2>&1 \
+  || fail "find is not installed; refusing to extract $label without member judging"
+case "$(find --version 2>/dev/null)" in
+  *'GNU findutils'*) ;;
+  *) fail "GNU find is not installed; refusing to extract $label without member judging" ;;
+esac
+test -f "$archive" && test ! -L "$archive" \
+  || fail "$label archive $archive is not a regular file; refusing"
+test -d "$dest" || fail "$label destination $dest is missing; refusing"
+case "$dest" in
+  /*|.) ;;
+  *) test ! -L "$dest" \
+       || fail "$label destination $dest is a symlink; refusing" ;;
+esac
+for path in "$archive" "$dest"; do
+  case "$path" in /*) continue ;; esac
+  rest=$path; prefix=
+  while case "$rest" in */*) true ;; *) false ;; esac; do
+    component=${rest%%/*}; rest=${rest#*/}
+    case "$component" in
+      ''|.) continue ;;
+      ..) fail "$label path $path escapes the root; refusing" ;;
+    esac
+    prefix=${prefix:+$prefix/}$component
+    test ! -L "$prefix" \
+      || fail "$label path $path traverses symlink $prefix; refusing"
+  done
+done
+tmp=$(mktemp -d) \
+  || fail "cannot create a temporary directory for $label member judging"
+trap 'rm -rf "$tmp"' EXIT
+tar "$compression" --quoting-style=literal -tf "$archive" > "$tmp/names" \
+  || fail "cannot list $label archive $archive; refusing"
+tar "$compression" --quoting-style=literal --numeric-owner -tvf "$archive" > "$tmp/types" \
+  || fail "cannot list $label archive $archive; refusing"
+find -H "$dest" -type l -printf '%P\t%l\n' > "$tmp/links" \
+  || fail "cannot scan $label destination $dest for symlinks; refusing"
+: > "$tmp/excludes"
+for exclude in "$@"; do
+  printf '%s\n' "$exclude" >> "$tmp/excludes"
+done
+awk -v label="$label" -v links="$tmp/links" \
+    -v names_file="$tmp/names" -v types_file="$tmp/types" \
+    -v excludes_file="$tmp/excludes" '
+  function fail(message) {
+    printf "tar-extract: %s: %s\n", label, message > "/dev/stderr"
+    exit 1
+  }
+  function has_control(text,    i) {
+    for (i = 1; i <= length(control); i++)
+      if (index(text, substr(control, i, 1))) return 1
+    return 0
+  }
+  function normalize(path,    count, parts, i, depth, out) {
+    count = split(path, parts, "/")
+    depth = 0
+    for (i = 1; i <= count; i++) {
+      if (parts[i] == "" || parts[i] == ".") continue
+      if (parts[i] == "..") {
+        if (depth == 0) return ""
+        depth--
+        continue
+      }
+      stack[++depth] = parts[i]
+    }
+    if (depth == 0) return "."
+    out = stack[1]
+    for (i = 2; i <= depth; i++) out = out "/" stack[i]
+    return out
+  }
+  function dirname(path) {
+    if (!index(path, "/")) return ""
+    sub(/\/[^\/]*$/, "", path)
+    return path
+  }
+  # Component-wise resolution, as the kernel resolves:
+  # a symlink component splices its target into the
+  # remaining path and a .. component pops the resolved
+  # stack, which holds only verified non-symlink
+  # components. Lexical cancellation across an unresolved
+  # symlink (x -> y/../z with y -> /outside) would judge
+  # inside where the kernel escapes.
+  function resolve(path,    iter, resolved, slash, \
+      component, rest, candidate, target) {
+    resolved = ""
+    for (iter = 0; iter < 400; iter++) {
+      if (path == "" || path == ".")
+        return (resolved == "" ? "." : resolved)
+      slash = index(path, "/")
+      if (slash) {
+        component = substr(path, 1, slash - 1)
+        rest = substr(path, slash + 1)
+      } else {
+        component = path
+        rest = ""
+      }
+      if (component == "" || component == ".") {
+        path = rest
+        continue
+      }
+      if (component == "..") {
+        if (resolved == "") return ""
+        resolved = dirname(resolved)
+        path = rest
+        continue
+      }
+      candidate = (resolved == "" ? component : \
+        resolved "/" component)
+      if (candidate in linkmap) {
+        if (candidate in dotdot_link) dotdot_traversed = 1
+        target = linkmap[candidate]
+        if (substr(target, 1, 1) == "/") return ""
+        path = (rest == "" ? target : target "/" rest)
+        continue
+      }
+      resolved = candidate
+      path = rest
+    }
+    return ""
+  }
+  function judge_ancestors(path,    parent, resolved) {
+    parent = dirname(path)
+    if (parent == "") return
+    dotdot_traversed = 0
+    resolved = resolve(parent)
+    if (dotdot_traversed)
+      fail("member " path \
+        " traverses an archive symlink whose target" \
+        " carries ..; refusing")
+    if (resolved == "")
+      fail("member " path \
+        " traverses an absolute or escaping symlink; refusing")
+  }
+  BEGIN {
+    control = ""
+    for (i = 1; i < 32; i++) control = control sprintf("%c", i)
+    control = control sprintf("%c", 127)
+    while ((getline line < excludes_file) > 0) {
+      if (substr(line, 1, 10) == "--exclude=") {
+        excluded_name = substr(line, 11)
+        if (excluded_name != "" && excluded_name !~ /[*?[]/)
+          excluded[excluded_name] = 1
+      }
+    }
+    close(excludes_file)
+    while ((getline line < links) > 0) {
+      tab = index(line, "\t")
+      if (!tab) fail("destination symlink scan is not modelled; refusing")
+      path = substr(line, 1, tab - 1)
+      target = substr(line, tab + 1)
+      if (path == "" || target == "" || index(target, "\t") \
+          || has_control(path) || has_control(target))
+        fail("destination symlink scan is not modelled; refusing")
+      normalized = normalize(path)
+      if (normalized == "" || normalized == ".")
+        fail("destination symlink " path " is not modelled; refusing")
+      linkmap[normalized] = target
+    }
+    close(links)
+    count = 0
+    while ((getline line < names_file) > 0) names[++count] = line
+    close(names_file)
+    typed = 0
+    while ((getline line < types_file) > 0) types[++typed] = line
+    close(types_file)
+    if (count == 0) fail("archive carries no members; refusing")
+    if (count != typed)
+      fail("archive member listing is not modelled; refusing")
+    for (member = 1; member <= count; member++) {
+      name = names[member]
+      type = substr(types[member], 1, 1)
+      if (name == "" || substr(name, 1, 1) == "/" \
+          || index(name, "\\") || has_control(name) \
+          || name ~ /(^|\/)\.\.(\/|$)/)
+        fail("archive member " name \
+          " is not a modelled relative name; refusing")
+      normalized = normalize(name)
+      if (normalized == "")
+        fail("archive member " name " escapes the destination; refusing")
+      if (normalized in excluded) continue
+      # Anchored listing parse: mode, numeric owner, size,
+      # date, and time fields, then the member name itself.
+      # Archive-controlled owner names never reach the
+      # listing (--numeric-owner) and cannot spoof the
+      # link-target marker inside the name field.
+      if (!match(types[member], \
+          /^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/))
+        fail("archive member " normalized \
+          " listing is not modelled; refusing")
+      remainder = substr(types[member], RLENGTH + 1)
+      if (substr(remainder, 1, length(name)) != name)
+        fail("archive member " normalized \
+          " listing is not modelled; refusing")
+      suffix = substr(remainder, length(name) + 1)
+      if (normalized == ".") {
+        if (type != "d")
+          fail("archive member " name \
+            " is not a modelled directory; refusing")
+        continue
+      }
+      if ((normalized in seen) \
+          && !(type == "d" && seen[normalized] == "d"))
+        fail("archive carries duplicate member " normalized "; refusing")
+      if (type != "-" && type != "d" && type != "l" && type != "h")
+        fail("archive member " normalized \
+          " is not a file, directory, or link; refusing")
+      judge_ancestors(normalized)
+      parent = dirname(normalized)
+      while (parent != "") {
+        if ((parent in seen) && seen[parent] != "d" \
+            && !(parent in linkmap))
+          fail("archive member " normalized \
+            " sits below non-directory member " parent "; refusing")
+        parent = dirname(parent)
+      }
+      # A regular file replacing a symlink leaf is not
+      # traversal: tar unlinks the leaf and leaves its
+      # target unchanged, so sequential bootstrap
+      # archives may replace an earlier absolute symlink
+      # with a file. Directory and hardlink members over
+      # an absolute or escaping symlink stay refused.
+      if ((normalized in linkmap) \
+          && (type == "d" || type == "h") \
+          && resolve(normalized) == "")
+        fail("archive member " normalized \
+          " replaces an absolute or escaping symlink; refusing")
+      seen[normalized] = type
+      if (type == "l" || type == "h") {
+        marker = (type == "l" ? " -> " : " link to ")
+        if (substr(suffix, 1, length(marker)) != marker)
+          fail("archive member " normalized \
+            " link target is not modelled; refusing")
+        target = substr(suffix, length(marker) + 1)
+        if (target == "" || index(target, "\\") || has_control(target))
+          fail("archive member " normalized \
+            " link target is not modelled; refusing")
+        if (type == "l") {
+          linkmap[normalized] = target
+          if (target ~ /(^|\/)\.\.(\/|$)/)
+            dotdot_link[normalized] = 1
+          else if (normalized in dotdot_link)
+            delete dotdot_link[normalized]
+        } else {
+          if (substr(target, 1, 1) == "/")
+            fail("archive member " normalized \
+              " hardlinks to absolute target " target "; refusing")
+          if (target ~ /(^|\/)\.\.(\/|$)/)
+            fail("archive member " normalized \
+              " hardlinks through a .. target " target "; refusing")
+          target_normalized = normalize(target)
+          if (target_normalized == "" || target_normalized == ".")
+            fail("archive member " normalized \
+              " hardlinks outside the destination; refusing")
+          if (target_normalized in linkmap)
+            fail("archive member " normalized \
+              " hardlinks to symlink " target_normalized "; refusing")
+          judge_ancestors(target_normalized)
+          if (target_normalized in seen) {
+            if (seen[target_normalized] != "-" \
+                && seen[target_normalized] != "h")
+              fail("archive member " normalized \
+                " hardlinks to non-file member " \
+                target_normalized "; refusing")
+          } else {
+            print target_normalized
+          }
+          if (normalized in linkmap) delete linkmap[normalized]
+          if (normalized in dotdot_link) delete dotdot_link[normalized]
+        }
+      } else {
+        if (suffix != "")
+          fail("archive member " normalized \
+            " listing is not modelled; refusing")
+        if (normalized in linkmap) delete linkmap[normalized]
+        if (normalized in dotdot_link) delete dotdot_link[normalized]
+      }
+    }
+  }
+' > "$tmp/hardlinks" || exit 1
+while IFS= read -r target; do
+  test -f "$dest/$target" && test ! -L "$dest/$target" \
+    || fail "$label hardlink target $target is not a regular file in the destination; refusing"
+done < "$tmp/hardlinks"
+tar "$compression" --no-same-owner --no-same-permissions \
+    -xf "$archive" -C "$dest" "$@" \
+  || fail "cannot extract $label archive $archive; refusing"
+"#;
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(SCRIPT),
+        StepText::literal("buildcrab-tar-extract"),
+        StepText::literal(label),
+        archive,
+        dest,
+        StepText::literal(compression),
+    ];
+    args.extend(excludes.iter().map(|exclude| StepText::literal(*exclude)));
+    Ok(Step::install(
+        id,
+        phase,
+        BuildCommand::new_typed("sh", args)?,
+    ))
+}
+
 /// Request fields the container image backends (docker,
 /// kiwi) honour: the image fields plus the typed
 /// `source_date_epoch` the `container-timestamp:
@@ -2653,6 +3030,395 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One hand-built ustar member: the planted shapes a
+    /// filesystem tree cannot express (a file below a
+    /// symlink member, a device node) without a tar crate
+    /// in this crate's dependencies.
+    #[cfg(unix)]
+    fn tar_member(name: &str, mode: u32, typeflag: u8, linkname: &str, data: &[u8]) -> Vec<u8> {
+        tar_member_uname(name, mode, typeflag, linkname, data, "root")
+    }
+
+    #[cfg(unix)]
+    fn tar_member_uname(
+        name: &str,
+        mode: u32,
+        typeflag: u8,
+        linkname: &str,
+        data: &[u8],
+        uname: &str,
+    ) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        fn field(header: &mut [u8; 512], range: std::ops::Range<usize>, value: &[u8]) {
+            header[range.clone()].fill(0);
+            header[range.start..range.start + value.len()].copy_from_slice(value);
+        }
+        field(&mut header, 0..100, name.as_bytes());
+        field(&mut header, 100..108, format!("{mode:07o}\0").as_bytes());
+        field(&mut header, 108..116, b"0000000\0");
+        field(&mut header, 116..124, b"0000000\0");
+        field(
+            &mut header,
+            124..136,
+            format!("{:011o}\0", data.len()).as_bytes(),
+        );
+        field(&mut header, 136..148, b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        field(&mut header, 157..257, linkname.as_bytes());
+        field(&mut header, 257..263, b"ustar\0");
+        field(&mut header, 263..265, b"00");
+        field(&mut header, 265..297, uname.as_bytes());
+        field(&mut header, 297..329, b"root");
+        if typeflag == b'3' || typeflag == b'4' {
+            field(&mut header, 329..337, b"0000001\0");
+            field(&mut header, 337..345, b"0000003\0");
+        }
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        field(
+            &mut header,
+            148..156,
+            format!("{checksum:06o}\0 ").as_bytes(),
+        );
+        let mut member = header.to_vec();
+        member.extend_from_slice(data);
+        member.resize(member.len().div_ceil(512) * 512, 0);
+        member
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn judged_tar_extract_refuses_planted_members() {
+        use std::os::unix::fs::MetadataExt;
+        // The judge reads GNU tar's listing shape; without
+        // GNU tar the step refuses naming it, so the
+        // equality leg skips like the archive-pin tests.
+        let gnu_tar = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+            .unwrap_or(false);
+        if !gnu_tar {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-judged-tar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_text = outside.to_string_lossy().into_owned();
+        // Each planted archive refuses whole: nothing
+        // extracts, and nothing lands outside.
+        let planted: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            (
+                "absolute-symlink-ancestor",
+                vec![
+                    tar_member("x", 0o777, b'2', &outside_text, &[]),
+                    tar_member("x/pwn", 0o644, b'0', "", b"pwn\n"),
+                ],
+            ),
+            (
+                "escaping-symlink-ancestor",
+                vec![
+                    tar_member("x", 0o777, b'2', "../outside", &[]),
+                    tar_member("x/pwn", 0o644, b'0', "", b"pwn\n"),
+                ],
+            ),
+            (
+                "chained-symlink-ancestor",
+                vec![
+                    tar_member("a", 0o777, b'2', "b", &[]),
+                    tar_member("b", 0o777, b'2', &outside_text, &[]),
+                    tar_member("a/pwn", 0o644, b'0', "", b"pwn\n"),
+                ],
+            ),
+            (
+                "absolute-hardlink",
+                vec![tar_member("stolen", 0o644, b'1', "/etc/hostname", &[])],
+            ),
+            (
+                "escaping-hardlink",
+                vec![tar_member("stolen", 0o644, b'1', "../outside/secret", &[])],
+            ),
+            (
+                "device-node",
+                vec![tar_member("dev/null2", 0o666, b'3', "", &[])],
+            ),
+            ("fifo", vec![tar_member("fifo", 0o644, b'6', "", &[])]),
+            (
+                "duplicate-member",
+                vec![
+                    tar_member("usr/bin/foo", 0o644, b'0', "", b"one\n"),
+                    tar_member("usr/bin/foo", 0o644, b'0', "", b"two\n"),
+                ],
+            ),
+            (
+                "escaping-member",
+                vec![tar_member("../escape", 0o644, b'0', "", b"x\n")],
+            ),
+            (
+                "absolute-member",
+                vec![tar_member("/abs/path", 0o644, b'0', "", b"x\n")],
+            ),
+            (
+                "chained-dotdot-symlink-ancestor",
+                vec![
+                    tar_member("y", 0o777, b'2', &outside_text, &[]),
+                    tar_member("x", 0o777, b'2', "y/../z", &[]),
+                    tar_member("x/pwn", 0o644, b'0', "", b"pwn\n"),
+                ],
+            ),
+            (
+                "internal-dotdot-member",
+                vec![tar_member("usr/../escape", 0o644, b'0', "", b"x\n")],
+            ),
+            (
+                "internal-dotdot-hardlink",
+                vec![tar_member(
+                    "stolen",
+                    0o644,
+                    b'1',
+                    "usr/../usr/bin/suid",
+                    &[],
+                )],
+            ),
+            (
+                "dotdot-symlink-ancestor",
+                vec![
+                    tar_member("usr/lib/", 0o755, b'5', "", &[]),
+                    tar_member("usr/lib/link", 0o777, b'2', "../lib", &[]),
+                    tar_member("usr/lib/link/bar", 0o644, b'0', "", b"via-dotdot\n"),
+                ],
+            ),
+            (
+                "chained-dotdot-symlink-ancestor",
+                vec![
+                    tar_member("chain", 0o777, b'2', "usr/../usr/bin", &[]),
+                    tar_member("via-chain", 0o777, b'2', "chain", &[]),
+                    tar_member("via-chain/tool", 0o755, b'0', "", b"chained\n"),
+                ],
+            ),
+            (
+                "hardlink-through-dotdot-symlink",
+                vec![
+                    tar_member("usr/bin/foo", 0o644, b'0', "", b"hello\n"),
+                    tar_member("usr/lib/link", 0o777, b'2', "../bin", &[]),
+                    tar_member("usr/lib/hard", 0o644, b'1', "usr/lib/link/foo", &[]),
+                ],
+            ),
+            (
+                "crafted-owner-symlink",
+                vec![
+                    tar_member_uname("x", 0o777, b'2', &outside_text, &[], "evil x -> usr/lib"),
+                    tar_member("x/pwn", 0o644, b'0', "", b"pwn\n"),
+                ],
+            ),
+        ];
+        let run = |case: &str, members: &[Vec<u8>], dest: &std::path::Path| {
+            let archive = base.join(format!("{case}.tar.gz"));
+            let plain = base.join(format!("{case}.tar"));
+            let mut bytes: Vec<u8> = members.concat();
+            bytes.resize(bytes.len() + 1024, 0);
+            std::fs::write(&plain, &bytes).unwrap();
+            let status = std::process::Command::new("gzip")
+                .args(["-c"])
+                .arg(&plain)
+                .stdout(std::fs::File::create(&archive).unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case} gzip");
+            std::fs::create_dir_all(dest).unwrap();
+            let step = judged_tar_extract_step(
+                format!("preinstall-{case}"),
+                InstallPhase::Prepare,
+                "test bootstrap",
+                StepText::literal(archive.to_string_lossy().into_owned()),
+                StepText::literal(dest.to_string_lossy().into_owned()),
+                "--gzip",
+                &["--exclude=.PKGINFO", "--exclude=.INSTALL"],
+            )
+            .unwrap();
+            let args: Vec<String> = step
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            std::process::Command::new(step.command.program())
+                .args(&args)
+                .output()
+                .unwrap()
+        };
+        for (case, members) in &planted {
+            let dest = base.join(format!("dest-{case}"));
+            let output = run(case, members, &dest);
+            assert!(
+                !output.status.success(),
+                "{case} extracted: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                std::fs::read_dir(&dest).unwrap().next().is_none(),
+                "{case} left a partial tree"
+            );
+            assert!(
+                !outside.join("pwn").exists() && !outside.join("secret").exists(),
+                "{case} wrote outside the destination"
+            );
+        }
+        // A symlink already in the destination judges the
+        // same as one the archive carries.
+        let dest = base.join("dest-preexisting");
+        std::fs::create_dir_all(dest.join("usr")).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("usr/bin")).unwrap();
+        let output = run(
+            "preexisting-symlink-ancestor",
+            &[tar_member("usr/bin/foo", 0o644, b'0', "", b"new\n")],
+            &dest,
+        );
+        assert!(!output.status.success(), "pre-existing symlink traversed");
+        assert!(!outside.join("foo").exists());
+        // A `..`-bearing symlink already in the destination
+        // stays traversable: tar extracts through it where
+        // it refuses the same shape archive-carried.
+        let dest = base.join("dest-preexisting-dotdot");
+        std::fs::create_dir_all(dest.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(dest.join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink("../bin", dest.join("usr/lib/link")).unwrap();
+        let output = run(
+            "preexisting-dotdot-symlink-ancestor",
+            &[tar_member(
+                "usr/lib/link/bar",
+                0o644,
+                b'0',
+                "",
+                b"via-dotdot\n",
+            )],
+            &dest,
+        );
+        assert!(
+            output.status.success(),
+            "pre-existing dotdot payload refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("usr/bin/bar")).unwrap(),
+            "via-dotdot\n"
+        );
+        // A hardlink member replacing a destination symlink
+        // judges later members against the hardlink, not
+        // the stale symlink target.
+        let dest = base.join("dest-hardlink-replaces-symlink");
+        std::fs::create_dir_all(dest.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(dest.join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink("../bin", dest.join("usr/lib/hard")).unwrap();
+        let output = run(
+            "hardlink-replaces-symlink",
+            &[
+                tar_member("usr/bin/foo", 0o644, b'0', "", b"hello\n"),
+                tar_member("usr/lib/hard", 0o644, b'1', "usr/bin/foo", &[]),
+                tar_member("usr/lib/hard/bar", 0o644, b'0', "", b"below\n"),
+            ],
+            &dest,
+        );
+        assert!(
+            !output.status.success(),
+            "member below hardlink extracted through stale symlink"
+        );
+        assert!(!dest.join("usr/bin/foo").exists(), "partial tree left");
+        assert!(
+            !dest.join("usr/bin/bar").exists(),
+            "wrote through stale symlink"
+        );
+        // Sequential bootstrap archives: a regular file in
+        // a later archive replaces an absolute symlink leaf
+        // an earlier archive installed; tar replaces the
+        // leaf and leaves its target unchanged.
+        let dest = base.join("dest-two-archive-replace");
+        std::fs::write(outside.join("target"), "original\n").unwrap();
+        let output = run(
+            "two-archive-symlink",
+            &[tar_member(
+                "tool",
+                0o777,
+                b'2',
+                &outside.join("target").to_string_lossy(),
+                &[],
+            )],
+            &dest,
+        );
+        assert!(
+            output.status.success(),
+            "first bootstrap archive refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = run(
+            "two-archive-regular",
+            &[tar_member("tool", 0o644, b'0', "", b"replaced\n")],
+            &dest,
+        );
+        assert!(
+            output.status.success(),
+            "regular file replacing symlink leaf refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!dest.join("tool").is_symlink(), "symlink leaf not replaced");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("tool")).unwrap(),
+            "replaced\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target")).unwrap(),
+            "original\n",
+            "symlink target written through"
+        );
+        // Legitimate payload extracts: an absolute symlink
+        // leaf, a merged-usr relative symlink traversed by
+        // a later member, a hardlink to an earlier member,
+        // and a setuid file whose special mode strips.
+        let dest = base.join("dest-legit");
+        let output = run(
+            "legit",
+            &[
+                tar_member(".PKGINFO", 0o644, b'0', "", b"pkgname = x\n"),
+                tar_member("etc/mtab", 0o777, b'2', "/proc/self/mounts", &[]),
+                tar_member("lib", 0o777, b'2', "usr/lib", &[]),
+                tar_member("usr/lib/", 0o755, b'5', "", &[]),
+                tar_member("lib/foo", 0o644, b'0', "", b"via-lib\n"),
+                tar_member("usr/bin/suid", 0o4755, b'0', "", b"#!/bin/sh\n"),
+                tar_member("usr/bin/hard", 0o755, b'1', "usr/bin/suid", &[]),
+                tar_member(".INSTALL", 0o666, b'3', "", &[]),
+            ],
+            &dest,
+        );
+        assert!(
+            output.status.success(),
+            "legit payload refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!dest.join(".PKGINFO").exists(), "excluded member extracted");
+        assert!(!dest.join(".INSTALL").exists(), "excluded member extracted");
+        assert_eq!(
+            std::fs::read_link(dest.join("etc/mtab")).unwrap(),
+            std::path::Path::new("/proc/self/mounts")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("usr/lib/foo")).unwrap(),
+            "via-lib\n"
+        );
+        let suid = std::fs::metadata(dest.join("usr/bin/suid")).unwrap();
+        assert_eq!(suid.mode() & 0o7000, 0, "setuid mode preserved");
+        assert_eq!(
+            suid.ino(),
+            std::fs::metadata(dest.join("usr/bin/hard")).unwrap().ino(),
+            "hardlink member not linked"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

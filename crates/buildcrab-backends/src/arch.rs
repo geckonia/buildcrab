@@ -10077,7 +10077,10 @@ impl RecipeBackend for ArchBackend {
         // Install mirrors stock init_buildsystem: the
         // preinstall set is tar-extracted into the empty root
         // on the host (no pacman exists there yet; the
-        // package metadata members are not payload), then
+        // package metadata members are not payload), with
+        // members judged before extraction where stock
+        // extracts unjudged (see
+        // `judged_tar_extract_step`), then
         // one chroot pacman transaction installs every
         // resolved package, preinstall included, so install
         // scripts and hooks fire once in dependency order.
@@ -10099,22 +10102,20 @@ impl RecipeBackend for ArchBackend {
             {
                 continue;
             }
-            let args = vec![
-                StepText::literal("--zstd"),
-                StepText::literal("-xf"),
-                root_path(path)?,
-                StepText::literal("-C"),
-                StepText::root_path(PosixPath::new("/").unwrap()),
-                StepText::literal("--exclude=.PKGINFO"),
-                StepText::literal("--exclude=.MTREE"),
-                StepText::literal("--exclude=.BUILDINFO"),
-                StepText::literal("--exclude=.INSTALL"),
-            ];
-            install_steps.push(Step::install(
+            install_steps.push(super::judged_tar_extract_step(
                 format!("preinstall-{name}"),
                 InstallPhase::Prepare,
-                BuildCommand::new_typed("tar", args)?,
-            ));
+                "arch preinstall",
+                root_path(path)?,
+                StepText::root_path(PosixPath::new("/").unwrap()),
+                "--zstd",
+                &[
+                    "--exclude=.PKGINFO",
+                    "--exclude=.MTREE",
+                    "--exclude=.BUILDINFO",
+                    "--exclude=.INSTALL",
+                ],
+            )?);
         }
         // Inside the chroot the staged packages sit at their
         // root-relative paths literally; a root_path segment
@@ -10570,11 +10571,28 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.install().steps();
-        // Preinstall tar extraction on the host, the
-        // pacman.conf repair, then one chroot pacman
+        // Judged preinstall tar extraction on the host,
+        // the pacman.conf repair, then one chroot pacman
         // transaction over every package.
         assert_eq!(steps.len(), 3);
-        assert_eq!(steps[0].command.program(), "tar");
+        assert_eq!(steps[0].command.program(), "sh");
+        let preinstall_args: Vec<String> = steps[0]
+            .command
+            .args()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(preinstall_args[2], "buildcrab-tar-extract");
+        assert_eq!(preinstall_args[3], "arch preinstall");
+        assert_eq!(preinstall_args[6], "--zstd");
+        assert!(preinstall_args[1].contains("--no-same-owner"));
+        assert!(preinstall_args[1].contains("--no-same-permissions"));
+        assert!(
+            preinstall_args
+                .iter()
+                .any(|arg| arg == "--exclude=.PKGINFO"),
+            "{preinstall_args:?}"
+        );
         assert_eq!(steps[1].command.program(), "sed");
         assert_eq!(steps[2].command.program(), "chroot");
         assert!(!steps[0].sys_chroot && !steps[1].sys_chroot);

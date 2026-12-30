@@ -26,8 +26,44 @@ top level and package bodies, naming the variable.
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
 | deb | `debian/control`, `debian.control`, or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
-| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with host tar (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: judged tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with judged host tar extraction (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+
+Host-side tar extraction (the Arch and apk bootstrap
+unpack, and the flatpak runtime/SDK tarball unpack in the
+OBS closure shape) judges archive members whole before
+extracting, where stock obs-build extracts with plain host
+tar and no member judging. The divergence is deliberate:
+a staged archive carrying an absolute or escaping symlink
+ancestor, an escaping hardlink, a device or fifo member,
+or setuid/setgid modes plants them in the prepared root
+(and, under a tar that follows links, outside it) before
+the distro tool reinstalls the closure, and a
+mid-extraction refusal leaves the partial tree. Relative
+member names only, no duplicate non-directory members,
+regular files,
+directories, symlinks, and hardlinks only, hardlink
+targets inside the destination, and no member written
+through an absolute or escaping symlink, judged against
+the destination's existing symlinks as well as the
+archive's earlier members. An absolute symlink leaf stays
+payload (`etc/mtab -> /proc/self/mounts`), and a relative
+symlink resolving inside the destination stays
+traversable (merged-usr `lib -> usr/lib`), except a
+member written through an archive-carried symlink whose
+target carries a `..` component, which GNU tar cannot
+extract through and the judge refuses whole; a
+`..`-bearing symlink already in the destination stays
+traversable. Extraction
+strips ownership and special modes (`--no-same-owner
+--no-same-permissions` under a pinned umask); the
+pacman/apk transaction that follows reinstalls every
+bootstrap package with its recorded owner and modes, and
+flatpak runtime files extract owned by the extracting
+user. Excluded metadata members are not judged, as
+extraction never writes them. GNU tar, awk, and GNU
+find are required and named when
+absent; an unjudged extraction is never substituted.
 
 Arch honours the `release` request field as a pkgrel stamp:
 only the concrete `<CI_CNT>.<B_CNT>` form OBS substitutes from

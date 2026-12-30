@@ -25,7 +25,7 @@ use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, Step, StepExecutor, StepOutcome,
-    normalize_step_tar_xattrs, prepare_output_capture,
+    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture,
 };
 use crate::metrics::{Metrics, stage_metric};
 
@@ -4557,13 +4557,19 @@ impl StepExecutor for ContainerExecutor {
                         exit_code: Some(0),
                         signal: None,
                         output,
+                        stderr: String::new(),
+                        spool_error: None,
                         timed_out: false,
+                        exported_env: Default::default(),
                     },
                     Err(error) => StepOutcome {
                         exit_code: Some(1),
                         signal: None,
                         output: format!("{}: {error}\n", step.id),
                         timed_out: false,
+                        stderr: String::new(),
+                        spool_error: None,
+                        exported_env: Default::default(),
                     },
                 },
             );
@@ -4607,6 +4613,20 @@ impl StepExecutor for ContainerExecutor {
                 step.id
             )));
         }
+        // A typed op runs in Rust on the host side of the
+        // root bind mount, against the plain files below
+        // the host root; no container invocation spawns.
+        if step.op.is_some() {
+            let host_root = self.root.host_root.to_string_lossy().into_owned();
+            let mut env = BTreeMap::new();
+            for (key, value) in &step.env {
+                env.insert(key.clone(), value.resolve(&host_root));
+            }
+            let helper = std::env::current_exe().ok();
+            return crate::step_op::run_op(step, &self.root.host_root, &env, helper.as_deref());
+        }
+        let expanded = expand_step_argv_globs(step, &self.root.host_root);
+        let step = &expanded;
         let mut env = self.base_env.clone();
         // Root-relative step paths resolve against the mount
         // point, never the host root the plan was made with. A
@@ -4767,6 +4787,7 @@ impl StepExecutor for ContainerExecutor {
             stderr: outcome.stderr,
             spool_error: outcome.spool_error.or(spool_error),
             timed_out: outcome.timed_out,
+            exported_env: BTreeMap::new(),
         };
         let outcome = match &capture {
             Some(capture) => capture.publish(outcome),

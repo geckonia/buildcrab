@@ -1,27 +1,19 @@
 # Exact embedded-shell and harness-shell counts.
 # A removal shrinks its entry in the same change;
 # an addition fails until the entry grows in review.
-production crates/buildcrab-backends/src/apk.rs script-const 3
-production crates/buildcrab-backends/src/apk.rs shell-invocation 1
-production crates/buildcrab-backends/src/deb.rs script-const 12
-production crates/buildcrab-backends/src/deb.rs shell-invocation 6
-production crates/buildcrab-backends/src/deb.rs shell-literal 13
-production crates/buildcrab-backends/src/docker.rs shell-invocation 3
-production crates/buildcrab-backends/src/docker.rs shell-literal 3
-production crates/buildcrab-backends/src/kiwi.rs script-const 12
-production crates/buildcrab-backends/src/kiwi.rs shell-invocation 9
-production crates/buildcrab-backends/src/kiwi.rs shell-literal 2
-production crates/buildcrab-backends/src/lib.rs shell-invocation 2
+production crates/buildcrab-backends/src/deb.rs shell-invocation 1
+production crates/buildcrab-backends/src/deb.rs shell-literal 1
+production crates/buildcrab-backends/src/kiwi.rs shell-invocation 1
+production crates/buildcrab-backends/src/lib.rs shell-invocation 1
 production crates/buildcrab-backends/src/preinstallimage.rs shell-invocation 4
-production crates/buildcrab-backends/src/productcompose.rs script-const 2
-production crates/buildcrab-backends/src/productcompose.rs shell-invocation 3
-production crates/buildcrab-backends/src/rpm.rs script-const 7
-production crates/buildcrab-backends/src/rpm.rs shell-invocation 5
+production crates/buildcrab-backends/src/productcompose.rs shell-invocation 1
+production crates/buildcrab-backends/src/rpm.rs script-const 8
+production crates/buildcrab-backends/src/rpm.rs shell-invocation 4
 production crates/buildcrab-backends/src/rpm.rs shell-literal 5
 production crates/buildcrab-backends/src/rpm/baselibs.rs script-const 1
 production crates/buildcrab-backends/src/rpm/genbuildreqs.rs script-const 1
 production crates/buildcrab-backends/src/rpm/modulemd.rs script-const 2
-production crates/buildcrab-backends/src/rpm/rpmlint.rs script-const 1
+production crates/buildcrab-core/src/step_op.rs shell-literal 1
 production crates/buildcrab-core/src/contract.rs shell-literal 1
 production crates/buildcrab-core/src/install.rs shell-invocation 1
 production crates/buildcrab-core/src/install.rs shell-literal 1

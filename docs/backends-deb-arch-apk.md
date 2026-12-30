@@ -26,8 +26,8 @@ top level and package bodies, naming the variable.
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
 | deb | `debian/control`, `debian.control`, or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
-| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: judged tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with judged host tar extraction (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: typed tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with typed host tar extraction (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 Host-side tar extraction (the Arch and apk bootstrap
 unpack, and the flatpak runtime/SDK tarball unpack in the
@@ -502,16 +502,14 @@ field; an untagged `.dsc` and the control form accept the
 counter and build at their recipe version.
 
 After a successful deb build, lintian runs over the
-`.changes` file beside the source when the root carries
-it, as stock does; a lintian failure fails the build, and
-post-build checks off skips it. A root without lintian
-notes the skip in the log. The stamped form lints its
-exact `.changes` name; the other forms require exactly
-one `.changes` beside the source. A `build.script` beside
-a `.dsc` replaces the build command: the plan sources it
-in the extracted tree under bash with no script argument,
-as stock sources it in the login shell, with lintian
-still after it. The control form builds source-inclusive,
+`.changes` file beside the source as typed argv;
+findings are recorded as a machine JSON record in the
+log and never fail the build, and post-build checks off
+skips it. The stamped form lints its exact `.changes`
+name; the other forms glob `*.changes`. A
+`build.script` beside a `.dsc` replaces the build
+command: the plan runs it as `/bin/bash <script>` in
+the extracted tree, with lintian still after it. The control form builds source-inclusive,
 and a control-form `build.origtar` directory exports
 beside the source root before the build, each tarball
 gzipped or recreated through its single pristine-tar
@@ -578,15 +576,11 @@ under the root and `APK` to a keys directory holding the
 public key, and declares the packages, the index, and the
 public key as required outputs. A declared
 `source_date_epoch` arms the reproducible profile on the
-abuild step and inserts a judge step between keygen and
-abuild: a root configuration assignment overriding a
-judged profile value (`PACKAGER` needs no judging:
-stock `readconfig` restores the environment value
-after the configuration sequence), or a root carrying
-`pigz` (which abuild prefers over `gzip` and which
-threads over every online processor), refuses naming
-the shape instead of building on a different epoch or
-varying package bytes with the CPU count. The OBS adapter derives the
+abuild step and inserts a record step between keygen
+and abuild: root configuration assignments naming
+profile keys and the compressor lookup (`pigz` presence,
+the `gzip` symlink target) are recorded as a machine
+JSON record, and abuild then runs as found. The OBS adapter derives the
 Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves

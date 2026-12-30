@@ -336,25 +336,16 @@ stay executor-owned.
   exception is `PACKAGER`: stock `readconfig` restores
   the environment value after the configuration
   sequence, so an assignment there never wins over the
-  stamped identity and needs no judging. The profile
-  diverges from both stock behaviours: a judge step
-  between keygen and abuild mirrors the `readconfig`
-  sequence
-  with the exact abuild step environment and refuses
-  naming the shape when a configuration assignment
-  leaves a judged profile value different from the
-  stamped one (a consistent assignment passes) or when
-  the post-configuration lookup finds `pigz`, by name,
-  through a configuration `PATH` assignment, as a
-  configuration function, or as the `gzip` symlink
-  target, or when the configuration defines a `gzip`
-  function. A root that would build on a different epoch,
-  or vary package bytes with the CPU count, refuses
-  instead of building. Root configuration is trusted
-  code abuild executes in any case: a deliberately
-  evasive configuration that distinguishes the judge
-  from abuild, and a renamed or script-wrapped pigz as
-  `gzip`, are outside this bound.
+  stamped identity. A record step between keygen and
+  abuild statically scans the configuration files for
+  assignments naming profile keys and records each
+  value beside the stamped one, plus `pigz` presence
+  and the `gzip` symlink target, as a machine JSON
+  record; abuild then runs as found, on whatever epoch
+  and compressor the root carries. The scan does not
+  evaluate conditional or indirect shell assignments,
+  `PATH`/function compressor shapes, or aports
+  derivation.
 
 - docker: a declared `source_date_epoch` arms the
   profile with or without the `container-timestamp`

@@ -16,6 +16,10 @@
 //! symlinked / non-regular pre-existing log refuses,
 //! both before anything is written; a pin failure fails
 //! the step instead of publishing ambient metadata.
+//! Publication is bound to the validated log directory:
+//! a parent swapped while rpmlint runs refuses before
+//! the log is removed or published, never redirecting
+//! the report into the new directory.
 
 /// In-root rpmlint script. Arguments: log path, log
 /// directory, then the packages to lint.
@@ -44,16 +48,36 @@ fi
 [ -e "$log" ] && [ ! -f "$log" ] && { echo "rpmlint: log is not a regular file: $log" >&2; exit 1; }
 rpmlint=/opt/testing/bin/rpmlint
 [ -x "$rpmlint" ] || rpmlint=/usr/bin/rpmlint
+while case "$dir" in */) true;; *) false;; esac; do dir=${dir%/}; done
+[ -n "$dir" ] || dir=/
 [ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
 mkdir -p "$dir" || exit 1
 [ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
+# The validated directory identity publication binds
+# to: device and inode, by GNU or BSD stat spelling.
+dir_id() {
+  id=$(stat -c '%d:%i' "$1" 2>/dev/null) || id=$(stat -f '%d:%i' "$1" 2>/dev/null) || return 1
+  case "$id" in *[!0-9:]*|:*|*:|*:*:*) return 1;; esac
+  printf '%s' "$id"
+}
+validated_dir=$(dir_id "$dir") || { echo "rpmlint: cannot identify log directory: $dir" >&2; exit 1; }
+case "$log" in
+  "$dir"/*) leaf=${log#"$dir"/} ;;
+  /*) if [ "$dir" = / ]; then leaf=${log#/}; else leaf=; fi ;;
+  */*) leaf= ;;
+  *) if [ "$dir" = . ]; then leaf=$log; else leaf=; fi ;;
+esac
+case "$leaf" in
+  ''|*/*) echo "rpmlint: log is not in log directory: $log" >&2; exit 1 ;;
+esac
 # The report lands in a private temp first and publishes
 # exclusively afterwards: rpmlint runs recipe-adjacent
 # tooling, so a symlink planted at the log meanwhile must
 # never be written through or lose the report to an
 # unlinked inode.
 tmp=$(mktemp "$dir/.rpmlint.log.XXXXXX") || exit 1
-trap 'rm -f "$tmp"' EXIT
+parent_changed=
+trap 'if [ -z "$parent_changed" ]; then rm -f "$tmp"; fi' EXIT
 # A legacyversion baselibs artifact reaches the step as
 # its dated-release glob pattern; expand pattern
 # arguments in-root, leaving an unmatched pattern literal
@@ -85,8 +109,31 @@ fi
 # the lint verdict: a pin failure fails the step, it
 # never replaces a lint failure with success or the
 # reverse.
+cat "$tmp"
+[ -n "$linted" ] && echo
 pin=0
-rm -f "$log" || pin=1
+# Refuse a changed parent before removing or publishing
+# the log: the directory path must still name the
+# validated inode, and publication then runs inside
+# that directory by leaf name, so a swap after the
+# check cannot redirect the log either.
+if [ -L "$dir" ] || [ "$(dir_id "$dir")" != "$validated_dir" ]; then
+  parent_changed=1
+  echo "rpmlint: log directory changed while rpmlint ran: $dir" >&2
+  pin=1
+elif ! cd "$dir"; then
+  pin=1
+elif [ "$(dir_id .)" != "$validated_dir" ]; then
+  parent_changed=1
+  echo "rpmlint: log directory changed while rpmlint ran: $dir" >&2
+  pin=1
+else
+  tmp="./${tmp##*/}"
+  log="./$leaf"
+fi
+if [ $pin -eq 0 ]; then
+  rm -f "$log" || pin=1
+fi
 if [ $pin -eq 0 ]; then
   (set -C; cat "$tmp" > "$log") || pin=1
 fi
@@ -109,8 +156,6 @@ if [ $pin -eq 0 ] && [ -n "$epoch_mtime" ]; then
     touch -d "$iso" "$log"
   } || pin=1
 fi
-cat "$tmp"
-[ -n "$linted" ] && echo
 if [ $pin -ne 0 ]; then
   echo "rpmlint: cannot pin log mode/mtime: $log" >&2
   exit 1
@@ -156,7 +201,7 @@ mod tests {
                 std::fs::write(
                     &stub,
                     format!(
-                        "#!/bin/sh\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target.log; rm -f {0}/OTHER/rpmlint.log; ln -s {0}/target.log {0}/OTHER/rpmlint.log; fi\necho \"stub rpmlint output: $@\"\nexit {ret}\n",
+                        "#!/bin/sh\nif [ -e {0}/plant-parent ]; then mv {0}/OTHER {0}/OTHER-moved; mkdir {0}/OTHER; printf 'planted\\n' > {0}/OTHER/rpmlint.log; fi\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target.log; rm -f {0}/OTHER/rpmlint.log; ln -s {0}/target.log {0}/OTHER/rpmlint.log; fi\necho \"stub rpmlint output: $@\"\nexit {ret}\n",
                         dir.display()
                     ),
                 )
@@ -339,6 +384,33 @@ mod tests {
         let run = run_script("lint-ok", Some(0), &["demo.rpm"], "", "", stale_0600);
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert_eq!(run.metadata.map(|(mode, _)| mode), Some(0o644));
+        // A bare log name in the current directory
+        // publishes by leaf name in the validated dir.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpmlint-dot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(RPMLINT_SCRIPT)
+            .arg("buildcrab-rpmlint")
+            .arg("rpmlint.log")
+            .arg(".")
+            .current_dir(&dir)
+            .env("SOURCE_DATE_EPOCH", "")
+            .env("SOURCE_DATE_EPOCH_MTIME", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rpmlint.log")).unwrap(),
+            "no binary packages to lint\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         // Leading zeros are decimal, never octal.
         for (case, epoch, mtime) in [("leading-zero", "010", 11), ("octal-digit", "08", 9)] {
             let run = run_script(case, Some(0), &[], epoch, "", |_| {});
@@ -409,6 +481,27 @@ mod tests {
             !run.log_is_symlink,
             "planted symlink must not survive publish"
         );
+        // A parent directory swapped while rpmlint runs
+        // refuses publication: the planted log in the new
+        // directory is never removed or written.
+        let run = run_script(
+            "changed-parent",
+            Some(0),
+            &["demo.rpm"],
+            "1765972800",
+            "1765972801",
+            |log| {
+                std::fs::write(
+                    log.parent().unwrap().parent().unwrap().join("plant-parent"),
+                    "",
+                )
+                .unwrap();
+            },
+        );
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(run.stderr.contains("changed"), "{}", run.stderr);
+        assert_eq!(run.log.as_deref(), Some("planted\n"));
+        assert!(!run.log_is_symlink);
         let run = run_script("directory-log", Some(0), &[], "", "", |log| {
             std::fs::create_dir_all(log).unwrap();
         });

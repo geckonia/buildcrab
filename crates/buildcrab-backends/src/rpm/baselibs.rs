@@ -2397,6 +2397,25 @@ fn literal_evr_part<'a>(
     }
 }
 
+/// A `<version>`/`<release>` value for removal matching:
+/// `literal_evr_part` errors on a non-literal value, so a
+/// missing part here refuses naming the directive instead
+/// of substituting an empty EVR part.
+fn literal_evr_value<'a>(
+    summary: &'a SpecSummary,
+    placeholder: &str,
+    line: &str,
+) -> Result<&'a str, BackendError> {
+    literal_evr_part(summary, placeholder, line)?.ok_or_else(|| {
+        directive_refusal(
+            line,
+            &format!(
+                "removes against a {placeholder} entry and the spec value is not a literal that can be judged at planning"
+            ),
+        )
+    })
+}
+
 /// Resolve `<version>`/`<release>`/`<evr>` in one string
 /// from the summary's literal values, for removal matching
 /// only; the rendered entry keeps its placeholders for the
@@ -2409,8 +2428,8 @@ fn resolve_for_match(
     let mut resolved = value.to_owned();
     if resolved.contains("<evr>") {
         literal_evr_part(summary, "<evr>", line)?;
-        let version = literal_evr_part(summary, "<version>", line)?.unwrap_or_default();
-        let release = literal_evr_part(summary, "<release>", line)?.unwrap_or_default();
+        let version = literal_evr_value(summary, "<version>", line)?;
+        let release = literal_evr_value(summary, "<release>", line)?;
         let evr = match &summary.epoch {
             Some(epoch) => format!("{epoch}:{version}-{release}"),
             None => format!("{version}-{release}"),
@@ -2419,7 +2438,7 @@ fn resolve_for_match(
     }
     for placeholder in ["<version>", "<release>"] {
         if resolved.contains(placeholder) {
-            let part = literal_evr_part(summary, placeholder, line)?.unwrap_or_default();
+            let part = literal_evr_value(summary, placeholder, line)?;
             resolved = resolved.replace(placeholder, part);
         }
     }

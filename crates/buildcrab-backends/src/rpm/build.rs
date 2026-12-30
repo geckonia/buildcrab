@@ -236,8 +236,15 @@ pub fn rpmbuild_command_for_stage(
         request.arch().into(),
     ];
     if let Some(buildroot) = config.buildroot() {
+        // Judged UTF-8 above; refuse again rather than
+        // render a replacement-character path.
+        let Some(buildroot) = buildroot.to_str() else {
+            return Err(BackendError::InvalidRecipe(
+                "buildroot is not valid UTF-8".into(),
+            ));
+        };
         args.push("--buildroot".into());
-        args.push(buildroot.to_string_lossy().into_owned().into());
+        args.push(buildroot.to_owned().into());
     }
     // Only _topdir and final-state undefines ride argv:
     // _topdir as a root-relative path for a relative topdir

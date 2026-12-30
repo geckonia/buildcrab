@@ -159,10 +159,7 @@ pub(crate) fn modulemd_for_request(
         return Ok(None);
     };
     let path = dir.join(name);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let file_name = name.to_owned();
     if !path.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(BackendError::Unsupported(format!(
             "{file_name} is not a regular file; refusing instead of building without the module artifact"
@@ -543,7 +540,7 @@ fn validate_stream(
             .as_mapping()
             .ok_or("modulemd data.profiles is not a mapping")?;
         for (name, profile) in profiles {
-            let name = name.as_str().unwrap_or_default();
+            let name = key_str(name)?;
             validate_identity(Some(&Value::from(name)), "data.profiles name")?;
             let profile = profile
                 .as_mapping()
@@ -578,7 +575,7 @@ fn validate_stream(
             .as_mapping()
             .ok_or("modulemd data.servicelevels is not a mapping")?;
         for (name, level) in levels {
-            let name = name.as_str().unwrap_or_default();
+            let name = key_str(name)?;
             validate_identity(Some(&Value::from(name)), "data.servicelevels name")?;
             let level = level
                 .as_mapping()
@@ -592,7 +589,7 @@ fn validate_stream(
             .ok_or("modulemd data.references is not a mapping")?;
         for (name, value) in references {
             if value.as_str().is_none() {
-                let name = name.as_str().unwrap_or_default();
+                let name = key_str(name)?;
                 return Err(format!("modulemd data.references.{name} is not a string"));
             }
         }
@@ -614,7 +611,7 @@ fn validate_stream(
                 if let Some(mapping) = dependency.get(Value::from(key)).and_then(Value::as_mapping)
                 {
                     for (name, streams) in mapping {
-                        let name = name.as_str().unwrap_or_default();
+                        let name = key_str(name)?;
                         validate_identity(
                             Some(&Value::from(name)),
                             &format!("data.dependencies {key} name"),
@@ -651,7 +648,7 @@ fn validate_stream(
                 let Some(entry) = entry.as_mapping() else {
                     continue;
                 };
-                let name = name.as_str().unwrap_or_default();
+                let name = key_str(name)?;
                 validate_package_name(
                     Some(&Value::from(name)),
                     &format!("data.components.{section} name"),
@@ -699,7 +696,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
             .as_mapping()
             .ok_or("modulemd defaults data.profiles is not a mapping")?;
         for (stream, names) in profiles {
-            let stream = stream.as_str().unwrap_or_default();
+            let stream = key_str(stream)?;
             validate_identity(Some(&Value::from(stream)), "defaults data.profiles stream")?;
             identity_list(names, "defaults data.profiles")?;
         }
@@ -709,7 +706,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
             .as_mapping()
             .ok_or("modulemd defaults data.intents is not a mapping")?;
         for (name, intent) in intents {
-            let name = name.as_str().unwrap_or_default();
+            let name = key_str(name)?;
             validate_identity(Some(&Value::from(name)), "defaults data.intents name")?;
             let intent = intent
                 .as_mapping()
@@ -725,7 +722,7 @@ fn validate_defaults(data: &Mapping) -> Result<(), String> {
                     .as_mapping()
                     .ok_or("modulemd defaults data.intents profiles is not a mapping")?;
                 for (stream, names) in profiles {
-                    let stream = stream.as_str().unwrap_or_default();
+                    let stream = key_str(stream)?;
                     validate_identity(
                         Some(&Value::from(stream)),
                         "defaults data.intents profiles stream",
@@ -749,12 +746,23 @@ fn version_number(value: &Value) -> Option<u64> {
             .or_else(|| {
                 number
                     .as_f64()
-                    .filter(|n| n.fract() == 0.0 && *n >= 0.0)
+                    // `u64::MAX as f64` rounds up to 2^64, so
+                    // the strict bound refuses every float
+                    // the cast would saturate.
+                    .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < u64::MAX as f64)
                     .map(|n| n as u64)
             }),
         Value::String(text) => text.parse().ok(),
         _ => None,
     }
+}
+
+/// A mapping key as the string `validate_keys` already
+/// proved it is; a non-string key refuses here too, so no
+/// site substitutes an empty name for one.
+fn key_str(key: &Value) -> Result<&str, String> {
+    key.as_str()
+        .ok_or_else(|| "modulemd mapping key is not a string".to_owned())
 }
 
 /// Every mapping key in the document is a plain string the
@@ -857,7 +865,7 @@ fn stamp_data(
                     .ok_or_else(|| format!("modulemd components.{section} is not a mapping"))?;
                 for (name, entry) in entries.iter_mut() {
                     if !entry.is_mapping() && !entry.is_null() {
-                        let name = name.as_str().unwrap_or_default();
+                        let name = key_str(name)?;
                         return Err(format!(
                             "modulemd components.{section} entry {name:?} is not a mapping"
                         ));
@@ -1177,10 +1185,7 @@ fn render_mapping(
         return Ok("{}".into());
     }
     let inline = template.is_some_and(|template| template.kind == ScalarKind::Inline);
-    let mut keys: Vec<&str> = mapping
-        .keys()
-        .map(|key| key.as_str().unwrap_or_default())
-        .collect();
+    let mut keys: Vec<&str> = mapping.keys().map(key_str).collect::<Result<Vec<_>, _>>()?;
     let order: &[&str] = template.map_or(&[], |template| template.order);
     keys.sort_by(|a, b| {
         let rank = |key: &str| {
@@ -1269,10 +1274,7 @@ fn render_inline(value: &Value, template: Option<&Template>, path: &str) -> Resu
             if mapping.is_empty() {
                 return Ok("{}".into());
             }
-            let mut keys: Vec<&str> = mapping
-                .keys()
-                .map(|key| key.as_str().unwrap_or_default())
-                .collect();
+            let mut keys: Vec<&str> = mapping.keys().map(key_str).collect::<Result<Vec<_>, _>>()?;
             keys.sort_unstable();
             let mut parts = Vec::new();
             for key in keys {
@@ -1871,6 +1873,40 @@ data:
     rpms:
       - stale-0:1-1.x86_64
 ";
+
+    #[test]
+    fn version_number_refuses_floats_past_u64() {
+        for (text, expected) in [
+            ("2", Some(2)),
+            ("2.0", Some(2)),
+            ("1.5", None),
+            ("-1.0", None),
+            ("1.0e30", None),
+            ("18446744073709551616.0", None),
+        ] {
+            let value: Value = yaml_serde::from_str(text).unwrap();
+            assert_eq!(version_number(&value), expected, "{text}");
+        }
+        // The same bound at the document surface: a huge
+        // float data.version refuses by field instead of
+        // saturating into an accepted version.
+        let error = render_template(
+            &SIDECAR.replace("version: 20260101000000", "version: 1.0e30"),
+            "demo",
+            None,
+            "x86_64",
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("data.version"), "{error}");
+    }
+
+    #[test]
+    fn mapping_key_refuses_non_string() {
+        assert_eq!(key_str(&Value::from("name")).unwrap(), "name");
+        let error = key_str(&Value::from(42)).unwrap_err();
+        assert!(error.contains("not a string"), "{error}");
+    }
 
     #[test]
     fn template_stamps_host_side_parts() {

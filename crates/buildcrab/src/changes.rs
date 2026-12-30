@@ -392,33 +392,87 @@ fn convert_debian_changes_with_epoch(
 /// punctuation: `Fix (closes: #1).` renders `Fix.`, and
 /// `Fix (closes: #1) more` renders `Fix more`.
 fn strip_closes(content: &str) -> String {
-    let mut out = content.to_owned();
+    // Single pass over the line: each `(closes: ...)` segment
+    // drops, the text before it loses trailing space, the text
+    // after it loses leading space, and one joiner space is
+    // kept between alphanumeric neighbours (punctuation on
+    // the left counts) so no punctuation strands. An unclosed
+    // `(closes:` is plain text and stays verbatim.
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut pos = 0;
+    // A segment just dropped: leading space of what follows
+    // is skipped and the joiner is decided by its first
+    // character, whenever plain text next appears.
+    let mut pending_join = false;
     loop {
-        let lower = out.to_ascii_lowercase();
-        let Some(index) = lower.find("(closes:") else {
-            return out;
+        // Next `(closes:` start at or after `pos`, matched
+        // ASCII-case-insensitively on the original bytes.
+        let mut start = None;
+        let mut scan = pos;
+        while scan < bytes.len() {
+            if bytes[scan] == b'('
+                && bytes.len() - scan >= 8
+                && bytes[scan + 1..scan + 8].eq_ignore_ascii_case(b"closes:")
+            {
+                start = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        let Some(start) = start else {
+            break;
         };
-        let Some(end) = out[index..].find(')') else {
-            return out;
+        let Some(end) = content[start..].find(')') else {
+            break;
         };
-        let left = out[..index].trim_end().to_owned();
-        let right = out[index + end + 1..].trim_start().to_owned();
-        let joiner = if left.chars().last().is_some_and(|c| {
-            c.is_alphanumeric() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
-        }) && right.chars().next().is_some_and(|c| c.is_alphanumeric())
-        {
-            " "
-        } else {
-            ""
-        };
-        out = format!("{left}{joiner}{right}");
+        let mut chunk = &content[pos..start];
+        if pending_join {
+            chunk = chunk.trim_start();
+            if !chunk.is_empty() {
+                push_joiner(&mut out, chunk);
+            }
+        }
+        out.push_str(chunk);
+        while out.ends_with(char::is_whitespace) {
+            out.pop();
+        }
+        pos = start + end + 1;
+        pending_join = true;
+    }
+    let mut rest = &content[pos..];
+    if pending_join {
+        rest = rest.trim_start();
+        if !rest.is_empty() {
+            push_joiner(&mut out, rest);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The joiner between the kept left text and the next plain
+/// chunk: one space when the left ends alphanumeric or with
+/// sentence punctuation and the chunk starts alphanumeric.
+fn push_joiner(out: &mut String, next: &str) {
+    let left = out.chars().last();
+    let right = next.chars().next();
+    if left.is_some_and(|c| {
+        c.is_alphanumeric() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+    }) && right.is_some_and(|c| c.is_alphanumeric())
+    {
+        out.push(' ');
     }
 }
 
 /// `Www, D Mmm YYYY HH:MM:SS +HHMM` as an epoch and render
 /// offset. A numeric zone sets the epoch; stock renders a
 /// Debian entry in its first entry's zone, so the offset
-/// travels as the render offset too.
+/// travels as the render offset too. The written weekday is
+/// judged as a weekday name and then recomputed from the
+/// date, exactly as the SUSE heading branch treats its
+/// weekday: a mismatched weekday converts with the correct
+/// one rendered, never trusted and never refused.
 fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
     let tokens: Vec<&str> = date.split_whitespace().collect();
     let [weekday, day, month, year, time, zone] = tokens.as_slice() else {
@@ -646,6 +700,39 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
         ] {
             let error = convert_changes_with_epoch(text, false).unwrap_err();
             assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn debian_trailer_weekday_is_recomputed_like_suse() {
+        // 2025-12-01 is a Monday; the written Tuesday is
+        // accepted and recomputed, matching the SUSE heading
+        // branch and stock conversion.
+        let text = "hello (1.0-1) unstable; urgency=low\n\n  * Fix.\n\n -- B <b@example.com>  Tue, 01 Dec 2025 10:00:00 +0000\n";
+        let (out, _) = convert_changes_with_epoch(text, false).unwrap();
+        assert!(out.contains("* Mon Dec  1 2025"), "{out}");
+        // Many closes references on one line all drop with
+        // spacing intact.
+        let mut line = String::from("Fix");
+        for n in 0..200 {
+            line.push_str(&format!(" (closes: #{n}) item{n}"));
+        }
+        let stripped = strip_closes(&line);
+        assert!(!stripped.contains("closes"), "{stripped}");
+        assert!(stripped.starts_with("Fix item0 item1"), "{stripped}");
+        assert!(stripped.ends_with("item199"), "{stripped}");
+        for (input, expected) in [
+            ("Fix (closes: #1).", "Fix."),
+            ("Fix (closes: #1) more", "Fix more"),
+            ("Fix. (closes: #1)more", "Fix. more"),
+            ("(closes: #1) more", "more"),
+            ("Fix (closes: #1)", "Fix"),
+            ("Fix (CLOSES: #1) more", "Fix more"),
+            ("Fix (closes: #1) (closes: #2) more", "Fix more"),
+            ("Fix (closes: #1) and (closes: #2", "Fix and (closes: #2"),
+            ("Fix (closes: #1", "Fix (closes: #1"),
+        ] {
+            assert_eq!(strip_closes(input), expected, "{input}");
         }
     }
 

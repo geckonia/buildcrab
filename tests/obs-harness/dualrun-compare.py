@@ -1411,11 +1411,12 @@ def _apk_pkginfo_fields(meta_text):
             return None, None, f"apk meta duplicate field {key!r}"
         else:
             single[key] = value
-    # builddate/provider_priority are integers abuild
-    # writes; a non-numeric value is malformed meta, not
-    # a value the index record can agree with (the
-    # builddate line drops from cross-arm meta, so
-    # identical garbage would otherwise compare clean).
+    # builddate/provider_priority/size are integers
+    # abuild writes; a non-numeric value is malformed
+    # meta, not a value the index record can agree with
+    # (the builddate line drops from cross-arm meta and
+    # the index I takes size verbatim, so identical
+    # garbage would otherwise compare clean).
     if "builddate" in single and canonical_int(
             single["builddate"], 0, EPOCH_MAX) is None:
         return None, None, (
@@ -1426,6 +1427,11 @@ def _apk_pkginfo_fields(meta_text):
         return None, None, (
             f"apk meta provider_priority is not a canonical "
             f"integer: {single['provider_priority']!r}")
+    if "size" in single and canonical_int(
+            single["size"], 0, MAX_SIZE) is None:
+        return None, None, (
+            f"apk meta size is not a canonical integer: "
+            f"{single['size']!r}")
     return single, multi, None
 
 
@@ -5219,8 +5225,13 @@ def _srpm_spec_content(path, spec_name):
     signature = _rpm_header(data, 96)
     if signature is None:
         return None, "source rpm signature header is malformed"
-    # The signature header pads to an 8-byte boundary.
+    # The signature header pads with zeros to an 8-byte
+    # boundary; nonzero padding is malformed container
+    # evidence, not bytes to skip.
     main_start = 96 + -(-(signature[2] - 96) // 8) * 8
+    if any(data[signature[2]:main_start]):
+        return None, (
+            "source rpm signature header padding is nonzero")
     main = _rpm_header(data, main_start)
     if main is None:
         return None, "source rpm header is malformed"
@@ -5278,12 +5289,26 @@ def _srpm_spec_content(path, spec_name):
             name = raw_name[:-1].decode("utf-8")
         except UnicodeDecodeError:
             return None, "source rpm payload cpio name is not UTF-8"
+        # The check field carries the entry data sum only
+        # in 070702; newc defines it as zero in 070701.
         if payload[offset:offset + 6] == b"070702" and check != \
                 sum(payload[data_start:data_end]) & 0xFFFFFFFF:
             return None, (
                 "source rpm payload cpio check does not "
                 "match its entry data")
+        if payload[offset:offset + 6] == b"070701" and check:
+            return None, (
+                "source rpm payload cpio check is nonzero "
+                "for 070701")
         offset = data_start + -(-size // 4) * 4
+        if offset > len(payload):
+            return None, "source rpm payload cpio is truncated"
+        # Name and data pad with zeros to the 4-byte
+        # boundary, the trailer's name included.
+        if any(payload[name_start + namesize:data_start]) \
+                or any(payload[data_end:offset]):
+            return None, (
+                "source rpm payload cpio padding is nonzero")
         if name == "TRAILER!!!":
             if size or any(payload[offset:]):
                 return None, (

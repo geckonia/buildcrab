@@ -1040,7 +1040,7 @@ def _cpio_entry(name, content, mode=0o100644, ino=1,
     return blob + content + b"\0" * (-len(content) % 4)
 
 
-def _srpm_bytes(spec, tags=None, payload=None):
+def _srpm_bytes(spec, tags=None, payload=None, signature_tags=None):
     """Fabricated source rpm carrying `spec` as its spec.
 
     The comparator reads the stamped spec out of the
@@ -1064,7 +1064,8 @@ def _srpm_bytes(spec, tags=None, payload=None):
     if payload is None:
         payload = _cpio_entry("buildcrab-hello.spec", spec) \
             + _cpio_entry("TRAILER!!!", b"", mode=0, ino=0)
-    signature = header([])
+    signature = header(
+        signature_tags if signature_tags is not None else [])
     signature += b"\0" * (-len(signature) % 8)
     main = header(tags if tags is not None else
                   [(1124, 6, b"cpio\0", 1),
@@ -1206,9 +1207,11 @@ run_case(
     stock_overrides=incarnation_overrides(1),
 )
 # SRPM container canonicality: a present-but-malformed
-# payloadformat tag, a non-hex cpio header spelling,
-# and a 070702 check that does not match its entry
-# data refuse; a correct 070702 check extracts.
+# payloadformat tag, a non-hex cpio header spelling, a
+# 070702 check that does not match its entry data, a
+# nonzero 070701 check, and nonzero cpio name/data or
+# signature-header padding refuse; a correct 070702
+# check extracts.
 _srpm_tmp = Path(tempfile.mkdtemp())
 try:
     _spec_bytes = b"Name: buildcrab-hello\nRelease: 1.1\n"
@@ -1245,6 +1248,55 @@ try:
     _content, _problem = _spec_problem(
         _srpm_bytes(_spec_bytes, payload=_good_check))
     assert _content == _spec_bytes and _problem is None, _problem
+    _trailer = _cpio_entry("TRAILER!!!", b"", mode=0, ino=0)
+    _bad_070701_check = _cpio_entry(
+        "buildcrab-hello.spec", _spec_bytes, check=999) \
+        + _trailer
+    _content, _problem = _spec_problem(
+        _srpm_bytes(_spec_bytes, payload=_bad_070701_check))
+    assert _content is None and "check" in _problem, _problem
+    # Nonzero name padding: the spec name leaves one pad
+    # byte before its data; the trailer name leaves three.
+    _name_pad = bytearray(_cpio_entry(
+        "buildcrab-hello.spec", _spec_bytes))
+    _data_start = -(-(110 + len("buildcrab-hello.spec") + 1)
+                    // 4) * 4
+    assert _name_pad[_data_start - 1] == 0
+    _name_pad[_data_start - 1] = 1
+    _content, _problem = _spec_problem(_srpm_bytes(
+        _spec_bytes, payload=bytes(_name_pad) + _trailer))
+    assert _content is None and "padding" in _problem, _problem
+    _trailer_pad = bytearray(_trailer)
+    _trailer_data_start = -(-(110 + len("TRAILER!!!") + 1)
+                            // 4) * 4
+    assert _trailer_pad[_trailer_data_start - 1] == 0
+    _trailer_pad[_trailer_data_start - 1] = 1
+    _content, _problem = _spec_problem(_srpm_bytes(
+        _spec_bytes,
+        payload=_cpio_entry("buildcrab-hello.spec", _spec_bytes)
+        + bytes(_trailer_pad)))
+    assert _content is None and "padding" in _problem, _problem
+    # Nonzero data padding after the spec entry data.
+    _padded_spec = _spec_bytes + b"#x\n"
+    assert len(_padded_spec) % 4
+    _data_pad = bytearray(_cpio_entry(
+        "buildcrab-hello.spec", _padded_spec))
+    assert _data_pad[-1] == 0
+    _data_pad[-1] = 1
+    _content, _problem = _spec_problem(_srpm_bytes(
+        _padded_spec, payload=bytes(_data_pad) + _trailer))
+    assert _content is None and "padding" in _problem, _problem
+    # Nonzero signature-header alignment padding: one
+    # signature tag leaves five pad bytes before the main
+    # header; the first pad byte sits right after the
+    # signature header (lead 96 + header 16 + index 16 +
+    # store 3).
+    _sig_pad = bytearray(_srpm_bytes(
+        _spec_bytes, signature_tags=[(999, 6, b"ab\0", 1)]))
+    assert _sig_pad[96 + 35] == 0
+    _sig_pad[96 + 35] = 1
+    _content, _problem = _spec_problem(bytes(_sig_pad))
+    assert _content is None and "padding" in _problem, _problem
 finally:
     shutil.rmtree(_srpm_tmp, ignore_errors=True)
 # A meta difference under a differing incarnation name is
@@ -8699,8 +8751,9 @@ try:
             stock, engine, backend="apk")
         assert any(_want in d for d in diffs), (_label, diffs)
     # Zero-valued builddate/provider_priority omit t/k
-    # from the index record: that stock shape compares
-    # clean, not as a missing-field diff.
+    # from the index record and a zero size stays a real
+    # I:0: those stock shapes compare clean, not as a
+    # missing-field diff.
     for _label, _mutate in [
         ("builddate-zero", lambda text: re.sub(
             r"builddate = [0-9]+", "builddate = 0", text)),
@@ -8710,6 +8763,8 @@ try:
         ("provider-priority", lambda text: text.replace(
             "license = MIT\n",
             "license = MIT\nprovider_priority = 3\n")),
+        ("size-zero", lambda text: re.sub(
+            r"size = [0-9]+", "size = 0", text)),
     ]:
         _stock_segment = compare_mod.framed_meta(
             "apk", format_meta("apk", 9))[0]
@@ -8722,6 +8777,29 @@ try:
         _package, diffs = compare_mod.compare(
             stock, engine, backend="apk")
         assert not diffs, (_label, diffs)
+    # A non-canonical size in both arms' meta with a
+    # matching non-numeric index I is malformed meta, not
+    # a clean compare: abuild writes size as an integer
+    # and index generation writes I as an integer.
+    for _label, _value in [
+        ("size-garbage", "garbage"),
+        ("size-negative", "-1"),
+        ("size-leading-zero", "00"),
+    ]:
+        def _mutate_size(text, value=_value):
+            return re.sub(
+                r"size = [0-9]+", f"size = {value}", text)
+        _stock_segment = compare_mod.framed_meta(
+            "apk", format_meta("apk", 9))[0]
+        stock = write_format_snapshot(
+            tmp / f"apk-{_label}-stock", "apk",
+            meta=frame_apk(_mutate_size(_stock_segment)))
+        engine = write_format_snapshot(
+            tmp / f"apk-{_label}-engine", "apk")
+        add_apk_waived(engine, mutate_pkginfo=_mutate_size)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="apk")
+        assert any("size" in d for d in diffs), (_label, diffs)
     # An unsafe listed .apk name is never opened: the
     # loader diffs it, and content/meta outside the
     # snapshot must not be read or echoed in index diffs.

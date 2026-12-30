@@ -2230,6 +2230,7 @@ fn declaration(request: &BuildRequest, recipe: &ProductRecipe) -> Declaration {
             kind: "productcompose".into(),
             name_is_placeholder: false,
         }],
+        conflicts: Vec::new(),
         media: recipe.media.clone(),
         repository_layering: recipe.repository_layering,
     }

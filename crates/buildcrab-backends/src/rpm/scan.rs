@@ -91,6 +91,318 @@ use opensuse_spec_model::spec::{
     source_patch_macro_name,
 };
 
+/// Whether a literal `%package` header stands for the
+/// judged target: every guard certainly taken, some guard
+/// certainly not taken, or a guard the scan cannot judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackagePresence {
+    Present,
+    Conditional,
+    Absent,
+}
+
+/// One conditional frame: the current branch certainty
+/// and whether an earlier branch was certainly taken or
+/// of unknown certainty, so `%elif`/`%else` certainty
+/// follows.
+#[derive(Debug, Clone, Copy)]
+struct BranchFrame {
+    current: Option<bool>,
+    seen_taken: bool,
+    seen_unknown: bool,
+}
+
+impl BranchFrame {
+    fn new(current: Option<bool>) -> Self {
+        Self {
+            current,
+            seen_taken: current == Some(true),
+            seen_unknown: current.is_none(),
+        }
+    }
+
+    fn advance(&mut self, condition: Option<bool>) {
+        // A later branch runs only when every earlier one
+        // did not: certainly dead after a taken branch,
+        // the condition itself when all earlier branches
+        // certainly did not run, unknown otherwise.
+        self.current = if self.seen_taken {
+            Some(false)
+        } else if self.seen_unknown {
+            None
+        } else {
+            condition
+        };
+        self.seen_taken |= self.current == Some(true);
+        self.seen_unknown |= self.current.is_none();
+    }
+}
+
+/// One complete macro definition directive in a line:
+/// `%define`/`%global`/`%undefine`, the braced colon
+/// spellings (`%{global:name value}`), and the braced
+/// whitespace spellings (`%{global name value}`), wherever
+/// in the line it stands -- rpm expands macros in comment
+/// lines, so a definition there executes, and several
+/// braced definitions on one line each execute. The
+/// keyword must end at a delimiter: `%globalize` is an
+/// ordinary macro invocation, never a definition, and
+/// scanning continues past it to a real directive later in
+/// the line. This is the one directive recognition the
+/// reproducible-profile scan and the defined-macro shadow
+/// list share, so the spellings they judge cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefinitionDirective {
+    pub directive: &'static str,
+    pub name: String,
+    pub value: String,
+}
+
+/// Every complete definition directive in `line`, in
+/// order. A braced directive's value ends at its matching
+/// closing brace; an unbraced directive's value is the
+/// rest of the line. Option flags (`-e`/`-g`) and a
+/// parametric name's option specification are not part of
+/// the name or value.
+pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
+    let mut directives = Vec::new();
+    let mut index = 0;
+    while index < line.len() {
+        if line.as_bytes()[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        // `%%` is an escaped percent: consume the pair so
+        // the second percent never starts a directive
+        // (`%%global` defines nothing in rpm).
+        if line.as_bytes().get(index + 1) == Some(&b'%') {
+            index += 2;
+            continue;
+        }
+        let rest = &line[index + 1..];
+        index += 1;
+        let (braced, inner) = match rest.strip_prefix('{') {
+            Some(inner) => (true, inner),
+            None => (false, rest),
+        };
+        for keyword in ["define", "global", "undefine"] {
+            let Some(after) = inner.strip_prefix(keyword) else {
+                continue;
+            };
+            let argument = if braced {
+                if let Some(argument) = after.strip_prefix(':') {
+                    argument
+                } else if after.starts_with([' ', '\t', '-']) {
+                    // Whitespace-delimited, and the
+                    // glued-option spelling
+                    // (`%{global-eg name value}`): the
+                    // option run is part of the argument
+                    // and `skip_define_options` judges it.
+                    after
+                } else {
+                    continue;
+                }
+            } else {
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                after
+            };
+            // A braced value ends at the matching close, so
+            // a second directive after it judges on its own
+            // value; an unclosed brace takes the rest of
+            // the line, fail-closed.
+            let argument = if braced {
+                let mut depth = 1usize;
+                let mut end = argument.len();
+                for (offset, byte) in argument.bytes().enumerate() {
+                    match byte {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = offset;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                &argument[..end]
+            } else {
+                argument
+            };
+            let tail = skip_define_options(argument).rest.trim_ascii_start();
+            let name_len = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            if name_len == 0 {
+                continue;
+            }
+            let mut value = &tail[name_len..];
+            if let Some(parametric) = value.strip_prefix('(')
+                && let Some(close) = parametric.find(')')
+            {
+                value = &parametric[close + 1..];
+            }
+            directives.push(DefinitionDirective {
+                directive: keyword,
+                name: tail[..name_len].to_owned(),
+                value: value.trim_ascii().to_owned(),
+            });
+        }
+    }
+    directives
+}
+
+/// Whether a line may carry a definition directive,
+/// complete or split by a backslash continuation before
+/// its name (`%global \\` with the name on the next
+/// line): a keyword at a delimiter, wherever it stands.
+/// A glued name (`%globalize`) carries none.
+pub(crate) fn line_may_carry_definition(line: &str) -> bool {
+    if !definition_directives(line).is_empty() {
+        return true;
+    }
+    let mut index = 0;
+    while index < line.len() {
+        if line.as_bytes()[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        if line.as_bytes().get(index + 1) == Some(&b'%') {
+            index += 2;
+            continue;
+        }
+        let rest = &line[index + 1..];
+        index += 1;
+        let inner = rest.strip_prefix('{').unwrap_or(rest);
+        for keyword in ["define", "global", "undefine"] {
+            if let Some(after) = inner.strip_prefix(keyword)
+                && !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The source's logical lines for directive recognition:
+/// backslash continuations join while the line may carry
+/// a definition, so a directive split before or inside
+/// its name judges as the one directive rpm reads. Only
+/// an odd number of backslashes at exact end of line
+/// continues; a standalone comment or other
+/// non-definition line does not continue whatever it ends
+/// with, so joining never swallows the next definition
+/// into a line the scan skips. Inside a continued
+/// definition every line joins physically.
+pub(crate) fn definition_logical_lines(source: &str) -> Vec<String> {
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    // Physical lines keep a trailing CR, matching the
+    // main scan: `lines()` would drop it and read a
+    // backslash-CR ending as a continuation rpm does
+    // not perform.
+    let mut physical: Vec<&str> = source.split('\n').collect();
+    if source.ends_with('\n') {
+        physical.pop();
+    }
+    for line in physical {
+        let continues = pending.is_some() || line_may_carry_definition(line.trim_ascii_start());
+        let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
+        let head = (trailing % 2 == 1).then(|| &line[..line.len() - 1]);
+        match (continues, head) {
+            (true, Some(head)) => {
+                let mut logical = pending.take().unwrap_or_default();
+                logical.push_str(head);
+                pending = Some(logical);
+            }
+            (true, None) => {
+                let mut logical = pending.take().unwrap_or_default();
+                logical.push_str(line);
+                logical_lines.push(logical);
+            }
+            (false, _) => logical_lines.push(line.to_owned()),
+        }
+    }
+    if let Some(logical) = pending {
+        logical_lines.push(logical);
+    }
+    logical_lines
+}
+
+/// Whether a line's definition may consume a backslash
+/// continuation line in the scan: a plain
+/// `%define`/`%global` body continues, and an incomplete
+/// directive split before its name (`%undefine \\`,
+/// `%{global \\`) or closing brace takes the next line
+/// as its completion. A complete braced directive
+/// consumes nothing: the following line is real text.
+fn definition_may_continue(line: &str) -> bool {
+    if has_plain_definition(line) {
+        return true;
+    }
+    let mut depth = 0usize;
+    for (index, byte) in line.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'%' => {
+                let rest = &line[index + 1..];
+                let (braced, inner) = match rest.strip_prefix('{') {
+                    Some(inner) => (true, inner),
+                    None => (false, rest),
+                };
+                for keyword in ["define", "global", "undefine"] {
+                    let Some(after) = inner.strip_prefix(keyword) else {
+                        continue;
+                    };
+                    if after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        continue;
+                    }
+                    if braced {
+                        // Complete only with a name and the
+                        // closing brace on this line.
+                        let argument = after.strip_prefix(':').unwrap_or(after);
+                        let tail = skip_define_options(argument).rest.trim_ascii_start();
+                        let named = tail
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                        if !named || !argument.contains('}') {
+                            return true;
+                        }
+                    } else if depth == 0 && keyword == "undefine" {
+                        let tail = skip_define_options(after).rest.trim_ascii_start();
+                        if !tail
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Which unrepresentable declaration a hazard threatens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -210,7 +522,7 @@ pub(crate) struct SpecScan<'a> {
     pub include_present: bool,
     /// Whether each literal `%package` header sits inside a
     /// conditional, in header order.
-    pub package_headers: Vec<bool>,
+    pub package_headers: Vec<PackagePresence>,
     /// Positions in literal `%package` header order of
     /// headers a consuming `%dnl` continuation guards: the
     /// parser AST surfaces them, stock does not build them,
@@ -1257,11 +1569,35 @@ struct Scanner {
     /// Branch certainty per conditional depth: `Some(true)`
     /// the branch is certainly taken, `Some(false)`
     /// certainly not, `None` unknown.
-    branch_stack: Vec<Option<bool>>,
+    branch_stack: Vec<BranchFrame>,
+    /// The request arch branch certainty judges against,
+    /// when the caller knows it.
+    request_arch: Option<String>,
+    /// A conditional BuildArch stands before any certain
+    /// one: %ifarch certainty is unknown until a certain
+    /// BuildArch restarts the parse.
+    build_arch_uncertain: bool,
+    /// A BuildArch tag stands later in the source: its
+    /// restart re-judges earlier arch conditionals
+    /// against the restart arch, so certainty before it
+    /// is unknown, never the request arch.
+    build_arch_pending: bool,
     /// The literal single-arch `BuildArch:` value, when
     /// one stands unconditionally: `%ifarch` certainty
     /// follows it. Unknown otherwise, fail-closed.
     build_arch: Option<String>,
+    /// Names the spec (or the caller's macro environment,
+    /// seeded before the scan) defines or undefines: an
+    /// arch-family macro among them is overridden, so its
+    /// standard expansion cannot be trusted, while an
+    /// untouched family name keeps the standard meaning.
+    /// Tracked separately from definedness, where an
+    /// untouched name and an explicitly undefined one both
+    /// read open.
+    overridden_names: HashSet<String>,
+    /// Unmodelled generation may have defined any name, so
+    /// no family expansion is trusted past it.
+    any_name_overridden: bool,
     /// Names unconditionally defined after the last
     /// event that may have replaced their body -- an
     /// unmodelled spliced tag, generation, an uncertain
@@ -2004,6 +2340,20 @@ pub(crate) fn modelled_pkg_config_value(body: &str) -> bool {
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
+    scan_spec_for_arch(source, None, &[])
+}
+
+/// Scan judging `%ifarch`/`%ifos` certainty against the
+/// request arch (target OS Linux) when known.
+/// `overridden_names` are the macro names the caller's
+/// environment (distro and caller macros) defines or
+/// undefines: an arch-family token naming one cannot be
+/// judged by its standard expansion.
+pub(crate) fn scan_spec_for_arch<'a>(
+    source: &'a str,
+    request_arch: Option<&str>,
+    overridden_names: &[String],
+) -> SpecScan<'a> {
     // Keep a trailing CR on each line: `lines()` strips
     // it, which would read backslash-CR as a continuation
     // rpm does not perform.
@@ -2011,7 +2361,29 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     if source.ends_with('\n') {
         physical.pop();
     }
+    // Last line that may carry a BuildArch restart tag,
+    // spliced spellings included: arch conditionals
+    // before it judge conditional (see
+    // `build_arch_pending`).
+    let last_build_arch_line = physical.iter().rposition(|line| {
+        let trimmed = trim_ascii_start(line);
+        if trimmed.starts_with('#') {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower
+            .split_once(':')
+            .is_some_and(|(tag, _)| tag.contains("buildarch"))
+            // An infix-spliced tag (`Build%{nil}Arch:`) or
+            // a macro-valued tag may restart as BuildArch
+            // too, as the forward scan already judges.
+            || spliced_tag_line(trimmed)
+    });
     let mut scanner = Scanner::new();
+    scanner.request_arch = request_arch.map(str::to_owned);
+    scanner
+        .overridden_names
+        .extend(overridden_names.iter().cloned());
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
     let mut package_headers = Vec::new();
@@ -2025,6 +2397,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     let mut index = 0;
     while index < physical.len() {
         let text = physical[index];
+        scanner.build_arch_pending = last_build_arch_line.is_some_and(|last| index <= last);
         index += 1;
         let trimmed = trim_ascii_start(text);
         scanner.pending_replacement = 0;
@@ -2189,8 +2562,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // backslash continuation, consuming the next line
             // as body.
             let mut logical = trimmed.to_owned();
-            if has_plain_definition(trimmed) || has_top_level_dnl(trimmed, false, &scanner) {
-                let chain = has_plain_definition(trimmed);
+            if definition_may_continue(trimmed) || has_top_level_dnl(trimmed, false, &scanner) {
+                let chain = definition_may_continue(trimmed);
                 let mut lookahead = index;
                 let mut continues = definition_continues(text);
                 while continues && lookahead < physical.len() {
@@ -2325,11 +2698,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         // backslash continuation lines as body, like a
         // definition line.
         let mut logical = trimmed.to_owned();
-        if (has_plain_definition(trimmed)
+        if (definition_may_continue(trimmed)
             || has_top_level_dnl(trimmed, text.starts_with(is_rpm_whitespace), &scanner))
             && definition_continues(text)
         {
-            let chain = has_plain_definition(trimmed);
+            let chain = definition_may_continue(trimmed);
             let mut lookahead = index;
             let mut continues = definition_continues(text);
             while continues && lookahead < physical.len() {
@@ -2374,10 +2747,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         scanner.pending_replacement = 0;
         if section == Some("package") {
             scanner.literal_package_headers += 1;
-            package_headers.push(depth_before > 0);
+            package_headers.push(scanner.package_presence());
             package_build_arch_conditional.push(false);
         }
         if depth_before > 0
+            && !scanner.branch_certain_taken()
             && trimmed
                 .split_once(':')
                 .is_some_and(|(tag, _)| tag.trim().eq_ignore_ascii_case("buildarch"))
@@ -2410,6 +2784,13 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // every definition level so far is duplicated,
             // and no buildarch macro is defined.
             let conditional = scanner.registration_conditional();
+            if conditional
+                || trimmed
+                    .split_once(':')
+                    .is_some_and(|(tag, _)| tag.trim().eq_ignore_ascii_case("buildarchitectures"))
+            {
+                scanner.build_arch_uncertain = true;
+            }
             if !conditional
                 && let Some((tag, value)) = trimmed.split_once(':')
                 && tag.trim().eq_ignore_ascii_case("buildarch")
@@ -2421,6 +2802,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                 {
                     scanner.build_arch = Some(value.to_owned());
+                    scanner.build_arch_uncertain = false;
+                } else {
+                    // A macro or multi-arch restart arch is
+                    // unmodelled: %ifarch certainty unknown.
+                    scanner.build_arch_uncertain = true;
                 }
             }
             if scanner.source_max.is_some() {
@@ -2561,6 +2947,16 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 scanner.uncertain_names.insert(name.to_ascii_uppercase());
             }
             scanner.spliced_tag_unmodelled = true;
+            // A spliced tag may be a BuildArch restart
+            // against an arch the scan cannot see, so
+            // %ifarch certainty against the old arch is
+            // unknown until a literal BuildArch restarts
+            // the parse again. A modelled macro statement
+            // in the preamble is not a spliced tag and
+            // leaves the arch standing.
+            if spliced_tag_line(trimmed) {
+                scanner.build_arch_uncertain = true;
+            }
             scanner.defined_after_spliced.clear();
             scanner.taint_generation_replacement(false);
             // A spliced BuildArch restart duplicates every
@@ -2718,53 +3114,19 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             Some((kind, rest))
                 if kind.is_opener() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
+                let certainty = scanner.conditional_certainty(kind, rest);
                 scanner.depth += 1;
-                // Branch certainty follows the literal
-                // BuildArch when one stands, and only for
-                // a wholly literal lowercase arch list
-                // against a literal lowercase BuildArch:
-                // rpm expands macros in the list and
-                // matches case-insensitively, so a macro,
-                // glued, or case-variant token leaves
-                // both branches unknown, fail-closed.
-                let arch_taken = scanner.build_arch.as_ref().and_then(|arch| {
-                    if !matches!(kind, ConditionalKind::IfArch | ConditionalKind::IfNArch)
-                        || !is_literal_arch_token(arch)
-                        || rest.split_whitespace().next().is_none()
-                        || !rest.split_whitespace().all(is_literal_arch_token)
-                    {
-                        return None;
-                    }
-                    let listed = rest.split_whitespace().any(|listed| listed == arch);
-                    Some(listed == (kind == ConditionalKind::IfArch))
-                });
-                scanner.branch_stack.push(match rest.trim() {
-                    "0" if kind == ConditionalKind::If => Some(false),
-                    "1" if kind == ConditionalKind::If => Some(true),
-                    _ => arch_taken,
-                });
+                scanner.branch_stack.push(BranchFrame::new(certainty));
             }
             Some((kind, rest))
                 if kind.is_branch() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
-                let literal_arch_list = scanner.build_arch.as_ref().is_some_and(|arch| {
-                    matches!(kind, ConditionalKind::ElifArch)
-                        && is_literal_arch_token(arch)
-                        && rest.split_whitespace().next().is_some()
-                        && rest.split_whitespace().all(is_literal_arch_token)
-                });
-                let arch_listed = literal_arch_list
-                    && scanner
-                        .build_arch
-                        .as_ref()
-                        .is_some_and(|arch| rest.split_whitespace().any(|listed| listed == arch));
+                let certainty = match kind {
+                    ConditionalKind::Else => Some(true),
+                    _ => scanner.conditional_certainty(kind, rest),
+                };
                 if let Some(top) = scanner.branch_stack.last_mut() {
-                    *top = match (kind, *top) {
-                        (ConditionalKind::Else, Some(taken)) => Some(!taken),
-                        (ConditionalKind::ElifArch, Some(true)) => Some(false),
-                        (ConditionalKind::ElifArch, Some(false)) if arch_listed => Some(true),
-                        _ => None,
-                    };
+                    top.advance(certainty);
                 }
             }
             Some((kind, rest))
@@ -3126,7 +3488,12 @@ impl Scanner {
             depth: 0,
             in_preamble: true,
             branch_stack: Vec::new(),
+            request_arch: None,
+            build_arch_uncertain: false,
+            build_arch_pending: false,
             build_arch: None,
+            overridden_names: HashSet::new(),
+            any_name_overridden: false,
             defined_after_spliced: HashSet::new(),
             replacement_uncertain_names: HashSet::new(),
             replacement_underlying_names: HashSet::new(),
@@ -3329,12 +3696,110 @@ impl Scanner {
     /// undefine changed what dependents judge.
     /// Whether an enclosing branch is certainly not taken.
     fn branch_dead(&self) -> bool {
-        self.branch_stack.contains(&Some(false))
+        self.branch_stack
+            .iter()
+            .any(|frame| frame.current == Some(false))
     }
 
     /// Whether every enclosing branch is certainly taken.
     fn branch_certain_taken(&self) -> bool {
-        self.depth > 0 && self.branch_stack.iter().all(|branch| *branch == Some(true))
+        self.depth > 0
+            && self
+                .branch_stack
+                .iter()
+                .all(|frame| frame.current == Some(true))
+    }
+
+    fn package_presence(&self) -> PackagePresence {
+        if self.branch_dead() {
+            PackagePresence::Absent
+        } else if self.depth == 0 || self.branch_certain_taken() {
+            PackagePresence::Present
+        } else {
+            PackagePresence::Conditional
+        }
+    }
+
+    /// Branch certainty for one conditional directive:
+    /// literal `%if 0`/`%if 1`, arch lists judged against
+    /// the request arch (the literal BuildArch when the
+    /// caller knows no request arch), and OS lists against
+    /// the Linux target. Arch tokens are literal names or
+    /// standard arch-family macros the spec has not
+    /// shadowed; anything else is unknown, fail-closed.
+    fn conditional_certainty(&self, kind: ConditionalKind, rest: &str) -> Option<bool> {
+        match kind {
+            ConditionalKind::If | ConditionalKind::Elif => match rest.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            },
+            ConditionalKind::IfArch | ConditionalKind::IfNArch | ConditionalKind::ElifArch => {
+                if self.build_arch_uncertain || self.build_arch_pending {
+                    return None;
+                }
+                // A literal BuildArch restarts the parse:
+                // %ifarch matches it, not the request arch.
+                let arch = self
+                    .build_arch
+                    .as_deref()
+                    .or(self.request_arch.as_deref())?;
+                // Built lazily on the first token needing
+                // expansion; literal lists never pay for it.
+                let mut macros: Option<opensuse_spec_model::prjconf::PrjconfMacros> = None;
+                let mut listed = false;
+                let mut any = false;
+                for token in rest.split_whitespace() {
+                    any = true;
+                    if is_literal_arch_token(token) {
+                        listed |= token.eq_ignore_ascii_case(arch);
+                        continue;
+                    }
+                    let name = token
+                        .strip_prefix("%{")
+                        .and_then(|inner| inner.strip_suffix('}'))
+                        .or_else(|| token.strip_prefix('%'))?;
+                    // An untouched family name keeps its
+                    // standard meaning; a name the spec or
+                    // the caller's environment defines or
+                    // undefines is overridden and its
+                    // expansion is whatever that says, not
+                    // the standard family.
+                    if !is_macro_name(name)
+                        || self.any_name_overridden
+                        || self.overridden_names.contains(name)
+                    {
+                        return None;
+                    }
+                    let expanded = macros
+                        .get_or_insert_with(|| {
+                            opensuse_spec_model::prjconf::PrjconfMacros::with_std_macros(arch)
+                        })
+                        .expand(token)
+                        .ok()?;
+                    if expanded.contains('%') {
+                        return None;
+                    }
+                    listed |= expanded
+                        .split_whitespace()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(arch));
+                }
+                any.then_some(listed == (kind != ConditionalKind::IfNArch))
+            }
+            ConditionalKind::IfOs | ConditionalKind::IfNos | ConditionalKind::ElifOs => {
+                let mut listed = false;
+                let mut any = false;
+                for token in rest.split_whitespace() {
+                    any = true;
+                    if !is_literal_arch_token(token) {
+                        return None;
+                    }
+                    listed |= token.eq_ignore_ascii_case("linux");
+                }
+                any.then_some(listed == (kind != ConditionalKind::IfNos))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `name` is a name a tag, source, or patch
@@ -3388,6 +3853,9 @@ impl Scanner {
     }
 
     fn taint_generation_replacement(&mut self, any: bool) {
+        if any {
+            self.any_name_overridden = true;
+        }
         for name in TAG_DEFINED {
             self.uncertain_names.insert((*name).to_owned());
             self.uncertain_names.insert(name.to_ascii_uppercase());
@@ -3879,6 +4347,7 @@ impl Scanner {
     /// have happened, so undefining it leaves definedness
     /// open.
     fn undefine_name(&mut self, name: &str) {
+        self.overridden_names.insert(name.to_owned());
         self.defined_after_spliced.remove(name);
         if self.restart_possible_names.contains(name) {
             self.restart_popped_names.insert(name.to_owned());
@@ -4042,6 +4511,7 @@ impl Scanner {
 
     /// A conditional undefine: definedness is open again.
     fn conditional_undefine_name(&mut self, name: &str) {
+        self.overridden_names.insert(name.to_owned());
         self.defined_after_spliced.remove(name);
         if self.restart_possible_names.contains(name) {
             self.restart_popped_names.insert(name.to_owned());
@@ -4731,6 +5201,7 @@ impl Scanner {
             }
             return;
         }
+        self.overridden_names.insert(name.to_owned());
         // Defining a name some cached judgement referenced
         // while undefined, or redefining a tracked name,
         // can change dependents' judgements.
@@ -5561,6 +6032,20 @@ impl Scanner {
     fn register_side_effects_inner(&mut self, text: &str, conditional: bool) {
         if self.tick() {
             return;
+        }
+        // Every complete directive in the registered text
+        // overrides its name for arch-family judgement,
+        // including forms the construct model does not
+        // register (whitespace-braced, glued-option, and
+        // continuation-split names, joined here as rpm
+        // joins them).
+        let joined: std::borrow::Cow<'_, str> = if text.contains("\\\n") {
+            std::borrow::Cow::Owned(text.replace("\\\n", ""))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        for directive in definition_directives(&joined) {
+            self.overridden_names.insert(directive.name);
         }
         let mut index = 0;
         while index < text.len() {
@@ -10082,7 +10567,10 @@ mod tests {
         }
         // VT-indented %if is a literal conditional: depth counts.
         let text = spec("\u{b}%if 0\n%package sub\nSummary: sub\n%endif\n");
-        assert_eq!(scan_spec(&text).package_headers, vec![true]);
+        assert_eq!(
+            scan_spec(&text).package_headers,
+            vec![PackagePresence::Absent]
+        );
         let (_, _, include) = hazards(&spec("%{nil}\u{b}%include file\n"));
         assert!(include, "VT empty glue include");
         let (_, _, include) = hazards(&spec("\u{b}%include file\n"));
@@ -10462,7 +10950,7 @@ mod tests {
         ] {
             assert_eq!(
                 scan_spec(&spec(form)).package_headers,
-                vec![true],
+                vec![PackagePresence::Absent],
                 "empty prefix dnl does not consume for {form:?}"
             );
         }
@@ -12433,7 +12921,7 @@ mod tests {
         );
         assert_eq!(scan.lines[first_body_line() + 7].directive, None);
         assert_eq!(scan.lines[first_body_line() + 8].directive, None);
-        assert_eq!(scan.package_headers, vec![false]);
+        assert_eq!(scan.package_headers, vec![PackagePresence::Present]);
         assert_eq!(scan.package_build_arch_conditional, vec![false]);
         assert!(!scan.build_arch_conditional);
         assert!(!scan.include_present);
@@ -12454,7 +12942,15 @@ mod tests {
             .map(|line| line.conditional_depth)
             .collect();
         assert_eq!(depths, vec![0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1]);
-        assert_eq!(scan.package_headers, vec![true, true, false, true]);
+        assert_eq!(
+            scan.package_headers,
+            vec![
+                PackagePresence::Present,
+                PackagePresence::Absent,
+                PackagePresence::Present,
+                PackagePresence::Conditional
+            ]
+        );
         assert_eq!(scan.final_depth, 1);
         assert!(scan.unmatched_endif);
 
@@ -12502,7 +12998,11 @@ mod tests {
             let text = spec(&format!("{indent}%if %{{?x}}\nBuildArch: noarch\n%endif\n"));
             assert!(scan_spec(&text).build_arch_conditional, "{indent:?}");
             let text = spec(&format!("{indent}%if %{{?x}}\n%package sub\n%endif\n"));
-            assert_eq!(scan_spec(&text).package_headers, vec![true], "{indent:?}");
+            assert_eq!(
+                scan_spec(&text).package_headers,
+                vec![PackagePresence::Conditional],
+                "{indent:?}"
+            );
         }
         let text = spec("BuildArch: noarch\n%package sub\nBuildArch: noarch\n");
         let scan = scan_spec(&text);
@@ -12689,8 +13189,173 @@ mod tests {
         }
         let text = spec("%if 0\n%package sub\nSummary: sub\n%endif\n");
         let scan = scan_spec(&text);
-        assert_eq!(scan.package_headers, vec![true]);
+        assert_eq!(scan.package_headers, vec![PackagePresence::Absent]);
     }
+    #[test]
+    fn arch_family_certainty_tracks_overrides() {
+        let presence = |body: &str, arch: &str| {
+            scan_spec_for_arch(&spec(body), Some(arch), &[]).package_headers
+        };
+        // An untouched family name keeps its standard
+        // meaning in both directions.
+        assert_eq!(
+            presence("%ifarch %ix86\n%package sub\n%endif\n", "i686"),
+            vec![PackagePresence::Present]
+        );
+        assert_eq!(
+            presence("%ifarch %ix86\n%package sub\n%endif\n", "x86_64"),
+            vec![PackagePresence::Absent]
+        );
+        assert_eq!(
+            presence("%ifnarch %{ix86}\n%package sub\n%endif\n", "x86_64"),
+            vec![PackagePresence::Present]
+        );
+        // An explicit definition or undefinition overrides
+        // the family: certainty is unknown, never the
+        // standard expansion and never a definite absence.
+        for body in [
+            "%undefine ix86\n%ifarch %ix86\n%package sub\n%endif\n",
+            "%global ix86 s390x\n%ifarch %ix86\n%package sub\n%endif\n",
+            "# %{global ix86 s390x}\n%ifarch %ix86\n%package sub\n%endif\n",
+            "%{global ix86 s390x}\n%ifarch %ix86\n%package sub\n%endif\n",
+            "%if %{?x}\n%global ix86 s390x\n%endif\n%ifarch %ix86\n%package sub\n%endif\n",
+            // Continuation-split names override too.
+            "%global \\\nix86 s390x\n%ifarch %ix86\n%package sub\n%endif\n",
+            "%undefine \\\nix86\n%ifarch %ix86\n%package sub\n%endif\n",
+            "# %{global-eg ix86 s390x}\n%ifarch %ix86\n%package sub\n%endif\n",
+        ] {
+            assert_eq!(
+                presence(body, "i686"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
+        // A caller-environment override seeded into the
+        // scan judges the same way.
+        let text = spec("%ifarch %ix86\n%package sub\n%endif\n");
+        assert_eq!(
+            scan_spec_for_arch(&text, Some("i686"), &["ix86".to_owned()]).package_headers,
+            vec![PackagePresence::Conditional]
+        );
+        // A spliced preamble tag may restart the parse as
+        // a BuildArch against an unseen arch: %ifarch
+        // certainty against the old arch is unknown until
+        // a literal BuildArch restarts it again.
+        assert_eq!(
+            presence(
+                "BuildArch: x86_64\nPatch%{n}: file.patch\n%ifarch x86_64\n%package sub\n%endif\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Conditional]
+        );
+        assert_eq!(
+            presence(
+                "Patch%{n}: file.patch\nBuildArch: x86_64\n%ifarch x86_64\n%package sub\n%endif\n",
+                "aarch64"
+            ),
+            vec![PackagePresence::Present]
+        );
+        // A literal BuildArch after an arch conditional
+        // restarts the parse and re-judges it against the
+        // restart arch: the earlier conditional is
+        // conditional, never the request arch's verdict.
+        assert_eq!(
+            presence(
+                "%ifarch x86_64\n%package sub\n%endif\nBuildArch: noarch\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Conditional]
+        );
+        // An infix-spliced restart tag judges the same.
+        assert_eq!(
+            presence(
+                "%ifarch x86_64\n%package sub\n%endif\nBuild%{nil}Arch: noarch\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Conditional]
+        );
+    }
+
+    #[test]
+    fn definition_directives_recognise_every_complete_form() {
+        let names = |line: &str| {
+            definition_directives(line)
+                .into_iter()
+                .map(|directive| (directive.directive, directive.name, directive.value))
+                .collect::<Vec<_>>()
+        };
+        // Several braced definitions on one comment line
+        // each execute, whitespace-delimited included.
+        assert_eq!(
+            names("# %{global a one} %{global b two}"),
+            vec![
+                ("global", "a".to_owned(), "one".to_owned()),
+                ("global", "b".to_owned(), "two".to_owned()),
+            ]
+        );
+        assert_eq!(
+            names("# %{global:ix86 s390x}"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        // A glued name is not a directive and does not
+        // hide a real one after it.
+        assert_eq!(
+            names("# %globalize note %global ix86 s390x"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        assert!(names("%{globalize ix86}").is_empty());
+        // `%%` is an escaped percent: the second percent
+        // starts no directive, in either consumer's
+        // recognition, and a real directive after the
+        // pair still judges.
+        assert!(names("# %%global abc_test_escaped plain").is_empty());
+        assert!(names("%%{global ix86 s390x}").is_empty());
+        assert_eq!(
+            names("# %% note %global ix86 s390x"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        assert!(!line_may_carry_definition("%%global ix86 s390x"));
+        // CRLF: a backslash before CR is no continuation,
+        // so the next line is not joined into the
+        // definition; a plain LF continuation joins.
+        assert_eq!(
+            definition_logical_lines("%global ix86 \\\r\ns390x\n"),
+            vec!["%global ix86 \\\r".to_owned(), "s390x".to_owned()]
+        );
+        assert_eq!(
+            definition_logical_lines("%global ix86 \\\ns390x\n"),
+            vec!["%global ix86 s390x".to_owned()]
+        );
+        assert!(names("%define_foo bar").is_empty());
+        // Options and parametric specs are not the name.
+        assert_eq!(
+            names("%define -eg setter(x) body"),
+            vec![("define", "setter".to_owned(), "body".to_owned())]
+        );
+        assert_eq!(
+            names("%{undefine ix86}"),
+            vec![("undefine", "ix86".to_owned(), String::new())]
+        );
+        // The braced glued-option spelling is a
+        // definition too, comment lines included.
+        assert_eq!(
+            names("# %{global-eg ix86 s390x}"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        assert!(names("%{global-foo ix86}").is_empty());
+        // A directive split by a continuation before its
+        // name judges over the joined logical line.
+        let logical = definition_logical_lines("%global \\\nix86 s390x\nName: demo\n");
+        assert_eq!(
+            logical
+                .iter()
+                .flat_map(|line| definition_directives(line))
+                .map(|directive| directive.name)
+                .collect::<Vec<_>>(),
+            vec!["ix86".to_owned()]
+        );
+    }
+
     fn test_scanner() -> Scanner {
         Scanner::new()
     }

@@ -317,7 +317,12 @@ The deb `.dsc` form covers `Format: 3.0 (native)`, one
 tarball beside the `.dsc` named as
 dpkg-source names it (`<source>_<version>.tar.*`, epoch
 dropped), outputs from `Package-List`, dependencies from the
-same build-dependency fields as `debian/control`. The tarball
+same build-dependency fields as `debian/control`.
+`Build-Conflicts`, `Build-Conflicts-Arch`, and
+`Build-Conflicts-Indep` from the source paragraph (the
+`.dsc` paragraph and a `debian.control` overlay merged,
+deduped) carry on the declaration as conflicts for the
+caller's solver to exclude. The tarball
 is opaque to declaration; `dpkg-source --extract` verifies its
 checksums and unpacks it into a fresh directory under the
 layout build directory, and `dpkg-buildpackage` builds there.
@@ -541,8 +546,7 @@ and a `DEBTRANSFORM*` field other than
 `DEBTRANSFORM-FILES` on a stock quilt listing, an
 unlisted `debian.tar.*` compression, a series option
 other than `-p<level>`, a truthy release tag without a
-scheduler release, `Build-Conflicts*`
-(declaration carries no conflicts field), a binary
+scheduler release, a binary
 `Build-Profiles` or non-`deb` `Package-Type`, a
 baselibs-deb `x86` target or local generation-shaping
 directive, and a control-form `build.script` all refuse

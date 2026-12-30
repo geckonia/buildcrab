@@ -262,7 +262,7 @@ pub fn staging_plan(
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<StagingPlan, BackendError> {
-    crate::rpm::validate_declaration(request, summary)?;
+    crate::rpm::validate_declaration(request, summary, config)?;
     let layout = TopdirLayout::from_config(config);
     let recipe_name = request
         .recipe()

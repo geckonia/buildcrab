@@ -35,9 +35,11 @@
 //! named built package (not a debuginfo/debugsource variant,
 //! not noarch, not a conditional or macro architecture) for
 //! a `32bit` or `64bit` target narrowed to exactly one
-//! target (unnarrowed naming matching several targets --
-//! global, locally declared, or both -- refuses instead of
-//! generating for every match). Dependency directives
+//! target (unnarrowed naming matching several modelled or
+//! locally declared targets refuses instead of generating
+//! for every match; the historical global ia64:x86 union
+//! entry alone does not make unnarrowed naming refuse).
+//! Dependency directives
 //! (`provides`/`requires`/`prereq`/`recommends`/
 //! `supplements`/`suggests`/`obsoletes`/`conflicts`,
 //! quoted literal or `-regex` removal against the
@@ -238,20 +240,47 @@ fn generates_for(
 
 /// Targets generation would produce `named` for, judged
 /// per target exactly as `naming_for` judges naming.
+/// Unnarrowed naming is judged against the modelled
+/// targets: a global-union target whose type generation
+/// does not model (the historical ia64:x86 entry) does
+/// not make the common unnarrowed shape refuse when a
+/// modelled target matches. A naming narrowed to the
+/// unmodelled target alone, and any locally declared
+/// target, still judge in full and refuse downstream.
 fn targets_matching<'a>(
     conf: &'a BaselibsConf,
     named: &BaselibsNamed,
     arch: &str,
 ) -> Vec<(&'a str, &'a str)> {
-    targets_for(conf, arch)
+    let global_count = GLOBAL_TARGETS
+        .iter()
+        .filter(|(source, _, _)| *source == arch)
+        .count();
+    let matched: Vec<(bool, (&'a str, &'a str))> = targets_for(conf, arch)
         .into_iter()
-        .filter(|target| generates_for(conf, named, arch, target))
-        .fold(Vec::new(), |mut unique, target| {
-            if !unique.contains(&target) {
-                unique.push(target);
-            }
-            unique
-        })
+        .enumerate()
+        .filter(|(_, target)| generates_for(conf, named, arch, target))
+        .map(|(index, target)| (index < global_count, target))
+        .fold(
+            Vec::new(),
+            |mut unique: Vec<(bool, (&str, &str))>, entry| {
+                // A locally declared duplicate of a global
+                // entry is locally declared, not global-only:
+                // merge origin instead of first-wins dedup.
+                match unique.iter_mut().find(|(_, target)| *target == entry.1) {
+                    Some(existing) => existing.0 &= entry.0,
+                    None => unique.push(entry),
+                }
+                unique
+            },
+        );
+    let modelled = |target: &(&str, &str)| matches!(target.1, "32bit" | "64bit");
+    let any_modelled = matched.iter().any(|(_, target)| modelled(target));
+    matched
+        .into_iter()
+        .filter(|(global, target)| !any_modelled || !global || modelled(target))
+        .map(|(_, target)| target)
+        .collect()
 }
 
 /// One baselibs package generation produces: the built
@@ -2919,11 +2948,9 @@ mod tests {
             "package demo-debuginfo\n",
             "package demo-devel-debuginfo\n",
             "package demo-debugsource\n",
-            // Unnarrowed naming matching several targets,
-            // and the x86
-            // target type, are outside the modelled core.
-            "demo\n",
-            "arch i586 package demo\n",
+            // Naming narrowed to the x86 target type is
+            // outside the modelled core; unnarrowed naming
+            // judges against the modelled target.
             "targettype x86 package demo\n",
             "targetarch ia64 package demo\n",
             // Lines outside the modelled grammar refuse where
@@ -3434,6 +3461,27 @@ mod tests {
                 "present {absent:?}: {files_list}"
             );
         }
+    }
+
+    #[test]
+    fn unnarrowed_i586_generates_modelled_target() {
+        // Unnarrowed naming on i586 matches x86_64:32bit and
+        // the historical ia64:x86 union entry; generation
+        // judges the modelled target, not the union.
+        let (dir, summary) = fixture(SPEC, Some("demo\n"));
+        let generation =
+            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+                .unwrap();
+        assert_eq!(generation.len(), 1);
+        assert_eq!(generation[0].generated, "demo-32bit");
+        assert_eq!(generation[0].target_arch, "x86_64");
+        // Narrowed to the unmodelled target alone still
+        // refuses naming it.
+        let (dir, summary) = fixture(SPEC, Some("targettype x86 package demo\n"));
+        assert!(
+            baselibs_generation(dir.path(), Path::new("demo.spec"), &summary, "i586", false)
+                .is_err()
+        );
     }
 
     #[test]

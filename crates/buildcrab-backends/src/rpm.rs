@@ -3262,9 +3262,9 @@ stray prose
         std::fs::create_dir_all(&dir).unwrap();
         let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
         std::fs::write(dir.join("demo.spec"), spec).unwrap();
-        // Unnarrowed naming on i586 matches two targets and
+        // Naming narrowed to the unmodelled ia64 target
         // refuses: a small fixture, judged by counts alone.
-        std::fs::write(dir.join("baselibs.conf"), "package demo\n").unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targetarch ia64 package demo\n").unwrap();
         let request = request()
             .with_sources(dir.clone())
             .unwrap()

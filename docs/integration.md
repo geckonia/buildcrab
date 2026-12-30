@@ -163,7 +163,8 @@ One engine, two caller surfaces:
   relocated-config, or symlink-rule payload fails the
   generation step.
   Naming outside the modelled core (unnarrowed naming
-  matching several targets, debuginfo/debugsource
+  matching several modelled or locally declared targets,
+  debuginfo/debugsource
   variants or debuginfo generation, noarch or conditional
   architectures or subpackages, other target types,
   generated-name collisions, and shaping lines outside

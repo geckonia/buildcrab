@@ -1988,6 +1988,53 @@ for repro_case in \
     grep -q "$repro_want" "$tmp/repro-refusal.out" \
         || fail_test "run-harness repro refusal unnamed ($repro_case): $(cat "$tmp/repro-refusal.out")"
 done
+# The CPU proposal on a host without an affinity API
+# (macOS) preserves a single-CPU result instead of
+# printing nothing for the caller to report unreadable:
+# one CPU proposes the lone 0, two propose 0,1, and an
+# unknown count proposes nothing. A fake python3 drops
+# the affinity API and pins cpu_count per case, then
+# runs the extracted proposal snippet verbatim.
+sed -n '/^repro_cpu_proposal() {/,/^}/p' \
+    "$HARNESS_DIR/run-harness.sh" > "$tmp/repro-cpu-proposal.sh"
+[ -s "$tmp/repro-cpu-proposal.sh" ] \
+    || fail_test "repro_cpu_proposal not found in run-harness.sh"
+# shellcheck disable=SC2016 # literal call-site text
+grep -q 'repro_cpus="$(repro_cpu_proposal)"' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "run_arm does not take the CPU proposal"
+mkdir -p "$tmp/fake-python"
+cat > "$tmp/fake-python/python3" <<'FAKEEOF'
+#!/usr/bin/env bash
+# $1 is -c, $2 the proposal snippet. Prepend a prelude
+# that removes the affinity API and pins cpu_count from
+# FAKE_CPU_COUNT (empty means unknown), then run the
+# snippet with the real interpreter.
+prelude='import os
+if hasattr(os, "sched_getaffinity"):
+    del os.sched_getaffinity
+_count = os.environ.get("FAKE_CPU_COUNT", "")
+os.cpu_count = lambda: int(_count) if _count else None
+'
+exec "$REAL_PYTHON3" -c "$prelude$2"
+FAKEEOF
+chmod +x "$tmp/fake-python/python3"
+real_python3="$(command -v python3)"
+repro_cpu_case() {
+    # $1 fake cpu_count (empty = unknown)
+    FAKE_CPU_COUNT="$1" REAL_PYTHON3="$real_python3" \
+        PATH="$tmp/fake-python:$PATH" bash -c '
+            budget_run_bounded() { shift; "$@"; }
+            . "$1"
+            repro_cpu_proposal
+        ' _ "$tmp/repro-cpu-proposal.sh"
+}
+[ "$(repro_cpu_case 1)" = "0" ] \
+    || fail_test "single-CPU proposal is not the lone CPU 0"
+[ "$(repro_cpu_case 2)" = "0,1" ] \
+    || fail_test "two-CPU proposal is not 0,1"
+[ -z "$(repro_cpu_case '')" ] \
+    || fail_test "unknown CPU count proposal is not empty"
 # The repro wiring is present end to end: snapshot captures
 # BUILDHOST/BUILDTIME, the driver gates on repro-gate.py,
 # and the worker outer environment carries the

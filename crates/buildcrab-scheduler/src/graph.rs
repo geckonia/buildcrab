@@ -80,7 +80,7 @@ impl JobSpec {
         validate_name("id", self.id.as_str())?;
         validate_name("arch", &self.arch)?;
         for capability in &self.constraints.capabilities {
-            validate_name("capability", capability)?;
+            validate_name("capabilities", capability)?;
         }
         Ok(())
     }

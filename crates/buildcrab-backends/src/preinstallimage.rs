@@ -104,7 +104,7 @@ use buildcrab_core::runner::RunAs;
 use buildcrab_core::runner::StepText;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS, other_artifact_spec, read_recipe,
+    IMAGE_DEPENDENCY_FLAGS, PREINSTALLIMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
     rpm_install_plan, validate_bare_name, validate_image_init, validate_image_plan,
     validate_recipe_name, workdir,
 };
@@ -794,7 +794,7 @@ impl RecipeBackend for PreinstallImageBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        IMAGE_EPOCH_REQUEST_FIELDS
+        PREINSTALLIMAGE_REQUEST_FIELDS
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -829,7 +829,12 @@ impl RecipeBackend for PreinstallImageBackend {
                 context.mode().name()
             )));
         }
-        validate_image_plan(request, "preinstallimage", &[], IMAGE_EPOCH_REQUEST_FIELDS)?;
+        validate_image_plan(
+            request,
+            "preinstallimage",
+            &[],
+            PREINSTALLIMAGE_REQUEST_FIELDS,
+        )?;
         self.validate_init(request)?;
         validate_recipe_name(request, "_preinstallimage")?;
         recipe_inside_sources(request)?;
@@ -1128,18 +1133,24 @@ impl RecipeBackend for PreinstallImageBackend {
         // to gzip; a closure with neither tool fails
         // closed. The final checks pin exactly one
         // archive name beside no uncompressed tar.
-        // Under the profile zstd pins to one thread
-        // (stock -T0 follows the CPU count, and zstd
-        // frame bytes vary with the thread count), gzip
-        // drops its header name/mtime, and the archive
-        // pins mode 0644 and the epoch mtime instead of
-        // ambient umask and wall time.
+        // Declared jobs set the zstd thread count. Under
+        // the profile with no jobs declared zstd pins to
+        // one thread (stock -T0 follows the CPU count, and
+        // zstd frame bytes vary with the thread count),
+        // gzip drops its header name/mtime, and the
+        // archive pins mode 0644 and the epoch mtime
+        // instead of ambient umask and wall time.
+        let threads = match (request.jobs(), request.source_date_epoch()) {
+            (Some(jobs), _) => jobs.get(),
+            (None, Some(_)) => 1,
+            (None, None) => 0,
+        };
         let compress_script = match request.source_date_epoch() {
             Some(epoch) => format!(
                 "rm -f \"$1.zst\" \"$1.gz\" && \
                  if command -v zstd >/dev/null 2>&1; then \
                  echo \"Compressing preinstallimage using 'zstd'.\" && \
-                 zstd --no-progress --rm -19 -T1 \"$1\" && out=\"$1.zst\"; \
+                 zstd --no-progress --rm -19 -T{threads} \"$1\" && out=\"$1.zst\"; \
                  else echo \"Compressing preinstallimage using 'gzip'.\" && \
                  gzip -n \"$1\" && out=\"$1.gz\"; fi && \
                  chmod 0644 \"$out\" && touch -d @{epoch} \"$out\" && \
@@ -1147,16 +1158,17 @@ impl RecipeBackend for PreinstallImageBackend {
                  {{ test \"$out\" != \"$1.zst\" || test ! -e \"$1.gz\"; }} && \
                  {{ test \"$out\" != \"$1.gz\" || test ! -e \"$1.zst\"; }}"
             ),
-            None => "rm -f \"$1.zst\" \"$1.gz\" && \
-                     if command -v zstd >/dev/null 2>&1; then \
-                     echo \"Compressing preinstallimage using 'zstd'.\" && \
-                     zstd --no-progress --rm -19 -T0 \"$1\" && out=\"$1.zst\"; \
-                     else echo \"Compressing preinstallimage using 'gzip'.\" && \
-                     gzip \"$1\" && out=\"$1.gz\"; fi && \
-                     test ! -e \"$1\" && test -f \"$out\" && test ! -L \"$out\" && \
-                     { test \"$out\" != \"$1.zst\" || test ! -e \"$1.gz\"; } && \
-                     { test \"$out\" != \"$1.gz\" || test ! -e \"$1.zst\"; }"
-                .to_owned(),
+            None => format!(
+                "rm -f \"$1.zst\" \"$1.gz\" && \
+                 if command -v zstd >/dev/null 2>&1; then \
+                 echo \"Compressing preinstallimage using 'zstd'.\" && \
+                 zstd --no-progress --rm -19 -T{threads} \"$1\" && out=\"$1.zst\"; \
+                 else echo \"Compressing preinstallimage using 'gzip'.\" && \
+                 gzip \"$1\" && out=\"$1.gz\"; fi && \
+                 test ! -e \"$1\" && test -f \"$out\" && test ! -L \"$out\" && \
+                 {{ test \"$out\" != \"$1.zst\" || test ! -e \"$1.gz\"; }} && \
+                 {{ test \"$out\" != \"$1.gz\" || test ! -e \"$1.zst\"; }}"
+            ),
         };
         let compress_step = Step::build(
             "preinstallimage-compress",
@@ -2214,6 +2226,19 @@ mod tests {
         assert!(compress.contains("gzip -n \"$1\""), "{compress}");
         assert!(compress.contains("chmod 0644"), "{compress}");
         assert!(compress.contains("touch -d @1767225600"), "{compress}");
+
+        // Declared jobs set the compression thread count,
+        // epoch or not: the field is honoured, never
+        // silently ignored.
+        let request = request.with_jobs(std::num::NonZeroU32::new(4).unwrap());
+        let plan = PreinstallImageBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let compress = script(&plan, "preinstallimage-compress");
+        assert!(
+            compress.contains("zstd --no-progress --rm -19 -T4"),
+            "{compress}"
+        );
     }
 
     #[cfg(unix)]

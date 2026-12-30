@@ -771,7 +771,7 @@ pub fn validate_dependency_flags(
 /// each by name, and extracts the preinstall image into the
 /// fresh root itself, so no backend declares or refuses
 /// them here.
-fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 14] {
+fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 15] {
     [
         ("variant", request.variant().is_some()),
         ("release", request.release().is_some()),
@@ -793,6 +793,7 @@ fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 14] {
         ("checks", request.checks().is_some()),
         ("metadata", !request.metadata().is_empty()),
         ("sbom", request.sbom().is_some()),
+        ("jobs", request.jobs().is_some()),
     ]
 }
 
@@ -1092,10 +1093,6 @@ pub(crate) fn validate_backend_init_snapshot(
                     .into(),
             ));
         }
-        // The whole archive judges at init, so an adapter
-        // validating before it touches a root refuses a
-        // malformed or escaping image before adoption.
-        crate::preinstall::validate_image(request.preinstall_image().unwrap())?;
         if matches!(
             request.root_preparation(),
             RootPreparation::Reuse | RootPreparation::ReuseTopdir
@@ -1107,6 +1104,10 @@ pub(crate) fn validate_backend_init_snapshot(
                 request.root_preparation().name()
             )));
         }
+        // The whole archive judges at init, so an adapter
+        // validating before it touches a root refuses a
+        // malformed or escaping image before adoption.
+        crate::preinstall::validate_image(request.preinstall_image().unwrap())?;
     }
     Ok(mode)
 }

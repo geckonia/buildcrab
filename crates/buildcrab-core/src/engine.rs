@@ -163,10 +163,6 @@ pub fn run(
         state.collect_partial(request, &backend_id, &plan);
         return state.finish_failure(request, Stage::Build, failure, None);
     }
-    // Refresh the snapshot after install steps: only the build
-    // steps produce artifacts.
-    state.artifact_snapshot =
-        snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
     // The executor hands the build trees to the build user
     // before the first build step; it needs every directory
     // the build writes, not only the layout ones the caller
@@ -191,6 +187,45 @@ pub fn run(
         }
         executor.declare_build_directories(&directories);
     }
+    // Prepare before the freshness snapshot: the hand-over
+    // chown (and the payload directory order perturbation)
+    // touches every file in the build trees, moving inode
+    // change times, so a snapshot taken first would count a
+    // stale artifact the preparation touched as produced by
+    // the build. A preparation failure still refreshes the
+    // snapshot before the partial collection, for the same
+    // reason: a half-finished hand-over must not resurrect
+    // stale artifacts into the partial manifest.
+    if !plan.build_steps().is_empty()
+        && let Err(error) = executor.prepare_build_steps()
+    {
+        state.artifact_snapshot =
+            snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
+        if let Err(failure) = validate_created_sccache_archive(request) {
+            state.log(&failure.diagnostic);
+        }
+        state.collect_partial(request, &backend_id, &plan);
+        let failure = Failure::new(
+            match error.kind {
+                ExecutorErrorKind::Unsupported => ErrorKind::Unsupported,
+                ExecutorErrorKind::Spawn
+                | ExecutorErrorKind::Invocation
+                | ExecutorErrorKind::Other => ErrorKind::Engine,
+            },
+            format!("build preparation could not run at stage build: {error}"),
+        )
+        .with_retry(match error.kind {
+            ExecutorErrorKind::Spawn => RetryHint::Retry,
+            ExecutorErrorKind::Invocation
+            | ExecutorErrorKind::Unsupported
+            | ExecutorErrorKind::Other => RetryHint::None,
+        });
+        return state.finish_failure(request, Stage::Build, failure, None);
+    }
+    // Refresh the snapshot after install steps and executor
+    // preparation: only the build steps produce artifacts.
+    state.artifact_snapshot =
+        snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
     match state.execute(request, backend, plan.build_steps(), executor) {
         Ok(_) => state.mark_succeeded(Stage::Build),
         Err(failure) => {
@@ -933,11 +968,12 @@ fn artifact_failure(error: &ArtifactError) -> Failure {
         | ArtifactError::SymlinkDirectory { .. }
         | ArtifactError::UnsupportedFileType { .. }
         | ArtifactError::NonUtf8Path { .. } => ErrorKind::Recipe,
+        ArtifactError::SnapshotInvalid { recipe: true, .. } => ErrorKind::Recipe,
         ArtifactError::InvalidSpec { .. }
         | ArtifactError::EmptyDeclaration
         | ArtifactError::InvalidBackend { .. }
         | ArtifactError::RootNotDirectory { .. }
-        | ArtifactError::SnapshotInvalid { .. }
+        | ArtifactError::SnapshotInvalid { recipe: false, .. }
         | ArtifactError::Io { .. } => ErrorKind::Engine,
     };
     Failure::new(kind, error.to_string())
@@ -3305,9 +3341,39 @@ mod tests {
         root: PathBuf,
         behavior: Behavior,
         ran: Vec<String>,
+        prepared: bool,
+        hand_over_touches_stale: bool,
+        prepare_fails: bool,
     }
 
     impl StepExecutor for FakeExecutor {
+        fn prepare_build_steps(&mut self) -> Result<(), crate::install::ExecutorError> {
+            self.prepared = true;
+            if self.hand_over_touches_stale {
+                // The ownership hand-over in root mode: a
+                // recursive chown of the build trees moves
+                // every stale artifact's inode change time,
+                // root-owned ones change owner outright. A
+                // chmod moves the same marker here.
+                std::thread::sleep(Duration::from_millis(2));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(
+                        self.root.join("OTHER/pkg.fake"),
+                        fs::Permissions::from_mode(0o600),
+                    )
+                    .unwrap();
+                }
+            }
+            if self.prepare_fails {
+                return Err(crate::install::ExecutorError::other(
+                    "build ownership hand-over cannot chown OTHER: denied".into(),
+                ));
+            }
+            Ok(())
+        }
+
         fn run_step(
             &mut self,
             step: &Step,
@@ -3409,6 +3475,9 @@ mod tests {
             root: fixture.request.root_layout().root().to_owned(),
             behavior,
             ran: Vec::new(),
+            prepared: false,
+            hand_over_touches_stale: false,
+            prepare_fails: false,
         }
     }
 
@@ -3569,6 +3638,60 @@ mod tests {
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
         assert_eq!(verdict.manifest().artifacts().len(), 1);
+    }
+
+    #[test]
+    fn hand_over_touch_does_not_resurrect_stale_artifact() {
+        // Root chroot mode: the executor hands the build
+        // trees to the build user before the first build
+        // step, and the recursive chown moves a stale
+        // artifact's inode change time. The freshness
+        // snapshot must be taken after that preparation, or
+        // the untouched-by-the-build artifact counts as
+        // produced and satisfies the required spec.
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::BuildProducesNothing);
+        executor.hand_over_touches_stale = true;
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::BuildProducesNothing)),
+            &mut executor,
+        );
+        assert!(executor.prepared, "engine never prepared the executor");
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Artifacts));
+        assert!(verdict.manifest().artifacts().is_empty(), "{verdict:?}");
+    }
+
+    #[test]
+    fn executor_prepare_failure_excludes_touched_stale_from_partial() {
+        // A hand-over that touches the stale artifact and
+        // then fails: the partial manifest still excludes
+        // it, because the snapshot refreshes after the
+        // failed preparation too, and no build step ran.
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::BuildProducesNothing);
+        executor.hand_over_touches_stale = true;
+        executor.prepare_fails = true;
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::BuildProducesNothing)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Build));
+        assert_eq!(
+            verdict.error_kind().and_then(|kind| kind.known()),
+            Some(ErrorKind::Engine)
+        );
+        assert!(verdict.manifest().artifacts().is_empty(), "{verdict:?}");
+        assert!(!executor.ran.iter().any(|id| id == "build"));
     }
 
     #[test]

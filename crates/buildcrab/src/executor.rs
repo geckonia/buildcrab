@@ -1661,6 +1661,25 @@ impl StepExecutor for RootExecutor {
         }
     }
 
+    /// Hand the build trees to the build user and run the
+    /// payload perturbation before the first build step, as
+    /// the engine's preparation phase: both touch files
+    /// across the root (the recursive chown moves inode
+    /// change times), so they run before the engine
+    /// snapshots pre-existing artifacts for freshness, never
+    /// inside the first step where a stale artifact the
+    /// hand-over touched would count as produced. The
+    /// `run_step` calls stay as the idempotent fallback for
+    /// a caller driving steps directly; each preparation
+    /// runs once either way.
+    fn prepare_build_steps(&mut self) -> Result<(), ExecutorError> {
+        self.replant_engine_marker();
+        if self.chroot_build_steps.is_some() {
+            self.prepare_build_ownership()?;
+        }
+        self.perturb_payload_dir_order()
+    }
+
     // Non-unix refuses every step below; the execution body is
     // unreachable there by construction.
     #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
@@ -2882,6 +2901,36 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("payload directory order"), "{error}");
         assert!(!dir.path().join("ran-marker").exists());
+    }
+
+    #[test]
+    fn prepare_build_steps_hands_over_and_perturbs_before_first_step() {
+        // The engine prepares the executor before it
+        // snapshots pre-existing artifacts: the ownership
+        // hand-over and the payload perturbation run in
+        // prepare_build_steps, not inside the first build
+        // step, where their touches would resurrect stale
+        // artifacts as produced. A system-tree hand-over
+        // refuses from preparation itself.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("usr")).unwrap();
+        std::fs::create_dir_all(dir.path().join("home/abuild")).unwrap();
+        let mut handing_over =
+            executor(dir.path()).with_chroot_build_steps(vec![dir.path().join("usr")]);
+        let error = handing_over.prepare_build_steps().unwrap_err();
+        assert!(
+            error.message.contains("build ownership hand-over refuses"),
+            "{error}"
+        );
+        // The perturbation likewise: a root that cannot
+        // reorder refuses from preparation, before any step.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("usr/lib")).unwrap();
+        std::fs::write(dir.path().join("usr/lib/only"), "x").unwrap();
+        let mut perturbing = executor(dir.path()).with_payload_dir_order(PayloadDirOrder::Reverse);
+        let error = perturbing.prepare_build_steps().unwrap_err();
+        assert!(error.message.contains("payload directory order"), "{error}");
+        assert!(!perturbing.payload_order_perturbed);
     }
 
     #[test]

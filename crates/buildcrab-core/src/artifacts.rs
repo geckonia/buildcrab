@@ -15,7 +15,18 @@
 //! alike. A build that rewrites an artifact, even
 //! byte-identically with the mtime clamped back for
 //! reproducibility, moves the inode change time and counts as
-//! produced; only a file the build never touched is stale. A
+//! produced; only a file the build never touched is stale.
+//! The marker is the inode change time, so the bound is
+//! exact: a metadata-only touch by a build step (chmod,
+//! chown, xattr, hardlink) counts as produced, a rewrite
+//! inside one change-time tick of a coarse-granularity
+//! filesystem still judges stale, and off Unix, where no
+//! inode or change time is available, identity is path,
+//! size, hash, and mtime, so a byte-identical rewrite with
+//! the mtime clamped back judges stale there. The engine
+//! snapshots after its own pre-build preparation (the
+//! executor's ownership hand-over and payload perturbation),
+//! so engine touches never resurrect a stale artifact. A
 //! snapshot whose walk failed partway is incomplete — a
 //! pre-existing artifact it never reached would count as fresh —
 //! so fresh collection against it refuses instead. A root that
@@ -168,18 +179,95 @@ impl ArtifactSpec {
     /// Remaining-pattern keys for matches strictly below `dir`:
     /// one key per way an alternative can consume `dir` as a
     /// prefix, spelling the components a descendant suffix must
-    /// still match. Two directories whose key sets stand in a
-    /// subset relation collect the same declared descendants:
-    /// every suffix matching below the first also matches below
-    /// the second under an identical remaining pattern.
-    fn prefix_keys(&self, dir: &[&OsStr]) -> BTreeSet<Vec<String>> {
+    /// still match. The key carries the spec's kind and
+    /// requiredness: a descendant collected through the real
+    /// path under a different kind does not cover the link
+    /// spelling, and a required link spelling is covered
+    /// only by a required real spelling (an optional real
+    /// spelling still collects the descendant, but the
+    /// required spec would match nothing through it). Two
+    /// directories whose key sets stand in that coverage
+    /// relation collect the same declared descendants: every
+    /// suffix matching below the first also matches below
+    /// the second under an identical remaining pattern. Keys are
+    /// syntactic beyond single-character class normalization
+    /// (`[x].rpm` keys as `x.rpm`): a semantically equal
+    /// spelling the key does not recognize fails closed as a
+    /// symlinked directory, never as a silent miss.
+    fn prefix_keys(&self, dir: &[&OsStr]) -> BTreeSet<PrefixKey> {
         let mut keys = BTreeSet::new();
         for components in &self.alternatives {
             let mut visited = BTreeSet::new();
             prefix_keys_at(components, dir, 0, 0, &mut visited, &mut keys);
         }
-        keys
+        keys.into_iter()
+            .map(|remaining| PrefixKey {
+                kind: self.kind.clone(),
+                required: self.required,
+                remaining,
+            })
+            .collect()
     }
+}
+
+/// One remaining-pattern key: the declaring spec's kind and
+/// requiredness plus the components a descendant suffix must
+/// still match. A `Matcher` segment spelled `**` (from an
+/// alternate such as `{**}`) matches one segment and keys
+/// differently from `Recursive`, which matches any depth.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PrefixKey {
+    kind: String,
+    required: bool,
+    remaining: Vec<ComponentKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ComponentKey {
+    Recursive,
+    Matcher(String),
+}
+
+/// The key spelling of one matcher segment: a
+/// single-character class (`[x]`, or the degenerate range
+/// `[x-x]`) keys as the literal character when that
+/// character carries no glob meaning of its own, so
+/// `[x].rpm` and `x.rpm` cover each other. Every other
+/// spelling keys as written.
+fn segment_key(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut key = String::with_capacity(segment.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let end = class_end(segment, i);
+            if end > i + 1 && bytes[end - 1] == b']' {
+                let inner = &segment[i + 1..end - 1];
+                let single = match inner.chars().collect::<Vec<_>>().as_slice() {
+                    [c] => Some(*c),
+                    [lo, '-', hi] if lo == hi => Some(*lo),
+                    _ => None,
+                };
+                if let Some(c) = single
+                    && !matches!(
+                        c,
+                        '*' | '?' | '[' | ']' | '{' | '}' | ',' | '/' | '\\' | '!' | '^'
+                    )
+                {
+                    key.push(c);
+                    i = end;
+                    continue;
+                }
+            }
+            key.push_str(&segment[i..end]);
+            i = end;
+        } else {
+            let ch_len = segment[i..].chars().next().unwrap().len_utf8();
+            key.push_str(&segment[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    key
 }
 
 fn prefix_keys_at(
@@ -188,7 +276,7 @@ fn prefix_keys_at(
     pi: usize,
     di: usize,
     visited: &mut BTreeSet<(usize, usize)>,
-    keys: &mut BTreeSet<Vec<String>>,
+    keys: &mut BTreeSet<Vec<ComponentKey>>,
 ) {
     if !visited.insert((pi, di)) {
         return;
@@ -199,8 +287,10 @@ fn prefix_keys_at(
                 pattern[pi..]
                     .iter()
                     .map(|component| match component {
-                        PatternComponent::Recursive => "**".to_owned(),
-                        PatternComponent::Matcher(_, segment) => segment.clone(),
+                        PatternComponent::Recursive => ComponentKey::Recursive,
+                        PatternComponent::Matcher(_, segment) => {
+                            ComponentKey::Matcher(segment_key(segment))
+                        }
                     })
                     .collect(),
             );
@@ -553,7 +643,11 @@ pub enum ArtifactError {
     /// The pre-build snapshot walk failed partway, so freshness
     /// cannot be judged: a pre-existing artifact the snapshot
     /// never reached would count as freshly produced.
-    SnapshotInvalid { reason: String },
+    /// `recipe` records whether the snapshot failure itself
+    /// was recipe-shaped (an escaping symlink in the reused
+    /// root, say) rather than an engine-side inability to
+    /// walk, so the verdict kind names the cause.
+    SnapshotInvalid { reason: String, recipe: bool },
     /// Filesystem access failed.
     Io {
         path: PathBuf,
@@ -599,7 +693,7 @@ impl std::fmt::Display for ArtifactError {
             ArtifactError::NonUtf8Path { path } => {
                 write!(f, "artifact path is not valid UTF-8: {}", path.display())
             }
-            ArtifactError::SnapshotInvalid { reason } => {
+            ArtifactError::SnapshotInvalid { reason, recipe: _ } => {
                 write!(f, "artifact snapshot is incomplete: {reason}")
             }
             ArtifactError::Io { path, source } => {
@@ -627,6 +721,21 @@ fn io(path: &Path, source: std::io::Error) -> ArtifactError {
         path: path.to_owned(),
         source,
     }
+}
+
+/// Whether the failure is the recipe's shape (its declared
+/// outputs, or the tree it left in a reused root) rather
+/// than the engine's inability to walk or judge.
+fn recipe_shaped(error: &ArtifactError) -> bool {
+    matches!(
+        error,
+        ArtifactError::NoMatch { .. }
+            | ArtifactError::PathEscape { .. }
+            | ArtifactError::SymlinkEscape { .. }
+            | ArtifactError::SymlinkDirectory { .. }
+            | ArtifactError::UnsupportedFileType { .. }
+            | ArtifactError::NonUtf8Path { .. }
+    )
 }
 
 /// Identity of one filesystem object at snapshot time. The
@@ -697,7 +806,7 @@ fn artifact_identity(root: &Path, artifact: &Artifact) -> Result<ArtifactIdentit
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactSnapshot {
     entries: BTreeMap<String, ArtifactIdentity>,
-    invalid: Option<String>,
+    invalid: Option<(String, bool)>,
 }
 
 impl ArtifactSnapshot {
@@ -711,12 +820,15 @@ impl ArtifactSnapshot {
 
 /// Snapshot the files `specs` match under `root` before the
 /// build steps run. A root that does not exist yet, is not a
-/// directory yet, or simply matches nothing snapshots empty and
-/// valid: no pre-existing artifact can hide there, and the
-/// post-build collection reports a still-broken root itself.
-/// Any other walk failure invalidates the snapshot, and fresh
-/// collection against it refuses rather than counting a
-/// pre-existing artifact the walk never reached as produced.
+/// directory yet (itself a file, or sitting under one), or
+/// simply matches nothing snapshots empty and valid: no
+/// pre-existing artifact can hide there, and the post-build
+/// collection reports a still-broken root itself. Any other
+/// walk failure — an unreadable root included, which may
+/// hide pre-existing artifacts — invalidates the snapshot,
+/// and fresh collection against it refuses rather than
+/// counting a pre-existing artifact the walk never reached
+/// as produced.
 pub fn snapshot_artifacts(root: &Path, specs: &[ArtifactSpec]) -> ArtifactSnapshot {
     let (manifest, error) = collect_inner(root, "snapshot", specs, None);
     let mut invalid = match &error {
@@ -725,11 +837,15 @@ pub fn snapshot_artifacts(root: &Path, specs: &[ArtifactSpec]) -> ArtifactSnapsh
         | Some(ArtifactError::EmptyDeclaration)
         | Some(ArtifactError::RootNotDirectory { .. }) => None,
         Some(ArtifactError::Io { path, source })
-            if path == root && source.kind() == std::io::ErrorKind::NotFound =>
+            if path == root
+                && matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
         {
             None
         }
-        Some(error) => Some(error.to_string()),
+        Some(error) => Some((error.to_string(), recipe_shaped(error))),
     };
     let mut entries = BTreeMap::new();
     for artifact in &manifest.artifacts {
@@ -738,7 +854,7 @@ pub fn snapshot_artifacts(root: &Path, specs: &[ArtifactSpec]) -> ArtifactSnapsh
                 entries.insert(artifact.path.clone(), identity);
             }
             Err(error) => {
-                invalid.get_or_insert_with(|| error.to_string());
+                invalid.get_or_insert_with(|| (error.to_string(), recipe_shaped(&error)));
             }
         }
     }
@@ -811,13 +927,13 @@ fn collect_partial_snapshot(
         );
     }
     let (manifest, error) = match snapshot.and_then(|snapshot| snapshot.invalid.clone()) {
-        Some(reason) => (
+        Some((reason, recipe)) => (
             Manifest {
                 version: MANIFEST_VERSION,
                 backend: backend.to_owned(),
                 artifacts: Vec::new(),
             },
-            Some(ArtifactError::SnapshotInvalid { reason }),
+            Some(ArtifactError::SnapshotInvalid { reason, recipe }),
         ),
         None => collect_inner(root, backend, specs, snapshot),
     };
@@ -1046,60 +1162,94 @@ fn collect_symlink(
 /// real path. Ordinary root links — `usr/lib64` to `lib` under
 /// a recursive spec, dangling links, absolute file links —
 /// collect everything they shadow through the real path and
-/// are ignored. An absolute target is also judged in root
-/// terms (`/usr/bin` naming the root's own `usr/bin`), the
-/// meaning it carries inside the build root; nothing is read
-/// through the link either way.
+/// are ignored. An absolute target is judged in root terms
+/// first (`/opt/pkg/bin` naming the root's own
+/// `opt/pkg/bin`, the meaning it carries inside the build
+/// root), whatever the host has at that path: a host-dangling
+/// or host-file target does not make an in-root directory's
+/// descendants any less missed. Only when no in-root
+/// directory answers does the host target judge the link, so
+/// an absolute link naming a host directory outside the root
+/// still escapes. Nothing is read through the link either
+/// way. A target that cannot be canonicalized for a reason
+/// other than absence (missing, through a file, looping)
+/// may hide a descendant and fails collection instead of
+/// reading as dangling.
 fn collect_unmatched_symlink(
     canonical_root: &Path,
     relative: &Path,
     specs: &[ArtifactSpec],
 ) -> Result<(), ArtifactError> {
     let components: Vec<&OsStr> = relative.iter().collect();
-    let link_keys: BTreeSet<Vec<String>> = specs
+    let link_keys: BTreeSet<PrefixKey> = specs
         .iter()
         .flat_map(|spec| spec.prefix_keys(&components))
         .collect();
     if link_keys.is_empty() {
         return Ok(());
     }
-    let absolute = canonical_root.join(relative);
-    let Ok(target) = absolute.canonicalize() else {
-        // Dangling: no descendant exists to miss.
-        return Ok(());
-    };
-    if !target.is_dir() {
-        return Ok(());
-    }
     let covered_by = |real: &Path| -> bool {
         let real_components: Vec<&OsStr> = real.iter().collect();
-        let real_keys: BTreeSet<Vec<String>> = specs
+        let real_keys: BTreeSet<PrefixKey> = specs
             .iter()
             .flat_map(|spec| spec.prefix_keys(&real_components))
             .collect();
-        link_keys.is_subset(&real_keys)
+        link_keys.iter().all(|link| {
+            real_keys.iter().any(|real| {
+                real.kind == link.kind
+                    && real.remaining == link.remaining
+                    && (real.required || !link.required)
+            })
+        })
     };
-    if let Ok(real) = target.strip_prefix(canonical_root) {
-        if covered_by(real) {
-            return Ok(());
+    // Judge a resolved directory: inside the root it covers
+    // the link or the link's descendants would be missed;
+    // outside the root it escapes.
+    let judge_dir = |real: &Path| -> Result<(), ArtifactError> {
+        match real.strip_prefix(canonical_root) {
+            Ok(real) if covered_by(real) => Ok(()),
+            Ok(_) => Err(ArtifactError::SymlinkDirectory {
+                path: relative.to_owned(),
+            }),
+            Err(_) => Err(ArtifactError::SymlinkEscape {
+                path: relative.to_owned(),
+                target: real.to_owned(),
+            }),
         }
-        return Err(ArtifactError::SymlinkDirectory {
-            path: relative.to_owned(),
-        });
+    };
+    let absolute = canonical_root.join(relative);
+    let raw_target = std::fs::read_link(&absolute).map_err(|err| io(relative, err))?;
+    if let Ok(in_root) = raw_target.strip_prefix("/") {
+        match canonical_root.join(in_root).canonicalize() {
+            Ok(real) if real.is_dir() => return judge_dir(&real),
+            Ok(_) => {}
+            Err(error) if dangling(&error) => {}
+            Err(error) => return Err(io(relative, error)),
+        }
     }
-    if let Ok(raw_target) = std::fs::read_link(&absolute)
-        && let Ok(in_root) = raw_target.strip_prefix("/")
-        && let Ok(real) = canonical_root.join(in_root).canonicalize()
-        && real.is_dir()
-        && let Ok(real) = real.strip_prefix(canonical_root)
-        && covered_by(real)
-    {
-        return Ok(());
+    match absolute.canonicalize() {
+        Ok(target) if target.is_dir() => judge_dir(&target),
+        Ok(_) => Ok(()),
+        Err(error) if dangling(&error) => Ok(()),
+        Err(error) => Err(io(relative, error)),
     }
-    Err(ArtifactError::SymlinkEscape {
-        path: relative.to_owned(),
-        target,
-    })
+}
+
+/// Canonicalization failed because no directory answers:
+/// the target is absent, sits under a file, or loops. Any
+/// other failure (permission, I/O) may hide a descendant.
+fn dangling(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    false
 }
 
 fn hash_file(
@@ -2253,14 +2403,28 @@ mod tests {
             // Rewrite in place with identical bytes and clamp the
             // mtime back: path, size, hash, mtime, and inode all
             // match the snapshot, yet the artifact was produced.
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            std::fs::write(dir.path().join("OTHER/pkg.deb"), b"same-bytes").unwrap();
-            let file = std::fs::File::options()
-                .write(true)
-                .open(dir.path().join("OTHER/pkg.deb"))
-                .unwrap();
-            file.set_modified(clamped).unwrap();
-            drop(file);
+            // Repeat until the change time actually moves, so
+            // the test does not assume a filesystem granularity
+            // finer than one fixed sleep; the bound is generous
+            // against a one-second tick.
+            use std::os::unix::fs::MetadataExt;
+            let changed = |path: &Path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (metadata.ctime(), metadata.ctime_nsec())
+            };
+            let path = dir.path().join("OTHER/pkg.deb");
+            let before = changed(&path);
+            for _ in 0..500 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::fs::write(&path, b"same-bytes").unwrap();
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(clamped).unwrap();
+                drop(file);
+                if changed(&path) != before {
+                    break;
+                }
+            }
+            assert_ne!(changed(&path), before, "change time never moved");
             let (manifest, error) =
                 collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
             assert!(error.is_none(), "{error:?}");
@@ -2326,6 +2490,232 @@ mod tests {
                 matches!(err, ArtifactError::SymlinkDirectory { .. }),
                 "{err}"
             );
+        }
+
+        #[test]
+        fn absolute_symlink_judged_in_root_terms_when_host_target_dangling() {
+            // bin -> /opt/pkg/bin names the root's own
+            // opt/pkg/bin inside the build root, whatever the
+            // host has at /opt/pkg/bin. A descendant there that
+            // only the link spelling would collect is missed
+            // silently if the host-dangling target is ignored
+            // before the in-root target is judged.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "opt/pkg/bin/x.rpm", b"x");
+            symlink("/opt/pkg/bin", dir.path().join("bin")).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "bin/*.rpm").optional()],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                "{err}"
+            );
+            // Covered in root terms: the same descendant
+            // collects through its real path, so the link is
+            // ordinary and ignored.
+            let manifest = collect_ok(
+                dir.path(),
+                &[
+                    spec("rpm", "bin/*.rpm").optional(),
+                    spec("rpm", "opt/pkg/bin/*.rpm"),
+                ],
+            );
+            assert_eq!(paths(&manifest), ["opt/pkg/bin/x.rpm"]);
+        }
+
+        #[test]
+        fn prefix_keys_keep_kind_and_required_identity() {
+            // The descendant through the link would collect as
+            // optional rpm; the real path collects it as
+            // required deb. Pooling remaining-pattern keys
+            // across specs loses that identity and ignores the
+            // link although the rpm-kind descendant is never
+            // collected as rpm.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "b/x.rpm", b"x");
+            symlink("b", dir.path().join("a")).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "a/*.rpm").optional(), spec("deb", "b/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn matcher_double_star_key_differs_from_recursive() {
+            // A Matcher segment spelled `**` (from `{**}`)
+            // matches one segment; Recursive `**` matches any
+            // depth. Keying both as the string "**" lets the
+            // one-segment real path cover the recursive link
+            // spelling, silently missing deep descendants.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "b/x", b"x");
+            symlink("b", dir.path().join("a")).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[
+                    spec("rpm", "a/**").optional(),
+                    spec("rpm", "b/{**}").optional(),
+                ],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn single_char_class_key_covers_literal_spelling() {
+            // `[x].rpm` and `x.rpm` are the same remaining
+            // pattern; the real path collecting the descendant
+            // under the literal spelling covers the link.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "b/x.rpm", b"x");
+            symlink("b", dir.path().join("a")).unwrap();
+            let manifest = collect_ok(
+                dir.path(),
+                &[
+                    spec("rpm", "a/[x].rpm").optional(),
+                    spec("rpm", "b/x.rpm").optional(),
+                ],
+            );
+            assert_eq!(paths(&manifest), ["b/x.rpm"]);
+        }
+
+        #[test]
+        fn snapshot_root_under_a_file_is_valid_empty() {
+            // No pre-existing artifact can hide below a root
+            // that is not a directory yet, whether the root
+            // itself is a file or sits under one; the snapshot
+            // is valid-empty and the post-build collection
+            // judges the root it finds then.
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "blocker", b"x");
+            let root = dir.path().join("blocker/sub");
+            let specs = [spec("rpm", "*.rpm")];
+            let snapshot = snapshot_artifacts(&root, &specs);
+            std::fs::remove_file(dir.path().join("blocker")).unwrap();
+            write(&root, "a.rpm", b"fresh");
+            let (manifest, error) =
+                collect_partial_fresh(&root, "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(paths(&manifest), ["a.rpm"]);
+        }
+
+        #[test]
+        fn snapshot_invalid_names_recipe_shaped_cause() {
+            // A relevant escaping symlink in the reused root
+            // invalidates the snapshot; fresh collection
+            // refuses with the recipe shape named, not as an
+            // engine inability to walk.
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.rpm", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/link"),
+            )
+            .unwrap();
+            let root = parent.path().join("root");
+            let specs = [spec("rpm", "link/*.rpm").optional()];
+            let snapshot = snapshot_artifacts(&root, &specs);
+            std::fs::remove_file(root.join("link")).unwrap();
+            let (manifest, error) =
+                collect_partial_fresh(&root, "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(manifest.artifacts.is_empty());
+            assert!(
+                matches!(
+                    error,
+                    Some(ArtifactError::SnapshotInvalid { recipe: true, .. })
+                ),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn snapshot_unreadable_root_invalidates_not_empty() {
+            // An unreadable root may hide pre-existing
+            // artifacts, unlike a missing or not-a-directory
+            // root: the snapshot invalidates (engine-shaped)
+            // and fresh collection refuses.
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "root/a.rpm", b"stale");
+            let root = dir.path().join("root");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let specs = [spec("rpm", "*.rpm")];
+            let snapshot = snapshot_artifacts(&root, &specs);
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (manifest, error) =
+                collect_partial_fresh(&root, "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(manifest.artifacts.is_empty());
+            assert!(
+                matches!(
+                    error,
+                    Some(ArtifactError::SnapshotInvalid { recipe: false, .. })
+                ),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn symlink_target_permission_error_is_not_dangling() {
+            // A target that cannot be canonicalized for
+            // permission reasons may hide a descendant; only a
+            // genuinely absent or looping target is dangling
+            // and ignorable.
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "b/c/x.rpm", b"x");
+            symlink("b/c", dir.path().join("a")).unwrap();
+            let target = dir.path().join("b");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "a/*.rpm")],
+                &Metrics::new(),
+            );
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = result.unwrap_err();
+            assert!(matches!(err, ArtifactError::Io { .. }), "{err}");
+        }
+
+        #[test]
+        fn metadata_only_touch_counts_as_produced() {
+            // The ctime generation marker cannot tell a
+            // metadata-only touch (chmod, chown, xattr) from a
+            // rewrite: either counts as produced. That is the
+            // bound of the freshness identity, pinned here so
+            // it stays a stated property, not a surprise.
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "OTHER/pkg.deb", b"same");
+            let specs = [spec("deb", "OTHER/*.deb")];
+            let snapshot = snapshot_artifacts(dir.path(), &specs);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::set_permissions(
+                dir.path().join("OTHER/pkg.deb"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            let (manifest, error) =
+                collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(paths(&manifest), ["OTHER/pkg.deb"]);
         }
 
         // APFS rejects non-UTF-8 names at creation, so this case

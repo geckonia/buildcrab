@@ -4571,6 +4571,27 @@ stray prose
         RpmBackend::new()
             .declaration(&arch_request("i686"), &summary)
             .unwrap();
+        // A %dnl discarded tail is inert in both
+        // consumers: the profile scan passes it and the
+        // shadow list records nothing.
+        for source in [
+            "%dnl %global want_reproducible_builds 0\nName: demo\n",
+            "# %dnl %global want_reproducible_builds 0\nName: demo\n",
+            "%{global a one} %dnl %global want_reproducible_builds 0\nName: demo\n",
+        ] {
+            assert!(
+                validate_spec_reproducible_profile(source, 1_765_972_800).is_ok(),
+                "{source:?}"
+            );
+        }
+        let summary = parse_spec(
+            "%dnl %global ix86 s390x\nName: demo\nVersion: 1\nRelease: 1\nExclusiveArch: %ix86\n",
+        )
+        .unwrap();
+        assert!(!summary.defined_macros.iter().any(|name| name == "ix86"));
+        RpmBackend::new()
+            .declaration(&arch_request("i686"), &summary)
+            .unwrap();
         // Deterministic %ifarch %package: exists on the
         // matching arch, absent on the other, and expected
         // artifacts follow.

@@ -158,17 +158,46 @@ pub(crate) struct DefinitionDirective {
     pub value: String,
 }
 
+/// A plain `%dnl` at `rest`, starting at its `%`: the
+/// keyword ends at a delimiter, so `%dnlfoo` is an
+/// ordinary macro invocation and discards nothing.
+fn is_plain_dnl(rest: &str) -> bool {
+    rest.strip_prefix("%dnl").is_some_and(|after| {
+        !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// Every complete definition directive in `line`, in
 /// order. A braced directive's value ends at its matching
 /// closing brace; an unbraced directive's value is the
 /// rest of the line. Option flags (`-e`/`-g`) and a
 /// parametric name's option specification are not part of
-/// the name or value.
+/// the name or value. A plain `%dnl` discards the rest of
+/// the line: no directive in its tail executes, unless a
+/// plain definition body captured the tail first, where
+/// the stored body may still execute it on invocation.
 pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
     let mut directives = Vec::new();
     let mut index = 0;
+    let mut brace_depth = 0usize;
+    let mut capture: Vec<u8> = Vec::new();
+    let mut plain_capture = false;
     while index < line.len() {
-        if line.as_bytes()[index] != b'%' {
+        let byte = line.as_bytes()[index];
+        if byte != b'%' {
+            match byte {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                b')' | b']' if capture.last() == Some(&byte) => {
+                    capture.pop();
+                }
+                b'(' if !capture.is_empty() => capture.push(b')'),
+                b'[' if !capture.is_empty() => capture.push(b']'),
+                _ => {}
+            }
             index += 1;
             continue;
         }
@@ -178,6 +207,28 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
         if line.as_bytes().get(index + 1) == Some(&b'%') {
             index += 2;
             continue;
+        }
+        // A top-level plain %dnl discards its tail. One
+        // inside a brace, shell, or expression argument
+        // is stored text, and one in a plain definition
+        // body is captured with it: directives after
+        // either still count, fail-closed.
+        if brace_depth == 0 && capture.is_empty() && !plain_capture && is_plain_dnl(&line[index..])
+        {
+            break;
+        }
+        match line.as_bytes().get(index + 1) {
+            Some(b'(') => {
+                capture.push(b')');
+                index += 2;
+                continue;
+            }
+            Some(b'[') => {
+                capture.push(b']');
+                index += 2;
+                continue;
+            }
+            _ => {}
         }
         let rest = &line[index + 1..];
         index += 1;
@@ -249,6 +300,9 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
             {
                 value = &parametric[close + 1..];
             }
+            if !braced && keyword != "undefine" && brace_depth == 0 && capture.is_empty() {
+                plain_capture = true;
+            }
             directives.push(DefinitionDirective {
                 directive: keyword,
                 name: tail[..name_len].to_owned(),
@@ -259,55 +313,152 @@ pub(crate) fn definition_directives(line: &str) -> Vec<DefinitionDirective> {
     directives
 }
 
-/// Whether a line may carry a definition directive,
-/// complete or split by a backslash continuation before
-/// its name (`%global \\` with the name on the next
-/// line): a keyword at a delimiter, wherever it stands.
-/// A glued name (`%globalize`) carries none.
-pub(crate) fn line_may_carry_definition(line: &str) -> bool {
-    if !definition_directives(line).is_empty() {
-        return true;
-    }
+/// How a line's trailing backslash joins the next line
+/// for directive recognition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContinuationKind {
+    /// A definition body or split directive: every
+    /// continuation line joins while it ends in a
+    /// backslash.
+    Chain,
+    /// A consuming `%dnl`: exactly one continuation line
+    /// is discarded with it, whatever that line ends in.
+    ConsumeOne,
+}
+
+/// Whether `line` joins its backslash continuation for
+/// directive recognition, and how: a definition keyword
+/// at a delimiter, complete or split before its name
+/// (`%global \` with the name on the next line), chains;
+/// a consuming `%dnl` -- reached after literal text, in
+/// a comment, or indented -- discards exactly one
+/// continuation line. A standalone `%dnl` does not
+/// continue, and a definition in its discarded tail
+/// joins nothing, so the next line judges on its own.
+/// One byte scan judges complete and incomplete forms
+/// alike; no owned directive is built for the test. A
+/// glued name (`%globalize`) carries no definition.
+fn definition_continuation_kind(line: &str) -> Option<ContinuationKind> {
+    let indented = line.starts_with(|c: char| c.is_ascii_whitespace());
     let mut index = 0;
+    let mut brace_depth = 0usize;
+    let mut capture: Vec<u8> = Vec::new();
+    let mut saw_definition = false;
+    let mut saw_construct = false;
+    let mut literal = false;
+    // Bytes before this offset are a construct name (or
+    // an undefine argument), never literal text before a
+    // %dnl: the construct may expand to nothing.
+    let mut name_until = 0;
     while index < line.len() {
-        if line.as_bytes()[index] != b'%' {
+        let byte = line.as_bytes()[index];
+        if byte != b'%' {
+            match byte {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                b')' | b']' if capture.last() == Some(&byte) => {
+                    capture.pop();
+                }
+                b'(' if !capture.is_empty() => capture.push(b')'),
+                b'[' if !capture.is_empty() => capture.push(b']'),
+                _ => {}
+            }
+            if brace_depth == 0
+                && capture.is_empty()
+                && index >= name_until
+                && !byte.is_ascii_whitespace()
+                && !matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']')
+            {
+                literal = true;
+            }
             index += 1;
             continue;
         }
+        // `%%` is an escaped percent, literal text where
+        // it stands; the second percent starts nothing.
         if line.as_bytes().get(index + 1) == Some(&b'%') {
+            if brace_depth == 0 && capture.is_empty() {
+                literal = true;
+            }
             index += 2;
             continue;
         }
-        let rest = &line[index + 1..];
-        index += 1;
-        let inner = rest.strip_prefix('{').unwrap_or(rest);
-        for keyword in ["define", "global", "undefine"] {
-            if let Some(after) = inner.strip_prefix(keyword)
-                && !after
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return true;
-            }
+        if brace_depth == 0 && capture.is_empty() && is_plain_dnl(&line[index..]) {
+            // A plain definition body captures the tail
+            // and chains: it returns Chain below before
+            // any %dnl in its body is reached.
+            let consuming = literal || (indented && !saw_construct);
+            return consuming.then_some(ContinuationKind::ConsumeOne);
         }
+        saw_construct = true;
+        match line.as_bytes().get(index + 1) {
+            Some(b'(') => {
+                capture.push(b')');
+                index += 2;
+                continue;
+            }
+            Some(b'[') => {
+                capture.push(b']');
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        let rest = &line[index + 1..];
+        let (braced, inner) = match rest.strip_prefix('{') {
+            Some(inner) => (true, inner),
+            None => (false, rest),
+        };
+        let named = inner.trim_start_matches(['?', '!']);
+        let name_len = named
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(named.len());
+        name_until = index + 1 + (inner.len() - named.len()) + name_len;
+        for keyword in ["define", "global", "undefine"] {
+            let Some(after) = inner.strip_prefix(keyword) else {
+                continue;
+            };
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            if !braced && keyword != "undefine" && brace_depth == 0 && capture.is_empty() {
+                return Some(ContinuationKind::Chain);
+            }
+            if !braced && keyword == "undefine" {
+                let tail = skip_define_options(after).rest;
+                let argument = tail.trim_ascii_start();
+                let argument_len = argument
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(argument.len());
+                name_until =
+                    index + 1 + keyword.len() + (after.len() - argument.len()) + argument_len;
+            }
+            saw_definition = true;
+        }
+        index += 1;
     }
-    false
+    saw_definition.then_some(ContinuationKind::Chain)
 }
 
 /// The source's logical lines for directive recognition:
-/// backslash continuations join while the line may carry
-/// a definition, so a directive split before or inside
-/// its name judges as the one directive rpm reads. Only
-/// an odd number of backslashes at exact end of line
-/// continues; a standalone comment or other
-/// non-definition line does not continue whatever it ends
-/// with, so joining never swallows the next definition
-/// into a line the scan skips. Inside a continued
-/// definition every line joins physically.
+/// backslash continuations join as
+/// `definition_continuation_kind` judges, so a directive
+/// split before or inside its name judges as the one
+/// directive rpm reads, and a consuming `%dnl` discards
+/// exactly its one continuation line. Only an odd number
+/// of backslashes at exact end of line continues; a
+/// standalone comment or other non-definition line does
+/// not continue whatever it ends with, so joining never
+/// swallows the next definition into a line the scan
+/// skips. Inside a continued definition every line joins
+/// physically.
 pub(crate) fn definition_logical_lines(source: &str) -> Vec<String> {
     let mut logical_lines: Vec<String> = Vec::new();
-    let mut pending: Option<String> = None;
+    let mut pending: Option<(String, ContinuationKind)> = None;
     // Physical lines keep a trailing CR, matching the
     // main scan: `lines()` would drop it and read a
     // backslash-CR ending as a continuation rpm does
@@ -317,24 +468,28 @@ pub(crate) fn definition_logical_lines(source: &str) -> Vec<String> {
         physical.pop();
     }
     for line in physical {
-        let continues = pending.is_some() || line_may_carry_definition(line.trim_ascii_start());
         let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
         let head = (trailing % 2 == 1).then(|| &line[..line.len() - 1]);
-        match (continues, head) {
-            (true, Some(head)) => {
-                let mut logical = pending.take().unwrap_or_default();
-                logical.push_str(head);
-                pending = Some(logical);
+        match pending.take() {
+            Some((mut logical, ContinuationKind::Chain)) => {
+                logical.push_str(head.unwrap_or(line));
+                if head.is_some() {
+                    pending = Some((logical, ContinuationKind::Chain));
+                } else {
+                    logical_lines.push(logical);
+                }
             }
-            (true, None) => {
-                let mut logical = pending.take().unwrap_or_default();
+            Some((mut logical, ContinuationKind::ConsumeOne)) => {
                 logical.push_str(line);
                 logical_lines.push(logical);
             }
-            (false, _) => logical_lines.push(line.to_owned()),
+            None => match (definition_continuation_kind(line), head) {
+                (Some(kind), Some(head)) => pending = Some((head.to_owned(), kind)),
+                _ => logical_lines.push(line.to_owned()),
+            },
         }
     }
-    if let Some(logical) = pending {
+    if let Some((logical, _)) = pending {
         logical_lines.push(logical);
     }
     logical_lines
@@ -352,12 +507,31 @@ fn definition_may_continue(line: &str) -> bool {
         return true;
     }
     let mut depth = 0usize;
-    for (index, byte) in line.bytes().enumerate() {
+    let mut index = 0;
+    while index < line.len() {
+        let byte = line.as_bytes()[index];
+        index += 1;
         match byte {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
+            // `%%` is an escaped percent: the second
+            // percent starts no directive, so an escaped
+            // incomplete directive consumes no
+            // continuation and the next line stays
+            // visible.
+            b'%' if line.as_bytes().get(index) == Some(&b'%') => {
+                index += 1;
+            }
+            // A %dnl discarded tail consumes no chain: an
+            // incomplete directive there is inert. A plain
+            // definition before the %dnl returned above,
+            // and a consuming %dnl takes exactly one line
+            // in the caller, never a chain.
+            b'%' if depth == 0 && is_plain_dnl(&line[index - 1..]) => {
+                return false;
+            }
             b'%' => {
-                let rest = &line[index + 1..];
+                let rest = &line[index..];
                 let (braced, inner) = match rest.strip_prefix('{') {
                     Some(inner) => (true, inner),
                     None => (false, rest),
@@ -2245,14 +2419,12 @@ fn is_source_patch_tag(tag: &str) -> bool {
     source_patch_macro_name(tag).is_some()
 }
 
-/// A tag line whose name carries a macro construct: the
-/// tag colon is the first colon outside a brace span, so
-/// a colon inside braces is argument text.
-fn spliced_tag_line(trimmed: &str) -> bool {
-    // First colon outside a brace span, by the model span
-    // contract; a colon inside `%(...)` still counts, and
-    // an exotic-fallback span (`exact` false) covering the
-    // colon fails closed as spliced.
+/// The tag prefix of a line: the text before the first
+/// colon outside a brace span, so a colon inside braces
+/// is argument text, and whether an exotic-fallback span
+/// covers that colon. A colon inside `%(...)` still
+/// counts, as under plain brace counting.
+fn tag_prefix(trimmed: &str) -> Option<(&str, bool)> {
     let spans = macro_spans(trimmed);
     for (index, byte) in trimmed.bytes().enumerate() {
         if byte != b':' {
@@ -2264,15 +2436,70 @@ fn spliced_tag_line(trimmed: &str) -> bool {
         let mut covered = false;
         for span in covering {
             if !span.exact {
-                return trimmed[..index].contains('%');
+                return Some((&trimmed[..index], true));
             }
             covered = true;
         }
         if !covered {
-            return trimmed[..index].contains('%');
+            return Some((&trimmed[..index], false));
         }
     }
-    false
+    None
+}
+
+/// A tag line whose name carries a macro construct.
+fn spliced_tag_line(trimmed: &str) -> bool {
+    tag_prefix(trimmed).is_some_and(|(prefix, _)| prefix.contains('%'))
+}
+
+/// Whether a preamble line may restart the parse as a
+/// BuildArch tag: a literal BuildArch tag, or a spliced
+/// tag whose prefix is tag-shaped. A definition carrying
+/// a URL, an assignment, and script text are not tag
+/// lines, however many percents stand before their
+/// colons; an exotic-fallback prefix fails closed as a
+/// candidate.
+fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    if let Some((name, _)) = directive_name(trimmed)
+        && (is_section_header(name)
+            || conditional_kind(name).is_some()
+            || parser_directive_kind(name).is_some())
+    {
+        return false;
+    }
+    let Some((prefix, exotic)) = tag_prefix(trimmed) else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    if !exotic {
+        if prefix.contains(char::is_whitespace) {
+            return false;
+        }
+        // Literal text outside brace spans is tag-name
+        // text only: a URL, an assignment, or a script
+        // word before the colon cannot restart as a tag.
+        let spans = macro_spans(prefix);
+        for (index, byte) in prefix.bytes().enumerate() {
+            if spans
+                .iter()
+                .any(|span| span.kind == MacroKind::Brace && span.span.contains(&index))
+            {
+                continue;
+            }
+            if !(byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'%' | b'(' | b')'))
+            {
+                return false;
+            }
+        }
+    }
+    prefix.contains('%') || prefix.to_ascii_lowercase().contains("buildarch")
 }
 
 /// A literal lowercase arch token: the only arch list
@@ -2361,24 +2588,48 @@ pub(crate) fn scan_spec_for_arch<'a>(
     if source.ends_with('\n') {
         physical.pop();
     }
-    // Last line that may carry a BuildArch restart tag,
-    // spliced spellings included: arch conditionals
-    // before it judge conditional (see
+    // Last line that may carry a BuildArch restart tag:
+    // a plausible tag line in a preamble, spliced
+    // spellings included. Definitions, script bodies,
+    // and description text cannot restart the parse, so
+    // they leave earlier arch conditionals certain (see
     // `build_arch_pending`).
-    let last_build_arch_line = physical.iter().rposition(|line| {
+    let mut last_build_arch_line = None;
+    let mut in_preamble = true;
+    let mut conditional_depth = 0usize;
+    for (index, line) in physical.iter().enumerate() {
         let trimmed = trim_ascii_start(line);
-        if trimmed.starts_with('#') {
-            return false;
+        let directive = directive_name(trimmed);
+        if line.starts_with('%')
+            && let Some((name, rest)) = directive
+            && (rest.is_empty() || starts_ascii_whitespace(rest))
+            && let Some(section) = section_header(name)
+        {
+            // A package preamble may restart wherever it
+            // stands; another section ends the preamble
+            // only outside a conditional, where a dead or
+            // uncertain branch cannot hide a later tag.
+            if section == "package" {
+                in_preamble = true;
+            } else if conditional_depth == 0 {
+                in_preamble = false;
+            }
+            continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        lower
-            .split_once(':')
-            .is_some_and(|(tag, _)| tag.contains("buildarch"))
-            // An infix-spliced tag (`Build%{nil}Arch:`) or
-            // a macro-valued tag may restart as BuildArch
-            // too, as the forward scan already judges.
-            || spliced_tag_line(trimmed)
-    });
+        if let Some((name, rest)) = directive
+            && (rest.is_empty() || starts_ascii_whitespace(rest))
+            && let Some(kind) = conditional_kind(name)
+        {
+            if kind.is_opener() {
+                conditional_depth += 1;
+            } else if kind.is_closer() {
+                conditional_depth = conditional_depth.saturating_sub(1);
+            }
+        }
+        if in_preamble && plausible_build_arch_restart_line(trimmed) {
+            last_build_arch_line = Some(index);
+        }
+    }
     let mut scanner = Scanner::new();
     scanner.request_arch = request_arch.map(str::to_owned);
     scanner
@@ -13274,6 +13525,60 @@ mod tests {
             ),
             vec![PackagePresence::Conditional]
         );
+        // A definition carrying a URL is no restart tag:
+        // the percent before the URL colon does not leave
+        // the earlier conditional uncertain.
+        assert_eq!(
+            presence(
+                "%ifarch x86_64\n%package sub\n%endif\n%global url https://example.com\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Present]
+        );
+        // Script and description text after the preamble
+        // cannot restart it, tag-shaped or not.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\n%build\necho %{_target_cpu}: done\nPATH=%{bindir}:$PATH\nfoo%{bar}:baz\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%description\nfoo%{bar}: baz\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Present],
+                "{body:?}"
+            );
+        }
+        // A spliced tag in a later package preamble still
+        // may restart: only the earlier conditional loses
+        // certainty.
+        assert_eq!(
+            presence(
+                "%ifarch x86_64\n%package sub\n%endif\n%description\nx\n%package other\nBuild%{nil}Arch: noarch\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Conditional, PackagePresence::Present]
+        );
+        // A definition in a %dnl discarded tail shadows
+        // nothing: the standard family stands.
+        assert_eq!(
+            presence(
+                "%dnl %global ix86 s390x\n%ifarch %ix86\n%package sub\n%endif\n",
+                "i686"
+            ),
+            vec![PackagePresence::Present]
+        );
+        // An escaped %%undefine / %%{global with a
+        // trailing backslash consumes no continuation:
+        // the next directive stays visible and overrides.
+        for body in [
+            "%%undefine \\\n%global ix86 s390x\n%ifarch %ix86\n%package sub\n%endif\n",
+            "%%{global a \\\n%global ix86 s390x\n%ifarch %ix86\n%package sub\n%endif\n",
+        ] {
+            assert_eq!(
+                presence(body, "i686"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
@@ -13314,7 +13619,77 @@ mod tests {
             names("# %% note %global ix86 s390x"),
             vec![("global", "ix86".to_owned(), "s390x".to_owned())]
         );
-        assert!(!line_may_carry_definition("%%global ix86 s390x"));
+        assert_eq!(definition_continuation_kind("%%global ix86 s390x"), None);
+        // A %dnl discarded tail carries no definition, at
+        // line start, in a comment, or after a complete
+        // braced definition; a glued %dnlfoo and an
+        // escaped %%dnl discard nothing.
+        assert!(names("%dnl %global ix86 s390x").is_empty());
+        assert!(names("# %dnl %global ix86 s390x").is_empty());
+        assert_eq!(
+            names("%{global a one} %dnl %global b two"),
+            vec![("global", "a".to_owned(), "one".to_owned())]
+        );
+        assert_eq!(
+            names("%dnlfoo %global ix86 s390x"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        assert_eq!(
+            names("%%dnl %global ix86 s390x"),
+            vec![("global", "ix86".to_owned(), "s390x".to_owned())]
+        );
+        // A plain definition body captures its tail: a
+        // definition after %dnl in the body still counts,
+        // as does one after a braced %dnl argument.
+        assert_eq!(
+            names("%define a %dnl %global b two")
+                .into_iter()
+                .map(|directive| directive.1)
+                .collect::<Vec<_>>(),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(
+            names("%{?x:%dnl} %global b two"),
+            vec![("global", "b".to_owned(), "two".to_owned())]
+        );
+        // A standalone %dnl does not continue: the next
+        // line's definition judges on its own. A mid-text
+        // or indented %dnl consumes exactly one
+        // continuation line, and the line after it judges.
+        let logical_names = |source: &str| {
+            definition_logical_lines(source)
+                .iter()
+                .flat_map(|line| definition_directives(line))
+                .map(|directive| directive.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            logical_names("%dnl %global ix86 \\\n%global b two\n"),
+            vec!["b".to_owned()]
+        );
+        assert_eq!(
+            logical_names("foo %dnl comment \\\n%global b two\n%global c three\n"),
+            vec!["c".to_owned()]
+        );
+        assert_eq!(
+            logical_names("foo %dnl comment \\\nbar \\\n%global c three\n"),
+            vec!["c".to_owned()]
+        );
+        assert_eq!(
+            logical_names("  %dnl comment \\\n%global b two\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            logical_names("%{global a one} %dnl comment \\\n%global b two\n"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        // Escaped and %dnl-discarded incomplete directives
+        // consume no continuation; a real split undefine
+        // does.
+        assert!(!definition_may_continue("%%undefine \\"));
+        assert!(!definition_may_continue("%%{global \\"));
+        assert!(!definition_may_continue("%dnl %{global \\"));
+        assert!(definition_may_continue("%undefine \\"));
         // CRLF: a backslash before CR is no continuation,
         // so the next line is not joined into the
         // definition; a plain LF continuation joins.

@@ -78,9 +78,13 @@ use buildcrab_core::contract::{
     StagingMode, Verdict, is_unsafe_build_root,
 };
 use buildcrab_core::engine;
+use buildcrab_core::install::ExecutorFields;
 use buildcrab_core::{named_symlink_metadata, physical_path};
 
-use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, PayloadDirOrder, RootExecutor};
+use crate::executor::{
+    DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, PayloadDirOrder, RootExecutor,
+    refuse_unhonourable_executor_fields,
+};
 
 /// Marker file proving a root was created by this engine; `--wipe`
 /// refuses a root without it. Content, owner, and mode are all
@@ -6562,6 +6566,19 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &error.to_string(),
         );
     }
+    // Executor fields this surface's executor cannot honour
+    // (the VM memory/disk sizing the caller-owned isolation
+    // carries) refuse at the same init point, before adoption.
+    if let Err(error) = refuse_unhonourable_executor_fields(&ExecutorFields::from_request(&request))
+    {
+        return init_failure(
+            args,
+            &context,
+            &recipe.file_name,
+            Some(recipe.build_type),
+            &error.message,
+        );
+    }
     // Proceeding to the engine run: adopt an unmarked root
     // under --clean (the init validation above has passed, so
     // a refused field, flag, capability, setting, or shape
@@ -9968,10 +9985,12 @@ mod tests {
     fn clean_refused_fields_delete_nothing_and_name_the_field() {
         // Fields and capabilities no layer honours refuse at
         // adapter init, before --clean adoption can delete the
-        // unmarked root or the layout is created.
+        // unmarked root or the layout is created. The VM
+        // memory/disk sizing is caller-owned isolation the
+        // in-container executor cannot resize; --uid is
+        // honoured and not in this list.
         let cases: Vec<(&str, Vec<&str>)> = vec![
             ("disk_bytes", vec!["--vm-disk-size", "1024"]),
-            ("build_user", vec!["--uid", "1000:1000"]),
             ("memory_bytes", vec!["--vm-memory", "512"]),
             ("baselibs", vec!["--baselibs"]),
         ];
@@ -10324,9 +10343,10 @@ mod tests {
 
     #[test]
     fn clean_preinstall_inputs_delete_nothing_and_name_the_field() {
-        // A rpmlist preinstall image and the
-        // preinstall+noinstall combination are refused at
-        // adapter init. A buildconfig Preinstall: list is
+        // A rpmlist preinstall image that is not a readable
+        // root archive and the preinstall+noinstall
+        // combination are refused at adapter init, before
+        // --clean adoption. A buildconfig Preinstall: list is
         // solver input already reflected in rpmlist flags.
         for (field, setup) in [
             ("preinstall_image", "rpmlist"),

@@ -763,10 +763,15 @@ pub fn validate_dependency_flags(
 }
 
 /// Request fields a backend must declare support for, with
-/// whether each is set. One list drives both
-/// [`validate_request_fields`] and the engine-level refusal in
-/// [`validate_backend_init`], so the two cannot drift.
-fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 18] {
+/// whether each is set. The executor fields
+/// (`build_user`, `memory_bytes`, `disk_bytes`) and the
+/// engine root-preparation field (`preinstall_image`) are
+/// not backend fields: the engine announces the executor
+/// fields to the step executor, which applies or refuses
+/// each by name, and extracts the preinstall image into the
+/// fresh root itself, so no backend declares or refuses
+/// them here.
+fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 14] {
     [
         ("variant", request.variant().is_some()),
         ("release", request.release().is_some()),
@@ -782,31 +787,18 @@ fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 18] {
             crate::sccache::FIELD_CREATE_ARCHIVE,
             request.sccache_create_archive(),
         ),
-        ("preinstall_image", request.preinstall_image().is_some()),
         ("defines", !request.defines().is_empty()),
         ("with_features", !request.with_features().is_empty()),
         ("without_features", !request.without_features().is_empty()),
         ("checks", request.checks().is_some()),
         ("metadata", !request.metadata().is_empty()),
-        ("memory_bytes", request.memory_bytes().is_some()),
-        ("disk_bytes", request.disk_bytes().is_some()),
-        ("build_user", request.build_user().is_some()),
         ("sbom", request.sbom().is_some()),
     ]
 }
 
-/// Fields no executor signature honours yet: refused by the
-/// engine even when a backend declares support for them.
-const ENGINE_REFUSED_FIELDS: &[&str] = &[
-    "memory_bytes",
-    "disk_bytes",
-    "preinstall_image",
-    "build_user",
-];
-
-/// Refuse request fields the backend cannot honour yet, naming
-/// the field. Schema fields land before their plumbing; silently
-/// ignoring one would build something other than what was asked.
+/// Refuse request fields the backend does not declare support
+/// for, naming the field; silently ignoring one would build
+/// something other than what was asked.
 pub fn validate_request_fields(
     request: &BuildRequest,
     supported: &[&str],
@@ -850,22 +842,6 @@ pub fn validate_request_fields(
         if !found {
             return Err(BackendError::Unsupported(format!(
                 "extra package {extra:?} is not in the resolved dependency set"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuse fields no executor signature honours, naming the
-/// field. Runs before backend selection in the engine, so an
-/// unselectable request cannot mask them, and again inside
-/// [`validate_backend_init`] for adapters that validate against
-/// a selected backend.
-pub fn validate_engine_fields(request: &BuildRequest) -> Result<(), BackendError> {
-    for (field, set) in request_field_set(request) {
-        if set && ENGINE_REFUSED_FIELDS.contains(&field) {
-            return Err(BackendError::Unsupported(format!(
-                "request field {field} is not supported by the engine"
             )));
         }
     }
@@ -934,8 +910,7 @@ pub fn validate_recipe_name(request: &BuildRequest, expected: &str) -> Result<()
 }
 
 /// Refuse at init every request input no layer honours, naming
-/// the field, flag, capability, or setting: engine-level fields
-/// no executor signature carries, request fields and dependency
+/// the field, flag, capability, or setting: request fields and dependency
 /// flags outside the backend's declared support, contradictory
 /// dependency-flag combinations, undeclared required
 /// capabilities, unknown distro-setting keys, request shape,
@@ -1057,7 +1032,6 @@ pub(crate) fn validate_backend_init_snapshot(
 ) -> Result<ExecutionMode, BackendError> {
     crate::contract::validate_identifier("id", snapshot.id)
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-    validate_engine_fields(request)?;
     validate_request_shape(request)?;
     if let Some(expected) = snapshot.recipe_name {
         validate_recipe_name(request, expected)?;
@@ -1103,6 +1077,36 @@ pub(crate) fn validate_backend_init_snapshot(
             "root preparation {} cannot be honoured in provider-owns-root mode",
             request.root_preparation().name()
         )));
+    }
+    if request.preinstall_image().is_some() {
+        // The engine extracts the image into the fresh root
+        // during root preparation. A provider-owned root is
+        // never prepared by the engine, and a reused root
+        // stands as installed, so neither shape can take the
+        // image; refuse naming the field instead of dropping
+        // it.
+        if mode == ExecutionMode::ProviderOwnsRoot {
+            return Err(BackendError::Unsupported(
+                "request field preinstall_image cannot be honoured in \
+                 provider-owns-root mode: the engine does not prepare the root"
+                    .into(),
+            ));
+        }
+        // The whole archive judges at init, so an adapter
+        // validating before it touches a root refuses a
+        // malformed or escaping image before adoption.
+        crate::preinstall::validate_image(request.preinstall_image().unwrap())?;
+        if matches!(
+            request.root_preparation(),
+            RootPreparation::Reuse | RootPreparation::ReuseTopdir
+        ) {
+            return Err(BackendError::Unsupported(format!(
+                "request field preinstall_image cannot be honoured with root \
+                 preparation {}: the reused root stands as installed and the \
+                 image would never be extracted",
+                request.root_preparation().name()
+            )));
+        }
     }
     Ok(mode)
 }

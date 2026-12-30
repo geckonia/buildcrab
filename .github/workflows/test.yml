@@ -43,8 +43,10 @@ jobs:
         run: python3 scripts/pin-bump-shared-ci-test.py
       # The dev loop is fixture-only and bounded; gating
       # it here keeps a corpus tier change from breaking
-      # it silently between local runs.
-      - run: bash scripts/dev-validate.sh
+      # it silently between local runs. The xtask loop also
+      # judges the corpus tables and the embedded-shell
+      # allowlist, which only shrinks.
+      - run: cargo xtask dev-validate
       # The bench leg runs here, on the runner and cache the
       # clippy --all-targets leg already warmed: benchmarks
       # compile in CI, and absolute timings on shared runners

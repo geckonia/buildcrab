@@ -188,7 +188,11 @@ PYEOF
             url="$REAL_CORPUS_BASE_URL/$file"
         fi
         echo "fetch-real-corpus: downloading $file ..."
-        curl -fLsS --max-time 600 "$url" -o "$work/dl/$file"
+        # Pinned, digest-verified downloads go direct:
+        # a proxy from the environment must not aim
+        # the fetch at another host.
+        curl --noproxy '*' -fLsS --max-time 600 "$url" \
+            -o "$work/dl/$file"
         if ! printf '%s  %s\n' "$sha256" "$work/dl/$file" \
             | sha256sum -c --quiet -; then
             echo "fetch-real-corpus: $file does not match the pinned sha256 $sha256; refusing" >&2

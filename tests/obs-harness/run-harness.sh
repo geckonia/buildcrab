@@ -166,7 +166,13 @@ if ! tier_packages "$BACKEND" "$TIER"; then
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
-BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
+# FRONTEND_PORT rides into the base URL the admin
+# requests use, so it validates through the same
+# loopback judgement: a port value carrying
+# userinfo or path syntax refuses instead of
+# naming another host.
+BASE_URL="$(require_loopback_base_url run-harness \
+    "http://127.0.0.1:$FRONTEND_PORT")" || exit 1
 FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
 if ! ARCH="$(validate_fixture_identity "$BACKEND" "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")"; then
     exit 1

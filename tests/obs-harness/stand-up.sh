@@ -123,7 +123,13 @@ if ! tier_budget="$(tier_budget_seconds "${FIXTURE_TIER:-smoke}")"; then
     exit 1
 fi
 budget_init "$tier_budget" || exit 1
-BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
+# FRONTEND_PORT rides into the base URL the admin
+# requests use, so it validates through the same
+# loopback judgement: a port value carrying
+# userinfo or path syntax refuses instead of
+# naming another host.
+BASE_URL="$(require_loopback_base_url stand-up \
+    "http://127.0.0.1:$FRONTEND_PORT")" || exit 1
 BACKEND_CONTAINER="$COMPOSE_PROJECT_NAME-backend-1"
 WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"
 

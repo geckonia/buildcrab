@@ -103,6 +103,159 @@ require_backend() {
     esac
 }
 
+# require_loopback_base_url <caller> <url>: prints the
+# normalized base URL, or returns nonzero with the
+# refusal named. The harness drives the local OBS
+# instance with its development bootstrap admin, so the
+# base URL every caller builds requests on must name
+# that loopback instance and nothing else: an http(s)
+# URL whose host is localhost, a 127.0.0.0/8 address,
+# or ::1, with no userinfo, path, query, or fragment a
+# request path could be appended behind. Anything else
+# -- a remote host, credentials in the URL, an integer
+# or hex spelling of a loopback address, a non-http(s)
+# scheme -- refuses before any request is made. The
+# refused value is never echoed: it may carry
+# credentials.
+require_loopback_base_url() {
+    local caller="$1" url="$2" scheme rest authority tail
+    local host port octet has_port=0
+    local refuse="$caller: base URL is not a loopback"
+    refuse="$refuse http(s) URL; refusing"
+    case "$url" in
+        ''|*[[:space:]]*|*[[:cntrl:]]*|*\\*)
+            echo "$refuse" >&2
+            return 1
+            ;;
+    esac
+    case "$url" in
+        *://*) ;;
+        *)
+            echo "$refuse" >&2
+            return 1
+            ;;
+    esac
+    scheme="$(printf '%s' "${url%%://*}" | tr '[:upper:]' '[:lower:]')"
+    case "$scheme" in
+        http|https) ;;
+        *)
+            echo "$refuse" >&2
+            return 1
+            ;;
+    esac
+    rest="${url#*://}"
+    authority="${rest%%[/?#]*}"
+    tail="${rest#"$authority"}"
+    case "$tail" in
+        ''|/) ;;
+        *)
+            echo "$refuse" >&2
+            return 1
+            ;;
+    esac
+    case "$authority" in
+        ''|*@*|*%*)
+            echo "$refuse" >&2
+            return 1
+            ;;
+    esac
+    host="$authority"
+    port=""
+    case "$authority" in
+        \[*\]*)
+            host="${authority%%]*}"
+            host="${host#\[}"
+            case "${authority#*\]}" in
+                '') ;;
+                :*[!0-9:]*|*:*:*)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+                :*) port="${authority##*:}"; has_port=1 ;;
+                *)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+            esac
+            case "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" in
+                ::1|0:0:0:0:0:0:0:1) ;;
+                *)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+        *\[*|*\]*)
+            echo "$refuse" >&2
+            return 1
+            ;;
+        *:*)
+            host="${authority%:*}"
+            port="${authority##*:}"
+            has_port=1
+            case "$host" in
+                *:*)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+    if [ "$has_port" -eq 1 ]; then
+        case "$port" in
+            ''|*[!0-9]*|??????*)
+                echo "$refuse" >&2
+                return 1
+                ;;
+        esac
+        if [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+            echo "$refuse" >&2
+            return 1
+        fi
+    fi
+    case "$authority" in
+        \[*) ;;
+        *)
+            case "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" in
+                localhost|localhost.) ;;
+                127.*.*.*)
+                    local rest_octets="${host#127.}"
+                    case "$rest_octets" in
+                        *.*.*.*|*[!0-9.]*)
+                            echo "$refuse" >&2
+                            return 1
+                            ;;
+                    esac
+                    local IFS=.
+                    # shellcheck disable=SC2086 # octets split on dots, validated above
+                    set -- $rest_octets
+                    if [ "$#" -ne 3 ]; then
+                        echo "$refuse" >&2
+                        return 1
+                    fi
+                    for octet in "$@"; do
+                        case "$octet" in
+                            ''|0?*|????*)
+                                echo "$refuse" >&2
+                                return 1
+                                ;;
+                        esac
+                        if [ "$octet" -gt 255 ]; then
+                            echo "$refuse" >&2
+                            return 1
+                        fi
+                    done
+                    ;;
+                *)
+                    echo "$refuse" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+    printf '%s://%s\n' "$scheme" "$authority"
+}
+
 # The aggregate wait budget default per tier, single-sourced
 # like the packages: the driver, stand-up, and fixture
 # provision must agree, or a standalone full-tier stand-up

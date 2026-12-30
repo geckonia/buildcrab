@@ -12,7 +12,7 @@
 //! covered by the executor unit tests with a fake helper.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Build user identity the helper drops to.
@@ -56,6 +56,10 @@ impl ProbeDir {
             _temp: temp,
             report,
         }
+    }
+
+    fn path(&self) -> &Path {
+        self._temp.path()
     }
 
     fn report_text(&self) -> String {
@@ -172,7 +176,7 @@ fn step_cgroup_placement_and_keep_identity() {
     // its own pid already recorded there. Keep-identity
     // keeps the engine identity and groups.
     let dir = ProbeDir::new("cgroup");
-    let cgroup = dir.path.join("step-cgroup");
+    let cgroup = dir.path().join("step-cgroup");
     fs::create_dir_all(&cgroup).unwrap();
     fs::write(cgroup.join("cgroup.procs"), "").unwrap();
     let uid = current_uid().to_string();
@@ -205,7 +209,7 @@ fn step_cgroup_placement_and_keep_identity() {
 
     // Denied placement refuses instead of running
     // uncontained: no cgroup.procs to write.
-    let missing = dir.path.join("no-such-cgroup");
+    let missing = dir.path().join("no-such-cgroup");
     let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
         .arg("--buildcrab-exec-as")
         .arg(&uid)

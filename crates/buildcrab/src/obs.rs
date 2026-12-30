@@ -5,7 +5,13 @@
 //! signing, scheduling, VM, or shell semantics live here: flags
 //! for unsupported isolation or caller-owned work refuse at init
 //! naming the flag; inert VM plumbing is accepted, ignored, and
-//! logged by name. `--changelog` stamps the recipe's SUSE
+//! logged by name. `--signdummy` is the stock local stub, not
+//! signing: the executor plants the dummy `sign` program in the
+//! root before the first build step (the installed `sign` moves
+//! to `sign_installed` and is restored on a later run without
+//! the flag), so product builds that call `sign` produce the
+//! stock dummy signature shape; real signing stays caller-owned
+//! and no key enters the root. `--changelog` stamps the recipe's SUSE
 //! `.changes` onto the spec through the rpm backend.
 //! `--kiwi-parameter` carries the scheduler kiwi-ng
 //! repository wiring for a kiwi recipe, judged whole
@@ -314,6 +320,9 @@ pub struct ObsArgs {
     /// argv order; judged whole for a kiwi recipe.
     kiwi_parameters: Vec<String>,
     staging: StagingMode,
+    /// `--signdummy`: plant the stock dummy `sign` stub in
+    /// the root before the first build step.
+    signdummy: bool,
     wipe: bool,
     kill: bool,
     sysrq: Option<String>,
@@ -411,9 +420,7 @@ fn refused_flag(name: &str) -> Option<&'static str> {
         "repo" | "repository" | "rpms" | "obs" | "list-state" | "liststate" => {
             "dependency solving and fetching are caller-owned; pass --rpmlist with placed files"
         }
-        "verify" | "nosignature" | "signdummy" => {
-            "signature verification and signing are caller-owned"
-        }
+        "verify" | "nosignature" => "signature verification and signing are caller-owned",
         "useusedforbuild" | "lint" => {
             "no consumer honours this flag; refusing instead of ignoring it"
         }
@@ -808,6 +815,10 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 no_value(&inline)?;
                 out.staging = StagingMode::Link;
             }
+            "signdummy" => {
+                no_value(&inline)?;
+                out.signdummy = true;
+            }
             "wipe" => {
                 no_value(&inline)?;
                 out.wipe = true;
@@ -1004,6 +1015,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 "--copy-sources-asis/--linksources",
                 out.staging != StagingMode::Copy,
             ),
+            ("--signdummy", out.signdummy),
             ("--vm-memory", out.memory_bytes.is_some()),
             ("--vm-disk-size/--vm-swap-size", out.disk_bytes()?.is_some()),
         ]
@@ -6493,6 +6505,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid)
         .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content())
         .with_payload_dir_order(payload_dir_order)
+        .with_signdummy(args.signdummy)
         .with_chroot_build_steps(vec![root.join(TOPDIR), root.join(RPM_TOPDIR)]);
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
@@ -8614,7 +8627,7 @@ mod tests {
             vec!["--repo", "https://example.invalid/repo"],
             vec!["--rpms", "/rpms"],
             vec!["--obs", "https://example.invalid"],
-            vec!["--signdummy"],
+            vec!["--verify"],
             vec!["--nosignature"],
             vec!["--icecream", "2"],
             vec!["--ccache"],
@@ -8631,6 +8644,24 @@ mod tests {
                 exit.message
             );
         }
+    }
+
+    #[test]
+    fn signdummy_is_the_stock_stub_not_signing() {
+        // bs_worker passes --signdummy for product builds:
+        // the flag parses as the dummy-sign stub request,
+        // takes no argument, and beside a lifecycle verb it
+        // refuses like every other build flag instead of
+        // being dropped.
+        let parsed = parse_ok(&["--signdummy", "demo.productcompose"]);
+        assert!(parsed.signdummy);
+        assert!(!parse_ok(&["demo.spec"]).signdummy);
+        assert_eq!(
+            parse_err(&["--signdummy=yes", "demo.spec"]).message,
+            "--signdummy does not take an argument"
+        );
+        let exit = parse_err(&["--wipe", "--signdummy"]);
+        assert!(exit.message.contains("--signdummy"), "{}", exit.message);
     }
 
     #[test]

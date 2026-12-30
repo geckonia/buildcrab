@@ -79,8 +79,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
-    BoundedStepOutput, ExecutorError, ExecutorFields, InstallPhase, Step, StepExecutor,
-    StepOutcome, normalize_step_tar_xattrs,
+    BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase, Step,
+    StepExecutor, StepOutcome, normalize_step_tar_xattrs, prepare_output_capture,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -1454,7 +1454,7 @@ impl RootExecutor {
             // Before any chown: every multiply linked entry
             // must have all its links inside these trees.
             refuse_unaccounted_hard_links(&entries)?;
-            // Chrooted steps need /dev/null (rpmlint,
+            // Chrooted steps need /dev/null (rpmcrab,
             // find-debuginfo) and /dev/fd (brp scripts) with
             // real device semantics; the helper bind-mounts
             // the host nodes in its mount namespace. Here the
@@ -1891,6 +1891,54 @@ fn collect_reader(
     }
 }
 
+impl RootExecutor {
+    /// Whether the step program is absent where the step
+    /// would resolve it: below the root for a chrooted step,
+    /// on the host otherwise, through the step PATH for a
+    /// relative program. Absent means every candidate
+    /// resolves to nothing; a candidate that exists in any
+    /// shape, or cannot be judged, is present and spawns.
+    fn program_absent(
+        &self,
+        step: &Step,
+        chroot: bool,
+        env: &BTreeMap<OsString, OsString>,
+        workdir: &std::path::Path,
+    ) -> bool {
+        let program = step.command.program();
+        let candidates: Vec<PathBuf> = if program.starts_with('/') {
+            vec![if chroot {
+                self.root.join(program.trim_start_matches('/'))
+            } else {
+                PathBuf::from(program)
+            }]
+        } else {
+            let path = env
+                .get(&OsString::from("PATH"))
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            path.split(':')
+                .map(|entry| {
+                    if entry.is_empty() {
+                        workdir.join(program)
+                    } else if chroot && entry.starts_with('/') {
+                        self.root.join(entry.trim_start_matches('/')).join(program)
+                    } else {
+                        PathBuf::from(entry).join(program)
+                    }
+                })
+                .collect()
+        };
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                matches!(
+                    std::fs::metadata(candidate),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+    }
+}
+
 /// Refuse the executor fields this executor cannot honour,
 /// naming the field and the external owner. The engine runs
 /// inside the per-build container or Pod the caller created:
@@ -2042,12 +2090,14 @@ impl StepExecutor for RootExecutor {
                 || step.nested_userns
                 || step.sys_chroot
                 || step.normalize_tar_xattrs.is_some()
+                || step.output_capture.is_some()
                 || step.devtmpfs)
         {
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: host step {:?} declares a root-bound mechanism \
                  (install phase, login shell, nested user namespace, sys-chroot, \
-                 tar xattr ordering, or devtmpfs), which has no host meaning; refusing",
+                 tar xattr ordering, output capture, or devtmpfs), which has no \
+                 host meaning; refusing",
                 step.id
             )));
         }
@@ -2119,8 +2169,10 @@ impl StepExecutor for RootExecutor {
             }
         };
         let effective = step.effective_command();
+        // Root glob patterns expand against the prepared
+        // root here, before spawning: typed argv, no shell.
         let args = effective
-            .resolved_args(root_prefix)
+            .resolved_args_expanding(root_prefix, &self.root)
             .map_err(|error| ExecutorError::invocation(format!("step {:?}: {error}", step.id)))?;
         let mut resolved_env = Vec::new();
         for (key, value) in &step.env {
@@ -2184,6 +2236,25 @@ impl StepExecutor for RootExecutor {
         }
         for (key, value) in resolved_env {
             env.insert(key.into(), value.into());
+        }
+        // A declared output capture prepares against the
+        // prepared root before the step runs, and a declared
+        // missing-program note publishes instead of spawning
+        // when the program is absent from the root (or, for a
+        // host step, from the host path it names). A program
+        // present but not executable is not absent: it spawns
+        // and fails as itself.
+        let capture = match prepare_output_capture(step, &self.root) {
+            CapturePreparation::None => None,
+            CapturePreparation::Refused(outcome) => return Ok(outcome),
+            CapturePreparation::Ready(capture) => Some(capture),
+        };
+        if let Some(capture) = &capture
+            && capture.missing_program_note().is_some()
+            && self.program_absent(step, chroot, &env, &workdir)
+            && let Some(outcome) = capture.missing_program_outcome()
+        {
+            return Ok(outcome);
         }
         // Exact identity (real and effective) runs directly;
         // anything else goes through the drop helper, which
@@ -2481,6 +2552,14 @@ impl StepExecutor for RootExecutor {
             signal,
             output,
             timed_out,
+        };
+        // A declared output capture publishes the captured
+        // output below the root before any tar ordering: a
+        // publication failure fails the step, and the tar
+        // ordering then leaves its archive untouched.
+        let outcome = match &capture {
+            Some(capture) => capture.publish(outcome),
+            None => outcome,
         };
         // A declared tar xattr ordering runs in the
         // executor after the step command succeeds:
@@ -3038,6 +3117,75 @@ mod tests {
             "probe",
             BuildCommand::new(program, args.iter().map(|arg| (*arg).to_owned()).collect()).unwrap(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_notes_absent_program_and_publishes_report() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = || {
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_frame("\nRPMLINT report:\n===============\n", "\n")
+                .with_missing_program_note(
+                    "rpmcrab not installed in build root; skipping rpmcrab\n",
+                )
+        };
+        // Absent rpmcrab: the note publishes as the log and
+        // the step succeeds, never falling back to rpmlint.
+        let mut exec = executor(dir.path());
+        let absent = Step::build(
+            "rpmlint",
+            BuildCommand::new_typed("/usr/bin/rpmcrab", vec![StepText::literal("--info")]).unwrap(),
+        )
+        .with_output_capture(capture());
+        // The host may carry a real rpmcrab; only judge the
+        // absent shape where it does not.
+        if !std::path::Path::new("/usr/bin/rpmcrab").exists() {
+            let outcome = exec.run_step(&absent, None).unwrap();
+            assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("OTHER/rpmlint.log")).unwrap(),
+                "rpmcrab not installed in build root; skipping rpmcrab\n"
+            );
+        }
+        // Present program: glob argv expands in-root, the
+        // report publishes to the log, and the outcome
+        // carries the framed replay.
+        let other = dir.path().join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("demo-0.9-202612280506.x86_64.rpm"), "rpm").unwrap();
+        let stub = dir.path().join("rpmcrab-stub");
+        std::fs::write(&stub, "#!/bin/sh\necho \"stub rpmcrab: $@\"\nexit 64\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let present = Step::build(
+            "rpmlint",
+            BuildCommand::new_typed(
+                stub.to_str().unwrap(),
+                vec![
+                    StepText::literal("--info"),
+                    StepText::root_glob(PosixPath::new("/OTHER/demo-0.9-*.x86_64.rpm").unwrap())
+                        .unwrap(),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_output_capture(capture());
+        let outcome = exec.run_step(&present, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(64), "{}", outcome.output);
+        assert!(
+            outcome.output.starts_with("\nRPMLINT report:\n"),
+            "{}",
+            outcome.output
+        );
+        let log = std::fs::read_to_string(other.join("rpmlint.log")).unwrap();
+        assert!(log.contains("demo-0.9-202612280506.x86_64.rpm"), "{log}");
+        assert!(!log.contains('*'), "{log}");
+        assert!(!log.contains("RPMLINT report"), "{log}");
     }
 
     #[test]

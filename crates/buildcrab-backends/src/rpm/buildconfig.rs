@@ -666,15 +666,37 @@ impl BuildConfig {
     }
 
     /// The solver/root hints, without the macro environment.
+    /// Provisioning lists name rpmcrab where the stock
+    /// buildconfig names the rpmlint tool packages
+    /// (`rpmlint`, `rpmlint-mini`): buildcrab lints with
+    /// rpmcrab only, so the root it provisions carries the
+    /// linter it runs. Config packages (`rpmlint-strict`,
+    /// `rpmlint-Factory`) stay: they carry the lint
+    /// configuration both tools read, not the tool. The
+    /// parsed config and its rendering stay stock verbatim;
+    /// only the derived provisioning hints translate.
     pub fn solver_hints(&self) -> SolverHints {
+        fn provisioned(packages: &[String]) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for package in packages {
+                let package = match package.as_str() {
+                    "rpmlint" | "rpmlint-mini" => "rpmcrab",
+                    other => other,
+                };
+                if package != "rpmcrab" || !out.iter().any(|seen| seen == "rpmcrab") {
+                    out.push(package.to_owned());
+                }
+            }
+            out
+        }
         SolverHints {
             substitutes: self.substitutes.clone(),
             prefer: self.prefer.clone(),
             conflicts: self.conflicts.clone(),
-            support: self.support.clone(),
+            support: provisioned(&self.support),
             ignore: self.ignore.clone(),
-            vm_install: self.vm_install.clone(),
-            preinstall: self.preinstall.clone(),
+            vm_install: provisioned(&self.vm_install),
+            preinstall: provisioned(&self.preinstall),
             runscripts: self.runscripts.clone(),
             expand_flags: self.expand_flags.clone(),
             keep: self.keep.clone(),
@@ -691,7 +713,7 @@ impl BuildConfig {
             build_flags: self.build_flags.clone(),
             optflags: self.optflags.clone(),
             target: self.target.clone(),
-            required: self.required.clone(),
+            required: provisioned(&self.required),
             repo_type: self.repo_type.clone(),
             repo_urls: self.repo_urls.clone(),
             registry_url: self.registry_url.clone(),
@@ -1184,6 +1206,20 @@ Macros:
         assert_eq!(hints.constraints, config.constraints);
         assert_eq!(hints.recipe_type, config.recipe_type);
         assert_eq!(hints.build_flags, config.build_flags);
+        // Provisioning hints install rpmcrab, never the
+        // rpmlint tool packages; config packages stay, and
+        // the parsed config keeps the stock names.
+        let lint = parse_buildconfig(
+            "Support: rpmlint-mini rpmlint-strict\n\
+             Preinstall: rpmlint rpmlint-mini\n\
+             Required: rpmcrab rpmlint-mini\n",
+        )
+        .unwrap();
+        let hints = lint.solver_hints();
+        assert_eq!(hints.support, ["rpmcrab", "rpmlint-strict"]);
+        assert_eq!(hints.preinstall, ["rpmcrab"]);
+        assert_eq!(hints.required, ["rpmcrab"]);
+        assert_eq!(lint.support, ["rpmlint-mini", "rpmlint-strict"]);
         // Directive names are case-insensitive.
         let lower = parse_buildconfig("prefer: x\nVMINSTALL: y\nfileprovides: /bin/x x\n").unwrap();
         assert_eq!(lower.prefer, ["x"]);

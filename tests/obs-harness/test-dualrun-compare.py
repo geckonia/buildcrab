@@ -134,6 +134,21 @@ RPMLINT = (
     " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, "
     "0 filtered, 0 badness; has taken 0.0 s \n"
 )
+# The engine arm lints with rpmcrab: same findings, tool
+# frame spelled rpmcrab (banner, version, configuration
+# block, check count, no summary badness).
+RPMCRAB = (
+    "============================ rpmcrab session starts "
+    "============================\n"
+    "rpmcrab: 0.4.8\n"
+    "configuration:\n"
+    "    <builtin>\n"
+    "    <distro:opensuse>/opensuse.toml\n"
+    "checks: 48, packages: 2\n"
+    "buildcrab-hello.noarch: W: no-url-tag\n"
+    " 2 packages and 0 specfiles checked; 0 errors, 1 warnings, "
+    "0 filtered; has taken 0.1 s \n"
+)
 
 
 # The real stock _statistics shape: download size in k with
@@ -1742,6 +1757,16 @@ run_case(
 run_case(
     "rpmlint-finding-diff",
     {"rpmlint": RPMLINT.replace("W: no-url-tag", "E: no-binary")},
+    False,
+    "artifact content differs",
+)
+# The rpmcrab frame in the engine arm compares clean
+# against the stock rpmlint frame when findings agree; a
+# differing rpmcrab finding still diffs.
+run_case("rpmcrab-frame", {"rpmlint": RPMCRAB}, True)
+run_case(
+    "rpmcrab-finding-diff",
+    {"rpmlint": RPMCRAB.replace("W: no-url-tag", "E: no-binary")},
     False,
     "artifact content differs",
 )

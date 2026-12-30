@@ -219,7 +219,7 @@ stay executor-owned.
   install steps, under the canonical umask) or that
   environment plus `SOURCE_DATE_EPOCH_MTIME` (rpmbuild,
   baselibs generation, the genbuildreqs probe, the
-  rpmlint log writer, the modulemd stamp, and the
+  rpmcrab log capture, the modulemd stamp, and the
   finalize-system / post-mkbaselibs-checks /
   post-build-checks hook steps), so no stock script or
   check stamps ambient time,

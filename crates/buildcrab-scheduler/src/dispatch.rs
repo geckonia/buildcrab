@@ -88,7 +88,7 @@ pub fn dispatch(ready: &[JobSpec], workers: &[WorkerSpec]) -> Result<DispatchPla
         validate_name("id", &worker.id)?;
         validate_name("arch", &worker.arch)?;
         for capability in &worker.capabilities {
-            validate_name("capability", capability)?;
+            validate_name("capabilities", capability)?;
         }
         if !seen_workers.insert(&worker.id) {
             return Err(SchedulerError::DuplicateWorker {

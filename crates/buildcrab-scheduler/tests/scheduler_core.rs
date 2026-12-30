@@ -378,10 +378,21 @@ fn publish_target_fields_refuse_dot_components() {
 
 #[test]
 fn output_records_refuse_unknown_fields() {
-    assert!(serde_json::from_str::<Schedule>(r#"{"ready":[],"bogus":1}"#).is_err());
+    assert!(serde_json::from_str::<Schedule>(
+        r#"{"ready":[],"blocked":{},"failed_dependencies":{},"unresolvable":{},"cyclic":[],"bogus":1}"#
+    )
+    .is_err());
     assert!(serde_json::from_str::<Assignment>(r#"{"job":"a","worker":"w","bogus":1}"#).is_err());
-    assert!(serde_json::from_str::<DispatchPlan>(r#"{"assignments":[],"bogus":1}"#).is_err());
-    assert!(serde_json::from_str::<PublishDiff>(r#"{"added":[],"bogus":1}"#).is_err());
+    assert!(
+        serde_json::from_str::<DispatchPlan>(r#"{"assignments":[],"unassigned":{},"bogus":1}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PublishDiff>(
+            r#"{"added":[],"removed":[],"changed":[],"unchanged":[],"bogus":1}"#
+        )
+        .is_err()
+    );
 }
 
 #[test]

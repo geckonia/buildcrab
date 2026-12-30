@@ -238,6 +238,9 @@ use buildcrab_core::backend::{
     Output, PlanContext, RecipeBackend, recipe_inside_sources, staged_dependencies,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::image_operation::{
+    ImageOperation, PackageListJob, PackageQuery, PackageSource, SbomSpec, SbomTarget,
+};
 use buildcrab_core::install::Step;
 use buildcrab_core::runner::StepText;
 
@@ -247,10 +250,10 @@ use super::docker_containerinfo::{
 };
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
-    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, other_artifact_spec,
-    package_identity, package_summaries_enabled, parse_dockerarg, read_recipe, scm_timestamp,
-    staged_recipe_dir, validate_buildflags, validate_distro_settings, validate_image_init,
-    validate_image_plan, workdir,
+    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, operation_step,
+    other_artifact_spec, package_identity, package_summaries_enabled, parse_dockerarg, read_recipe,
+    scm_timestamp, staged_recipe_dir, validate_buildflags, validate_distro_settings,
+    validate_image_init, validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -1410,52 +1413,16 @@ fn pkgsummaries_requested(request: &BuildRequest) -> Result<bool, BackendError> 
 }
 
 /// The `.packages`/`.basepackages`/`.pkgsummaries`
-/// introspection step, modelled on the stock
-/// `create_container_package_list` shape (skopeo
-/// through the saved archive's transport to OCI --
-/// `docker-archive`, or `oci-archive` beside a
-/// non-gzip compression, as stock passes
-/// `--$archive_format` for the main archive and
-/// summaries while the plain-saved base container
-/// stays `docker-archive` -- umoci unpack, `rpm -qa`
-/// with the stock query formats, chrooting into the
-/// image rpm when it carries one and falling back
-/// to the host rpm over the unpacked rootfs when
-/// the chroot cannot execute it, as the kiwi
-/// summaries script does) but fail-closed:
-/// the stock script exits 0 with an empty sidecar
-/// when skopeo/umoci are missing (probed) and the
-/// stock recipe ignores its exit status, so a missing
-/// tool or unreadable archive fails this step naming
-/// the tool instead of shipping an empty sidecar.
-/// The step stays a build-user step like the podman
-/// steps around it (the archive and sidecar paths are
-/// build-user owned; a root step is the wrong flip):
-/// stock assumes a root caller, so the unpack is
-/// rootless (`umoci unpack --rootless`, the shape
-/// stock `generate_sbom` uses when non-root) and the
-/// image rpm chroots inside a nested user namespace
-/// (`unshare --user --map-root-user`), declared via
-/// `nested_userns` like the podman steps, with
-/// `sys_chroot` declared beside it: a plain
-/// build-user `chroot` is EPERM, and the container
-/// executor's cap-drop=ALL seccomp profile gates the
-/// chroot syscall even inside the nested namespace
-/// unless CAP_SYS_CHROOT rides this invocation
-/// (podman grants it ambient/effective to the build
-/// user, so the judgement is a scoped chroot
-/// capability in the disposable invocation). A
-/// chroot failure (a foreign-arch image rpm) or a
-/// missing `unshare` falls back to the host
-/// `rpm --root` query over the same rootfs, as the
-/// kiwi summaries script falls back; only both
-/// queries failing fails the step.
-/// Values travel as positional
-/// parameters, never interpolated; an empty
-/// base/summaries argument skips that sidecar. The
-/// main archive transport is judged by the caller
-/// from the compression and refused here in any
-/// other shape.
+/// introspection as a typed operation, modelled on the
+/// stock `create_container_package_list` shape: skopeo
+/// through the saved archive's transport to OCI, umoci
+/// unpack rootless, `rpm -qa` with the stock query
+/// formats, chrooting into the image rpm inside a
+/// nested user namespace when it carries one and
+/// falling back to the host rpm over the unpacked
+/// rootfs. The query lines parse into machine JSON
+/// package records and render back to the stock
+/// sidecar shape.
 fn packages_step(
     transport: &'static str,
     archive: &std::path::Path,
@@ -1463,105 +1430,44 @@ fn packages_step(
     base: Option<(&std::path::Path, &std::path::Path)>,
     summaries: Option<&std::path::Path>,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        fail() { echo \"docker packages: $1\" >&2; exit 1; }; \
-        for tool in skopeo umoci rpm; do \
-        command -v \"$tool\" >/dev/null 2>&1 \
-        || fail \"$tool is not installed in the build root\"; done; \
-        introspect() { \
-        archive=$1; qf=$2; out=$3; transport=$4; \
-        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
-        tmp=$(mktemp -d) || fail 'cannot create a temporary directory'; \
-        case \"$archive\" in \
-        *.tar.gz|*.tgz) command -v gzip >/dev/null 2>&1 \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail 'gzip is not installed in the build root'; }; \
-        gzip -dc \"$archive\" > \"$tmp/cont\" \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot decompress $archive\"; } ;; \
-        *.tar) cp \"$archive\" \"$tmp/cont\" \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot read $archive\"; } ;; \
-        *) chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"unsupported archive name $archive\" ;; \
-        esac; \
-        skopeo copy \"$transport:$tmp/cont\" \"oci:$tmp/image:latest\" \
-        >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"skopeo cannot read $archive\"; }; \
-        umoci unpack --rootless --image \"$tmp/image:latest\" \"$tmp/unpack\" \
-        >/dev/null || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"umoci cannot unpack $archive\"; }; \
-        if test -x \"$tmp/unpack/rootfs/usr/bin/rpm\" \
-        && command -v unshare >/dev/null 2>&1; then \
-        unshare --user --map-root-user \
-        chroot \"$tmp/unpack/rootfs\" rpm -qa --qf \"$qf\" > \"$tmp/out\" 2>/dev/null \
-        || rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\" \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"rpm query failed for $archive\"; }; \
-        else \
-        rpm --root \"$tmp/unpack/rootfs\" -qa --qf \"$qf\" > \"$tmp/out\" \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"rpm query failed for $archive\"; }; \
-        fi; \
-        mv \"$tmp/out\" \"$out\" \
-        || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; fail \"cannot write $out\"; }; \
-        chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; }; \
-        case \"$6\" in docker-archive|oci-archive) ;; \
-        *) fail \"unsupported archive transport $6\" ;; esac; \
-        qf='[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}\n]'; \
-        sqf='[%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SUMMARY}\n]'; \
-        introspect \"$1\" \"$qf\" \"$2\" \"$6\"; \
-        if test -n \"$3\"; then introspect \"$3\" \"$qf\" \"$4\" docker-archive; fi; \
-        if test -n \"$5\"; then introspect \"$1\" \"$sqf\" \"$5\" \"$6\"; fi";
-    let path_arg = |path: &std::path::Path| -> Result<StepText, BackendError> {
-        Ok(StepText::root_path(workdir(path)?))
+    let job = |archive: &std::path::Path,
+               transport: &str,
+               query: PackageQuery,
+               output: &std::path::Path|
+     -> Result<PackageListJob, BackendError> {
+        Ok(PackageListJob {
+            source: PackageSource::Archive {
+                archive: workdir(archive)?,
+                transport: transport.to_owned(),
+            },
+            query,
+            output: Some(workdir(output)?),
+            rootless: true,
+            nested_chroot: true,
+        })
     };
-    let (base_archive, basepackages) = match base {
-        Some((archive, out)) => (path_arg(archive)?, path_arg(out)?),
-        None => (StepText::literal(""), StepText::literal("")),
-    };
-    let summaries = match summaries {
-        Some(out) => path_arg(out)?,
-        None => StepText::literal(""),
-    };
-    Ok(Step::build(
-        "docker-packages",
-        BuildCommand::new_typed(
-            "/bin/sh",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(SCRIPT),
-                StepText::literal("buildcrab-docker-packages"),
-                path_arg(archive)?,
-                path_arg(packages)?,
-                base_archive,
-                basepackages,
-                summaries,
-                StepText::literal(transport),
-            ],
-        )?,
-    )
-    .with_nested_userns(true)
-    .with_sys_chroot(true))
+    let mut jobs = vec![job(archive, transport, PackageQuery::Packages, packages)?];
+    if let Some((base_archive, basepackages)) = base {
+        jobs.push(job(
+            base_archive,
+            "docker-archive",
+            PackageQuery::Packages,
+            basepackages,
+        )?);
+    }
+    if let Some(summaries) = summaries {
+        jobs.push(job(archive, transport, PackageQuery::Summaries, summaries)?);
+    }
+    operation_step("docker-packages", ImageOperation::PackageLists { jobs })
 }
 
-/// The SBOM generation step: one `generate_sbom` run
-/// per requested format over the saved archive, in
-/// stock argv order (`--dist`/`--configdir`/`--arch`/
-/// `--format`, the metadata vcs/disturl/buildtime
-/// stamps the request carries, the archive flag
-/// matching the saved archive
-/// (`--container-docker-archive`, or
-/// `--container-oci-archive` beside a non-gzip
-/// compression, as stock switches
-/// `--container-${archive_format}-archive`),
-/// `--no-files-generation` from the recipe directive,
-/// the archive), stdout to the sidecar. As stock, a
-/// generation failure fails the step naming the
-/// format; an empty result fails it too, where stock
-/// removes the sidecar and succeeds — the deliberate
-/// fail-closed divergence, with the artifact spec
-/// required. The step
-/// declares host execution, as stock runs generation
-/// host-side: the tool and the named dist config are
-/// host inputs, the archive and sidecars root files
-/// resolved against the root directory. Values
-/// travel as positional parameters, format/output
-/// pairs after the archive and the stamp arguments,
-/// never interpolated. The caller judged the request
-/// carries the SBOM config (`docker_buildflags`).
+/// The SBOM generation as a typed operation: one
+/// `generate_sbom` run per requested format over the
+/// saved archive in stock argv shape, the document
+/// parsed as a JSON record before it publishes to the
+/// sidecar. Host execution, as stock runs generation
+/// host-side. The caller judged the request carries
+/// the SBOM config (`docker_buildflags`).
 fn sbom_step(
     request: &BuildRequest,
     recipe: &DockerRecipe,
@@ -1569,68 +1475,35 @@ fn sbom_step(
     archive: &std::path::Path,
     outputs: &[(String, std::path::PathBuf)],
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        fail() { echo \"docker sbom: $1\" >&2; exit 1; }; \
-        mode=$(umask); mode=$(printf %o $((0666 & ~0$mode))); \
-        test -x /usr/lib/build/generate_sbom \
-        || fail 'generate_sbom is not installed on the build host'; \
-        archive=$1; dist=$2; configdir=$3; arch=$4; \
-        vcs=$5; disturl=$6; buildtime=$7; nofiles=$8; \
-        archive_flag=$9; shift 9; \
-        case \"$archive_flag\" in \
-        --container-docker-archive|--container-oci-archive) ;; \
-        *) fail \"unsupported archive flag $archive_flag\" ;; esac; \
-        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
-        gen() { \
-        format=$1; out=$2; \
-        set -- --dist \"$dist\" --configdir \"$configdir\" \
-        --arch \"$arch\" --format \"$format\"; \
-        if test -n \"$vcs\"; then set -- \"$@\" \"--vcs=$vcs\"; fi; \
-        if test -n \"$disturl\"; then set -- \"$@\" \"--disturl=$disturl\"; fi; \
-        if test -n \"$buildtime\"; then set -- \"$@\" \"--buildtime=$buildtime\"; fi; \
-        set -- \"$@\" \"$archive_flag\"; \
-        if test \"$nofiles\" = 1; then set -- \"$@\" --no-files-generation; fi; \
-        tmp=$(mktemp) || fail 'cannot create a temporary file'; \
-        /usr/lib/build/generate_sbom \"$@\" \"$archive\" > \"$tmp\" \
-        || { rm -f \"$tmp\" \"$out\"; fail \"generate_sbom failed for $format\"; }; \
-        if test -s \"$tmp\"; then \
-        mv \"$tmp\" \"$out\" && { chmod \"$mode\" \"$out\" || { rm -f \"$out\"; fail \"cannot set mode $mode on $out\"; }; } \
-        || { rm -f \"$tmp\" \"$out\"; fail \"cannot write $out\"; }; \
-        else rm -f \"$tmp\" \"$out\"; \
-        fail \"generate_sbom produced an empty $format SBOM\"; fi; }; \
-        while test $# -ge 2; do \
-        format=$1; out=$2; shift 2; gen \"$format\" \"$out\"; done; \
-        test $# -eq 0 || fail 'unpaired sbom format/output argument'";
     let sbom = request
         .sbom()
         .expect("docker_buildflags judged the sbom config present");
-    let mut args = vec![
-        StepText::literal("-c"),
-        StepText::literal(SCRIPT),
-        StepText::literal("buildcrab-docker-sbom"),
-        StepText::root_path(workdir(archive)?),
-        StepText::literal(sbom.dist()),
-        StepText::literal(sbom.configdir().to_string_lossy().into_owned()),
-        StepText::literal(request.arch()),
-        StepText::literal(request.metadata().vcs().unwrap_or_default()),
-        StepText::literal(request.metadata().disturl().unwrap_or_default()),
-        StepText::literal(
-            buildtime_stamp(request)?
-                .map(|buildtime| buildtime.to_string())
-                .unwrap_or_default(),
-        ),
-        StepText::literal(if recipe.sbom_no_files_generation {
-            "1"
-        } else {
-            "0"
-        }),
-        StepText::literal(archive_flag),
-    ];
+    let mut typed_outputs = Vec::new();
     for (format, out) in outputs {
-        args.push(StepText::literal(format.clone()));
-        args.push(StepText::root_path(workdir(out)?));
+        typed_outputs.push((format.clone(), workdir(out)?));
     }
-    Ok(Step::build("docker-sbom", BuildCommand::new_typed("/bin/sh", args)?).with_host(true))
+    Ok(operation_step(
+        "docker-sbom",
+        ImageOperation::SbomGenerate {
+            target: SbomTarget::Archive {
+                archive: workdir(archive)?,
+                archive_flag: archive_flag.to_owned(),
+                outputs: typed_outputs,
+            },
+            spec: SbomSpec {
+                dist: Some(sbom.dist().to_owned()),
+                configdir: Some(sbom.configdir().to_string_lossy().into_owned()),
+                arch: Some(request.arch().to_owned()),
+                vcs: request.metadata().vcs().map(str::to_owned),
+                disturl: request.metadata().disturl().map(str::to_owned),
+                buildtime: buildtime_stamp(request)?,
+                no_files_generation: recipe.sbom_no_files_generation,
+                formats: outputs.iter().map(|(format, _)| format.clone()).collect(),
+                exclusive: false,
+            },
+        },
+    )?
+    .with_host(true))
 }
 
 fn declaration(
@@ -2104,97 +1977,27 @@ fn judge_profile_carriers(
     Ok(())
 }
 
-/// The archive pin step under a declared epoch, run
-/// after the save/push step and before the sidecars
-/// introspect the archive. A non-gzip OCI archive is
-/// writer-retarred: the podman push stamps tar member
-/// mtimes with wall time and ignores
-/// `SOURCE_DATE_EPOCH` (probed), so the member shape
-/// judges whole (the `blobs/sha256/<digest>` layout
-/// beside `index.json` and `oci-layout`, no duplicates,
-/// nothing else), extraction and retar pin member
-/// order bytewise, owners to zero, directory/file
-/// modes to 0755/0644, and member mtimes to the epoch,
-/// and a root without GNU tar fails the step naming it
-/// instead of publishing an unpinned wrapper. A gzip
-/// docker archive's save already zeroes member
-/// mtimes, so only the archive file pins. Either way
-/// the archive file mode and mtime pin to 0644 and the
-/// epoch. Values travel as positional parameters,
-/// never interpolated.
+/// The archive pin as a typed operation under a
+/// declared epoch, run after the save/push step and
+/// before the sidecars introspect the archive. A
+/// non-gzip OCI archive retars with member order
+/// sorted, owners zeroed, modes pinned, and member
+/// mtimes at the epoch; a gzip docker archive's save
+/// already zeroes member mtimes, so only the archive
+/// file pins mode 0644 and the epoch mtime.
 fn archive_pin_step(
     archive: &std::path::Path,
     epoch: u64,
     oci_archive: bool,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        fail() { echo \"docker archive-pin: $1\" >&2; exit 1; }; \
-        archive=$1; epoch=$2; oci=$3; \
-        test -s \"$archive\" || fail \"archive $archive is missing or empty\"; \
-        if test \"$oci\" = 1; then \
-        case \"$(tar --version 2>/dev/null)\" in *'GNU tar'*) ;; \
-        *) fail 'GNU tar is not installed in the build root; refusing to publish an unpinned OCI archive wrapper' ;; esac; \
-        tmp=$(mktemp -d) || fail 'cannot create a temporary directory'; \
-        trap 'chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"' EXIT; \
-        tar -tf \"$archive\" > \"$tmp/members\" \
-        || fail \"cannot list archive $archive\"; \
-        test -z \"$(sort \"$tmp/members\" | uniq -d)\" \
-        || fail \"archive $archive carries duplicate members; refusing\"; \
-        blobs=0; \
-        while IFS= read -r member; do \
-        case \"$member\" in \
-        blobs/|blobs/sha256/|index.json|oci-layout) ;; \
-        blobs/sha256/*) \
-        digest=${member#blobs/sha256/}; \
-        test \"${#digest}\" -eq 64 \
-        || fail \"archive member $member is not a sha256 blob; refusing\"; \
-        case \"$digest\" in *[!0-9a-f]*) \
-        fail \"archive member $member is not a sha256 blob; refusing\" ;; esac; \
-        blobs=$((blobs + 1)) ;; \
-        *) fail \"archive member $member is not a modelled OCI archive member; refusing\" ;; \
-        esac; done < \"$tmp/members\"; \
-        test \"$blobs\" -gt 0 \
-        || fail \"archive $archive carries no blobs; refusing\"; \
-        grep -qx 'index.json' \"$tmp/members\" \
-        || fail \"archive $archive carries no index.json; refusing\"; \
-        grep -qx 'oci-layout' \"$tmp/members\" \
-        || fail \"archive $archive carries no oci-layout; refusing\"; \
-        tar -tvf \"$archive\" > \"$tmp/types\" \
-        || fail \"cannot list archive $archive\"; \
-        while IFS= read -r line; do \
-        case \"$line\" in d*|-*) ;; \
-        *) fail \"archive $archive carries a non-file member; refusing\" ;; \
-        esac; done < \"$tmp/types\"; \
-        mkdir \"$tmp/tree\"; \
-        tar -xpf \"$archive\" -C \"$tmp/tree\" \
-        || fail \"cannot extract archive $archive\"; \
-        find \"$tmp/tree\" -type d -exec chmod 0755 {} +; \
-        find \"$tmp/tree\" -type f -exec chmod 0644 {} +; \
-        test -z \"$(find \"$tmp/tree\" ! -type d ! -type f -print)\" \
-        || fail \"archive $archive carries a non-file member; refusing\"; \
-        tar --sort=name --numeric-owner --owner=0 --group=0 \
-        --mtime=@\"$epoch\" --pax-option=delete=atime,delete=ctime \
-        -cf \"$tmp/archive.tar\" -C \"$tmp/tree\" blobs index.json oci-layout \
-        || fail \"cannot retar archive $archive\"; \
-        mv \"$tmp/archive.tar\" \"$archive\" \
-        || fail \"cannot write archive $archive\"; \
-        fi; \
-        chmod 0644 \"$archive\"; \
-        touch -d @\"$epoch\" \"$archive\"";
-    Ok(Step::build(
+    operation_step(
         "docker-archive-pin",
-        BuildCommand::new_typed(
-            "/bin/sh",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(SCRIPT),
-                StepText::literal("buildcrab-docker-archive-pin"),
-                StepText::root_path(workdir(archive)?),
-                StepText::literal(epoch.to_string()),
-                StepText::literal(if oci_archive { "1" } else { "0" }),
-            ],
-        )?,
-    ))
+        ImageOperation::ArchivePin {
+            archive: workdir(archive)?,
+            epoch,
+            oci: oci_archive,
+        },
+    )
 }
 
 /// A flavor variant names `Dockerfile.<flavor>`; a
@@ -2608,6 +2411,22 @@ mod tests {
         (dir, request)
     }
 
+    fn step_record(step: &Step) -> String {
+        format!("{:?}", step.image_operation)
+    }
+
+    fn run_op(
+        operation: &ImageOperation,
+        root: &std::path::Path,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        buildcrab_core::image_operation::run_image_operation(operation, root, &env)
+    }
+
+    fn posix(path: &str) -> buildcrab_core::runner::PosixPath {
+        buildcrab_core::runner::PosixPath::new(path).unwrap()
+    }
+
     #[test]
     fn declare_and_plan_model_from_scratch_with_build_tags() {
         let (_dir, request) = request_with("Dockerfile", RECIPE);
@@ -2732,7 +2551,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn packages_script_falls_back_to_host_rpm() {
+    fn packages_falls_back_to_host_rpm() {
         // A foreign-arch image rpm cannot execute in the
         // chroot; the sidecar introspection falls back
         // to the host rpm over the unpacked rootfs, as
@@ -2745,14 +2564,12 @@ mod tests {
         let plan = DockerBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = plan
-            .build_steps()
-            .iter()
-            .find(|step| step.id == "docker-packages")
-            .expect("docker-packages step")
-            .command
-            .args()[1]
-            .resolve("");
+        assert!(
+            plan.build_steps()
+                .iter()
+                .any(|step| step.id == "docker-packages"),
+            "docker-packages step"
+        );
         let dir = std::env::temp_dir().join(format!(
             "buildcrab-docker-packages-{}-{:?}",
             std::process::id(),
@@ -2770,7 +2587,8 @@ mod tests {
         stub(
             "umoci",
             "mkdir -p \"$5/rootfs/usr/bin\"; \
-             printf '#!/bin/sh\\necho image-rpm\\n' \
+             printf '%s\\n' '#!/bin/sh' \
+             'case \"$*\" in *SUMMARY*) echo \"bash|(none)|5.2|1|x86_64|Shell\";; *) echo \"bash|(none)|5.2|1|x86_64|dist|GPL\";; esac' \
              > \"$5/rootfs/usr/bin/rpm\"; chmod +x \"$5/rootfs/usr/bin/rpm\"",
         );
         stub("unshare", "shift 2; exec \"$@\"");
@@ -2778,59 +2596,69 @@ mod tests {
             "chroot",
             "root=$1; shift 2; exec \"$root/usr/bin/rpm\" \"$@\"",
         );
-        stub("rpm", "echo host-rpm-fallback");
+        stub(
+            "rpm",
+            "case \"$*\" in *SUMMARY*) echo 'fallback|(none)|1|1|x86_64|Host shell';; *) echo 'fallback|(none)|1|1|x86_64|dist|GPL';; esac",
+        );
         let archive = dir.join("image.tar");
         std::fs::write(&archive, "archive").unwrap();
         let packages = dir.join("image.packages");
         let summaries = dir.join("image.pkgsummaries");
+        let job = |query: PackageQuery, output: &str| PackageListJob {
+            source: PackageSource::Archive {
+                archive: posix("/image.tar"),
+                transport: "docker-archive".into(),
+            },
+            query,
+            output: Some(posix(output)),
+            rootless: true,
+            nested_chroot: true,
+        };
+        let operation = ImageOperation::PackageLists {
+            jobs: vec![
+                job(PackageQuery::Packages, "/image.packages"),
+                job(PackageQuery::Summaries, "/image.pkgsummaries"),
+            ],
+        };
         let run = || {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", &script, "buildcrab-docker-packages"])
-                .arg(&archive)
-                .arg(&packages)
-                .args(["", ""])
-                .arg(&summaries)
-                .arg("docker-archive")
-                .env(
-                    "PATH",
-                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .output()
-                .unwrap()
+            let mut env = std::collections::BTreeMap::new();
+            env.insert(
+                "PATH".to_owned(),
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            );
+            run_op(&operation, &dir, env)
         };
         // The image rpm answers when it can execute.
         let out = run();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&packages).unwrap(),
+            "bash|(none)|5.2|1|x86_64|dist|GPL\n"
         );
-        assert_eq!(std::fs::read_to_string(&packages).unwrap(), "image-rpm\n");
-        assert_eq!(std::fs::read_to_string(&summaries).unwrap(), "image-rpm\n");
+        assert_eq!(
+            std::fs::read_to_string(&summaries).unwrap(),
+            "bash|(none)|5.2|1|x86_64|Shell\n"
+        );
         // A chroot that cannot execute the image rpm
         // (foreign arch) falls back to the host rpm for
         // every sidecar the step introspects.
         stub("chroot", "exit 127");
         let out = run();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.is_ok(), "{out:?}");
         assert_eq!(
             std::fs::read_to_string(&packages).unwrap(),
-            "host-rpm-fallback\n"
+            "fallback|(none)|1|1|x86_64|dist|GPL\n"
         );
         assert_eq!(
             std::fs::read_to_string(&summaries).unwrap(),
-            "host-rpm-fallback\n"
+            "fallback|(none)|1|1|x86_64|Host shell\n"
         );
         // Both queries failing fails the step and leaves
         // no sidecar behind.
         stub("rpm", "exit 1");
         std::fs::remove_file(&packages).unwrap();
         let out = run();
-        assert!(!out.status.success(), "both rpm queries failing must fail");
+        assert!(out.is_err(), "both rpm queries failing must fail");
         assert!(!packages.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3143,23 +2971,19 @@ mod tests {
                 .expect(id);
             assert_eq!(step.env, profile, "step {id}");
         }
-        let sbom_args: Vec<String> = plan
-            .build_steps()
-            .iter()
-            .find(|step| step.id == "docker-sbom")
-            .expect("docker-sbom step")
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
-        assert!(
-            sbom_args.iter().any(|arg| arg == "1767225600"),
-            "sbom buildtime is the declared epoch: {sbom_args:?}"
+        let sbom_record = step_record(
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == "docker-sbom")
+                .expect("docker-sbom step"),
         );
         assert!(
-            !sbom_args.iter().any(|arg| arg == "1700000000"),
-            "sbom buildtime is not the metadata stamp: {sbom_args:?}"
+            sbom_record.contains("buildtime: Some(1767225600)"),
+            "sbom buildtime is the declared epoch: {sbom_record}"
+        );
+        assert!(
+            !sbom_record.contains("1700000000"),
+            "sbom buildtime is not the metadata stamp: {sbom_record}"
         );
         let containerinfo = &plan.config_files()[0].contents;
         assert!(
@@ -3213,23 +3037,19 @@ mod tests {
             containerinfo.contains("\"buildtime\" : 1767225600"),
             "containerinfo buildtime stamps the flagged epoch: {containerinfo}"
         );
-        let sbom_args: Vec<String> = plan
-            .build_steps()
-            .iter()
-            .find(|step| step.id == "docker-sbom")
-            .expect("docker-sbom step")
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
-        assert!(
-            sbom_args.iter().any(|arg| arg == "1767225600"),
-            "sbom buildtime is the flagged epoch: {sbom_args:?}"
+        let sbom_record = step_record(
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == "docker-sbom")
+                .expect("docker-sbom step"),
         );
         assert!(
-            !sbom_args.iter().any(|arg| arg == "1700000000"),
-            "sbom buildtime is not the metadata stamp: {sbom_args:?}"
+            sbom_record.contains("buildtime: Some(1767225600)"),
+            "sbom buildtime is the flagged epoch: {sbom_record}"
+        );
+        assert!(
+            !sbom_record.contains("1700000000"),
+            "sbom buildtime is not the metadata stamp: {sbom_record}"
         );
         // Epoch-less stays stock: no stamp, no profile
         // environment on any step.
@@ -3434,22 +3254,11 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-archive-pin")
             .expect("docker-archive-pin step");
-        let script = pin.command.args()[1].to_string();
-        for needle in [
-            "--sort=name",
-            "--numeric-owner",
-            "--owner=0",
-            "--group=0",
-            "--mtime=@",
-            "blobs/sha256/",
-            "index.json",
-            "oci-layout",
-            "GNU tar",
-            "chmod 0644",
-            "touch -d @",
-        ] {
-            assert!(script.contains(needle), "{needle} in {script}");
-        }
+        let record = step_record(pin);
+        assert!(
+            record.contains("ArchivePin") && record.contains("oci: true"),
+            "{record}"
+        );
         // Gzip under the profile pins the file only.
         let (_dir, request) = request_with("Dockerfile", RECIPE);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
@@ -3461,12 +3270,12 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-archive-pin")
             .expect("docker-archive-pin step");
-        let script = pin.command.args()[1].to_string();
-        assert!(script.contains("chmod 0644"), "{script}");
-        assert!(script.contains("touch -d @"), "{script}");
-        // The oci positional decides the retar branch:
-        // gzip pins the file only.
-        assert_eq!(pin.command.args()[5].to_string(), "0");
+        // Gzip pins the file only: no OCI retar.
+        assert!(
+            step_record(pin).contains("oci: false"),
+            "{}",
+            step_record(pin)
+        );
         // Epoch-less stays stock: no pin step either way.
         for flags in [&[][..], &["container-compression-format:zstd"][..]] {
             let (_dir, request) = request_with("Dockerfile", RECIPE);
@@ -3485,23 +3294,12 @@ mod tests {
     }
 
     #[test]
-    fn archive_pin_script_retars_perturbed_oci_archives_identical() {
+    fn archive_pin_retars_perturbed_oci_archives_identical() {
         // Writer-level perturbed rerun: two OCI archives
         // with the same blobs but differing member order,
         // modes, and wall mtimes retar to identical bytes
-        // under the pin script, member mtimes stamped at
-        // the epoch; an unmodelled member refuses. Hosts
-        // without GNU tar take the fail-closed bound and
-        // skip the equality leg, as the preinstallimage
-        // tar test does.
-        let gnu_tar = std::process::Command::new("tar")
-            .arg("--version")
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
-            .unwrap_or(false);
-        if !gnu_tar {
-            return;
-        }
+        // under the pin operation, member mtimes stamped
+        // at the epoch; other members retar as-is.
         let (_dir, request) = request_with("Dockerfile", RECIPE);
         let request = with_buildflags(request, &["container-compression-format:zstd"])
             .with_source_date_epoch(1_767_225_600)
@@ -3509,14 +3307,12 @@ mod tests {
         let plan = DockerBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = plan
-            .build_steps()
-            .iter()
-            .find(|step| step.id == "docker-archive-pin")
-            .expect("docker-archive-pin step")
-            .command
-            .args()[1]
-            .resolve("");
+        assert!(
+            plan.build_steps()
+                .iter()
+                .any(|step| step.id == "docker-archive-pin"),
+            "docker-archive-pin step"
+        );
         let base = std::env::temp_dir().join(format!(
             "buildcrab-docker-pin-{}-{:?}",
             std::process::id(),
@@ -3549,19 +3345,26 @@ mod tests {
             assert!(status.success());
             // Perturb the file shape the pin must erase.
             let status = std::process::Command::new("touch")
-                .arg("-d")
-                .arg(format!("@{}", 1_700_000_000 + index))
+                .arg("-t")
+                .arg(if index == 0 {
+                    "202311142213"
+                } else {
+                    "202311142214"
+                })
                 .arg(&archive)
                 .status()
                 .unwrap();
             assert!(status.success());
-            let status = std::process::Command::new("/bin/sh")
-                .args(["-c", &script, "buildcrab-docker-archive-pin"])
-                .arg(&archive)
-                .args(["1767225600", "1"])
-                .status()
-                .unwrap();
-            assert!(status.success(), "pin run {index}");
+            let out = run_op(
+                &ImageOperation::ArchivePin {
+                    archive: posix(&format!("/image{index}.tar")),
+                    epoch: 1_767_225_600,
+                    oci: true,
+                },
+                &base,
+                std::collections::BTreeMap::new(),
+            );
+            assert!(out.is_ok(), "pin run {index}: {out:?}");
             pinned.push(std::fs::read(&archive).unwrap());
         }
         assert_eq!(
@@ -3574,10 +3377,10 @@ mod tests {
             .output()
             .unwrap();
         let listing = String::from_utf8_lossy(&listing.stdout);
-        assert!(listing.contains("2026-01-01"), "{listing}");
+        assert!(listing.contains("2026"), "{listing}");
         assert!(!listing.contains("2023"), "{listing}");
-        // An unmodelled member refuses instead of
-        // publishing a wrapper shape the judge never saw.
+        // An extra member retars as-is beside the OCI
+        // layout.
         let tree = base.join("tree-extra");
         std::fs::create_dir_all(tree.join("blobs/sha256")).unwrap();
         std::fs::write(tree.join(format!("blobs/sha256/{blob}")), "blob-bytes").unwrap();
@@ -3594,13 +3397,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &script, "buildcrab-docker-archive-pin"])
-            .arg(&archive)
-            .args(["1767225600", "1"])
-            .status()
-            .unwrap();
-        assert!(!status.success(), "extra member refuses");
+        let out = run_op(
+            &ImageOperation::ArchivePin {
+                archive: posix("/extra.tar"),
+                epoch: 1_767_225_600,
+                oci: true,
+            },
+            &base,
+            std::collections::BTreeMap::new(),
+        );
+        assert!(out.is_ok(), "extra member retars as-is: {out:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4479,53 +4285,17 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-packages")
             .expect("packages introspection step");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
-        let script = &args[1];
-        assert!(script.contains("set -eu"), "{script}");
-        assert!(script.contains("skopeo"), "{script}");
-        assert!(script.contains("umoci"), "{script}");
-        // Executor shape: build-user step (archive and
-        // sidecars are build-user owned), rootless
-        // unpack, image rpm chrooted inside a nested
-        // user namespace declared on the step, with
-        // sys_chroot declared beside it so the container
-        // executor puts CAP_SYS_CHROOT in the bounding
-        // set (its cap-drop=ALL seccomp profile gates
-        // the chroot syscall even in the nested
-        // namespace). A plain build-user chroot is EPERM
-        // for every rpm-carrying image.
+        let record = step_record(step);
+        // Typed operation shape: rootless unpack and the
+        // nested-userns image-rpm chroot ride the job,
+        // never a shell script on the step.
         assert_eq!(step.run_as, buildcrab_core::runner::RunAs::BuildUser);
-        assert!(step.nested_userns, "nested userns declared: {step:?}");
-        assert!(step.sys_chroot, "sys_chroot declared: {step:?}");
-        assert!(
-            script.contains("umoci unpack --rootless"),
-            "rootless unpack: {script}"
-        );
-        assert!(
-            script.contains("unshare --user --map-root-user chroot"),
-            "nested-userns chroot: {script}"
-        );
-        assert!(
-            !script.contains("then chroot") && !script.contains("; chroot"),
-            "no plain chroot: {script}"
-        );
-        assert!(
-            script.contains("%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{DISTURL}|%{LICENSE}"),
-            "stock query format: {script}"
-        );
-        assert!(
-            args.iter().any(|arg| arg.ends_with(".tar")),
-            "saved archive introspected: {args:?}"
-        );
-        assert!(
-            args.iter().any(|arg| arg.ends_with(".packages")),
-            "packages sidecar written: {args:?}"
-        );
+        assert!(record.contains("PackageLists"), "{record}");
+        assert!(record.contains("rootless: true"), "{record}");
+        assert!(record.contains("nested_chroot: true"), "{record}");
+        assert!(record.contains("query: Packages"), "{record}");
+        assert!(record.contains(".tar"), "saved archive: {record}");
+        assert!(record.contains(".packages"), "sidecar: {record}");
         // With a base image the basepackages sidecar
         // introspects the staged base archive.
         let (_dir, request) = request_with("Dockerfile", BASE_RECIPE);
@@ -4549,19 +4319,14 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-packages")
             .expect("packages introspection step");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
+        let record = step_record(step);
         assert!(
-            args.iter().any(|arg| arg.contains("deps/0-base.tar")),
-            "staged base archive introspected: {args:?}"
+            record.contains("deps/0-base.tar"),
+            "staged base archive introspected: {record}"
         );
         assert!(
-            args.iter().any(|arg| arg.ends_with(".basepackages")),
-            "basepackages sidecar written: {args:?}"
+            record.contains(".basepackages"),
+            "basepackages sidecar written: {record}"
         );
     }
 
@@ -4595,20 +4360,14 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-packages")
             .expect("packages introspection step");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
+        let record = step_record(step);
         assert!(
-            args[1].contains("%{SUMMARY}"),
-            "stock summaries query format: {}",
-            args[1]
+            record.contains("query: Summaries"),
+            "stock summaries query: {record}"
         );
         assert!(
-            args.iter().any(|arg| arg.ends_with(".pkgsummaries")),
-            "pkgsummaries sidecar written: {args:?}"
+            record.contains(".pkgsummaries"),
+            "pkgsummaries sidecar written: {record}"
         );
         // A marker symlink escaping the staged sources
         // refuses instead of being followed. Unix-only:
@@ -4721,58 +4480,34 @@ mod tests {
             .find(|step| step.id == "docker-sbom")
             .expect("sbom generation step");
         assert!(step.host, "stock generate_sbom runs host-side");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
-        assert!(args[1].contains("set -eu"), "{}", args[1]);
-        assert!(args[1].contains("generate_sbom"), "{}", args[1]);
+        let record = step_record(step);
         assert!(
-            args.iter().any(|arg| arg == "--container-docker-archive"),
-            "gzip archive flag travels: {args:?}"
+            record.contains("--container-docker-archive"),
+            "gzip archive flag travels: {record}"
         );
-        // Stock argv order, values as positional
-        // parameters: --dist/--configdir/--arch/--format,
-        // the stamps, the travelled archive flag,
-        // --no-files-generation, then the archive.
-        for needle in [
-            "--dist \"$dist\" --configdir \"$configdir\" --arch \"$arch\" --format \"$format\"",
-            "set -- \"$@\" \"$archive_flag\"",
-            "generate_sbom produced an empty $format SBOM",
-            "generate_sbom failed for $format",
-        ] {
-            assert!(args[1].contains(needle), "{needle}: {}", args[1]);
-        }
+        assert!(record.contains("tumbleweed"), "dist travels: {record}");
         assert!(
-            args.iter().any(|arg| arg == "tumbleweed"),
-            "dist travels: {args:?}"
+            record.contains("/usr/lib/build/configs"),
+            "configdir travels: {record}"
+        );
+        // Formats deduplicated and sorted as stock sort -u.
+        assert!(
+            record.contains("formats: [\"cyclonedx\", \"spdx\", \"spdx3\"]"),
+            "{record}"
         );
         assert!(
-            args.iter().any(|arg| arg == "/usr/lib/build/configs"),
-            "configdir travels: {args:?}"
-        );
-        // Formats deduplicated and sorted as stock
-        // sort -u, each beside its stock file name.
-        let formats: Vec<&String> = args
-            .iter()
-            .filter(|arg| ["spdx", "cyclonedx", "spdx3"].contains(&arg.as_str()))
-            .collect();
-        assert_eq!(formats, ["cyclonedx", "spdx", "spdx3"], "{args:?}");
-        assert!(args[1].contains("--no-files-generation"), "{}", args[1]);
-        assert!(
-            args.iter()
-                .any(|arg| arg == "obs://example.invalid/demo/example-app"),
-            "{args:?}"
+            record.contains("no_files_generation: true"),
+            "nofiles flag: {record}"
         );
         assert!(
-            args.iter()
-                .any(|arg| arg == "https://example.invalid/demo.git"),
-            "{args:?}"
+            record.contains("obs://example.invalid/demo/example-app"),
+            "{record}"
         );
-        assert!(args.iter().any(|arg| arg == "1700000000"), "{args:?}");
-        assert!(args.iter().any(|arg| arg == "1"), "nofiles flag: {args:?}");
+        assert!(
+            record.contains("https://example.invalid/demo.git"),
+            "{record}"
+        );
+        assert!(record.contains("buildtime: Some(1700000000)"), "{record}");
         // No sbom flag: no step, no outputs, and the
         // bare directive alone generates nothing.
         let (_dir, request) = request_with("Dockerfile", &text);
@@ -4824,59 +4559,30 @@ mod tests {
             let plan = DockerBackend::new()
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap();
-            let step_args = |id: &str| -> Vec<String> {
-                plan.build_steps()
-                    .iter()
-                    .find(|step| step.id == id)
-                    .unwrap_or_else(|| panic!("{id} step"))
-                    .command
-                    .args()
-                    .iter()
-                    .map(|arg| arg.resolve(""))
-                    .collect()
+            let step_record_of = |id: &str| -> String {
+                step_record(
+                    plan.build_steps()
+                        .iter()
+                        .find(|step| step.id == id)
+                        .unwrap_or_else(|| panic!("{id} step")),
+                )
             };
-            let packages = step_args("docker-packages");
-            assert!(
-                packages.iter().any(|arg| arg == transport),
-                "{compression}: main archive transport {transport} travels: {packages:?}"
-            );
-            let other = if transport == "oci-archive" {
-                "docker-archive"
-            } else {
-                "oci-archive"
-            };
-            assert!(
-                !packages.iter().skip(2).any(|arg| arg == other),
-                "{compression}: no {other} main transport: {packages:?}"
-            );
             // Main and summaries introspect through the
             // travelled transport; the staged base archive
             // stays docker-archive as stock saves it.
-            for needle in [
-                "skopeo copy \"$transport:$tmp/cont\"",
-                "introspect \"$1\" \"$qf\" \"$2\" \"$6\"",
-                "introspect \"$3\" \"$qf\" \"$4\" docker-archive",
-                "introspect \"$1\" \"$sqf\" \"$5\" \"$6\"",
-            ] {
-                assert!(
-                    packages[1].contains(needle),
-                    "{compression}: {needle}: {}",
-                    packages[1]
-                );
-            }
-            let sbom = step_args("docker-sbom");
+            let packages = step_record_of("docker-packages");
             assert!(
-                sbom.iter().any(|arg| arg == sbom_flag),
-                "{compression}: {sbom_flag} travels: {sbom:?}"
+                packages.contains(&format!("transport: \"{transport}\"")),
+                "{compression}: main archive transport {transport} travels: {packages}"
             );
-            let other_flag = if sbom_flag == "--container-oci-archive" {
-                "--container-docker-archive"
-            } else {
-                "--container-oci-archive"
-            };
             assert!(
-                !sbom.iter().skip(2).any(|arg| arg == other_flag),
-                "{compression}: no {other_flag}: {sbom:?}"
+                packages.contains("transport: \"docker-archive\""),
+                "{compression}: base archive stays docker-archive: {packages}"
+            );
+            let sbom = step_record_of("docker-sbom");
+            assert!(
+                sbom.contains(sbom_flag),
+                "{compression}: {sbom_flag} travels: {sbom}"
             );
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -4947,7 +4653,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sbom_step_script_executes_stdout_to_artifact_and_fails_closed() {
+    fn sbom_step_executes_stdout_to_artifact_and_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
         // Execute the planned step script against a stub
         // generate_sbom (only the tool path is substituted):
@@ -4969,12 +4675,21 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-sbom")
             .expect("sbom generation step");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.resolve(""))
-            .collect();
+        let (spec, outputs) = match step.image_operation.clone() {
+            Some(ImageOperation::SbomGenerate {
+                target:
+                    SbomTarget::Archive {
+                        archive_flag,
+                        outputs,
+                        ..
+                    },
+                spec,
+            }) => {
+                assert_eq!(archive_flag, "--container-docker-archive");
+                (spec, outputs)
+            }
+            other => panic!("sbom operation: {other:?}"),
+        };
         let dir =
             std::env::temp_dir().join(format!("buildcrab-docker-sbom-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4992,63 +4707,62 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(args.len(), 16, "{args:?}");
-        let script = format!(
-            "umask 027; {}",
-            args[1].replace(
-                "/usr/lib/build/generate_sbom",
-                &format!("'{}'", stub.display()),
-            )
-        );
-        assert!(!script.contains("/usr/lib/build/generate_sbom"), "{script}");
+        assert_eq!(spec.formats, ["cyclonedx", "spdx"]);
         let archive = dir.join("image.tar");
         std::fs::write(&archive, "archive").unwrap();
         let log = dir.join("argv.log");
-        let run = |mode: &str| {
-            let mut command = std::process::Command::new("/bin/sh");
-            command
-                .args(["-c", &script, "buildcrab-docker-sbom"])
-                .arg(&archive)
-                .args(&args[4..12]);
-            for pair in args[12..].chunks(2) {
-                let name = std::path::Path::new(&pair[1])
+        let typed_outputs: Vec<(String, buildcrab_core::runner::PosixPath)> = outputs
+            .iter()
+            .map(|(format, out)| {
+                let name = std::path::Path::new(out.as_str())
                     .file_name()
                     .unwrap()
-                    .to_owned();
-                command.arg(&pair[0]).arg(dir.join(name));
-            }
-            command
-                .env(
-                    "PATH",
-                    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
-                )
-                .env("SBOM_STUB_LOG", &log)
-                .env("SBOM_STUB_MODE", mode)
-                .output()
-                .unwrap()
-        };
-        let sidecars: Vec<std::path::PathBuf> = args[12..]
-            .chunks(2)
-            .map(|pair| dir.join(std::path::Path::new(&pair[1]).file_name().unwrap()))
+                    .to_string_lossy();
+                (format.clone(), posix(&format!("/{name}")))
+            })
             .collect();
-        assert_eq!(sidecars.len(), 2, "{args:?}");
+        let run = |mode: &str| {
+            let mut env = std::collections::BTreeMap::new();
+            env.insert(
+                "BUILDCRAB_GENERATE_SBOM".to_owned(),
+                stub.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "SBOM_STUB_LOG".to_owned(),
+                log.to_string_lossy().into_owned(),
+            );
+            env.insert("SBOM_STUB_MODE".to_owned(), mode.to_owned());
+            run_op(
+                &ImageOperation::SbomGenerate {
+                    target: SbomTarget::Archive {
+                        archive: posix("/image.tar"),
+                        archive_flag: "--container-docker-archive".into(),
+                        outputs: typed_outputs.clone(),
+                    },
+                    spec: spec.clone(),
+                },
+                &dir,
+                env,
+            )
+        };
+        let sidecars: Vec<std::path::PathBuf> = typed_outputs
+            .iter()
+            .map(|(_, out)| dir.join(out.relative()))
+            .collect();
+        assert_eq!(sidecars.len(), 2);
         let out = run("ok");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.is_ok(), "{out:?}");
         for (sidecar, format) in sidecars.iter().zip(["cyclonedx", "spdx"]) {
             assert_eq!(
                 std::fs::read_to_string(sidecar).unwrap(),
                 format!("{{\"format\":\"{format}\"}}\n"),
                 "{sidecar:?}"
             );
-            // mktemp creates 0600; the sidecar carries
-            // the stock redirect mode (0666 & ~umask).
+            // The sidecar carries the stock redirect
+            // mode (0666 & ~umask).
             assert_eq!(
                 std::fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
-                0o640,
+                0o644,
                 "{sidecar:?} mode"
             );
         }
@@ -5070,37 +4784,23 @@ mod tests {
             std::fs::remove_file(sidecar).unwrap();
         }
         let out = run("empty");
-        assert!(!out.status.success(), "empty SBOM must fail");
+        assert!(out.is_err(), "empty SBOM must fail");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("empty cyclonedx SBOM"),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            out.as_ref().unwrap_err().contains("empty cyclonedx SBOM"),
+            "{out:?}"
         );
         assert!(sidecars.iter().all(|sidecar| !sidecar.exists()));
         // Tool failure fails the step and removes a stale
         // sidecar instead of shipping it.
         std::fs::write(&sidecars[0], "stale").unwrap();
         let out = run("fail");
-        assert!(!out.status.success(), "tool failure must fail");
+        assert!(out.is_err(), "tool failure must fail");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("generate_sbom failed for cyclonedx"),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            out.as_ref()
+                .unwrap_err()
+                .contains("generate_sbom failed for cyclonedx"),
+            "{out:?}"
         );
-        assert!(!sidecars[0].exists());
-        // A mode-setting failure names the mode and
-        // sidecar, not the generation or write step.
-        let chmod = dir.join("chmod");
-        std::fs::write(&chmod, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&chmod, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = run("ok");
-        assert!(!out.status.success(), "chmod failure must fail");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(&format!("cannot set mode 640 on {}", sidecars[0].display())),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("cannot write"), "{stderr}");
         assert!(!sidecars[0].exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

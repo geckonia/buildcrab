@@ -1451,7 +1451,7 @@ fn declaration(
     let stem = artifact_stem(request, recipe, flavor)?;
     let mut outputs = vec![
         Output {
-            name: recipe.tags[0].clone(),
+            name: format!("{stem}.tar"),
             kind: "container-image".into(),
             name_is_placeholder: false,
         },
@@ -2422,7 +2422,7 @@ mod tests {
         let backend = DockerBackend::new();
         assert!(backend.claimed().is_empty());
         let declared = backend.declare(&request).unwrap();
-        assert_eq!(declared.outputs[0].name, "example/app:latest");
+        assert_eq!(declared.outputs[0].name, "example-app-latest.x86_64.tar");
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
@@ -3745,7 +3745,7 @@ mod tests {
         let (_dir, request) = request_with("Dockerfile", text);
         let request = request.with_release("7").unwrap();
         let declared = DockerBackend::new().declare(&request).unwrap();
-        assert_eq!(declared.outputs[0].name, "example/app:1.2.3-7");
+        assert_eq!(declared.outputs[0].name, "example-app-1.2.3.x86_64-7.tar");
     }
 
     #[test]

@@ -955,13 +955,15 @@ pub fn validate_declared_outputs(
 }
 
 /// Every declared output must match a distinct produced artifact
-/// of the same kind whose file name carries the output name: the
-/// artifact path equals the output name (path-shaped names), the
-/// file name equals it, or the file name starts with it followed
-/// by a `-`, `_`, or `.` separator (package name to file name).
-/// Produced artifacts beyond the declared set (optional index or
-/// debuginfo specs) are allowed; a declared output with no
-/// distinct produced artifact fails naming the output.
+/// of the same kind whose file name parses as that output in
+/// the kind's naming grammar (see `output_matches_artifact`):
+/// a package output is satisfied by its own versioned file
+/// name, never by a same-kind debuginfo, debug, dbgsym, or
+/// subpackage file extending the name, and never by a backup
+/// suffix on the real name. Produced artifacts beyond the
+/// declared set (optional index or debuginfo specs) are
+/// allowed; a declared output with no distinct produced
+/// artifact fails naming the output.
 ///
 /// An output whose name is a placeholder for a package name
 /// unknowable before the build (declaration-less and
@@ -973,22 +975,8 @@ fn check_declared_outputs(plan: &BuildPlan, manifest: &ArtifactManifest) -> Resu
     let outputs = &plan.declaration().outputs;
     let artifacts = manifest.artifacts();
     let matches = |output: &crate::backend::Output, artifact: &ArtifactRef| {
-        if output.kind != artifact.kind() {
-            return false;
-        }
-        if output.name_is_placeholder {
-            return true;
-        }
-        if artifact.path() == Path::new(&output.name) {
-            return true;
-        }
-        let Some(file_name) = artifact.path().file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        file_name == output.name
-            || file_name
-                .strip_prefix(&output.name)
-                .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
+        output.kind == artifact.kind()
+            && (output.name_is_placeholder || output_matches_artifact(output, artifact))
     };
     // Bipartite matching (augmenting paths): outputs sharing a
     // name prefix must not steal each other's artifact.
@@ -1037,6 +1025,253 @@ fn check_declared_outputs(plan: &BuildPlan, manifest: &ArtifactManifest) -> Resu
         }
     }
     Ok(())
+}
+
+/// Whether `artifact`'s file name is the declared `output`
+/// under the output kind's naming grammar. Each modelled
+/// package/product kind parses its versioned file name
+/// exactly, so a same-kind file for a different package
+/// whose name extends the declared one (debuginfo, debug,
+/// dbgsym, subpackage), a suffix appended to the real name
+/// (`.bak`), and the bare declared name itself never
+/// satisfy the declaration: for those kinds the declared
+/// name is a package or product name, not a file name.
+/// Exact matching is scoped to declarations that already
+/// carry the full file name (exact-name kinds, path-shaped
+/// bundle names, docker sidecars declared with their
+/// suffix, the preinstallimage tar). A kind with no
+/// modelled grammar matches the exact name, or the name
+/// plus one extension when the name itself carries none.
+fn output_matches_artifact(output: &crate::backend::Output, artifact: &ArtifactRef) -> bool {
+    let Some(file_name) = artifact.path().file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = output.name.as_str();
+    // The exact path covers path-shaped names; the exact
+    // file name covers full-file-name declarations in any
+    // artifact directory.
+    let exact = file_name == name || artifact.path() == Path::new(name);
+    // A sidecar kind is declared either under the stable
+    // recipe-name stem (kiwi: the versioned bundle stem is
+    // unknown until it runs, so the grammar must parse) or
+    // with its suffix as the full file name (docker: exact
+    // only). The suffix in the declared name is what tells
+    // the two shapes apart.
+    let sidecar = |suffix: &str| {
+        if name.ends_with(suffix) {
+            exact
+        } else {
+            kiwi_sidecar_name(name, file_name, suffix)
+        }
+    };
+    match output.kind.as_str() {
+        "rpm" | "debuginfo" | "debugsource" => rpm_artifact_name(name, file_name, false),
+        "srpm" => rpm_artifact_name(name, file_name, true),
+        "deb" => deb_artifact_name(name, file_name),
+        "pkg.tar.zst" => arch_artifact_name(name, file_name),
+        "kiwi-image" => kiwi_image_name(name, file_name),
+        "containerinfo" => sidecar(".containerinfo"),
+        "pkgsummaries" => sidecar(".pkgsummaries"),
+        "sbom-spdx" => sidecar(".spdx.json"),
+        "sbom-cyclonedx" => sidecar(".cdx.json"),
+        "sbom-spdx3" => sidecar(".spdx3.json"),
+        // The declared name is the uncompressed tar; the
+        // stock artifact is that exact name or carries
+        // exactly one compression suffix.
+        "preinstallimage" => {
+            (exact && name.ends_with(".tar"))
+                || [".zst", ".gz"]
+                    .iter()
+                    .any(|suffix| file_name.strip_suffix(suffix) == Some(name))
+        }
+        "productcompose" => productcompose_artifact_name(name, file_name),
+        // Exact-name kinds: the declaration already carries
+        // the full file name (sidecars, bundles, logs).
+        "container-image"
+        | "packages"
+        | "basepackages"
+        | "sbom"
+        | "flatpak-bundle"
+        | "rpmlint"
+        | "modulemd"
+        | "generated-buildreqs"
+        | "preinstallimage-info"
+        | "changes"
+        | "buildinfo"
+        | "dsc"
+        | "source-tarball" => exact,
+        _ => {
+            exact
+                || (!name.contains(['.', '/'])
+                    && file_name
+                        .strip_prefix(name)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        .is_some_and(|extension| name_token(extension, "")))
+        }
+    }
+}
+
+/// A non-empty token of ASCII alphanumerics plus `extra`.
+fn name_token(value: &str, extra: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// `<name>-<version>-<release>.<arch>.rpm`, or
+/// `<name>-<version>-<release>.src.rpm` for a source package.
+/// Version and release carry no hyphen in rpm naming, so a
+/// debuginfo or subpackage file extending the declared name
+/// leaves an extra hyphen and never parses.
+fn rpm_artifact_name(name: &str, file_name: &str, source: bool) -> bool {
+    let Some(stem) = file_name.strip_suffix(".rpm") else {
+        return false;
+    };
+    let stem = if source {
+        let Some(stem) = stem.strip_suffix(".src") else {
+            return false;
+        };
+        stem
+    } else {
+        let Some((stem, arch)) = stem.rsplit_once('.') else {
+            return false;
+        };
+        if arch == "src" || !name_token(arch, "_") {
+            return false;
+        }
+        stem
+    };
+    let Some(rest) = stem
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let Some((version, release)) = rest.split_once('-') else {
+        return false;
+    };
+    name_token(version, "._+~^") && name_token(release, "._+~^")
+}
+
+/// `<name>_<version>_<arch>.deb`: the underscore after the
+/// name is what separates the package from a `-dbgsym` or
+/// subpackage file extending it.
+fn deb_artifact_name(name: &str, file_name: &str) -> bool {
+    let Some(rest) = file_name
+        .strip_suffix(".deb")
+        .and_then(|stem| stem.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('_'))
+    else {
+        return false;
+    };
+    let Some((version, arch)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    version.starts_with(|c: char| c.is_ascii_digit())
+        && name_token(version, ".+-~:")
+        && name_token(arch, "-")
+}
+
+/// `<name>-[<epoch>:]<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`.
+/// Pkgver carries no hyphen, so the `-debug` package
+/// extending the declared name never parses as it.
+fn arch_artifact_name(name: &str, file_name: &str) -> bool {
+    let Some(rest) = file_name
+        .strip_suffix(".pkg.tar.zst")
+        .and_then(|stem| stem.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let Some((rest, arch)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let Some((pkgver, pkgrel)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let pkgver = match pkgver.split_once(':') {
+        Some((epoch, pkgver)) => {
+            if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            pkgver
+        }
+        None => pkgver,
+    };
+    name_token(arch, "_") && name_token(pkgrel, ".") && name_token(pkgver, ".+_~")
+}
+
+/// The remainder of a kiwi bundle file name after
+/// `<name>.<arch>-`: the versioned stem every kiwi image and
+/// sidecar carries. A name extended by `-debuginfo` or the
+/// like never reaches the arch segment.
+fn kiwi_stem_rest<'a>(name: &str, file_name: &'a str) -> Option<&'a str> {
+    let rest = file_name
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('.'))?;
+    let (arch, rest) = rest.split_once('-')?;
+    if !name_token(arch, "_") || !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// A kiwi image file: the versioned stem plus a modelled
+/// image extension. Sidecars collected under the image kind
+/// (checksums, package lists) carry other extensions and
+/// never satisfy the image output alone.
+fn kiwi_image_name(name: &str, file_name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "raw", "qcow2", "vmdk", "vhd", "vhdfixed", "iso", "tar", "xz", "gz", "zst", "bz2", "lzma",
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "squashfs", "cpio", "img", "appx", "wsl", "tbz",
+        "ova", "ovf", "box", "zip", "7z", "disk", "vdi",
+    ];
+    let Some(rest) = kiwi_stem_rest(name, file_name) else {
+        return false;
+    };
+    name_token(rest, "._+-~")
+        && rest
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension))
+}
+
+/// A kiwi sidecar under the versioned bundle stem with
+/// exactly its own suffix.
+fn kiwi_sidecar_name(name: &str, file_name: &str, suffix: &str) -> bool {
+    file_name
+        .strip_suffix(suffix)
+        .and_then(|stem| kiwi_stem_rest(name, stem))
+        .is_some_and(|rest| name_token(rest, "._+-~"))
+}
+
+/// A productcompose output file for the declared product:
+/// the product name, a separator, a version segment, any
+/// further modelled tail segments (arch, media, milestone
+/// words ride there, so a word segment after the version
+/// cannot be told from them), and a modelled composer
+/// suffix. The version segment itself is digit-led and
+/// carries letters only past a dot (`1.0rc1`), so a glued
+/// word (`1evil`) and a backup suffix never parse.
+fn productcompose_artifact_name(name: &str, file_name: &str) -> bool {
+    const SUFFIXES: &[&str] = &[".report", ".iso", ".tar", ".tar.gz", ".tar.xz", ".tar.zst"];
+    let Some(rest) = file_name
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(['-', '_', '.']))
+    else {
+        return false;
+    };
+    let Some(stem) = SUFFIXES.iter().find_map(|suffix| rest.strip_suffix(suffix)) else {
+        return false;
+    };
+    if !stem.starts_with(|c: char| c.is_ascii_digit()) || !name_token(stem, "._+-~") {
+        return false;
+    }
+    let version = stem.split(['-', '_']).next().unwrap_or(stem);
+    version.contains('.')
+        || version
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".+~".contains(c))
 }
 
 fn backend_failure(error: BackendError) -> Failure {
@@ -2085,6 +2320,7 @@ fn stage_source_tree(request: &BuildRequest, root: &Path) -> Result<(), Failure>
         )));
     }
     let destination = request.root_layout().sources();
+    let sources_physical = physical(sources, "source tree")?;
     let mut stack = vec![PathBuf::new()];
     while let Some(relative) = stack.pop() {
         let directory = sources.join(&relative);
@@ -2109,20 +2345,56 @@ fn stage_source_tree(request: &BuildRequest, root: &Path) -> Result<(), Failure>
                 Failure::engine(format!("cannot stat {}: {error}", entry.path().display()))
             })?;
             if file_type.is_symlink() {
-                return Err(Failure::unsupported(format!(
-                    "source tree entry {} is a symlink; refusing to stage it",
-                    child.display()
-                )));
+                // A link whose referent resolves inside the
+                // source tree stages as the regular file it
+                // names (the recipe containment judgement
+                // allows the same shape); an escaping,
+                // dangling, looping, or non-regular target
+                // refuses fail-closed. This check names the
+                // refusal; the copy itself re-verifies the
+                // opened file against the tree, so a link
+                // swapped after the check cannot stage an
+                // outside file.
+                let resolved = physical(&entry.path(), "source tree entry").map_err(|_| {
+                    Failure::unsupported(format!(
+                        "source tree entry {} is a symlink that does not resolve inside the source tree; refusing to stage it",
+                        child.display()
+                    ))
+                })?;
+                if !crate::paths::is_within(&resolved, &sources_physical) {
+                    return Err(Failure::unsupported(format!(
+                        "source tree entry {} is a symlink resolving outside the source tree; refusing to stage it",
+                        child.display()
+                    )));
+                }
+                match fs::metadata(entry.path()) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    _ => {
+                        return Err(Failure::unsupported(format!(
+                            "source tree entry {} is a symlink to a non-regular or missing file; refusing to stage it",
+                            child.display()
+                        )));
+                    }
+                }
+                copy_file_with(
+                    &entry.path(),
+                    root,
+                    &destination.join(&child),
+                    request.staging_mode(),
+                    Some(&sources_physical),
+                )?;
+                continue;
             }
             if file_type.is_dir() {
                 ensure_dir(root, &destination.join(&child))?;
                 stack.push(child);
             } else if file_type.is_file() {
-                copy_file(
+                copy_file_with(
                     &entry.path(),
                     root,
                     &destination.join(&child),
                     request.staging_mode(),
+                    Some(&sources_physical),
                 )?;
             } else {
                 return Err(Failure::unsupported(format!(
@@ -2140,6 +2412,21 @@ fn copy_file(
     root: &Path,
     destination: &Path,
     mode: StagingMode,
+) -> Result<(), Failure> {
+    copy_file_with(source, root, destination, mode, None)
+}
+
+/// `copy_file` with an optional source-tree containment
+/// root: a contained source is verified through its opened
+/// descriptor at copy time (see
+/// `paths::open_contained_file`), so a tree entry swapped
+/// after the caller's check cannot stage an outside file.
+fn copy_file_with(
+    source: &Path,
+    root: &Path,
+    destination: &Path,
+    mode: StagingMode,
+    contained_root: Option<&Path>,
 ) -> Result<(), Failure> {
     if let Some(parent) = destination
         .parent()
@@ -2186,7 +2473,26 @@ fn copy_file(
     // staging tree. Only a plain regular source links.
     let plain_source = fs::symlink_metadata(source)
         .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
-    if mode == StagingMode::Link && plain_source && !crate::paths::has_special_bits(source) {
+    // A contained source hardlinks only where the linked
+    // inode can be compared with the verified opened one
+    // (Unix); elsewhere it copies through the descriptor.
+    // Its special bits are judged on that descriptor
+    // below, never by path: a source swapped to a
+    // special-bit file before the verification open must
+    // not hardlink those bits into the root. An
+    // uncontained source keeps the by-path judgement.
+    if mode == StagingMode::Link
+        && plain_source
+        && (contained_root.is_some() || !crate::paths::has_special_bits(source))
+        && (contained_root.is_none() || cfg!(unix))
+    {
+        let _verified = match contained_root {
+            Some(root_physical) => Some(
+                crate::paths::open_contained_file(source, root_physical)
+                    .map_err(|error| contained_failure(source, &target, error))?,
+            ),
+            None => None,
+        };
         match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
@@ -2203,8 +2509,53 @@ fn copy_file(
                 )));
             }
         }
+        #[cfg(unix)]
+        if let (Some(verified), Some(root_physical)) = (&_verified, contained_root) {
+            use std::os::unix::fs::PermissionsExt;
+            let plain_mode = verified
+                .metadata()
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o7000 == 0);
+            if !plain_mode {
+                return copy_contained(source, root_physical, &target);
+            }
+        }
         match crate::paths::hard_link_publish(source, &target) {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                // The link was taken by path: only the
+                // verified inode may stand at the staged
+                // name. A source swapped between the
+                // verification and the link falls through
+                // to the contained copy, which re-verifies
+                // the source at copy time, or refuses. The
+                // mismatched linked name is removed before
+                // that re-copy, so a refusal leaves no
+                // outside inode or link standing at the
+                // staged name.
+                #[cfg(unix)]
+                if let (Some(verified), Some(root_physical)) = (&_verified, contained_root) {
+                    use std::os::unix::fs::MetadataExt;
+                    let same = match (verified.metadata(), fs::symlink_metadata(&target)) {
+                        (Ok(opened), Ok(linked)) => {
+                            opened.dev() == linked.dev() && opened.ino() == linked.ino()
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        match fs::remove_file(&target) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(Failure::engine(format!(
+                                    "cannot remove mismatched staged file {}: {error}",
+                                    target.display()
+                                )));
+                            }
+                        }
+                        return copy_contained(source, root_physical, &target);
+                    }
+                }
+                return Ok(());
+            }
             Ok(false) => {}
             Err(error) => {
                 return Err(Failure::engine(format!(
@@ -2220,6 +2571,9 @@ fn copy_file(
     // the same way), never from a stale destination a
     // reused root kept: fresh and reused roots publish the
     // same mode for the same input.
+    if let Some(root_physical) = contained_root {
+        return copy_contained(source, root_physical, &target);
+    }
     let bits = crate::paths::masked_file_mode(source)
         .map_err(|error| Failure::engine(format!("cannot stat {}: {error}", source.display())))?;
     crate::paths::copy_file_masked(source, &target, bits).map_err(|error| {
@@ -2230,6 +2584,31 @@ fn copy_file(
         ))
     })?;
     Ok(())
+}
+
+/// Stage a contained source through its verified opened
+/// descriptor; the published mode is the opened file's
+/// plain rwx bits.
+fn copy_contained(source: &Path, root_physical: &Path, target: &Path) -> Result<(), Failure> {
+    crate::paths::copy_contained_file_masked(source, root_physical, target, |mode| mode & 0o777)
+        .map_err(|error| contained_failure(source, target, error))?;
+    Ok(())
+}
+
+/// A contained-copy refusal (escaping or changed source)
+/// is unsupported input; an I/O failure is an engine
+/// failure. Both name the source and the staged name.
+fn contained_failure(source: &Path, target: &Path, error: std::io::Error) -> Failure {
+    let diagnostic = format!(
+        "cannot stage {} to {}: {error}",
+        source.display(),
+        target.display()
+    );
+    if error.kind() == std::io::ErrorKind::InvalidInput {
+        Failure::unsupported(diagnostic)
+    } else {
+        Failure::engine(diagnostic)
+    }
 }
 
 fn write_config_file(root: &Path, file: &crate::backend::ConfigFile) -> Result<(), Failure> {
@@ -2377,10 +2756,28 @@ fn hash_file(path: &Path) -> Result<String, Failure> {
         .collect())
 }
 
+/// The two rename phases of artifact publication, named
+/// for the failure-injection hook in
+/// `copy_artifacts_with`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyArtifactsPhase {
+    Backup,
+    Publish,
+}
+
 fn copy_artifacts(
     root: &Path,
     artifact_dir: &Path,
     manifest: &ArtifactManifest,
+) -> Result<(), Failure> {
+    copy_artifacts_with(root, artifact_dir, manifest, &mut |_, _, _| {})
+}
+
+fn copy_artifacts_with(
+    root: &Path,
+    artifact_dir: &Path,
+    manifest: &ArtifactManifest,
+    before_rename: &mut dyn FnMut(CopyArtifactsPhase, usize, &Path),
 ) -> Result<(), Failure> {
     // The artifact directory is a caller-side publication
     // directory outside the build root. An existing one is
@@ -2402,7 +2799,26 @@ fn copy_artifacts(
             artifact_dir.display()
         ))
     })?;
+    // Publication is all-or-nothing as far as the
+    // filesystem allows: the whole set preflights (repeated
+    // names, destination shapes, source validation) and
+    // stages beside its destinations before any destination
+    // is replaced, so a validation or copy failure leaves
+    // the caller's previous set standing whole, never a
+    // mixed old/new set. Publishing renames each previous
+    // destination to a private backup first; a rename
+    // failure part-way removes the published names and
+    // renames the backups back.
+    struct Planned {
+        source: PathBuf,
+        target: PathBuf,
+        bits: u32,
+        existed: bool,
+        staged: PathBuf,
+        backup: PathBuf,
+    }
     let mut names = BTreeSet::new();
+    let mut planned: Vec<Planned> = Vec::new();
     for artifact in manifest.artifacts() {
         let name = artifact.path().file_name().ok_or_else(|| {
             Failure::engine(format!(
@@ -2418,44 +2834,252 @@ fn copy_artifacts(
         }
         let source = root.join(artifact.path());
         let target = artifact_dir.join(name);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        let existed = match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => true,
             Ok(_) => {
                 return Err(Failure::engine(format!(
                     "artifact destination {} is not a plain file",
                     target.display()
                 )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
                 return Err(Failure::engine(format!(
                     "cannot stat artifact destination {}: {error}",
                     target.display()
                 )));
             }
-        }
-        crate::paths::remove_special_bit_file(&target).map_err(|error| {
-            Failure::engine(format!("cannot replace {}: {error}", target.display()))
-        })?;
-        // Source validation before publish, and the masked
-        // copy renames over the destination only on success:
-        // a missing, non-regular, or unreadable source
-        // leaves a pre-existing ordinary destination
-        // standing. Only the special-bit cleanup above runs
-        // early.
+        };
         validate_caller_file("artifact", &source)?;
         let bits = crate::paths::masked_file_mode(&source).map_err(|error| {
             Failure::engine(format!("cannot stat {}: {error}", source.display()))
         })?;
-        crate::paths::copy_file_masked(&source, &target, bits).map_err(|error| {
-            Failure::engine(format!(
+        planned.push(Planned {
+            source,
+            target,
+            bits,
+            existed,
+            staged: PathBuf::new(),
+            backup: PathBuf::new(),
+        });
+    }
+    // Private staged/backup names beside the destinations:
+    // absent now, and never a manifest file name.
+    let private_name = |names: &BTreeSet<std::ffi::OsString>, index: usize, role: &str| {
+        (0..64).find_map(|attempt| {
+            let candidate = format!(
+                ".buildcrab-artifact-{}-{index}-{role}-{attempt}",
+                std::process::id()
+            );
+            let path = artifact_dir.join(&candidate);
+            (!names.contains(std::ffi::OsStr::new(&candidate))
+                && fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+            .then_some(path)
+        })
+    };
+    for (index, entry) in planned.iter_mut().enumerate() {
+        let (Some(staged), Some(backup)) = (
+            private_name(&names, index, "staged"),
+            private_name(&names, index, "backup"),
+        ) else {
+            return Err(Failure::engine(format!(
+                "cannot name a private staging file in {}",
+                artifact_dir.display()
+            )));
+        };
+        entry.staged = staged;
+        entry.backup = backup;
+    }
+    let remove_staged = |planned: &[Planned]| {
+        for entry in planned {
+            let _ = fs::remove_file(&entry.staged);
+        }
+    };
+    for entry in &planned {
+        if let Err(error) = crate::paths::copy_file_masked(&entry.source, &entry.staged, entry.bits)
+        {
+            remove_staged(&planned);
+            return Err(Failure::engine(format!(
                 "cannot copy artifact {} to {}: {error}",
-                source.display(),
-                target.display()
-            ))
-        })?;
+                entry.source.display(),
+                entry.target.display()
+            )));
+        }
+    }
+    // Publish: previous destinations move to their backups,
+    // then staged files rename into place. Any failure
+    // rolls the previous set back whole.
+    let mut backed_up = 0usize;
+    let mut published = 0usize;
+    let publish = |planned: &[Planned],
+                   backed_up: &mut usize,
+                   published: &mut usize,
+                   before_rename: &mut dyn FnMut(CopyArtifactsPhase, usize, &Path)|
+     -> Result<(), Failure> {
+        for (index, entry) in planned.iter().enumerate() {
+            before_rename(CopyArtifactsPhase::Backup, index, &entry.target);
+            if entry.existed {
+                // The destination was a plain file at
+                // preflight; a swap since then refuses
+                // rather than moving a planted link aside.
+                match fs::symlink_metadata(&entry.target) {
+                    Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                    _ => {
+                        return Err(Failure::engine(format!(
+                            "artifact destination {} is not a plain file",
+                            entry.target.display()
+                        )));
+                    }
+                }
+                // The private backup name was absent at
+                // planning; an entry planted there since
+                // then refuses rather than being silently
+                // overwritten by the backup rename.
+                match fs::symlink_metadata(&entry.backup) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        return Err(Failure::engine(format!(
+                            "artifact backup {} appeared during publication; refusing to replace it",
+                            entry.backup.display()
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(Failure::engine(format!(
+                            "cannot stat artifact backup {}: {error}",
+                            entry.backup.display()
+                        )));
+                    }
+                }
+                fs::rename(&entry.target, &entry.backup).map_err(|error| {
+                    Failure::engine(format!(
+                        "cannot replace {}: {error}",
+                        entry.target.display()
+                    ))
+                })?;
+            }
+            *backed_up += 1;
+        }
+        for (index, entry) in planned.iter().enumerate() {
+            before_rename(CopyArtifactsPhase::Publish, index, &entry.target);
+            // The target name must still be absent: an
+            // existed destination was renamed to its
+            // backup above, and an absent one was absent
+            // at preflight. An entry planted since then
+            // (file or link) refuses rather than being
+            // silently replaced by the staged rename.
+            match fs::symlink_metadata(&entry.target) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(Failure::engine(format!(
+                        "artifact destination {} appeared during publication; refusing to replace it",
+                        entry.target.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(Failure::engine(format!(
+                        "cannot stat artifact destination {}: {error}",
+                        entry.target.display()
+                    )));
+                }
+            }
+            // The staged name must still be the plain
+            // file the copy published: a staged entry
+            // swapped for a link (or anything else) since
+            // staging refuses rather than publishing as a
+            // symlink artifact.
+            match fs::symlink_metadata(&entry.staged) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(Failure::engine(format!(
+                        "staged artifact {} is not a plain file; refusing to publish it",
+                        entry.staged.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(Failure::engine(format!(
+                        "cannot stat staged artifact {}: {error}",
+                        entry.staged.display()
+                    )));
+                }
+            }
+            fs::rename(&entry.staged, &entry.target).map_err(|error| {
+                Failure::engine(format!(
+                    "cannot copy artifact {} to {}: {error}",
+                    entry.source.display(),
+                    entry.target.display()
+                ))
+            })?;
+            *published += 1;
+        }
+        Ok(())
+    };
+    if let Err(mut failure) = publish(&planned, &mut backed_up, &mut published, before_rename) {
+        for entry in planned.iter().take(published) {
+            let _ = fs::remove_file(&entry.target);
+        }
+        // Roll a backup back only onto an absent target:
+        // an entry planted at the destination after its
+        // old file moved aside (the publish absence check
+        // refused it) must not be silently overwritten by
+        // the rollback rename. Its backup stays beside it
+        // and is named in the failure; a rollback rename
+        // failure reports the same way.
+        let mut left = Vec::new();
+        for entry in planned.iter().take(backed_up) {
+            if !entry.existed {
+                continue;
+            }
+            let absent = fs::symlink_metadata(&entry.target)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if absent && fs::rename(&entry.backup, &entry.target).is_ok() {
+                continue;
+            }
+            left.push(format!(
+                "{} (previous {})",
+                entry.backup.display(),
+                entry.target.display()
+            ));
+        }
+        remove_staged(&planned);
+        if !left.is_empty() {
+            failure.diagnostic = format!(
+                "{}; previous artifact backup(s) left beside planted destination(s): {}",
+                failure.diagnostic,
+                left.join(", ")
+            );
+        }
+        return Err(failure);
+    }
+    // The new set is live; backup cleanup is best-effort
+    // across the whole set, and a removal failure reports
+    // the litter left beside the published artifacts
+    // rather than stopping at the first failure.
+    let litter = remove_files_best_effort(
+        planned
+            .iter()
+            .filter(|entry| entry.existed)
+            .map(|entry| entry.backup.as_path()),
+    );
+    if !litter.is_empty() {
+        return Err(Failure::engine(format!(
+            "artifacts published but cannot remove replaced artifact backup(s): {}",
+            litter.join(", ")
+        )));
     }
     Ok(())
+}
+
+/// Remove every named file, continuing past failures;
+/// returns one `path: error` string per file left behind.
+fn remove_files_best_effort<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for path in paths {
+        if let Err(error) = fs::remove_file(path) {
+            failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+    failures
 }
 
 #[cfg(test)]
@@ -3351,6 +3975,525 @@ mod tests {
             "{verdict:?}"
         );
         assert!(!verdict.manifest().is_complete());
+    }
+
+    #[test]
+    fn declared_outputs_parse_exact_artifact_names_per_kind() {
+        // A declared package output is satisfied only by a
+        // file name that parses as that package in the
+        // kind's naming grammar: a same-kind debuginfo,
+        // debug, dbgsym, or subpackage file, and a backup
+        // suffix on the real name, never stand in for the
+        // missing main package.
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("rpm", "foo", "RPMS/foo-1.0-1.x86_64.rpm", true),
+            ("rpm", "foo", "RPMS/foo-debuginfo-1.0-1.x86_64.rpm", false),
+            ("rpm", "foo", "RPMS/foo-bar-1.0-1.x86_64.rpm", false),
+            ("rpm", "foo", "RPMS/foo-1.0-1.x86_64.rpm.bak", false),
+            ("rpm", "foo", "RPMS/foo.rpm", false),
+            ("rpm", "foo", "RPMS/foo-1.0.x86_64.rpm", false),
+            ("rpm", "foo", "RPMS/foo-1.0-1.src.rpm", false),
+            ("srpm", "foo", "SRPMS/foo-1.0-1.src.rpm", true),
+            ("srpm", "foo", "SRPMS/foo-debuginfo-1.0-1.src.rpm", false),
+            ("deb", "foo", "foo_1.0-1_amd64.deb", true),
+            ("deb", "foo", "foo_2:1.0-1_amd64.deb", true),
+            ("deb", "foo", "foo-dbgsym_1.0-1_amd64.deb", false),
+            ("deb", "foo", "foo_1.0-1_amd64.deb.bak", false),
+            ("pkg.tar.zst", "foo", "foo-1.0-1-x86_64.pkg.tar.zst", true),
+            ("pkg.tar.zst", "foo", "foo-1:1.0-1-x86_64.pkg.tar.zst", true),
+            (
+                "pkg.tar.zst",
+                "foo",
+                "foo-debug-1.0-1-x86_64.pkg.tar.zst",
+                false,
+            ),
+            (
+                "pkg.tar.zst",
+                "foo",
+                "foo-1.0-1-x86_64.pkg.tar.zst.bak",
+                false,
+            ),
+            ("kiwi-image", "img", "kiwi/img.x86_64-1.0.raw.xz", true),
+            (
+                "kiwi-image",
+                "img",
+                "kiwi/img-debuginfo.x86_64-1.0.raw.xz",
+                false,
+            ),
+            (
+                "kiwi-image",
+                "img",
+                "kiwi/img.x86_64-1.0.raw.xz.sha256",
+                false,
+            ),
+            ("kiwi-image", "img", "kiwi/img.x86_64-debuginfo.raw", false),
+            (
+                "containerinfo",
+                "img",
+                "kiwi/img.x86_64-1.0.docker.containerinfo",
+                true,
+            ),
+            (
+                "containerinfo",
+                "img",
+                "kiwi/img-debuginfo.x86_64-1.0.docker.containerinfo",
+                false,
+            ),
+            (
+                "preinstallimage",
+                "preinstallimage.tar",
+                "OTHER/preinstallimage.tar.zst",
+                true,
+            ),
+            (
+                "preinstallimage",
+                "preinstallimage.tar",
+                "OTHER/preinstallimage.tar.bak",
+                false,
+            ),
+            (
+                "preinstallimage",
+                "preinstallimage.tar",
+                "OTHER/preinstallimage.tar.zst.bak",
+                false,
+            ),
+            ("productcompose", "example", "OTHER/example-1.0.iso", true),
+            (
+                "productcompose",
+                "example",
+                "OTHER/example-debuginfo-1.0.iso",
+                false,
+            ),
+            (
+                "productcompose",
+                "example",
+                "OTHER/example-1.0.iso.bak",
+                false,
+            ),
+            // A bare declared name never satisfies a
+            // package/product kind: the declaration is a
+            // package or product name, not a file name, so
+            // only its versioned file name parses.
+            ("rpm", "foo", "foo", false),
+            ("rpm", "foo", "RPMS/foo", false),
+            ("srpm", "foo", "foo", false),
+            (
+                "debuginfo",
+                "foo-debuginfo",
+                "RPMS/foo-debuginfo-1.0-1.x86_64.rpm",
+                true,
+            ),
+            ("debuginfo", "foo-debuginfo", "foo-debuginfo", false),
+            ("deb", "foo", "foo", false),
+            ("pkg.tar.zst", "foo", "foo", false),
+            ("kiwi-image", "img", "kiwi/img", false),
+            ("containerinfo", "img", "kiwi/img", false),
+            ("pkgsummaries", "img", "kiwi/img", false),
+            ("sbom-spdx", "img", "kiwi/img", false),
+            ("productcompose", "example", "OTHER/example", false),
+            (
+                "productcompose",
+                "example",
+                "OTHER/example-1evil.iso",
+                false,
+            ),
+            // Exact matching stays for declarations that
+            // already carry the full file name: docker
+            // sidecars, the preinstallimage tar, and
+            // path-shaped bundle names.
+            (
+                "containerinfo",
+                "img.x86_64-1.0.docker.containerinfo",
+                "OTHER/img.x86_64-1.0.docker.containerinfo",
+                true,
+            ),
+            (
+                "pkgsummaries",
+                "img.x86_64-1.0.pkgsummaries",
+                "OTHER/img.x86_64-1.0.pkgsummaries",
+                true,
+            ),
+            (
+                "preinstallimage",
+                "preinstallimage.tar",
+                "OTHER/preinstallimage.tar",
+                true,
+            ),
+            (
+                "flatpak-bundle",
+                "OTHER/org.example.App-1.0.flatpak",
+                "OTHER/org.example.App-1.0.flatpak",
+                true,
+            ),
+            (
+                "container-image",
+                "img.x86_64-1.0.tar",
+                "OTHER/img.x86_64-1.0.tar",
+                true,
+            ),
+            ("rpmlint", "rpmlint.log", "OTHER/rpmlint.log", true),
+            ("rpmlint", "rpmlint.log", "OTHER/rpmlint.log.bak", false),
+            ("fake-artifact", "pkg", "OTHER/pkg.fake", true),
+            ("fake-artifact", "pkg", "OTHER/pkg-extra.fake", false),
+            ("fake-artifact", "pkg", "OTHER/pkg.fake.bak", false),
+        ];
+        for (kind, name, path, produced) in cases {
+            let plan = BuildPlan::new(
+                Declaration {
+                    outputs: vec![Output {
+                        name: (*name).into(),
+                        kind: (*kind).into(),
+                        name_is_placeholder: false,
+                    }],
+                    ..Default::default()
+                },
+                ExecutionMode::EngineRoot,
+            );
+            let manifest =
+                ArtifactManifest::new(vec![ArtifactRef::new(*kind, *path).unwrap()], false)
+                    .unwrap();
+            let result = validate_declared_outputs(&plan, &manifest);
+            assert_eq!(
+                result.is_ok(),
+                *produced,
+                "{kind} {name} vs {path}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_staging_allows_internal_symlinks_and_refuses_escapes() {
+        let fixture = make_fixture();
+        let sources = fixture.request.sources().to_owned();
+        fs::create_dir_all(sources.join("sub")).unwrap();
+        fs::write(sources.join("sub/real.txt"), "real\n").unwrap();
+        std::os::unix::fs::symlink("sub/real.txt", sources.join("linked.txt")).unwrap();
+        std::os::unix::fs::symlink("../pkg.fake", sources.join("sub/linked.fake")).unwrap();
+        std::os::unix::fs::symlink(sources.join("sub/real.txt"), sources.join("absolute.txt"))
+            .unwrap();
+        let root = fixture.dir.path().join("rootfs");
+        fs::create_dir_all(root.join("SOURCES")).unwrap();
+        stage_source_tree(&fixture.request, &root).unwrap();
+        for staged in ["linked.txt", "absolute.txt", "sub/linked.fake"] {
+            let metadata = fs::symlink_metadata(root.join("SOURCES").join(staged)).unwrap();
+            assert!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "{staged} stages as a plain file"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("SOURCES/linked.txt")).unwrap(),
+            "real\n"
+        );
+
+        // Escaping, dangling, directory, and non-regular
+        // targets refuse fail-closed.
+        let outside = fixture.dir.path().join("outside.txt");
+        fs::write(&outside, "outside\n").unwrap();
+        for (label, target) in [
+            ("escape.txt", outside.clone()),
+            ("dangling.txt", sources.join("missing.txt")),
+            ("dirlink", sources.join("sub")),
+        ] {
+            let link = sources.join(label);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let error = stage_source_tree(&fixture.request, &root).unwrap_err();
+            assert!(error.diagnostic.contains(label), "{label}: {error:?}");
+            fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn copy_artifacts_failure_leaves_the_whole_old_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        fs::write(artifact_dir.join("b.fake"), b"old-b").unwrap();
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // The second source is missing: the first
+        // destination must not already carry the new set.
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        assert!(copy_artifacts(&root, &artifact_dir, &manifest).is_err());
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(fs::read(artifact_dir.join("b.fake")).unwrap(), b"old-b");
+        assert_eq!(listing(&artifact_dir), ["a.fake", "b.fake"]);
+        // A repeated file name refuses before any publish.
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let repeated = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("RPMS/a.fake", b"other")]);
+        let error = copy_artifacts(&root, &artifact_dir, &repeated).unwrap_err();
+        assert!(error.diagnostic.contains("repeat file name"), "{error:?}");
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(listing(&artifact_dir), ["a.fake", "b.fake"]);
+        // The complete set publishes together, with no
+        // staged leftovers beside it.
+        copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"new-a");
+        assert_eq!(fs::read(artifact_dir.join("b.fake")).unwrap(), b"new-b");
+        assert_eq!(listing(&artifact_dir), ["a.fake", "b.fake"]);
+    }
+
+    #[test]
+    fn copy_artifacts_publish_failure_rolls_the_old_set_back() {
+        // A destination planted after preflight (absent
+        // then, present at the staged rename) refuses
+        // instead of being silently replaced, and the
+        // already-published first artifact rolls back to
+        // the old set whole.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        let planted = artifact_dir.join("b.fake");
+        let error = copy_artifacts_with(
+            &root,
+            &artifact_dir,
+            &manifest,
+            &mut |phase, index, _target| {
+                if phase == CopyArtifactsPhase::Publish && index == 1 {
+                    fs::write(&planted, b"planted").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.diagnostic.contains("appeared during publication"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(fs::read(&planted).unwrap(), b"planted");
+        let mut names: Vec<String> = fs::read_dir(&artifact_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.fake", "b.fake"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_artifacts_backup_failure_rolls_the_old_set_back() {
+        // A destination swapped for a link after preflight
+        // refuses at the backup rename; the first
+        // destination, already backed up, renames back and
+        // the planted link stands untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        fs::write(artifact_dir.join("b.fake"), b"old-b").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        let swapped = artifact_dir.join("b.fake");
+        let error = copy_artifacts_with(
+            &root,
+            &artifact_dir,
+            &manifest,
+            &mut |phase, index, _target| {
+                if phase == CopyArtifactsPhase::Backup && index == 1 {
+                    fs::remove_file(&swapped).unwrap();
+                    std::os::unix::fs::symlink("a.fake", &swapped).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert!(
+            fs::symlink_metadata(&swapped)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link stands"
+        );
+        let mut names: Vec<String> = fs::read_dir(&artifact_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.fake", "b.fake"]);
+    }
+
+    #[test]
+    fn copy_artifacts_existed_destination_plant_keeps_plant_and_backup() {
+        // Both destinations existed at preflight. The
+        // second is planted after its old file moved to
+        // the backup: the publish absence check refuses,
+        // and rollback must not overwrite the plant with
+        // the backup rename. The plant stands, the old
+        // file stays in its backup beside it (named in
+        // the failure), and the first artifact rolls back
+        // whole.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        fs::write(artifact_dir.join("b.fake"), b"old-b").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        let planted = artifact_dir.join("b.fake");
+        let error = copy_artifacts_with(
+            &root,
+            &artifact_dir,
+            &manifest,
+            &mut |phase, index, _target| {
+                if phase == CopyArtifactsPhase::Publish && index == 1 {
+                    fs::write(&planted, b"planted").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.diagnostic.contains("appeared during publication"),
+            "{error:?}"
+        );
+        assert!(error.diagnostic.contains("backup(s) left"), "{error:?}");
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(fs::read(&planted).unwrap(), b"planted");
+        let mut names: Vec<String> = fs::read_dir(&artifact_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+        let backup = names
+            .iter()
+            .find(|name| name.as_str() != "a.fake" && name.as_str() != "b.fake")
+            .unwrap();
+        assert!(backup.contains("-backup-"), "{backup}");
+        assert!(error.diagnostic.contains(backup.as_str()), "{error:?}");
+        assert_eq!(fs::read(artifact_dir.join(backup)).unwrap(), b"old-b");
+    }
+
+    #[test]
+    fn copy_artifacts_backup_name_plant_refuses_without_overwrite() {
+        // A file planted at the predictable private
+        // backup name during staging refuses at the
+        // backup rename instead of being overwritten;
+        // the old set and the plant stand.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        fs::write(artifact_dir.join("b.fake"), b"old-b").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        let planted = artifact_dir.join(format!(
+            ".buildcrab-artifact-{}-1-backup-0",
+            std::process::id()
+        ));
+        let error = copy_artifacts_with(
+            &root,
+            &artifact_dir,
+            &manifest,
+            &mut |phase, index, _target| {
+                if phase == CopyArtifactsPhase::Backup && index == 1 {
+                    fs::write(&planted, b"planted").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.diagnostic.contains("artifact backup")
+                && error.diagnostic.contains("appeared during publication"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(fs::read(artifact_dir.join("b.fake")).unwrap(), b"old-b");
+        assert_eq!(fs::read(&planted).unwrap(), b"planted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_artifacts_staged_swap_refuses_and_rolls_back() {
+        // A staged file swapped for a symlink before its
+        // publish rename refuses instead of publishing
+        // as a symlink artifact; the old set rolls back
+        // whole with no staged litter.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/a.fake"), b"new-a").unwrap();
+        fs::write(root.join("OTHER/b.fake"), b"new-b").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::write(artifact_dir.join("a.fake"), b"old-a").unwrap();
+        fs::write(artifact_dir.join("b.fake"), b"old-b").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/a.fake", b"new-a"), ("OTHER/b.fake", b"new-b")]);
+        let scan_dir = artifact_dir.clone();
+        let error = copy_artifacts_with(
+            &root,
+            &artifact_dir,
+            &manifest,
+            &mut |phase, index, _target| {
+                if phase == CopyArtifactsPhase::Publish && index == 1 {
+                    for entry in fs::read_dir(&scan_dir).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_name().to_string_lossy().contains("-1-staged-") {
+                            fs::remove_file(entry.path()).unwrap();
+                            std::os::unix::fs::symlink("a.fake", entry.path()).unwrap();
+                        }
+                    }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.diagnostic.contains("staged artifact")
+                && error.diagnostic.contains("not a plain file"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(artifact_dir.join("a.fake")).unwrap(), b"old-a");
+        assert_eq!(fs::read(artifact_dir.join("b.fake")).unwrap(), b"old-b");
+        let mut names: Vec<String> = fs::read_dir(&artifact_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.fake", "b.fake"]);
+    }
+
+    #[test]
+    fn remove_files_best_effort_removes_all_and_reports_litter() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let stuck = dir.path().join("stuck");
+        let last = dir.path().join("last");
+        fs::write(&first, b"first").unwrap();
+        fs::create_dir(&stuck).unwrap();
+        fs::write(&last, b"last").unwrap();
+        let failures = remove_files_best_effort(
+            [first.as_path(), stuck.as_path(), last.as_path()].into_iter(),
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("stuck"), "{failures:?}");
+        assert!(!first.exists() && !last.exists(), "removal continued");
+        assert!(stuck.exists());
     }
 
     #[test]
@@ -5683,9 +6826,10 @@ mod tests {
         copy_artifacts(&root, &fresh_artifacts, &manifest).unwrap();
         assert_eq!(mode_of(&fresh_artifacts), 0o755);
         assert_eq!(mode_of(&fresh_artifacts.join("pkg.fake")), 0o755);
-        // A failed copy over a pre-existing special-bit
-        // target leaves no special-bit file at the name,
-        // even when the source stat fails first.
+        // A failed staging copy over a pre-existing
+        // special-bit target leaves no special-bit file at
+        // the staged name, even when the source stat fails
+        // first.
         let stale = root.join("stale.txt");
         fs::write(&stale, "old").unwrap();
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o4755)).unwrap();
@@ -5707,7 +6851,10 @@ mod tests {
         .unwrap();
         fs::remove_file(root.join("OTHER/pkg.fake")).unwrap();
         assert!(copy_artifacts(&root, &artifact_dir, &manifest).is_err());
-        assert!(!artifact_dir.join("pkg.fake").exists());
+        // Publication is all-or-nothing: the failed copy
+        // leaves the caller's previous file standing whole
+        // rather than clearing it before validation.
+        assert_eq!(fs::read(artifact_dir.join("pkg.fake")).unwrap(), b"old");
         // A symlinked parent refuses without deleting the
         // special-bit file it points at outside the root.
         let outside = dir.path().join("outside");

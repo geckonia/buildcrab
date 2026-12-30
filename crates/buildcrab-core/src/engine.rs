@@ -937,6 +937,7 @@ fn artifact_failure(error: &ArtifactError) -> Failure {
         | ArtifactError::EmptyDeclaration
         | ArtifactError::InvalidBackend { .. }
         | ArtifactError::RootNotDirectory { .. }
+        | ArtifactError::SnapshotInvalid { .. }
         | ArtifactError::Io { .. } => ErrorKind::Engine,
     };
     Failure::new(kind, error.to_string())

@@ -2457,8 +2457,9 @@ fn spliced_tag_line(trimmed: &str) -> bool {
 /// tag whose prefix is tag-shaped. A definition carrying
 /// a URL, an assignment, and script text are not tag
 /// lines, however many percents stand before their
-/// colons; an exotic-fallback prefix fails closed as a
-/// candidate.
+/// colons; an exotic-fallback prefix, and a prefix
+/// carrying a `%` construct the span model does not
+/// bound, fail closed as candidates.
 fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
     if trimmed.starts_with('#') {
         return false;
@@ -2485,17 +2486,53 @@ fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
         // is the splice itself -- shell or lua words and
         // their whitespace included -- so a spliced
         // `%(echo BuildArch)` or `%{lua: print(...)}` tag
-        // still may restart the parse.
+        // still may restart the parse. A `%` construct the
+        // span model does not bound -- an expression
+        // `%[ "BuildArch" ]`, a bare conditional `%?tag`,
+        // any `%` opening on punctuation other than the
+        // escaped `%%` -- is unbounded splice text from
+        // its opener to the colon, quotes and whitespace
+        // included, so it fails closed as a candidate
+        // instead of being judged literal; only the
+        // literal head before it must stay tag-shaped,
+        // which keeps a definition carrying such a
+        // construct in its value from restarting.
         let spans = macro_spans(prefix);
-        for (index, byte) in prefix.bytes().enumerate() {
+        let bytes = prefix.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
             if spans.iter().any(|span| span.span.contains(&index)) {
+                index += 1;
                 continue;
+            }
+            let byte = bytes[index];
+            if byte == b'%' {
+                match bytes.get(index + 1) {
+                    // Escaped percent: literal text, and
+                    // the pair opens no construct.
+                    Some(b'%') => {
+                        index += 2;
+                        continue;
+                    }
+                    // A construct this check cannot bound:
+                    // everything from here to the colon may
+                    // be its interior.
+                    Some(next)
+                        if !next.is_ascii_alphanumeric()
+                            && *next != b'_'
+                            && !next.is_ascii_whitespace() =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
             }
             if !(byte.is_ascii_alphanumeric()
                 || matches!(byte, b'-' | b'_' | b'.' | b'%' | b'(' | b')'))
             {
                 return false;
             }
+            index += 1;
         }
     }
     prefix.contains('%') || prefix.to_ascii_lowercase().contains("buildarch")
@@ -13538,12 +13575,41 @@ mod tests {
                 "{body:?}"
             );
         }
+        // Expression splices carry whitespace and quotes
+        // the span model does not bound: a construct the
+        // shape check cannot bound fails closed as a
+        // possible restart, never literal text judged
+        // tag-shaped. The bare conditional form splices
+        // the same way.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\n%[ \"BuildArch\" ]: noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%[\"BuildArch\"]: noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\nBuild%[ \"Arch\" ]: noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%?tag: noarch\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
         // A definition carrying a URL is no restart tag:
         // the percent before the URL colon does not leave
         // the earlier conditional uncertain.
         assert_eq!(
             presence(
                 "%ifarch x86_64\n%package sub\n%endif\n%global url https://example.com\n",
+                "x86_64"
+            ),
+            vec![PackagePresence::Present]
+        );
+        // A definition whose value carries an expression
+        // is still no restart tag: the literal head before
+        // the construct is not tag-shaped, so the colon
+        // inside the expression leaves certainty alone.
+        assert_eq!(
+            presence(
+                "%ifarch x86_64\n%package sub\n%endif\n%global url %[ \"https://example.com\" ]\n",
                 "x86_64"
             ),
             vec![PackagePresence::Present]

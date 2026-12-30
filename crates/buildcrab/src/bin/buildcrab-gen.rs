@@ -1,6 +1,8 @@
 //! Generate man pages and shell completions into the given directory:
 //! `<dir>/man/buildcrab.1` (+ subcommand pages) and
 //! `<dir>/completions/{buildcrab.bash,_buildcrab,buildcrab.fish}`.
+//! The supported completion shells are bash, zsh, and fish;
+//! elvish and powershell completions are not generated.
 
 use std::fs;
 use std::path::PathBuf;
@@ -41,6 +43,10 @@ fn generate(out: PathBuf) -> std::io::Result<()> {
     fs::write(man_dir.join("buildcrab.1"), buf)?;
     for sub in cmd.get_subcommands() {
         let mut buf = Vec::new();
+        // clap_mangen takes a 'static page name; the leak is
+        // one short title per subcommand in a generator that
+        // exits right after writing, so it is bounded by the
+        // subcommand count and never grows at runtime.
         let title: &'static str =
             Box::leak(format!("buildcrab-{}", sub.get_name()).into_boxed_str());
         clap_mangen::Man::new(

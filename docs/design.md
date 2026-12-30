@@ -226,7 +226,11 @@ wildcard.
 
 ### Formats
 
-Target supported set (not yet supported):
+Design scope: the formats the engine models. Which
+(format, distro, release, arch) tuples carry parity evidence
+is machine-readable in engine info (`buildcrab info`), not
+stated here; a format below is modelled semantics, and an
+unmodelled shape inside it refuses by name.
 
 - rpm/spec — incl. baselibs, flavors, modulemd sidecar
   (`_modulemd.yml` beside the recipe, stamped into
@@ -581,8 +585,11 @@ run records nothing; a difference opens an issue.
 
 | Status | Distros |
 |---|---|
-| Target build targets | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
+| Design-scope build targets | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 13/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
 | Parse-but-unsupported | Remaining shipped configs — parser round-trips them, build target refused loudly |
+
+Parity evidence per tuple is reported machine-readably by
+engine info; this table is design scope only.
 
 Distro support is data-driven: configs are parsed as data, support
 is expressed as config data plus declared backend capabilities, and

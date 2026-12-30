@@ -42,13 +42,24 @@ stock, and names the difference in `waived_differences`.
 
 ## Development
 
+The full local gate (the same commands CI runs):
+
 ```sh
+cargo fmt --check
+cargo clippy --all-targets --features gen -- -D warnings
 cargo test --locked
-out="$(mktemp -d)"
-cargo run --locked --features gen --bin buildcrab-gen -- "$out"
+cargo test --locked --features gen --bin buildcrab-gen
+cargo bench --locked --workspace --no-run
 ```
 
 Man pages and completions under `man/` and `completions/` are
-generated; regenerate and commit them with any CLI change.
+generated; regenerate and commit them with any CLI change, or
+CI fails on drift:
+
+```sh
+cargo run --locked --features gen --bin buildcrab-gen -- .
+```
+
+Completions are generated for bash, zsh, and fish.
 
 License: Apache-2.0.

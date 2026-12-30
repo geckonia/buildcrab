@@ -9,13 +9,26 @@
 //! A reused root can hold a previous run's artifacts matching the
 //! same globs. The engine snapshots matching files before the
 //! build steps and collects fresh: a file unchanged since the
-//! snapshot (same path, size, hash, mtime, and inode) is stale
-//! and neither enters the manifest nor satisfies a required spec,
-//! for glob and exact-path specs alike. A build that rewrites an
-//! artifact, even byte-identically, changes its mtime or inode
-//! and counts as produced.
+//! snapshot (same path, size, hash, mtime, inode, and inode
+//! change time) is stale and neither enters the manifest nor
+//! satisfies a required spec, for glob and exact-path specs
+//! alike. A build that rewrites an artifact, even
+//! byte-identically with the mtime clamped back for
+//! reproducibility, moves the inode change time and counts as
+//! produced; only a file the build never touched is stale. A
+//! snapshot whose walk failed partway is incomplete — a
+//! pre-existing artifact it never reached would count as fresh —
+//! so fresh collection against it refuses instead. A root that
+//! does not exist yet snapshots empty.
+//!
+//! Symlinked directories are never traversed. An unmatched
+//! symlink only fails collection when a declared artifact could
+//! match below it and that match would not also be collected
+//! through the link target's real path; ordinary root links
+//! (`usr/lib64` to `lib` under a recursive spec, dangling or
+//! absolute file links) are ignored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -65,7 +78,7 @@ pub fn copy_hashing_sha256(
 #[derive(Debug, Clone)]
 enum PatternComponent {
     Recursive,
-    Matcher(GlobMatcher),
+    Matcher(GlobMatcher, String),
 }
 
 /// One backend-declared output glob, relative to the build root.
@@ -151,6 +164,60 @@ impl ArtifactSpec {
             can_contain_at(components, dir, 0, 0, &mut memo)
         })
     }
+
+    /// Remaining-pattern keys for matches strictly below `dir`:
+    /// one key per way an alternative can consume `dir` as a
+    /// prefix, spelling the components a descendant suffix must
+    /// still match. Two directories whose key sets stand in a
+    /// subset relation collect the same declared descendants:
+    /// every suffix matching below the first also matches below
+    /// the second under an identical remaining pattern.
+    fn prefix_keys(&self, dir: &[&OsStr]) -> BTreeSet<Vec<String>> {
+        let mut keys = BTreeSet::new();
+        for components in &self.alternatives {
+            let mut visited = BTreeSet::new();
+            prefix_keys_at(components, dir, 0, 0, &mut visited, &mut keys);
+        }
+        keys
+    }
+}
+
+fn prefix_keys_at(
+    pattern: &[PatternComponent],
+    dir: &[&OsStr],
+    pi: usize,
+    di: usize,
+    visited: &mut BTreeSet<(usize, usize)>,
+    keys: &mut BTreeSet<Vec<String>>,
+) {
+    if !visited.insert((pi, di)) {
+        return;
+    }
+    if di == dir.len() {
+        if pi < pattern.len() {
+            keys.insert(
+                pattern[pi..]
+                    .iter()
+                    .map(|component| match component {
+                        PatternComponent::Recursive => "**".to_owned(),
+                        PatternComponent::Matcher(_, segment) => segment.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        return;
+    }
+    match pattern.get(pi) {
+        None => {}
+        Some(PatternComponent::Recursive) => {
+            prefix_keys_at(pattern, dir, pi, di + 1, visited, keys);
+            prefix_keys_at(pattern, dir, pi + 1, di, visited, keys);
+        }
+        Some(PatternComponent::Matcher(matcher, _)) if matcher.is_match(Path::new(dir[di])) => {
+            prefix_keys_at(pattern, dir, pi + 1, di + 1, visited, keys);
+        }
+        Some(PatternComponent::Matcher(_, _)) => {}
+    }
 }
 
 fn validate_token(token: &str) -> Result<(), &'static str> {
@@ -226,7 +293,9 @@ fn pattern_alternatives(pattern: &str) -> Result<Vec<Vec<PatternComponent>>, Art
                         .literal_separator(true)
                         .backslash_escape(false)
                         .build()
-                        .map(|glob| PatternComponent::Matcher(glob.compile_matcher()))
+                        .map(|glob| {
+                            PatternComponent::Matcher(glob.compile_matcher(), choice.clone())
+                        })
                         .map_err(|err| invalid(pattern, err.to_string()))
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -408,7 +477,7 @@ fn can_contain_at(
                 can_contain_at(pattern, dir, pi, di + 1, memo)
                     || can_contain_at(pattern, dir, pi + 1, di, memo)
             }
-            Some(PatternComponent::Matcher(matcher)) => {
+            Some(PatternComponent::Matcher(matcher, _)) => {
                 matcher.is_match(Path::new(dir[di]))
                     && can_contain_at(pattern, dir, pi + 1, di + 1, memo)
             }
@@ -481,6 +550,10 @@ pub enum ArtifactError {
     UnsupportedFileType { path: PathBuf },
     /// A matched path is not valid UTF-8 and cannot enter the manifest.
     NonUtf8Path { path: PathBuf },
+    /// The pre-build snapshot walk failed partway, so freshness
+    /// cannot be judged: a pre-existing artifact the snapshot
+    /// never reached would count as freshly produced.
+    SnapshotInvalid { reason: String },
     /// Filesystem access failed.
     Io {
         path: PathBuf,
@@ -526,6 +599,9 @@ impl std::fmt::Display for ArtifactError {
             ArtifactError::NonUtf8Path { path } => {
                 write!(f, "artifact path is not valid UTF-8: {}", path.display())
             }
+            ArtifactError::SnapshotInvalid { reason } => {
+                write!(f, "artifact snapshot is incomplete: {reason}")
+            }
             ArtifactError::Io { path, source } => {
                 write!(
                     f,
@@ -553,61 +629,120 @@ fn io(path: &Path, source: std::io::Error) -> ArtifactError {
     }
 }
 
-/// Identity of one artifact-matching file at snapshot time.
+/// Identity of one filesystem object at snapshot time. The
+/// inode change time is the generation marker: rewriting a file
+/// in place, even byte-identically with the mtime clamped back,
+/// moves it, and no unprivileged step can set it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    inode: Option<(u64, u64)>,
+    modified: SystemTime,
+    changed: Option<(i64, i64)>,
+}
+
+fn file_identity(path: &Path, metadata: &std::fs::Metadata) -> Result<FileIdentity, ArtifactError> {
+    #[cfg(unix)]
+    let (inode, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            Some((metadata.dev(), metadata.ino())),
+            Some((metadata.ctime(), metadata.ctime_nsec())),
+        )
+    };
+    #[cfg(not(unix))]
+    let (inode, changed) = (None, None);
+    Ok(FileIdentity {
+        inode,
+        modified: metadata.modified().map_err(|err| io(path, err))?,
+        changed,
+    })
+}
+
+/// Identity of one artifact-matching file at snapshot time: its
+/// contents plus the target object, and the link object itself
+/// when the artifact path is a symlink, so recreating the link
+/// counts as produced even when the target is untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArtifactIdentity {
     size: u64,
     sha256: String,
-    modified: Option<SystemTime>,
-    inode: Option<(u64, u64)>,
+    target: FileIdentity,
+    link: Option<FileIdentity>,
 }
 
-fn artifact_identity(root: &Path, artifact: &Artifact) -> ArtifactIdentity {
-    let metadata = std::fs::metadata(root.join(&artifact.path)).ok();
-    #[cfg(unix)]
-    let inode = metadata.as_ref().map(|metadata| {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    });
-    #[cfg(not(unix))]
-    let inode = None;
-    ArtifactIdentity {
+fn artifact_identity(root: &Path, artifact: &Artifact) -> Result<ArtifactIdentity, ArtifactError> {
+    let relative = Path::new(&artifact.path);
+    let absolute = root.join(relative);
+    let target = std::fs::metadata(&absolute).map_err(|err| io(relative, err))?;
+    let link_metadata = std::fs::symlink_metadata(&absolute).map_err(|err| io(relative, err))?;
+    let link = if link_metadata.file_type().is_symlink() {
+        Some(file_identity(relative, &link_metadata)?)
+    } else {
+        None
+    };
+    Ok(ArtifactIdentity {
         size: artifact.size,
         sha256: artifact.sha256.clone(),
-        modified: metadata.and_then(|metadata| metadata.modified().ok()),
-        inode,
-    }
+        target: file_identity(relative, &target)?,
+        link,
+    })
 }
 
 /// Artifact-matching files present before the build steps, by
 /// root-relative path. Collection against a snapshot excludes
-/// files unchanged since it was taken.
+/// files unchanged since it was taken. A snapshot whose walk
+/// failed partway carries the failure and fresh collection
+/// against it refuses: the partial entry set cannot judge
+/// freshness for artifacts it never reached.
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactSnapshot {
     entries: BTreeMap<String, ArtifactIdentity>,
+    invalid: Option<String>,
 }
 
 impl ArtifactSnapshot {
-    fn is_stale(&self, root: &Path, artifact: &Artifact) -> bool {
-        self.entries
-            .get(&artifact.path)
-            .is_some_and(|identity| *identity == artifact_identity(root, artifact))
+    fn is_stale(&self, root: &Path, artifact: &Artifact) -> Result<bool, ArtifactError> {
+        match self.entries.get(&artifact.path) {
+            None => Ok(false),
+            Some(identity) => Ok(*identity == artifact_identity(root, artifact)?),
+        }
     }
 }
 
 /// Snapshot the files `specs` match under `root` before the
-/// build steps run. A root that does not exist yet, or a walk
-/// that fails partway, snapshots what was collected; the
-/// post-build collection reports the walk failure itself.
+/// build steps run. A root that does not exist yet, is not a
+/// directory yet, or simply matches nothing snapshots empty and
+/// valid: no pre-existing artifact can hide there, and the
+/// post-build collection reports a still-broken root itself.
+/// Any other walk failure invalidates the snapshot, and fresh
+/// collection against it refuses rather than counting a
+/// pre-existing artifact the walk never reached as produced.
 pub fn snapshot_artifacts(root: &Path, specs: &[ArtifactSpec]) -> ArtifactSnapshot {
-    let (manifest, _error) = collect_inner(root, "snapshot", specs, None);
-    ArtifactSnapshot {
-        entries: manifest
-            .artifacts
-            .iter()
-            .map(|artifact| (artifact.path.clone(), artifact_identity(root, artifact)))
-            .collect(),
+    let (manifest, error) = collect_inner(root, "snapshot", specs, None);
+    let mut invalid = match &error {
+        None
+        | Some(ArtifactError::NoMatch { .. })
+        | Some(ArtifactError::EmptyDeclaration)
+        | Some(ArtifactError::RootNotDirectory { .. }) => None,
+        Some(ArtifactError::Io { path, source })
+            if path == root && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Some(error) => Some(error.to_string()),
+    };
+    let mut entries = BTreeMap::new();
+    for artifact in &manifest.artifacts {
+        match artifact_identity(root, artifact) {
+            Ok(identity) => {
+                entries.insert(artifact.path.clone(), identity);
+            }
+            Err(error) => {
+                invalid.get_or_insert_with(|| error.to_string());
+            }
+        }
     }
+    ArtifactSnapshot { entries, invalid }
 }
 
 /// Collect the artifacts `specs` declare under `root` for `backend`.
@@ -675,7 +810,17 @@ fn collect_partial_snapshot(
             Some(error),
         );
     }
-    let (manifest, error) = collect_inner(root, backend, specs, snapshot);
+    let (manifest, error) = match snapshot.and_then(|snapshot| snapshot.invalid.clone()) {
+        Some(reason) => (
+            Manifest {
+                version: MANIFEST_VERSION,
+                backend: backend.to_owned(),
+                artifacts: Vec::new(),
+            },
+            Some(ArtifactError::SnapshotInvalid { reason }),
+        ),
+        None => collect_inner(root, backend, specs, snapshot),
+    };
     for _ in &manifest.artifacts {
         metrics.increment("artifacts.collected");
     }
@@ -773,15 +918,22 @@ fn collect_inner(
                     Some(&first) => {
                         match hash_file(&canonical_root, &relative, specs[first].kind()) {
                             Ok(artifact) => {
-                                if !snapshot.is_some_and(|snapshot| {
-                                    snapshot.is_stale(&canonical_root, &artifact)
-                                }) {
-                                    for &index in &matched {
-                                        match_counts[index] += 1;
+                                let stale = match snapshot {
+                                    Some(snapshot) => snapshot.is_stale(&canonical_root, &artifact),
+                                    None => Ok(false),
+                                };
+                                match stale {
+                                    Ok(stale) => {
+                                        if !stale {
+                                            for &index in &matched {
+                                                match_counts[index] += 1;
+                                            }
+                                            artifacts.push(artifact);
+                                        }
+                                        Ok(())
                                     }
-                                    artifacts.push(artifact);
+                                    Err(error) => Err(error),
                                 }
-                                Ok(())
                             }
                             Err(error) => Err(error),
                         }
@@ -852,10 +1004,8 @@ fn collect_symlink(
     match_counts: &mut [usize],
     artifacts: &mut Vec<Artifact>,
 ) -> Result<(), ArtifactError> {
-    let components: Vec<&OsStr> = relative.iter().collect();
-    let relevant = !matched.is_empty() || specs.iter().any(|spec| spec.can_contain(&components));
-    if !relevant {
-        return Ok(());
+    if matched.is_empty() {
+        return collect_unmatched_symlink(canonical_root, relative, specs);
     }
     let absolute = canonical_root.join(relative);
     let target = absolute.canonicalize().map_err(|err| io(relative, err))?;
@@ -870,22 +1020,86 @@ fn collect_symlink(
             path: relative.to_owned(),
         });
     }
-    if matched.is_empty() {
-        return Ok(());
-    }
     if !target.is_file() {
         return Err(ArtifactError::UnsupportedFileType {
             path: relative.to_owned(),
         });
     }
     let artifact = hash_file(canonical_root, relative, specs[matched[0]].kind())?;
-    if !snapshot.is_some_and(|snapshot| snapshot.is_stale(canonical_root, &artifact)) {
+    let stale = match snapshot {
+        Some(snapshot) => snapshot.is_stale(canonical_root, &artifact)?,
+        None => false,
+    };
+    if !stale {
         for &index in matched {
             match_counts[index] += 1;
         }
         artifacts.push(artifact);
     }
     Ok(())
+}
+
+/// An unmatched symlink is never traversed and never collected,
+/// so it only matters when a declared artifact could match
+/// below it and would be missed: the remaining-pattern keys
+/// below the link are not a subset of those below the target's
+/// real path. Ordinary root links — `usr/lib64` to `lib` under
+/// a recursive spec, dangling links, absolute file links —
+/// collect everything they shadow through the real path and
+/// are ignored. An absolute target is also judged in root
+/// terms (`/usr/bin` naming the root's own `usr/bin`), the
+/// meaning it carries inside the build root; nothing is read
+/// through the link either way.
+fn collect_unmatched_symlink(
+    canonical_root: &Path,
+    relative: &Path,
+    specs: &[ArtifactSpec],
+) -> Result<(), ArtifactError> {
+    let components: Vec<&OsStr> = relative.iter().collect();
+    let link_keys: BTreeSet<Vec<String>> = specs
+        .iter()
+        .flat_map(|spec| spec.prefix_keys(&components))
+        .collect();
+    if link_keys.is_empty() {
+        return Ok(());
+    }
+    let absolute = canonical_root.join(relative);
+    let Ok(target) = absolute.canonicalize() else {
+        // Dangling: no descendant exists to miss.
+        return Ok(());
+    };
+    if !target.is_dir() {
+        return Ok(());
+    }
+    let covered_by = |real: &Path| -> bool {
+        let real_components: Vec<&OsStr> = real.iter().collect();
+        let real_keys: BTreeSet<Vec<String>> = specs
+            .iter()
+            .flat_map(|spec| spec.prefix_keys(&real_components))
+            .collect();
+        link_keys.is_subset(&real_keys)
+    };
+    if let Ok(real) = target.strip_prefix(canonical_root) {
+        if covered_by(real) {
+            return Ok(());
+        }
+        return Err(ArtifactError::SymlinkDirectory {
+            path: relative.to_owned(),
+        });
+    }
+    if let Ok(raw_target) = std::fs::read_link(&absolute)
+        && let Ok(in_root) = raw_target.strip_prefix("/")
+        && let Ok(real) = canonical_root.join(in_root).canonicalize()
+        && real.is_dir()
+        && let Ok(real) = real.strip_prefix(canonical_root)
+        && covered_by(real)
+    {
+        return Ok(());
+    }
+    Err(ArtifactError::SymlinkEscape {
+        path: relative.to_owned(),
+        target,
+    })
 }
 
 fn hash_file(
@@ -2021,6 +2235,97 @@ mod tests {
             .unwrap_err();
             std::fs::set_permissions(&rpms, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(matches!(err, ArtifactError::Io { .. }), "{err}");
+        }
+
+        #[test]
+        fn reproducible_rewrite_with_clamped_mtime_counts_fresh() {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "OTHER/pkg.deb", b"same-bytes");
+            let clamped = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join("OTHER/pkg.deb"))
+                .unwrap();
+            file.set_modified(clamped).unwrap();
+            drop(file);
+            let specs = [spec("deb", "OTHER/*.deb")];
+            let snapshot = snapshot_artifacts(dir.path(), &specs);
+            // Rewrite in place with identical bytes and clamp the
+            // mtime back: path, size, hash, mtime, and inode all
+            // match the snapshot, yet the artifact was produced.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::write(dir.path().join("OTHER/pkg.deb"), b"same-bytes").unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join("OTHER/pkg.deb"))
+                .unwrap();
+            file.set_modified(clamped).unwrap();
+            drop(file);
+            let (manifest, error) =
+                collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(paths(&manifest), ["OTHER/pkg.deb"]);
+        }
+
+        #[test]
+        fn snapshot_walk_failure_invalidates_freshness() {
+            let dir = tempfile::tempdir().unwrap();
+            // The dangling matched link sorts first, so the
+            // snapshot walk fails before reaching the pre-existing
+            // artifact; a partial snapshot must not let that
+            // artifact count as freshly produced once the link is
+            // gone.
+            symlink("missing.rpm", dir.path().join("a.rpm")).unwrap();
+            write(dir.path(), "z.rpm", b"stale");
+            let specs = [spec("rpm", "*.rpm")];
+            let snapshot = snapshot_artifacts(dir.path(), &specs);
+            std::fs::remove_file(dir.path().join("a.rpm")).unwrap();
+            let (manifest, error) =
+                collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
+            let error = error.expect("incomplete snapshot must refuse fresh collection");
+            assert!(error.to_string().contains("snapshot"), "{error}");
+            assert!(manifest.artifacts.is_empty());
+        }
+
+        #[test]
+        fn snapshot_missing_root_is_valid_empty() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let specs = [spec("rpm", "*.rpm")];
+            let snapshot = snapshot_artifacts(&root, &specs);
+            write(&root, "a.rpm", b"fresh");
+            let (manifest, error) =
+                collect_partial_fresh(&root, "demo", &specs, &Metrics::new(), &snapshot);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(paths(&manifest), ["a.rpm"]);
+        }
+
+        #[test]
+        fn recursive_spec_ignores_ordinary_root_symlinks() {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "usr/lib/a.rpm", b"abc");
+            write(dir.path(), "usr/bin/tool", b"tool");
+            symlink("lib", dir.path().join("usr/lib64")).unwrap();
+            symlink("usr/bin", dir.path().join("bin")).unwrap();
+            symlink("/usr/bin", dir.path().join("sbin")).unwrap();
+            std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+            symlink("/run/resolv.conf", dir.path().join("etc/resolv.conf")).unwrap();
+            symlink("/etc/hosts", dir.path().join("etc/hosts-link")).unwrap();
+            let manifest = collect_ok(dir.path(), &[spec("rpm", "**/*.rpm")]);
+            assert_eq!(paths(&manifest), ["usr/lib/a.rpm"]);
+            // A spec that can only match through the link still
+            // fails: those artifacts would be missed silently.
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "usr/lib64/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                "{err}"
+            );
         }
 
         // APFS rejects non-UTF-8 names at creation, so this case

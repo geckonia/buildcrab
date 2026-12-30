@@ -5961,6 +5961,24 @@ split_shape_case kiwi 0 \
     buildcrab-extra.x86_64-1.0.raw
 split_shape_case preinstallimage 0 \
     preinstallimage.info preinstallimage.tar.zst
+# Stock publishes no _buildenv for productcompose: the
+# succeeded shape is _statistics beside the composer
+# report, and the same listing under another backend
+# still fails for the missing _buildenv.
+printf '_statistics\nbuildcrab-hello-1.0-x86_64-Build1.2.report\n' \
+    > "$tmp/stockshape/dualrun/engine/buildcrab-hello/binaries.txt"
+stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded productcompose)" \
+    || fail_test "engine shape productcompose exited: $stock_out"
+case "$stock_out" in
+    *"continued failures=0"*) ;;
+    *) fail_test "engine shape productcompose no-buildenv: $stock_out" ;;
+esac
+stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded deb)" \
+    || fail_test "engine shape deb no-buildenv exited: $stock_out"
+case "$stock_out" in
+    *"binaries lack _buildenv"*"continued failures="*) ;;
+    *) fail_test "engine shape deb no-buildenv not judged: $stock_out" ;;
+esac
 # A succeeded kiwi baseline whose only primary is a
 # compressed container archive (.docker.tar.xz /
 # .oci.tar.xz) or a vmx-compressed vhd/vhdfixed
@@ -7135,6 +7153,10 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status preinstallimage)" = ok ] || exit 1
     [ "$(backend_status docker)" = ok ] || exit 1
     [ "$(backend_status productcompose)" = ok ] || exit 1
+    [ "$(unresolvable_dep productcompose)" = \
+        baseiso-buildcrab-nonexistent-dependency ] || exit 1
+    [ "$(unresolvable_dep rpm)" = \
+        buildcrab-nonexistent-dependency ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1

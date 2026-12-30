@@ -8,8 +8,4 @@ debug: drop
 content: [mainset]
 packagesets:
 - name: mainset
-  packages: [buildcrab-content]
-iso:
-  publisher: Example
-  volume_id: BUILDCRAB_FAILING
-  checksums: [sha256]
+  packages: [buildcrab-nonexistent-dependency]

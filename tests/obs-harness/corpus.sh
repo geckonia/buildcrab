@@ -750,6 +750,11 @@ validate_tier_variant() {
 unresolvable_dep() {
     case "$1" in
         flatpak) echo "org.buildcrab.NonexistentRuntime-v24.08" ;;
+        # Product deps dispatch as noinstall and the
+        # composer aborts on a missing packageset package,
+        # so the unresolvable shape is the iso base: its
+        # baseiso-<name> dependency is scheduler-solved.
+        productcompose) echo "baseiso-buildcrab-nonexistent-dependency" ;;
         *) echo "buildcrab-nonexistent-dependency" ;;
     esac
 }

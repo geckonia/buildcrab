@@ -151,8 +151,10 @@ with the same
 package names. The corpus, tiers, projects, recipes, and
 upload files are single-sourced in `corpus.sh`. The apk
 engine-only repository index and ephemeral signing
-public key are named waived differences the comparator
-shape-checks.
+public key are named waived differences whose content
+the comparator verifies: the index signature against
+the carried key, and its records against the engine
+packages field for field.
 
 Repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project per leg
@@ -629,10 +631,10 @@ counter is a retained fixture project, a differing
 srcmd5 or closure is fixture drift. Binary identity,
 Wrote markers, and the
 modelled meta fields carrying the incarnation compare
-normalized, the SRPM spec digest drops and its size
-compares with the incarnation digits removed (the stamped
-spec carries the incarnation), and the incarnation itself
-is pinned per arm against the `_buildenv`
+normalized, the SRPM spec compares by the digest of its
+text with the incarnation normalized in the preamble
+Release token (read from the source rpm itself), and
+the incarnation itself is pinned per arm against the `_buildenv`
 release/bcnt/versrel the scheduler assigned, and only
 that verified stamp (rpm/arch release, flatpak suffix,
 deb `+stamp`) drops out of the comparison, so an engine

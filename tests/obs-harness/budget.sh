@@ -416,6 +416,10 @@ curl_bounded() {
     # larger than the remaining aggregate budget and the time
     # left to the enclosing wait deadline, so one hung
     # request cannot block past either deadline silently.
+    # --noproxy keeps the loopback instance requests off
+    # any proxy the environment names: the bootstrap
+    # admin credentials go to the loopback host the URL
+    # judgement pinned, never to a proxy's loopback.
     local cap="${1:-}" max_time connect_time
     if [ "$#" -lt 2 ]; then
         echo "curl_bounded: no request" >&2
@@ -427,5 +431,6 @@ curl_bounded() {
     if [ "$max_time" -lt "$connect_time" ]; then
         connect_time="$max_time"
     fi
-    curl --connect-timeout "$connect_time" --max-time "$max_time" "$@"
+    curl --noproxy '*' --connect-timeout "$connect_time" \
+        --max-time "$max_time" "$@"
 }

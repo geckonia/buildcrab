@@ -18,6 +18,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import shutil
 import sys
@@ -1025,8 +1026,56 @@ run_case(
     True,
 )
 
-def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
-                          statistics=None):
+def _cpio_entry(name, content, mode=0o100644, ino=1,
+                magic=b"070701", check=None):
+    name_bytes = name.encode() + b"\0"
+    if check is None:
+        check = sum(content) & 0xFFFFFFFF \
+            if magic == b"070702" else 0
+    fields = [ino, mode, 0, 0, 1, 1766000000, len(content),
+              0, 0, 0, 0, len(name_bytes), check]
+    blob = magic + b"".join(
+        b"%08x" % field for field in fields) + name_bytes
+    blob += b"\0" * (-len(blob) % 4)
+    return blob + content + b"\0" * (-len(content) % 4)
+
+
+def _srpm_bytes(spec, tags=None, payload=None):
+    """Fabricated source rpm carrying `spec` as its spec.
+
+    The comparator reads the stamped spec out of the
+    source rpm payload, so the fixture package must be
+    a real rpm container: lead, signature header,
+    main header naming the cpio/gzip payload, and the
+    gzip cpio carrying the spec.
+    """
+    def header(tags):
+        store = b""
+        index = b""
+        for tag, kind, value, count in tags:
+            index += b"".join(
+                part.to_bytes(4, "big")
+                for part in (tag, kind, len(store), count))
+            store += value
+        return b"\x8e\xad\xe8\x01" + b"\0" * 4 \
+            + len(tags).to_bytes(4, "big") \
+            + len(store).to_bytes(4, "big") + index + store
+
+    if payload is None:
+        payload = _cpio_entry("buildcrab-hello.spec", spec) \
+            + _cpio_entry("TRAILER!!!", b"", mode=0, ino=0)
+    signature = header([])
+    signature += b"\0" * (-len(signature) % 8)
+    main = header(tags if tags is not None else
+                  [(1124, 6, b"cpio\0", 1),
+                   (1125, 6, b"gzip\0", 1)])
+    return b"\xed\xab\xee\xdb" + b"\0" * 92 + signature + main \
+        + gzip.compress(payload, mtime=0)
+
+
+def incarnation_overrides(inc, bcnt=1,
+                          spec_summary="Tiny hello package",
+                          spec_release=None, statistics=None):
     """One arm at scheduler incarnation inc.bcnt."""
     src = f"buildcrab-hello-1.0-{inc}.{bcnt}.src.rpm"
     meta = (
@@ -1041,6 +1090,22 @@ def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
         )
         .replace("GROUP Development/Tools", "GROUP Development/Debug")
     )
+    # The stamped spec the source rpm carries: the
+    # preamble Release token is the incarnation, every
+    # other byte is the recipe.
+    spec = (
+        "Name: buildcrab-hello\n"
+        "Version: 1.0\n"
+        f"Release: {spec_release or f'{inc}.{bcnt}'}\n"
+        f"Summary: {spec_summary}\n"
+        "License: MIT\n"
+        "\n"
+        "%description\n"
+        "Tiny hello package for the harness corpus.\n"
+        "\n"
+        "%files\n"
+        "/usr/share/doc/buildcrab-hello/README\n"
+    ).encode()
     overrides = {
         "binaries": [
             "_buildenv",
@@ -1075,12 +1140,10 @@ def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
                 "/usr/share/doc/buildcrab-hello/README",
                 "buildcrab-hello.spec",
             )
-            .replace(
-                " 24 ",
-                f" {24 + len(str(inc)) + len(str(bcnt)) - 2} ",
-            )
-            .replace("a" * 64, spec_digest)
+            .replace(" 24 ", f" {len(spec)} ")
+            .replace("a" * 64, hashlib.sha256(spec).hexdigest())
         },
+        "other": {src: _srpm_bytes(spec)},
     }
     if statistics is not None:
         overrides["statistics"] = statistics
@@ -1099,7 +1162,6 @@ run_case(
     "incarnation-clean",
     incarnation_overrides(
         1, bcnt=2,
-        spec_digest="b" * 64,
         statistics=STATISTICS_REAL.replace(
             "    <size unit=\"k\">182834</size>\n"
             "    <binaries>139</binaries>\n",
@@ -1109,6 +1171,82 @@ run_case(
     True,
     stock_overrides=incarnation_overrides(1, statistics=STATISTICS_REAL),
 )
+# The stamped spec content compares through its
+# stamp-normalized digest: a same-size spec with
+# different content diffs even though the incarnation
+# waiver covers the Release token, a spec not carrying
+# the verified stamp diffs, and a payload row whose
+# digest does not name the source rpm content diffs.
+run_case(
+    "incarnation-spec-content-diff",
+    incarnation_overrides(
+        1, bcnt=2, spec_summary="Tiny hello packagf"),
+    False,
+    "rpm payload differs",
+    stock_overrides=incarnation_overrides(1),
+)
+run_case(
+    "incarnation-spec-unstamped",
+    incarnation_overrides(1, bcnt=2, spec_release="1"),
+    False,
+    "does not carry the verified stamp",
+    stock_overrides=incarnation_overrides(1),
+)
+_lying_spec = incarnation_overrides(1, bcnt=2)
+_lying_src = "buildcrab-hello-1.0-1.2.src.rpm"
+_lying_row = _lying_spec["payload_by_name"][_lying_src].split()
+_lying_row[3] = "b" * 64
+_lying_spec["payload_by_name"][_lying_src] = \
+    " ".join(_lying_row) + "\n"
+run_case(
+    "incarnation-spec-row-lying",
+    _lying_spec,
+    False,
+    "does not match the source rpm content",
+    stock_overrides=incarnation_overrides(1),
+)
+# SRPM container canonicality: a present-but-malformed
+# payloadformat tag, a non-hex cpio header spelling,
+# and a 070702 check that does not match its entry
+# data refuse; a correct 070702 check extracts.
+_srpm_tmp = Path(tempfile.mkdtemp())
+try:
+    _spec_bytes = b"Name: buildcrab-hello\nRelease: 1.1\n"
+    def _spec_problem(blob):
+        _path = _srpm_tmp / "x.src.rpm"
+        _path.write_bytes(blob)
+        return compare_mod._srpm_spec_content(
+            _path, "buildcrab-hello.spec")
+    _content, _problem = _spec_problem(_srpm_bytes(
+        _spec_bytes,
+        tags=[(1124, 4, b"\0\0\0\1", 1),
+              (1125, 6, b"gzip\0", 1)]))
+    assert _content is None and "malformed" in _problem, _problem
+    _bad_field = _cpio_entry(
+        "buildcrab-hello.spec", _spec_bytes).replace(
+            b"00000001", b"0000_001", 1) \
+        + _cpio_entry("TRAILER!!!", b"", mode=0, ino=0)
+    _content, _problem = _spec_problem(
+        _srpm_bytes(_spec_bytes, payload=_bad_field))
+    assert _content is None and "malformed" in _problem, _problem
+    _bad_check = _cpio_entry(
+        "buildcrab-hello.spec", _spec_bytes,
+        magic=b"070702", check=12345) \
+        + _cpio_entry("TRAILER!!!", b"", mode=0, ino=0,
+                      magic=b"070702")
+    _content, _problem = _spec_problem(
+        _srpm_bytes(_spec_bytes, payload=_bad_check))
+    assert _content is None and "check" in _problem, _problem
+    _good_check = _cpio_entry(
+        "buildcrab-hello.spec", _spec_bytes,
+        magic=b"070702") \
+        + _cpio_entry("TRAILER!!!", b"", mode=0, ino=0,
+                      magic=b"070702")
+    _content, _problem = _spec_problem(
+        _srpm_bytes(_spec_bytes, payload=_good_check))
+    assert _content == _spec_bytes and _problem is None, _problem
+finally:
+    shutil.rmtree(_srpm_tmp, ignore_errors=True)
 # A meta difference under a differing incarnation name is
 # still a difference, never hidden by the name mismatch.
 _hidden = incarnation_overrides(2)
@@ -4994,8 +5132,13 @@ FORMAT_CASES = {
         "# Generated by abuild 3.13.0-r3\n"
         "# using fakeroot version 1.34\n"
         "pkgname = buildcrab-hello\npkgver = 1.0-r0\n"
-        "arch = noarch\nbuilddate = {size}\n"
-        "packager = Builder {size}\ndatahash = {size:064d}\n",
+        "pkgdesc = Corpus package\n"
+        "url = https://example.invalid/buildcrab-harness\n"
+        "builddate = {size}\n"
+        "packager = Builder {size}\nsize = 4096\n"
+        "arch = noarch\norigin = buildcrab-hello\n"
+        "maintainer = Harness <harness@example.invalid>\n"
+        "license = MIT\ndatahash = {size:064d}\n",
         "APKBUILD",
         ">>> buildcrab-hello*: Create buildcrab-hello-1.0-r0.apk",
     ),
@@ -5127,6 +5270,32 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None,
     return snap
 
 
+def _apk_tar_segment(members, end_blocks=True):
+    """One gzip tar segment as abuild writes it."""
+    import gzip as _gzip
+    import io as _io
+    import tarfile as _tarfile
+
+    buf = _io.BytesIO()
+    with _tarfile.open(fileobj=buf, mode="w") as tar:
+        for member in members:
+            name, data = member[0], member[1]
+            info = _tarfile.TarInfo(name)
+            if len(member) > 2:
+                info.type = member[2]
+            if info.isfile():
+                info.size = len(data)
+                tar.addfile(info, _io.BytesIO(data))
+            else:
+                tar.addfile(info)
+    raw = buf.getvalue()
+    if not end_blocks:
+        raw = raw[:sum(
+            512 + -(-len(member[1]) // 512) * 512
+            for member in members)]
+    return _gzip.compress(raw, mtime=0)
+
+
 def apk_index_bytes(members):
     """Real abuild APKINDEX.tar.gz bytes for `members`.
 
@@ -5138,53 +5307,214 @@ def apk_index_bytes(members):
     signature is one plain segment, so refusal cases keep
     the shape they name.
     """
-    import gzip as _gzip
-    import io as _io
-    import tarfile as _tarfile
-
-    def _segment(segment_members, end_blocks=True):
-        _buf = _io.BytesIO()
-        with _tarfile.open(fileobj=_buf, mode="w") as _tar:
-            for _member in segment_members:
-                _name, _data = _member[0], _member[1]
-                _info = _tarfile.TarInfo(_name)
-                if len(_member) > 2:
-                    _info.type = _member[2]
-                if _info.isfile():
-                    _info.size = len(_data)
-                    _tar.addfile(_info, _io.BytesIO(_data))
-                else:
-                    _tar.addfile(_info)
-        _raw = _buf.getvalue()
-        if not end_blocks:
-            _raw = _raw[:sum(
-                512 + -(-len(_member[1]) // 512) * 512
-                for _member in segment_members)]
-        return _gzip.compress(_raw)
-
     if members and members[0][0].startswith(".SIGN.RSA."):
-        return _segment(members[:1], end_blocks=False) \
-            + _segment(members[1:])
-    return _segment(members)
+        return _apk_tar_segment(members[:1], end_blocks=False) \
+            + _apk_tar_segment(members[1:])
+    return _apk_tar_segment(members)
 
 
-def add_apk_waived(engine):
-    """Engine-arm waived artifacts: index and public key."""
-    (engine / "files" / "APKINDEX.tar.gz").write_bytes(
-        apk_index_bytes([
-            (".SIGN.RSA.buildcrab-1a2b3c4d.rsa.pub",
-             b"waived-signature\n"),
-            ("DESCRIPTION", b"buildcrab v20261229-1-g0123456\n"),
-            ("APKINDEX", b"C:Q1waived\n"),
-        ]))
-    (engine / "files" / "buildcrab-1a2b3c4d.rsa.pub").write_bytes(
-        b"-----BEGIN PUBLIC KEY-----\nd2FpdmVk\n"
-        b"-----END PUBLIC KEY-----\n")
+# Throwaway RSA keypair for the fabricated apk signing
+# evidence: the comparator verifies the index and
+# package signatures against the carried public key, so
+# the fixture signs with the matching private exponent.
+# Test-only key material, generated for this fixture.
+APK_TEST_KEY_NAME = "buildcrab-1a2b3c4d.rsa.pub"
+APK_TEST_PUBLIC_KEY = (
+    b"-----BEGIN PUBLIC KEY-----\n"
+    b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAon0zWGcF/cR0ziqUQWEe\n"
+    b"CA2N7pKRJe6Im9TkD81tQ0JwEQBHT/t5LxfbP0Du9wpnG9jiVl8lwDOlG+I7PcrN\n"
+    b"l0fXJh7k5+sDcI7e6ROS4F3jahD1MKg9agLxbFzHkl3H6hZ54atX47LkLJWcXmxM\n"
+    b"4QT0N5cE90bDx9uDOzzp6LOc3w+Rao6niFytNtsi0scOGyWV7nofBhVhlSGVVH8I\n"
+    b"lOda9cIjcWyXfbmmdWBU9+gKm+lrDKJkJLrjvDRsLS0d4dTz2y8NYG/mOxlo7ceH\n"
+    b"0PSOdLwHiEILjSyypzT66W6f0mNT8hXo5tb143uHCO4zibtcWmA7zTqphyPgPxkY\n"
+    b"MQIDAQAB\n"
+    b"-----END PUBLIC KEY-----\n"
+)
+_APK_TEST_MODULUS = int(
+    "a27d33586705fdc474ce2a9441611e080d8dee929125ee889bd4e40fcd6d4342"
+    "701100474ffb792f17db3f40eef70a671bd8e2565f25c033a51be23b3dcacd97"
+    "47d7261ee4e7eb03708edee91392e05de36a10f530a83d6a02f16c5cc7925dc7"
+    "ea1679e1ab57e3b2e42c959c5e6c4ce104f4379704f746c3c7db833b3ce9e8b3"
+    "9cdf0f916a8ea7885cad36db22d2c70e1b2595ee7a1f061561952195547f0894"
+    "e75af5c223716c977db9a6756054f7e80a9be96b0ca26424bae3bc346c2d2d1d"
+    "e1d4f3db2f0d606fe63b1968edc787d0f48e74bc0788420b8d2cb2a734fae96e"
+    "9fd26353f215e8e6d6f5e37b8708ee3389bb5c5a603bcd3aa98723e03f191831",
+    16,
+)
+_APK_TEST_PRIVATE = int(
+    "1063a2c107ec52c7be0056a68b3ac99ef4082f238724fa05bb1fc72a3e974fdf"
+    "23a56ec654e65ac9a539ca553932e899b4ac34ba6f39d66915fe4325a443a2af"
+    "df984ab6e54d7f26e2cef408577a3914f61b3388630db9b65c3a3486272d5c35"
+    "e94b2436dee3be8a9ef929672568227d8fd4a47da03050d780c7f5a256428abf"
+    "20cd96604fe4168b7f3aff84d9f16a124e670c562d84aca8a21f195098b3d246"
+    "9bd26ed27924d281cc9972bb951a18e6ecb9c74679782009b1fdffe528684c04"
+    "1ab8086626848c592c7a01de3c5f9fd24d3c9d286bc5b8c03d816fde452bb5f8"
+    "acb91ca25ec01a276cd6eafa9780d980d01f04f195e7116998557ced449801",
+    16,
+)
+# A second valid public key that did not sign the
+# fixture index: carrying it must diff, not waive.
+APK_OTHER_PUBLIC_KEY = (
+    b"-----BEGIN PUBLIC KEY-----\n"
+    b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsUT/SHgnyrjWTJu7WfmN\n"
+    b"o8J6T37WPvMriERBwJggyjYaTacUIrbiVYO997cjbicq8t2E/dQ9YckMMsw0v3ZK\n"
+    b"2GFLjmQ++dfPWiMUfxi19S2ki+QR6dSXtcWp/nvC0DzdmnkLnVJmfJM5ppw9zH2k\n"
+    b"zvcid/rpnJeMDRxraBS4EGuuaEwGw/pISxuNet7/berfvbRrVa/S9dTxd3H3gVGz\n"
+    b"iMoSQQP3SCSLv3Esyq6c7nPR0yB97C/WOPrfoGs8a4tUWOur0ckdSADd8sarWG+S\n"
+    b"H0MCZUh/ob0oN4p8uD2siVrnyJDouHXv/zhl0COeaL9ahfDsTEQjFQ6kS+ww9/tr\n"
+    b"9QIDAQAB\n"
+    b"-----END PUBLIC KEY-----\n"
+)
+
+
+def _apk_sign(data):
+    """abuild-sign's RSA/SHA-1 signature over `data`."""
+    digest_info = bytes.fromhex(
+        "3021300906052b0e03021a05000410") \
+        + hashlib.sha1(data).digest()
+    size = (_APK_TEST_MODULUS.bit_length() + 7) // 8
+    encoded = b"\x00\x01" \
+        + b"\xff" * (size - len(digest_info) - 3) \
+        + b"\x00" + digest_info
+    return pow(
+        int.from_bytes(encoded, "big"),
+        _APK_TEST_PRIVATE,
+        _APK_TEST_MODULUS,
+    ).to_bytes(size, "big")
+
+
+def _apk_data_segment():
+    return _apk_tar_segment([
+        ("usr/share/buildcrab-hello/hello.txt",
+         b"buildcrab harness smoke\n"),
+    ])
+
+
+def _apk_package_bytes(pkginfo, sign_data=None):
+    """Signed three-segment .apk bytes for a .PKGINFO."""
+    control = _apk_tar_segment(
+        [(".PKGINFO", pkginfo)], end_blocks=False)
+    data = _apk_data_segment()
+    signature = _apk_tar_segment(
+        [(f".SIGN.RSA.{APK_TEST_KEY_NAME}",
+          _apk_sign(control if sign_data is None else sign_data))],
+        end_blocks=False,
+    )
+    return signature + control + data, control
+
+
+def add_apk_waived(engine, mutate_entries=None,
+                   public_key=APK_TEST_PUBLIC_KEY,
+                   package_sign_data=None,
+                   mutate_pkginfo=None):
+    """Engine-arm waived artifacts: index and public key.
+
+    The engine .apk files are rewritten as real signed
+    packages carrying their meta .PKGINFO, and the index
+    records name exactly those packages, signed with
+    the fixture key: the comparator verifies signature,
+    package set, and record fields, so the fixture must
+    carry evidence that verifies. mutate_entries may
+    rewrite the record list before signing, for the
+    wrong-set and wrong-field refusal cases;
+    mutate_pkginfo may rewrite the .PKGINFO text the
+    package and its meta evidence carry, for the
+    datahash and builddate refusal cases.
+    """
+    import base64 as _base64
+
     rows = dict(
         line.split("\t", 1)
         for line in (engine / "binaries.tsv").read_text().splitlines()
     )
-    for name in ["APKINDEX.tar.gz", "buildcrab-1a2b3c4d.rsa.pub"]:
+    entries = []
+    for name in sorted(rows):
+        if not name.endswith(".apk"):
+            continue
+        meta = (engine / "apk" / f"{name}.meta").read_text()
+        segment, extra, framing = compare_mod.framed_meta(
+            "apk", meta)
+        assert not framing, framing
+        # The carried datahash is the real data-segment
+        # hash, computed here: gzip bytes differ across
+        # zlib builds, so no constant can carry it.
+        segment = re.sub(
+            r"datahash = [0-9a-f]+",
+            "datahash = " + hashlib.sha256(
+                _apk_data_segment()).hexdigest(),
+            segment)
+        if mutate_pkginfo is not None:
+            segment = mutate_pkginfo(segment)
+        segment_bytes = segment.encode()
+        header = (
+            f"pkginfo = {len(segment_bytes)} 0644 0 0 "
+            f"{hashlib.sha256(segment_bytes).hexdigest()}"
+        )
+        (engine / "apk" / f"{name}.meta").write_text(
+            header + "\n" + segment
+            + "".join(line + "\n" for line in extra))
+        single, multi = {}, {}
+        for line in segment.splitlines():
+            match = re.fullmatch(r"([a-z][a-z0-9_]*) = (.*)", line)
+            if match is None:
+                continue
+            key, value = match.group(1), match.group(2).strip()
+            if key in ("depend", "provides", "install_if",
+                       "replaces"):
+                multi.setdefault(key, []).append(value)
+            else:
+                single[key] = value
+        content, control = _apk_package_bytes(
+            segment.encode(), package_sign_data)
+        (engine / "files" / name).write_bytes(content)
+        rows[name] = f"{len(content)}\t1766000000"
+        entry = {
+            "C": "Q1" + _base64.b64encode(
+                hashlib.sha1(control).digest()).decode("ascii"),
+            "P": single["pkgname"],
+            "V": single["pkgver"],
+            "A": single["arch"],
+            "S": str(len(content)),
+            "I": single["size"],
+            "T": single.get("pkgdesc"),
+            "U": single.get("url"),
+            "L": single.get("license"),
+            "o": single.get("origin") or single["pkgname"],
+            "m": single.get("maintainer"),
+            "t": single.get("builddate")
+            if single.get("builddate") not in (None, "0") else None,
+            "c": single.get("commit"),
+            "k": single.get("provider_priority")
+            if single.get("provider_priority") not in (None, "0")
+            else None,
+            "D": " ".join(multi.get("depend", [])) or None,
+            "p": " ".join(multi.get("provides", [])) or None,
+            "i": " ".join(multi.get("install_if", [])) or None,
+            "r": " ".join(multi.get("replaces", [])) or None,
+        }
+        entries.append({
+            field: value for field, value in entry.items()
+            if value is not None
+        })
+    if mutate_entries is not None:
+        entries = mutate_entries(entries)
+    index_text = "".join(
+        "".join(f"{field}:{value}\n"
+                for field, value in entry.items()) + "\n"
+        for entry in entries
+    )
+    unsigned = _apk_tar_segment([
+        ("DESCRIPTION", b"buildcrab v1-g0123456\n"),
+        ("APKINDEX", index_text.encode()),
+    ])
+    signed = _apk_tar_segment(
+        [(f".SIGN.RSA.{APK_TEST_KEY_NAME}", _apk_sign(unsigned))],
+        end_blocks=False,
+    )
+    (engine / "files" / "APKINDEX.tar.gz").write_bytes(
+        signed + unsigned)
+    (engine / "files" / APK_TEST_KEY_NAME).write_bytes(public_key)
+    for name in ["APKINDEX.tar.gz", APK_TEST_KEY_NAME]:
         size = (engine / "files" / name).stat().st_size
         rows[name] = f"{size}\t1766000000"
     names = sorted(rows)
@@ -8316,6 +8646,82 @@ try:
     assert not any(
         "waived artifact" in d and "size" in d for d in diffs
     ), diffs
+    # The waived index content is judged, not just its
+    # shape: a record naming another package, an extra
+    # record, a wrong control checksum, a carried key
+    # that did not sign the index, and a package signed
+    # over other bytes all diff instead of waiving clean.
+    for _label, _kwargs, _want in [
+        ("wrong-set",
+         {"mutate_entries": lambda entries: [
+             {**entries[0], "P": "buildcrab-other"}]},
+         "APKINDEX package set differs"),
+        ("extra-entry",
+         {"mutate_entries": lambda entries: entries + [
+             {**entries[0], "P": "buildcrab-other"}]},
+         "APKINDEX package set differs"),
+        ("wrong-checksum",
+         {"mutate_entries": lambda entries: [
+             {**entries[0], "C": "Q1" + "A" * 27 + "="}]},
+         "field C is"),
+        ("wrong-field",
+         {"mutate_entries": lambda entries: [
+             {**entries[0], "T": "Other package"}]},
+         "field T is"),
+        ("wrong-key",
+         {"public_key": APK_OTHER_PUBLIC_KEY},
+         "signature does not verify"),
+        ("package-signature",
+         {"package_sign_data": b"other bytes"},
+         "signature does not verify"),
+        ("wrong-datahash",
+         {"mutate_pkginfo": lambda text: re.sub(
+             r"datahash = [0-9a-f]+", "datahash = " + "0" * 64,
+             text)},
+         "datahash does not match"),
+        ("malformed-datahash",
+         {"mutate_pkginfo": lambda text: re.sub(
+             r"datahash = [0-9a-f]+", "datahash = garbage",
+             text)},
+         "datahash does not match"),
+        ("non-numeric-builddate",
+         {"mutate_pkginfo": lambda text: re.sub(
+             r"builddate = [0-9]+", "builddate = garbage",
+             text)},
+         "builddate"),
+    ]:
+        stock = write_format_snapshot(
+            tmp / f"apk-{_label}-stock", "apk")
+        engine = write_format_snapshot(
+            tmp / f"apk-{_label}-engine", "apk")
+        add_apk_waived(engine, **_kwargs)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="apk")
+        assert any(_want in d for d in diffs), (_label, diffs)
+    # Zero-valued builddate/provider_priority omit t/k
+    # from the index record: that stock shape compares
+    # clean, not as a missing-field diff.
+    for _label, _mutate in [
+        ("builddate-zero", lambda text: re.sub(
+            r"builddate = [0-9]+", "builddate = 0", text)),
+        ("provider-priority-zero", lambda text: text.replace(
+            "license = MIT\n",
+            "license = MIT\nprovider_priority = 0\n")),
+        ("provider-priority", lambda text: text.replace(
+            "license = MIT\n",
+            "license = MIT\nprovider_priority = 3\n")),
+    ]:
+        _stock_segment = compare_mod.framed_meta(
+            "apk", format_meta("apk", 9))[0]
+        stock = write_format_snapshot(
+            tmp / f"apk-{_label}-stock", "apk",
+            meta=frame_apk(_mutate(_stock_segment)))
+        engine = write_format_snapshot(
+            tmp / f"apk-{_label}-engine", "apk")
+        add_apk_waived(engine, mutate_pkginfo=_mutate)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="apk")
+        assert not diffs, (_label, diffs)
     # Install-script evidence: a changed script digest
     # between arms diffs (the corpus extra hook's shape).
     script_stock = frame_apk(
@@ -8370,7 +8776,7 @@ try:
     # repository shape (abuild's "$repo $(git describe)"),
     # never by exact text.
     _sig = (".SIGN.RSA.-1a2b.rsa.pub", b"sig")
-    _desc = ("DESCRIPTION", b"buildcrab v20261229-1-g0123456\n")
+    _desc = ("DESCRIPTION", b"buildcrab v1-g0123456\n")
     _idx = ("APKINDEX", b"idx")
     assert compare_mod.apk_index_shape(
         apk_index_bytes([_sig, _desc, _idx]))
@@ -8401,6 +8807,34 @@ try:
     ]:
         assert not compare_mod.apk_index_shape(
             apk_index_bytes(_members)), _members
+    # A crafted RSA exponent past the modelled bound is
+    # not a usable key: verification cost stays trivial.
+    def _der(tag, content):
+        if len(content) < 128:
+            return bytes([tag, len(content)]) + content
+        raw = len(content).to_bytes(2, "big")
+        return bytes([tag, 0x82]) + raw + content
+    def _spki_pem(exponent):
+        def _int(value):
+            raw = value.to_bytes(
+                (value.bit_length() + 8) // 8, "big")
+            return _der(0x02, raw)
+        algorithm = _der(0x30, _der(
+            0x06, bytes.fromhex("2a864886f70d010101"))
+            + b"\x05\x00")
+        key = _der(0x30, _int(_APK_TEST_MODULUS)
+                   + _int(exponent))
+        der = _der(0x30, algorithm + _der(0x03, b"\0" + key))
+        import base64 as _b64
+        encoded = _b64.b64encode(der).decode("ascii")
+        body = "".join(
+            encoded[at:at + 64] + "\n"
+            for at in range(0, len(encoded), 64)).encode("ascii")
+        return b"-----BEGIN PUBLIC KEY-----\n" + body \
+            + b"-----END PUBLIC KEY-----\n"
+    assert compare_mod.rsa_public_key(_spki_pem(65537)) is not None
+    assert compare_mod.rsa_public_key(
+        _spki_pem(2**65 + 1)) is None
     def sparse_record(keyword, value):
         record = f"{keyword}={value}\n".encode()
         length = len(record) + 2

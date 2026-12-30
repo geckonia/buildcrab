@@ -21,11 +21,6 @@ fail_test() {
     exit 1
 }
 
-# Permission bits, GNU or BSD stat.
-mode_of() {
-    stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
-}
-
 # The binary rpm stub compresses with zstd unconditionally.
 command -v zstd >/dev/null 2>&1 \
     || fail_test "zstd is required but not installed"
@@ -568,10 +563,10 @@ bash "$HARNESS_DIR/mknod-bind-shim.sh" -m 640 "$tmp/dev/loop99" b 7 99 2>"$tmp/m
 grep -q "plain file" "$tmp/mknod.log"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" --mode 640 "$tmp/dev/loop98" b 7 98 2>/dev/null
 [ -f "$tmp/dev/loop98" ] || fail_test "mknod --mode separate-arg form lost the target"
-[ "$(mode_of "$tmp/dev/loop98")" = "640" ] \
+[ "$(stat -c %a "$tmp/dev/loop98")" = "640" ] \
     || fail_test "mknod --mode 640 did not apply the mode"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" --mode=600 "$tmp/dev/loop97" b 7 97 2>/dev/null
-[ "$(mode_of "$tmp/dev/loop97")" = "600" ] \
+[ "$(stat -c %a "$tmp/dev/loop97")" = "600" ] \
     || fail_test "mknod --mode=600 did not apply the mode"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" -m640 -- "$tmp/dev/loop96" b 7 96 2>/dev/null
 [ -f "$tmp/dev/loop96" ] || fail_test "mknod target after -- lost"
@@ -1141,6 +1136,25 @@ unset BUDGET_WAIT_DEADLINE
 if budget_bound_seconds 0 2>/dev/null; then
     fail_test "budget_bound_seconds accepted cap 0"
 fi
+# curl_bounded never honours a proxy from the
+# environment: the loopback admin requests go direct.
+mkdir -p "$tmp/noproxy-bin"
+cat >"$tmp/noproxy-bin/curl" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$@" >"$CURL_ARGV_FILE"
+STUB
+chmod +x "$tmp/noproxy-bin/curl"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3600 ))
+saved_path="$PATH"
+PATH="$tmp/noproxy-bin:$PATH"
+CURL_ARGV_FILE="$tmp/curl-argv" \
+    curl_bounded 5 -fsS http://127.0.0.1:9/ \
+    || fail_test "curl_bounded stub run failed"
+PATH="$saved_path"
+grep -qx -- '--noproxy' "$tmp/curl-argv" \
+    || fail_test "curl_bounded does not pass --noproxy"
+grep -qxF '*' "$tmp/curl-argv" \
+    || fail_test "curl_bounded --noproxy does not cover all hosts"
 export HARNESS_DEADLINE_EPOCH=1999999995
 if budget_bound_seconds 5 2>/dev/null; then
     fail_test "budget_bound_seconds granted an exhausted budget"
@@ -1178,6 +1192,64 @@ arch_identity_case() {
         fail_test "arch identity refusal for $1 also claims '$3': $(cat "$tmp/arch-identity.out")"
     fi
 }
+# The fixture base URL names the loopback instance the
+# bootstrap admin drives: a remote host, a userinfo
+# trick naming one, and an integer spelling of a
+# loopback address all refuse before any request, and
+# the refused value (which may carry credentials) is
+# never echoed. A loopback URL passes the gate and
+# reaches the next identity refusal.
+loopback_url_case() {
+    if env "GEECTL_LIVE_URL=$1" BACKEND_CONTAINER=none \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/loopback-url.out" 2>&1; then
+        fail_test "provision-fixture accepted base URL case $1"
+    fi
+    grep -qF "provision-fixture: base URL is not a loopback http(s) URL; refusing" \
+        "$tmp/loopback-url.out" \
+        || fail_test "loopback refusal for $1 unnamed: $(cat "$tmp/loopback-url.out")"
+    if grep -qF "$2" "$tmp/loopback-url.out"; then
+        fail_test "loopback refusal echoed the refused value $2"
+    fi
+}
+loopback_url_case "http://obs.example.invalid:3000" "obs.example.invalid"
+loopback_url_case "http://127.0.0.1:3000@obs.example.invalid" \
+    "obs.example.invalid"
+loopback_url_case "http://Admin:opensuse@127.0.0.1:3000" "opensuse"
+loopback_url_case "http://2130706433:3000" "2130706433"
+loopback_url_case "ftp://127.0.0.1:3000" "ftp"
+if env GEECTL_LIVE_URL=https://localhost:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch FIXTURE_ARCH=aarch64 \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/loopback-url.out" 2>&1; then
+    fail_test "provision-fixture accepted the arch identity case"
+fi
+grep -qF "is not the claimed arch entry arch x86_64" \
+    "$tmp/loopback-url.out" \
+    || fail_test "loopback URL did not reach the identity refusal: $(cat "$tmp/loopback-url.out")"
+# FRONTEND_PORT rides into the same base URL in the
+# driver and stand-up: a port value carrying userinfo
+# syntax refuses there too, before any request or
+# stack mutation.
+if env FRONTEND_PORT="3000@obs.example.invalid" \
+    FIXTURE_BACKEND=rpm FIXTURE_TIER=smoke \
+    bash "$HARNESS_DIR/run-harness.sh" smoke rpm dual \
+    > "$tmp/loopback-url.out" 2>&1; then
+    fail_test "run-harness accepted a userinfo FRONTEND_PORT"
+fi
+grep -qF "run-harness: base URL is not a loopback http(s) URL; refusing" \
+    "$tmp/loopback-url.out" \
+    || fail_test "run-harness FRONTEND_PORT refusal unnamed: $(cat "$tmp/loopback-url.out")"
+if env FRONTEND_PORT="3000@obs.example.invalid" \
+    FIXTURE_BACKEND=rpm FIXTURE_TIER=smoke \
+    GEECTL_DIR="$tmp" \
+    bash "$HARNESS_DIR/stand-up.sh" \
+    > "$tmp/loopback-url.out" 2>&1; then
+    fail_test "stand-up accepted a userinfo FRONTEND_PORT"
+fi
+grep -qF "stand-up: base URL is not a loopback http(s) URL; refusing" \
+    "$tmp/loopback-url.out" \
+    || fail_test "stand-up FRONTEND_PORT refusal unnamed: $(cat "$tmp/loopback-url.out")"
 arch_identity_case "FIXTURE_ARCH=aarch64" \
     "FIXTURE_ARCH aarch64 is not the claimed arch entry arch x86_64"
 arch_identity_case \

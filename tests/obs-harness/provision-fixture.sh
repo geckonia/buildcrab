@@ -43,10 +43,16 @@ set -euo pipefail
 
 : "${GEECTL_LIVE_URL:?GEECTL_LIVE_URL must be set}"
 : "${BACKEND_CONTAINER:?BACKEND_CONTAINER must be set}"
-BASE_URL="$GEECTL_LIVE_URL"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$SCRIPT_DIR/corpus.sh"
+# The fixture drives the instance with the development
+# bootstrap admin (project delete, meta/config writes),
+# so the instance URL must name the loopback instance:
+# a non-loopback GEECTL_LIVE_URL refuses before any
+# request, never provisions a remote instance.
+BASE_URL="$(require_loopback_base_url provision-fixture \
+    "$GEECTL_LIVE_URL")" || exit 1
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \
     "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, apk, kiwi, preinstallimage, docker, or productcompose: got '$FIXTURE_BACKEND'" \

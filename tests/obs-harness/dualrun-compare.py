@@ -68,8 +68,10 @@ markers, and the modelled
 meta fields carrying the incarnation (rpm RELEASE,
 SOURCERPM, and own-package dependency EVRs; arch pkgver;
 deb Version) compare by normalized identity with the
-incarnation dropped, and the SRPM spec payload digest
-is dropped because the stamped spec carries that release.
+incarnation dropped, and the SRPM spec payload row
+carries the digest of the spec text with that stamp
+normalized in its preamble Release token, read from
+the source rpm itself.
 Deb source bookkeeping (.dsc, plain/orig/debian tarballs,
 .diff.gz, .buildinfo/.changes) is modelled stamped the
 same way: only the verified stamp drops from its name,
@@ -1038,8 +1040,8 @@ def apk_waived_artifact(name):
     key; the engine returns OTHER/**/*.apk plus
     APKINDEX.tar.gz and the public key. The index and key
     are named waived differences, never silently dropped:
-    exactly one of each, engine arm only, shape-checked
-    in compare().
+    exactly one of each, engine arm only, verified
+    against the engine packages in compare().
     """
     # Keygen names the ephemeral key "-<hex>.rsa.pub" when
     # no packager is configured, the stock shape.
@@ -1075,64 +1077,524 @@ def _apk_description_shape(content):
     ))
 
 
-def apk_index_shape(content):
-    """Exactly the signed modelled index members, in order.
+def _gzip_members(content):
+    """[(raw member, decompressed)] for exact gzip members.
 
-    abuild's APKINDEX.tar.gz is the signature segment
-    concatenated ahead of the index segment: one
-    non-empty `.SIGN.RSA.<key>.rsa.pub` signature member,
-    then `DESCRIPTION`, then `APKINDEX`, each a non-empty
-    regular file, judged through tar_model. The
-    two-member shape, an empty, duplicated, or extra
-    member, a wrong order, a missing or empty signature,
-    a DESCRIPTION outside its printable repository
-    shape, or a non-regular member is not the waived
-    engine index. Decompression is capped at the
-    evidence cap: a gzip bomb is malformed evidence,
-    never an OOM.
+    The apk signature covers a whole gzip segment as
+    stored, so segment boundaries are evidence: every
+    byte must belong to a member whose header, deflate
+    stream, CRC, and size verify, with no trailing or
+    truncated data. Total expansion is capped at the
+    evidence cap. None is malformed evidence.
+    """
+    members = []
+    offset = 0
+    total = 0
+    while offset < len(content):
+        start = offset
+        if len(content) - offset < 18 \
+                or content[offset:offset + 3] != b"\x1f\x8b\x08":
+            return None
+        flags = content[offset + 3]
+        if flags & 0xE0:
+            return None
+        offset += 10
+        if flags & 0x04:  # FEXTRA
+            if offset + 2 > len(content):
+                return None
+            offset += 2 + int.from_bytes(
+                content[offset:offset + 2], "little")
+            if offset > len(content):
+                return None
+        for flag in (0x08, 0x10):  # FNAME, FCOMMENT
+            if flags & flag:
+                end = content.find(b"\0", offset)
+                if end < 0:
+                    return None
+                offset = end + 1
+        if flags & 0x02:  # FHCRC
+            if offset + 2 > len(content) or int.from_bytes(
+                    content[offset:offset + 2], "little") != \
+                    zlib.crc32(content[start:offset]) & 0xFFFF:
+                return None
+            offset += 2
+        decompressor = zlib.decompressobj(-15)
+        try:
+            raw = decompressor.decompress(
+                content[offset:],
+                MAX_EVIDENCE_BYTES + 1 - total,
+            )
+        except zlib.error:
+            return None
+        total += len(raw)
+        if total > MAX_EVIDENCE_BYTES \
+                or not decompressor.eof \
+                or decompressor.unconsumed_tail \
+                or len(decompressor.unused_data) < 8:
+            return None
+        trailer = decompressor.unused_data[:8]
+        if int.from_bytes(trailer[:4], "little") != \
+                zlib.crc32(raw) & 0xFFFFFFFF \
+                or int.from_bytes(trailer[4:], "little") != \
+                len(raw) & 0xFFFFFFFF:
+            return None
+        offset = len(content) - len(decompressor.unused_data) + 8
+        members.append((content[start:offset], raw))
+    return members or None
+
+
+def _der_element(data, offset):
+    """(tag, content, next offset) for one DER element.
+
+    Definite lengths only, minimally encoded and
+    bounded by the enclosing bytes: anything else is
+    not the modelled public key.
+    """
+    if offset + 2 > len(data):
+        return None
+    tag = data[offset]
+    first = data[offset + 1]
+    offset += 2
+    if first < 0x80:
+        length = first
+    else:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + count > len(data) \
+                or data[offset] == 0:
+            return None
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+        if length < 0x80:
+            return None
+    if offset + length > len(data):
+        return None
+    return tag, data[offset:offset + length], offset + length
+
+
+def rsa_public_key(content):
+    """(modulus, exponent) for a PEM RSA public key.
+
+    The carried key is abuild-keygen's SubjectPublicKeyInfo
+    PEM: exactly one block, canonical base64, the
+    rsaEncryption algorithm, and an RSA modulus of
+    modelled size. Anything else is unverifiable
+    evidence, never a key to waive by shape.
     """
     try:
-        with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
-            raw = stream.read(MAX_EVIDENCE_BYTES + 1)
-        if len(raw) > MAX_EVIDENCE_BYTES:
-            return False
-        tar = tar_model.open_tar("APKINDEX.tar.gz", raw)
-        members = tar_model.tar_members(tar, "APKINDEX.tar.gz")
+        text = content.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = text.strip().splitlines()
+    if len(lines) < 3 \
+            or lines[0] != "-----BEGIN PUBLIC KEY-----" \
+            or lines[-1] != "-----END PUBLIC KEY-----" \
+            or any(not line or len(line) > 64
+                   for line in lines[1:-1]):
+        return None
+    try:
+        der = base64.b64decode(
+            "".join(lines[1:-1]), validate=True)
     except Exception:
-        return False
-    if len(members) != 3:
-        return False
-    names = [name for name, _info, _content in members]
-    if names[1:] != ["DESCRIPTION", "APKINDEX"] or not re.fullmatch(
-        r"\.SIGN\.RSA\.(?:[A-Za-z0-9][A-Za-z0-9._@+-]*"
-        r"|-[0-9a-f]+)\.rsa\.pub",
-        names[0],
-    ):
-        return False
-    return (
-        all(info.isfile() and member_content
-            for _n, info, member_content in members)
-        and _apk_description_shape(members[1][2])
-    )
+        return None
+    if base64.b64encode(der).decode("ascii") != \
+            "".join(lines[1:-1]):
+        return None
+    outer = _der_element(der, 0)
+    if outer is None or outer[0] != 0x30 or outer[2] != len(der):
+        return None
+    algorithm = _der_element(outer[1], 0)
+    if algorithm is None or algorithm[0] != 0x30:
+        return None
+    oid = _der_element(algorithm[1], 0)
+    if oid is None or oid[0] != 0x06 \
+            or oid[1] != bytes.fromhex("2a864886f70d010101"):
+        return None
+    rest = algorithm[1][oid[2]:]
+    if rest not in (b"", b"\x05\x00"):
+        return None
+    bits = _der_element(outer[1], algorithm[2])
+    if bits is None or bits[0] != 0x03 \
+            or bits[2] != len(outer[1]) \
+            or not bits[1] or bits[1][0] != 0:
+        return None
+    key = _der_element(bits[1], 1)
+    if key is None or key[0] != 0x30 \
+            or key[2] != len(bits[1]):
+        return None
+    modulus = _der_element(key[1], 0)
+    if modulus is None or modulus[0] != 0x02:
+        return None
+    exponent = _der_element(key[1], modulus[2])
+    if exponent is None or exponent[0] != 0x02 \
+            or exponent[2] != len(key[1]):
+        return None
+    values = []
+    for raw in (modulus[1], exponent[1]):
+        if not raw or raw[0] & 0x80 \
+                or (len(raw) > 1 and raw[0] == 0
+                    and not raw[1] & 0x80):
+            return None
+        values.append(int.from_bytes(raw, "big"))
+    modulus_value, exponent_value = values
+    # The exponent bound keeps verification cost trivial:
+    # abuild-keygen writes 65537, and a crafted key with
+    # a modulus-sized exponent makes every pow() a
+    # multi-second computation repeated per package.
+    if not 2048 <= modulus_value.bit_length() <= 8192 \
+            or modulus_value % 2 == 0 \
+            or exponent_value < 3 or exponent_value % 2 == 0 \
+            or exponent_value.bit_length() > 64 \
+            or exponent_value >= modulus_value:
+        return None
+    return modulus_value, exponent_value
 
 
 def pem_public_key_shape(content):
-    """One complete PEM public-key block, base64-decodable."""
-    try:
-        text = content.decode("ascii").strip()
-    except UnicodeDecodeError:
+    """A complete PEM RSA public key the verifier can use."""
+    return rsa_public_key(content) is not None
+
+
+# DigestInfo prefix for a SHA-1 digest, as openssl dgst
+# -sha1 -sign (abuild-sign's RSA type) encodes it.
+_SHA1_DIGEST_INFO = bytes.fromhex(
+    "3021300906052b0e03021a05000410")
+
+
+def rsa_sha1_signature_ok(key, signature, data):
+    """PKCS#1 v1.5 RSA/SHA-1 signature over `data`."""
+    modulus, exponent = key
+    size = (modulus.bit_length() + 7) // 8
+    if len(signature) != size:
         return False
-    lines = text.splitlines()
-    if (
-        len(lines) < 3
-        or lines[0] != "-----BEGIN PUBLIC KEY-----"
-        or lines[-1] != "-----END PUBLIC KEY-----"
-    ):
+    value = int.from_bytes(signature, "big")
+    if value >= modulus:
         return False
+    encoded = pow(value, exponent, modulus).to_bytes(size, "big")
+    digest_info = _SHA1_DIGEST_INFO + hashlib.sha1(data).digest()
+    padding = size - len(digest_info) - 3
+    if padding < 8:
+        return False
+    return encoded == b"\x00\x01" + b"\xff" * padding \
+        + b"\x00" + digest_info
+
+
+def _apk_signature_member(segment):
+    """(key name, signature) for a signature segment.
+
+    The segment tar carries exactly the one
+    `.SIGN.RSA.<key>.rsa.pub` regular file abuild-sign
+    writes, without its end-of-archive blocks; padding
+    those blocks back judges the member through
+    tar_model like every other tar evidence.
+    """
     try:
-        return bool(base64.b64decode("".join(lines[1:-1]), validate=True))
+        tar = tar_model.open_tar(
+            "apk signature", segment + b"\0" * 1024)
+        members = tar_model.tar_members(tar, "apk signature")
     except Exception:
-        return False
+        return None
+    if len(members) != 1:
+        return None
+    name, info, content = members[0]
+    match = re.fullmatch(
+        r"\.SIGN\.RSA\.((?:[A-Za-z0-9][A-Za-z0-9._@+-]*"
+        r"|-[0-9a-f]+)\.rsa\.pub)",
+        name,
+    )
+    if match is None or not info.isfile() or not content:
+        return None
+    return match.group(1), content
+
+
+def apk_index_members(content):
+    """(key name, signature, APKINDEX bytes, signed bytes).
+
+    Exactly the signed modelled index: the signature
+    gzip segment, then the unsigned index segment whose
+    tar carries DESCRIPTION and APKINDEX in order, each
+    a non-empty regular file. The signed bytes are the
+    index segment as stored, which is what abuild-sign
+    signs. None is not the waived engine index.
+    """
+    segments = _gzip_members(content)
+    if segments is None or len(segments) != 2:
+        return None
+    signature = _apk_signature_member(segments[0][1])
+    if signature is None:
+        return None
+    try:
+        tar = tar_model.open_tar("APKINDEX.tar.gz", segments[1][1])
+        members = tar_model.tar_members(tar, "APKINDEX.tar.gz")
+    except Exception:
+        return None
+    if [name for name, _info, _content in members] != \
+            ["DESCRIPTION", "APKINDEX"] \
+            or not all(info.isfile() and member_content
+                       for _name, info, member_content in members) \
+            or not _apk_description_shape(members[0][2]):
+        return None
+    return signature[0], signature[1], members[1][2], segments[1][0]
+
+
+def apk_index_shape(content):
+    """Exactly the signed modelled index members, in order."""
+    return apk_index_members(content) is not None
+
+
+# APKINDEX record fields abuild writes, single-letter
+# keys in the index text. An unknown field is
+# unmodelled index content, never a row to skip.
+APK_INDEX_FIELDS = set("CPVASITULomtckDpir")
+
+
+def _apk_index_entries(index_bytes):
+    """(entries, problem) for the APKINDEX text.
+
+    Records are blank-line-terminated field lines; a
+    duplicated or unknown field, a value carrying
+    surrounding space, or a record missing its identity
+    fields is malformed index content.
+    """
+    try:
+        text = index_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "APKINDEX is not UTF-8 text"
+    if not text.endswith("\n\n") or "\r" in text or any(
+            ord(char) < 0x20 and char != "\n"
+            or ord(char) == 0x7F for char in text):
+        return None, "APKINDEX is not blank-line-terminated LF text"
+    entries = []
+    for record in text[:-2].split("\n\n"):
+        entry = {}
+        for line in record.split("\n"):
+            match = re.fullmatch(r"([A-Za-z]):(.+)", line)
+            if match is None \
+                    or match.group(1) not in APK_INDEX_FIELDS \
+                    or match.group(1) in entry \
+                    or match.group(2) != match.group(2).strip():
+                return None, (
+                    f"APKINDEX record line is not modelled: "
+                    f"{line!r}")
+            entry[match.group(1)] = match.group(2)
+        if not {"C", "P", "V", "A", "S", "I"} <= set(entry):
+            return None, (
+                f"APKINDEX record lacks identity fields: "
+                f"{sorted(entry)!r}")
+        entries.append(entry)
+    return entries, None
+
+
+def _apk_pkginfo_fields(meta_text):
+    """(single fields, multi fields, problem) from .PKGINFO.
+
+    The framed meta segment is the package's own
+    metadata evidence; the index record must agree with
+    it field for field, so the fields are read here
+    exactly as the identity check frames them.
+    """
+    segment, _extra, framing = framed_meta("apk", meta_text)
+    if framing:
+        return None, None, framing[0]
+    single = {}
+    multi = {}
+    for line in segment.splitlines():
+        if not line.strip() or APK_GENERATED_RE.fullmatch(line) \
+                or line == "# automatically detected:":
+            continue
+        match = re.fullmatch(r"([a-z][a-z0-9_]*) = (.*)", line)
+        if match is None:
+            return None, None, f"apk meta line malformed: {line!r}"
+        key, value = match.group(1), match.group(2).strip()
+        if key in ("depend", "provides", "install_if", "replaces"):
+            multi.setdefault(key, []).append(value)
+        elif key in single:
+            return None, None, f"apk meta duplicate field {key!r}"
+        else:
+            single[key] = value
+    # builddate/provider_priority are integers abuild
+    # writes; a non-numeric value is malformed meta, not
+    # a value the index record can agree with (the
+    # builddate line drops from cross-arm meta, so
+    # identical garbage would otherwise compare clean).
+    if "builddate" in single and canonical_int(
+            single["builddate"], 0, EPOCH_MAX) is None:
+        return None, None, (
+            f"apk meta builddate is not a canonical epoch: "
+            f"{single['builddate']!r}")
+    if "provider_priority" in single and canonical_int(
+            single["provider_priority"], 0, 1000000) is None:
+        return None, None, (
+            f"apk meta provider_priority is not a canonical "
+            f"integer: {single['provider_priority']!r}")
+    return single, multi, None
+
+
+def apk_index_problems(index_content, key_name, key_content,
+                       packages):
+    """Problems verifying the waived index and key.
+
+    The index and key are engine-only differences, but
+    their content is engine output: the signature must
+    verify against the carried key over the index
+    segment as stored, the signature must name that
+    key, and the records must name exactly the engine
+    arm's .apk set, each record agreeing with the
+    package file (control-segment checksum, size, and
+    its own signature under the same key) and with the
+    package's .PKGINFO evidence. A wrong package set,
+    a stale record, or an unverifiable shape diffs
+    instead of waiving clean. `packages` rows carry
+    filename, size, content, and meta text per .apk.
+    """
+    problems = []
+    key = rsa_public_key(key_content)
+    if key is None:
+        problems.append(
+            f"engine apk public key {key_name!r} is not "
+            "a complete PEM public key")
+    members = apk_index_members(index_content)
+    if members is None:
+        problems.append(
+            "engine apk APKINDEX.tar.gz is not the "
+            "signed modelled index shape")
+        return problems
+    sig_key_name, signature, index_bytes, signed = members
+    if sig_key_name != key_name:
+        problems.append(
+            f"engine apk APKINDEX.tar.gz signature names "
+            f"{sig_key_name!r}, not the carried public key "
+            f"{key_name!r}")
+    elif key is not None and not rsa_sha1_signature_ok(
+            key, signature, signed):
+        problems.append(
+            "engine apk APKINDEX.tar.gz signature does not "
+            "verify against the carried public key")
+    entries, problem = _apk_index_entries(index_bytes)
+    if problem is not None:
+        problems.append(f"engine apk {problem}")
+        return problems
+    by_identity = {}
+    for entry in entries:
+        identity = (entry["P"], entry["V"], entry["A"])
+        if identity in by_identity:
+            problems.append(
+                f"engine apk APKINDEX repeats {identity!r}")
+        by_identity[identity] = entry
+    expected = {}
+    for package in packages:
+        parsed = parse_apk_filename(package["filename"])
+        if parsed is None:
+            problems.append(
+                f"engine apk binary {package['filename']!r} "
+                "does not name an apk identity")
+            continue
+        single, multi, problem = _apk_pkginfo_fields(
+            package["meta"] or "")
+        if problem is not None:
+            problems.append(
+                f"engine apk {package['filename']!r} meta "
+                f"cannot judge its index record: {problem}")
+            continue
+        identity = (
+            parsed["name"],
+            f"{parsed['version']}-r{parsed['release']}",
+            single.get("arch"),
+        )
+        if identity in expected:
+            problems.append(
+                f"engine apk binaries repeat {identity!r}")
+        expected[identity] = (package, single, multi)
+    if set(by_identity) != set(expected):
+        problems.append(
+            "engine apk APKINDEX package set differs from "
+            f"the engine binaries: only index "
+            f"{sorted(set(by_identity) - set(expected))!r} "
+            f"only binaries "
+            f"{sorted(set(expected) - set(by_identity))!r}")
+    for identity in sorted(set(by_identity) & set(expected)):
+        entry = by_identity[identity]
+        package, single, multi = expected[identity]
+        filename = package["filename"]
+        content = package["content"]
+        segments = _gzip_members(content) \
+            if content is not None else None
+        if segments is None or len(segments) != 3:
+            problems.append(
+                f"engine apk {filename!r} is not the signed "
+                "three-segment package shape")
+            continue
+        pkg_signature = _apk_signature_member(segments[0][1])
+        if pkg_signature is None \
+                or pkg_signature[0] != key_name:
+            problems.append(
+                f"engine apk {filename!r} signature does not "
+                f"name the carried public key {key_name!r}")
+        elif key is not None:
+            # The package signature covers the control
+            # segment; without a datahash it covers the
+            # control and data segments together.
+            signed_package = segments[1][0] \
+                if "datahash" in single \
+                else segments[1][0] + segments[2][0]
+            if not rsa_sha1_signature_ok(
+                    key, pkg_signature[1], signed_package):
+                problems.append(
+                    f"engine apk {filename!r} signature does "
+                    "not verify against the carried public key")
+        if "datahash" in single:
+            # The datahash binds the data segment the
+            # control-only signature does not cover: any
+            # present value, malformed or empty included,
+            # must be the segment hash as stored, or the
+            # corrupt package waives clean behind the meta
+            # waiver that drops the line.
+            if single["datahash"] != hashlib.sha256(
+                    segments[2][0]).hexdigest():
+                problems.append(
+                    f"engine apk {filename!r} datahash does "
+                    "not match the data segment")
+        checksum = "Q1" + base64.b64encode(
+            hashlib.sha1(segments[1][0]).digest()).decode("ascii")
+        # Record fields abuild derives from .PKGINFO: the
+        # value, or absence where the package carries no
+        # such field. T/U/L/o/m/t/c are the descriptive
+        # fields, k the provider priority, and D/p/i/r
+        # the joined dependency-style lists.
+        wanted = {
+            "C": checksum,
+            "P": identity[0],
+            "V": identity[1],
+            "A": identity[2],
+            "S": str(package["size"]),
+            "I": single.get("size"),
+            "T": single.get("pkgdesc") or None,
+            "U": single.get("url") or None,
+            "L": single.get("license") or None,
+            "o": single.get("origin") or identity[0],
+            "m": single.get("maintainer") or None,
+            # Zero-valued builddate/provider_priority
+            # omit t/k from the record, like an absent
+            # descriptive field.
+            "t": single.get("builddate")
+            if single.get("builddate") not in (None, "0")
+            else None,
+            "c": single.get("commit") or None,
+            "k": single.get("provider_priority")
+            if single.get("provider_priority") not in (None, "0")
+            else None,
+            "D": " ".join(multi.get("depend", [])) or None,
+            "p": " ".join(multi.get("provides", [])) or None,
+            "i": " ".join(multi.get("install_if", [])) or None,
+            "r": " ".join(multi.get("replaces", [])) or None,
+        }
+        for field in sorted(set(entry) | set(wanted)):
+            if entry.get(field) != wanted.get(field):
+                problems.append(
+                    f"engine apk APKINDEX record for "
+                    f"{filename!r} field {field} is "
+                    f"{entry.get(field)!r}, not "
+                    f"{wanted.get(field)!r}")
+    return problems
 
 
 def modulemd_problem(text, stamp=None):
@@ -4639,33 +5101,326 @@ def normalized_meta(text, filename, package, stamp=None,
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-def normalized_payload_rows(rows, filename, package, stamp=None):
-    """Payload rows with the SRPM spec stamp dropped.
+def _rpm_header(data, offset):
+    """(tags, store, end offset) for one rpm header.
+
+    Tags map tag number to (type, store offset, count).
+    Index and store extents are bounded by the file:
+    a header claiming past it is malformed evidence.
+    """
+    if offset + 16 > len(data) \
+            or data[offset:offset + 4] != b"\x8e\xad\xe8\x01" \
+            or data[offset + 4:offset + 8] != b"\0" * 4:
+        return None
+    count = int.from_bytes(data[offset + 8:offset + 12], "big")
+    store_size = int.from_bytes(
+        data[offset + 12:offset + 16], "big")
+    index_start = offset + 16
+    store_start = index_start + count * 16
+    end = store_start + store_size
+    if count > 100000 or end > len(data):
+        return None
+    tags = {}
+    for index in range(count):
+        entry = data[index_start + index * 16:
+                     index_start + (index + 1) * 16]
+        tag, kind, at, number = (
+            int.from_bytes(entry[at:at + 4], "big")
+            for at in (0, 4, 8, 12)
+        )
+        if tag in tags or at > store_size:
+            return None
+        tags[tag] = (kind, at, number)
+    return tags, data[store_start:end], end
+
+
+def _rpm_tag_string(tags, store, tag):
+    """One string tag value, or None when absent/malformed."""
+    entry = tags.get(tag)
+    if entry is None:
+        return None
+    kind, at, count = entry
+    if kind != 6 or count != 1:
+        return None
+    end = store.find(b"\0", at)
+    if end < 0:
+        return None
+    try:
+        return store[at:end].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _decompress_bounded(compressor, data):
+    """Payload bytes under the evidence cap, or None.
+
+    The compressor is the header's named one, never
+    sniffed; trailing garbage, a truncated stream, an
+    expansion past the cap, or a zstd payload with no
+    decoder available is malformed evidence, never a
+    digest fallback.
+    """
+    if compressor is None:
+        return data if len(data) <= MAX_EVIDENCE_BYTES else None
+    factories = {
+        "gzip": (lambda: zlib.decompressobj(31), False),
+        "xz": (lambda: lzma.LZMADecompressor(
+            memlimit=tar_model.MAX_LZMA_DECODER_BYTES), True),
+        "bzip2": (bz2.BZ2Decompressor, False),
+        "lzma": (lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_ALONE,
+            memlimit=tar_model.MAX_LZMA_DECODER_BYTES), False),
+    }
+    if compressor == "zstd":
+        factory = _zstd_decompressor_factory()
+        if factory is None:
+            return None
+        make, xz_padding = factory, False
+    elif compressor in factories:
+        make, xz_padding = factories[compressor]
+    else:
+        return None
+    stream = _DecompressorStream(
+        io.BytesIO(data), make, xz_padding)
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_EVIDENCE_BYTES:
+                return None
+            chunks.append(chunk)
+    except (OSError, EOFError, ValueError, OverflowError,
+            lzma.LZMAError, zlib.error):
+        return None
+    return b"".join(chunks)
+
+
+def _srpm_spec_content(path, spec_name):
+    """(spec bytes, problem) from a source rpm file.
+
+    The payload cpio is walked whole under the evidence
+    cap -- entry extents, the trailer, and zero padding
+    after it -- so the spec bytes judged are the bytes
+    the package carries, not a header claim. A spec
+    riding a hardlink group, a repeated spec, or any
+    unmodelled payload shape is a problem, never a
+    waived digest.
+    """
+    try:
+        data = read_regular_bytes(path)
+    except (OSError, ValueError) as error:
+        return None, f"source rpm is not readable evidence: {error!r}"
+    if len(data) < 96 or data[:4] != b"\xed\xab\xee\xdb":
+        return None, "source rpm is not an rpm package"
+    signature = _rpm_header(data, 96)
+    if signature is None:
+        return None, "source rpm signature header is malformed"
+    # The signature header pads to an 8-byte boundary.
+    main_start = 96 + -(-(signature[2] - 96) // 8) * 8
+    main = _rpm_header(data, main_start)
+    if main is None:
+        return None, "source rpm header is malformed"
+    tags, store, payload_start = main
+    payload_format = _rpm_tag_string(tags, store, 1124)
+    if 1124 in tags and payload_format is None:
+        return None, "source rpm payload format is malformed"
+    if payload_format not in (None, "cpio"):
+        return None, "source rpm payload format is not cpio"
+    compressor = _rpm_tag_string(tags, store, 1125)
+    if 1125 in tags and compressor is None:
+        return None, "source rpm payload compressor is malformed"
+    payload = _decompress_bounded(
+        compressor, data[payload_start:])
+    if payload is None:
+        return None, (
+            "source rpm payload is not readable evidence "
+            f"under the {MAX_EVIDENCE_BYTES}-byte cap")
+    spec = None
+    offset = 0
+    entries = 0
+    while True:
+        if offset + 110 > len(payload) \
+                or payload[offset:offset + 6] not in (
+                    b"070701", b"070702"):
+            return None, "source rpm payload is not newc cpio"
+        # Header fields are eight hex digits each: int()
+        # spellings with underscores, signs, or spaces
+        # are malformed container evidence, not numbers.
+        raw_fields = [
+            payload[offset + 6 + index * 8:
+                    offset + 14 + index * 8]
+            for index in range(13)
+        ]
+        if any(re.fullmatch(rb"[0-9a-fA-F]{8}", field) is None
+               for field in raw_fields):
+            return None, "source rpm payload cpio header is malformed"
+        fields = [int(field, 16) for field in raw_fields]
+        (_ino, mode, _uid, _gid, nlink, _mtime, size,
+         _devmajor, _devminor, _rdevmajor, _rdevminor,
+         namesize, check) = fields
+        if namesize < 1 or namesize > 4096 \
+                or size > MAX_EVIDENCE_BYTES:
+            return None, "source rpm payload cpio entry is over bounds"
+        name_start = offset + 110
+        data_start = name_start + -(-(110 + namesize) // 4) * 4 - 110
+        data_end = data_start + size
+        if data_end > len(payload):
+            return None, "source rpm payload cpio is truncated"
+        raw_name = payload[name_start:name_start + namesize]
+        if not raw_name.endswith(b"\0") \
+                or b"\0" in raw_name[:-1]:
+            return None, "source rpm payload cpio name is malformed"
+        try:
+            name = raw_name[:-1].decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "source rpm payload cpio name is not UTF-8"
+        if payload[offset:offset + 6] == b"070702" and check != \
+                sum(payload[data_start:data_end]) & 0xFFFFFFFF:
+            return None, (
+                "source rpm payload cpio check does not "
+                "match its entry data")
+        offset = data_start + -(-size // 4) * 4
+        if name == "TRAILER!!!":
+            if size or any(payload[offset:]):
+                return None, (
+                    "source rpm payload cpio carries bytes "
+                    "after its trailer")
+            break
+        entries += 1
+        if entries > 100000:
+            return None, "source rpm payload carries too many entries"
+        while name.startswith("./"):
+            name = name[2:]
+        if name == spec_name:
+            if spec is not None:
+                return None, (
+                    f"source rpm payload repeats {spec_name!r}")
+            if mode & 0o170000 != 0o100000 or nlink != 1:
+                return None, (
+                    f"source rpm spec {spec_name!r} is not a "
+                    "single regular file")
+            spec = payload[data_start:data_end]
+    if spec is None:
+        return None, f"source rpm payload lacks {spec_name!r}"
+    return spec, None
+
+
+# Preamble directives that do not end the spec preamble:
+# the Release stamp judgement scans until the first
+# section directive, like the stamping it mirrors.
+_SPEC_PREAMBLE_DIRECTIVES = {
+    "define", "global", "undefine", "bcond", "bcond_with",
+    "bcond_without", "debug_package", "if", "ifarch",
+    "ifnarch", "ifos", "ifnos", "elif", "elifarch",
+    "elifnarch", "elifos", "elifnos", "else", "endif",
+}
+
+
+def _normalized_spec_bytes(content, stamp):
+    """Spec bytes with the incarnation stamp normalized.
+
+    Stamping replaces the one preamble Release value
+    token with the scheduler stamp and leaves every
+    other byte as written, so normalization replaces
+    exactly that token -- only where it carries the
+    verified stamp -- and the rest of the spec compares
+    byte for byte through its digest. A spec with no
+    such Release line, several, or one naming another
+    release is not the stamped spec and returns None.
+    """
+    out = []
+    found = 0
+    in_preamble = True
+    for line in content.splitlines(keepends=True):
+        body = line.rstrip(b"\r\n")
+        ending = line[len(body):]
+        if in_preamble:
+            directive = re.match(
+                rb"[ \t]*%([A-Za-z_][A-Za-z0-9_]*)", body)
+            if directive is not None and directive.group(
+                    1).decode("ascii").lower() not in \
+                    _SPEC_PREAMBLE_DIRECTIVES:
+                in_preamble = False
+        if in_preamble:
+            match = re.fullmatch(
+                rb"([ \t]*[Rr][Ee][Ll][Ee][Aa][Ss][Ee]"
+                rb"[ \t]*:[ \t]*)(\S+)([ \t]*)",
+                body,
+            )
+            if match is not None:
+                found += 1
+                if match.group(2) != stamp.encode("ascii"):
+                    return None
+                body = match.group(1) + b"incarnation" \
+                    + match.group(3)
+                line = body + ending
+        out.append(line)
+    if found != 1:
+        return None
+    return b"".join(out)
+
+
+def normalized_payload_rows(rows, filename, package, stamp=None,
+                            path=None):
+    """(rows, problems) with the SRPM spec stamp dropped.
 
     The stamped spec in the source rpm carries the arm
-    release, so its digest differs by incarnation alone and
-    its size differs by the incarnation digit count. The digest
-    drops and the size compares with the counter and bcnt
-    digits removed; path, mode, and ownership still compare, and
-    every other payload digest compares exact.
+    release in its preamble Release token, so its raw
+    digest and size differ by incarnation alone. The
+    spec content is read from the source rpm itself,
+    proved against the payload row's size and digest,
+    and the row then carries the size and digest of
+    the stamp-normalized spec text: a same-size spec
+    with different content diffs, and a spec that does
+    not carry the verified stamp is a problem, never a
+    waived digest. Path, mode, and ownership still
+    compare, and every other payload digest compares
+    exact.
     """
     parsed = parse_rpm_filename(filename)
     if parsed is None or not parsed["src"] or not verified_stamp(
             parsed["release"], stamp):
-        return rows
-    counter, bcnt = release_incarnation(parsed["release"])
-    out = []
-    for row in rows:
-        fields = row.split(" ")
-        if fields[0] == f"{source_package(package)}.spec" and \
-                int(fields[3], 8) & 0o170000 == 0o100000:
-            fields[1] = str(
-                int(fields[1]) - len(str(counter)) - len(bcnt)
-            )
-            fields[2] = "incarnation-stamped-spec"
-            row = " ".join(fields)
-        out.append(row)
-    return out
+        return rows, []
+    spec_name = f"{source_package(package)}.spec"
+    indexes = [
+        index for index, row in enumerate(rows)
+        if row.split()[:1] == [spec_name]
+    ]
+    if not indexes:
+        # The payload validator already names the
+        # missing spec; there is no row to normalize.
+        return rows, []
+    if len(indexes) != 1:
+        return rows, [
+            f"payload repeats the source spec {spec_name!r}"]
+    if path is None:
+        return rows, [
+            "source rpm spec content is not available "
+            "to compare"]
+    content, problem = _srpm_spec_content(path, spec_name)
+    if problem is not None:
+        return rows, [problem]
+    fields = rows[indexes[0]].split(" ")
+    if fields[1] != str(len(content)) or fields[2] != \
+            hashlib.sha256(content).hexdigest():
+        return rows, [
+            f"payload spec row for {spec_name!r} does not "
+            "match the source rpm content"]
+    normalized = _normalized_spec_bytes(content, stamp)
+    if normalized is None:
+        return rows, [
+            f"source spec {spec_name!r} does not carry the "
+            f"verified stamp {stamp!r} as its preamble "
+            "Release"]
+    fields[1] = str(len(normalized))
+    fields[2] = hashlib.sha256(normalized).hexdigest()
+    out = list(rows)
+    out[indexes[0]] = " ".join(fields)
+    return out, []
 
 
 _UUID_RE = re.compile(
@@ -9542,8 +10297,14 @@ def compare(
     # APKINDEX.tar.gz and the ephemeral signing public
     # key beside the .apk files; stock discards both.
     # Exactly one of each in the engine arm, downloaded
-    # and non-empty, is waived; any other shape (stock
-    # carrying them, duplicates, missing download) diffs.
+    # and non-empty, is waived as a difference; its
+    # content is still judged -- the index signature
+    # verifies against the carried key and its records
+    # name exactly the engine packages, field for field
+    # (apk_index_problems). Any other shape (stock
+    # carrying them, duplicates, missing download, an
+    # index without its key or a key without its index)
+    # diffs.
     waived_engine = set()
     if backend == "apk":
         for name in engine["binaries"]:
@@ -9572,6 +10333,7 @@ def compare(
                 f"APKINDEX.tar.gz and one public key: "
                 f"{sorted(waived_engine)!r}"
             )
+        waived_content = {}
         for name in sorted(waived_engine):
             path = engine["dir"] / "files" / name
             try:
@@ -9589,20 +10351,63 @@ def compare(
                     f"{len(content)} does not match the binary "
                     f"list {engine['binary_sizes'].get(name)}"
                 )
-            elif name == "APKINDEX.tar.gz" and not apk_index_shape(
-                content
-            ):
-                diffs.append(
-                    "engine apk APKINDEX.tar.gz is not the "
-                    "signed modelled index shape"
-                )
-            elif name.endswith(".rsa.pub") and not pem_public_key_shape(
-                content
-            ):
-                diffs.append(
-                    f"engine apk public key {name!r} is not "
-                    "a complete PEM public key"
-                )
+            else:
+                waived_content[name] = content
+        if len(indexes) == 1 and len(keys) == 1 \
+                and len(waived_content) == 2:
+            packages = []
+            retained = 0
+            for name in engine["binaries"]:
+                if binary_format(name) != "apk":
+                    continue
+                # An unsafe listed name is never opened,
+                # here as in the per-binary loop: the
+                # loader already diffs it, and its content
+                # must not be read from outside the
+                # snapshot or echoed in index diffs.
+                # Retained package evidence is total-capped
+                # at the evidence cap, not per package.
+                content = None
+                meta = None
+                if safe_binary_name(name):
+                    try:
+                        content = read_regular_bytes(
+                            engine["dir"] / "files" / name)
+                    except (OSError, ValueError):
+                        content = None
+                    try:
+                        meta = read_regular_text(
+                            engine["dir"] / "apk" / f"{name}.meta")
+                    except (OSError, ValueError):
+                        meta = None
+                    retained += len(content or b"") \
+                        + len((meta or "").encode("utf-8"))
+                    if retained > MAX_EVIDENCE_BYTES:
+                        diffs.append(
+                            "engine apk package evidence "
+                            "exceeds the aggregate "
+                            f"{MAX_EVIDENCE_BYTES}-byte cap")
+                        content = None
+                        meta = None
+                packages.append({
+                    "filename": name,
+                    "size": engine["binary_sizes"].get(name),
+                    "content": content,
+                    "meta": meta,
+                })
+            diffs.extend(apk_index_problems(
+                waived_content["APKINDEX.tar.gz"],
+                keys[0],
+                waived_content[keys[0]],
+                packages,
+            ))
+        elif waived_engine and len(waived_content) == \
+                len(waived_engine):
+            diffs.append(
+                "engine apk waived artifacts are not exactly "
+                f"one APKINDEX.tar.gz and one public key: "
+                f"{sorted(waived_engine)!r}"
+            )
     normalized = {}
     for label, snap in (("stock", stock), ("engine", engine)):
         incarnations = {
@@ -9785,8 +10590,9 @@ def compare(
                             f"for {raw!r}: {problem}"
                         )
                     stamp = buildenv_by_label[label][1]
-                    parsed[label] = (
-                        normalized_meta(
+                    snap = stock if label == "stock" else engine
+                    if kind == "meta":
+                        parsed[label] = normalized_meta(
                             value, raw, package, stamp,
                             own_names={
                                 parse_rpm_filename(name)["name"]
@@ -9795,11 +10601,17 @@ def compare(
                                 is not None
                             },
                             repro_epoch=repro_epoch)
-                        if kind == "meta"
-                        else normalized_payload_rows(
-                            value, raw, package, stamp
-                        )
-                    )
+                    else:
+                        parsed[label], spec_problems = \
+                            normalized_payload_rows(
+                                value, raw, package, stamp,
+                                snap["dir"] / "files" / raw,
+                            )
+                        for problem in spec_problems:
+                            diffs.append(
+                                f"{label} rpm payload shape "
+                                f"error for {raw!r}: {problem}"
+                            )
                 if parsed["stock"] is None or parsed["engine"] is None:
                     continue
                 if parsed["stock"] != parsed["engine"]:

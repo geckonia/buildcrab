@@ -1373,6 +1373,8 @@ fn resolve_member(destination: &Path, relative: &str) -> Result<String, String> 
 
 /// Stamp one extracted member's mtime without
 /// following a symlink member to its target.
+/// Preservation is unix-only: on other platforms the
+/// stamp is a no-op (windows is check-only).
 fn set_member_mtime(path: &Path, mtime: u64) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -1401,20 +1403,77 @@ fn set_member_mtime(path: &Path, mtime: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// The shape a queued stamp expects at its path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StampKind {
+    Directory,
+    File,
+    Symlink,
+}
+
+/// Re-judge a queued stamp against the destination as
+/// it stands at stamp time: a later member may have
+/// replaced an ancestor directory with a symlink (the
+/// stamp would then write through it, outside the
+/// destination) or replaced the member itself (the
+/// stamp would land on the replacement). Returns why
+/// the stamp is stale, or `None` when it still names
+/// the member it was queued for.
+fn stamp_replacement(
+    destination: &Path,
+    relative: &str,
+    path: &Path,
+    kind: StampKind,
+) -> Option<&'static str> {
+    if traverses_symlink(destination, relative) {
+        return Some("traverses a symlink member");
+    }
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let replaced = match kind {
+        StampKind::Directory => !metadata.is_dir() || metadata.file_type().is_symlink(),
+        StampKind::File => !metadata.is_file() || metadata.file_type().is_symlink(),
+        StampKind::Symlink => !metadata.file_type().is_symlink(),
+    };
+    replaced.then_some("was replaced by a later member")
+}
+
 /// Stamp extracted members' mtimes after every member
 /// lands: files and symlinks in member order, then
 /// directories deepest first, so writing children into
 /// a directory does not move its stamped mtime.
-/// Entries are `(path, mtime, is_dir)`.
-fn stamp_member_mtimes(stamps: &[(PathBuf, u64, bool)]) -> Result<(), String> {
-    let mut dir_stamps: Vec<&(PathBuf, u64, bool)> =
-        stamps.iter().filter(|stamp| stamp.2).collect();
-    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.0.components().count()));
-    for (path, mtime, _) in stamps.iter().filter(|stamp| !stamp.2).chain(dir_stamps) {
+/// Entries are `(relative, path, mtime, kind)`; each
+/// stamp is re-judged against `destination` first, so
+/// no stamp writes through a symlink member that
+/// replaced an ancestor after the member landed. A
+/// stale stamp is skipped, the remaining stamps still
+/// land, and the first stale stamp errors at the end
+/// for the caller to refuse or record.
+fn stamp_member_mtimes(
+    destination: &Path,
+    stamps: &[(String, PathBuf, u64, StampKind)],
+) -> Result<(), String> {
+    let mut dir_stamps: Vec<&(String, PathBuf, u64, StampKind)> = stamps
+        .iter()
+        .filter(|stamp| stamp.3 == StampKind::Directory)
+        .collect();
+    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.1.components().count()));
+    let mut stale: Option<String> = None;
+    for (relative, path, mtime, kind) in stamps
+        .iter()
+        .filter(|stamp| stamp.3 != StampKind::Directory)
+        .chain(dir_stamps)
+    {
+        if let Some(reason) = stamp_replacement(destination, relative, path, *kind) {
+            stale.get_or_insert_with(|| format!("member {relative} {reason} at stamp time"));
+            continue;
+        }
         set_member_mtime(path, *mtime)
             .map_err(|error| format!("cannot stamp member mtime {}: {error}", path.display()))?;
     }
-    Ok(())
+    match stale {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Extract tar entries below `destination` for the deb
@@ -1447,7 +1506,7 @@ fn extract_tar_entries_mode(
     // directory moves its mtime, and a hardlink shares
     // its target's inode, so an in-order stamp would
     // be overwritten by later members.
-    let mut stamps: Vec<(PathBuf, u64, bool, u32)> = Vec::new();
+    let mut stamps: Vec<(String, PathBuf, u64, StampKind, u32)> = Vec::new();
     let mut inode_mtimes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let note = |notes: &mut Vec<String>, message: String| {
         if notes.len() < 100 {
@@ -1518,7 +1577,13 @@ fn extract_tar_entries_mode(
                 }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-                stamps.push((target, entry.mtime, true, entry.mode & 0o777));
+                stamps.push((
+                    resolved.clone(),
+                    target,
+                    entry.mtime,
+                    StampKind::Directory,
+                    entry.mode & 0o777,
+                ));
                 extracted += 1;
             }
             tar::EntryType::Symlink => {
@@ -1540,7 +1605,13 @@ fn extract_tar_entries_mode(
                     std::os::unix::fs::symlink(link, &target)
                         .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
                 }
-                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
+                stamps.push((
+                    resolved.clone(),
+                    target,
+                    entry.mtime,
+                    StampKind::Symlink,
+                    entry.mode & 0o777,
+                ));
                 extracted += 1;
             }
             tar::EntryType::Link => {
@@ -1614,7 +1685,13 @@ fn extract_tar_entries_mode(
                     );
                 }
                 inode_mtimes.insert(target.clone(), entry.mtime);
-                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
+                stamps.push((
+                    resolved.clone(),
+                    target,
+                    entry.mtime,
+                    StampKind::File,
+                    entry.mode & 0o777,
+                ));
                 extracted += 1;
             }
             kind if kind.is_file() => {
@@ -1627,7 +1704,13 @@ fn extract_tar_entries_mode(
                 }
                 write_plain(&target, &entry.data, entry.mode & 0o777)?;
                 inode_mtimes.insert(target.clone(), entry.mtime);
-                stamps.push((target, entry.mtime, false, entry.mode & 0o777));
+                stamps.push((
+                    resolved.clone(),
+                    target,
+                    entry.mtime,
+                    StampKind::File,
+                    entry.mode & 0o777,
+                ));
                 extracted += 1;
             }
             _ => {
@@ -1639,11 +1722,31 @@ fn extract_tar_entries_mode(
     // symlinks in member order, then directories
     // deepest first with their modes, so no later
     // write moves a stamped directory.
-    let mut dir_stamps: Vec<&(PathBuf, u64, bool, u32)> =
-        stamps.iter().filter(|stamp| stamp.2).collect();
-    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.0.components().count()));
-    for (path, mtime, is_dir, mode) in stamps.iter().filter(|stamp| !stamp.2).chain(dir_stamps) {
-        if *is_dir {
+    let mut dir_stamps: Vec<&(String, PathBuf, u64, StampKind, u32)> = stamps
+        .iter()
+        .filter(|stamp| stamp.3 == StampKind::Directory)
+        .collect();
+    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.1.components().count()));
+    let mut stale: Option<String> = None;
+    for (relative, path, mtime, kind, mode) in stamps
+        .iter()
+        .filter(|stamp| stamp.3 != StampKind::Directory)
+        .chain(dir_stamps)
+    {
+        if let Some(reason) = stamp_replacement(destination, relative, path, *kind) {
+            if strict {
+                stale.get_or_insert_with(|| {
+                    format!("member {relative} {reason} at stamp time; refusing")
+                });
+            } else {
+                note(
+                    &mut notes,
+                    format!("member {relative} stamp skipped: {reason}"),
+                );
+            }
+            continue;
+        }
+        if *kind == StampKind::Directory {
             #[cfg(not(unix))]
             {
                 let _ = mode;
@@ -1679,6 +1782,9 @@ fn extract_tar_entries_mode(
                 format!("member {} mtime not stamped: {error}", path.display()),
             );
         }
+    }
+    if let Some(error) = stale {
+        return Err(error);
     }
     if notes.len() == 100 {
         notes.push("further extraction divergence notes truncated".to_owned());
@@ -2032,12 +2138,11 @@ fn zip_member_mtime(member: &zip::read::ZipFile<'_, impl Read>) -> Option<u64> {
         }
     }
     // NTFS times count 100ns intervals since
-    // 1601-01-01 UTC; a zero or pre-epoch value
-    // declares no mtime and the DOS date stands.
-    if let Some(epoch) =
-        ntfs_ticks.and_then(|ticks| (ticks / 10_000_000).checked_sub(11_644_473_600))
-    {
-        return Some(epoch);
+    // 1601-01-01 UTC; a zero value declares no mtime
+    // and the DOS date stands, a pre-epoch value
+    // clamps to the epoch as tar members clamp.
+    if let Some(ticks) = ntfs_ticks.filter(|ticks| *ticks > 0) {
+        return Some((ticks / 10_000_000).saturating_sub(11_644_473_600));
     }
     let datetime = member.last_modified()?;
     if !datetime.is_valid() {
@@ -2063,7 +2168,8 @@ fn zip_member_mtime(member: &zip::read::ZipFile<'_, impl Read>) -> Option<u64> {
 /// (the tar conversion records them as found) but
 /// nothing writes through one.
 /// Member mtimes stamp after extraction, as tar
-/// extraction stamps them.
+/// extraction stamps them (unix-only; elsewhere the
+/// stamp is a no-op).
 fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|error| format!("cannot read zip archive: {error}"))?;
@@ -2073,7 +2179,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
         ));
     }
     let mut total_bytes = 0u64;
-    let mut stamps: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut stamps: Vec<(String, PathBuf, u64, StampKind)> = Vec::new();
     for index in 0..archive.len() {
         let mut member = archive
             .by_index(index)
@@ -2108,7 +2214,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
             std::fs::create_dir_all(&target)
                 .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
             if let Some(mtime) = mtime {
-                stamps.push((target, mtime, true));
+                stamps.push((relative.clone(), target, mtime, StampKind::Directory));
             }
             continue;
         }
@@ -2149,7 +2255,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
                     .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
                 #[cfg(unix)]
                 if let Some(mtime) = mtime {
-                    stamps.push((target, mtime, false));
+                    stamps.push((relative.clone(), target, mtime, StampKind::Symlink));
                 }
             }
             0o100000 | 0 => {
@@ -2162,7 +2268,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
                 }
                 write_plain(&target, &data, mode & 0o777)?;
                 if let Some(mtime) = mtime {
-                    stamps.push((target, mtime, false));
+                    stamps.push((relative.clone(), target, mtime, StampKind::File));
                 }
             }
             _ => {
@@ -2172,7 +2278,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
             }
         }
     }
-    stamp_member_mtimes(&stamps)
+    stamp_member_mtimes(destination, &stamps).map_err(|error| format!("{error}; refusing"))
 }
 
 /// Bounds for archive extraction (cpio, zip): member
@@ -2198,7 +2304,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
     let mut members = 0usize;
     let mut total_bytes = 0u64;
     let mut offset = 0usize;
-    let mut stamps: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut stamps: Vec<(String, PathBuf, u64, StampKind)> = Vec::new();
     while offset + 110 <= bytes.len() {
         let header = &bytes[offset..offset + 110];
         if &header[0..6] != b"070701" && &header[0..6] != b"070702" {
@@ -2282,7 +2388,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
                 }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-                stamps.push((target, mtime, true));
+                stamps.push((relative.to_owned(), target, mtime, StampKind::Directory));
             }
             0o100000 => {
                 if mode & 0o7000 != 0 {
@@ -2295,7 +2401,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
                     );
                 }
                 write_plain(&target, &bytes[data_start..data_end], mode & 0o777)?;
-                stamps.push((target, mtime, false));
+                stamps.push((relative.to_owned(), target, mtime, StampKind::File));
                 names.push(relative.to_owned());
             }
             _ => {
@@ -2303,7 +2409,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
             }
         }
     }
-    if let Err(error) = stamp_member_mtimes(&stamps) {
+    if let Err(error) = stamp_member_mtimes(destination, &stamps) {
         note(&mut notes, error);
     }
     if notes.len() == 100 {
@@ -3941,6 +4047,227 @@ mod tests {
                 "cpio member {member} mtime"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stamp_does_not_write_through_replaced_parent() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // A file member, then a symlink member replacing
+        // its parent directory: the deferred stamp for
+        // the file must not land on the outside file the
+        // link now names, and the queued directory stamp
+        // must not restamp the link (or chmod through
+        // it). Strict extraction refuses; the bootstrap
+        // shape skips the stale stamp and records it.
+        let outside = temp_root("stamp-escape-outside");
+        std::fs::write(outside.join("x"), b"outside").unwrap();
+        set_member_mtime(&outside.join("x"), 1_700_000_000).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside_mtime = || {
+            std::fs::symlink_metadata(outside.join("x"))
+                .unwrap()
+                .mtime()
+        };
+        let outside_mode = || {
+            std::fs::symlink_metadata(&outside)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let root = temp_root("stamp-escape-zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 12, 0, 0).unwrap());
+        let link_options = zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2021, 1, 1, 0, 0, 0).unwrap());
+        writer.add_directory("tree/", options).unwrap();
+        writer.start_file("tree/x", options).unwrap();
+        writer.write_all(b"inside").unwrap();
+        writer
+            .add_symlink("tree", outside.to_str().unwrap(), link_options)
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let error = extract_zip(&bytes, &root).unwrap_err();
+        assert!(error.contains("traverses a symlink"), "{error}");
+        assert_eq!(outside_mtime(), 1_700_000_000, "zip stamp escaped");
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("tree"))
+                .unwrap()
+                .mtime(),
+            1_609_459_200,
+            "directory stamp restamped the link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let entry =
+            |path: &str, kind: tar::EntryType, mode: u32, mtime: u64, link: Option<&str>| {
+                TarEntryData {
+                    path: path.to_owned(),
+                    mode,
+                    mtime,
+                    kind,
+                    link: link.map(str::to_owned),
+                    data: b"inside".to_vec(),
+                }
+            };
+        let entries = vec![
+            entry("tree/", tar::EntryType::Directory, 0o755, 100, None),
+            entry("tree/x", tar::EntryType::Regular, 0o644, 200, None),
+            entry(
+                "tree",
+                tar::EntryType::Symlink,
+                0o777,
+                300,
+                Some(outside.to_str().unwrap()),
+            ),
+        ];
+        let root = temp_root("stamp-escape-tar");
+        let error = extract_tar_entries(&entries, &root).unwrap_err();
+        assert!(error.contains("traverses a symlink"), "{error}");
+        assert_eq!(outside_mtime(), 1_700_000_000, "tar stamp escaped");
+        assert_eq!(outside_mode(), 0o700, "tar directory mode escaped");
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("tree"))
+                .unwrap()
+                .mtime(),
+            300,
+            "directory stamp restamped the link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("stamp-escape-tar-bootstrap");
+        let (_, notes) = extract_tar_entries_mode(&entries, &root, true, false).unwrap();
+        assert!(
+            notes.join("\n").contains("traverses a symlink"),
+            "{notes:?}"
+        );
+        assert_eq!(outside_mtime(), 1_700_000_000, "tar stamp escaped");
+        assert_eq!(outside_mode(), 0o700, "tar directory mode escaped");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_member_mtime_edges() {
+        use std::os::unix::fs::MetadataExt as _;
+        // 2020-01-02 12:00:00 UTC and 2021-01-01 UTC.
+        let epoch = 1_577_966_400i64;
+        let later = 1_609_459_200i64;
+        let dos = |year: u16, month: u8, day: u8, hour: u8| {
+            zip::write::FullFileOptions::default().last_modified_time(
+                zip::DateTime::from_date_and_time(year, month, day, hour, 0, 0).unwrap(),
+            )
+        };
+        let one_file = |options: zip::write::FullFileOptions| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer.start_file("old.txt", options).unwrap();
+            writer.write_all(b"old\n").unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let extracted_mtime = |bytes: &[u8], label: &str| {
+            let root = temp_root(label);
+            extract_zip(bytes, &root).unwrap();
+            let mtime = std::fs::symlink_metadata(root.join("old.txt"))
+                .unwrap()
+                .mtime();
+            let _ = std::fs::remove_dir_all(&root);
+            mtime
+        };
+        let ntfs_ticks = |unix: i64| ((unix + 11_644_473_600) as u64) * 10_000_000;
+
+        // The NTFS extra field wins over the DOS date.
+        let mut options = dos(2026, 12, 28, 12);
+        options = options.with_ntfs_times(ntfs_ticks(epoch), 0, 0).unwrap();
+        assert_eq!(
+            extracted_mtime(&one_file(options), "zip-mtime-ntfs"),
+            epoch,
+            "NTFS timestamp wins over DOS date/time"
+        );
+        // A zero NTFS time declares nothing; DOS stands.
+        let mut options = dos(2020, 1, 2, 12);
+        options = options.with_ntfs_times(0, 0, 0).unwrap();
+        assert_eq!(
+            extracted_mtime(&one_file(options), "zip-mtime-ntfs-zero"),
+            epoch,
+            "zero NTFS timestamp falls back to DOS"
+        );
+        // A pre-epoch NTFS time clamps to the epoch, as
+        // tar members clamp, instead of falling back.
+        let mut options = dos(2020, 1, 2, 12);
+        options = options
+            .with_ntfs_times(ntfs_ticks(-315_619_200), 0, 0)
+            .unwrap();
+        assert_eq!(
+            extracted_mtime(&one_file(options), "zip-mtime-ntfs-pre-epoch"),
+            0,
+            "pre-epoch NTFS timestamp clamps to the epoch"
+        );
+        // An extended field without a modification time
+        // falls through to NTFS, then to DOS.
+        let mut options = dos(2026, 12, 28, 12);
+        // Flags only: the central directory carries no
+        // modification time in this field.
+        let extra = vec![2u8];
+        options.add_extra_field(0x5455, &extra, false).unwrap();
+        options = options.with_ntfs_times(ntfs_ticks(epoch), 0, 0).unwrap();
+        assert_eq!(
+            extracted_mtime(&one_file(options), "zip-mtime-extended-no-mod"),
+            epoch,
+            "extended field without mod_time falls through to NTFS"
+        );
+        let mut options = dos(2020, 1, 2, 12);
+        options.add_extra_field(0x5455, &extra, false).unwrap();
+        assert_eq!(
+            extracted_mtime(&one_file(options), "zip-mtime-extended-no-mod-dos"),
+            epoch,
+            "extended field without mod_time falls through to DOS"
+        );
+        // A zero DOS date/time declares no mtime: the
+        // file keeps its extraction time.
+        let mut bytes = one_file(dos(2020, 1, 2, 12));
+        bytes[10..14].fill(0);
+        let central = bytes
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 12..central + 16].fill(0);
+        assert!(
+            extracted_mtime(&bytes, "zip-mtime-invalid-dos") > 1_700_000_000,
+            "invalid DOS date declares no mtime"
+        );
+        // Duplicate members extract as found; the last
+        // member's stamp wins.
+        let root = temp_root("zip-mtime-duplicate");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("dup.txt", dos(2020, 1, 2, 12)).unwrap();
+        writer.write_all(b"first").unwrap();
+        // The writer refuses duplicate names; rename
+        // the second member in place (same length).
+        writer.start_file("dup2txt", dos(2021, 1, 1, 0)).unwrap();
+        writer.write_all(b"second").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let mut index = 0;
+        while index + 7 <= bytes.len() {
+            if &bytes[index..index + 7] == b"dup2txt" {
+                bytes[index..index + 7].copy_from_slice(b"dup.txt");
+                index += 7;
+            } else {
+                index += 1;
+            }
+        }
+        extract_zip(&bytes, &root).unwrap();
+        assert_eq!(std::fs::read(root.join("dup.txt")).unwrap(), b"second");
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("dup.txt"))
+                .unwrap()
+                .mtime(),
+            later,
+            "duplicate member last stamp wins"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

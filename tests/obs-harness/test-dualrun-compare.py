@@ -4851,6 +4851,146 @@ assert compare_mod.bdep_arches("rpm", "i586") == (
     "i586", "i686", "noarch")
 assert compare_mod.bdep_arches("rpm", "x86_64") == (
     "x86_64", "noarch")
+# The same exceptions through compare() on whole
+# snapshots: a baselibs-generated x86_64 -32bit rpm
+# listed without a Wrote line compares clean on the
+# i586 leg (mkbaselibs creates it after rpmbuild, and
+# _statistics hostarch names the x86_64 build host),
+# while a different suffix, a different output arch, or
+# the same shape on another leg diffs on the Wrote
+# mismatch, and an i586/i686 hostarch diffs on
+# _statistics. Other legs keep the normal hostarch
+# rule: the build arch itself, nothing else.
+def _baselibs_arm(arch, project, aux_project, generated,
+                  generated_arch, hostarch,
+                  wrote_generated=False):
+    base = f"buildcrab-hello-1.0-1.{arch}.rpm"
+    gen = f"{generated}-1.0-1.{generated_arch}.rpm"
+    bdeps = [("bash", arch, project)]
+    if arch == "i586":
+        bdeps += [("glibc", "i686", project),
+                  ("kernel-obs-build", "x86_64", aux_project)]
+    buildenv = (
+        f'<buildinfo project="{project}" '
+        'repository="standard" '
+        f'package="buildcrab-hello"><arch>{arch}</arch>'
+        '<srcmd5>' + "b" * 32 + "</srcmd5><release>1</release>"
+        f"<config>%define _project {project}</config>"
+        + "".join(
+            f'<bdep name="{name}" version="1" release="1" '
+            f'arch="{dep_arch}" hdrmd5="' + "c" * 32 + '" '
+            f'project="{dep_project}" '
+            'repository="standard"/>'
+            for name, dep_arch, dep_project in bdeps)
+        + "</buildinfo>\n")
+    log = LOG.replace(
+        "buildcrab-hello-1.0-1.noarch.rpm", base)
+    if wrote_generated:
+        log = log.replace(
+            "[    6s] ... running 00-check-install-rpms",
+            f"[    5s] Wrote: /usr/src/packages/RPMS/"
+            f"{generated_arch}/{gen}\n"
+            "[    6s] ... running 00-check-install-rpms")
+    kwargs = dict(
+        binaries=["_buildenv", "_statistics", base, gen,
+                  "buildcrab-hello-1.0-1.src.rpm",
+                  "rpmlint.log"],
+        buildenv=buildenv,
+        statistics=(
+            "<buildstatistics><times><total>"
+            '<time unit="s">6</time></total></times>'
+            "<info><workerid>w1</workerid>"
+            f"<hostarch>{hostarch}</hostarch>"
+            "<file>buildcrab-hello.spec</file></info>"
+            "</buildstatistics>\n"),
+        log=log,
+        meta_by_name={
+            base: META.replace("ARCH noarch", f"ARCH {arch}"),
+            gen: META.replace(
+                "NAME buildcrab-hello\n",
+                f"NAME {generated}\n").replace(
+                "ARCH noarch",
+                f"ARCH {generated_arch}").replace(
+                "PROVIDES buildcrab-hello",
+                f"PROVIDES {generated}"),
+        },
+    )
+    return kwargs, dict(project=project, arch=arch,
+                        backend="rpm", aux_project=aux_project)
+
+
+def _baselibs_diffs(*arm_args, **arm_kwargs):
+    kwargs, compare_kwargs = _baselibs_arm(
+        *arm_args, **arm_kwargs)
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        stock = write_snapshot(tmp / "stock", **kwargs)
+        engine = write_snapshot(tmp / "engine", **kwargs)
+        _package, diffs = compare_mod.compare(
+            stock, engine, **compare_kwargs)
+        return diffs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+_i586_project = "buildcrab:stage2-rpm-i586"
+_i586_aux = "buildcrab:stage2-rpm-i586-kernel"
+_diffs = _baselibs_diffs(
+    "i586", _i586_project, _i586_aux,
+    "buildcrab-hello-32bit", "x86_64", "x86_64")
+assert not _diffs, _diffs
+for _label, _generated, _gen_arch in (
+        ("suffix", "buildcrab-hello-64bit", "x86_64"),
+        ("output-arch", "buildcrab-hello-32bit", "i586")):
+    _diffs = _baselibs_diffs(
+        "i586", _i586_project, _i586_aux,
+        _generated, _gen_arch, "x86_64")
+    assert any("Wrote" in diff for diff in _diffs), (
+        _label, _diffs)
+for _hostarch in ("i586", "i686"):
+    _diffs = _baselibs_diffs(
+        "i586", _i586_project, _i586_aux,
+        "buildcrab-hello-32bit", "x86_64", _hostarch)
+    assert any("hostarch" in diff for diff in _diffs), (
+        _hostarch, _diffs)
+# Another leg: the generated shape without a Wrote line
+# diffs, with one it compares clean under the normal
+# hostarch rule, and an i586 hostarch there diffs.
+_diffs = _baselibs_diffs(
+    "x86_64", "buildcrab:stage2", None,
+    "buildcrab-hello-32bit", "x86_64", "x86_64")
+assert any("Wrote" in diff for diff in _diffs), _diffs
+_diffs = _baselibs_diffs(
+    "x86_64", "buildcrab:stage2", None,
+    "buildcrab-hello-32bit", "x86_64", "x86_64",
+    wrote_generated=True)
+assert not _diffs, _diffs
+_diffs = _baselibs_diffs(
+    "x86_64", "buildcrab:stage2",
+    None, "buildcrab-hello-32bit", "x86_64", "i586",
+    wrote_generated=True)
+assert any("hostarch" in diff for diff in _diffs), _diffs
+# Job history carries the same hostarch exception as
+# _statistics: x86_64 on the i586 leg, never i586/i686
+# there, and the build arch itself on other legs.
+for _arch, _hostarch, _modelled in (
+        ("i586", "x86_64", True),
+        ("i586", "i586", False),
+        ("i586", "i686", False),
+        ("x86_64", "x86_64", True),
+        ("x86_64", "i586", False),
+        ("aarch64", "aarch64", True),
+        ("aarch64", "x86_64", False)):
+    _root, _problem = _obs_model.parse_xml_document((
+        "<jobhistlist>"
+        '<jobhist package="buildcrab-hello" '
+        'endtime="1766000000" code="succeeded" '
+        f'hostarch="{_hostarch}"/></jobhistlist>').encode())
+    assert _problem is None, _problem
+    _jobs = _obs_model.job_history_modelled(
+        _root, "buildcrab-hello", _arch, "rpm")
+    assert (_jobs == [(1766000000, "succeeded")]) \
+        is _modelled, (_arch, _hostarch, _jobs)
 # Carried file language and postun placement canonicalize
 # for a generated baselibs package: stock drops FILELANGS
 # and misplaces postun onto the preun list, the engine

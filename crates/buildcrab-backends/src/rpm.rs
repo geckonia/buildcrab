@@ -2503,6 +2503,33 @@ impl RecipeBackend for RpmBackend {
                 reproducibility: ReproducibilityClaim::NotClaimed,
                 waived_differences: WAIVED,
             },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["ppc64le"],
+                mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
+                waived_differences: WAIVED,
+            },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["s390x"],
+                mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
+                waived_differences: WAIVED,
+            },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["riscv64"],
+                mode: ExecutionMode::EngineRoot,
+                reproducibility: ReproducibilityClaim::NotClaimed,
+                waived_differences: WAIVED,
+            },
         ];
         CLAIMED
     }

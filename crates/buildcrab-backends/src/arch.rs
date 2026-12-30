@@ -2206,10 +2206,19 @@ fn decode_ansi_c(content: &str) -> String {
             'r' => decoded.push('\r'),
             't' => decoded.push('\t'),
             'v' => decoded.push('\u{b}'),
-            'c' => {
-                chars.next();
-                decoded.push('\u{1}');
-            }
+            'c' => match chars.next() {
+                // Bash `\cX` is the control character X
+                // names (`\c?` is DEL, any other ASCII X
+                // is X & 0x1f); a missing or non-ASCII X
+                // names no character and decodes to the
+                // replacement, which spells no name or
+                // operator.
+                Some('?') => decoded.push('\u{7f}'),
+                Some(named) if named.is_ascii() => {
+                    decoded.push(char::from_u32(named as u32 & 0x1f).unwrap_or('\u{fffd}'));
+                }
+                _ => decoded.push('\u{fffd}'),
+            },
             'x' | 'u' | 'U' => {
                 let digits = match escape {
                     'x' => 2,
@@ -3874,11 +3883,17 @@ fn brace_sequence(interior: &str) -> Option<Vec<String>> {
         [start, end, step] => (*start, *end, Some(*step)),
         _ => return None,
     };
-    let step: i64 = match step {
-        Some(step) => step.parse().ok().filter(|step: &i64| *step != 0)?,
+    // Endpoints and the step parse as i64, the shape
+    // bash arithmetic carries; the sequence arithmetic
+    // runs in i128 so extreme endpoints and an
+    // i64::MIN step judge mathematically instead of
+    // overflowing or wrapping.
+    let step: i128 = match step {
+        Some(step) => i128::from(step.parse::<i64>().ok().filter(|step| *step != 0)?),
         None => 1,
     };
     if let (Ok(start_num), Ok(end_num)) = (start.parse::<i64>(), end.parse::<i64>()) {
+        let (start_num, end_num) = (i128::from(start_num), i128::from(end_num));
         let step = if end_num >= start_num {
             step.abs()
         } else {
@@ -3899,7 +3914,7 @@ fn brace_sequence(interior: &str) -> Option<Vec<String>> {
         Some(
             (0..count)
                 .map(|offset| {
-                    let value = start_num + offset as i64 * step;
+                    let value = start_num + offset as i128 * step;
                     if width > 0 {
                         format!("{value:0width$}")
                     } else {
@@ -3914,7 +3929,7 @@ fn brace_sequence(interior: &str) -> Option<Vec<String>> {
         if !start_char.is_ascii_alphabetic() || !end_char.is_ascii_alphabetic() {
             return None;
         }
-        let (start_num, end_num) = (start_char as i64, end_char as i64);
+        let (start_num, end_num) = (i128::from(start_char as u32), i128::from(end_char as u32));
         let step = if end_num >= start_num {
             step.abs()
         } else {
@@ -3927,7 +3942,9 @@ fn brace_sequence(interior: &str) -> Option<Vec<String>> {
         Some(
             (0..count)
                 .map(|offset| {
-                    char::from_u32((start_num + offset as i64 * step) as u32)
+                    u32::try_from(start_num + offset as i128 * step)
+                        .ok()
+                        .and_then(char::from_u32)
                         .unwrap_or('?')
                         .to_string()
                 })
@@ -8014,6 +8031,13 @@ fn ansi_c_units(content: &str) -> Vec<Option<char>> {
                     }
                     units.push(None);
                 }
+                // `\cX` consumes X with the escape: the
+                // unit is the control character it names,
+                // never X itself spelling an option.
+                Some('c') => {
+                    chars.next();
+                    units.push(Some('\0'));
+                }
                 Some(_) => units.push(Some('\0')),
                 None => break,
             },
@@ -9781,8 +9805,12 @@ impl ArchBackend {
 /// which are Arch rolling, so a non-Arch distro id or a
 /// distro release naming a fixed snapshot refuses instead
 /// of building against whatever the host mirrors serve.
+/// The id case selects no different repository set, so
+/// every ASCII-case spelling of arch/archlinux judges
+/// the same.
 fn provider_arch_target(request: &BuildRequest) -> Result<(), BackendError> {
-    if !matches!(request.distro().id(), "arch" | "archlinux")
+    let id = request.distro().id();
+    if !(id.eq_ignore_ascii_case("arch") || id.eq_ignore_ascii_case("archlinux"))
         || request.distro().release().is_some()
     {
         return Err(BackendError::Unsupported(format!(
@@ -10851,6 +10879,20 @@ mod tests {
         ] {
             let error = provider(&request.clone().with_distro(distro)).unwrap_err();
             assert!(error.to_string().contains("mkarchroot"), "{error}");
+        }
+        // The distro id case does not select a different
+        // host repository set: every ASCII-case spelling
+        // of arch/archlinux plans in provider mode.
+        for id in [
+            "arch",
+            "Arch",
+            "ARCH",
+            "archlinux",
+            "ArchLinux",
+            "ARCHLINUX",
+        ] {
+            let cased = request.clone().with_distro(DistroConfig::new(id).unwrap());
+            assert!(provider(&cased).is_ok(), "{id}");
         }
         // Dependency flags and a locationless resolved
         // dependency refuse naming the flag / -I.
@@ -21387,6 +21429,59 @@ mod tests {
         assert_eq!(declaration.outputs.len(), 1);
         assert_eq!(declaration.outputs[0].name, "hello");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brace_sequence_extreme_endpoints_do_not_overflow() {
+        // Endpoints and steps at the i64 extremes judge
+        // mathematically: an over-bound sequence supplies
+        // no judged name, an in-bound one supplies its
+        // exact values, and neither panics nor wraps.
+        assert_eq!(
+            brace_sequence("-9223372036854775808..9223372036854775807"),
+            None
+        );
+        assert_eq!(
+            brace_sequence("0..9223372036854775807..4611686018427387904"),
+            Some(vec!["0".to_owned(), "4611686018427387904".to_owned()])
+        );
+        assert_eq!(
+            brace_sequence("9223372036854775807..-9223372036854775808..9223372036854775807"),
+            Some(vec![
+                "9223372036854775807".to_owned(),
+                "0".to_owned(),
+                "-9223372036854775807".to_owned(),
+            ])
+        );
+        assert_eq!(
+            brace_sequence("0..10..-9223372036854775808"),
+            Some(vec!["0".to_owned()])
+        );
+        assert_eq!(
+            brace_sequence("a..z..-9223372036854775808"),
+            Some(vec!["a".to_owned()])
+        );
+    }
+
+    #[test]
+    fn ansi_c_control_escapes_decode_the_named_character() {
+        // Bash `\cX` is the control character X names:
+        // `\cp` is U+0010, `\c[` is ESC, `\c?` is DEL,
+        // `\c@` is NUL. A missing or non-ASCII X names no
+        // character and decodes to the replacement, which
+        // spells no name or operator.
+        assert_eq!(decode_ansi_c(r"\cp"), "\u{10}");
+        assert_eq!(decode_ansi_c(r"\c["), "\u{1b}");
+        assert_eq!(decode_ansi_c(r"\c?"), "\u{7f}");
+        assert_eq!(decode_ansi_c(r"\c@"), "\u{0}");
+        assert_eq!(decode_ansi_c(r"\cA"), "\u{1}");
+        assert_eq!(decode_ansi_c(r"\ca"), "\u{1}");
+        assert_eq!(decode_ansi_c(r"\c"), "\u{fffd}");
+        assert_eq!(decode_ansi_c("\\c\u{e9}"), "\u{fffd}");
+        // The unit judgement consumes X with the escape:
+        // `$'\c-v'` is a control character and `v`, never
+        // a `-` unit that could spell an option.
+        assert_eq!(ansi_c_units(r"\c-v"), vec![Some('\0'), Some('v')]);
     }
 
     #[test]

@@ -697,9 +697,11 @@ fn refuse_provider_epoch(request: &BuildRequest) -> Result<(), BackendError> {
 /// from the host Alpine repositories, with no release
 /// selection, so a non-Alpine distro id or a distro release
 /// refuses instead of building against whatever release the
-/// host repositories serve.
+/// host repositories serve. The id case selects no
+/// different repository set, so every ASCII-case spelling
+/// of alpine judges the same.
 fn provider_apk_target(request: &BuildRequest) -> Result<(), BackendError> {
-    if !matches!(request.distro().id(), "alpine" | "Alpine") || request.distro().release().is_some()
+    if !request.distro().id().eq_ignore_ascii_case("alpine") || request.distro().release().is_some()
     {
         return Err(BackendError::Unsupported(format!(
             "apk distro {:?} release {:?} cannot be honoured in \
@@ -1477,6 +1479,14 @@ mod tests {
         );
         let error = provider(&flagged).unwrap_err();
         assert!(error.to_string().contains("preinstall"), "{error}");
+        // The distro id case does not select a different
+        // host repository set: every ASCII-case spelling
+        // of Alpine plans in provider mode, as the deb
+        // provider judgement already reads its family.
+        for id in ["alpine", "Alpine", "ALPINE", "aLpInE"] {
+            let cased = request().with_distro(DistroConfig::new(id).unwrap());
+            assert!(provider(&cased).is_ok(), "{id}");
+        }
         // Checks off refuses as in the declaration-less plan.
         let error = provider(&request().with_checks(false)).unwrap_err();
         assert!(error.to_string().contains("checks=false"), "{error}");

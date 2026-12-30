@@ -196,13 +196,32 @@ impl ContainerInfo {
                 ));
             }
         }
+        // Magnitudes judge with shapes: a buildtime past
+        // the epoch plausibility ceiling and a priority
+        // past the 0..=99 stock range (the text shape
+        // holds `99 - priority`, the number shape the
+        // annotation priority itself) refuse instead of
+        // rendering a value stock never writes.
+        if self.buildtime > buildcrab_core::reproducible::MAX_SOURCE_DATE_EPOCH {
+            return Err(refuse(
+                "containerinfo buildtime is past the modelled epoch bound; refusing",
+            ));
+        }
         for repo in &self.repos {
             validate_url("repos url", &repo.url, &["http", "https"])?;
-            if let Some(RepoPriority::Text(priority)) = &repo.priority
-                && (priority.is_empty() || !priority.chars().all(|c| c.is_ascii_digit()))
-            {
+            let priority_ok = match &repo.priority {
+                None => true,
+                Some(RepoPriority::Number(priority)) => *priority <= 99,
+                Some(RepoPriority::Text(priority)) => {
+                    !priority.is_empty()
+                        && priority.chars().all(|c| c.is_ascii_digit())
+                        && (priority.len() == 1 || !priority.starts_with('0'))
+                        && priority.parse::<u64>().is_ok_and(|value| value <= 99)
+                }
+            };
+            if !priority_ok {
                 return Err(refuse(
-                    "containerinfo repos priority is not a modelled string; refusing",
+                    "containerinfo repos priority is not a modelled value; refusing",
                 ));
             }
         }
@@ -210,7 +229,8 @@ impl ContainerInfo {
             && (!file.ends_with(".tar")
                 || file.contains('/')
                 || file.contains('\\')
-                || file.len() <= ".tar".len())
+                || file.len() <= ".tar".len()
+                || matches!(file.strip_suffix(".tar"), Some("." | "..")))
         {
             return Err(refuse(
                 "containerinfo file is not a bare .tar name; refusing",
@@ -732,6 +752,18 @@ mod tests {
             // Priority shapes stock never writes.
             "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":\"-9\"}]}",
             "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":1.5}]}",
+            // Magnitudes past the modelled ranges: a
+            // buildtime past the epoch plausibility
+            // ceiling and priorities past the 0..=99
+            // stock range, in either shape.
+            "{\"buildtime\":4102444801}",
+            "{\"buildtime\":18446744073709551615}",
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":\"100\"}]}",
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":\"09\"}]}",
+            "{\"buildtime\":1,\"repos\":[{\"url\":\"https://example.invalid/\",\"priority\":100}]}",
+            // A file stem that is a dot segment.
+            "{\"buildtime\":1,\"file\":\"..tar\"}",
+            "{\"buildtime\":1,\"file\":\"...tar\"}",
         ] {
             assert!(ContainerInfo::parse(text).is_err(), "{text}");
         }

@@ -684,10 +684,14 @@ pub(crate) fn package_summaries_enabled(
 pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
     &["preinstall", "noinstall", "runscripts", "vminstall"];
 
-/// Init judgement shared by the image backends: metadata
-/// host_arch and the scheduler release counter shape. A
-/// host_arch differing from the target is a cross build
-/// and plans as one; no pair is allowlisted.
+/// Init judgement shared by the image backends (docker,
+/// kiwi, productcompose, preinstallimage): the scheduler
+/// release counter shape and the sbom/annotation field
+/// shapes. These backends model a cross build: a
+/// metadata host_arch differing from the target plans as
+/// one and no pair is allowlisted. The package backends
+/// (rpm, deb, arch, apk, flatpak) refuse a differing
+/// host_arch in [`validate_metadata`] instead.
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
     if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
         return Err(BackendError::Unsupported(format!(
@@ -834,17 +838,121 @@ pub(crate) fn refuse_modulemd_sidecar_in(dir: &Path, label: &str) -> Result<(), 
     }
 }
 
-pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError> {
-    let path = recipe_inside_sources(request)?;
-    std::fs::read_to_string(&path)
-        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))
-}
-
-/// Recipe-text bound for the YAML-consuming backends
-/// (productcompose, flatpak manifest, modulemd sidecar):
-/// a recipe past it refuses naming the bound instead of
+/// Recipe-text bound for every backend recipe and the
+/// recipe-adjacent text a backend judges whole (control,
+/// series, baselibs config, generated changelog): a file
+/// past it refuses naming the bound instead of
 /// materialising without limit.
 pub(crate) const MAX_RECIPE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bound for `_scmsync.obsinfo`: the file carries one
+/// `mtime:` line among a few identity lines, so a file
+/// past this refuses naming the bound.
+const MAX_SCM_OBSINFO_BYTES: usize = 64 * 1024;
+
+/// Why opening a judged regular file refused, for the
+/// caller to name in its own error shape.
+pub(crate) enum OpenRegularError {
+    Io(std::io::Error),
+    NotRegular,
+}
+
+/// Why a bounded read refused, for the caller to name in
+/// its own error shape.
+enum BoundedReadError {
+    Io(std::io::Error),
+    NotRegular,
+    OverBound,
+}
+
+impl From<OpenRegularError> for BoundedReadError {
+    fn from(error: OpenRegularError) -> Self {
+        match error {
+            OpenRegularError::Io(error) => Self::Io(error),
+            OpenRegularError::NotRegular => Self::NotRegular,
+        }
+    }
+}
+
+/// Open `path` for reading and judge the descriptor
+/// regular before returning it: on unix the open is
+/// non-blocking, so a FIFO or device swapped in for the
+/// judged file refuses instead of blocking the open or
+/// streaming without limit. With `no_follow`, on unix a
+/// final symlink refuses at the open instead of being
+/// read through, however the name was swapped after any
+/// earlier check; off unix `no_follow` has no open-time
+/// effect, so only the caller's earlier check refuses a
+/// static symlink there and a swapped-in one is read
+/// through.
+pub(crate) fn open_regular(
+    path: &Path,
+    no_follow: bool,
+) -> Result<std::fs::File, OpenRegularError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if no_follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = no_follow;
+    let file = options.open(path).map_err(OpenRegularError::Io)?;
+    if !file.metadata().map_err(OpenRegularError::Io)?.is_file() {
+        return Err(OpenRegularError::NotRegular);
+    }
+    Ok(file)
+}
+
+/// Read `path` whole, at most `bound` bytes, through
+/// [`open_regular`]: a non-regular swap refuses at the
+/// open, and growth under the read still refuses at the
+/// bound.
+fn read_bounded(path: &Path, bound: usize, no_follow: bool) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read;
+    let mut file = open_regular(path, no_follow)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(bound as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > bound {
+        return Err(BoundedReadError::OverBound);
+    }
+    Ok(bytes)
+}
+
+/// Read one recipe-adjacent text file whole inside
+/// [`MAX_RECIPE_TEXT_BYTES`], refusing past the bound
+/// naming `what` and the bound.
+pub(crate) fn read_bounded_text(path: &Path, what: &str) -> Result<String, BackendError> {
+    let bytes = read_bounded(path, MAX_RECIPE_TEXT_BYTES, false).map_err(|error| {
+        BackendError::InvalidRecipe(match error {
+            BoundedReadError::Io(error) => format!("cannot read {what}: {error}"),
+            BoundedReadError::NotRegular => {
+                format!("cannot read {what}: not a regular file")
+            }
+            BoundedReadError::OverBound => {
+                format!("{what} is over the {MAX_RECIPE_TEXT_BYTES} byte recipe bound; refusing")
+            }
+        })
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        BackendError::InvalidRecipe(format!(
+            "cannot read {what}: stream did not contain valid UTF-8"
+        ))
+    })
+}
+
+pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError> {
+    let path = recipe_inside_sources(request)?;
+    read_bounded_text(&path, "recipe")
+}
 /// Expanded-node bound for one YAML recipe, counted
 /// through anchor/alias expansion: an alias-amplified
 /// recipe refuses at the bound instead of exhausting
@@ -1059,13 +1167,16 @@ pub(crate) fn validate_distro_settings(
     Ok(())
 }
 
-/// Scheduler metadata every backend accepts: package,
-/// disturl, incarnation, buildtime and vcs are recorded
-/// identity the adapter renders into `_buildenv`; the one
-/// field a plan must judge is `host_arch` -- a host arch
-/// differing from the target is a cross build no backend
-/// models, refused by name instead of silently building
-/// native.
+/// Scheduler metadata the package backends (rpm, deb,
+/// arch, apk, flatpak) accept: package, disturl,
+/// incarnation, buildtime and vcs are recorded identity
+/// the adapter renders into `_buildenv`; the one field a
+/// plan must judge is `host_arch` -- a host arch
+/// differing from the target is a cross build these
+/// backends do not model, refused by name instead of
+/// silently building native. The image backends model
+/// cross builds and judge metadata in
+/// [`validate_image_init`] instead.
 pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
     if request.metadata().container_annotation().is_some() {
         return Err(BackendError::Unsupported(
@@ -1444,8 +1555,30 @@ pub(crate) fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError>
     if !metadata.is_file() {
         return Err(refuse("_scmsync.obsinfo is not a regular file"));
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| refuse("_scmsync.obsinfo is not readable UTF-8"))?;
+    // The read itself is bounded, and on unix no-follow:
+    // a name swapped for a symlink or a padded file after
+    // the check above refuses instead of reading outside
+    // the sources or materialising without limit. Off
+    // unix the bound still applies and the check above
+    // refuses a static symlink, but a swapped-in one is
+    // read through.
+    let bytes = read_bounded(&path, MAX_SCM_OBSINFO_BYTES, true).map_err(|error| match error {
+        BoundedReadError::OverBound => refuse(&format!(
+            "_scmsync.obsinfo is over the {MAX_SCM_OBSINFO_BYTES} byte bound"
+        )),
+        BoundedReadError::NotRegular => refuse("_scmsync.obsinfo is not a regular file"),
+        BoundedReadError::Io(error) => {
+            #[cfg(not(unix))]
+            let _ = &error;
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return refuse("_scmsync.obsinfo is not a regular file");
+            }
+            refuse("_scmsync.obsinfo is not readable UTF-8")
+        }
+    })?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| refuse("_scmsync.obsinfo is not readable UTF-8"))?;
     let mut mtime: Option<u64> = None;
     for line in text.lines() {
         let Some(value) = line.strip_prefix("mtime:") else {
@@ -2318,6 +2451,45 @@ mod tests {
             error.to_string().contains("container_annotation"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn recipe_and_scm_reads_refuse_past_their_bounds() {
+        // A recipe past the shared recipe-text bound
+        // refuses naming the bound instead of
+        // materialising whole, whatever the backend; a
+        // recipe at the bound reads whole. The scm
+        // obsinfo is one mtime line: a padded file past
+        // its bound and a symlinked obsinfo refuse
+        // instead of being read through.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-bounded-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let request = test_request("recipe", dir.clone(), "x86_64", "openSUSE:Factory");
+        std::fs::write(dir.join("recipe"), "x".repeat(MAX_RECIPE_TEXT_BYTES)).unwrap();
+        assert_eq!(read_recipe(&request).unwrap().len(), MAX_RECIPE_TEXT_BYTES);
+        std::fs::write(dir.join("recipe"), "x".repeat(MAX_RECIPE_TEXT_BYTES + 1)).unwrap();
+        let error = read_recipe(&request).map(|text| text.len()).unwrap_err();
+        assert!(error.to_string().contains("byte"), "{error}");
+        assert!(error.to_string().contains("bound"), "{error}");
+        std::fs::write(
+            dir.join("_scmsync.obsinfo"),
+            format!("mtime: 1767225600\n# {}\n", "x".repeat(128 * 1024)),
+        )
+        .unwrap();
+        let error = scm_timestamp(&request).unwrap_err();
+        assert!(error.to_string().contains("_scmsync.obsinfo"), "{error}");
+        assert!(error.to_string().contains("bound"), "{error}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("_scmsync.obsinfo")).unwrap();
+            std::fs::write(dir.join("outside.obsinfo"), "mtime: 1767225600\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.obsinfo"), dir.join("_scmsync.obsinfo"))
+                .unwrap();
+            assert!(scm_timestamp(&request).is_err());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

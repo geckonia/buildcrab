@@ -119,7 +119,9 @@ use buildcrab_core::contract::{
     BuildRequest, ExecutionMode, ReproducibilityClaim, is_system_tree_ancestor,
 };
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
-use buildcrab_core::runner::{SPAWN_BUSY_WAIT, StepText, spawn_retry_busy};
+use buildcrab_core::runner::{
+    SPAWN_BUSY_WAIT, StepText, kill_process_group, spawn_retry_busy_until,
+};
 use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 use deb822_lossless::{Deb822, Paragraph};
 use opensuse_spec_model::baselibs::{
@@ -128,10 +130,11 @@ use opensuse_spec_model::baselibs::{
 };
 
 use super::{
-    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, provider_root_option, provider_spec,
-    read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
-    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
+    OpenRegularError, check_unique, open_regular, provider_declaration_check, provider_dirs_step,
+    provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
+    provider_root_option, provider_spec, read_bounded_text, read_recipe, staged_recipe_dir,
+    validate_bare_filename, validate_distro_settings, validate_recipe_name, validate_request,
+    validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -1337,16 +1340,26 @@ fn judge_obscpio(path: &Path) -> Result<ObscpioJudged, BackendError> {
     const MAX_CONTROL_BYTES: usize = 1024 * 1024;
     let malformed =
         |detail: String| BackendError::InvalidRecipe(format!("debian.obscpio: {detail}"));
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| malformed(format!("cannot be stat-ed: {error}")))?;
-    if metadata.len() > MAX_ARCHIVE_BYTES {
+    // Descriptor-judged like every judged read: a FIFO or
+    // device swapped in after the caller's regular-file
+    // check refuses at the open instead of blocking it,
+    // and the bound judges the opened file's length, not
+    // a name another file can be swapped under.
+    let file = open_regular(path, false).map_err(|error| {
+        malformed(match error {
+            OpenRegularError::Io(error) => format!("cannot be opened: {error}"),
+            OpenRegularError::NotRegular => "is not a regular file".into(),
+        })
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|error| malformed(format!("cannot be stat-ed: {error}")))?
+        .len();
+    if len > MAX_ARCHIVE_BYTES {
         return Err(malformed(format!(
-            "{} bytes is over the {MAX_ARCHIVE_BYTES} byte overlay bound",
-            metadata.len()
+            "{len} bytes is over the {MAX_ARCHIVE_BYTES} byte overlay bound"
         )));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|error| malformed(format!("cannot be opened: {error}")))?;
     let mut input = std::io::BufReader::new(file);
     // Duplicate/conflict index over entry names: one trie
     // node per distinct component path, so judging deep
@@ -2032,9 +2045,7 @@ fn check_source_siblings(
             }
             b"baselibs-deb.conf" => {
                 regular(&entry)?;
-                let text = std::fs::read_to_string(entry.path()).map_err(|error| {
-                    BackendError::InvalidRecipe(format!("cannot read baselibs-deb.conf: {error}"))
-                })?;
+                let text = read_bounded_text(&entry.path(), "baselibs-deb.conf")?;
                 siblings.baselibs = Some(parse_baselibs_config(&text, what)?);
             }
             b"build.origtar" if control_form => {
@@ -2421,32 +2432,71 @@ pub fn select_changes_file(stem: &str, candidates: &[String]) -> Option<String> 
     by_key.get(remaining[0]).map(|name| (*name).clone())
 }
 
+/// Wall bound for one host `zstd` conversion: the
+/// archive and its decompression are each byte-capped,
+/// and a hung tool refuses at the bound instead of
+/// blocking declaration, as every step execution is
+/// bounded.
+const ZSTD_CONVERSION_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Convert one `.tar.zst` transform archive to base64
-/// plain tar with the host `zstd`, bounded on both sides:
-/// stock debtransform decompresses on the worker host,
-/// and the build root has no `zstd` binary to do it
-/// in-root. The archive travels on the tool's stdin,
-/// never as a path argument, so no host path spelling
-/// (spaces, a leading dash, a Windows drive path) is the
-/// tool's to parse; the harness readers feed stdin the
-/// same way. A missing host tool, an over-bound archive,
-/// or a corrupt stream refuses naming the file, with the
-/// tool's bounded stderr in the refusal when it fails.
+/// plain tar with the host `zstd`, bounded on both sides
+/// and in wall time: stock debtransform decompresses on
+/// the worker host, and the build root has no `zstd`
+/// binary to do it in-root. The archive travels on the
+/// tool's stdin, never as a path argument, so no host
+/// path spelling (spaces, a leading dash, a Windows
+/// drive path) is the tool's to parse; the harness
+/// readers feed stdin the same way. A missing host tool,
+/// an over-bound archive, a corrupt stream, or a tool
+/// that does not finish inside the bound refuses naming
+/// the file, with the tool's bounded stderr in the
+/// refusal when it fails.
 fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> {
+    convert_zst_archive_with(path, name, Path::new("zstd"), ZSTD_CONVERSION_BOUND)
+}
+
+fn convert_zst_archive_with(
+    path: &Path,
+    name: &str,
+    program: &Path,
+    bound: std::time::Duration,
+) -> Result<String, BackendError> {
     use std::io::Read;
     const MAX_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_STDERR_BYTES: usize = 4096;
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
-    if metadata.len() > MAX_BYTES {
+    // The bound covers the whole conversion from entry --
+    // open, spawn retry, wait, and drains -- so no phase
+    // before the wait loop can spend unbounded time the
+    // deadline never sees.
+    let deadline = std::time::Instant::now() + bound;
+    let hung = || {
+        BackendError::Unsupported(format!(
+            ".dsc: host zstd conversion of {name} did not finish within \
+             {bound:?}; refusing instead of blocking declaration"
+        ))
+    };
+    // Descriptor-judged like every judged read: a FIFO or
+    // device swapped in after the caller's regular-file
+    // check refuses at the non-blocking open instead of
+    // blocking it before any deadline could fire, and the
+    // bound judges the opened file's length.
+    let input = open_regular(path, false).map_err(|error| {
+        BackendError::InvalidRecipe(match error {
+            OpenRegularError::Io(error) => format!("cannot read {name}: {error}"),
+            OpenRegularError::NotRegular => format!("cannot read {name}: not a regular file"),
+        })
+    })?;
+    let len = input
+        .metadata()
+        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?
+        .len();
+    if len > MAX_BYTES {
         return Err(BackendError::Unsupported(format!(
-            ".dsc: {name} is {} bytes, over the {MAX_BYTES} byte zstd conversion bound",
-            metadata.len()
+            ".dsc: {name} is {len} bytes, over the {MAX_BYTES} byte zstd conversion bound"
         )));
     }
-    let input = std::fs::File::open(path)
-        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read {name}: {error}")))?;
-    let mut command = std::process::Command::new("zstd");
+    let mut command = std::process::Command::new(program);
     // Host tool, scrubbed environment: only PATH reaches
     // it, so ambient variables cannot change conversion.
     command.env_clear();
@@ -2458,28 +2508,59 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // Own process group on unix, so the bound kills the
+    // whole group: a grandchild holding a pipe dies with
+    // the tool instead of leaving the detached drain
+    // threads (and their buffered stdout) blocked until
+    // it closes the pipes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     // The host tool being replaced refuses exec busy
     // transiently, like any step program; retry bounded
-    // instead of refusing the archive on the race.
-    let mut child = spawn_retry_busy(&mut command, SPAWN_BUSY_WAIT).map_err(|error| {
-        BackendError::Unsupported(format!(
-            ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
-        ))
-    })?;
-    // Feed stdin and drain stderr on their own threads
-    // while this thread drains stdout: an archive past a
-    // pipe buffer on any side must not deadlock the rest.
-    // Stderr keeps only a bounded diagnostic prefix and
-    // drains past it, so a flooding tool cannot grow
-    // memory through the error path either.
+    // instead of refusing the archive on the race, and
+    // never past the conversion deadline.
+    let retry_deadline = std::time::Instant::now()
+        .checked_add(SPAWN_BUSY_WAIT)
+        .map_or(deadline, |busy| busy.min(deadline));
+    let mut child =
+        spawn_retry_busy_until(&mut command, Some(retry_deadline)).map_err(|error| {
+            if std::time::Instant::now() >= deadline {
+                hung()
+            } else {
+                BackendError::Unsupported(format!(
+                    ".dsc: {name} is a zstd archive and the host zstd tool cannot run: {error}"
+                ))
+            }
+        })?;
+    let pid = child.id();
+    // Feed stdin and drain stdout/stderr on their own
+    // threads, reporting over channels: an archive past
+    // a pipe buffer on any side must not deadlock the
+    // rest, and the deadline below bounds the whole
+    // conversion -- a tool that hangs holding a pipe
+    // open, closes its pipes and then hangs, or leaves a
+    // grandchild holding a pipe after exiting refuses at
+    // the bound instead of blocking declaration in a
+    // read, a wait, or a join. Stderr keeps only a
+    // bounded diagnostic prefix and drains past it, so a
+    // flooding tool cannot grow memory through the error
+    // path either. A disconnected channel is a thread
+    // panic and refuses by name in the same shape on
+    // every side, never as empty stderr or a bare
+    // not-readable claim.
+    let (writer_sender, writer) = std::sync::mpsc::sync_channel(1);
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let copied = std::io::copy(&mut input.take(MAX_BYTES + 1), &mut stdin);
         drop(stdin);
-        copied
+        let _ = writer_sender.send(copied);
     });
+    let (stderr_sender, stderr_reader) = std::sync::mpsc::sync_channel(1);
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stderr_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
@@ -2492,44 +2573,85 @@ fn convert_zst_archive(path: &Path, name: &str) -> Result<String, BackendError> 
                 Err(_) => break,
             }
         }
-        kept
+        let _ = stderr_sender.send(kept);
     });
-    let mut plain = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut plain);
-    if read.is_err() || plain.len() as u64 > MAX_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = writer.join();
-        let _ = stderr_reader.join();
-        return Err(BackendError::Unsupported(match read {
+    let (stdout_sender, stdout_reader) = std::sync::mpsc::sync_channel(1);
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    std::thread::spawn(move || {
+        let mut plain = Vec::new();
+        let read = stdout_pipe
+            .by_ref()
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut plain);
+        let _ = stdout_sender.send(read.map(|_| plain));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(hung());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(error) => {
-                format!(".dsc: host zstd conversion of {name} failed reading stdout: {error}")
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Unsupported(format!(
+                    ".dsc: host zstd conversion of {name} failed: {error}"
+                )));
             }
-            Ok(_) => {
-                format!(".dsc: {name} decompresses over the {MAX_BYTES} byte zstd conversion bound")
-            }
-        }));
-    }
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = writer.join();
-            let _ = stderr_reader.join();
+        }
+    };
+    let remaining = |deadline: std::time::Instant| {
+        deadline.saturating_duration_since(std::time::Instant::now())
+    };
+    let fed = match writer.recv_timeout(remaining(deadline)) {
+        Ok(fed) => fed,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_group(pid);
+            return Err(hung());
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("zstd stdin writer panicked"))
+        }
+    };
+    let stderr = match stderr_reader.recv_timeout(remaining(deadline)) {
+        Ok(stderr) => stderr,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_group(pid);
+            return Err(hung());
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             return Err(BackendError::Unsupported(format!(
-                ".dsc: host zstd conversion of {name} failed: {error}"
+                ".dsc: host zstd conversion of {name} failed: zstd stderr reader panicked"
             )));
         }
     };
-    let fed = writer
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("zstd stdin writer panicked")));
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let plain = match stdout_reader.recv_timeout(remaining(deadline)) {
+        Ok(Ok(plain)) if plain.len() as u64 <= MAX_BYTES => plain,
+        Ok(Ok(_)) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: {name} decompresses over the {MAX_BYTES} byte zstd conversion bound"
+            )));
+        }
+        Ok(Err(error)) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: host zstd conversion of {name} failed reading stdout: {error}"
+            )));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_group(pid);
+            return Err(hung());
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: host zstd conversion of {name} failed: zstd stdout reader panicked"
+            )));
+        }
+    };
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
         let detail = detail
@@ -2921,9 +3043,7 @@ fn declare_transform(
             .map(|(dir, _)| dir)
             .unwrap_or_default();
         let physical = inside_sources(request, &parent.join(series_name), "patch series")?;
-        let text = std::fs::read_to_string(&physical).map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read patch series: {error}"))
-        })?;
+        let text = read_bounded_text(&physical, "patch series")?;
         let mut seen = HashSet::new();
         for line in text.lines() {
             let line = match line.find('#') {
@@ -2997,9 +3117,7 @@ fn declare_transform(
             &parent.join("debian.control"),
             "debian.control overlay",
         )?;
-        let text = std::fs::read_to_string(&physical).map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read debian.control: {error}"))
-        })?;
+        let text = read_bounded_text(&physical, "debian.control")?;
         let control = parse_control(&text, "debian.control", dpkg_arch(request.arch()))?;
         if control.source != source {
             return Err(BackendError::InvalidRecipe(format!(
@@ -3119,9 +3237,7 @@ fn declare_transform(
             .and_then(|name| candidates.iter().find(|entry| entry.name == name).copied());
         if let Some(entry) = chosen {
             let physical = inside_sources(request, &parent.join(&entry.name), ".changes file")?;
-            let text = std::fs::read_to_string(&physical).map_err(|error| {
-                BackendError::InvalidRecipe(format!("cannot read .changes: {error}"))
-            })?;
+            let text = read_bounded_text(&physical, ".changes")?;
             if debian_changelog_heading(&text) {
                 if text
                     .chars()
@@ -4181,8 +4297,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         ));
     }
     let recipe_path = recipe_inside_sources(request)?;
-    let text = std::fs::read_to_string(&recipe_path)
-        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+    let text = read_bounded_text(&recipe_path, "recipe")?;
     let text = unsigned_dsc_text(&text)?;
     let dsc = parse(&text, ".dsc")?;
     let mut paragraphs = dsc.paragraphs();
@@ -4691,9 +4806,10 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
         .any(|name| name == "debian.control")
     {
         (
-            std::fs::read_to_string(source_root.join("debian.control")).map_err(|error| {
-                BackendError::InvalidRecipe(format!("cannot read debian.control overlay: {error}"))
-            })?,
+            read_bounded_text(
+                &source_root.join("debian.control"),
+                "debian.control overlay",
+            )?,
             "debian.control",
         )
     } else if let Some(judged) = &siblings.obscpio
@@ -10896,6 +11012,100 @@ mod tests {
                     && message.contains("unsupported format")),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_zst_archive_refuses_a_hung_host_tool_at_the_bound() {
+        // A host tool that hangs holding its pipes open
+        // refuses at the conversion bound instead of
+        // blocking declaration in the stdout read or the
+        // wait.
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _request) = transform_fixture(TRANSFORM_DSC, &[]);
+        let archive = dir.join("debian.tar.zst");
+        write_zstd(&archive, b"plain tar payload");
+        let fake = dir.join("fake-zstd");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let error = convert_zst_archive_with(
+            &archive,
+            "debian.tar.zst",
+            &fake,
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "conversion took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        // A tool that exits leaving a grandchild holding
+        // stdout open refuses at the same bound instead
+        // of blocking in the drain, and the bound kills
+        // the whole process group: the grandchild never
+        // survives to write its marker, so no detached
+        // drain thread or buffered stdout leaks per
+        // attempt.
+        let marker = dir.join("grandchild-ran");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n(sleep 1; touch '{}') &\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let error = convert_zst_archive_with(
+            &archive,
+            "debian.tar.zst",
+            &fake,
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "conversion took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived the bound");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_zst_archive_refuses_a_fifo_archive_at_the_open() {
+        // An archive swapped for a FIFO after the caller's
+        // regular-file judgement refuses at the
+        // non-blocking, descriptor-judged open instead of
+        // blocking in it before any deadline exists.
+        let (dir, _request) = transform_fixture(TRANSFORM_DSC, &[]);
+        let fifo = dir.join("debian.tar.zst");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo fixture failed with {made}");
+        let started = std::time::Instant::now();
+        let error = convert_zst_archive_with(
+            &fifo,
+            "debian.tar.zst",
+            Path::new("zstd"),
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "conversion took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("not a regular file"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -32,6 +32,9 @@ tree-sitter-bash = "0.25"
 url = "2.5"
 yaml_serde = "0.10"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.8.2"
 

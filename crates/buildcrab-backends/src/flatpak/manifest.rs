@@ -58,8 +58,15 @@ pub struct Manifest {
     /// reproducible profile can refuse composition it does not
     /// pin to the declared epoch.
     pub appstream_compose: Option<bool>,
-    /// Version from the `#!BuildVersion:` comment, `0` when absent.
+    /// Version from the `#!BuildVersion:` comment. Stock
+    /// defaults a missing comment to `0`; the absence is
+    /// recorded in [`Self::build_version_declared`] so an
+    /// explicit `0` and a missing comment stay distinct
+    /// and a rewritten manifest carries the comment only
+    /// when the recipe stated it.
     pub build_version: String,
+    /// Whether the recipe stated `#!BuildVersion:`.
+    pub build_version_declared: bool,
     /// Top-level `build-options` as written, reduced to
     /// the env carriers. Modelled so the reproducible
     /// profile can judge a canonical-key override; every
@@ -155,7 +162,7 @@ pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest,
             crate::MAX_RECIPE_TEXT_BYTES
         )));
     }
-    let (build_version, body) = extract_build_version(format, content)?;
+    let (build_version, build_version_declared, body) = extract_build_version(format, content)?;
     if format == ManifestFormat::Yaml {
         crate::judge_yaml_bounds(&body, "flatpak manifest YAML")?;
     }
@@ -175,7 +182,7 @@ pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest,
             manifest_parse_error("JSON", location)
         })?,
     };
-    raw.into_manifest(build_version)
+    raw.into_manifest(build_version, build_version_declared)
 }
 
 fn manifest_parse_error(format: &str, location: Option<(usize, usize)>) -> BackendError {
@@ -192,11 +199,15 @@ fn manifest_parse_error(format: &str, location: Option<(usize, usize)>) -> Backe
 /// document marker) and remove it from the body. The same line
 /// after manifest content starts is content, not a declaration;
 /// root anchor/tag property lines are not scanned, so a version
-/// comment after one is not recognised.
+/// comment after one is not recognised. Stock defaults a
+/// missing comment to version `0` (a JSON manifest can carry
+/// no comment at all); the declared flag records whether the
+/// recipe stated it. The modelled shape is stock's: digit
+/// components joined by single dots, any component count.
 fn extract_build_version(
     format: ManifestFormat,
     content: &str,
-) -> Result<(String, String), BackendError> {
+) -> Result<(String, bool, String), BackendError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut version: Option<String> = None;
     let mut body = String::with_capacity(content.len());
@@ -251,7 +262,8 @@ fn extract_build_version(
             }
         }
     }
-    Ok((version.unwrap_or_else(|| "0".into()), body))
+    let declared = version.is_some();
+    Ok((version.unwrap_or_else(|| "0".into()), declared, body))
 }
 
 /// Raw manifest keys. Hyphenated keys carry underscore aliases:
@@ -318,7 +330,11 @@ struct RawManifest {
 }
 
 impl RawManifest {
-    fn into_manifest(self, build_version: String) -> Result<Manifest, BackendError> {
+    fn into_manifest(
+        self,
+        build_version: String,
+        build_version_declared: bool,
+    ) -> Result<Manifest, BackendError> {
         for (key, present) in [
             ("build-runtime", self.build_runtime),
             ("build-extension", self.build_extension),
@@ -404,6 +420,7 @@ impl RawManifest {
             metadata: self.metadata,
             appstream_compose: self.appstream_compose,
             build_version,
+            build_version_declared,
             build_options: self
                 .build_options
                 .map_or_default(|options| options.into_build_options()),
@@ -855,6 +872,29 @@ modules:
         let error = yaml(&text).unwrap_err();
         assert!(error.to_string().contains("bound"), "{error}");
         assert!(!error.to_string().contains("lol"), "{error}");
+    }
+
+    #[test]
+    fn build_version_absence_is_recorded_not_stamped_as_zero() {
+        // Stock defaults a missing BuildVersion to `0`;
+        // the declaration records the absence so an
+        // explicit `0` stays distinct from no comment.
+        let absent = yaml(
+            "app-id: org.example.App\nruntime: org.gnome.Platform\n\
+             sdk: org.gnome.Sdk\nruntime-version: '1'\ncommand: app\nmodules: []\n",
+        )
+        .unwrap();
+        assert_eq!(absent.build_version, "0");
+        assert!(!absent.build_version_declared);
+        let explicit = yaml(
+            "#!BuildVersion: 0\napp-id: org.example.App\n\
+             runtime: org.gnome.Platform\nsdk: org.gnome.Sdk\n\
+             runtime-version: '1'\ncommand: app\nmodules: []\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.build_version, "0");
+        assert!(explicit.build_version_declared);
+        assert_ne!(absent, explicit);
     }
 
     #[test]

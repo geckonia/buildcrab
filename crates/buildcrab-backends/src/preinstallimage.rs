@@ -1098,15 +1098,19 @@ impl RecipeBackend for PreinstallImageBackend {
         // solver-recorded header digests and rides as $2, so
         // no package name is ever shell-quoted.
         // Under the profile the info artifact pins mode
-        // 0644 and the epoch mtime, and a pre-existing
-        // output is removed first so no ambient mode or
-        // symlink target survives the write.
+        // 0644 and the epoch mtime. Either way the
+        // writer-owned output is removed first and
+        // created exclusively (noclobber), so no ambient
+        // mode or symlink target survives the write and
+        // a replanted symlink refuses instead of being
+        // written through.
         let info_script = match request.source_date_epoch() {
             Some(epoch) => format!(
-                "rm -f \"$1\" && printf %s \"$2\" > \"$1\" && chmod 0644 \"$1\" \
+                "rm -f \"$1\" && (set -C; printf %s \"$2\" > \"$1\") \
+                 && test -f \"$1\" && test ! -L \"$1\" && chmod 0644 \"$1\" \
                  && touch -d @{epoch} \"$1\""
             ),
-            None => "printf %s \"$2\" > \"$1\"".to_owned(),
+            None => "rm -f \"$1\" && (set -C; printf %s \"$2\" > \"$1\")".to_owned(),
         };
         let info_step = Step::build(
             "preinstallimage-info",
@@ -2220,6 +2224,7 @@ mod tests {
             );
         }
         let info = script(&plan, "preinstallimage-info");
+        assert!(info.contains("set -C"), "{info}");
         assert!(info.contains("chmod 0644"), "{info}");
         assert!(info.contains("touch -d @1767225600"), "{info}");
         let compress = script(&plan, "preinstallimage-compress");

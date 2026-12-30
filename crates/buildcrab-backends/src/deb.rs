@@ -3800,16 +3800,21 @@ const ARCHIVE_JUDGE_SH: &str = r#"judge_members() {
     }' "$4"
 }
 judge_tar() {
-  tar --quoting-style=escape -tf "$2" > "$4.names" \
+  # The list siblings are predictable names beside a
+  # caller-chosen path; create them exclusively so a
+  # planted symlink is replaced, never written through.
+  rm -f "$4.names" "$4.verbose"
+  (set -C; tar --quoting-style=escape -tf "$2" > "$4.names") \
     || { echo "cannot list $3" >&2; return 1; }
-  tar --quoting-style=escape --numeric-owner -tvf "$2" > "$4.verbose" \
+  (set -C; tar --quoting-style=escape --numeric-owner -tvf "$2" > "$4.verbose") \
     || { echo "cannot list $3" >&2; return 1; }
   judge_members "$1" "$3" "$4.names" "$4.verbose"
 }
 judge_zip() {
-  unzip -Z1 -- "$2" > "$4.names" \
+  rm -f "$4.names" "$4.verbose"
+  (set -C; unzip -Z1 -- "$2" > "$4.names") \
     || { echo "cannot list $3" >&2; return 1; }
-  unzip -Z -l -- "$2" > "$4.verbose" \
+  (set -C; unzip -Z -l -- "$2" > "$4.verbose") \
     || { echo "cannot list $3" >&2; return 1; }
   judge_members "$1" "$3" "$4.names" "$4.verbose"
 }
@@ -3846,6 +3851,14 @@ fn transform_step(
     const SCRIPT_HEAD: &str = r#"set -euo pipefail
 umask 0022
 fail() { echo "debtransform: $1" >&2; exit 1; }
+# Exclusive writer for generated files under the
+# host-staged transform directory: remove the
+# writer-owned name and create it with noclobber, so a
+# planted symlink is replaced or refused, never written
+# through. Append lists below are created through it
+# once; no recipe code runs during this step, so the
+# appends that follow write the file just created.
+exclusive() { rm -f "$1"; (set -C; cat > "$1"); }
 # The one tar writer for archives this step generates:
 # member order bytewise, owners zero, member mtimes
 # clamped to the epoch (older member mtimes preserved,
@@ -3867,25 +3880,32 @@ out=$build/deb-transform; staging=$build/deb-debian
 zip_converted=
 origtree=$build/deb-orig; extracted=$build/deb-source
 rm -rf "$staging" "$origtree" "$extracted" "$build/deb-debtar-tmp" "$build/deb-zip-tmp"
+[ ! -L "$out" ] || fail "deb-transform directory is a symlink"
 mkdir -p "$out" "$staging/debian" "$origtree"
+[ ! -L "$out" ] || fail "deb-transform directory is a symlink"
 rm -f "$out/$orig" "$out/$artifact" "$out/debian.tar" "$build/$orig" \
-  "$build/$artifact" "$build/$dsc"
+  "$build/$artifact" "$build/$dsc" "$out/.tar-plain" "$out/.debtar-plain" \
+  "$out/.zip-list.names" "$out/.zip-list.verbose" \
+  "$out/.orig-list.names" "$out/.orig-list.verbose" \
+  "$out/.debtar-list.names" "$out/.debtar-list.verbose" \
+  "$out/.debtar-files" "$out/.provided-files" "$out/.changelog" \
+  "$out/.orig-clamped" "$out/.diff" "$out/.staging-files"
 # A zstd archive was converted host-side at declaration
 # (the root carries no zstd binary); decode its plain tar.
 tarpath=$src/$tarfile
 tarconverted=$(get tar-converted)
 if [ -n "$tarconverted" ]; then
-  base64 -d "$out/$tarconverted" > "$out/.tar-plain" \
+  base64 -d "$out/$tarconverted" | exclusive "$out/.tar-plain" \
     || fail "cannot decode converted $tarfile"
   tarpath=$out/.tar-plain
 fi
 # The orig tarball, converted to gzip as stock converts it.
 case $tarfile in
-  *.tar.gz|*.tgz) cp "$tarpath" "$out/$orig" ;;
-  *.tar) gzip -n -c "$tarpath" > "$out/$orig" ;;
-  *.tar.bz2) bzip2 -dc "$tarpath" | gzip -n > "$out/$orig" ;;
-  *.tar.xz) xz -dc "$tarpath" | gzip -n > "$out/$orig" ;;
-  *.tar.zst) gzip -n -c "$tarpath" > "$out/$orig" ;;
+  *.tar.gz|*.tgz) exclusive "$out/$orig" < "$tarpath" ;;
+  *.tar) gzip -n -c "$tarpath" | exclusive "$out/$orig" ;;
+  *.tar.bz2) bzip2 -dc "$tarpath" | gzip -n | exclusive "$out/$orig" ;;
+  *.tar.xz) xz -dc "$tarpath" | gzip -n | exclusive "$out/$orig" ;;
+  *.tar.zst) gzip -n -c "$tarpath" | exclusive "$out/$orig" ;;
   *.zip)
     command -v unzip >/dev/null 2>&1 || fail "unzip not in build root; cannot convert $tarfile"
     judge_zip zip "$tarpath" "$tarfile" "$out/.zip-list" \
@@ -3893,7 +3913,7 @@ case $tarfile in
     mkdir -p "$build/deb-zip-tmp"
     unzip -q -o -d "$build/deb-zip-tmp" -- "$tarpath" \
       || fail "cannot extract $tarfile"
-    (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n > "$out/$orig") \
+    (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n) | exclusive "$out/$orig" \
       || fail "cannot convert $tarfile"
     # The extracted tree stays for the clamped rewrite
     # after the epoch derivation below: the epoch is not
@@ -3920,7 +3940,8 @@ if [ -e "$origroot/debian" ] && [ ! -d "$origroot/debian" ]; then
   fail "debian in $tarfile is not a directory"
 fi
 tab=$(printf '\t')
-: > "$out/.debtar-files"; : > "$out/.provided-files"
+exclusive "$out/.debtar-files" < /dev/null
+exclusive "$out/.provided-files" < /dev/null
 in_debtar() { grep -qxF "$1" "$out/.debtar-files"; }
 in_provided() { grep -qxF "$1" "$out/.provided-files"; }
 # Quilt extraction removes any debian/ tree the orig
@@ -3945,7 +3966,7 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
   converted=$(awk -F '\t' -v n="$name" \
     '$1 == "debtar-converted" && $2 == n { print $3; exit }' "$manifest")
   if [ -n "$converted" ]; then
-    base64 -d "$out/$converted" > "$out/.debtar-plain" \
+    base64 -d "$out/$converted" | exclusive "$out/.debtar-plain" \
       || fail "cannot decode converted $name"
     archive=$out/.debtar-plain
   fi
@@ -4052,8 +4073,8 @@ fi
 # fake entry below dates at the epoch, never wall time.
 "#;
     const SCRIPT_TAIL: &str = r#"if [ -n "$zip_converted" ]; then
-  (cd "$build/deb-zip-tmp" && clamped_tar -cf - . \
-     | gzip -n > "$out/.orig-clamped") \
+  (cd "$build/deb-zip-tmp" && clamped_tar -cf - . | gzip -n) \
+    | exclusive "$out/.orig-clamped" \
     || fail "cannot convert $tarfile"
   mv "$out/.orig-clamped" "$out/$orig"
   rm -rf "$build/deb-zip-tmp"
@@ -4077,7 +4098,7 @@ awk -v source="$source" -v version="$version" -v date="$date" '
       print "";
     }
   }
-  { print }' "$staging/debian/changelog" > "$out/.changelog" \
+  { print }' "$staging/debian/changelog" | exclusive "$out/.changelog" \
   || fail "debian/changelog top entry is not $source (version)"
 mv "$out/.changelog" "$staging/debian/changelog"
 test "$(dpkg-parsechangelog -l "$staging/debian/changelog" -S Source)" = "$source" \
@@ -4108,7 +4129,7 @@ if [ "$format" = quilt ]; then
       || fail "debian/source is not a directory"
   fi
   mkdir -p "$staging/debian/source"
-  printf '3.0 (quilt)\n' > "$staging/debian/source/format"
+  printf '3.0 (quilt)\n' | exclusive "$staging/debian/source/format"
   while IFS= read -r line <&3 || [ -n "$line" ]; do
     case $line in "patch$tab"*) rest=${line#*"$tab"} ;; *) continue ;; esac
     rest=${rest#*"$tab"}; patch_src=${rest%%"$tab"*}; patch=${rest#*"$tab"}
@@ -4140,13 +4161,14 @@ if [ "$format" = quilt ]; then
     cp "$out/generated-series" "$staging/debian/patches/series"
   fi
   (cd "$staging" && find . -mindepth 1 -maxdepth 1 -printf '%f\0' | sort -z \
-     | clamped_tar --null -T - -cf "$out/debian.tar") \
+     | clamped_tar --null -T - -cf -) | exclusive "$out/debian.tar" \
     || fail "cannot create the debian tarball"
-  gzip -n9 -c "$out/debian.tar" > "$out/$artifact"
+  gzip -n9 -c "$out/debian.tar" | exclusive "$out/$artifact"
   rm -f "$out/debian.tar"
 else
-  diff=$out/.diff; : > "$diff"
-  (cd "$staging" && find . -type f | sed 's|^\./||' | sort) > "$out/.staging-files"
+  diff=$out/.diff; exclusive "$diff" < /dev/null
+  (cd "$staging" && find . -type f | sed 's|^\./||' | sort) \
+    | exclusive "$out/.staging-files"
   while IFS= read -r rel <&3 || [ -n "$rel" ]; do
     file=$staging/$rel
     case $rel in
@@ -4244,13 +4266,15 @@ else
       "$src/$patch" >> "$diff" || fail "cannot read patch $patch"
   done 3< "$manifest"
   if [ -s "$diff" ]; then
-    gzip -n9 -c "$diff" > "$out/$artifact"
+    gzip -n9 -c "$diff" | exclusive "$out/$artifact"
   fi
   rm -f "$diff"
 fi
 # Append the checksum fields for the generated files to
 # the rewritten .dsc skeleton, and place the orig tarball
 # beside the extracted tree so the source rebuild finds it.
+[ -f "$out/$dsc" ] && [ ! -L "$out/$dsc" ] \
+  || fail "generated .dsc skeleton is not a regular file"
 files=$orig
 [ -f "$out/$artifact" ] && files="$files $artifact"
 for field in Checksums-Sha1 Checksums-Sha256 Files; do
@@ -4265,12 +4289,14 @@ for field in Checksums-Sha1 Checksums-Sha256 Files; do
     printf ' %s %s %s\n' "$hash" "$size" "$file" >> "$out/$dsc"
   done
 done
-cp "$out/$orig" "$build/$orig"
+exclusive "$build/$orig" < "$out/$orig"
 # The generated source artifact beside it: stock keeps
 # the generated .debian.tar.gz/.diff.gz as a collected
 # artifact, while dpkg-buildpackage rebuilds the source
 # under its own compression (.debian.tar.xz).
-if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
+if [ -f "$out/$artifact" ]; then
+  exclusive "$build/$artifact" < "$out/$artifact"
+fi
 "#;
     let script = format!(
         "{SCRIPT_HEAD}{ARCHIVE_JUDGE_SH}{SCRIPT_BODY}{EPOCH_DERIVE_SCRIPT}\n\
@@ -5004,14 +5030,21 @@ while [ $# -ge 3 ]; do
       fail "$tar does not carry exactly one top directory"
     fi
     (cd "$top" && pristine-tar gentar "$root/build.origtar/$delta" \
-      "$root/../$output") \
+      "$tmp/output") \
       || { rm -rf "$tmp"; fail "pristine-tar recreation of $output failed"; }
+    # Publish by hard link: the export name was judged
+    # absent before judging/extraction, and a name planted
+    # meanwhile refuses instead of being overwritten or
+    # written through.
+    ln "$tmp/output" "../$output" \
+      || { rm -rf "$tmp"; fail "$output already exists beside the source root"; }
     rm -rf "$tmp"
   else
-    gzip -n -c "build.origtar/$tar" > "../$output" \
+    (set -C; gzip -n -c "build.origtar/$tar" > "../$output") \
       || fail "cannot gzip $tar"
   fi
-  test -f "../$output" || fail "$output was not exported"
+  test -f "../$output" && test ! -L "../$output" \
+    || fail "$output was not exported"
 done
 rm -rf build.origtar
 "#;
@@ -5377,7 +5410,7 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     || fail 'cannot render the changelog epoch as a Build-Date'; \
     tmp=../.buildcrab-buildinfo.tmp; \
     test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
-    awk -v date=\"$date\" -v epoch=\"$SOURCE_DATE_EPOCH\" ' \
+    (set -C; awk -v date=\"$date\" -v epoch=\"$SOURCE_DATE_EPOCH\" ' \
     /^Build-Date: / { count++; \
     if ($0 !~ /^Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9][0-9] (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [+-][0-9][0-9][0-9][0-9]$/) exit 1; \
     print \"Build-Date: \" date; field = \"Build-Date\"; prev = field; next } \
@@ -5400,8 +5433,10 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     prev = \"\" } \
     else { field = \"\"; prev = \"\" } \
     print } \
-    END { if (count != 1 || present != 1 || envcount != 1) exit 1 }' \"$buildinfo\" > \"$tmp\" \
+    END { if (count != 1 || present != 1 || envcount != 1) exit 1 }' \"$buildinfo\" > \"$tmp\") \
     || { rm -f \"$tmp\"; fail '.buildinfo does not carry exactly one RFC 2822 Build-Date line and the derived epoch in Environment'; }; \
+    [ -f \"$tmp\" ] && [ ! -L \"$tmp\" ] \
+    || { rm -f \"$tmp\"; fail 'Build-Date pin temp file exists'; }; \
     chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .buildinfo mode'; }; \
     name=${buildinfo##*/}; size=$(stat -c %s \"$tmp\") \
     || { rm -f \"$tmp\"; fail 'cannot size the pinned .buildinfo'; }; \
@@ -5411,7 +5446,7 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     ctmp=../.buildcrab-changes.tmp; \
     test ! -e \"$ctmp\" && test ! -L \"$ctmp\" \
     || { rm -f \"$tmp\"; fail 'Build-Date pin temp file exists'; }; \
-    awk -v name=\"$name\" -v size=\"$size\" -v md5=\"$md5\" -v sha1=\"$sha1\" -v sha256=\"$sha256\" ' \
+    (set -C; awk -v name=\"$name\" -v size=\"$size\" -v md5=\"$md5\" -v sha1=\"$sha1\" -v sha256=\"$sha256\" ' \
     /^[ \t]*$/ { field = \"\"; print; next } \
     /^[^ \t]/ { field = $0; sub(/:.*/, \"\", field); \
     lower = tolower(field); sub(/[ \t]+$/, \"\", lower); \
@@ -5431,11 +5466,17 @@ const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
     || present[\"Checksums-Sha1\"] > 1) exit 1; \
     if (seen[\"Checksums-Sha256\"] != 1 || seen[\"Files\"] != 1) exit 1; \
     if (present[\"Checksums-Sha1\"] == 1 && seen[\"Checksums-Sha1\"] != 1) exit 1 }' \
-    \"$changes\" > \"$ctmp\" \
+    \"$changes\" > \"$ctmp\") \
     || { rm -f \"$tmp\" \"$ctmp\"; fail '.changes checksum rows naming the .buildinfo are not the modelled shape'; }; \
+    [ -f \"$ctmp\" ] && [ ! -L \"$ctmp\" ] \
+    || { rm -f \"$tmp\" \"$ctmp\"; fail 'Build-Date pin temp file exists'; }; \
     chmod 0644 \"$ctmp\" || { rm -f \"$tmp\" \"$ctmp\"; fail 'cannot pin .changes mode'; }; \
-    mv \"$tmp\" \"$buildinfo\" || fail 'cannot replace .buildinfo with the pinned copy'; \
-    mv \"$ctmp\" \"$changes\" || fail 'cannot replace .changes with the recomputed copy'; };";
+    rm -f \"$buildinfo\" && ln \"$tmp\" \"$buildinfo\" \
+    || fail 'cannot replace .buildinfo with the pinned copy'; \
+    rm -f \"$tmp\"; \
+    rm -f \"$changes\" && ln \"$ctmp\" \"$changes\" \
+    || fail 'cannot replace .changes with the recomputed copy'; \
+    rm -f \"$ctmp\"; };";
 
 /// The Build-Date pin step after the build step: derive
 /// the epoch from the same final changelog and pin the
@@ -5540,13 +5581,19 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
         || fail \"changelog source does not match the .dsc Source\"; \
         test \"$(dpkg-parsechangelog -S Version)\" = \"$2\" \
         || fail \"changelog version does not match the .dsc Version\"; \
-        awk -v src=\"$1\" -v ver=\"$2\" -v stamped=\"$3\" \
+        (set -C; awk -v src=\"$1\" -v ver=\"$2\" -v stamped=\"$3\" \
         'NR == 1 { prefix = src \" (\" ver \")\"; \
         if (substr($0, 1, length(prefix)) != prefix) exit 1; \
         $0 = src \" (\" stamped \")\" substr($0, length(prefix) + 1) } \
-        { print }' debian/changelog > debian/changelog.buildcrab-tmp \
+        { print }' debian/changelog > debian/changelog.buildcrab-tmp) \
         || fail \"changelog top entry is not source (version)\"; \
-        mv debian/changelog.buildcrab-tmp debian/changelog; \
+        test -f debian/changelog.buildcrab-tmp \
+        && test ! -L debian/changelog.buildcrab-tmp \
+        || fail \"stamp temp file is a symlink\"; \
+        rm -f debian/changelog \
+        && ln debian/changelog.buildcrab-tmp debian/changelog \
+        || fail \"cannot replace debian/changelog with the stamped copy\"; \
+        rm -f debian/changelog.buildcrab-tmp; \
         test \"$(dpkg-parsechangelog -S Version)\" = \"$3\" \
         || fail \"stamped changelog version does not parse back\"";
     Ok(Step::build(
@@ -5673,10 +5720,13 @@ const BASELIBS_SCRIPT: &str = "
         case $package in *-devel) ;; *) \
         printf '#!/bin/sh' > \"$tmp/root/DEBIAN/postinst\"; \
         chmod 755 \"$tmp/root/DEBIAN/postinst\" ;; esac; \
-        dpkg-deb --build \"$tmp/root\" \"$output\" >/dev/null \
+        dpkg-deb --build \"$tmp/root\" \"$tmp/output.deb\" >/dev/null \
         || { rm -rf \"$tmp\"; fail \"cannot build $output\"; }; \
+        ln \"$tmp/output.deb\" \"$output\" \
+        || { rm -rf \"$tmp\"; fail \"$output already exists\"; }; \
         rm -rf \"$tmp\"; \
-        test -f \"$output\" || fail \"$output was not generated\"; \
+        test -f \"$output\" && test ! -L \"$output\" \
+        || fail \"$output was not generated\"; \
         done";
 
 /// The post-build lintian step, as stock build-recipe-dsc

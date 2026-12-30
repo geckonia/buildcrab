@@ -44,7 +44,16 @@ fi
 [ -e "$log" ] && [ ! -f "$log" ] && { echo "rpmlint: log is not a regular file: $log" >&2; exit 1; }
 rpmlint=/opt/testing/bin/rpmlint
 [ -x "$rpmlint" ] || rpmlint=/usr/bin/rpmlint
+[ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
 mkdir -p "$dir" || exit 1
+[ -L "$dir" ] && { echo "rpmlint: log directory is a symlink: $dir" >&2; exit 1; }
+# The report lands in a private temp first and publishes
+# exclusively afterwards: rpmlint runs recipe-adjacent
+# tooling, so a symlink planted at the log meanwhile must
+# never be written through or lose the report to an
+# unlinked inode.
+tmp=$(mktemp "$dir/.rpmlint.log.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
 # A legacyversion baselibs artifact reaches the step as
 # its dated-release glob pattern; expand pattern
 # arguments in-root, leaving an unmatched pattern literal
@@ -62,14 +71,14 @@ while [ "$i" -lt "$n" ]; do
 done
 linted=
 if [ $# -eq 0 ]; then
-  echo 'no binary packages to lint' > "$log" || exit 1
+  echo 'no binary packages to lint' > "$tmp" || exit 1
   ret=0
 elif [ ! -x "$rpmlint" ]; then
-  echo 'rpmlint not installed in build root; skipping rpmlint' > "$log" || exit 1
+  echo 'rpmlint not installed in build root; skipping rpmlint' > "$tmp" || exit 1
   ret=0
 else
   echo; echo "RPMLINT report:"; echo "==============="
-  "$rpmlint" --info "$@" > "$log" 2>&1; ret=$?
+  "$rpmlint" --info "$@" > "$tmp" 2>&1; ret=$?
   linted=1
 fi
 # Pin canonical metadata on every write path, preserving
@@ -77,7 +86,16 @@ fi
 # never replaces a lint failure with success or the
 # reverse.
 pin=0
-chmod 644 "$log" || pin=1
+rm -f "$log" || pin=1
+if [ $pin -eq 0 ]; then
+  (set -C; cat "$tmp" > "$log") || pin=1
+fi
+if [ $pin -eq 0 ] && { [ ! -f "$log" ] || [ -L "$log" ]; }; then
+  pin=1
+fi
+if [ $pin -eq 0 ]; then
+  chmod 644 "$log" || pin=1
+fi
 if [ $pin -eq 0 ] && [ -n "$epoch_mtime" ]; then
   # GNU touch takes @epoch; BSD touch takes an ISO
   # timestamp, which BSD date derives from the epoch.
@@ -91,7 +109,7 @@ if [ $pin -eq 0 ] && [ -n "$epoch_mtime" ]; then
     touch -d "$iso" "$log"
   } || pin=1
 fi
-cat "$log"
+cat "$tmp"
 [ -n "$linted" ] && echo
 if [ $pin -ne 0 ]; then
   echo "rpmlint: cannot pin log mode/mtime: $log" >&2
@@ -110,6 +128,7 @@ mod tests {
         stdout: String,
         stderr: String,
         log: Option<String>,
+        log_is_symlink: bool,
         metadata: Option<(u32, u64)>,
     }
 
@@ -136,7 +155,10 @@ mod tests {
                 let stub = dir.join("rpmlint-stub");
                 std::fs::write(
                     &stub,
-                    format!("#!/bin/sh\necho \"stub rpmlint output: $@\"\nexit {ret}\n"),
+                    format!(
+                        "#!/bin/sh\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target.log; rm -f {0}/OTHER/rpmlint.log; ln -s {0}/target.log {0}/OTHER/rpmlint.log; fi\necho \"stub rpmlint output: $@\"\nexit {ret}\n",
+                        dir.display()
+                    ),
                 )
                 .unwrap();
                 std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -169,6 +191,9 @@ mod tests {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             log: std::fs::read_to_string(&log).ok(),
+            log_is_symlink: std::fs::symlink_metadata(&log)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
             metadata: std::fs::metadata(&log).ok().map(|metadata| {
                 (
                     metadata.permissions().mode() & 0o777,
@@ -359,6 +384,31 @@ mod tests {
         assert_eq!(run.code, Some(1), "{}", run.stderr);
         assert!(run.stderr.contains("symlink"), "{}", run.stderr);
         assert_eq!(run.log.as_deref(), Some("stale\n"));
+        // A symlink planted at the log while rpmlint runs
+        // is never written through: publish replaces it
+        // exclusively, the log carries the report, and the
+        // target keeps its stale content (read back via
+        // the log path only if the symlink survived).
+        let run = run_script(
+            "replanted-log",
+            Some(0),
+            &["demo.rpm"],
+            "1765972800",
+            "1765972801",
+            |log| {
+                std::fs::write(log.parent().unwrap().parent().unwrap().join("plant"), "").unwrap();
+            },
+        );
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.log.as_deref(),
+            Some("stub rpmlint output: --info demo.rpm\n")
+        );
+        assert_eq!(run.metadata, Some((0o644, 1_765_972_801)));
+        assert!(
+            !run.log_is_symlink,
+            "planted symlink must not survive publish"
+        );
         let run = run_script("directory-log", Some(0), &[], "", "", |log| {
             std::fs::create_dir_all(log).unwrap();
         });

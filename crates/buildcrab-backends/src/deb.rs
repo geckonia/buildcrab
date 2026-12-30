@@ -12671,6 +12671,8 @@ mod tests {
             .unwrap();
         let steps = plan.build_steps();
         assert_eq!(steps[0].id, "deb-origtar");
+        let origtar_args = format!("{:?}", steps[0].command.args());
+        assert!(origtar_args.contains("ln -T"), "{origtar_args}");
         assert_eq!(steps[1].id, "dpkg-buildpackage");
         assert_eq!(steps[1].command.program(), "/bin/sh");
         let build_args = format!("{:?}", steps[1].command.args());

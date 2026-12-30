@@ -1010,7 +1010,18 @@ pub(crate) mod tests {
         for index in (0..40_000u32).rev() {
             data.extend_from_slice(&record(&format!("SCHILY.xattr.user.a{index:06}"), b"v"));
         }
+        // The time bound pins the linear duplicate scan: a
+        // quadratic keyword scan over 40k records takes
+        // seconds even before sorting, the hashed scan
+        // milliseconds; the bound is generous against a
+        // slow shared runner and still separates the two.
+        let started = std::time::Instant::now();
         let sorted = sort_pax_records(&data, false).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "40k-record sort took {:?}",
+            started.elapsed()
+        );
         assert_eq!(sorted.len(), data.len());
         let records = parse_pax_records(&sorted).unwrap();
         assert_eq!(records.len(), 40_000);

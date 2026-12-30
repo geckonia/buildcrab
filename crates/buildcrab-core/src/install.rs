@@ -730,6 +730,21 @@ pub trait StepExecutor {
     /// these; the default ignores them.
     fn declare_build_directories(&mut self, _directories: &[std::path::PathBuf]) {}
 
+    /// Prepare the root for the build steps, after install
+    /// steps and the [`StepExecutor::declare_build_directories`]
+    /// announcement, before the first build step. An executor
+    /// that touches root trees before building — handing
+    /// ownership to the build user, perturbing payload
+    /// directory order — does that work here, not inside the
+    /// first `run_step`: the engine snapshots pre-existing
+    /// artifacts for freshness after this preparation, so an
+    /// engine touch (a chown moves the inode change time
+    /// even to the same owner) cannot resurrect a stale
+    /// artifact as produced. The default prepares nothing.
+    fn prepare_build_steps(&mut self) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+
     fn run_step(
         &mut self,
         step: &Step,

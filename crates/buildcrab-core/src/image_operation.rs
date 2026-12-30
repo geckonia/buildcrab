@@ -34,7 +34,7 @@ use crate::paths::{
 
 use sha2::{Digest, Sha256};
 
-use crate::runner::PosixPath;
+use crate::runner::{PosixPath, kill_process_group};
 
 /// One typed image-backend operation. Paths are
 /// root-relative; the executor resolves them against the
@@ -534,6 +534,15 @@ pub(crate) fn run_bounded_tool(
         command.stdout(Stdio::piped());
     }
     command.stderr(Stdio::piped());
+    // Own process group on unix, so the bound kills the
+    // whole group: a grandchild holding a pipe dies with
+    // the tool instead of leaving the reader joins
+    // blocked until it closes the pipes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -593,11 +602,19 @@ pub(crate) fn run_bounded_tool(
             String::from_utf8_lossy(&kept).into_owned()
         })
     });
+    let pid = child.id();
     let deadline = Instant::now() + timeout;
     let mut failure: Option<String> = None;
+    let mut exited_after_deadline = false;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                // The exit may only be observed after the
+                // deadline; that is a timeout, not a
+                // success the poll happened to miss.
+                exited_after_deadline = Instant::now() >= deadline;
+                break Some(status);
+            }
             Ok(None) => {
                 if overflow.load(Ordering::SeqCst) {
                     failure = Some(format!(
@@ -617,6 +634,7 @@ pub(crate) fn run_bounded_tool(
                     ));
                 }
                 if failure.is_some() {
+                    kill_process_group(pid);
                     let _ = child.kill();
                     break child.wait().ok();
                 }
@@ -624,11 +642,17 @@ pub(crate) fn run_bounded_tool(
             }
             Err(error) => {
                 failure = Some(format!("cannot wait for {program}: {error}"));
+                kill_process_group(pid);
                 let _ = child.kill();
                 break child.wait().ok();
             }
         }
     };
+    // The tool is done; its process group ends with it.
+    // A grandchild still holding stdout, stderr, or
+    // stdin would otherwise block the joins below past
+    // every bound the poll loop enforced.
+    kill_process_group(pid);
     if let Some(writer) = writer {
         let _ = writer.join();
     }
@@ -638,6 +662,30 @@ pub(crate) fn run_bounded_tool(
     let stderr = stderr_reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
+    // Recheck the bounds after exit and drain: a tool
+    // that overflowed the capture, grew the output file
+    // past its bound, or only exited after the deadline
+    // between polls refuses here instead of publishing
+    // a truncated capture as whole.
+    if failure.is_none() && overflow.load(Ordering::SeqCst) {
+        failure = Some(format!(
+            "{program} stdout exceeds the {TOOL_STDOUT_CAP} byte capture bound; stopped"
+        ));
+    }
+    if failure.is_none()
+        && let Some(tmp) = &stdout_temp
+        && std::fs::metadata(tmp).map(|meta| meta.len()).unwrap_or(0) > TOOL_FILE_CAP
+    {
+        failure = Some(format!(
+            "{program} output file exceeds the {TOOL_FILE_CAP} byte bound; stopped"
+        ));
+    }
+    if failure.is_none() && exited_after_deadline {
+        failure = Some(format!(
+            "{program} timed out after {}s; stopped",
+            timeout.as_secs()
+        ));
+    }
     if let Some(failure) = failure {
         if let Some(tmp) = &stdout_temp {
             let _ = std::fs::remove_file(tmp);
@@ -1189,28 +1237,138 @@ fn sbom_suffix(format: &str) -> &str {
     if format == "cyclonedx" { "cdx" } else { format }
 }
 
-/// A sidecar this run published, with the pre-existing
-/// bytes it replaced when there were any: on a later
-/// failure the pre-existing file restores exactly and a
-/// sidecar this run created new is removed, so a failed
-/// generation preserves what was there and ships no
-/// partial set.
+/// A file this run published, moved, or removed, with
+/// what stood at its name before: on a later failure
+/// the pre-existing shape restores exactly -- bytes
+/// and mode, a symlink's target, or the moved-aside
+/// original itself -- and a file this run created new
+/// is removed, so a failed run preserves what was
+/// there and ships no partial set.
 struct MadeFile {
     path: PathBuf,
-    replaced: Option<Vec<u8>>,
+    replaced: Replaced,
+}
+
+enum Replaced {
+    /// Nothing stood at the name; restore removes it.
+    Absent,
+    /// A regular file's bytes and mode.
+    Bytes { bytes: Vec<u8>, mode: Option<u32> },
+    /// A symlink's target; restore relinks it.
+    Symlink(PathBuf),
+    /// The original moved aside to this backup name
+    /// (a removed archive or sidecar); restore renames
+    /// it back, success discards it.
+    Backup(PathBuf),
 }
 
 fn restore_made(made: &[MadeFile]) {
-    for file in made {
+    for file in made.iter().rev() {
         match &file.replaced {
-            Some(bytes) => {
-                let _ = write_atomic(&file.path, bytes);
-            }
-            None => {
+            Replaced::Absent => {
                 let _ = std::fs::remove_file(&file.path);
+            }
+            Replaced::Bytes { bytes, mode } => {
+                if write_atomic(&file.path, bytes).is_ok()
+                    && let Some(mode) = mode
+                {
+                    let _ = set_mode(&file.path, *mode);
+                }
+            }
+            Replaced::Symlink(target) => {
+                let _ = std::fs::remove_file(&file.path);
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(target, &file.path);
+                }
+            }
+            Replaced::Backup(backup) => {
+                let _ = std::fs::remove_file(&file.path);
+                let _ = std::fs::rename(backup, &file.path);
             }
         }
     }
+}
+
+/// Success path for moved-aside originals: the backups
+/// leave, the published set stands.
+fn discard_made(made: &[MadeFile]) {
+    for file in made {
+        if let Replaced::Backup(backup) = &file.replaced {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+}
+
+/// Judge what stands at `path` before this run
+/// replaces it, for exact restore. A shape that cannot
+/// restore exactly -- an unreadable regular file, a
+/// hardlink whose other name would keep the old bytes
+/// under a broken identity, a non-regular file --
+/// refuses before anything overwrites it.
+fn capture_replaced(path: &Path) -> Result<Replaced, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Replaced::Absent);
+        }
+        Err(error) => {
+            return Err(format!(
+                "existing {} cannot be judged to preserve it; refusing to overwrite: {error}",
+                path.display()
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        let target = std::fs::read_link(path).map_err(|error| {
+            format!(
+                "existing symlink {} cannot be read to preserve it; refusing to overwrite: {error}",
+                path.display()
+            )
+        })?;
+        return Ok(Replaced::Symlink(target));
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "existing {} is not a regular file; refusing to overwrite",
+            path.display()
+        ));
+    }
+    if hardlinked(path) {
+        return Err(format!(
+            "existing {} is hardlinked; refusing to overwrite a shared inode",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!(
+            "existing {} cannot be read to preserve it; refusing to overwrite: {error}",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    Ok(Replaced::Bytes { bytes, mode })
+}
+
+/// Move `path` aside to an exclusive backup name in
+/// `dir`, returning the backup path. The original
+/// shape -- file, symlink, hardlink -- survives the
+/// rename exactly for restore.
+fn move_to_backup(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let (backup, file) = exclusive_temp_file(dir, "restore")
+        .map_err(|error| io_error("cannot stage restore backup for", path, &error))?;
+    drop(file);
+    std::fs::rename(path, &backup).map_err(|error| {
+        let _ = std::fs::remove_file(&backup);
+        io_error("cannot move aside", path, &error)
+    })?;
+    Ok(backup)
 }
 
 /// One `generate_sbom` run publishing one sidecar. The
@@ -1306,11 +1464,11 @@ fn generate_one_sbom(
         })
         .to_string(),
     );
-    let replaced = if is_symlink(output) {
-        None
-    } else {
-        std::fs::read(output).ok()
-    };
+    // Judge the pre-existing sidecar for exact restore
+    // before publishing over it: a symlink restores as
+    // a symlink, an unreadable or hardlinked sidecar
+    // refuses here with the original standing.
+    let replaced = capture_replaced(output)?;
     write_atomic(output, document.as_bytes())?;
     Ok(MadeFile {
         path: output.to_path_buf(),
@@ -1461,6 +1619,8 @@ fn sbom_generate(
             .to_string(),
         );
         restore_made(&made);
+    } else {
+        discard_made(&made);
     }
     result
 }
@@ -1506,13 +1666,36 @@ fn kiwi_container_postprocess(
                     }
                 });
             uncompress?;
+            // Every name this loop creates, moves, or
+            // removes joins the restore set, so a later
+            // failure brings the `.xz` and its sidecar
+            // back and takes the uncompressed archive
+            // and its sidecar away again.
+            made.push(MadeFile {
+                path: tar.clone(),
+                replaced: Replaced::Absent,
+            });
             set_mode(&tar, 0o644)?;
             let xz_sidecar = PathBuf::from(format!("{}.sha256", xz.display()));
-            if xz_sidecar.exists() {
+            if xz_sidecar.exists() || is_symlink(&xz_sidecar) {
+                let backup = move_to_backup(&xz_sidecar, &dir)?;
+                made.push(MadeFile {
+                    path: xz_sidecar,
+                    replaced: Replaced::Backup(backup),
+                });
+                let tar_sidecar = PathBuf::from(format!("{}.sha256", tar.display()));
+                let replaced = capture_replaced(&tar_sidecar)?;
                 write_sha256_sidecar(&tar)?;
-                let _ = std::fs::remove_file(&xz_sidecar);
+                made.push(MadeFile {
+                    path: tar_sidecar,
+                    replaced,
+                });
             }
-            let _ = std::fs::remove_file(&xz);
+            let backup = move_to_backup(&xz, &dir)?;
+            made.push(MadeFile {
+                path: xz,
+                replaced: Replaced::Backup(backup),
+            });
         }
         let archives = container_archives(&dir)?;
         if archives.is_empty() {
@@ -1550,7 +1733,7 @@ fn kiwi_container_postprocess(
             write_atomic(&info, render_containerinfo(&record).as_bytes())?;
             made.push(MadeFile {
                 path: info,
-                replaced: None,
+                replaced: Replaced::Absent,
             });
         }
         if let Some(spec) = sbom {
@@ -1570,6 +1753,8 @@ fn kiwi_container_postprocess(
             .to_string(),
         );
         restore_made(&made);
+    } else {
+        discard_made(&made);
     }
     result
 }
@@ -2099,6 +2284,145 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sbom_restore_preserves_symlink_and_refuses_unreadable_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("sbom-restore");
+        std::fs::write(root.join("image.docker.tar"), b"tar").unwrap();
+        // A generator that succeeds for cyclonedx and
+        // fails for spdx, so the second format's failure
+        // restores the first format's sidecar.
+        let tool = root.join("generate_sbom");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\ncase \"$*\" in *spdx*) exit 1;; *) echo '{\"a\":1}';; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BTreeMap::from([(
+            "BUILDCRAB_GENERATE_SBOM".to_owned(),
+            tool.to_string_lossy().into_owned(),
+        )]);
+        let spec = SbomSpec {
+            dist: None,
+            configdir: None,
+            arch: None,
+            vcs: None,
+            disturl: None,
+            buildtime: None,
+            no_files_generation: false,
+            formats: vec!["cyclonedx".into(), "spdx".into()],
+            exclusive: false,
+        };
+        let operation = ImageOperation::SbomGenerate {
+            target: SbomTarget::Archive {
+                archive: posix("/image.docker.tar"),
+                archive_flag: "--container-docker-archive".into(),
+                outputs: vec![
+                    ("cyclonedx".into(), posix("/image.docker.cdx.json")),
+                    ("spdx".into(), posix("/image.docker.spdx.json")),
+                ],
+            },
+            spec: spec.clone(),
+        };
+        // A pre-existing symlink sidecar restores as a
+        // symlink to the same target, never deleted and
+        // never written through.
+        std::fs::write(root.join("target.json"), b"existing").unwrap();
+        std::os::unix::fs::symlink("target.json", root.join("image.docker.cdx.json")).unwrap();
+        let error = run_image_operation(&operation, &root, &env).unwrap_err();
+        assert!(error.contains("generate_sbom failed"), "{error}");
+        assert_eq!(
+            std::fs::read_link(root.join("image.docker.cdx.json")).unwrap(),
+            PathBuf::from("target.json")
+        );
+        assert_eq!(
+            std::fs::read(root.join("target.json")).unwrap(),
+            b"existing"
+        );
+        assert!(!root.join("image.docker.spdx.json").exists());
+        // An unreadable sidecar refuses before anything
+        // overwrites it; its bytes and mode stand.
+        std::fs::remove_file(root.join("image.docker.cdx.json")).unwrap();
+        std::fs::write(root.join("image.docker.cdx.json"), b"existing").unwrap();
+        std::fs::set_permissions(
+            root.join("image.docker.cdx.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let error = run_image_operation(&operation, &root, &env).unwrap_err();
+        assert!(error.contains("cannot be read to preserve"), "{error}");
+        std::fs::set_permissions(
+            root.join("image.docker.cdx.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("image.docker.cdx.json")).unwrap(),
+            b"existing"
+        );
+        // A hardlinked sidecar refuses the same way.
+        std::fs::hard_link(
+            root.join("image.docker.cdx.json"),
+            root.join("image.docker.cdx-alias.json"),
+        )
+        .unwrap();
+        let error = run_image_operation(&operation, &root, &env).unwrap_err();
+        assert!(error.contains("hardlinked"), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("image.docker.cdx.json")).unwrap(),
+            b"existing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_postprocess_failure_restores_the_whole_set() {
+        let root = temp_root("postprocess-restore");
+        let dir = root.join("OTHER/kiwi");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image.docker.tar"), b"tar").unwrap();
+        std::fs::write(dir.join("target.json"), b"existing").unwrap();
+        std::os::unix::fs::symlink("target.json", dir.join("image.docker.cdx.json")).unwrap();
+        // The SBOM step fails after the containerinfo
+        // landed: the containerinfo clears and the
+        // pre-existing symlink sidecar stands.
+        let env = BTreeMap::from([(
+            "BUILDCRAB_GENERATE_SBOM".to_owned(),
+            "/bin/false".to_owned(),
+        )]);
+        let error = run_image_operation(
+            &ImageOperation::KiwiContainerPostprocess {
+                dir: posix("/OTHER/kiwi"),
+                containerinfo: serde_json::json!({"name": "image"}),
+                sbom: Some(SbomSpec {
+                    dist: None,
+                    configdir: None,
+                    arch: None,
+                    vcs: None,
+                    disturl: None,
+                    buildtime: None,
+                    no_files_generation: false,
+                    formats: vec!["cyclonedx".into()],
+                    exclusive: false,
+                }),
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("generate_sbom failed"), "{error}");
+        assert!(!dir.join("image.docker.containerinfo").exists());
+        assert_eq!(
+            std::fs::read_link(dir.join("image.docker.cdx.json")).unwrap(),
+            PathBuf::from("target.json")
+        );
+        assert_eq!(std::fs::read(dir.join("target.json")).unwrap(), b"existing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn output_pin_records_as_found_shapes() {
         let root = temp_root("pin-as-found");
         let dir = root.join("OTHER");
@@ -2200,5 +2524,46 @@ mod tests {
         .err()
         .expect("timeout is an error");
         assert!(error.contains("timed out"), "{error}");
+        // A grandchild holding stdout after the tool
+        // exits dies with the process group instead of
+        // blocking the reader join for its whole sleep.
+        let started = Instant::now();
+        let output = run_bounded_tool(
+            "sh",
+            &["-c".into(), "sleep 30 & echo done".into()],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "grandchild held the capture for {:?}",
+            started.elapsed()
+        );
+        // Overflow is judged after exit and drain too: a
+        // tool that spews past the capture bound and
+        // exits between polls refuses, never publishing
+        // the truncated capture as whole.
+        let error = run_bounded_tool(
+            "sh",
+            &[
+                "-c".into(),
+                format!("head -c {} /dev/zero", TOOL_STDOUT_CAP + 1),
+            ],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            None,
+        )
+        .err()
+        .expect("overflow is an error");
+        assert!(error.contains("capture bound"), "{error}");
     }
 }

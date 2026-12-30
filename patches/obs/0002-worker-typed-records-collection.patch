@@ -9,12 +9,22 @@
      my $sha256sum = sha256file($artifact->{'filename'});
      push @$subject, { 'name' => $artifact->{'name'}, 'digest' => { 'sha256' => $sha256sum }};
    }
-@@ -5102,7 +5102,7 @@
+@@ -5102,6 +5102,17 @@
      }
    }
-   if (-d "$buildroot/.build.packages/OTHER") {
--    for my $f ('rpmlint.log', '_statistics', '_buildenv') {
+-  if (-d "$buildroot/.build.packages/OTHER") {
++  if (-d "$buildroot/.build.packages/OTHER"
++      && !-l "$buildroot/.build.packages/OTHER") {
 +    for my $f ('rpmlint.log', 'rpmcrab.json', 'verdict.json', '_statistics', '_buildenv') {
++      # Carry forward only a plain regular file: a
++      # symlinked or hardlinked record's content can
++      # sit outside the previous result, and the
++      # target name is unlinked first so the copy
++      # never writes through a planted link.
++      my @fst = lstat("$buildsrcdir/$f");
++      next unless @fst && -f _ && !-l _ && $fst[3] == 1;
++      my @tst = lstat("$buildroot/.build.packages/OTHER/$f");
++      unlink("$buildroot/.build.packages/OTHER/$f") if @tst && !-d _;
        next unless -s "$buildsrcdir/$f";
        BSUtil::cp("$buildsrcdir/$f", "$buildroot/.build.packages/OTHER/$f");
      }

@@ -2452,14 +2452,143 @@ fn spliced_tag_line(trimmed: &str) -> bool {
     tag_prefix(trimmed).is_some_and(|(prefix, _)| prefix.contains('%'))
 }
 
+/// Whether a prefix is a literal BuildArch separated
+/// only by whitespace and macro constructs from its
+/// colon: `BuildArch %{nil}:`, `BuildArch %foo:`, the
+/// shell and expression spellings included. A construct
+/// expanding empty leaves the tag standing, so the
+/// whitespace is not the script-word whitespace that
+/// cannot restart; any other literal text beside the
+/// name disqualifies the prefix, which keeps a
+/// definition value from restarting.
+fn whitespace_spliced_build_arch_prefix(prefix: &str) -> bool {
+    let spans = macro_spans(prefix);
+    let bytes = prefix.as_bytes();
+    let mut literal = String::new();
+    let mut construct = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(span) = spans
+            .iter()
+            .filter(|span| span.span.start == index)
+            .max_by_key(|span| span.span.end)
+        {
+            construct = true;
+            index = span.span.end;
+            continue;
+        }
+        let byte = bytes[index];
+        if byte == b'%' {
+            match bytes.get(index + 1) {
+                // Escaped percent: literal text, and the
+                // pair opens no construct.
+                Some(b'%') => {
+                    literal.push('%');
+                    index += 2;
+                    continue;
+                }
+                // A bare macro invocation, with its
+                // parenthesised arguments when present.
+                Some(next) if next.is_ascii_alphanumeric() || *next == b'_' => {
+                    construct = true;
+                    index += 1;
+                    while index < bytes.len()
+                        && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                    {
+                        index += 1;
+                    }
+                    if bytes.get(index) == Some(&b'(') {
+                        let mut depth = 0usize;
+                        while index < bytes.len() {
+                            match bytes[index] {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        index += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            index += 1;
+                        }
+                    }
+                    continue;
+                }
+                // A construct this check cannot bound:
+                // everything from here to the colon may
+                // be its interior.
+                Some(next) if !next.is_ascii_whitespace() => {
+                    construct = true;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if !byte.is_ascii_alphanumeric() {
+            return false;
+        }
+        literal.push(byte as char);
+        index += 1;
+    }
+    construct && literal.eq_ignore_ascii_case("buildarch")
+}
+
+/// Whether a line with no colon outside a brace span is
+/// a whole-line construct emitting a BuildArch tag:
+/// `%{expand:BuildArch: noarch}` or
+/// `%{lua: print("BuildArch: noarch")}`. The tag colon
+/// stands inside the span, so no tag prefix exists; a
+/// literal BuildArch colon inside a leading braced
+/// construct may still restart the parse. A braced
+/// definition carrying the text in its value emits
+/// nothing and does not restart, however the value
+/// spells a tag.
+fn whole_line_build_arch_construct(trimmed: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix("%{") else {
+        return false;
+    };
+    let inner = inner.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    for keyword in ["define", "global", "undefine", "dnl"] {
+        if let Some(after) = inner.strip_prefix(keyword)
+            && (after.is_empty()
+                || after.starts_with(|c: char| c.is_ascii_whitespace())
+                || after.starts_with(':')
+                || after.starts_with('}'))
+        {
+            return false;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("buildarch") {
+        rest = &rest[at + "buildarch".len()..];
+        if rest
+            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+            .starts_with(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a preamble line may restart the parse as a
-/// BuildArch tag: a literal BuildArch tag, or a spliced
-/// tag whose prefix is tag-shaped. A definition carrying
-/// a URL, an assignment, and script text are not tag
-/// lines, however many percents stand before their
-/// colons; an exotic-fallback prefix, and a prefix
-/// carrying a `%` construct the span model does not
-/// bound, fail closed as candidates.
+/// BuildArch tag: a literal BuildArch tag, a spliced
+/// tag whose prefix is tag-shaped, a literal BuildArch
+/// separated from its colon only by whitespace and
+/// constructs, or a whole-line construct emitting the
+/// tag. A definition carrying a URL, an assignment,
+/// and script text are not tag lines, however many
+/// percents stand before their colons; an
+/// exotic-fallback prefix, and a prefix carrying a `%`
+/// construct the span model does not bound, fail closed
+/// as candidates.
 fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
     if trimmed.starts_with('#') {
         return false;
@@ -2472,11 +2601,16 @@ fn plausible_build_arch_restart_line(trimmed: &str) -> bool {
         return false;
     }
     let Some((prefix, exotic)) = tag_prefix(trimmed) else {
-        return false;
+        return whole_line_build_arch_construct(trimmed);
     };
     let prefix = prefix.trim_end();
     if prefix.is_empty() {
         return false;
+    }
+    if prefix.bytes().any(|byte| byte.is_ascii_whitespace())
+        && whitespace_spliced_build_arch_prefix(prefix)
+    {
+        return true;
     }
     if !exotic {
         // Literal text outside macro spans is tag-name
@@ -13593,6 +13727,36 @@ mod tests {
                 "{body:?}"
             );
         }
+        // Whitespace between a literal BuildArch and an
+        // empty construct before the colon still restarts
+        // once the construct expands away: the whitespace
+        // alone does not make the line script text.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\nBuildArch %[ \"\" ]: noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\nBuildArch %(true): noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\nBuildArch %{nil}: noarch\n",
+            "%ifarch x86_64\n%package sub\n%endif\nBuildArch %foo: noarch\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
+        // A whole-line construct emitting the tag carries
+        // its colon inside the brace span, so no tag prefix
+        // stands outside it: the literal BuildArch inside
+        // still may restart the parse.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\n%{expand:BuildArch: noarch}\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%{lua: print(\"BuildArch: noarch\")}\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Conditional],
+                "{body:?}"
+            );
+        }
         // A definition carrying a URL is no restart tag:
         // the percent before the URL colon does not leave
         // the earlier conditional uncertain.
@@ -13614,6 +13778,20 @@ mod tests {
             ),
             vec![PackagePresence::Present]
         );
+        // A definition value spelling a tag emits
+        // nothing: neither the plain global carrying an
+        // expanded URL nor the braced global carrying a
+        // literal BuildArch restarts the parse.
+        for body in [
+            "%ifarch x86_64\n%package sub\n%endif\n%global url %{expand:https://example.com}\n",
+            "%ifarch x86_64\n%package sub\n%endif\n%{global foo BuildArch: noarch}\n",
+        ] {
+            assert_eq!(
+                presence(body, "x86_64"),
+                vec![PackagePresence::Present],
+                "{body:?}"
+            );
+        }
         // Script and description text after the preamble
         // cannot restart it, tag-shaped or not.
         for body in [

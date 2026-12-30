@@ -1005,8 +1005,15 @@ fn check_nested_keys(
         for (key, value) in flavor {
             // Null flavor values merge in
             // product-composer for these keys; other
-            // flavor keys refuse.
-            let key = key.as_str().unwrap_or_default();
+            // flavor keys refuse. check_keys above
+            // refused non-string keys; the refusal here
+            // keeps that judgement fail-closed if the
+            // checks are ever reordered.
+            let Some(key) = key.as_str() else {
+                return Err(BackendError::InvalidRecipe(
+                    "productcompose flavor key is not a string".into(),
+                ));
+            };
             if value.is_null() && !NULL_FLAVOR_VALUE_KEYS.contains(&key) {
                 return Err(unsupported(format!(
                     "productcompose flavor {key} is empty; refusing"
@@ -1017,7 +1024,11 @@ fn check_nested_keys(
             check_keys(iso, ISO_KEYS, "iso ")?;
             for (key, value) in iso {
                 if value.is_null() {
-                    let key = key.as_str().unwrap_or_default();
+                    let Some(key) = key.as_str() else {
+                        return Err(BackendError::InvalidRecipe(
+                            "productcompose iso key is not a string".into(),
+                        ));
+                    };
                     return Err(unsupported(format!(
                         "productcompose iso {key} is empty; refusing"
                     )));

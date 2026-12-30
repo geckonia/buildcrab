@@ -1734,9 +1734,7 @@ fn load_manifest_with_text(
     // backend metadata read: a symlinked manifest cannot pull
     // content from outside the source tree.
     let path = inside_sources(request, &recipe, "flatpak recipe")?;
-    let content = std::fs::read_to_string(&path).map_err(|err| {
-        BackendError::InvalidRecipe(format!("cannot read flatpak manifest: {err}"))
-    })?;
+    let content = super::read_bounded_text(&path, "flatpak manifest")?;
     let manifest = parse_manifest(format, &content)?;
     Ok((manifest, content, format))
 }
@@ -3044,11 +3042,14 @@ fn offline_rewrite(
         // The BuildVersion comment is an OBS extension the
         // bundle name already judged; carry it on the
         // staged copy so nothing reading it sees a
-        // different manifest.
-        ManifestFormat::Yaml => {
+        // different manifest. A recipe that stated none
+        // keeps stating none: the stock `0` default is
+        // not stamped onto the staged copy as a stated
+        // version.
+        ManifestFormat::Yaml if manifest.build_version_declared => {
             format!("#!BuildVersion: {}\n{rewritten}", manifest.build_version)
         }
-        ManifestFormat::Json => rewritten,
+        ManifestFormat::Yaml | ManifestFormat::Json => rewritten,
     };
     if parse_manifest(format, &rewritten)? != effective {
         return Err(BackendError::Unsupported(
@@ -6644,6 +6645,61 @@ modules:
             built.staging()[1].destination
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn url_source_build_version_stamp_follows_the_recipe() {
+        // The staged offline manifest carries the
+        // BuildVersion comment only when the recipe stated
+        // one: an absent version keeps stating none (the
+        // stock `0` default is not stamped as a stated
+        // version), and a stated one carries over whole.
+        let backend = FlatpakBackend::default();
+        let url_source = "  - type: archive\n    url: https://example.org/app.tar.gz\n";
+        for (label, content, declared) in [
+            (
+                "url-no-build-version",
+                LOCAL_YAML
+                    .replace("#!BuildVersion: 1.2\n", "")
+                    .replace("  - type: file\n    path: hello.txt\n", url_source),
+                false,
+            ),
+            (
+                "url-build-version",
+                LOCAL_YAML.replace("  - type: file\n    path: hello.txt\n", url_source),
+                true,
+            ),
+        ] {
+            assert_eq!(content.contains("#!BuildVersion"), declared, "{label}");
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            let built = plan(&backend, &request).unwrap();
+            assert_eq!(built.staging().len(), 1, "{label}");
+            let config = built.config_files();
+            assert_eq!(config.len(), 1, "{label}");
+            assert_eq!(
+                config[0].contents.contains("#!BuildVersion"),
+                declared,
+                "{label}: {}",
+                config[0].contents
+            );
+            if declared {
+                assert!(
+                    config[0].contents.starts_with("#!BuildVersion: 1.2\n"),
+                    "{label}: {}",
+                    config[0].contents
+                );
+            }
+            let reparsed = parse_manifest(ManifestFormat::Yaml, &config[0].contents).unwrap();
+            assert_eq!(reparsed.build_version_declared, declared, "{label}");
+            assert_eq!(
+                reparsed.build_version,
+                if declared { "1.2" } else { "0" },
+                "{label}"
+            );
+            assert_eq!(reparsed.modules[0].sources[0].url, None, "{label}");
+            assert!(reparsed.modules[0].sources[0].path.is_some(), "{label}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

@@ -3627,11 +3627,13 @@ impl ContainerRun {
     }
 }
 
-/// Kill a whole process group on unix (the child is spawned as
-/// group leader), so background grandchildren die with the step.
-/// `unsafe_code` is forbidden workspace-wide, so the group signal
-/// goes through the `kill` utility instead of `libc::kill`.
-fn kill_process_group(pid: u32) {
+/// Kill a whole process group on unix (the caller spawns the
+/// child as group leader, `process_group(0)`), so background
+/// grandchildren die with the step. `unsafe_code` is forbidden
+/// workspace-wide, so the group signal goes through the `kill`
+/// utility instead of `libc::kill`. A no-op off unix, where the
+/// caller kills the child itself.
+pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         let mut command = std::process::Command::new("kill");

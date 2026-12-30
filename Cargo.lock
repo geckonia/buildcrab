@@ -449,6 +449,7 @@ dependencies = [
  "criterion",
  "deb822-lossless",
  "debversion",
+ "libc",
  "opensuse-spec-model",
  "regex",
  "roxmltree",

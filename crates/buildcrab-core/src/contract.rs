@@ -120,6 +120,22 @@ pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<()
     }
 }
 
+/// Count bound for a request list field, sized well past
+/// real closures: past it the list is shaped input, and
+/// validation refuses naming the field before any
+/// per-item or cross-list work runs over it.
+fn validate_count(
+    field: &'static str,
+    count: usize,
+    max: usize,
+    reason: &'static str,
+) -> Result<(), ContractError> {
+    if count > max {
+        return Err(ContractError::InvalidField { field, reason });
+    }
+    Ok(())
+}
+
 /// Package-name form: bounded, ASCII alphanumeric plus `.`,
 /// `_`, `-`, `+` (`gcc-c++`, `libstdc++-devel`, `g++`). No URL,
 /// userinfo, query, or fragment shape: `@` is not a package-name
@@ -2635,10 +2651,19 @@ impl From<DepSet> for Vec<DependencyRef> {
     }
 }
 
+/// Most dependencies one request declares.
+const MAX_DEPENDENCIES: usize = 65536;
+
 impl TryFrom<Vec<DependencyRef>> for DepSet {
     type Error = ContractError;
 
     fn try_from(dependencies: Vec<DependencyRef>) -> Result<Self, ContractError> {
+        validate_count(
+            "dependencies",
+            dependencies.len(),
+            MAX_DEPENDENCIES,
+            "must carry at most 65536 dependencies",
+        )?;
         Ok(dependencies.into_iter().collect())
     }
 }
@@ -2653,8 +2678,15 @@ impl FromIterator<DependencyRef> for DepSet {
 
 impl Extend<DependencyRef> for DepSet {
     fn extend<I: IntoIterator<Item = DependencyRef>>(&mut self, iter: I) {
+        // Hash-indexed dedup, order preserved: a linear
+        // scan per insert makes building a large closure
+        // quadratic.
+        let mut seen: std::collections::HashSet<DependencyRef> =
+            self.dependencies.iter().cloned().collect();
         for dependency in iter {
-            self.insert(dependency);
+            if seen.insert(dependency.clone()) {
+                self.dependencies.push(dependency);
+            }
         }
     }
 }
@@ -2786,6 +2818,20 @@ impl DistroConfig {
         values: Vec<String>,
     ) -> Result<Self, ContractError> {
         let key = key.into();
+        validate_count(
+            "settings",
+            values.len(),
+            16384,
+            "must carry at most 16384 values per setting",
+        )?;
+        if !self.settings.contains_key(&key) {
+            validate_count(
+                "settings",
+                self.settings.len() + 1,
+                1024,
+                "must carry at most 1024 settings",
+            )?;
+        }
         if key.is_empty()
             || key.len() > 128
             || !key
@@ -3679,6 +3725,12 @@ impl BuildRequest {
         mut self,
         capabilities: Vec<String>,
     ) -> Result<Self, ContractError> {
+        validate_count(
+            "required_capabilities",
+            capabilities.len(),
+            256,
+            "must carry at most 256 capabilities",
+        )?;
         let mut seen = std::collections::BTreeSet::new();
         for capability in &capabilities {
             validate_identifier("required_capabilities", capability)?;
@@ -3699,6 +3751,12 @@ impl BuildRequest {
         mut self,
         inputs: Vec<MaterializedInput>,
     ) -> Result<Self, ContractError> {
+        validate_count(
+            "materialized_inputs",
+            inputs.len(),
+            4096,
+            "must carry at most 4096 materialized inputs",
+        )?;
         let mut seen = std::collections::BTreeSet::new();
         for input in &inputs {
             if !seen.insert(input.url().to_owned()) {
@@ -3807,6 +3865,12 @@ impl BuildRequest {
 
     /// Set macro defines in caller order, verbatim.
     pub fn with_defines(mut self, defines: Vec<String>) -> Result<Self, ContractError> {
+        validate_count(
+            "defines",
+            defines.len(),
+            4096,
+            "must carry at most 4096 defines",
+        )?;
         for define in &defines {
             validate_multiline("defines", define)?;
         }
@@ -3816,6 +3880,12 @@ impl BuildRequest {
 
     /// Set build-condition features to enable.
     pub fn with_with_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
+        validate_count(
+            "with_features",
+            features.len(),
+            1024,
+            "must carry at most 1024 features",
+        )?;
         for feature in &features {
             validate_identifier("with_features", feature)?;
         }
@@ -3825,6 +3895,12 @@ impl BuildRequest {
 
     /// Set build-condition features to disable.
     pub fn with_without_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
+        validate_count(
+            "without_features",
+            features.len(),
+            1024,
+            "must carry at most 1024 features",
+        )?;
         for feature in &features {
             validate_identifier("without_features", feature)?;
         }
@@ -3834,6 +3910,12 @@ impl BuildRequest {
 
     /// Set extra dependency names the caller placed files for.
     pub fn with_extra_packages(mut self, packages: Vec<String>) -> Result<Self, ContractError> {
+        validate_count(
+            "extra_packages",
+            packages.len(),
+            16384,
+            "must carry at most 16384 extra packages",
+        )?;
         let mut seen = std::collections::BTreeSet::new();
         for package in &packages {
             validate_opaque_name("extra_packages", package)?;
@@ -5672,6 +5754,78 @@ mod tests {
         let mut value = serde_json::to_value(request()).unwrap();
         value["jobs"] = serde_json::json!(0);
         assert!(serde_json::from_value::<BuildRequest>(value).is_err());
+    }
+
+    #[test]
+    fn request_list_fields_carry_count_bounds() {
+        let many = |count: usize, prefix: &str| -> Vec<String> {
+            (0..count).map(|index| format!("{prefix}{index}")).collect()
+        };
+        // At the bound passes, past it refuses naming the field.
+        assert!(request().with_defines(many(4096, "d")).is_ok());
+        let error = request().with_defines(many(4097, "d")).unwrap_err();
+        assert!(error.to_string().contains("defines"), "{error}");
+        assert!(request().with_with_features(many(1024, "f")).is_ok());
+        let error = request().with_with_features(many(1025, "f")).unwrap_err();
+        assert!(error.to_string().contains("with_features"), "{error}");
+        assert!(request().with_without_features(many(1024, "f")).is_ok());
+        let error = request()
+            .with_without_features(many(1025, "f"))
+            .unwrap_err();
+        assert!(error.to_string().contains("without_features"), "{error}");
+        assert!(request().with_extra_packages(many(16384, "p")).is_ok());
+        let error = request().with_extra_packages(many(16385, "p")).unwrap_err();
+        assert!(error.to_string().contains("extra_packages"), "{error}");
+        assert!(request().with_required_capabilities(many(256, "c")).is_ok());
+        let error = request()
+            .with_required_capabilities(many(257, "c"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("required_capabilities"),
+            "{error}"
+        );
+        let inputs = |count: usize| -> Vec<MaterializedInput> {
+            (0..count)
+                .map(|index| {
+                    MaterializedInput::new(
+                        format!("https://example.org/{index}.txt"),
+                        format!("input{index}.txt"),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert!(request().with_materialized_inputs(inputs(4096)).is_ok());
+        let error = request()
+            .with_materialized_inputs(inputs(4097))
+            .unwrap_err();
+        assert!(error.to_string().contains("materialized_inputs"), "{error}");
+        let deps = |count: usize| -> Vec<DependencyRef> {
+            (0..count)
+                .map(|index| DependencyRef::new(format!("pkg{index}")).unwrap())
+                .collect()
+        };
+        assert_eq!(DepSet::try_from(deps(65536)).unwrap().len(), 65536);
+        let error = DepSet::try_from(deps(65537)).unwrap_err();
+        assert!(error.to_string().contains("dependencies"), "{error}");
+        // Distro settings are request lists too.
+        assert!(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("Prefer", many(16384, "v"))
+                .is_ok()
+        );
+        let error = DistroConfig::new("example")
+            .unwrap()
+            .with_setting("Prefer", many(16385, "v"))
+            .unwrap_err();
+        assert!(error.to_string().contains("settings"), "{error}");
+        let mut config = DistroConfig::new("example").unwrap();
+        for index in 0..1024 {
+            config = config.with_setting(format!("Key{index}"), vec![]).unwrap();
+        }
+        let error = config.with_setting("OneMore", vec![]).unwrap_err();
+        assert!(error.to_string().contains("settings"), "{error}");
     }
 
     #[test]

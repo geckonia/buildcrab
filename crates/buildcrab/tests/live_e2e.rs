@@ -1766,7 +1766,7 @@ fn engine_setgroups_drop_and_denial() {
     }
     // Root with supplementary groups 0 and 1234, through the
     // helper to uid/gid 399: Groups: must be empty.
-    let drop = Command::new("sudo")
+    let dropped = Command::new("sudo")
         .args([
             "-n",
             "python3",
@@ -1788,11 +1788,11 @@ fn engine_setgroups_drop_and_denial() {
         ])
         .output()
         .expect("run sudo identity drop");
-    let drop_out = String::from_utf8_lossy(&drop.stdout).into_owned();
+    let drop_out = String::from_utf8_lossy(&dropped.stdout).into_owned();
     assert!(
-        drop.status.success(),
+        dropped.status.success(),
         "root drop failed: {drop_out}{}",
-        String::from_utf8_lossy(&drop.stderr)
+        String::from_utf8_lossy(&dropped.stderr)
     );
     let lines: Vec<&str> = drop_out.lines().collect();
     assert_eq!(lines[0], "399", "{drop_out}");

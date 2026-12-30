@@ -563,7 +563,22 @@ const MAX_RECIPE_PROBE_BYTES: u64 = 4 * 1024 * 1024;
 /// descriptor is judged (regular file, length), and the
 /// read itself is bounded one byte past the cap so a file
 /// growing under the read still refuses naming the bound.
+/// Regular files only, deliberately: a FIFO or device
+/// (such as `/dev/stdin`) refuses naming the file instead
+/// of blocking on open or streaming unbounded input;
+/// callers pass placed regular files. The path is judged
+/// before opening so a FIFO refuses without blocking,
+/// and the opened descriptor is judged again so a swap
+/// under the open still refuses.
 pub(crate) fn read_bytes_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    let path_metadata = fs::metadata(path)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if !path_metadata.is_file() {
+        return Err(format!(
+            "cannot read {what} {}: not a regular file; refusing",
+            path.display()
+        ));
+    }
     let mut file = fs::File::open(path)
         .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
     let metadata = file
@@ -1154,7 +1169,8 @@ fn help_text(env: &Env) -> String {
          \x20             a baselibs.conf names for this\n\
          \x20             architecture; unmodelled generation\n\
          \x20             refuses.\n\n\
-         \x20 --no-init   Skip initialization of build root and start with build\n\
+         \x20 --no-init (--noinit) Skip initialization of build root and\n\
+         \x20             start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
          \x20 --logfile logfile\n\
@@ -1175,7 +1191,8 @@ fn help_text(env: &Env) -> String {
          as stock GetOptions; combinations that would drop a setting\n\
          refuse naming both):\n\n\
          \x20 --configdir DIR   Directory bare --dist names resolve under.\n\
-         \x20 --hostarch ARCH   Host architecture (default: --arch).\n\
+         \x20 --hostarch ARCH   Host architecture (alias --host-arch;\n\
+         \x20                   default: --arch).\n\
          \x20 --uid UID:GID     Build user identity.\n\
          \x20 --release RELEASE Release stamped on built packages.\n\
          \x20 --buildflavor FLAVOR Multibuild flavor.\n\
@@ -1194,7 +1211,7 @@ fn help_text(env: &Env) -> String {
          \x20 --target TARGET   Build target selection.\n\
          \x20 --stage STAGE     Build stage selection.\n\
          \x20 --buildtool-opt OPT Build tool option; repeatable.\n\
-         \x20 --debuginfo       Generate debuginfo packages.\n\
+         \x20 --debuginfo       Generate debuginfo packages (alias --debug).\n\
          \x20 --baselibs        Refused: baselibs generation is\n\
          \x20                   --baselibs-internal only.\n\
          \x20 --checks          Run checks (the default).\n\
@@ -1226,11 +1243,26 @@ fn help_text(env: &Env) -> String {
          --vm-disk-clean, --vm-use-mkfs-copyin, --vm-hugetlbfs,\n\
          --vm-kernel, --vm-initrd, --vm-cmdline, --vm-user,\n\
          --vm-watchdog, --cachedir.\n\n\
-         Refused by name: VM isolation flags (--kvm, --xen, --qemu,\n\
-         --lxc, and kin), --shell and kin, solving/fetching flags\n\
-         (--repo, --rpms, --obs, --list-state), --verify,\n\
-         --nosignature, --icecream, --overlay, --rsync-src/dest,\n\
-         and recipe modes with no backend slot. Unknown options\n\
+         Refused by name: VM isolation flags (--kvm, --xen, --uml,\n\
+         --qemu, --lxc, --zvm, --openstack, --ec2, --pvm,\n\
+         --emulator, --emulator-script, --vm-emulator-script,\n\
+         --vm-args, --vm-custom-opt, --vm-network, --vm-net,\n\
+         --vm-netdev, --vm-device, --vm-telnet,\n\
+         --vm-enable-console, --vm-worker, --vm-worker-nr,\n\
+         --vm-worker-no, --vm-server, --vm-region,\n\
+         --vm-openstack-flavor, --openstack-flavor), interactive\n\
+         shell flags (--shell, --shell-cmd, --shell-after-fail),\n\
+         solving/fetching flags (--repo, --repository, --rpms,\n\
+         --obs, --list-state, --liststate), --verify,\n\
+         --nosignature, --useusedforbuild, --lint, --icecream,\n\
+         --overlay, --rsync-src, --rsync-dest,\n\
+         --containers-directory, unhonoured VM settings\n\
+         (--vm-options, --vm-filesystem, --vm-mount-options,\n\
+         --vm-clean), ccache archives (--ccache-archive,\n\
+         --pkg-ccache; sccache only), and recipe modes with no\n\
+         backend slot (--skip-bundle, --rpm-build-in-place,\n\
+         --rpm-build-in-place-noprep, --rpm-recipe-in-subdir,\n\
+         --rpm-noprep). Unknown options\n\
          exit 1. The full surface contract is docs/integration.md\n\
          in the source tree.\n\n\
          A first argument of `info` or `run` selects the JSON\n\
@@ -2802,34 +2834,37 @@ fn resolve_distro(
 /// `postprocess_kiwi_containers`, never to the kiwi
 /// non-container generation. The kiwi type judges
 /// through the backend parse of the staged recipe; an
-/// unreadable or unparsable recipe carries no config
-/// and refuses whole at the backend, where the recipe
-/// is read again.
+/// unparsable recipe carries no config and refuses
+/// whole at the backend, where the recipe is read
+/// again, but a recipe that cannot be read capped
+/// (over the probe cap, unreadable, not UTF-8) refuses
+/// naming it here instead of silently judging
+/// non-container and dropping the config.
 fn sbom_config_travels(
     backend: &str,
     distro: &DistroConfig,
     view: &SourceView,
     recipe: &Recipe,
     arch: &str,
-) -> bool {
+) -> Result<bool, String> {
     let requested = distro
         .settings()
         .get("buildflags")
         .is_some_and(|flags| flags.iter().any(|flag| flag.starts_with("sbom:")));
     if !requested {
-        return false;
+        return Ok(false);
     }
     match backend {
-        "docker" => true,
-        "kiwi" => read_text_capped(
-            &view.path.join(&recipe.relative),
-            MAX_RECIPE_PROBE_BYTES,
-            "kiwi recipe",
-        )
-        .ok()
-        .and_then(|text| buildcrab_backends::kiwi::kiwi_container_type(&text, arch).ok())
-        .unwrap_or(false),
-        _ => false,
+        "docker" => Ok(true),
+        "kiwi" => {
+            let text = read_text_capped(
+                &view.path.join(&recipe.relative),
+                MAX_RECIPE_PROBE_BYTES,
+                "kiwi recipe",
+            )?;
+            Ok(buildcrab_backends::kiwi::kiwi_container_type(&text, arch).unwrap_or(false))
+        }
+        _ => Ok(false),
     }
 }
 
@@ -7312,7 +7347,7 @@ fn build_request(
     // sbom:<format> travels with the dist/configdir
     // generation reads; the flag itself rides the
     // retained buildflags setting.
-    let sbom_requested = sbom_config_travels(backend, &distro, view, recipe, &context.arch);
+    let sbom_requested = sbom_config_travels(backend, &distro, view, recipe, &context.arch)?;
     let rpmlist_dist = rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.clone());
     // Stock recipe_setup_arch renders PACKAGER from the
     // worker host into TOPDIR/makepkg.conf; the host travels
@@ -9476,12 +9511,29 @@ mod tests {
             "--vm-disk-size",
             "--vm-swap-size",
             "--no-timestamps",
+            "--containers-directory",
+            "--useusedforbuild",
+            "--lint",
+            "--vm-options",
+            "--vm-filesystem",
+            "--vm-mount-options",
+            "--vm-clean",
+            "--ccache-archive",
+            "--pkg-ccache",
+            "--skip-bundle",
+            "--rpm-build-in-place",
+            "--rpm-build-in-place-noprep",
+            "--rpm-recipe-in-subdir",
+            "--rpm-noprep",
         ] {
             assert!(text.contains(flag), "help omits {flag}");
         }
         assert!(text.contains("`info` or `run`"), "{text}");
         assert!(text.contains("-- run"), "{text}");
         assert!(text.contains("last value wins"), "{text}");
+        for alias in ["--noinit", "--host-arch", "(alias --debug)"] {
+            assert!(text.contains(alias), "help omits alias {alias}");
+        }
     }
 
     #[test]
@@ -9512,6 +9564,23 @@ mod tests {
         let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
         assert!(error.contains("rpmlist"), "{error}");
         assert!(error.contains("cap"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_read_refuses_a_fifo_without_blocking() {
+        // Regular files only, deliberately: a FIFO caller
+        // file refuses naming it instead of blocking on
+        // open or streaming unbounded input.
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("rpmlist");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let error = read_bytes_capped(&fifo, MAX_RPMLIST_BYTES, "rpmlist").unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     #[cfg(unix)]
@@ -14669,33 +14738,35 @@ mod tests {
         for image_type in ["docker", "oci"] {
             fs::write(dir.path().join("image.kiwi"), kiwi(image_type)).unwrap();
             assert!(
-                sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64"),
+                sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64").unwrap(),
                 "{image_type} container generation carries the config"
             );
         }
         fs::write(dir.path().join("image.kiwi"), kiwi("oem")).unwrap();
         assert!(
-            !sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64"),
+            !sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64").unwrap(),
             "non-container generation passes no dist/configdir"
         );
-        assert!(sbom_config_travels(
-            "docker", &distro, &view, &recipe, "x86_64"
-        ));
-        assert!(!sbom_config_travels(
-            "rpm", &distro, &view, &recipe, "x86_64"
-        ));
-        // No sbom flag, no config whatever the type; an
-        // unreadable recipe carries none and refuses
-        // whole at the backend.
+        assert!(sbom_config_travels("docker", &distro, &view, &recipe, "x86_64").unwrap());
+        assert!(!sbom_config_travels("rpm", &distro, &view, &recipe, "x86_64").unwrap());
+        // No sbom flag, no config whatever the type.
         let bare = DistroConfig::new("openSUSE:Factory").unwrap();
         fs::write(dir.path().join("image.kiwi"), kiwi("docker")).unwrap();
-        assert!(!sbom_config_travels(
-            "kiwi", &bare, &view, &recipe, "x86_64"
-        ));
+        assert!(!sbom_config_travels("kiwi", &bare, &view, &recipe, "x86_64").unwrap());
+        // A recipe that cannot be read capped refuses
+        // naming it instead of silently judging
+        // non-container and dropping the config.
         fs::remove_file(dir.path().join("image.kiwi")).unwrap();
-        assert!(!sbom_config_travels(
-            "kiwi", &distro, &view, &recipe, "x86_64"
-        ));
+        let error = sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64").unwrap_err();
+        assert!(error.contains("kiwi recipe"), "{error}");
+        fs::write(
+            dir.path().join("image.kiwi"),
+            "x".repeat(4 * 1024 * 1024 + 1),
+        )
+        .unwrap();
+        let error = sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64").unwrap_err();
+        assert!(error.contains("kiwi recipe"), "{error}");
+        assert!(error.contains("cap"), "{error}");
     }
 
     #[test]

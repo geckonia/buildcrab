@@ -12,6 +12,7 @@
 //! covered by the executor unit tests with a fake helper.
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// Build user identity the helper drops to.
@@ -127,11 +128,11 @@ fn step_env_is_not_live_in_the_drop_helper() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        !stderr.contains("LD_PRELOAD"),
-        "loader variable was live in the helper: {stderr}"
-    );
     if current_uid() == 0 {
+        // The step itself runs with the loader variable
+        // set, so ld.so may complain about the missing
+        // preload on the step's stderr; that complaint is
+        // the step's, not the helper's.
         assert!(output.status.success(), "{stdout}{stderr}");
         assert!(
             stdout.contains("LD_PRELOAD=/nonexistent/buildcrab-probe.so"),
@@ -139,6 +140,13 @@ fn step_env_is_not_live_in_the_drop_helper() {
         );
         assert_eq!(dir.report_text(), "");
     } else {
+        // Denial path: the step never runs, so any loader
+        // complaint means the variable was live in the
+        // helper process itself.
+        assert!(
+            !stderr.contains("LD_PRELOAD"),
+            "loader variable was live in the helper: {stderr}"
+        );
         assert_eq!(output.status.code(), Some(125), "{output:?}");
         assert!(stdout.is_empty(), "denied step ran: {stdout}");
         let report = dir.report_text();

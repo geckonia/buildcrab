@@ -6535,7 +6535,9 @@ fn write_typed_refusal(records: &TypedRecords, message: &str) {
 /// Copy the staged `OTHER/rpmcrab.json` to the
 /// worker-named rpmcrab path, streamed (the machine
 /// document can pass the render bound), atomically,
-/// never through a symlink at either end. No staged
+/// never through a symlink at either end and never
+/// from a hardlinked source, whose other name can sit
+/// outside the root. No staged
 /// document (a non-rpm recipe, an init refusal) copies
 /// nothing; the worker states the absence.
 fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String> {
@@ -6580,7 +6582,18 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
         }
     }
     match fs::symlink_metadata(&source) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(format!(
+                        "staged rpmcrab document {} is hardlinked; refusing to copy it",
+                        source.display()
+                    ));
+                }
+            }
+        }
         Ok(_) => {
             return Err(format!(
                 "staged rpmcrab document {} is not a regular file; refusing to copy it",
@@ -9298,10 +9311,18 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("elsewhere"), &target).unwrap();
             assert!(copy_typed_rpmcrab(&records, &root).is_err());
             assert!(!dir.path().join("elsewhere").exists());
+            // A hardlinked staged document copies nothing
+            // from its other name outside the root.
+            fs::remove_file(&target).unwrap();
+            fs::remove_file(other.join("rpmcrab.json")).unwrap();
+            let outside_doc = dir.path().join("outside-rpmcrab.json");
+            fs::write(&outside_doc, "{\"program\":\"outside\"}\n").unwrap();
+            fs::hard_link(&outside_doc, other.join("rpmcrab.json")).unwrap();
+            assert!(copy_typed_rpmcrab(&records, &root).is_err());
+            assert!(!target.exists());
             // A symlinked OTHER directory copies nothing
             // from outside the root through a plain
             // final file there.
-            fs::remove_file(&target).unwrap();
             fs::remove_dir_all(&other).unwrap();
             let outside = dir.path().join("outside-other");
             fs::create_dir_all(&outside).unwrap();

@@ -148,7 +148,9 @@ worker id is held stable across arms so the perturbed
 hostname leaves no stale registration, and worker-entry
 verifies the container hostname with `uname -n` before
 setup. Payload directory order inside the build root
-perturbs through the engine executor:
+perturbs through the engine executor, in the harness
+build only (`--features obs-harness`; the default
+binary refuses the request):
 `BUILDCRAB_PAYLOAD_DIR_ORDER=reverse` (baseline
 `stock`) recreates every payload directory's entries
 in reverse readdir order before the first build step,

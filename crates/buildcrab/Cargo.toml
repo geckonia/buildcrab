@@ -22,6 +22,11 @@ required-features = ["gen"]
 
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
+# Harness-only seams (payload directory order perturbation,
+# corpus auxiliary macro judgement) for the obs-harness
+# legs. Never a default: the shipped binary carries
+# no env-controlled root mutation and judges no harness data.
+obs-harness = []
 
 [dependencies]
 buildcrab-backends = { version = "0.1.1", path = "../buildcrab-backends" }

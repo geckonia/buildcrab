@@ -6174,6 +6174,87 @@ try:
     rows, problem = archive_rows(gzip.compress(
         root_tar_bytes(specs, fmt=tarfile.PAX_FORMAT)))
     assert problem is None and rows != base_rows, problem
+    # Stock root-prep framing normalizes in its exact
+    # shapes only: prep files/dirs, device nodes, the
+    # empty topdir tree, update-messages, and generated
+    # database bytes drop or shape-only, while a file
+    # in the topdir tree or a wrong device number
+    # still compares as payload. Hardlink direction
+    # canonicalizes to the first name in byte order.
+    prep_specs = root_specs("./") + [
+        {"name": "./.guessed_dist", "data": b"unknown\n"},
+        {"name": "./.rpmmacros",
+         "data": b"%__dbi_other  nofsync\n"},
+        {"name": "./etc/HOSTNAME", "data": b"worker\n"},
+        {"name": "./etc/fstab", "data": b""},
+        {"name": "./build-preinstall",
+         "type": tarfile.DIRTYPE, "mode": 0o755},
+        {"name": "./dev/fuse", "type": tarfile.CHRTYPE,
+         "mode": 0o666, "uid": 65534, "gid": 65534,
+         "devmajor": 10, "devminor": 229},
+        {"name": "./dev/ptmx", "type": tarfile.SYMTYPE,
+         "linkname": "pts/ptmx"},
+        {"name": "./dev/fd", "type": tarfile.SYMTYPE,
+         "linkname": "../proc/self/fd"},
+        {"name": "./usr/src/packages/RPMS/x86_64",
+         "type": tarfile.DIRTYPE, "mode": 0o755},
+        {"name": "./var/adm/update-messages/pkg-1",
+         "data": b"note\n"},
+        {"name": "./usr/lib/sysimage/rpm/Packages.db",
+         "data": b"db-bytes", "mode": 0o644},
+    ]
+    rows, problem = archive_rows(gzip.compress(
+        root_tar_bytes(prep_specs, fmt=tarfile.PAX_FORMAT)))
+    assert problem is None, problem
+    names = [row[0] for row in rows]
+    for dropped in (".guessed_dist", ".rpmmacros",
+                    "etc/HOSTNAME", "etc/fstab",
+                    "build-preinstall", "dev/fuse",
+                    "dev/ptmx",
+                    "usr/src/packages/RPMS/x86_64",
+                    "var/adm/update-messages/pkg-1"):
+        assert dropped not in names, dropped
+    assert ("dev/fd", "symlink", 0, 0, (),
+            "/proc/self/fd") in rows, rows
+    generated = [row for row in rows
+                 if row[0].endswith("Packages.db")]
+    assert generated and generated[0][-1] == "generated", \
+        generated
+    for label, extra in (
+            ("topdir file",
+             {"name": "./usr/src/packages/SOURCES/x",
+              "data": b"x\n"}),
+            ("wrong device",
+             {"name": "./dev/fuse",
+              "type": tarfile.CHRTYPE, "mode": 0o666,
+              "devmajor": 10, "devminor": 200}),
+            ("prep dir as file",
+             {"name": "./build-preinstall",
+              "data": b"x\n"})):
+        rows, problem = archive_rows(gzip.compress(
+            root_tar_bytes(root_specs("./") + [extra],
+                           fmt=tarfile.PAX_FORMAT)))
+        assert problem is None and rows != base_rows, label
+    # Hardlink payload on either member canonicalizes.
+    flipped = [
+        {"name": "usr/bin/hello", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/hard", "mode": 0o755},
+        {"name": "usr/bin/hard", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+    ]
+    plain = [
+        {"name": "usr/bin/hard", "type": tarfile.LNKTYPE,
+         "linkname": "usr/bin/hello", "mode": 0o755},
+        {"name": "usr/bin/hello", "data": b"#!/bin/sh\n",
+         "mode": 0o755},
+    ]
+    flipped_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(flipped)))
+    assert problem is None, problem
+    plain_rows, problem = archive_rows(
+        gzip.compress(root_tar_bytes(plain)))
+    assert problem is None and flipped_rows == plain_rows, \
+        (flipped_rows, plain_rows)
     # libarchive strips base64 padding: a real bsdtar
     # archive carries LIBARCHIVE.xattr values unpadded
     # whenever the xattr length is not a multiple of

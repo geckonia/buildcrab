@@ -184,9 +184,10 @@ inherits_workspace_version() {
   [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
 }
 
-# Internal dependency floors: exactly three entries in the workspace
-# manifests may name a buildcrab crate as a dependency — the
-# buildcrab-backends and buildcrab-core floors in
+# Internal dependency floors: exactly three entries across the
+# manifests checked below (the workspace root and every member,
+# scheduler included) may name a buildcrab crate as a dependency —
+# the buildcrab-backends and buildcrab-core floors in
 # crates/buildcrab/Cargo.toml and the buildcrab-core floor in
 # crates/buildcrab-backends/Cargo.toml. The count is
 # taken from the parsed TOML, so every form counts: table, dotted,
@@ -264,7 +265,7 @@ if [ "$dep_count" -ne 3 ] \
   || [ "$(printf '%s' "$core_floor_old" | grep -c . || true)" -ne 1 ] \
   || ! [[ "$core_floor_old" =~ $semver ]] \
   || ! [[ "$backends_floor_old" =~ $semver ]]; then
-  echo "no single X.Y.Z internal dependency floors found in crates/buildcrab/Cargo.toml and crates/buildcrab-backends/Cargo.toml (got buildcrab-core='$floor_old' buildcrab-backends='$backends_floor_old' backends buildcrab-core='$core_floor_old' internal entries=$dep_count)" >&2
+  echo "no single X.Y.Z internal dependency floors found (internal entries=$dep_count, expected 3) in Cargo.toml, crates/buildcrab/Cargo.toml, crates/buildcrab-core/Cargo.toml, crates/buildcrab-backends/Cargo.toml and crates/buildcrab-scheduler/Cargo.toml (got buildcrab-core='$floor_old' buildcrab-backends='$backends_floor_old' backends buildcrab-core='$core_floor_old')" >&2
   exit 1
 fi
 locked_old=$(lock_version buildcrab)

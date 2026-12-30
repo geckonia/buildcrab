@@ -476,6 +476,56 @@ printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-b
 plant "$dir" "extra internal floor in backends manifest"
 run_case "extra backends internal floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
+# The scheduler surfaces get the same direct coverage as the
+# backends ones: a lagging scheduler lock entry synchronizes (and a
+# stale reference to its old version fails), one ahead refuses, and
+# a literal-version or missing scheduler manifest fails closed. An
+# extra internal floor in the scheduler manifest fails with a
+# diagnostic naming the observed count and every manifest checked,
+# scheduler included, so the message points at the file that
+# changed the count.
+dir="${TMP}/scheduler-lock-lags"
+make_fixture "$dir"
+sed -i.bak '/^name = "buildcrab-scheduler"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "scheduler lock entry lags workspace"
+run_case "lagging scheduler lock entry synchronizes" pass "$dir"
+assert_bumped "$dir"
+
+dir="${TMP}/scheduler-lock-lags-stale"
+make_fixture "$dir"
+sed -i.bak '/^name = "buildcrab-scheduler"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+printf 'pinned at 9.9.8\n' >> "$dir/README.md"
+plant "$dir" "scheduler lock lags with stale reference"
+run_case "stale scheduler lock-old reference fails" fail "$dir" "old version 9.9.8 still appears in"
+
+dir="${TMP}/scheduler-lock-ahead"
+make_fixture "$dir"
+sed -i.bak '/^name = "buildcrab-scheduler"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "scheduler lock entry ahead of target"
+run_case "scheduler lock entry ahead of target fails" fail "$dir" "refusing to downgrade Cargo.lock buildcrab-scheduler from 9.9.11 to 9.9.10"
+
+dir="${TMP}/scheduler-member-literal"
+make_fixture "$dir"
+sed -i.bak 's/version\.workspace = true/version = "9.9.10"/' "$dir/crates/buildcrab-scheduler/Cargo.toml"
+rm -f "$dir/crates/buildcrab-scheduler/Cargo.toml.bak"
+plant "$dir" "scheduler member carries a literal version"
+run_case "literal scheduler member version fails" fail "$dir" "crates/buildcrab-scheduler/Cargo.toml does not inherit the workspace version"
+
+dir="${TMP}/missing-scheduler-manifest"
+make_fixture "$dir"
+(cd "$dir" && git rm -q crates/buildcrab-scheduler/Cargo.toml \
+  && git -c user.name=test -c user.email=test@example.com commit -qm "no scheduler manifest")
+run_case "missing scheduler manifest fails" fail "$dir" "refusing to bump: crates/buildcrab-scheduler/Cargo.toml is missing or not a regular file"
+
+dir="${TMP}/scheduler-floor-extra"
+make_fixture "$dir"
+printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-scheduler/Cargo.toml"
+plant "$dir" "extra internal floor in scheduler manifest"
+run_case "extra scheduler internal floor fails" fail "$dir" "internal entries=4, expected 3) in Cargo.toml, crates/buildcrab/Cargo.toml, crates/buildcrab-core/Cargo.toml, crates/buildcrab-backends/Cargo.toml and crates/buildcrab-scheduler/Cargo.toml"
+
 # The buildcrab-backends floor in the buildcrab manifest is a
 # surface of its own: lagging synchronizes, ahead refuses.
 dir="${TMP}/backends-dep-floor-lags"

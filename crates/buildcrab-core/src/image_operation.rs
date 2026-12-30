@@ -444,7 +444,7 @@ fn set_mtime(path: &Path, epoch: u64) -> Result<(), String> {
         .map_err(|error| format!("cannot pin mtime of {}: {error}", path.display()))?;
     }
     #[cfg(not(unix))]
-    let _ = epoch;
+    let _ = (path, epoch);
     Ok(())
 }
 
@@ -486,6 +486,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// The engine process umask, read without mutating it
 /// (Linux `/proc/self/status`); the stock redirect mode
 /// for writer-owned sidecars is `0666 & ~umask`.
+#[cfg(unix)]
 fn current_umask() -> u32 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1505,6 +1506,8 @@ fn restore_made(made: &[MadeFile]) {
                 {
                     let _ = std::os::unix::fs::symlink(target, &file.path);
                 }
+                #[cfg(not(unix))]
+                let _ = target;
             }
             Replaced::Backup(backup) => {
                 let _ = std::fs::remove_file(&file.path);

@@ -1,6 +1,5 @@
-//! Typed step operations: engine logic that used to be
-//! embedded shell in backend plans, run in Rust by the
-//! executor against the prepared root. Each op emits one
+//! Typed step operations: engine logic run in Rust by
+//! the executor against the prepared root. Each op emits one
 //! machine JSON record line; findings are recorded and
 //! the build proceeds as-is, never refused by an op's
 //! validation. A genuine inability to produce the op's
@@ -208,6 +207,8 @@ fn read_text(path: &Path) -> Result<String, String> {
 /// name) is replaced, never written through, and a
 /// failed write leaves the existing file standing.
 fn write_plain(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -352,7 +353,14 @@ pub fn parse_rfc2822(text: &str) -> Option<u64> {
     }
     let zone_hour: i64 = digits[..2].parse().ok()?;
     let zone_minute: i64 = digits[2..].parse().ok()?;
-    // Days since 1970-01-01, civil calendar arithmetic.
+    let seconds = civil_seconds(year, month, day, hour, minute, second)
+        - sign * (zone_hour * 3600 + zone_minute * 60);
+    u64::try_from(seconds).ok()
+}
+
+/// Epoch seconds for a civil date/time read as UTC:
+/// days since 1970-01-01 by civil calendar arithmetic.
+fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
     let adjusted_year = if month <= 2 { year - 1 } else { year };
     let era = adjusted_year.div_euclid(400);
     let year_of_era = adjusted_year.rem_euclid(400);
@@ -360,9 +368,7 @@ pub fn parse_rfc2822(text: &str) -> Option<u64> {
     let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second
-        - sign * (zone_hour * 3600 + zone_minute * 60);
-    u64::try_from(seconds).ok()
+    days * 86_400 + hour * 3600 + minute * 60 + second
 }
 
 /// Render epoch seconds as an RFC 2822 UTC date.
@@ -1395,6 +1401,22 @@ fn set_member_mtime(path: &Path, mtime: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Stamp extracted members' mtimes after every member
+/// lands: files and symlinks in member order, then
+/// directories deepest first, so writing children into
+/// a directory does not move its stamped mtime.
+/// Entries are `(path, mtime, is_dir)`.
+fn stamp_member_mtimes(stamps: &[(PathBuf, u64, bool)]) -> Result<(), String> {
+    let mut dir_stamps: Vec<&(PathBuf, u64, bool)> =
+        stamps.iter().filter(|stamp| stamp.2).collect();
+    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.0.components().count()));
+    for (path, mtime, _) in stamps.iter().filter(|stamp| !stamp.2).chain(dir_stamps) {
+        set_member_mtime(path, *mtime)
+            .map_err(|error| format!("cannot stamp member mtime {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Extract tar entries below `destination` for the deb
 /// ops, where member shape is judged fail-closed: a
 /// member that would write outside the destination or
@@ -1990,6 +2012,48 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The mtime a zip member declares: the extended
+/// timestamp extra field (epoch seconds) wins, then
+/// the NTFS extra field, then the DOS date/time read
+/// as UTC -- the archive carries no zone, and a
+/// host-zone reading would make extraction depend on
+/// the host. An invalid DOS date declares no mtime.
+fn zip_member_mtime(member: &zip::read::ZipFile<'_, impl Read>) -> Option<u64> {
+    let mut ntfs_ticks = None;
+    for field in member.extra_data_fields() {
+        match field {
+            zip::ExtraField::ExtendedTimestamp(timestamp) => {
+                if let Some(modified) = timestamp.mod_time() {
+                    return Some(u64::from(modified));
+                }
+            }
+            zip::ExtraField::Ntfs(ntfs) => ntfs_ticks = Some(ntfs.mtime()),
+            _ => {}
+        }
+    }
+    // NTFS times count 100ns intervals since
+    // 1601-01-01 UTC; a zero or pre-epoch value
+    // declares no mtime and the DOS date stands.
+    if let Some(epoch) =
+        ntfs_ticks.and_then(|ticks| (ticks / 10_000_000).checked_sub(11_644_473_600))
+    {
+        return Some(epoch);
+    }
+    let datetime = member.last_modified()?;
+    if !datetime.is_valid() {
+        return None;
+    }
+    u64::try_from(civil_seconds(
+        i64::from(datetime.year()),
+        i64::from(datetime.month()),
+        i64::from(datetime.day()),
+        i64::from(datetime.hour()),
+        i64::from(datetime.minute()),
+        i64::from(datetime.second()),
+    ))
+    .ok()
+}
+
 /// Extract a zip archive below `destination`, judging
 /// every member before it writes: an enclosed name
 /// only (no absolute or `..` escape), no member
@@ -1998,6 +2062,8 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 /// bytes bounded. Symlink members extract as links
 /// (the tar conversion records them as found) but
 /// nothing writes through one.
+/// Member mtimes stamp after extraction, as tar
+/// extraction stamps them.
 fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|error| format!("cannot read zip archive: {error}"))?;
@@ -2007,6 +2073,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
         ));
     }
     let mut total_bytes = 0u64;
+    let mut stamps: Vec<(PathBuf, u64, bool)> = Vec::new();
     for index in 0..archive.len() {
         let mut member = archive
             .by_index(index)
@@ -2030,6 +2097,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
         }
         let target = join_under(destination, &relative)?;
         let mode = member.unix_mode().unwrap_or(0o100644);
+        let mtime = zip_member_mtime(&member);
         if member.is_dir() {
             if std::fs::symlink_metadata(&target)
                 .map(|metadata| !metadata.is_dir() || metadata.file_type().is_symlink())
@@ -2039,6 +2107,9 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
             }
             std::fs::create_dir_all(&target)
                 .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+            if let Some(mtime) = mtime {
+                stamps.push((target, mtime, true));
+            }
             continue;
         }
         total_bytes = total_bytes.saturating_add(member.size());
@@ -2076,6 +2147,10 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(String::from_utf8_lossy(&data).into_owned(), &target)
                     .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
+                #[cfg(unix)]
+                if let Some(mtime) = mtime {
+                    stamps.push((target, mtime, false));
+                }
             }
             0o100000 | 0 => {
                 if std::fs::symlink_metadata(&target)
@@ -2086,6 +2161,9 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
                         .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
                 }
                 write_plain(&target, &data, mode & 0o777)?;
+                if let Some(mtime) = mtime {
+                    stamps.push((target, mtime, false));
+                }
             }
             _ => {
                 return Err(format!(
@@ -2094,7 +2172,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    stamp_member_mtimes(&stamps)
 }
 
 /// Bounds for archive extraction (cpio, zip): member
@@ -2120,6 +2198,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
     let mut members = 0usize;
     let mut total_bytes = 0u64;
     let mut offset = 0usize;
+    let mut stamps: Vec<(PathBuf, u64, bool)> = Vec::new();
     while offset + 110 <= bytes.len() {
         let header = &bytes[offset..offset + 110];
         if &header[0..6] != b"070701" && &header[0..6] != b"070702" {
@@ -2131,6 +2210,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
             usize::from_str_radix(text, 16).map_err(|_| "malformed cpio header".to_owned())
         };
         let mode = field(14)? as u32;
+        let mtime = field(46)? as u64;
         let size = field(54)?;
         let name_size = field(94)?;
         // The name field carries its terminating NUL:
@@ -2202,6 +2282,7 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
                 }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+                stamps.push((target, mtime, true));
             }
             0o100000 => {
                 if mode & 0o7000 != 0 {
@@ -2214,12 +2295,16 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
                     );
                 }
                 write_plain(&target, &bytes[data_start..data_end], mode & 0o777)?;
+                stamps.push((target, mtime, false));
                 names.push(relative.to_owned());
             }
             _ => {
                 note(&mut notes, format!("special member {relative} skipped"));
             }
         }
+    }
+    if let Err(error) = stamp_member_mtimes(&stamps) {
+        note(&mut notes, error);
     }
     if notes.len() == 100 {
         notes.push("further cpio divergence notes truncated".to_owned());
@@ -3760,5 +3845,102 @@ mod tests {
         assert_eq!(std::fs::read(root.join("tree/file")).unwrap(), b"data");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_and_cpio_extraction_preserve_member_mtimes() {
+        use std::os::unix::fs::MetadataExt;
+        // 2020-01-02 12:00:00 UTC.
+        let epoch = 1_577_966_400i64;
+        let root = temp_root("zip-mtime");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 12, 0, 0).unwrap());
+        writer.add_directory("tree/", options).unwrap();
+        writer.start_file("tree/old.txt", options).unwrap();
+        writer.write_all(b"old\n").unwrap();
+        writer.add_symlink("tree/link", "old.txt", options).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        extract_zip(&bytes, &root).unwrap();
+        for member in ["tree", "tree/old.txt", "tree/link"] {
+            assert_eq!(
+                std::fs::symlink_metadata(root.join(member))
+                    .unwrap()
+                    .mtime(),
+                epoch,
+                "zip member {member} mtime"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // The extended timestamp extra field (epoch
+        // seconds) wins over the DOS date/time.
+        let root = temp_root("zip-mtime-extended");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut options = zip::write::FullFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2026, 12, 28, 12, 0, 0).unwrap());
+        let mut extra = vec![1u8];
+        extra.extend_from_slice(&(epoch as u32).to_le_bytes());
+        options.add_extra_field(0x5455, &extra, false).unwrap();
+        writer.start_file("old.txt", options).unwrap();
+        writer.write_all(b"old\n").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        extract_zip(&bytes, &root).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("old.txt"))
+                .unwrap()
+                .mtime(),
+            epoch,
+            "extended timestamp wins over DOS date/time"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("cpio-mtime");
+        let member = |name: &str, mode: u32, data: &[u8]| {
+            let mut bytes = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1,
+                mode,
+                0,
+                0,
+                1,
+                epoch,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0
+            )
+            .into_bytes();
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes.extend_from_slice(data);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes
+        };
+        let mut archive = member("debian", 0o040755, b"");
+        archive.extend(member("debian/control", 0o100644, b"Source: x\n"));
+        archive.extend(member("TRAILER!!!", 0, b""));
+        let (names, notes) = extract_newc(&archive, &root).unwrap();
+        assert_eq!(names, ["debian/control"]);
+        assert!(notes.is_empty(), "{notes:?}");
+        for member in ["debian", "debian/control"] {
+            assert_eq!(
+                std::fs::symlink_metadata(root.join(member))
+                    .unwrap()
+                    .mtime(),
+                epoch,
+                "cpio member {member} mtime"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

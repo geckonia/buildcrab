@@ -4375,6 +4375,7 @@ mod tests {
         .with_output_capture(capture)
     }
 
+    #[cfg(unix)]
     const RPMCRAB_JSON: &str = "{\n  \"program\": \"rpmcrab\",\n  \"version\": \"0.4.8\",\n  \"packages\": 2,\n  \"checks\": 48,\n  \"duration_secs\": 0.1,\n  \"findings\": [{\"level\": \"W\", \"check\": \"no-url-tag\", \"package\": \"demo\", \"arch\": \"noarch\", \"line\": null, \"details\": []}],\n  \"summary\": {\"errors\": 0, \"warnings\": 1, \"filtered\": 0, \"packages\": 2, \"specfiles\": 0, \"exit_code\": 0}\n}\n";
 
     #[cfg(unix)]
@@ -4406,7 +4407,7 @@ mod tests {
             ),
             "{log}"
         );
-        // Unparseable machine output is present-but-broken:
+        // Unparsable machine output is present-but-broken:
         // explicit in the log, raw in the machine artifact,
         // and a lint verdict exit becomes a failure.
         let capture = prepared_capture(&rpmcrab_capture_step(false), &root);

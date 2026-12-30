@@ -24,6 +24,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -12005,6 +12006,99 @@ for _name in ("buildcrab-content", "buildcrab-extra-content"):
         _name), _name
     assert _fixture_model.spec_problems(
         _text.replace("cpe%3A", "cpe%{evil}", 1), _name), _name
+
+# Temp-file acquisition and write failures in the rpmspec
+# parse refuse with the parse diagnostic and leak neither
+# descriptor nor file: a second mkstemp raising must not
+# strand the first temp file, and a spec write raising
+# must not strand the rc descriptor beside it.
+
+
+def _assert_temp_closed(_acquired):
+    for _handle, _path in _acquired:
+        assert not os.path.exists(_path), _path
+        try:
+            os.fstat(_handle)
+        except OSError:
+            pass
+        else:
+            raise AssertionError(f"descriptor {_handle} leaked")
+
+
+_real_mkstemp = tempfile.mkstemp
+_acquired = []
+
+
+def _recording_mkstemp(*_args, **_kwargs):
+    _pair = _real_mkstemp(*_args, **_kwargs)
+    _acquired.append(_pair)
+    return _pair
+
+
+def _fail_second_mkstemp(*_args, **_kwargs):
+    if _acquired:
+        raise OSError("second mkstemp refused")
+    return _recording_mkstemp(*_args, **_kwargs)
+
+
+_saved_tempfile = _fixture_model.tempfile
+_fixture_model.tempfile = types.SimpleNamespace(
+    mkstemp=_fail_second_mkstemp)
+try:
+    _result = _fixture_model._rpmspec_packages(
+        "Name: x\nVersion: 1\nRelease: 1\nSummary: x\n")
+finally:
+    _fixture_model.tempfile = _saved_tempfile
+assert isinstance(_result, str) \
+    and "rpmspec cannot parse spec" in _result \
+    and "second mkstemp refused" in _result, _result
+assert len(_acquired) == 1, _acquired
+_assert_temp_closed(_acquired)
+
+
+class _FailWrite:
+    def __init__(self, _stream):
+        self._stream = _stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return self._stream.__exit__(*_args)
+
+    def write(self, _text):
+        raise OSError("spec write refused")
+
+
+_real_fdopen = os.fdopen
+_fdopen_calls = []
+
+
+def _fail_first_write(_handle, *_args, **_kwargs):
+    _fdopen_calls.append(_handle)
+    _stream = _real_fdopen(_handle, *_args, **_kwargs)
+    if len(_fdopen_calls) == 1:
+        return _FailWrite(_stream)
+    return _stream
+
+
+_acquired = []
+_saved_os = _fixture_model.os
+_fixture_model.tempfile = types.SimpleNamespace(
+    mkstemp=_recording_mkstemp)
+_fixture_model.os = types.SimpleNamespace(
+    fdopen=_fail_first_write, close=os.close,
+    unlink=os.unlink, environ=os.environ)
+try:
+    _result = _fixture_model._rpmspec_packages("Name: x\n")
+finally:
+    _fixture_model.tempfile = _saved_tempfile
+    _fixture_model.os = _saved_os
+assert isinstance(_result, str) \
+    and "rpmspec cannot parse spec" in _result \
+    and "spec write refused" in _result, _result
+assert len(_acquired) == 2, _acquired
+_assert_temp_closed(_acquired)
 
 # A productcompose buildinfo carries its linked content
 # package as a src bdep beside the binary one; that arch

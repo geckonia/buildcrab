@@ -2468,20 +2468,21 @@ PYEOF
 }
 
 # Temporary files (aux config, sccache config, buildinfo
-# body) are removed on every exit path, failure
-# included: a mktemp whose only removal is the
-# success-path rm leaks on each failed provision. One
-# EXIT trap covers all three, set before any is created
-# and never replaced or cleared; the later assignments
-# reuse it.
+# body, rewritten package file) are removed on every
+# exit path, failure included: a mktemp whose only
+# removal is the success-path rm leaks on each failed
+# provision. One EXIT trap covers them all, set before
+# any is created and never replaced or cleared; the
+# later assignments reuse it.
 aux_conf=""
 body_file=""
 reason_file=""
 config_tmp=""
+arch_tmp=""
 cleanup_temp_files() {
-    rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp"
+    rm -f "$aux_conf" "$body_file" "$reason_file" "$config_tmp" "$arch_tmp"
     if [ -n "$aux_conf" ]; then
-        rm -f "$aux_conf.qemu" "$aux_conf.stripped"
+        rm -f "$aux_conf.qemu"
     fi
 }
 trap cleanup_temp_files EXIT
@@ -2995,7 +2996,6 @@ XML
             # names the leg arch only. Any other
             # architectures shape refuses instead of
             # uploading a recipe for another leg.
-            local arch_tmp
             arch_tmp="$(mktemp)"
             if ! budget_run_bounded 30 awk \
                 -v arch="$ARCH" '
@@ -3020,7 +3020,6 @@ XML
             # publishes for, so the uploaded sidecar names
             # it. Any other arch shape refuses instead of
             # uploading a stream for another leg.
-            local arch_tmp
             arch_tmp="$(mktemp)"
             if ! budget_run_bounded 30 awk \
                 -v arch="$ARCH" '
@@ -3043,6 +3042,7 @@ XML
             "$BASE_URL/source/$PROJECT/$base/$file"
         if [ "$path" != "$pkg_dir/$file" ]; then
             rm -f "$path"
+            arch_tmp=""
         fi
     done
     if [ "$FIXTURE_BACKEND" = rpm ]; then

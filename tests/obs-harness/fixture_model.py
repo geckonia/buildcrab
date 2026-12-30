@@ -17,6 +17,7 @@ and parsers that refuse everything are both wrong-content
 models, caught before any upload.
 """
 
+import contextlib
 import datetime
 import os
 import platform
@@ -375,6 +376,33 @@ def _url_quoted_warning(line):
     return "%" not in _SPEC_URL_QUOTED_RE.sub("", tag_line)
 
 
+@contextlib.contextmanager
+def _temp_text_file(suffix):
+    """(stream, path) for a temp text file, closed and
+    removed on every exit: a failure acquiring or writing
+    a later temp file never leaks an earlier descriptor
+    or file, and a failure opening the stream closes the
+    descriptor mkstemp handed over."""
+    handle, path = tempfile.mkstemp(suffix=suffix)
+    stream = None
+    try:
+        stream = os.fdopen(handle, "w", encoding="utf-8")
+        with stream:
+            yield stream, path
+    except BaseException:
+        if stream is None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _rpmspec_packages(text):
     """Parsed (name, version, release, epoch, summary)
     rows, or a problem string. Any rpmspec diagnostic
@@ -397,30 +425,24 @@ def _rpmspec_packages(text):
     # not by this parse.
     host_arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(
         platform.machine(), platform.machine())
-    handle, path = tempfile.mkstemp(suffix=".spec")
-    rc_handle, rc_path = tempfile.mkstemp(suffix=".rpmrc")
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as spec:
+        with _temp_text_file(".spec") as (spec, path), \
+                _temp_text_file(".rpmrc") as (rc, rc_path):
             spec.write(text)
-        with os.fdopen(rc_handle, "w", encoding="utf-8") as rc:
+            spec.flush()
             rc.write(
                 f"buildarch_compat: {host_arch}: "
                 f"{' '.join(sorted(MODELLED_ARCHES))}\n")
-        result = subprocess.run(
-            ["rpmspec", "-q", "--rcfile", rc_path,
-             "--queryformat",
-             "%{NAME}\x1f%{VERSION}\x1f%{RELEASE}\x1f"
-             "%{EPOCH}\x1f%{SUMMARY}\n", path],
-            capture_output=True, text=True, timeout=10,
-            env=dict(os.environ, LC_ALL="C"))
+            rc.flush()
+            result = subprocess.run(
+                ["rpmspec", "-q", "--rcfile", rc_path,
+                 "--queryformat",
+                 "%{NAME}\x1f%{VERSION}\x1f%{RELEASE}\x1f"
+                 "%{EPOCH}\x1f%{SUMMARY}\n", path],
+                capture_output=True, text=True, timeout=10,
+                env=dict(os.environ, LC_ALL="C"))
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"rpmspec cannot parse spec: {error}"
-    finally:
-        for temp_path in (path, rc_path):
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
     diagnostic = result.stderr.strip()
     if result.returncode or (
             diagnostic and not all(

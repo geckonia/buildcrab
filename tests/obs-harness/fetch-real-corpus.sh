@@ -78,6 +78,16 @@ if [ "${#PACKAGES[@]}" -eq 0 ]; then
     tier_packages "$BACKEND" real
 fi
 
+# Only a local fixture base goes direct: a proxy from
+# the environment must not aim a loopback or file fetch
+# at another host. The pinned upstream download and a
+# public mirror keep the proxy the network requires
+# (HTTPS_PROXY). Judged once, before any download.
+proxy_args=()
+if fixture_base_is_local "${REAL_CORPUS_BASE_URL:-}"; then
+    proxy_args=(--noproxy '*')
+fi
+
 mkdir -p "$CACHE_DIR"
 for pkg in "${PACKAGES[@]}"; do
     if ! real_package "$BACKEND" "$pkg"; then
@@ -188,23 +198,6 @@ PYEOF
             url="$REAL_CORPUS_BASE_URL/$file"
         fi
         echo "fetch-real-corpus: downloading $file ..."
-        # Only a local fixture base goes direct: a proxy
-        # from the environment must not aim a loopback or
-        # file fetch at another host. The pinned upstream
-        # download and a public mirror keep the proxy the
-        # network requires (HTTPS_PROXY).
-        proxy_args=()
-        # Bound the host the way require_loopback_base_url
-        # bounds it (case-insensitive scheme/host,
-        # localhost. and the expanded ::1 accepted): the
-        # host ends at a numeric port, a path, or
-        # end-of-string, so userinfo and lookalike hosts
-        # are not loopback.
-        base_lower="$(printf '%s' "${REAL_CORPUS_BASE_URL:-}" \
-            | tr '[:upper:]' '[:lower:]')"
-        if [[ "$base_lower" == file://* ]] || [[ "$base_lower" =~ ^https?://(localhost\.?|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\]|\[0:0:0:0:0:0:0:1\])(:[0-9]*)?(/|$) ]]; then
-            proxy_args=(--noproxy '*')
-        fi
         curl ${proxy_args[@]+"${proxy_args[@]}"} \
             -fLsS --max-time 600 "$url" \
             -o "$work/dl/$file"

@@ -7961,7 +7961,15 @@ for lookalike in "http://127.evil.example.invalid/base" \
         "http://127.0.0.1:9@evil.example.invalid/base" \
         "http://[::1]:9@evil.example.invalid/base" \
         "http://localhost:@evil.example.invalid/base" \
-        "http://localhost:abc@evil.example.invalid/base"; do
+        "http://localhost:abc@evil.example.invalid/base" \
+        "http://127.0.0.256:9/base" \
+        "http://127.0.0.01:9/base" \
+        "http://localhost:/base" \
+        "http://localhost:0/base" \
+        "http://localhost:65536/base" \
+        "http://[::1]:/base" \
+        "http://[::1]:0/base" \
+        "http://[::1]:65536/base"; do
     fetch_argv_case "$lookalike"
     if grep -qxE -- '--noproxy(=.*)?' "$fetch_tmp/fetch-argv"; then
         fail_test "fetch-real-corpus bypasses the proxy for lookalike $lookalike"
@@ -7971,7 +7979,9 @@ for loopback in "http://LOCALHOST:9/base" \
         "HTTP://localhost:9/base" \
         "http://localhost.:9/base" \
         "http://[::1]:9/base" \
-        "http://[0:0:0:0:0:0:0:1]:9/base"; do
+        "http://[0:0:0:0:0:0:0:1]:9/base" \
+        "http://[0::1]:9/base" \
+        "http://[0000::0001]:9/base"; do
     fetch_argv_case "$loopback"
     awk 'prev == "--noproxy" { seen = 1; if ($0 != "*") bad = 1 }
          { prev = $0 }

@@ -67,6 +67,16 @@
 //!   argument is generation, so a transforming builtin this
 //!   scan has never heard of refuses instead of slipping a
 //!   spelling past an enumeration.
+//!
+//! Line formation here is the final shape, not a stage
+//! toward the shared model's document continuation
+//! reading: that reading is literal, records no glued
+//! `%dnl` continuation, evaluates no branch, and
+//! registers no body, while formation here is that
+//! expansion judgement integrated with taint
+//! registration and consumed-line side effects.
+//! `docs/design.md` states the boundary; the
+//! differential tests pin agreement and divergence.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -13828,5 +13838,82 @@ mod tests {
         assert_eq!(scanner.scan_comment("# %undefine foo"), Hazards::default());
         assert_eq!(scanner.underlying_pops.get("foo"), None);
         assert!(scanner.maybe_names.contains("foo"));
+    }
+
+    #[test]
+    fn literal_continuation_model_boundary() {
+        // The shared model's literal continuation standing
+        // against this scan's, per physical line. Agreement
+        // where the literal reading decides; divergence
+        // exactly where expansion policy decides, which is
+        // why formation stays here (docs/design.md).
+        let standing = |text: &str| -> (Vec<usize>, Vec<usize>) {
+            let document = opensuse_spec_model::document::parse_document(text);
+            let literal = document
+                .lines
+                .iter()
+                .filter(|line| line.continued)
+                .map(|line| line.number)
+                .collect();
+            let scanned = scan_spec(text)
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.kind == LineKind::DefinitionContinuation)
+                .map(|(index, _)| index + 1)
+                .collect();
+            (literal, scanned)
+        };
+        for text in [
+            // Definition chains, at the line start, in a
+            // comment, and mid-text.
+            "Name: d\n%define x a \\\nb \\\nc\n",
+            "Name: d\n# %define x a \\\nbody\n",
+            "Name: d\nSummary: s %define x a \\\nbody\n",
+            // Consuming %dnl mid-text, indented, and in a
+            // comment; a column-0 %dnl consumes nothing.
+            "Name: d\nSummary: s %dnl \\\nbody\n",
+            "Name: d\n %dnl \\\nbody\n",
+            "Name: d\n# x %dnl \\\nbody\n",
+            "Name: d\n%dnl \\\nbody\n",
+            // A continued section spelling is body text
+            // under both readings.
+            "Name: d\n%define x a \\\n%changelog\n- old\n",
+        ] {
+            let (literal, scanned) = standing(text);
+            assert_eq!(literal, scanned, "{text:?}");
+        }
+        // A glued %dnl records no literal continuation:
+        // consumption depends on whether the preceding
+        // construct expands to text. The scan judges it:
+        // a certainly-empty prefix does not consume, an
+        // unknown name is literal text and consumes
+        // cleanly, and a definedness-dependent prefix
+        // refuses as a spliced name either way.
+        let (literal, scanned) = standing("Name: d\n%{nil}%dnl \\\nbody\n");
+        assert_eq!(literal, Vec::<usize>::new());
+        assert_eq!(scanned, Vec::<usize>::new());
+        assert!(hazards("Name: d\n%{nil}%dnl \\\nbody\n").0);
+        let (literal, scanned) = standing("Name: d\n%frobnicate%dnl \\\nbody\n");
+        assert_eq!(literal, Vec::<usize>::new());
+        assert_eq!(scanned, vec![3]);
+        assert!(!hazards("Name: d\n%frobnicate%dnl \\\nbody\n").0);
+        for text in [
+            "Name: d\n%{?foo}%dnl \\\nbody\n",
+            "Name: d\n%define foo 1\n%{?foo}%dnl \\\nbody\n",
+        ] {
+            let (literal, _) = standing(text);
+            assert_eq!(literal, Vec::<usize>::new(), "{text:?}");
+            assert!(hazards(text).0, "{text:?}");
+        }
+        // Standing agrees in a dead branch; registration
+        // is scan-only judgement the literal reading does
+        // not carry: a dead definition taints nothing, a
+        // live one refuses at invocation.
+        let dead = "Name: d\n%if 0\n%define x %changelog \\\nstill body\n%endif\n%x\n";
+        let (literal, scanned) = standing(dead);
+        assert_eq!(literal, scanned);
+        assert!(!hazards(dead).0);
+        assert!(hazards("Name: d\n%define x %changelog\n%x\n").0);
     }
 }

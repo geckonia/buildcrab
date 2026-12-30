@@ -1156,10 +1156,13 @@ CURL_ARGV_FILE="$tmp/curl-argv" \
     curl_bounded 5 -fsS http://127.0.0.1:9/ \
     || fail_test "curl_bounded stub run failed"
 PATH="$saved_path"
-grep -qx -- '--noproxy' "$tmp/curl-argv" \
-    || fail_test "curl_bounded does not pass --noproxy"
-grep -qxF '*' "$tmp/curl-argv" \
-    || fail_test "curl_bounded --noproxy does not cover all hosts"
+# The argument after --noproxy must be exactly '*':
+# independent greps would pass with another option
+# separating the flag from its value.
+awk 'prev == "--noproxy" { found = ($0 == "*") }
+     { prev = $0 }
+     END { exit !found }' "$tmp/curl-argv" \
+    || fail_test "curl_bounded --noproxy is not followed by exactly '*'" 
 export HARNESS_DEADLINE_EPOCH=1999999995
 if budget_bound_seconds 5 2>/dev/null; then
     fail_test "budget_bound_seconds granted an exhausted budget"
@@ -1210,7 +1213,7 @@ loopback_url_case() {
         > "$tmp/loopback-url.out" 2>&1; then
         fail_test "provision-fixture accepted base URL case $1"
     fi
-    grep -qF "provision-fixture: base URL is not a loopback http(s) URL; refusing" \
+    grep -qF "provision-fixture (GEECTL_LIVE_URL): base URL is not a loopback http(s) URL; refusing" \
         "$tmp/loopback-url.out" \
         || fail_test "loopback refusal for $1 unnamed: $(cat "$tmp/loopback-url.out")"
     if grep -qF "$2" "$tmp/loopback-url.out"; then
@@ -1223,15 +1226,39 @@ loopback_url_case "http://127.0.0.1:3000@obs.example.invalid" \
 loopback_url_case "http://Admin:opensuse@127.0.0.1:3000" "opensuse"
 loopback_url_case "http://2130706433:3000" "2130706433"
 loopback_url_case "ftp://127.0.0.1:3000" "ftp"
-if env GEECTL_LIVE_URL=https://localhost:9 BACKEND_CONTAINER=none \
-    FIXTURE_BACKEND=arch FIXTURE_ARCH=aarch64 \
-    bash "$HARNESS_DIR/provision-fixture.sh" \
-    > "$tmp/loopback-url.out" 2>&1; then
-    fail_test "provision-fixture accepted the arch identity case"
-fi
-grep -qF "is not the claimed arch entry arch x86_64" \
-    "$tmp/loopback-url.out" \
-    || fail_test "loopback URL did not reach the identity refusal: $(cat "$tmp/loopback-url.out")"
+# Separate branches: bracketed IPv6 loopback (short and
+# expanded), a dotted 127/8 address, and localhost pass;
+# a non-loopback IPv6 host, out-of-range or leading-zero
+# octets, and out-of-range, empty, or overlong ports
+# refuse, never echoing the refused value.
+loopback_url_case "http://[::2]:3000" "::2"
+loopback_url_case "http://[fe80::1]:3000" "fe80"
+loopback_url_case "http://127.0.0.256:3000" "127.0.0.256"
+loopback_url_case "http://127.999.0.1:3000" "127.999.0.1"
+loopback_url_case "http://127.00.0.1:3000" "127.00.0.1"
+loopback_url_case "http://127.0.0.1:0" "127.0.0.1:0"
+loopback_url_case "http://127.0.0.1:65536" "65536"
+loopback_url_case "http://127.0.0.1:123456" "123456"
+loopback_url_case "http://[::1]:65536" "65536"
+loopback_url_case "http://127.0.0.1:" "127.0.0.1:"
+loopback_url_case "http://[::1]:" "[::1]:" 
+loopback_url_case "http://localhost:0" "localhost:0"
+loopback_accept_case() {
+    if env "GEECTL_LIVE_URL=$1" BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch FIXTURE_ARCH=aarch64 \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/loopback-url.out" 2>&1; then
+        fail_test "provision-fixture accepted the arch identity case for $1"
+    fi
+    grep -qF "is not the claimed arch entry arch x86_64" \
+        "$tmp/loopback-url.out" \
+        || fail_test "loopback URL $1 did not reach the identity refusal: $(cat "$tmp/loopback-url.out")"
+}
+loopback_accept_case "https://localhost:9"
+loopback_accept_case "http://[::1]:3000"
+loopback_accept_case "http://[0:0:0:0:0:0:0:1]:3000"
+loopback_accept_case "http://127.0.0.2:3000"
+loopback_accept_case "http://127.255.255.254:65535"
 # FRONTEND_PORT rides into the same base URL in the
 # driver and stand-up: a port value carrying userinfo
 # syntax refuses there too, before any request or
@@ -1242,9 +1269,12 @@ if env FRONTEND_PORT="3000@obs.example.invalid" \
     > "$tmp/loopback-url.out" 2>&1; then
     fail_test "run-harness accepted a userinfo FRONTEND_PORT"
 fi
-grep -qF "run-harness: base URL is not a loopback http(s) URL; refusing" \
+grep -qF "run-harness (FRONTEND_PORT): base URL is not a loopback http(s) URL; refusing" \
     "$tmp/loopback-url.out" \
     || fail_test "run-harness FRONTEND_PORT refusal unnamed: $(cat "$tmp/loopback-url.out")"
+if grep -qF "obs.example.invalid" "$tmp/loopback-url.out"; then
+    fail_test "run-harness FRONTEND_PORT refusal echoed the refused value"
+fi
 if env FRONTEND_PORT="3000@obs.example.invalid" \
     FIXTURE_BACKEND=rpm FIXTURE_TIER=smoke \
     GEECTL_DIR="$tmp" \
@@ -1252,9 +1282,12 @@ if env FRONTEND_PORT="3000@obs.example.invalid" \
     > "$tmp/loopback-url.out" 2>&1; then
     fail_test "stand-up accepted a userinfo FRONTEND_PORT"
 fi
-grep -qF "stand-up: base URL is not a loopback http(s) URL; refusing" \
+grep -qF "stand-up (FRONTEND_PORT): base URL is not a loopback http(s) URL; refusing" \
     "$tmp/loopback-url.out" \
     || fail_test "stand-up FRONTEND_PORT refusal unnamed: $(cat "$tmp/loopback-url.out")"
+if grep -qF "obs.example.invalid" "$tmp/loopback-url.out"; then
+    fail_test "stand-up FRONTEND_PORT refusal echoed the refused value"
+fi
 arch_identity_case "FIXTURE_ARCH=aarch64" \
     "FIXTURE_ARCH aarch64 is not the claimed arch entry arch x86_64"
 arch_identity_case \
@@ -7908,6 +7941,62 @@ grep -q "does not verify against the pin; refetching" \
 cmp "$fetch_tmp/prebase/_preinstallimage" \
     "$fetch_tmp/precache/preinstallimage-base/_preinstallimage" \
     || fail_test "fetch-real-corpus refetch did not restore the pinned bytes"
+# Proxy scope: the pinned upstream download and a public
+# mirror keep the environment proxy; only a local fixture
+# base goes direct with --noproxy followed by exactly '*'.
+# A stub curl records argv and writes a dummy download, so
+# each run reaches the pinned-digest refusal.
+mkdir -p "$fetch_tmp/curl-bin" "$fetch_tmp/proxycache"
+cat >"$fetch_tmp/curl-bin/curl" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$@" >"$CURL_ARGV_FILE"
+out=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$arg"; fi
+    prev="$arg"
+done
+printf 'dummy\n' >"$out"
+STUB
+chmod +x "$fetch_tmp/curl-bin/curl"
+fetch_argv_case() {
+    # $1 = REAL_CORPUS_BASE_URL value, empty for unset
+    if [ -n "$1" ]; then
+        env REAL_CORPUS_BASE_URL="$1" \
+            PATH="$fetch_tmp/curl-bin:$PATH" \
+            CURL_ARGV_FILE="$fetch_tmp/fetch-argv" \
+            bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+            "$fetch_tmp/proxycache" rpm tumbleweed cowsay \
+            >"$fetch_tmp/out" 2>&1 || true
+    else
+        env -u REAL_CORPUS_BASE_URL \
+            PATH="$fetch_tmp/curl-bin:$PATH" \
+            CURL_ARGV_FILE="$fetch_tmp/fetch-argv" \
+            bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+            "$fetch_tmp/proxycache" rpm tumbleweed cowsay \
+            >"$fetch_tmp/out" 2>&1 || true
+    fi
+    grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
+        || fail_test "fetch argv case $1 did not reach the digest check: $(cat "$fetch_tmp/out")"
+}
+fetch_argv_case ""
+if grep -qx -- '--noproxy' "$fetch_tmp/fetch-argv"; then
+    fail_test "fetch-real-corpus bypasses the proxy for the pinned upstream download"
+fi
+fetch_argv_case "https://mirror.example.invalid/base"
+if grep -qx -- '--noproxy' "$fetch_tmp/fetch-argv"; then
+    fail_test "fetch-real-corpus bypasses the proxy for a public mirror"
+fi
+fetch_argv_case "file://$fetch_tmp/base"
+awk 'prev == "--noproxy" { found = ($0 == "*") }
+     { prev = $0 }
+     END { exit !found }' "$fetch_tmp/fetch-argv" \
+    || fail_test "fetch-real-corpus local fixture --noproxy is not followed by exactly '*'"
+fetch_argv_case "http://127.0.0.1:9/base"
+awk 'prev == "--noproxy" { found = ($0 == "*") }
+     { prev = $0 }
+     END { exit !found }' "$fetch_tmp/fetch-argv" \
+    || fail_test "fetch-real-corpus loopback fixture --noproxy is not followed by exactly '*'"
 rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies

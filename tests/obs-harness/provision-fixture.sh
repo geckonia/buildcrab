@@ -51,7 +51,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # so the instance URL must name the loopback instance:
 # a non-loopback GEECTL_LIVE_URL refuses before any
 # request, never provisions a remote instance.
-BASE_URL="$(require_loopback_base_url provision-fixture \
+BASE_URL="$(require_loopback_base_url "provision-fixture (GEECTL_LIVE_URL)" \
     "$GEECTL_LIVE_URL")" || exit 1
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \

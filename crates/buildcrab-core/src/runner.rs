@@ -514,7 +514,7 @@ impl BuildUser {
     ) -> Result<Self, RunnerError> {
         let name = name.into();
         if !valid_user_name(&name) {
-            return Err(RunnerError::InvalidUserName(name));
+            return Err(RunnerError::InvalidUserName);
         }
         if uid == 0 || gid == 0 || uid == u32::MAX || gid == u32::MAX {
             return Err(RunnerError::InvalidUserId { uid, gid });
@@ -1121,7 +1121,7 @@ pub enum RunnerError {
         path: String,
         reason: String,
     },
-    InvalidUserName(String),
+    InvalidUserName,
     InvalidUserId {
         uid: u32,
         gid: u32,
@@ -1161,7 +1161,7 @@ impl std::fmt::Display for RunnerError {
             RunnerError::InvalidPosixPath { path, reason } => {
                 write!(f, "invalid path {path:?}: {reason}")
             }
-            RunnerError::InvalidUserName(name) => write!(f, "invalid user name {name:?}"),
+            RunnerError::InvalidUserName => write!(f, "invalid user name"),
             RunnerError::InvalidUserId { uid, gid } => {
                 write!(f, "build user uid/gid must not be root: {uid}:{gid}")
             }
@@ -6772,6 +6772,20 @@ mod tests {
                 & 0o7777;
             assert_eq!(mode, 0o644, "{file}");
         }
+    }
+
+    #[test]
+    fn invalid_user_name_error_never_echoes_the_name() {
+        let error = BuildUser::new(
+            "Bad Name!",
+            1000,
+            1000,
+            PosixPath::new("/home/abuild").unwrap(),
+            PosixPath::new("/bin/sh").unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "invalid user name");
+        assert!(!format!("{error:?}").contains("Bad Name!"));
     }
 
     #[test]

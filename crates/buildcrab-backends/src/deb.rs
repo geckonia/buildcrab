@@ -10701,8 +10701,6 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_diff_creates_truncates_and_keeps_patch_body() {
@@ -10793,8 +10791,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_script_relative_paths() {
@@ -10948,8 +10944,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_recorded_shapes_proceed_as_is() {
@@ -11859,8 +11853,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
+    // Linux-only: non-UTF-8 file names.
     #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_non_utf8_debian_sibling_refused() {
@@ -11917,8 +11910,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_plain_tar_orig_converts_to_gzip() {
@@ -11962,8 +11953,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_declared_epoch_disagreeing_with_changelog_recorded() {
@@ -11996,8 +11985,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_script_corrupt_archive_and_leading_blank_changelog() {
@@ -12052,8 +12039,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_obscpio_unpacks_into_staging() {
@@ -12281,8 +12266,6 @@ mod tests {
         tar
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU tar/unzip spellings).
     #[cfg(unix)]
     #[test]
     fn debtransform_member_judging_refuses_planted_symlink_escapes() {
@@ -12585,8 +12568,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(outside);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
+    // Linux-only: the listing uses GNU tar --full-time.
     #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_tar_members_clamp_to_the_epoch() {

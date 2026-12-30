@@ -2642,10 +2642,25 @@ impl DependencyRef {
 /// preinstall flag, or location is a distinct entry, so distinct
 /// package files are retained. Order is significant and is
 /// preserved by serialization as a list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "Vec<DependencyRef>", into = "Vec<DependencyRef>")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "Vec<DependencyRef>")]
 pub struct DepSet {
     dependencies: Vec<DependencyRef>,
+}
+
+impl Serialize for DepSet {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::Error;
+        // `collect`/`insert` do not bound the set, so a
+        // programmatically built closure can pass the bound
+        // deserialize enforces; refuse to emit a list this
+        // type would reject reading back.
+        Self::validate_len(self.dependencies.len()).map_err(S::Error::custom)?;
+        self.dependencies.serialize(serializer)
+    }
 }
 
 impl From<DepSet> for Vec<DependencyRef> {
@@ -6074,6 +6089,28 @@ mod tests {
         let parsed: DepSet = serde_json::from_str(wire).unwrap();
         let names: Vec<&str> = parsed.iter().map(DependencyRef::name).collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn dep_set_refuses_to_serialize_past_the_dependency_bound() {
+        let deps = |count: usize| -> DepSet {
+            (0..count)
+                .map(|index| DependencyRef::new(format!("pkg{index}")).unwrap())
+                .collect()
+        };
+        // At the bound the set serializes and reads back; one
+        // past it (reachable via collect/insert, which do not
+        // bound) serialization refuses instead of emitting JSON
+        // its own deserialize would reject.
+        let at_bound = deps(65536);
+        let json = serde_json::to_string(&at_bound).unwrap();
+        assert_eq!(serde_json::from_str::<DepSet>(&json).unwrap(), at_bound);
+        let oversized = deps(65537);
+        let error = match serde_json::to_string(&oversized) {
+            Ok(_) => panic!("oversized DepSet serialized"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("dependencies"), "{error}");
     }
 
     #[test]

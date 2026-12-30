@@ -581,6 +581,7 @@ fn parse_pax_records(data: &[u8]) -> Result<Vec<PaxRecord<'_>>, TarXattrError> {
 fn sort_pax_records(data: &[u8], global: bool) -> Result<Vec<u8>, TarXattrError> {
     let records = parse_pax_records(data)?;
     let mut attributes: Vec<&PaxRecord<'_>> = Vec::new();
+    let mut seen_keywords: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     for record in &records {
         if record.keyword.starts_with(LIBARCHIVE_XATTR_KEYWORD) {
             return refuse(
@@ -595,7 +596,7 @@ fn sort_pax_records(data: &[u8], global: bool) -> Result<Vec<u8>, TarXattrError>
             if global {
                 return refuse("global pax header carries an xattr record");
             }
-            if attributes.iter().any(|seen| seen.keyword == record.keyword) {
+            if !seen_keywords.insert(record.keyword) {
                 return refuse(format!(
                     "pax header repeats xattr keyword {:?}; sorting duplicates could \
                      change which value wins",
@@ -1002,5 +1003,18 @@ pub(crate) mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn many_xattr_records_sort_without_quadratic_duplicate_scan() {
+        let mut data = Vec::new();
+        for index in (0..40_000u32).rev() {
+            data.extend_from_slice(&record(&format!("SCHILY.xattr.user.a{index:06}"), b"v"));
+        }
+        let sorted = sort_pax_records(&data, false).unwrap();
+        assert_eq!(sorted.len(), data.len());
+        let records = parse_pax_records(&sorted).unwrap();
+        assert_eq!(records.len(), 40_000);
+        assert_eq!(records[0].keyword, b"SCHILY.xattr.user.a000000");
+        assert_eq!(records[39_999].keyword, b"SCHILY.xattr.user.a039999");
     }
 }

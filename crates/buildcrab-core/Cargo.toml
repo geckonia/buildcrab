@@ -24,6 +24,12 @@ md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 tar = "0.4"
+# Zip orig archives extract in-process (stored and
+# deflate members) so member names, symlink shapes,
+# and extracted size judge before anything writes;
+# a host unzip would write through a planted symlink
+# member and extract without a bound.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 url = "2.5"
 
 [target."cfg(unix)".dependencies]

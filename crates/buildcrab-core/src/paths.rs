@@ -169,6 +169,47 @@ pub(crate) fn contained_ancestors(root: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Refuse `path` when it resolves outside `root`,
+/// final component included: a directory- or
+/// read-intended path whose final component is a
+/// symlink out of the root escapes exactly as a
+/// symlinked ancestor does, and judging only the
+/// parent (as [`contained_ancestors`] does for
+/// rename-publish destinations, where a final link is
+/// replaced rather than followed) would follow it.
+/// A final link resolving inside the root, a
+/// nonexistent tail below contained ancestors, and
+/// the root itself pass.
+pub(crate) fn contained_path(root: &Path, path: &Path) -> io::Result<()> {
+    contained_ancestors(root, path)?;
+    if path == root {
+        return Ok(());
+    }
+    let root_physical = physical_path(root)?;
+    let path_physical = physical_path(path)?;
+    if path_physical == root_physical || is_within(&path_physical, &root_physical) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} resolves outside {}; refusing",
+                path.display(),
+                root.display()
+            ),
+        ))
+    }
+}
+
+/// [`contained_path`] for a path the caller traverses
+/// as a directory: containment is the whole judgement,
+/// so a final link resolving inside the root passes
+/// and one resolving outside refuses, whether or not
+/// the directory exists yet.
+pub(crate) fn contained_dir(root: &Path, path: &Path) -> io::Result<()> {
+    contained_path(root, path)
+}
+
 /// Join a caller- or archive-supplied relative name below
 /// `base`, refusing absolute spellings, `..`/empty/dot
 /// components, and symlinked ancestors resolving outside

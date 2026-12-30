@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use crate::image_operation::{TOOL_TIMEOUT, run_bounded_tool};
 use crate::install::{ExecutorError, Step, StepOp, StepOutcome, typed_tool_env};
 use crate::paths::{
-    contained_ancestors, exclusive_temp_dir, exclusive_temp_file, sanitised_bare_join,
-    sanitised_join,
+    contained_ancestors, contained_dir, contained_path, exclusive_temp_dir, exclusive_temp_file,
+    sanitised_bare_join, sanitised_join,
 };
 use crate::runner::PosixPath;
 
@@ -120,6 +120,46 @@ fn under(root: &Path, path: &PosixPath) -> Result<PathBuf, String> {
     Ok(joined)
 }
 
+/// Resolve a root-relative directory the op traverses:
+/// a final-component directory symlink resolving
+/// outside the root refuses, exactly as a symlinked
+/// ancestor does.
+fn under_dir(root: &Path, path: &PosixPath) -> Result<PathBuf, String> {
+    let joined = root.join(path.relative());
+    contained_dir(root, &joined).map_err(|error| error.to_string())?;
+    Ok(joined)
+}
+
+/// Resolve a root-relative file the op reads: a final
+/// symlink resolving outside the root refuses instead
+/// of reading through it.
+fn under_file(root: &Path, path: &PosixPath) -> Result<PathBuf, String> {
+    let joined = root.join(path.relative());
+    contained_path(root, &joined).map_err(|error| error.to_string())?;
+    Ok(joined)
+}
+
+/// Judge a derived path (a joined subdir, a beside
+/// directory, a manifest-named input) against the
+/// root, final component included.
+fn contained(root: &Path, path: &Path) -> Result<(), String> {
+    contained_path(root, path).map_err(|error| error.to_string())
+}
+
+/// The directory beside a source directory, contained:
+/// a source at the root itself has no beside inside
+/// the root, so its beside is the root, never the
+/// root's parent on the host.
+fn beside_dir(root: &Path, source: &Path) -> PathBuf {
+    if source == root {
+        return root.to_path_buf();
+    }
+    source
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
 /// Sanitised join below a checked base, as a step error.
 fn join_under(base: &Path, relative: &str) -> Result<PathBuf, String> {
     sanitised_join(base, relative).map_err(|error| error.to_string())
@@ -142,6 +182,19 @@ fn remove_tree_plain(path: &Path) {
         }
         Err(_) => {}
     }
+}
+
+/// Read a file the op inputs from the root: a final
+/// symlink (or symlinked ancestor) resolving outside
+/// the root refuses instead of reading through it.
+fn read_bytes_contained(root: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    contained(root, path)?;
+    std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+fn read_text_contained(root: &Path, path: &Path) -> Result<String, String> {
+    contained(root, path)?;
+    read_text(path)
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -374,7 +427,7 @@ fn deb_epoch(
     changelog: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
+    let (epoch, fields) = effective_epoch(&under_file(root, changelog)?, env);
     let mut outcome = record_outcome(serde_json::json!({
         "record": "deb-epoch",
         "changelog": changelog.as_str(),
@@ -405,11 +458,10 @@ fn deb_build_date_pin(
     changelog: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
-    let beside = under(root, source_dir)?
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf());
+    let (epoch, fields) = effective_epoch(&under_file(root, changelog)?, env);
+    let source = under_dir(root, source_dir)?;
+    let beside = beside_dir(root, &source);
+    contained(root, &beside)?;
     let mut notes: Vec<String> = Vec::new();
     let find = |extension: &str| -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&beside)
@@ -751,8 +803,8 @@ fn deb_baselibs(
     pairs: &[crate::install::BaselibsPairOp],
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let (epoch, fields) = effective_epoch(&under(root, changelog)?, env);
-    let dir = under(root, artifact_dir)?;
+    let (epoch, fields) = effective_epoch(&under_file(root, changelog)?, env);
+    let dir = under_dir(root, artifact_dir)?;
     let mut generated: Vec<serde_json::Value> = Vec::new();
     for pair in pairs {
         let prefix = format!("{}_", pair.package);
@@ -962,12 +1014,11 @@ fn deb_origtar(
     entries: &[crate::install::OrigtarEntryOp],
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let source = under(root, source_dir)?;
-    let beside = source
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf());
+    let source = under_dir(root, source_dir)?;
+    let beside = beside_dir(root, &source);
+    contained(root, &beside)?;
     let origtar_dir = bare_under(&source, "build.origtar")?;
+    contained(root, &origtar_dir)?;
     let mut exported: Vec<serde_json::Value> = Vec::new();
     let mut all_exported = true;
     for entry in entries {
@@ -1003,10 +1054,29 @@ fn deb_origtar(
         }));
     }
     // The directory leaves the tree only after every
-    // declared export stands beside the source. On any
-    // failure it is the only copy of the tarballs and
-    // deltas and stays, named in the record.
-    let removed = if all_exported {
+    // declared export stands beside the source and
+    // nothing undeclared stands in it: zero declared
+    // entries export nothing, and a file no entry
+    // names is not this op's to delete. On any
+    // failure, or with undeclared contents, it is the
+    // only copy of the tarballs and deltas and stays,
+    // named in the record.
+    let declared: BTreeSet<&str> = entries
+        .iter()
+        .flat_map(|entry| [Some(entry.tar.as_str()), entry.delta.as_deref()])
+        .flatten()
+        .collect();
+    let undeclared: Vec<String> = std::fs::read_dir(&origtar_dir)
+        .map(|read| {
+            read.filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !declared.contains(name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let removed = if std::fs::symlink_metadata(&origtar_dir).is_err() {
+        true
+    } else if all_exported && !entries.is_empty() && undeclared.is_empty() {
         remove_tree_plain(&origtar_dir);
         std::fs::symlink_metadata(&origtar_dir).is_err()
     } else {
@@ -1016,6 +1086,7 @@ fn deb_origtar(
         "record": "deb-origtar",
         "exports": exported,
         "build_origtar_removed": removed,
+        "build_origtar_undeclared": undeclared,
         "build_origtar_preserved": if removed {
             None
         } else {
@@ -1604,8 +1675,8 @@ fn tar_extract(
     excludes: &[String],
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let archive_path = under(root, archive)?;
-    let dest_path = under(root, dest)?;
+    let archive_path = under_file(root, archive)?;
+    let dest_path = under_dir(root, dest)?;
     let bytes = std::fs::read(&archive_path).map_err(|error| {
         format!(
             "cannot read {label} archive {}: {error}",
@@ -1676,6 +1747,15 @@ fn decompress_archive(
 /// recreated tar carries the link shape, not two
 /// copies of the data.
 fn collect_tree(dir: &Path, prefix: &Path, entries: &mut Vec<TarEntryData>) -> Result<(), String> {
+    if std::fs::symlink_metadata(dir)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "collect tree root {} is a symlink; refusing to collect through it",
+            dir.display()
+        ));
+    }
     let mut seen_inodes: BTreeMap<(u64, u64), String> = BTreeMap::new();
     collect_tree_inner(dir, prefix, entries, &mut seen_inodes)
 }
@@ -1794,7 +1874,7 @@ fn apk_repro_record(
         // sanitised so it cannot escape the root.
         let userdir_path = Path::new(userdir);
         let judged = if userdir_path.starts_with(root) {
-            contained_ancestors(root, &userdir_path.join("abuild.conf"))
+            contained_path(root, &userdir_path.join("abuild.conf"))
                 .map(|()| userdir_path.join("abuild.conf"))
                 .map_err(|error| error.to_string())
         } else {
@@ -1809,9 +1889,16 @@ fn apk_repro_record(
             Err(error) => notes.push(format!("ABUILD_USERDIR skipped: {error}")),
         }
     }
-    configs.push(bare_under(&under(root, recipe_dir)?, ".abuild")?);
+    configs.push(bare_under(&under_dir(root, recipe_dir)?, ".abuild")?);
     let mut assignments: Vec<serde_json::Value> = Vec::new();
     for config in &configs {
+        // A config symlink (or a symlinked ancestor)
+        // resolving outside the root is not read
+        // through; it records as skipped, never silent.
+        if let Err(error) = contained(root, config) {
+            notes.push(format!("config skipped: {error}"));
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(config) else {
             continue;
         };
@@ -1903,6 +1990,121 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Extract a zip archive below `destination`, judging
+/// every member before it writes: an enclosed name
+/// only (no absolute or `..` escape), no member
+/// traversing a symlink member, special shapes
+/// refused, and member count plus total extracted
+/// bytes bounded. Symlink members extract as links
+/// (the tar conversion records them as found) but
+/// nothing writes through one.
+fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("cannot read zip archive: {error}"))?;
+    if archive.len() > MAX_ARCHIVE_MEMBERS {
+        return Err(format!(
+            "zip archive carries over {MAX_ARCHIVE_MEMBERS} members; refusing"
+        ));
+    }
+    let mut total_bytes = 0u64;
+    for index in 0..archive.len() {
+        let mut member = archive
+            .by_index(index)
+            .map_err(|error| format!("cannot read zip member {index}: {error}"))?;
+        let Some(enclosed) = member.enclosed_name() else {
+            return Err(format!(
+                "zip member {:?} escapes the destination; refusing",
+                String::from_utf8_lossy(member.name_raw())
+            ));
+        };
+        let relative = enclosed.to_string_lossy().replace('\\', "/");
+        if relative.is_empty() || relative.len() > MAX_ARCHIVE_NAME_BYTES {
+            return Err(format!(
+                "zip member name {relative:?} is not a bounded member name; refusing"
+            ));
+        }
+        if traverses_symlink(destination, &relative) {
+            return Err(format!(
+                "zip member {relative} traverses a symlink member; refusing"
+            ));
+        }
+        let target = join_under(destination, &relative)?;
+        let mode = member.unix_mode().unwrap_or(0o100644);
+        if member.is_dir() {
+            if std::fs::symlink_metadata(&target)
+                .map(|metadata| !metadata.is_dir() || metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&target);
+            }
+            std::fs::create_dir_all(&target)
+                .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(member.size());
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!(
+                "zip archive extracts over {MAX_ARCHIVE_TOTAL_BYTES} bytes; refusing"
+            ));
+        }
+        let mut data = Vec::new();
+        member
+            .by_ref()
+            .take(MAX_ARCHIVE_TOTAL_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| format!("cannot extract zip member {relative}: {error}"))?;
+        if data.len() as u64 > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!(
+                "zip archive extracts over {MAX_ARCHIVE_TOTAL_BYTES} bytes; refusing"
+            ));
+        }
+        match mode & 0o170000 {
+            0o120000 => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+                }
+                if std::fs::symlink_metadata(&target)
+                    .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
+                } else {
+                    let _ = std::fs::remove_file(&target);
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(String::from_utf8_lossy(&data).into_owned(), &target)
+                    .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
+            }
+            0o100000 | 0 => {
+                if std::fs::symlink_metadata(&target)
+                    .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
+                }
+                write_plain(&target, &data, mode & 0o777)?;
+            }
+            _ => {
+                return Err(format!(
+                    "zip member {relative} carries a special shape; refusing"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounds for archive extraction (cpio, zip): member
+/// count, total extracted bytes, and one member name.
+/// Past a bound extraction refuses naming it instead
+/// of filling the disk or memory without limit.
+const MAX_ARCHIVE_MEMBERS: usize = 1_000_000;
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_NAME_BYTES: usize = 4096;
+
 /// Extract a newc cpio archive below `destination`.
 /// Members that escape, traverse a symlink, or carry a
 /// non-file shape are skipped and recorded, never
@@ -1910,6 +2112,13 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let mut names = Vec::new();
     let mut notes = Vec::new();
+    let note = |notes: &mut Vec<String>, message: String| {
+        if notes.len() < 100 {
+            notes.push(message);
+        }
+    };
+    let mut members = 0usize;
+    let mut total_bytes = 0u64;
     let mut offset = 0usize;
     while offset + 110 <= bytes.len() {
         let header = &bytes[offset..offset + 110];
@@ -1924,13 +2133,33 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
         let mode = field(14)? as u32;
         let size = field(54)?;
         let name_size = field(94)?;
+        // The name field carries its terminating NUL:
+        // a zero size has no name to slice, and an
+        // oversized one is not a member name.
+        if name_size == 0 || name_size > MAX_ARCHIVE_NAME_BYTES {
+            return Err(format!("malformed cpio name size {name_size}; refusing"));
+        }
+        members += 1;
+        if members > MAX_ARCHIVE_MEMBERS {
+            return Err(format!(
+                "cpio archive carries over {MAX_ARCHIVE_MEMBERS} members; refusing"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(size as u64);
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!(
+                "cpio archive extracts over {MAX_ARCHIVE_TOTAL_BYTES} bytes; refusing"
+            ));
+        }
         let name_start = offset + 110;
         let name_end = name_start
             .checked_add(name_size)
             .filter(|end| *end <= bytes.len())
             .ok_or_else(|| "truncated cpio name".to_owned())?;
-        let name =
-            String::from_utf8_lossy(&bytes[name_start..name_end.saturating_sub(1)]).into_owned();
+        if bytes[name_end - 1] != 0 {
+            return Err("malformed cpio name: not NUL terminated".to_owned());
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end - 1]).into_owned();
         let data_start = name_end.div_ceil(4) * 4;
         let data_end = data_start
             .checked_add(size)
@@ -1945,37 +2174,55 @@ fn extract_newc(bytes: &[u8], destination: &Path) -> Result<(Vec<String>, Vec<St
             continue;
         }
         if relative.starts_with('/') || relative.split('/').any(|component| component == "..") {
-            notes.push(format!(
-                "member {relative} skipped: escapes the destination"
-            ));
+            note(
+                &mut notes,
+                format!("member {relative} skipped: escapes the destination"),
+            );
             continue;
         }
         if traverses_symlink(destination, relative) {
-            notes.push(format!(
-                "member {relative} skipped: traverses a symlink member"
-            ));
+            note(
+                &mut notes,
+                format!("member {relative} skipped: traverses a symlink member"),
+            );
             continue;
         }
         let target = join_under(destination, relative)?;
         match mode & 0o170000 {
             0o040000 => {
+                if std::fs::symlink_metadata(&target)
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    note(
+                        &mut notes,
+                        format!("member {relative} skipped: directory name is a symlink"),
+                    );
+                    continue;
+                }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
             }
             0o100000 => {
                 if mode & 0o7000 != 0 {
-                    notes.push(format!(
-                        "member {relative} special mode {:o} stripped",
-                        mode & 0o7000
-                    ));
+                    note(
+                        &mut notes,
+                        format!(
+                            "member {relative} special mode {:o} stripped",
+                            mode & 0o7000
+                        ),
+                    );
                 }
                 write_plain(&target, &bytes[data_start..data_end], mode & 0o777)?;
                 names.push(relative.to_owned());
             }
             _ => {
-                notes.push(format!("special member {relative} skipped"));
+                note(&mut notes, format!("special member {relative} skipped"));
             }
         }
+    }
+    if notes.len() == 100 {
+        notes.push("further cpio divergence notes truncated".to_owned());
     }
     Ok((names, notes))
 }
@@ -2003,12 +2250,21 @@ fn deb_transform(
     build_dir: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    let src = under(root, sources_dir)?;
-    let build = under(root, build_dir)?;
+    let src = under_dir(root, sources_dir)?;
+    let build = under_dir(root, build_dir)?;
     let out = bare_under(&build, "deb-transform")?;
+    // `out` carries the manifest and generated inputs:
+    // a final-component symlink out of the root refuses
+    // instead of reading and writing through it.
+    // Staging and the orig tree are removed and
+    // recreated below, so a link there is unlinked
+    // itself, never emptied or written through.
+    contained(root, &out)?;
     let staging = bare_under(&build, "deb-debian")?;
     let origtree = bare_under(&build, "deb-orig")?;
-    let manifest_text = read_text(&bare_under(&out, "manifest")?)?;
+    let manifest_path = bare_under(&out, "manifest")?;
+    contained(root, &manifest_path)?;
+    let manifest_text = read_text(&manifest_path)?;
     let mut manifest = Manifest {
         values: BTreeMap::new(),
     };
@@ -2046,48 +2302,24 @@ fn deb_transform(
     let artifact_path = bare_under(&out, &artifact)?;
     let dsc_path = bare_under(&out, &dsc)?;
     let orig_bytes: Vec<u8> = if let Some(converted) = manifest.get("tar-converted") {
-        let plain = base64_decode(&read_text(&join_under(&out, converted)?)?)?;
+        let plain = base64_decode(&read_text_contained(root, &join_under(&out, converted)?)?)?;
         gzip_bytes(&plain, 9)?
     } else if tarfile.ends_with(".tar.gz") || tarfile.ends_with(".tgz") {
-        std::fs::read(join_under(&src, &tarfile)?)
-            .map_err(|error| format!("cannot read {tarfile}: {error}"))?
+        read_bytes_contained(root, &join_under(&src, &tarfile)?)?
     } else if tarfile.ends_with(".zip") {
         let tmp = exclusive_temp_dir(&build, "deb-zip")
             .map_err(|error| format!("cannot create zip staging: {error}"))?;
-        let archive = join_under(&src, &tarfile)?;
-        let output = run_bounded_tool(
-            "unzip",
-            &[
-                "-q".to_owned(),
-                "-o".to_owned(),
-                "-d".to_owned(),
-                tmp.to_string_lossy().into_owned(),
-                "--".to_owned(),
-                archive.to_string_lossy().into_owned(),
-            ],
-            &typed_tool_env(env).into_iter().collect::<Vec<_>>(),
-            None,
-            None,
-            None,
-            TOOL_TIMEOUT,
-            None,
-        )
-        .map_err(|error| format!("host unzip: {error}"))?;
-        if !output.status.success() {
+        let archive_bytes = read_bytes_contained(root, &join_under(&src, &tarfile)?)?;
+        if let Err(error) = extract_zip(&archive_bytes, &tmp) {
             remove_tree_plain(&tmp);
-            return Err(format!(
-                "cannot extract {tarfile}: unzip exited with {}: {}",
-                output.status,
-                output.stderr.trim()
-            ));
+            return Err(format!("cannot extract {tarfile}: {error}"));
         }
         let mut entries = Vec::new();
         collect_tree(&tmp, Path::new("."), &mut entries)?;
         zip_tree = Some(tmp);
         gzip_bytes(&write_tar(&entries, u64::MAX)?, 9)?
     } else {
-        let raw = std::fs::read(join_under(&src, &tarfile)?)
-            .map_err(|error| format!("cannot read {tarfile}: {error}"))?;
+        let raw = read_bytes_contained(root, &join_under(&src, &tarfile)?)?;
         let plain = if tarfile.ends_with(".tar.bz2") {
             tool_decompress("bzip2", &raw, env)?
         } else if tarfile.ends_with(".tar.xz") {
@@ -2132,6 +2364,10 @@ fn deb_transform(
     } else {
         bare_under(&origtree, &top)?
     };
+    // The top member may be a symlink shape: reading
+    // the orig tree through a link out of the root
+    // refuses; copy_tree judges the debian subtree.
+    contained(root, &origroot)?;
 
     let mut debtar_files: BTreeSet<String> = BTreeSet::new();
     let mut provided_files: BTreeSet<String> = BTreeSet::new();
@@ -2150,10 +2386,11 @@ fn deb_transform(
             .find(|row| row.first() == Some(name))
             .and_then(|row| row.get(1))
         {
-            Some(converted) => base64_decode(&read_text(&join_under(&out, converted)?)?)?,
+            Some(converted) => {
+                base64_decode(&read_text_contained(root, &join_under(&out, converted)?)?)?
+            }
             None => {
-                let raw = std::fs::read(join_under(&src, name)?)
-                    .map_err(|error| format!("cannot read {name}: {error}"))?;
+                let raw = read_bytes_contained(root, &join_under(&src, name)?)?;
                 if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
                     gunzip_bytes(&raw)?
                 } else if name.ends_with(".tar.bz2") {
@@ -2193,8 +2430,7 @@ fn deb_transform(
         remove_tree_plain(&tmp);
     }
     if manifest.get("obscpio").is_some() {
-        let bytes = std::fs::read(bare_under(&src, "debian.obscpio")?)
-            .map_err(|error| format!("cannot read debian.obscpio: {error}"))?;
+        let bytes = read_bytes_contained(root, &bare_under(&src, "debian.obscpio")?)?;
         let (names, divergence) = extract_newc(&bytes, &staging)?;
         notes.extend(
             divergence
@@ -2214,6 +2450,7 @@ fn deb_transform(
             ));
         }
         let from = join_under(&src, name)?;
+        contained(root, &from)?;
         copy_plain(
             &from,
             &join_under(&staging, &format!("debian/{suffix}"))?,
@@ -2229,6 +2466,7 @@ fn deb_transform(
             ));
         }
         let from = join_under(&src, name)?;
+        contained(root, &from)?;
         copy_plain(&from, &join_under(&staging, name)?, file_mode(&from))?;
         provided_files.insert(name.clone());
     }
@@ -2241,9 +2479,11 @@ fn deb_transform(
         && !provided_files.contains("debian/changelog")
         && out.join("generated-changelog").exists()
     {
+        contained(root, &out.join("generated-changelog"))?;
         copy_plain(&out.join("generated-changelog"), &changelog_path, 0o644)?;
     }
     if !changelog_path.exists() && origroot.join("debian/changelog").exists() {
+        contained(root, &origroot.join("debian/changelog"))?;
         copy_plain(
             &origroot.join("debian/changelog"),
             &changelog_path,
@@ -2301,6 +2541,7 @@ fn deb_transform(
                 notes.push(format!("patch {patch} duplicates an earlier file; it wins"));
             }
             let from = join_under(&src, patch_source)?;
+            contained(root, &from)?;
             copy_plain(
                 &from,
                 &join_under(&staging, &format!("debian/patches/{patch}"))?,
@@ -2309,6 +2550,7 @@ fn deb_transform(
             provided_files.insert(format!("debian/patches/{patch}"));
         }
         if out.join("generated-series").exists() {
+            contained(root, &out.join("generated-series"))?;
             copy_plain(
                 &out.join("generated-series"),
                 &staging.join("debian/patches/series"),
@@ -2334,7 +2576,11 @@ fn deb_transform(
         for file in files {
             let relative = file.path.trim_start_matches("./");
             let old_path = join_under(&origroot, relative).unwrap_or_else(|_| origroot.clone());
-            let old = std::fs::read(&old_path).ok();
+            let old = if contained(root, &old_path).is_ok() {
+                std::fs::read(&old_path).ok()
+            } else {
+                None
+            };
             if old.as_deref() == Some(file.data.as_slice()) {
                 continue;
             }
@@ -2366,7 +2612,7 @@ fn deb_transform(
                 continue;
             };
             let level: usize = level.parse().unwrap_or(1);
-            let text = read_text(&join_under(&src, patch)?)?;
+            let text = read_text_contained(root, &join_under(&src, patch)?)?;
             diff.push_str(&rewrite_patch_headers(&text, level, &top));
         }
         if !diff.is_empty() {
@@ -2381,7 +2627,7 @@ fn deb_transform(
     if artifact_path.exists() {
         generated.push(artifact.clone());
     }
-    let mut dsc_text = read_text(&dsc_path)?;
+    let mut dsc_text = read_text_contained(root, &dsc_path)?;
     for (field, algorithm) in [
         ("Checksums-Sha1", "sha1"),
         ("Checksums-Sha256", "sha256"),
@@ -2578,7 +2824,7 @@ fn deb_overlay(
     source_dir: &PosixPath,
     overlays: &[String],
 ) -> Result<StepOutcome, String> {
-    let dir = under(root, source_dir)?;
+    let dir = under_dir(root, source_dir)?;
     let mut moved = Vec::new();
     let mut skipped: Vec<serde_json::Value> = Vec::new();
     for name in overlays {
@@ -2620,8 +2866,8 @@ fn deb_linked_sources(
     artifact_dir: &PosixPath,
     files: &[String],
 ) -> Result<StepOutcome, String> {
-    let src = under(root, sources_dir)?;
-    let dest = under(root, artifact_dir)?;
+    let src = under_dir(root, sources_dir)?;
+    let dest = under_dir(root, artifact_dir)?;
     let mut linked = Vec::new();
     let mut skipped: Vec<serde_json::Value> = Vec::new();
     for name in files {
@@ -2663,10 +2909,17 @@ fn deb_obscpio(
     extracted: &PosixPath,
     remove_archive: bool,
 ) -> Result<StepOutcome, String> {
-    let archive = bare_under(&under(root, archive_dir)?, "debian.obscpio")?;
+    let archive = bare_under(&under_dir(root, archive_dir)?, "debian.obscpio")?;
+    contained(root, &archive)?;
+    if !is_plain_file(&archive) {
+        return Err(format!(
+            "debian.obscpio {} is not a regular file; refusing to read it",
+            archive.display()
+        ));
+    }
     let bytes = std::fs::read(&archive)
         .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
-    let (names, mut notes) = extract_newc(&bytes, &under(root, extracted)?)?;
+    let (names, mut notes) = extract_newc(&bytes, &under_dir(root, extracted)?)?;
     // The record states what actually happened to the
     // archive, not what was declared: a removal that
     // did not happen (not a plain file, remove failed)
@@ -2697,7 +2950,9 @@ fn deb_stamp(
     version: &str,
     stamped: &str,
 ) -> Result<StepOutcome, String> {
-    let changelog = join_under(&under(root, extracted)?, "debian/changelog")?;
+    let extracted_dir = under_dir(root, extracted)?;
+    let changelog = join_under(&extracted_dir, "debian/changelog")?;
+    contained(root, &changelog)?;
     let text = read_text(&changelog)?;
     let prefix = format!("{source} ({version})");
     let (rewritten, applied) = match text.strip_prefix(&prefix) {
@@ -3147,19 +3402,14 @@ mod tests {
         std::fs::write(root.join("real.obscpio"), &archive).unwrap();
         std::os::unix::fs::symlink(root.join("real.obscpio"), root.join("src/debian.obscpio"))
             .unwrap();
-        let outcome = deb_obscpio(
+        let error = deb_obscpio(
             &root,
             &PosixPath::new("/src").unwrap(),
             &PosixPath::new("/out").unwrap(),
             true,
         )
-        .unwrap();
-        assert!(
-            outcome.output.contains("\"archive_removed\":false"),
-            "{}",
-            outcome.output
-        );
-        assert!(outcome.output.contains("not removed"), "{}", outcome.output);
+        .unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
         assert!(root.join("src/debian.obscpio").exists());
         // A plain archive removes and records true.
         std::fs::remove_file(root.join("src/debian.obscpio")).unwrap();
@@ -3198,5 +3448,201 @@ mod tests {
                 .is_symlink()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_component_directory_symlink_escapes_refuse() {
+        let root = temp_root("final-link");
+        let outside = temp_root("final-link-outside");
+        std::fs::write(outside.join("secret"), b"outside").unwrap();
+        // Tar destination is a directory symlink out.
+        let tar = write_tar(
+            &[TarEntryData {
+                path: "plain".to_owned(),
+                mode: 0o644,
+                mtime: 5,
+                kind: tar::EntryType::Regular,
+                link: None,
+                data: b"x".to_vec(),
+            }],
+            10,
+        )
+        .unwrap();
+        std::fs::write(root.join("a.tar"), tar).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dest")).unwrap();
+        let error = tar_extract(
+            &root,
+            "test",
+            &PosixPath::new("/a.tar").unwrap(),
+            &PosixPath::new("/dest").unwrap(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        assert!(!outside.join("plain").exists());
+        // Obscpio extracted tree is a directory symlink out.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/debian.obscpio"), b"070701").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("tree")).unwrap();
+        let error = deb_obscpio(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &PosixPath::new("/tree").unwrap(),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        // Apk config symlink out is skipped, not read.
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(outside.join("abuild.conf"), "TZ=Outside/Zone\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("abuild.conf"), root.join("etc/abuild.conf"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("recipe")).unwrap();
+        let outcome =
+            apk_repro_record(&root, &PosixPath::new("/recipe").unwrap(), &BTreeMap::new()).unwrap();
+        assert!(
+            !outcome.output.contains("Outside/Zone"),
+            "{}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("config skipped"),
+            "{}",
+            outcome.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn beside_source_at_root_stays_in_root() {
+        let root = temp_root("beside-root");
+        std::fs::create_dir_all(root.join("build.origtar")).unwrap();
+        std::fs::write(root.join("build.origtar/hello.tar"), b"tar").unwrap();
+        let outcome = deb_origtar(
+            &root,
+            &PosixPath::root(),
+            &[crate::install::OrigtarEntryOp {
+                tar: "hello.tar".to_owned(),
+                delta: None,
+                output: "hello.tar.gz".to_owned(),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("exported gzipped"),
+            "{}",
+            outcome.output
+        );
+        assert!(root.join("hello.tar.gz").is_file());
+        assert!(!root.parent().unwrap().join("hello.tar.gz").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn origtar_zero_and_undeclared_preserve() {
+        let root = temp_root("origtar-undeclared");
+        let source = root.join("src");
+        std::fs::create_dir_all(source.join("build.origtar")).unwrap();
+        std::fs::write(source.join("build.origtar/hello.tar"), b"tar").unwrap();
+        std::fs::write(source.join("build.origtar/extra.tar"), b"extra").unwrap();
+        // Zero declared entries delete nothing.
+        let outcome = deb_origtar(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("\"build_origtar_removed\":false"),
+            "{}",
+            outcome.output
+        );
+        assert!(source.join("build.origtar/hello.tar").is_file());
+        // A successful declared export still preserves
+        // the undeclared file beside it.
+        let outcome = deb_origtar(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &[crate::install::OrigtarEntryOp {
+                tar: "hello.tar".to_owned(),
+                delta: None,
+                output: "hello.tar.gz".to_owned(),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome.output.contains("exported gzipped"),
+            "{}",
+            outcome.output
+        );
+        assert!(
+            outcome
+                .output
+                .contains("\"build_origtar_undeclared\":[\"extra.tar\"]"),
+            "{}",
+            outcome.output
+        );
+        assert!(source.join("build.origtar/extra.tar").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpio_zero_name_size_refuses_without_panic() {
+        let root = temp_root("cpio-zero-name");
+        // newc header with name_size 0.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"070701");
+        for field in [0u32, 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] {
+            bytes.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        assert_eq!(bytes.len(), 110);
+        let error = extract_newc(&bytes, &root).unwrap_err();
+        assert!(error.contains("name size 0"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_extraction_contains_members() {
+        fn zip_bytes(members: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, link, data) in members {
+                if let Some(target) = link {
+                    writer.add_symlink(*name, *target, options).unwrap();
+                } else {
+                    writer.start_file(*name, options).unwrap();
+                    writer.write_all(data).unwrap();
+                }
+            }
+            writer.finish().unwrap().into_inner()
+        }
+        let root = temp_root("zip-contains");
+        let outside = temp_root("zip-outside");
+        // Escape member refuses.
+        let bytes = zip_bytes(&[("../escape", None, b"x")]);
+        assert!(extract_zip(&bytes, &root).is_err());
+        assert!(!root.parent().unwrap().join("escape").exists());
+        // Symlink member then a file through it refuses
+        // and writes nothing outside.
+        let bytes = zip_bytes(&[
+            ("link", Some(outside.to_str().unwrap()), b""),
+            ("link/planted", None, b"x"),
+        ]);
+        let error = extract_zip(&bytes, &root).unwrap_err();
+        assert!(error.contains("traverses a symlink"), "{error}");
+        assert!(!outside.join("planted").exists());
+        // Plain members extract.
+        let bytes = zip_bytes(&[("tree/file", None, b"data")]);
+        extract_zip(&bytes, &root).unwrap();
+        assert_eq!(std::fs::read(root.join("tree/file")).unwrap(), b"data");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -6543,6 +6543,42 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
         return Ok(());
     };
     let source = root.join(TOPDIR).join("OTHER/rpmcrab.json");
+    // Every directory component below the root is
+    // judged, not only the final file: a symlinked
+    // OTHER (or TOPDIR component) would copy a
+    // document from outside the root through a plain
+    // final file there.
+    {
+        let mut current = root.to_path_buf();
+        for component in Path::new(TOPDIR).join("OTHER").components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            current.push(name);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "staged rpmcrab document path {} is a symlink; refusing to copy through it",
+                        current.display()
+                    ));
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "staged rpmcrab document path {} is not a directory; refusing to copy through it",
+                        current.display()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(format!(
+                        "cannot stat staged rpmcrab document path {}: {error}",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
     match fs::symlink_metadata(&source) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
@@ -9262,6 +9298,17 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("elsewhere"), &target).unwrap();
             assert!(copy_typed_rpmcrab(&records, &root).is_err());
             assert!(!dir.path().join("elsewhere").exists());
+            // A symlinked OTHER directory copies nothing
+            // from outside the root through a plain
+            // final file there.
+            fs::remove_file(&target).unwrap();
+            fs::remove_dir_all(&other).unwrap();
+            let outside = dir.path().join("outside-other");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("rpmcrab.json"), "{\"program\":\"outside\"}\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &other).unwrap();
+            assert!(copy_typed_rpmcrab(&records, &root).is_err());
+            assert!(!target.exists());
         }
         // A broken manifest refuses before the root is
         // touched, and the refusal verdict still lands

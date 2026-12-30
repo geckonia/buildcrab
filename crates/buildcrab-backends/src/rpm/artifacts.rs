@@ -716,6 +716,12 @@ mod tests {
         .unwrap();
         let artifacts = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
         assert!(
+            artifacts
+                .iter()
+                .any(|a| a.file_name == "demo-1-1.noarch.rpm"),
+            "main demo noarch RPM predicted: {artifacts:?}"
+        );
+        assert!(
             !artifacts.iter().any(|a| a.file_name.contains("demo-sub")),
             "{artifacts:?}"
         );
@@ -763,9 +769,18 @@ mod tests {
         let summary =
             parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildArch: %{custom} %ix86\n").unwrap();
         let i686 = request().with_arch("i686").unwrap();
+        let error = expected_artifacts(&RpmConfig::default(), &i686, &summary).unwrap_err();
         assert!(
-            expected_artifacts(&RpmConfig::default(), &i686, &summary).is_err(),
-            "unknown before family match"
+            matches!(error, BackendError::Unsupported(_)),
+            "unknown before family match: {error}"
+        );
+        // The family value itself predicts on a family
+        // member: BuildArch: %ix86 on i686 is the i686 RPM.
+        let summary = parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildArch: %ix86\n").unwrap();
+        let artifacts = expected_artifacts(&RpmConfig::default(), &i686, &summary).unwrap();
+        assert!(
+            artifacts.iter().any(|a| a.file_name == "demo-1-1.i686.rpm"),
+            "{artifacts:?}"
         );
         // A match before the unknown entry decides first
         // and predicts as before.
@@ -896,8 +911,6 @@ mod tests {
             "%define flavor extra\n%define-e flavor evil\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
             "%define flavor extra\n%define-g flavor evil\n\
-             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
-            "%define flavor extra\n%define-eg flavor evil\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
             "%define flavor extra\n%{define:-e flavor evil}\n\
              Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",

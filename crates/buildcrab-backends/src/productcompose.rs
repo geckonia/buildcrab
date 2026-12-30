@@ -2417,7 +2417,8 @@ impl RecipeBackend for ProductComposeBackend {
                 ),
                 None => "cd \"$1\" || exit 1; \
                          stamp() { rm -f -- \"$1\" \
-                         && (set -C; printf '%s\\n' \"$2\" > \"$1\") || exit 1; }; \
+                         && (set -C; printf '%s\\n' \"$2\" > \"$1\") \
+                         && test -f \"./$1\" && test ! -L \"./$1\" || exit 1; }; \
                          for i in *; do case \"$i\" in \
                          *.iso) stamp \"${i%.iso}.milestone\" \"$2\" ;; \
                          *.report) stamp \"${i%.report}.milestone\" \"$2\" ;; \
@@ -2825,6 +2826,10 @@ packagesets:
         // through.
         assert!(script(&plan).contains("rm -f --"), "{}", script(&plan));
         assert!(script(&plan).contains("set -C"), "{}", script(&plan));
+        // The regular non-symlink postcondition holds
+        // epoch-less too, as in the timestamped branch.
+        assert!(script(&plan).contains("test -f"), "{}", script(&plan));
+        assert!(script(&plan).contains("test ! -L"), "{}", script(&plan));
 
         // Declared epoch: the field is honoured instead of
         // refusing, the closure install steps and every

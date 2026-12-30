@@ -21,9 +21,18 @@
 //! runs or the output is touched. Publication is bound
 //! to the validated output directory: a parent swapped
 //! while the static or probe command runs refuses
-//! instead of redirecting the output, and the static
-//! set files are checked regular and non-symlink before
-//! each read across a tool invocation.
+//! instead of redirecting the output, the static set
+//! files are checked regular and non-symlink before
+//! each read across a tool invocation, and the static
+//! baseline's identity and content are verified across
+//! the probe (dev:inode alone can be reused by a
+//! remove-and-recreate replacement).
+//! A grep filter's output creation is checked separately
+//! from grep's own status, so a failed redirection
+//! (status 1, like a no-match grep) never reads as an
+//! empty result, and the zero-status empty set is
+//! created after the probe succeeds, never published
+//! from a temp file the probe could have replaced.
 
 /// Probe script run in the prepared root before the build.
 /// Arguments: output path, SRPMS directory, static-command
@@ -54,14 +63,14 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     if [ -n \"$extra\" ]; then \"$@\" \"$extra\"; else \"$@\"; fi; }; \
     contract() { printf '\\n' >&2; \
     echo \"error: buildcrab genbuildreqs probe contract failure: $1\" >&2; }; \
-    dir_id() { id=$(stat -c '%d:%i' \"$1\" 2>/dev/null) \
+    inode_id() { id=$(stat -c '%d:%i' \"$1\" 2>/dev/null) \
     || id=$(stat -f '%d:%i' \"$1\" 2>/dev/null) || return 1; \
     case \"$id\" in *[!0-9:]*|:*|*:|*:*:*) return 1;; esac; \
     printf '%s' \"$id\"; }; \
     check_dirs() { [ ! -L \"$outdir\" ] \
-    && [ \"$(dir_id \"$outdir\")\" = \"$outdir_id\" ] \
+    && [ \"$(inode_id \"$outdir\")\" = \"$outdir_id\" ] \
     && [ ! -L \"$srpms\" ] \
-    && [ \"$(dir_id \"$srpms\")\" = \"$srpms_id\" ] \
+    && [ \"$(inode_id \"$srpms\")\" = \"$srpms_id\" ] \
     || { contract 'probe output directory changed while probing'; exit 1; }; }; \
     pin() { [ -f \"$out\" ] && [ ! -L \"$out\" ] \
     || { contract 'cannot pin the generated-buildreqs output mode'; exit 1; }; \
@@ -99,9 +108,9 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     || { contract 'cannot create the probe output directories'; exit 1; }; \
     [ -L \"$outdir\" ] || [ -L \"$srpms\" ] \
     && { contract 'cannot create the probe output directories'; exit 1; }; \
-    outdir_id=$(dir_id \"$outdir\") \
+    outdir_id=$(inode_id \"$outdir\") \
     || { contract 'cannot create the probe output directories'; exit 1; }; \
-    srpms_id=$(dir_id \"$srpms\") \
+    srpms_id=$(inode_id \"$srpms\") \
     || { contract 'cannot create the probe output directories'; exit 1; }; \
     [ -L \"$out\" ] \
     && { contract 'generated-buildreqs output is a symlink'; exit 1; }; \
@@ -116,7 +125,7 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     gen=$(mktemp \"${TMPDIR:-/tmp}/buildcrab-genbuildreqs.XXXXXX\") || { contract 'cannot create a probe temp file'; exit 1; }; \
     probelog=$(mktemp \"${TMPDIR:-/tmp}/buildcrab-genbuildreqs.XXXXXX\") || { contract 'cannot create a probe temp file'; exit 1; }; \
     staticlog=$(mktemp \"${TMPDIR:-/tmp}/buildcrab-genbuildreqs.XXXXXX\") || { contract 'cannot create a probe temp file'; exit 1; }; \
-    trap 'rm -f \"$static\" \"$static.raw\" \"$static.filtered\" \"$gen\" \"$gen.raw\" \"$gen.filtered\" \"$gen.diff\" \"$probelog\" \"$staticlog\"' EXIT; \
+    trap 'rm -f \"$static\" \"$static.raw\" \"$static.filtered\" \"$static.filtered.status\" \"$gen\" \"$gen.raw\" \"$gen.filtered\" \"$gen.filtered.status\" \"$gen.diff\" \"$gen.diff.status\" \"$gen.empty\" \"$probelog\" \"$staticlog\"' EXIT; \
     replay() { for f in \"$staticlog\" \"$probelog\"; do \
     [ -f \"$f\" ] && [ ! -L \"$f\" ] && cat \"$f\" >&2; done; }; \
     publish() { src=$1; case \"$src\" in /*) ;; *) src=$PWD/$src;; esac; \
@@ -125,32 +134,54 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     check_dirs; \
     cd \"$outdir\" \
     || { contract 'cannot write the generated-buildreqs output'; exit 1; }; \
-    [ \"$(dir_id .)\" = \"$outdir_id\" ] \
+    [ \"$(inode_id .)\" = \"$outdir_id\" ] \
     || { contract 'probe output directory changed while probing'; exit 1; }; \
     rm -f \"./$outleaf\" \
     && (set -C; cat \"$src\" > \"./$outleaf\") \
     && [ -f \"./$outleaf\" ] && [ ! -L \"./$outleaf\" ] \
     || { contract 'cannot write the generated-buildreqs output'; exit 1; }; \
     out=\"./$outleaf\"; }; \
+    grep_to() { dest=$1; shift; rm -f \"$dest\" \"$dest.status\"; \
+    (set -C; { grep \"$@\"; printf '%s' \"$?\" > \"$dest.status\"; } \
+    > \"$dest\"); \
+    [ -f \"$dest\" ] && [ ! -L \"$dest\" ] \
+    && [ -f \"$dest.status\" ] && [ ! -L \"$dest.status\" ] || return 2; \
+    gst=$(cat \"$dest.status\"); rm -f \"$dest.status\"; \
+    case \"$gst\" in 0|1) return 0;; *[!0-9]*|'') return 2;; \
+    *) return \"$gst\";; esac; }; \
     rm -f \"$static.raw\" \"$staticlog\"; \
     (set -C; run_slice 0 \"$nstatic\" '' \"$@\" > \"$static.raw\" 2>\"$staticlog\"); st=$?; \
     if [ $st -ne 0 ]; then replay; exit $st; fi; \
     [ -f \"$static.raw\" ] && [ ! -L \"$static.raw\" ] \
     || { replay; contract 'probe temp file was replaced'; exit 1; }; \
-    rm -f \"$static.filtered\"; \
-    (set -C; grep -v '^rpmlib(' \"$static.raw\" > \"$static.filtered\"); st=$?; \
-    if [ $st -gt 1 ]; then replay; \
+    grep_to \"$static.filtered\" -v '^rpmlib(' \"$static.raw\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; \
     contract 'cannot filter the static requirements'; exit $st; fi; \
     rm -f \"$static\"; \
     (set -C; sort -u \"$static.filtered\" > \"$static\"); st=$?; \
     if [ $st -ne 0 ]; then replay; \
     contract 'cannot sort the static requirements'; exit $st; fi; \
+    [ -f \"$static\" ] && [ ! -L \"$static\" ] \
+    || { replay; contract 'probe temp file was replaced'; exit 1; }; \
+    static_id=$(inode_id \"$static\") \
+    || { replay; contract 'probe temp file was replaced'; exit 1; }; \
+    static_ck=$(cksum < \"$static\") \
+    || { replay; contract 'probe temp file was replaced'; exit 1; }; \
     check_dirs; \
     rm -f \"$probelog\"; \
     (set -C; run_slice \"$nstatic\" \"$nprobe\" --nodeps \"$@\" >\"$probelog\" 2>&1); st=$?; \
-    if [ $st -eq 0 ]; then check_dirs; rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
+    if [ $st -eq 0 ]; then check_dirs; \
+    [ -f \"$static\" ] && [ ! -L \"$static\" ] \
+    && [ \"$(inode_id \"$static\")\" = \"$static_id\" ] \
+    && [ \"$(cksum < \"$static\")\" = \"$static_ck\" ] \
+    || { replay; contract 'probe temp file was replaced'; exit 1; }; \
+    rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
     || { replay; contract 'cannot remove the probe buildreqs package'; exit 1; }; \
-    publish \"$gen\"; pin; exit 0; fi; \
+    rm -f \"$gen.empty\" \
+    && (set -C; : > \"$gen.empty\") \
+    && [ -f \"$gen.empty\" ] && [ ! -L \"$gen.empty\" ] \
+    || { replay; contract 'cannot write the generated-buildreqs output'; exit 1; }; \
+    publish \"$gen.empty\"; pin; exit 0; fi; \
     if [ $st -ne 11 ]; then replay; exit $st; fi; \
     check_dirs; \
     reqs=; for f in \"$srpms\"/*.buildreqs.nosrc.rpm; do \
@@ -168,19 +199,19 @@ pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4
     exit $st; fi; \
     if [ $rmst -ne 0 ]; then replay; \
     contract 'cannot remove the probe buildreqs package'; exit $rmst; fi; \
-    rm -f \"$gen.filtered\"; \
-    (set -C; grep -v '^rpmlib(' \"$gen.raw\" > \"$gen.filtered\"); st=$?; \
-    if [ $st -gt 1 ]; then replay; \
+    grep_to \"$gen.filtered\" -v '^rpmlib(' \"$gen.raw\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; \
     contract 'cannot filter the generated requirements'; exit $st; fi; \
     rm -f \"$gen\"; \
     (set -C; sort -u \"$gen.filtered\" > \"$gen\"); st=$?; \
     if [ $st -ne 0 ]; then replay; \
     contract 'cannot sort the generated requirements'; exit $st; fi; \
     [ -f \"$static\" ] && [ ! -L \"$static\" ] \
+    && [ \"$(inode_id \"$static\")\" = \"$static_id\" ] \
+    && [ \"$(cksum < \"$static\")\" = \"$static_ck\" ] \
     || { replay; contract 'probe temp file was replaced'; exit 1; }; \
-    rm -f \"$gen.diff\"; \
-    (set -C; grep -vxF -f \"$static\" \"$gen\" > \"$gen.diff\"); st=$?; \
-    if [ $st -gt 1 ]; then replay; \
+    grep_to \"$gen.diff\" -vxF -f \"$static\" \"$gen\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; \
     contract 'cannot diff the generated requirements against the static set'; \
     exit $st; fi; publish \"$gen.diff\"; pin; exit 0";
 
@@ -255,7 +286,7 @@ mod tests {
         let static_cmd = write(
             "static",
             &format!(
-                "#!/bin/sh\nif [ -e {0}/plant-probelog ]; then printf 'stale\\n' > {0}/target; for f in {0}/tmp/*; do rm -f \"$f\"; ln -s {0}/target \"$f\"; done; fi\nprintf '%s\\n' \"$@\" > {0}/static.argv\necho 'static diagnostic' >&2\nprintf 'bash\\ngcc >= 12\\n'\n",
+                "#!/bin/sh\nif [ -e {0}/plant-probelog ]; then printf 'stale\\n' > {0}/target; for f in {0}/tmp/*; do rm -f \"$f\"; ln -s {0}/target \"$f\"; done; fi\nif [ -e {0}/plant-static-filtered-dir ]; then for f in {0}/tmp/*; do mkdir \"$f.filtered\"; done; fi\nprintf '%s\\n' \"$@\" > {0}/static.argv\necho 'static diagnostic' >&2\nif [ -e {0}/static-rpmlib-only ]; then printf 'rpmlib(Foo) <= 1\\n'; else printf 'bash\\ngcc >= 12\\n'; fi\n",
                 dir.display()
             ),
         );
@@ -271,7 +302,7 @@ mod tests {
         let probe_cmd = write(
             "probe",
             &format!(
-                "#!/bin/sh\nif [ -e {0}/plant-parent ]; then mv {0}/OTHER {0}/OTHER-moved; mkdir {0}/OTHER; printf 'planted\\n' > {0}/OTHER/_generated_buildreqs; fi\nif [ -e {0}/plant-static ]; then for f in {0}/tmp/*; do if [ \"$(cat \"$f\")\" = \"$(printf 'bash\\ngcc >= 12')\" ]; then printf 'poison\\n' > {0}/target; rm -f \"$f\"; ln -s {0}/target \"$f\"; fi; done; fi\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target; rm -f {0}/OTHER/_generated_buildreqs; ln -s {0}/target {0}/OTHER/_generated_buildreqs; fi\nprintf '%s\\n' \"$@\" > {0}/probe.argv\necho 'Executing(%generate_buildrequires): /bin/sh -e /var/tmp/rpm-tmp.0'\necho 'Wrote: {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm'\necho 'probe diagnostic' >&2\nif [ -z \"$PROBE_NOSRC\" ]; then : > {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm; else printf 'unterminated probe tail'; fi\nif [ -n \"$PROBE_FAIL\" ]; then exit 3; fi\nif [ -n \"$PROBE_ZERO\" ]; then exit 0; fi\nexit 11\n",
+                "#!/bin/sh\nif [ -e {0}/plant-static-regular ]; then for f in {0}/tmp/*; do if [ \"$(cat \"$f\")\" = \"$(printf 'bash\\ngcc >= 12')\" ]; then rm -f \"$f\"; printf 'poison\\n' > \"$f\"; fi; done; fi\nif [ -e {0}/plant-gen-regular ]; then for f in {0}/tmp/*; do if [ ! -s \"$f\" ]; then rm -f \"$f\"; printf 'poison\\n' > \"$f\"; fi; done; fi\nif [ -e {0}/plant-gen-filtered-dir ]; then for f in {0}/tmp/*; do mkdir \"$f.filtered\"; done; fi\nif [ -e {0}/plant-diff-dir ]; then for f in {0}/tmp/*; do mkdir \"$f.diff\"; done; fi\nif [ -e {0}/plant-parent ]; then mv {0}/OTHER {0}/OTHER-moved; mkdir {0}/OTHER; printf 'planted\\n' > {0}/OTHER/_generated_buildreqs; fi\nif [ -e {0}/plant-static ]; then for f in {0}/tmp/*; do if [ \"$(cat \"$f\")\" = \"$(printf 'bash\\ngcc >= 12')\" ]; then printf 'poison\\n' > {0}/target; rm -f \"$f\"; ln -s {0}/target \"$f\"; fi; done; fi\nif [ -e {0}/plant ]; then printf 'stale\\n' > {0}/target; rm -f {0}/OTHER/_generated_buildreqs; ln -s {0}/target {0}/OTHER/_generated_buildreqs; fi\nprintf '%s\\n' \"$@\" > {0}/probe.argv\necho 'Executing(%generate_buildrequires): /bin/sh -e /var/tmp/rpm-tmp.0'\necho 'Wrote: {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm'\necho 'probe diagnostic' >&2\nif [ -z \"$PROBE_NOSRC\" ]; then : > {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm; else printf 'unterminated probe tail'; fi\nif [ -n \"$PROBE_FAIL\" ]; then exit 3; fi\nif [ -n \"$PROBE_ZERO\" ]; then exit 0; fi\nexit 11\n",
                 dir.display()
             ),
         );
@@ -279,7 +310,7 @@ mod tests {
         let rpm_cmd = write(
             "rpm",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}/rpm.argv\nif [ -n \"$CORRUPT\" ]; then echo 'error: not an rpm' >&2; exit 1; fi\nprintf 'bash\\nbash >= 1\\ngcc >= 12\\nmake\\nrpmlib(DynamicBuildRequires) <= 4.15.0-1\\n'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}/rpm.argv\nif [ -n \"$CORRUPT\" ]; then echo 'error: not an rpm' >&2; exit 1; fi\nif [ -e {0}/gen-same ]; then printf 'bash\\ngcc >= 12\\n'; exit 0; fi\nif [ -e {0}/gen-rpmlib-only ]; then printf 'rpmlib(DynamicBuildRequires) <= 4.15.0-1\\n'; exit 0; fi\nprintf 'bash\\nbash >= 1\\ngcc >= 12\\nmake\\nrpmlib(DynamicBuildRequires) <= 4.15.0-1\\n'\n",
                 dir.display()
             ),
         );
@@ -629,6 +660,104 @@ mod tests {
         assert_contract_failure(&output);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
         let _ = std::fs::remove_file(dir.join("plant-static"));
+        // A grep filter whose output cannot be created
+        // fails as a contract failure naming the filter
+        // stage: a failed redirection exits 1 like a
+        // no-match grep, and must never read as an empty
+        // result. The destination is planted as a
+        // directory the removal cannot clear. The same
+        // distinction covers the generated filter and
+        // the final diff, where a redirect failure must
+        // stop publication.
+        for (marker, message) in [
+            (
+                "plant-static-filtered-dir",
+                "cannot filter the static requirements",
+            ),
+            (
+                "plant-gen-filtered-dir",
+                "cannot filter the generated requirements",
+            ),
+            (
+                "plant-diff-dir",
+                "cannot diff the generated requirements against the static set",
+            ),
+        ] {
+            std::fs::write(dir.join(marker), "").unwrap();
+            let output = run(false, false, false, false, false, "", "");
+            assert!(!output.status.success(), "{marker} must fail");
+            assert_contract_failure(&output);
+            let logged = String::from_utf8_lossy(&output.stderr);
+            assert!(logged.contains(message), "{marker}: {logged}");
+            let _ = std::fs::remove_file(dir.join(marker));
+            // Clear planted directories for the next case.
+            for entry in std::fs::read_dir(dir.join("tmp")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+        // Legitimate no-match greps still succeed: an
+        // all-rpmlib static set, an all-rpmlib generated
+        // set, and an empty diff each publish the empty
+        // or full generated set as judged.
+        std::fs::write(dir.join("static-rpmlib-only"), "").unwrap();
+        let output = run(false, false, false, false, false, "", "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "bash\nbash >= 1\ngcc >= 12\nmake\n"
+        );
+        let _ = std::fs::remove_file(dir.join("static-rpmlib-only"));
+        std::fs::write(dir.join("gen-rpmlib-only"), "").unwrap();
+        let output = run(false, false, false, false, false, "", "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        let _ = std::fs::remove_file(dir.join("gen-rpmlib-only"));
+        std::fs::write(dir.join("gen-same"), "").unwrap();
+        let output = run(false, false, false, false, false, "", "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        let _ = std::fs::remove_file(dir.join("gen-same"));
+        // The static baseline replaced by a regular file
+        // while the probe runs refuses by identity, on
+        // both the diffed and zero-status paths: a
+        // regular-file check alone would diff against
+        // the planted baseline or publish past it.
+        for probe_zero in [false, true] {
+            std::fs::write(dir.join("plant-static-regular"), "").unwrap();
+            let output = run(false, probe_zero, false, false, false, "", "");
+            assert_eq!(output.status.code(), Some(1), "probe_zero={probe_zero}");
+            assert_contract_failure(&output);
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+            let _ = std::fs::remove_file(dir.join("plant-static-regular"));
+        }
+        // The pre-created empty temp replaced by a
+        // regular file with content while a zero-status
+        // probe runs never publishes: the empty set is
+        // created after the probe succeeds.
+        std::fs::write(dir.join("plant-gen-regular"), "").unwrap();
+        let output = run(false, true, false, false, false, "", "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        let _ = std::fs::remove_file(dir.join("plant-gen-regular"));
         // A parent directory swapped while the probe runs
         // refuses publication: the planted output in the
         // new directory is never removed or written.

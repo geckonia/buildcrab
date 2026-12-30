@@ -3860,7 +3860,7 @@ fail() { echo "debtransform: $1" >&2; exit 1; }
 # through. Append lists below are created through it
 # once; no recipe code runs during this step, so the
 # appends that follow write the file just created.
-exclusive() { rm -f "$1"; (set -C; cat > "$1"); }
+exclusive() { rm -f "$1"; (set -C; cat > "$1") && test -f "$1" && test ! -L "$1"; }
 # The one tar writer for archives this step generates:
 # member order bytewise, owners zero, member mtimes
 # clamped to the epoch (older member mtimes preserved,

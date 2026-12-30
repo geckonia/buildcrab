@@ -19,6 +19,7 @@ pub(crate) mod preinstall;
 pub mod reproducible;
 pub mod runner;
 pub mod sccache;
+pub mod step_op;
 pub mod tar_xattr;
 
 pub use archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};

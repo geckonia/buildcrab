@@ -10105,9 +10105,8 @@ impl RecipeBackend for ArchBackend {
         // preinstall set is tar-extracted into the empty root
         // on the host (no pacman exists there yet; the
         // package metadata members are not payload), with
-        // members judged before extraction where stock
-        // extracts unjudged (see
-        // `judged_tar_extract_step`), then
+        // members recorded as found (see
+        // `tar_extract_step`), then
         // one chroot pacman transaction installs every
         // resolved package, preinstall included, so install
         // scripts and hooks fire once in dependency order.
@@ -10115,13 +10114,6 @@ impl RecipeBackend for ArchBackend {
         // package's install script in the transaction, and
         // the flag stays refused rather than claimed.
         let staged = staged_dependencies(request)?;
-        let root_path = |path: &Path| {
-            buildcrab_core::backend::posix_path(path).and_then(|path| {
-                PosixPath::new(format!("/{path}"))
-                    .map(StepText::root_path)
-                    .map_err(|error| BackendError::Unsupported(error.to_string()))
-            })
-        };
         let mut install_steps = Vec::new();
         for (name, dependency, path) in &staged {
             if dependency.is_noinstall()
@@ -10129,20 +10121,15 @@ impl RecipeBackend for ArchBackend {
             {
                 continue;
             }
-            install_steps.push(super::judged_tar_extract_step(
+            install_steps.push(super::tar_extract_step(
                 format!("preinstall-{name}"),
                 InstallPhase::Prepare,
                 "arch preinstall",
-                root_path(path)?,
-                StepText::root_path(PosixPath::new("/").unwrap()),
-                "--zstd",
-                &[
-                    "--exclude=.PKGINFO",
-                    "--exclude=.MTREE",
-                    "--exclude=.BUILDINFO",
-                    "--exclude=.INSTALL",
-                ],
-            )?);
+                PosixPath::new(format!("/{}", buildcrab_core::backend::posix_path(path)?))
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                PosixPath::root(),
+                &[".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL"],
+            ));
         }
         // Inside the chroot the staged packages sit at their
         // root-relative paths literally; a root_path segment
@@ -10487,6 +10474,7 @@ impl RecipeBackend for ArchBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buildcrab_core::install::StepOp;
 
     const SRCINFO: &str = "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\tmakedepends = cmake\n\tdepends = glibc\n\tsource = hello-1.0.tar.gz\n\tsha256sums = SKIP\n\npkgname = hello\n";
 
@@ -10600,28 +10588,18 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.install().steps();
-        // Judged preinstall tar extraction on the host,
+        // Typed preinstall tar extraction on the host,
         // the pacman.conf repair, then one chroot pacman
         // transaction over every package.
         assert_eq!(steps.len(), 3);
-        assert_eq!(steps[0].command.program(), "sh");
-        let preinstall_args: Vec<String> = steps[0]
-            .command
-            .args()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(preinstall_args[2], "buildcrab-tar-extract");
-        assert_eq!(preinstall_args[3], "arch preinstall");
-        assert_eq!(preinstall_args[6], "--zstd");
-        assert!(preinstall_args[1].contains("--no-same-owner"));
-        assert!(preinstall_args[1].contains("--no-same-permissions"));
-        assert!(
-            preinstall_args
-                .iter()
-                .any(|arg| arg == "--exclude=.PKGINFO"),
-            "{preinstall_args:?}"
-        );
+        assert!(matches!(
+            &steps[0].op,
+            Some(StepOp::TarExtract { label, archive, dest, excludes })
+                if label == "arch preinstall"
+                    && archive.as_str().contains("deps/0-glibc.pkg.tar.zst")
+                    && dest.as_str() == "/"
+                    && excludes.iter().any(|exclude| exclude == ".PKGINFO")
+        ));
         assert_eq!(steps[1].command.program(), "sed");
         assert_eq!(steps[2].command.program(), "chroot");
         assert!(!steps[0].sys_chroot && !steps[1].sys_chroot);
@@ -10632,10 +10610,13 @@ mod tests {
         assert_eq!(steps[0].phase, Some(InstallPhase::Prepare));
         assert_eq!(steps[1].phase, Some(InstallPhase::Bulk));
         assert_eq!(steps[2].phase, Some(InstallPhase::Bulk));
-        let rendered: Vec<String> = steps
+        let mut rendered: Vec<String> = steps
             .iter()
             .flat_map(|step| step.command.args().iter().map(ToString::to_string))
             .collect();
+        if let Some(StepOp::TarExtract { archive, .. }) = &steps[0].op {
+            rendered.push(archive.as_str().to_owned());
+        }
         assert!(
             rendered
                 .iter()

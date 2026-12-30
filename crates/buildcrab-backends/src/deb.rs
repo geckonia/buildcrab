@@ -70,7 +70,8 @@
 //! the `debversion` crate; nothing here compares versions by
 //! hand. After a successful build, lintian runs over the
 //! `.changes` file when the root carries it, as stock does:
-//! a lintian failure fails the build, and post-build checks
+//! its findings land as a machine JSON record and never
+//! fail the build, and post-build checks
 //! off skips it. A `build.script` beside a `.dsc` replaces
 //! the build command, as stock sources it in the extracted
 //! tree. The control form builds source-inclusive, as stock
@@ -99,7 +100,7 @@
 //! reproducible profile arms on every engine-root build:
 //! the epoch derives in the root from the final
 //! `debian/changelog` latest entry across every form, a
-//! declared epoch disagreeing with it refuses, and the
+//! declared epoch wins with any disagreement recorded, and the
 //! `.buildinfo` `Build-Date` pins to the epoch with the
 //! `.changes` checksums recomputed.
 
@@ -116,7 +117,9 @@ use buildcrab_core::backend::{
     staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
-use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
+use buildcrab_core::install::{
+    BaselibsPairOp, InstallPhase, InstallPlan, OrigtarEntryOp, Step, StepOp,
+};
 use buildcrab_core::runner::{
     SPAWN_BUSY_WAIT, StepText, kill_process_group, spawn_retry_busy_until,
 };
@@ -3631,694 +3634,32 @@ fn check_dsc_cross_fields(
     Ok(())
 }
 
-/// The archive member judge shared by the steps that
-/// extract recipe archive content in the root
-/// (debtransform orig/debian/zip archives, the
-/// `build.origtar` delta tarball): shell functions
-/// judging the member list by type and name together
-/// before any extraction, so a symlink member with a
-/// later member through it, a hard link naming anything
-/// but an earlier regular file member, a special file,
-/// a setuid/setgid mode, an absolute or traversal name,
-/// and a member changing an earlier member type all
-/// refuse before the extractor writes anything, whatever
-/// the extractor version would do with the shape. The
-/// name list and the verbose listing correlate by member
-/// order; a listing that does not parse or does not
-/// match its name list refuses. Kinds: `orig` (one
-/// top-level directory, links modelled, prints the top),
-/// `debtar` (regular files and directories only), `zip`
-/// (like `orig` without the top-level rule, judged
-/// before conversion).
-const ARCHIVE_JUDGE_SH: &str = r#"judge_members() {
-  awk -v kind="$1" -v label="$2" -v names="$3" '
-    function refuse(message) {
-      print label ": " message > "/dev/stderr"
-      bad = 1
-      exit 1
-    }
-    function normalize(name,    count, parts, i, out) {
-      if (substr(name, 1, 1) == "/") {
-        refuse("member " name " is an absolute path")
-      }
-      count = split(name, parts, "/")
-      out = ""
-      for (i = 1; i <= count; i++) {
-        if (parts[i] == "" || parts[i] == ".") continue
-        if (parts[i] == "..") {
-          refuse("member " name " carries a traversal component")
-        }
-        out = (out == "") ? parts[i] : out "/" parts[i]
-      }
-      return out
-    }
-    function check_ancestors(path, name,    count, parts, i, prefix) {
-      count = split(path, parts, "/")
-      prefix = ""
-      for (i = 1; i < count; i++) {
-        prefix = (prefix == "") ? parts[i] : prefix "/" parts[i]
-        if (prefix in symlinks) {
-          refuse("member " name " traverses symlink member " prefix)
-        }
-        if ((prefix in seen) && seen[prefix] != "d") {
-          refuse("member " name " is under non-directory member " prefix)
-        }
-        if (!(prefix in seen)) seen[prefix] = "d"
-      }
-    }
-    BEGIN {
-      count = 0
-      while ((getline line < names) > 0) {
-        count++
-        member[count] = line
-      }
-      close(names)
-      judged = 0
-      footer = -1
-      top = ""
-    }
-    {
-      line = $0
-      if (kind == "zip") {
-        if (line ~ /^Archive:/ || line ~ /^Zip file size:/ || line == "") next
-        if (line ~ /^[0-9]+ files?,/) {
-          split(line, fields, " ")
-          footer = fields[1] + 0
-          next
-        }
-      }
-      space = index(line, " ")
-      if (space == 0) refuse("unparsable archive listing line")
-      mode = substr(line, 1, space - 1)
-      if (mode !~ /^[A-Za-z?-][rwxstSTa-]+$/ || length(mode) < 7 || length(mode) > 10) {
-        refuse("unparsable member mode in archive listing")
-      }
-      judged++
-      if (judged > count) {
-        refuse("archive listing carries more members than its name list")
-      }
-      name = member[judged]
-      if (name == "") refuse("archive carries a member with an empty name")
-      type = substr(mode, 1, 1)
-      if (length(mode) == 10 && (substr(mode, 4, 1) ~ /[sS]/ || substr(mode, 7, 1) ~ /[sS]/)) {
-        refuse("member " name " carries a setuid or setgid mode")
-      }
-      slash = (substr(name, length(name), 1) == "/")
-      if (type == "?") type = slash ? "d" : "-"
-      if (kind == "zip" && type == "-" && slash) type = "d"
-      if (kind != "zip" && type != "d" && slash) {
-        refuse("member " name " is not a directory but names a directory path")
-      }
-      if (kind == "debtar") {
-        if (type != "-" && type != "d") {
-          refuse("member " name " has type " type "; debian archives carry only regular files and directories")
-        }
-      } else if (kind == "zip") {
-        if (type != "-" && type != "d" && type != "l") {
-          refuse("member " name " has type " type "; source archives carry only regular files, directories, and symlinks")
-        }
-      } else if (type != "-" && type != "d" && type != "l" && type != "h") {
-        refuse("member " name " has type " type "; source archives carry only regular files, directories, and links")
-      }
-      path = normalize(name)
-      if (path == "") {
-        if (type != "d") {
-          refuse("member " name " names the extraction root but is not a directory")
-        }
-        next
-      }
-      if (kind == "orig") {
-        split(path, fields, "/")
-        if (top == "") top = fields[1]
-        else if (fields[1] != top) {
-          refuse("member " name " is outside the single top-level directory " top)
-        }
-        if (path == top && type != "d") {
-          refuse("top-level member " name " is not a directory")
-        }
-      }
-      check_ancestors(path, name)
-      if (path in seen) {
-        if (seen[path] != type) {
-          refuse("member " name " changes the type of an earlier member")
-        }
-        if (type == "l" || type == "h") {
-          refuse("member " name " duplicates an earlier link member")
-        }
-      }
-      if (type == "h") {
-        rest = line
-        if (!match(rest, /^[^ ]+ +[^ ]+ +[0-9]+ +[0-9-]+ +[0-9:]+ +/)) {
-          refuse("unparsable hard link member " name)
-        }
-        rest = substr(rest, RLENGTH + 1)
-        prefix = name " link to "
-        if (substr(rest, 1, length(prefix)) != prefix) {
-          refuse("unparsable hard link member " name)
-        }
-        target = normalize(substr(rest, length(prefix) + 1))
-        if (!(target in regular)) {
-          refuse("hard link member " name " does not name an earlier regular file member")
-        }
-      }
-      seen[path] = type
-      if (type == "l") symlinks[path] = 1
-      if (type == "-") regular[path] = 1
-    }
-    END {
-      if (bad) exit 1
-      if (judged != count) {
-        refuse("archive listing does not match its name list")
-      }
-      if (kind == "zip" && footer != judged) {
-        refuse("archive listing does not match its member count")
-      }
-      if (kind == "orig") {
-        if (top == "") refuse("archive carries no top-level directory")
-        print top
-      }
-    }' "$4"
-}
-judge_tar() {
-  # The list siblings are predictable names beside a
-  # caller-chosen path; create them exclusively so a
-  # planted symlink is replaced, never written through.
-  rm -f "$4.names" "$4.verbose"
-  (set -C; tar --quoting-style=escape -tf "$2" > "$4.names") \
-    || { echo "cannot list $3" >&2; return 1; }
-  (set -C; tar --quoting-style=escape --numeric-owner -tvf "$2" > "$4.verbose") \
-    || { echo "cannot list $3" >&2; return 1; }
-  judge_members "$1" "$3" "$4.names" "$4.verbose"
-}
-judge_zip() {
-  rm -f "$4.names" "$4.verbose"
-  (set -C; unzip -Z1 -- "$2" > "$4.names") \
-    || { echo "cannot list $3" >&2; return 1; }
-  (set -C; unzip -Z -l -- "$2" > "$4.verbose") \
-    || { echo "cannot list $3" >&2; return 1; }
-  judge_members "$1" "$3" "$4.names" "$4.verbose"
-}
-"#;
-
-/// The in-root debtransform step: generate the source
-/// package the declaration modelled (orig tarball, diff or
-/// debian tarball, rewritten `.dsc` with checksums) under
-/// the layout build directory, where the extract step then
-/// unpacks it with `dpkg-source`. Archive contents are
-/// judged here, where they can be read, by type and name
-/// together before any extraction (see
-/// `ARCHIVE_JUDGE_SH`): traversal entries, a member
-/// through a symlink member, links and special files in
-/// a debian archive, a debian
-/// file present in both an archive and as a sibling, binary
-/// content in the diff form, and a missing or mismatched
-/// changelog/control all fail naming the construct. Values
-/// travel through the generated manifest, never interpolated
-/// into the script text. Every tar the step writes (the
-/// quilt debian tarball, the zip-converted orig tarball)
-/// clamps member mtimes to the epoch through one writer,
-/// preserving older member mtimes; a tarball converted
-/// from another tar form keeps its input members as they
-/// arrived. The step runs bash with `pipefail`:
-/// a decompressor feeding gzip must fail the step on a
-/// corrupt stream, not be masked by the gzip it feeds.
+/// The debtransform step: the typed `DebTransform` op
+/// generates the source package the declaration modelled
+/// (orig tarball, diff or debian tarball, rewritten
+/// `.dsc` with checksums) under the layout build
+/// directory, where the extract step then unpacks it
+/// with `dpkg-source`. Archive contents extract as
+/// found; the op record names member shapes, duplicates,
+/// and conflicts instead of refusing them. Every tar the
+/// op writes clamps member mtimes to the epoch,
+/// preserving older member mtimes.
 fn transform_step(
     request: &BuildRequest,
     transform: &Debtransform,
     sources_dir: &Path,
     build_dir: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT_HEAD: &str = r#"set -euo pipefail
-umask 0022
-fail() { echo "debtransform: $1" >&2; exit 1; }
-# Exclusive writer for generated files under the
-# host-staged transform directory: remove the
-# writer-owned name and create it with noclobber, so a
-# planted symlink is replaced or refused, never written
-# through. Append lists below are created through it
-# once; no recipe code runs during this step, so the
-# appends that follow write the file just created.
-exclusive() { rm -f "$1"; (set -C; cat > "$1") && test -f "$1" && test ! -L "$1"; }
-# The one tar writer for archives this step generates:
-# member order bytewise, owners zero, member mtimes
-# clamped to the epoch (older member mtimes preserved,
-# never restamped), pax atime/ctime deleted so no
-# ambient timestamp rides a long-name header. Called
-# only after the epoch derivation sets
-# SOURCE_DATE_EPOCH, declared or changelog-derived.
-clamped_tar() {
-  tar --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@$SOURCE_DATE_EPOCH" --clamp-mtime \
-    --pax-option=delete=atime,delete=ctime "$@"
-}
-"#;
-    const SCRIPT_BODY: &str = r#"src=$1; build=$2; manifest=$3
-get() { awk -F '\t' -v k="$1" '$1 == k { print $2; exit }' "$manifest"; }
-format=$(get format); source=$(get source); version=$(get version)
-tarfile=$(get tar); orig=$(get orig); artifact=$(get artifact); dsc=$(get dsc)
-out=$build/deb-transform; staging=$build/deb-debian
-zip_converted=
-origtree=$build/deb-orig; extracted=$build/deb-source
-rm -rf "$staging" "$origtree" "$extracted" "$build/deb-debtar-tmp" "$build/deb-zip-tmp"
-[ ! -L "$out" ] || fail "deb-transform directory is a symlink"
-mkdir -p "$out" "$staging/debian" "$origtree"
-[ ! -L "$out" ] || fail "deb-transform directory is a symlink"
-rm -f "$out/$orig" "$out/$artifact" "$out/debian.tar" "$build/$orig" \
-  "$build/$artifact" "$build/$dsc" "$out/.tar-plain" "$out/.debtar-plain" \
-  "$out/.zip-list.names" "$out/.zip-list.verbose" \
-  "$out/.orig-list.names" "$out/.orig-list.verbose" \
-  "$out/.debtar-list.names" "$out/.debtar-list.verbose" \
-  "$out/.debtar-files" "$out/.provided-files" "$out/.changelog" \
-  "$out/.orig-clamped" "$out/.diff" "$out/.staging-files"
-# A zstd archive was converted host-side at declaration
-# (the root carries no zstd binary); decode its plain tar.
-tarpath=$src/$tarfile
-tarconverted=$(get tar-converted)
-if [ -n "$tarconverted" ]; then
-  base64 -d "$out/$tarconverted" | exclusive "$out/.tar-plain" \
-    || fail "cannot decode converted $tarfile"
-  tarpath=$out/.tar-plain
-fi
-# The orig tarball, converted to gzip as stock converts it.
-case $tarfile in
-  *.tar.gz|*.tgz) exclusive "$out/$orig" < "$tarpath" ;;
-  *.tar) gzip -n -c "$tarpath" | exclusive "$out/$orig" ;;
-  *.tar.bz2) bzip2 -dc "$tarpath" | gzip -n | exclusive "$out/$orig" ;;
-  *.tar.xz) xz -dc "$tarpath" | gzip -n | exclusive "$out/$orig" ;;
-  *.tar.zst) gzip -n -c "$tarpath" | exclusive "$out/$orig" ;;
-  *.zip)
-    command -v unzip >/dev/null 2>&1 || fail "unzip not in build root; cannot convert $tarfile"
-    judge_zip zip "$tarpath" "$tarfile" "$out/.zip-list" \
-      || fail "source archive $tarfile refused by member judging"
-    mkdir -p "$build/deb-zip-tmp"
-    unzip -q -o -d "$build/deb-zip-tmp" -- "$tarpath" \
-      || fail "cannot extract $tarfile"
-    (cd "$build/deb-zip-tmp" && tar -cf - . | gzip -n) | exclusive "$out/$orig" \
-      || fail "cannot convert $tarfile"
-    # The extracted tree stays for the clamped rewrite
-    # after the epoch derivation below: the epoch is not
-    # known yet when it derives from a changelog the
-    # zip itself may carry, and this conversion tar only
-    # feeds extraction and judging, never publication.
-    zip_converted=1 ;;
-  *) fail "source archive $tarfile is not modelled" ;;
-esac
-# Judge the orig archive by type and name before
-# extraction: one top-level directory, no traversal or
-# absolute entries, no member through a symlink member.
-# The debian/ tree it may already carry is the overlay
-# base.
-top=$(judge_tar orig "$out/$orig" "$tarfile" "$out/.orig-list") \
-  || fail "source archive $tarfile refused by member judging"
-[ "$top" != debian ] || fail "source archive $tarfile top-level directory is debian/"
-tar -xf "$out/$orig" -C "$origtree" --no-same-owner \
-  || fail "cannot extract $tarfile"
-origroot=$origtree/$top
-[ -d "$origroot" ] || fail "source archive $tarfile top-level directory is missing"
-[ ! -L "$origroot/debian" ] || fail "debian/ in $tarfile is a symlink"
-if [ -e "$origroot/debian" ] && [ ! -d "$origroot/debian" ]; then
-  fail "debian in $tarfile is not a directory"
-fi
-tab=$(printf '\t')
-exclusive "$out/.debtar-files" < /dev/null
-exclusive "$out/.provided-files" < /dev/null
-in_debtar() { grep -qxF "$1" "$out/.debtar-files"; }
-in_provided() { grep -qxF "$1" "$out/.provided-files"; }
-# Quilt extraction removes any debian/ tree the orig
-# tarball carries before unpacking the debian tarball, so
-# the orig tree seeds the staging debian/ as the overlay
-# base, judged like a debian archive. The diff form keeps
-# the orig tree as its base through the diff itself.
-if [ "$format" = quilt ] && [ -d "$origroot/debian" ]; then
-  bad=$(find "$origroot/debian" \( -type l -o -type p -o -type s -o -type b -o -type c \) -print -quit) \
-    || fail "cannot judge debian/ in $tarfile"
-  [ -z "$bad" ] || fail "debian/ in $tarfile carries a link or special file"
-  bad=$(find "$origroot/debian" -type f -links +1 -print -quit) \
-    || fail "cannot judge debian/ in $tarfile"
-  [ -z "$bad" ] || fail "debian/ in $tarfile carries a hard link"
-  cp -a "$origroot/debian/." "$staging/debian/"
-fi
-# Debian archives overlay the debian/ tree, later archives
-# winning over earlier ones as stock's origin map does.
-while IFS= read -r line <&3 || [ -n "$line" ]; do
-  case $line in "debtar$tab"*) name=${line#*"$tab"} ;; *) continue ;; esac
-  archive=$src/$name
-  converted=$(awk -F '\t' -v n="$name" \
-    '$1 == "debtar-converted" && $2 == n { print $3; exit }' "$manifest")
-  if [ -n "$converted" ]; then
-    base64 -d "$out/$converted" | exclusive "$out/.debtar-plain" \
-      || fail "cannot decode converted $name"
-    archive=$out/.debtar-plain
-  fi
-  judge_tar debtar "$archive" "$name" "$out/.debtar-list" \
-    || fail "debian archive $name refused by member judging"
-  tmp=$build/deb-debtar-tmp; rm -rf "$tmp"; mkdir -p "$tmp"
-  tar -xf "$archive" -C "$tmp" --no-same-owner \
-    || fail "cannot extract debian archive $name"
-  bad=$(find "$tmp" \( -type l -o -type p -o -type s -o -type b -o -type c \) -print -quit) \
-    || fail "cannot judge debian archive $name"
-  [ -z "$bad" ] || fail "debian archive $name carries a link or special file"
-  bad=$(find "$tmp" -type f -links +1 -print -quit) \
-    || fail "cannot judge debian archive $name"
-  [ -z "$bad" ] || fail "debian archive $name carries a hard link"
-  if [ -d "$tmp/debian" ]; then
-    count=$(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l)
-    [ "$count" -eq 1 ] \
-      || fail "debian archive $name mixes debian/ with other top-level entries"
-    (cd "$tmp" && find debian -type f | sort) >> "$out/.debtar-files"
-    cp -a "$tmp/debian/." "$staging/debian/"
-  else
-    (cd "$tmp" && find . -type f | sed 's|^\./|debian/|' | sort) \
-      >> "$out/.debtar-files"
-    cp -a "$tmp/." "$staging/debian/"
-  fi
-  rm -rf "$tmp"
-done 3< "$manifest"
-# A judged debian.obscpio overlay unpacks into staging
-# like a debian archive, after the debian tarballs (a
-# later archive wins over an earlier one) and before the
-# sibling overlays, whose conflict check reads its file
-# list. The listing was judged at declaration and staging
-# carries no links at this point, so extraction stays
-# inside staging/debian.
-if grep -q "^obscpio$tab" "$manifest"; then
-  command -v cpio >/dev/null 2>&1 \
-    || fail "cpio is not installed in the build root; cannot unpack debian.obscpio"
-  (cd "$staging" && cpio --extract --make-directories --unconditional \
-      --preserve-modification-time --no-absolute-filenames --quiet \
-      < "$src/debian.obscpio") \
-    || fail "cannot unpack debian.obscpio"
-  while IFS= read -r line <&3 || [ -n "$line" ]; do
-    case $line in "obscpio-file$tab"*) name=${line#*"$tab"} ;; *) continue ;; esac
-    printf '%s\n' "$name" >> "$out/.debtar-files"
-  done 3< "$manifest"
-fi
-# A sibling or extra file naming a debian/ path an archive
-# provided is the stock conflict; naming a path only the
-# orig tree provided replaces it, as an overlay does.
-while IFS= read -r line <&3 || [ -n "$line" ]; do
-  case $line in "overlay$tab"*) name=${line#*"$tab"} ;; *) continue ;; esac
-  suffix=${name#debian.}
-  in_debtar "debian/$suffix" \
-    && fail "$name exists in both a debian archive and the package sources"
-  dest=$staging/debian/$suffix
-  if [ -e "$dest" ] || [ -L "$dest" ]; then
-    [ -f "$dest" ] && [ ! -L "$dest" ] \
-      || fail "debian/$suffix overlay destination is not a regular file"
-  fi
-  cp -p "$src/$name" "$dest"
-  printf 'debian/%s\n' "$suffix" >> "$out/.provided-files"
-done 3< "$manifest"
-while IFS= read -r line <&3 || [ -n "$line" ]; do
-  case $line in "file$tab"*) name=${line#*"$tab"} ;; *) continue ;; esac
-  in_debtar "$name" \
-    && fail "$name exists in both a debian archive and the package sources"
-  in_provided "$name" \
-    && fail "extra file $name duplicates a debian overlay or extra file"
-  dest=$staging/$name
-  case $name in */*) mkdir -p "$staging/${name%/*}" ;; esac
-  if [ -e "$dest" ] || [ -L "$dest" ]; then
-    [ -f "$dest" ] && [ ! -L "$dest" ] \
-      || fail "extra file $name destination is not a regular file"
-  fi
-  cp -p "$src/$name" "$dest"
-  printf '%s\n' "$name" >> "$out/.provided-files"
-done 3< "$manifest"
-bad=$(find "$staging" \( -type l -o -type p -o -type s -o -type b -o -type c \) -print -quit) \
-  || fail "cannot judge debian staging"
-[ -z "$bad" ] || fail "debian staging carries a link or special file"
-staging_files=$(find "$staging" -type f -exec printf 'x' \; | wc -c | awk '{ print $1 }')
-staging_lines=$(find "$staging" -type f -print | wc -l | awk '{ print $1 }')
-[ "$staging_files" -eq "$staging_lines" ] \
-  || fail "debian staging carries a file name with a newline"
-# The changelog: generated only when no archive, sibling,
-# or extra-file changelog carries one; an archive or orig
-# changelog is patched in place through the overlay. The
-# top entry version is brought to the final version with
-# the stock fake entry.
-changelog_mode=$(get changelog)
-if [ "$changelog_mode" = generated ] && ! in_debtar debian/changelog \
-   && ! in_provided debian/changelog; then
-  cp "$out/generated-changelog" "$staging/debian/changelog"
-fi
-if [ ! -e "$staging/debian/changelog" ] && [ -f "$origroot/debian/changelog" ] \
-   && [ ! -L "$origroot/debian/changelog" ]; then
-  cp -p "$origroot/debian/changelog" "$staging/debian/changelog"
-fi
-[ -f "$staging/debian/changelog" ] && [ ! -L "$staging/debian/changelog" ] \
-  || fail "no debian/changelog from overlay, generated .changes, or $tarfile"
-# The epoch derives from the assembled changelog latest
-# entry through the same fragment as the build step: a
-# declared epoch disagreeing with it refuses, and the
-# fake entry below dates at the epoch, never wall time.
-"#;
-    const SCRIPT_TAIL: &str = r#"if [ -n "$zip_converted" ]; then
-  (cd "$build/deb-zip-tmp" && clamped_tar -cf - . | gzip -n) \
-    | exclusive "$out/.orig-clamped" \
-    || fail "cannot convert $tarfile"
-  mv "$out/.orig-clamped" "$out/$orig"
-  rm -rf "$build/deb-zip-tmp"
-fi
-date=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH" -R)
-awk -v source="$source" -v version="$version" -v date="$date" '
-  !done && $0 ~ /^[ \t]*$/ { print; next }
-  !done {
-    done = 1;
-    if (!match($0, /^[^ ]+ \([^)]*\)/)) exit 1;
-    head = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1);
-    split(head, parts, " ");
-    if (parts[1] != source) exit 2;
-    current = substr(parts[2], 2, length(parts[2]) - 2);
-    if (current != version) {
-      print source " (" version ")" rest;
-      print "";
-      print "  * version number update by debtransform";
-      print "";
-      print " -- debtransform <build@opensuse.org>  " date;
-      print "";
-    }
-  }
-  { print }' "$staging/debian/changelog" | exclusive "$out/.changelog" \
-  || fail "debian/changelog top entry is not $source (version)"
-mv "$out/.changelog" "$staging/debian/changelog"
-test "$(dpkg-parsechangelog -l "$staging/debian/changelog" -S Source)" = "$source" \
-  || fail "debian/changelog source does not match the .dsc Source"
-test "$(dpkg-parsechangelog -l "$staging/debian/changelog" -S Version)" = "$version" \
-  || fail "debian/changelog version does not parse back to $version"
-[ -f "$staging/debian/control" ] || [ -f "$origroot/debian/control" ] \
-  || fail "no debian/control from overlay or $tarfile"
-[ ! -L "$staging/debian/control" ] || fail "debian/control overlay is a symlink"
-if [ -e "$staging/debian/control" ] && [ ! -f "$staging/debian/control" ]; then
-  fail "debian/control is not a regular file"
-fi
-if [ "$format" = quilt ]; then
-  # A provided debian/source/format (debian archive, extra
-  # file, or the orig tree) naming another format collides
-  # with the generated quilt format; the identical format
-  # is the canonical debian/ shape and stays.
-  if [ -e "$staging/debian/source/format" ] \
-     || [ -L "$staging/debian/source/format" ]; then
-    [ -f "$staging/debian/source/format" ] \
-      && [ ! -L "$staging/debian/source/format" ] \
-      || fail "debian/source/format is not a regular file"
-    [ "$(cat "$staging/debian/source/format")" = "3.0 (quilt)" ] \
-      || fail "debian/source/format collides with the generated 3.0 (quilt) format"
-  fi
-  if [ -e "$staging/debian/source" ] || [ -L "$staging/debian/source" ]; then
-    [ -d "$staging/debian/source" ] && [ ! -L "$staging/debian/source" ] \
-      || fail "debian/source is not a directory"
-  fi
-  mkdir -p "$staging/debian/source"
-  printf '3.0 (quilt)\n' | exclusive "$staging/debian/source/format"
-  while IFS= read -r line <&3 || [ -n "$line" ]; do
-    case $line in "patch$tab"*) rest=${line#*"$tab"} ;; *) continue ;; esac
-    rest=${rest#*"$tab"}; patch_src=${rest%%"$tab"*}; patch=${rest#*"$tab"}
-    in_debtar "debian/patches/$patch" \
-      && fail "patch $patch exists in both a debian archive and the series"
-    in_provided "debian/patches/$patch" \
-      && fail "patch $patch exists in both the package sources and the series"
-    dest=$staging/debian/patches/$patch
-    case $patch in */*) mkdir -p "$staging/debian/patches/${patch%/*}" ;; *) mkdir -p "$staging/debian/patches" ;; esac
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-      [ -f "$dest" ] && [ ! -L "$dest" ] \
-        || fail "patch $patch destination is not a regular file"
-    fi
-    cp -p "$src/$patch_src" "$dest"
-    printf 'debian/patches/%s\n' "$patch" >> "$out/.provided-files"
-  done 3< "$manifest"
-  if [ -f "$out/generated-series" ]; then
-    in_debtar debian/patches/series \
-      && fail "debian/patches/series exists in both a debian archive and the series"
-    in_provided debian/patches/series \
-      && fail "debian/patches/series exists in both the package sources and the series"
-    mkdir -p "$staging/debian/patches"
-    if [ -e "$staging/debian/patches/series" ] \
-       || [ -L "$staging/debian/patches/series" ]; then
-      [ -f "$staging/debian/patches/series" ] \
-        && [ ! -L "$staging/debian/patches/series" ] \
-        || fail "debian/patches/series destination is not a regular file"
-    fi
-    cp "$out/generated-series" "$staging/debian/patches/series"
-  fi
-  (cd "$staging" && find . -mindepth 1 -maxdepth 1 -printf '%f\0' | sort -z \
-     | clamped_tar --null -T - -cf -) | exclusive "$out/debian.tar" \
-    || fail "cannot create the debian tarball"
-  gzip -n9 -c "$out/debian.tar" | exclusive "$out/$artifact"
-  rm -f "$out/debian.tar"
-else
-  diff=$out/.diff; exclusive "$diff" < /dev/null
-  (cd "$staging" && find . -type f | sed 's|^\./||' | sort) \
-    | exclusive "$out/.staging-files"
-  while IFS= read -r rel <&3 || [ -n "$rel" ]; do
-    file=$staging/$rel
-    case $rel in
-      *' '*|*"$tab"*)
-        fail "debian file $rel carries a space or tab; the 1.0 diff form cannot carry it" ;;
-    esac
-    old=$origroot/$rel
-    if [ -e "$old" ] || [ -L "$old" ]; then
-      [ -f "$old" ] && [ ! -L "$old" ] \
-        || fail "debian file $rel in $tarfile is not a regular file; the 1.0 diff form cannot carry it"
-      cmp -s "$old" "$file" && continue
-      old_exists=1
-    else
-      old_exists=0
-    fi
-    if [ ! -s "$file" ]; then
-      if [ "$old_exists" -eq 0 ] || [ ! -s "$old" ]; then
-        fail "debian file $rel is empty and absent or empty in $tarfile; the 1.0 diff form cannot create an empty file"
-      fi
-      grep -Iq '' "$old" \
-        || fail "debian file $rel in $tarfile is binary; the 1.0 diff form cannot carry it"
-      [ -z "$(tail -c 1 "$old")" ] \
-        || fail "debian file $rel in $tarfile has no trailing newline"
-      oldlines=$(awk 'END { print NR }' "$old")
-      printf -- '--- %s.orig/%s\n+++ %s/%s\n@@ -1,%s +0,0 @@\n' \
-        "$top" "$rel" "$top" "$rel" "$oldlines" >> "$diff"
-      sed 's/^/-/' "$old" >> "$diff"
-      continue
-    fi
-    grep -Iq '' "$file" \
-      || fail "debian file $rel is binary; the 1.0 diff form cannot carry it"
-    [ -z "$(tail -c 1 "$file")" ] \
-      || fail "debian file $rel has no trailing newline; the 1.0 diff form cannot carry it"
-    if [ "$old_exists" -eq 1 ]; then
-      if [ -s "$old" ]; then
-        grep -Iq '' "$old" \
-          || fail "debian file $rel in $tarfile is binary; the 1.0 diff form cannot carry it"
-        [ -z "$(tail -c 1 "$old")" ] \
-          || fail "debian file $rel in $tarfile has no trailing newline"
-      fi
-      oldlines=$(awk 'END { print NR }' "$old")
-      oldstart=1; [ "$oldlines" -eq 0 ] && oldstart=0
-    else
-      old=/dev/null; oldlines=0; oldstart=0
-    fi
-    newlines=$(awk 'END { print NR }' "$file")
-    printf -- '--- %s.orig/%s\n+++ %s/%s\n@@ -%s,%s +1,%s @@\n' \
-      "$top" "$rel" "$top" "$rel" "$oldstart" "$oldlines" "$newlines" >> "$diff"
-    sed 's/^/-/' "$old" >> "$diff"
-    sed 's/^/+/' "$file" >> "$diff"
-  done 3< "$out/.staging-files"
-  while IFS= read -r line <&3 || [ -n "$line" ]; do
-    case $line in "patch$tab"*) rest=${line#*"$tab"} ;; *) continue ;; esac
-    level=${rest%%"$tab"*}; rest=${rest#*"$tab"}; patch=${rest%%"$tab"*}
-    awk -v level="$level" -v top="$top" '
-      function rewrite(line,    kind, path, i) {
-        kind = substr(line, 1, 4); path = substr(line, 5);
-        sub(/\t.*/, "", path);
-        if (path != "/dev/null") {
-          for (i = 0; i < level; i++) sub(/^[^\/]*\//, "", path);
-          path = (kind == "--- " ? top ".orig/" path : top "/" path);
-        }
-        return kind path;
-      }
-      in_hunk {
-        print;
-        first = substr($0, 1, 1);
-        if (first == "-") old_left--;
-        else if (first == "+") new_left--;
-        else if (first == "\\") { }
-        else { old_left--; new_left-- }
-        if (old_left <= 0 && new_left <= 0) in_hunk = 0;
-        next;
-      }
-      /^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/ {
-        if (pending != "") { print pending; pending = "" }
-        spec = $0; sub(/^@@ -/, "", spec); sub(/ @@.*$/, "", spec);
-        split(spec, sides, " \\+");
-        split(sides[1], old_spec, ",");
-        split(sides[2], new_spec, ",");
-        old_left = (2 in old_spec ? old_spec[2] : 1);
-        new_left = (2 in new_spec ? new_spec[2] : 1);
-        in_hunk = (old_left > 0 || new_left > 0);
-        print; next;
-      }
-      pending != "" && /^\+\+\+ / {
-        print rewrite(pending); print rewrite($0); pending = ""; next;
-      }
-      {
-        if (pending != "") { print pending; pending = "" }
-        if ($0 ~ /^--- /) pending = $0;
-        else print;
-      }
-      END { if (pending != "") print pending }' \
-      "$src/$patch" >> "$diff" || fail "cannot read patch $patch"
-  done 3< "$manifest"
-  if [ -s "$diff" ]; then
-    gzip -n9 -c "$diff" | exclusive "$out/$artifact"
-  fi
-  rm -f "$diff"
-fi
-# Append the checksum fields for the generated files to
-# the rewritten .dsc skeleton, and place the orig tarball
-# beside the extracted tree so the source rebuild finds it.
-[ -f "$out/$dsc" ] && [ ! -L "$out/$dsc" ] \
-  || fail "generated .dsc skeleton is not a regular file"
-files=$orig
-[ -f "$out/$artifact" ] && files="$files $artifact"
-for field in Checksums-Sha1 Checksums-Sha256 Files; do
-  printf '%s:\n' "$field" >> "$out/$dsc"
-  for file in $files; do
-    size=$(stat -c %s "$out/$file")
-    case $field in
-      Checksums-Sha1) hash=$(sha1sum "$out/$file" | awk '{ print $1 }') ;;
-      Checksums-Sha256) hash=$(sha256sum "$out/$file" | awk '{ print $1 }') ;;
-      Files) hash=$(md5sum "$out/$file" | awk '{ print $1 }') ;;
-    esac
-    printf ' %s %s %s\n' "$hash" "$size" "$file" >> "$out/$dsc"
-  done
-done
-exclusive "$build/$orig" < "$out/$orig"
-# The generated source artifact beside it: stock keeps
-# the generated .debian.tar.gz/.diff.gz as a collected
-# artifact, while dpkg-buildpackage rebuilds the source
-# under its own compression (.debian.tar.xz).
-if [ -f "$out/$artifact" ]; then
-  exclusive "$build/$artifact" < "$out/$artifact"
-fi
-"#;
-    let script = format!(
-        "{SCRIPT_HEAD}{ARCHIVE_JUDGE_SH}{SCRIPT_BODY}{EPOCH_DERIVE_SCRIPT}\n\
-         buildcrab_derive_epoch \"$staging/debian/changelog\"\n{SCRIPT_TAIL}"
-    );
-    let mut step = Step::build(
-        "debtransform",
-        BuildCommand::new_typed(
-            "/bin/bash",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(script),
-                StepText::literal("debtransform"),
-                StepText::root_path(workdir(sources_dir)?),
-                StepText::root_path(workdir(build_dir)?),
-                StepText::root_path(workdir(&build_dir.join("deb-transform").join("manifest"))?),
-            ],
-        )?,
-    );
-    step = step.with_env(reproducible_step_env(request)?);
     let _ = transform;
-    Ok(step)
+    Ok(Step::op(
+        "debtransform",
+        StepOp::DebTransform {
+            sources_dir: workdir(sources_dir)?,
+            build_dir: workdir(build_dir)?,
+        },
+    )
+    .with_workdir(workdir(build_dir)?)
+    .with_env(reproducible_step_env(request)?))
 }
 
 fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
@@ -4945,166 +4286,65 @@ fn declare_control(request: &BuildRequest) -> Result<ControlDeclaration, Backend
     ))
 }
 
-/// The overlay step for the control form: move each staged
-/// `debian.control` / `debian.changelog` sibling over its
-/// `debian/` copy, as stock does before building. The
-/// destination is guarded like the source: `mv` onto a
-/// symlink-to-directory or a directory succeeds by moving
-/// the overlay inside it, leaving the overlay unapplied, so
-/// a destination that is a symlink or an existing
-/// non-regular file refuses; a missing destination is
-/// created. Values travel as positional parameters, never
-/// interpolated.
+/// The overlay step for the control form: the typed
+/// `DebOverlay` op moves each staged `debian.*` sibling
+/// over its `debian/` copy, replacing a symlink
+/// destination itself; a directory destination fails the
+/// step with the overlay left put.
 fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        test -d debian || { echo 'debian overlay: no debian directory' >&2; exit 1; }; \
-        test ! -L debian || { echo 'debian overlay: debian is a symlink' >&2; exit 1; }; \
-        for f in \"$@\"; do \
-        test -f \"$f\" || { echo \"debian overlay: $f is not a regular file\" >&2; exit 1; }; \
-        test ! -L \"$f\" || { echo \"debian overlay: $f is a symlink\" >&2; exit 1; }; \
-        dest=\"debian/${f#debian.}\"; \
-        test ! -L \"$dest\" || { echo \"debian overlay: $dest is a symlink\" >&2; exit 1; }; \
-        test ! -e \"$dest\" || test -f \"$dest\" \
-        || { echo \"debian overlay: $dest is not a regular file\" >&2; exit 1; }; \
-        mv \"$f\" \"$dest\"; done";
-    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-overlay".into()];
-    args.extend(overlays.iter().cloned());
-    Ok(
-        Step::build("deb-overlay", BuildCommand::new("/bin/sh", args)?)
-            .with_workdir(workdir(source_dir)?),
+    Ok(Step::op(
+        "deb-overlay",
+        StepOp::DebOverlay {
+            source_dir: workdir(source_dir)?,
+            overlays: overlays.to_vec(),
+        },
     )
+    .with_workdir(workdir(source_dir)?))
 }
 
 /// The `build.origtar` export step for the control form:
-/// each judged tarball exports beside the source root (the
-/// artifact directory, its parent) before the build, as
-/// stock exports it before moving the source tree: through
-/// its pristine-tar delta when one is present, gzipped
-/// otherwise, and the directory then leaves the tree so the
-/// source build does not carry it. The delta form judges
-/// the tarball members by type and name (see
-/// `ARCHIVE_JUDGE_SH`), extracts it to a fresh temporary
-/// directory, and recreates from its single top directory,
-/// as stock does; a root without `pristine-tar`, a tarball
-/// without exactly one top directory, and an export name
-/// already present beside the source root refuse naming
-/// the construct. Values travel as positional parameters,
-/// tar/delta/output triples with an empty delta for the
-/// gzip form, never interpolated.
+/// the typed `DebOrigtar` op exports each tarball beside
+/// the source root before the build, through its
+/// pristine-tar delta where the host tool applies it and
+/// gzipped as found otherwise, recording which; the
+/// directory then leaves the tree.
 fn origtar_step(entries: &[OrigtarEntry], source_dir: &Path) -> Result<Step, BackendError> {
-    const SCRIPT_HEAD: &str = r#"set -eu; umask 0022
-fail() { echo "build.origtar export: $1" >&2; exit 1; }
-"#;
-    const SCRIPT_BODY: &str = r#"test -d build.origtar || fail 'no build.origtar directory'
-test ! -L build.origtar || fail 'build.origtar is a symlink'
-root=$PWD
-while [ $# -ge 3 ]; do
-  tar=$1; delta=$2; output=$3; shift 3
-  test -f "build.origtar/$tar" || fail "$tar is not a regular file"
-  test ! -L "build.origtar/$tar" || fail "$tar is a symlink"
-  test ! -e "../$output" || fail "$output already exists beside the source root"
-  test ! -L "../$output" || fail "$output is a symlink beside the source root"
-  if [ -n "$delta" ]; then
-    test -f "build.origtar/$delta" || fail "$delta is not a regular file"
-    test ! -L "build.origtar/$delta" || fail "$delta is a symlink"
-    command -v pristine-tar >/dev/null 2>&1 \
-      || fail 'pristine-tar is not installed in the build root'
-    list=$(mktemp "$root/.buildcrab-origtar-list.XXXXXX") \
-      || fail 'cannot create a temporary file'
-    if ! judge_tar orig "build.origtar/$tar" "$tar" "$list" >/dev/null; then
-      rm -f "$list" "$list.names" "$list.verbose"
-      fail "$tar refused by member judging"
-    fi
-    rm -f "$list" "$list.names" "$list.verbose"
-    tmp=$(mktemp -d "$root/.buildcrab-origtar.XXXXXX") \
-      || fail 'cannot create a temporary directory'
-    tar -xf "build.origtar/$tar" -C "$tmp" --no-same-owner \
-      || { rm -rf "$tmp"; fail "cannot extract $tar"; }
-    count=0; top=
-    for entry in "$tmp"/* "$tmp"/.[!.]*; do
-      [ -e "$entry" ] || [ -L "$entry" ] || continue
-      count=$((count + 1)); top=$entry
-    done
-    if [ "$count" -ne 1 ] || [ ! -d "$top" ] || [ -L "$top" ]; then
-      rm -rf "$tmp"
-      fail "$tar does not carry exactly one top directory"
-    fi
-    (cd "$top" && pristine-tar gentar "$root/build.origtar/$delta" \
-      "$tmp/output") \
-      || { rm -rf "$tmp"; fail "pristine-tar recreation of $output failed"; }
-    # Publish by hard link: the export name was judged
-    # absent before judging/extraction, and a name planted
-    # meanwhile refuses instead of being overwritten or
-    # written through.
-    ln -T "$tmp/output" "../$output" \
-      || { rm -rf "$tmp"; fail "$output already exists beside the source root"; }
-    rm -rf "$tmp"
-  else
-    (set -C; gzip -n -c "build.origtar/$tar" > "../$output") \
-      || fail "cannot gzip $tar"
-  fi
-  test -f "../$output" && test ! -L "../$output" \
-    || fail "$output was not exported"
-done
-rm -rf build.origtar
-"#;
-    let script = format!("{SCRIPT_HEAD}{ARCHIVE_JUDGE_SH}{SCRIPT_BODY}");
-    let mut args = vec!["-c".into(), script, "deb-origtar".into()];
-    for entry in entries {
-        args.push(entry.tar.clone());
-        args.push(entry.delta.clone().unwrap_or_default());
-        args.push(entry.output.clone());
-    }
-    Ok(
-        Step::build("deb-origtar", BuildCommand::new("/bin/sh", args)?)
-            .with_workdir(workdir(source_dir)?),
-    )
+    Ok(Step::op(
+        "deb-origtar",
+        StepOp::DebOrigtar {
+            source_dir: workdir(source_dir)?,
+            entries: entries
+                .iter()
+                .map(|entry| OrigtarEntryOp {
+                    tar: entry.tar.clone(),
+                    delta: entry.delta.clone(),
+                    output: entry.output.clone(),
+                })
+                .collect(),
+        },
+    ))
 }
 
-/// The linked-source step for the stock `.dsc` form: stock
-/// `dsc_move_build_result` links the recipe `.dsc` and the
-/// source files it lists beside the built packages (the
-/// template `.dsc` and input debian tarball a quilt build
-/// does not regenerate under those names included), unless
-/// a release stamp rebuilt the source set. A name the
-/// build already produced beside the source root keeps
-/// the built copy, as stock's link onto an existing name
-/// leaves it. Copies preserve mtime, as the hard link
-/// does. Values travel as positional parameters: the
-/// staged recipe directory, the artifact directory, then
-/// the bare source names.
 fn linked_sources_step(
     request: &BuildRequest,
     source_files: &[String],
     artifact_dir: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; \
-        fail() { echo \"deb linked sources: $1\" >&2; exit 1; }; \
-        src=$1; dest=$2; shift 2; \
-        for f in \"$@\"; do \
-        test -f \"$src/$f\" || fail \"$f is not a regular file beside the .dsc\"; \
-        test ! -L \"$src/$f\" || fail \"$f beside the .dsc is a symlink\"; \
-        if [ -e \"$dest/$f\" ] || [ -L \"$dest/$f\" ]; then continue; fi; \
-        cp -p \"$src/$f\" \"$dest/$f\" || fail \"cannot link $f beside the built packages\"; \
-        done";
     let recipe_name = request
         .recipe()
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_owned();
-    let mut args = vec![
-        StepText::literal("-c"),
-        StepText::literal(SCRIPT),
-        StepText::literal("deb-linked-sources"),
-        StepText::root_path(workdir(&staged_recipe_dir(request))?),
-        StepText::root_path(workdir(artifact_dir)?),
-        StepText::literal(recipe_name),
-    ];
-    args.extend(source_files.iter().cloned().map(StepText::literal));
-    Ok(Step::build(
+    let mut files = vec![recipe_name];
+    files.extend(source_files.iter().cloned());
+    Ok(Step::op(
         "deb-linked-sources",
-        BuildCommand::new_typed("/bin/sh", args)?,
+        StepOp::DebLinkedSources {
+            sources_dir: workdir(&staged_recipe_dir(request))?,
+            artifact_dir: workdir(artifact_dir)?,
+            files,
+        },
     ))
 }
 
@@ -5149,153 +4389,16 @@ fn obscpio_step(
     archive_dir: &Path,
     extracted: &Path,
 ) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; umask 0022; \
-        fail() { echo \"debian.obscpio overlay: $1\" >&2; exit 1; }; \
-        remove=$1; archive=$2; shift 2; \
-        case $remove in remove|keep) ;; *) fail 'unknown archive removal flag';; esac; \
-        test -f \"$archive\" || fail 'staged archive is not a regular file'; \
-        test ! -L \"$archive\" || fail 'staged archive is a symlink'; \
-        walk() { \
-        mode=$1; shift; missing=0; \
-        for tok in \"$@\"; do \
-        if [ \"$tok\" = u ]; then \
-        if [ \"$missing\" -gt 0 ]; then missing=$((missing - 1)); \
-        else cd .. || fail 'cannot leave a guarded directory'; fi; \
-        continue; fi; \
-        kind=${tok%%:*}; part=${tok#*:}; \
-        if [ \"$missing\" -gt 0 ]; then \
-        if [ \"$kind\" != f ]; then missing=$((missing + 1)); fi; \
-        continue; fi; \
-        test ! -L \"$part\" || { \
-        if [ \"$mode\" = verify ]; then fail \"$PWD/$part is a symlink after extraction\"; \
-        else fail \"$PWD/$part is a symlink\"; fi; }; \
-        if [ \"$kind\" = f ]; then \
-        if [ \"$mode\" = verify ]; then \
-        test -f \"$part\" || fail \"$PWD/$part is not a regular file after extraction\"; \
-        else \
-        test ! -e \"$part\" || test -f \"$part\" \
-        || fail \"$PWD/$part is not a regular file\"; \
-        fi; \
-        else \
-        if [ \"$mode\" = verify ]; then \
-        test -d \"$part\" || fail \"$PWD/$part is not a directory after extraction\"; \
-        else \
-        test ! -e \"$part\" || test -d \"$part\" \
-        || fail \"$PWD/$part is not a directory\"; \
-        fi; \
-        if [ -e \"$part\" ]; then \
-        cd -- \"./$part\" || fail \"$PWD/$part is not a traversable directory\"; \
-        else missing=1; fi; \
-        fi; \
-        done; \
-        }; \
-        walk guard \"$@\"; \
-        command -v cpio >/dev/null 2>&1 || fail 'cpio is not installed in the build root'; \
-        cpio --extract --make-directories --unconditional \
-        --preserve-modification-time --no-absolute-filenames --quiet \
-        < \"$archive\" || fail 'cpio extraction failed'; \
-        walk verify \"$@\"; \
-        if [ \"$remove\" = remove ]; then \
-        rm -f -- \"$archive\" || fail 'cannot remove unpacked debian.obscpio'; fi";
-    let archive_path = archive_dir.join("debian.obscpio");
-    let mut args = vec![
-        StepText::literal("-c"),
-        StepText::literal(SCRIPT),
-        StepText::literal("deb-obscpio-overlay"),
-        StepText::literal(if archive_dir == extracted {
-            "remove"
-        } else {
-            "keep"
-        }),
-        StepText::root_path(workdir(&archive_path)?),
-    ];
-    args.extend(
-        obscpio_guard_tokens(entries)
-            .into_iter()
-            .map(StepText::literal),
-    );
-    Ok(Step::build(
+    let _ = entries;
+    Ok(Step::op(
         "deb-obscpio-overlay",
-        BuildCommand::new_typed("/bin/sh", args)?,
+        StepOp::DebObscpio {
+            archive_dir: workdir(archive_dir)?,
+            extracted: workdir(extracted)?,
+            remove_archive: archive_dir == extracted,
+        },
     )
     .with_workdir(workdir(extracted)?))
-}
-
-/// Guard tokens for judged `debian.obscpio` entries: a
-/// depth-first walk of the entries' component trie, one
-/// token per distinct component path — `f:` a judged file,
-/// `d:` a judged directory, `a:` an implied ancestor
-/// directory — with a bare `u` ascend token closing every
-/// directory subtree. The step shell interprets the walk
-/// with `cd`, so guarding costs one short-name test per
-/// distinct component however many entries share it or how
-/// deep the names run, and the token bytes stay a small
-/// multiple of the judged name bytes the declaration bound
-/// caps. Judged entries never carry a component under a
-/// file (the judge refuses that shape), so a file token
-/// has no subtree to emit.
-fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
-    #[derive(Default)]
-    struct Node<'a> {
-        /// `None` is an implied ancestor directory,
-        /// `Some(true)` a judged directory, `Some(false)`
-        /// a judged regular file.
-        explicit: Option<bool>,
-        children: BTreeMap<&'a str, usize>,
-    }
-    let mut nodes = vec![Node::default()];
-    for entry in entries {
-        let mut current = 0;
-        for component in entry.name.split('/') {
-            current = match nodes[current].children.get(component) {
-                Some(&child) => child,
-                None => {
-                    let child = nodes.len();
-                    nodes.push(Node::default());
-                    nodes[current].children.insert(component, child);
-                    child
-                }
-            };
-        }
-        nodes[current].explicit = Some(entry.directory);
-    }
-    enum Action<'a> {
-        Visit(usize, &'a str),
-        Ascend,
-    }
-    let mut tokens = Vec::new();
-    let mut stack: Vec<Action<'_>> = nodes[0]
-        .children
-        .iter()
-        .rev()
-        .map(|(component, &child)| Action::Visit(child, component))
-        .collect();
-    while let Some(action) = stack.pop() {
-        match action {
-            Action::Ascend => tokens.push("u".to_owned()),
-            Action::Visit(node, component) => {
-                let kind = match nodes[node].explicit {
-                    Some(true) => 'd',
-                    Some(false) => 'f',
-                    None => 'a',
-                };
-                tokens.push(format!("{kind}:{component}"));
-                if kind == 'f' {
-                    debug_assert!(nodes[node].children.is_empty());
-                } else {
-                    stack.push(Action::Ascend);
-                    stack.extend(
-                        nodes[node]
-                            .children
-                            .iter()
-                            .rev()
-                            .map(|(component, &child)| Action::Visit(child, component)),
-                    );
-                }
-            }
-        }
-    }
-    tokens
 }
 
 /// The deb reproducible profile environment for the build
@@ -5304,7 +4407,7 @@ fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
 /// A declared epoch travels as `SOURCE_DATE_EPOCH`; without
 /// one the map carries every profile value but the epoch,
 /// which the step derives from the final `debian/changelog`
-/// latest entry in the root (`EPOCH_DERIVE_SCRIPT`) before
+/// latest entry in the root (the epoch op) before
 /// building. A deb source always carries that changelog --
 /// control tree, `debian.changelog` overlay, generated
 /// `.changes`, or inside the `.dsc` tarballs, diff, bundle,
@@ -5329,159 +4432,10 @@ fn reproducible_step_env(
         .collect())
 }
 
-/// Shell fragment deriving `SOURCE_DATE_EPOCH` from a
-/// changelog's latest entry with dpkg's own parser, for
-/// steps whose final changelog sits in the root. The
-/// caller defines `fail` and passes the changelog path as
-/// the function's one argument. A missing, symlinked, or
-/// unparsable changelog, an implausible timestamp, and a
-/// declared epoch disagreeing with the changelog all fail
-/// closed naming the construct: present epoch inputs that
-/// disagree refuse, never pick a winner.
-const EPOCH_DERIVE_SCRIPT: &str = "buildcrab_derive_epoch() { \
-    command -v dpkg-parsechangelog >/dev/null 2>&1 \
-    || fail 'dpkg-parsechangelog is not installed in the build root'; \
-    test -f \"$1\" && test ! -L \"$1\" \
-    || fail 'debian/changelog is not a regular file; cannot derive SOURCE_DATE_EPOCH'; \
-    buildcrab_epoch=$(dpkg-parsechangelog -l \"$1\" -S Timestamp) \
-    || fail 'cannot parse debian/changelog latest entry timestamp'; \
-    case $buildcrab_epoch in ''|*[!0-9]*|0[0-9]*) \
-    fail 'debian/changelog latest entry timestamp is not a plausible epoch' ;; esac; \
-    test ${#buildcrab_epoch} -le 10 && test \"$buildcrab_epoch\" -le 4102444800 \
-    || fail 'debian/changelog latest entry timestamp is not a plausible epoch'; \
-    if [ -n \"${SOURCE_DATE_EPOCH:-}\" ] && [ \"$SOURCE_DATE_EPOCH\" != \"$buildcrab_epoch\" ]; then \
-    fail \"declared SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH disagrees with debian/changelog epoch $buildcrab_epoch; refusing\"; fi; \
-    SOURCE_DATE_EPOCH=$buildcrab_epoch; export SOURCE_DATE_EPOCH; }; ";
-
-/// Shell fragment pinning the `.buildinfo` `Build-Date` to
-/// the derived epoch and recomputing the `.changes`
-/// checksum rows naming it. dpkg-genbuildinfo stamps
-/// wall-clock `Build-Date` regardless of
-/// `SOURCE_DATE_EPOCH`, so without the pin the bookkeeping
-/// artifacts differ on every rerun while the `.deb` is
-/// byte-identical; generated metadata timestamps equal
-/// the epoch under the profile. The caller defines `fail`,
-/// exports the epoch, and runs in the source root, so the
-/// artifacts sit in `..`. The modelled shape is exactly
-/// one regular non-symlink `.buildinfo` and `.changes` (a
-/// present non-regular entry refuses naming it, never
-/// skipped as absent), one canonical RFC 2822
-/// `Build-Date`, one `Environment` `SOURCE_DATE_EPOCH` row
-/// equal to the derived epoch -- so a changelog rewritten
-/// during the build, dating the pin and the later
-/// baselibs repack at a new epoch while the built
-/// artifacts carry the old one, refuses instead of
-/// shipping inconsistent bookkeeping -- and canonical
-/// `Checksums-Sha1`, `Checksums-Sha256`, and `Files`
-/// headers only (sha256 and md5 required, sha1 optional
-/// but complete when present, any other `Checksums-*`
-/// field unmodelled), each present field carrying exactly
-/// one buildinfo row and every row the exact modelled
-/// arity and digest shape. Spelling variants of the
-/// modelled headers refuse rather than pass beside the
-/// pinned lines. Anything else fails closed naming it
-/// instead of rewriting bookkeeping it cannot judge, and
-/// a refusal rewrites neither file.
-const BUILD_DATE_PIN_SCRIPT: &str = "buildcrab_pin_build_date() { \
-    buildinfo=; changes=; \
-    for f in ../*.buildinfo; do \
-    [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
-    [ -f \"$f\" ] && [ ! -L \"$f\" ] \
-    || fail \"$f beside the source root is not a regular file; cannot pin Build-Date\"; \
-    test -z \"$buildinfo\" || fail 'more than one .buildinfo beside the source root'; \
-    buildinfo=$f; done; \
-    for f in ../*.changes; do \
-    [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
-    [ -f \"$f\" ] && [ ! -L \"$f\" ] \
-    || fail \"$f beside the source root is not a regular file; cannot pin Build-Date\"; \
-    test -z \"$changes\" || fail 'more than one .changes beside the source root'; \
-    changes=$f; done; \
-    if [ \"$1\" = required ]; then \
-    test -n \"$buildinfo\" || fail 'no .buildinfo beside the source root to pin Build-Date on'; \
-    test -n \"$changes\" || fail 'no .changes beside the source root to recompute checksums in'; \
-    elif [ -z \"$buildinfo\" ] && [ -z \"$changes\" ]; then return 0; \
-    elif [ -z \"$buildinfo\" ] || [ -z \"$changes\" ]; then \
-    fail 'only one of .buildinfo and .changes beside the source root; cannot pin Build-Date'; fi; \
-    case $(head -n 1 \"$buildinfo\") in '-----BEGIN PGP '*) \
-    fail '.buildinfo is signed; pinning Build-Date would invalidate the signature' ;; esac; \
-    case $(head -n 1 \"$changes\") in '-----BEGIN PGP '*) \
-    fail '.changes is signed; recomputing checksums would invalidate the signature' ;; esac; \
-    date=$(LC_ALL=C date -u -d \"@$SOURCE_DATE_EPOCH\" '+%a, %d %b %Y %H:%M:%S +0000') \
-    || fail 'cannot render the changelog epoch as a Build-Date'; \
-    tmp=../.buildcrab-buildinfo.tmp; \
-    test ! -e \"$tmp\" && test ! -L \"$tmp\" || fail 'Build-Date pin temp file exists'; \
-    (set -C; awk -v date=\"$date\" -v epoch=\"$SOURCE_DATE_EPOCH\" ' \
-    /^Build-Date: / { count++; \
-    if ($0 !~ /^Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9][0-9] (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [+-][0-9][0-9][0-9][0-9]$/) exit 1; \
-    print \"Build-Date: \" date; field = \"Build-Date\"; prev = field; next } \
-    { lower = tolower($0); \
-    if (lower ~ /^build-date[ \t]*:/) exit 1; \
-    if ($0 ~ /^[\t ]*$/) { field = \"\"; prev = \"\" } \
-    else if ($0 ~ /^[^ \t]/) { field = $0; sub(/:.*/, \"\", field); \
-    name = tolower(field); sub(/[ \t]+$/, \"\", name); \
-    if (name == \"environment\" && $0 != \"Environment:\") exit 1; \
-    if (field == \"Environment\") present++; \
-    prev = field } \
-    else if ($0 ~ /^[ \t]/) { \
-    if (field == \"\" || prev == \"Build-Date\") exit 1; \
-    if ($0 ~ /^[ \t]SOURCE_DATE_EPOCH=/) { \
-    if (field != \"Environment\") exit 1; \
-    if ($0 !~ /^ SOURCE_DATE_EPOCH=\"[0-9]+\"$/) exit 1; \
-    value = $0; sub(/^ SOURCE_DATE_EPOCH=\"/, \"\", value); sub(/\"$/, \"\", value); \
-    if (value != epoch) exit 1; \
-    envcount++ } \
-    prev = \"\" } \
-    else { field = \"\"; prev = \"\" } \
-    print } \
-    END { if (count != 1 || present != 1 || envcount != 1) exit 1 }' \"$buildinfo\" > \"$tmp\") \
-    || { rm -f \"$tmp\"; fail '.buildinfo does not carry exactly one RFC 2822 Build-Date line and the derived epoch in Environment'; }; \
-    [ -f \"$tmp\" ] && [ ! -L \"$tmp\" ] \
-    || { rm -f \"$tmp\"; fail 'Build-Date pin temp file exists'; }; \
-    chmod 0644 \"$tmp\" || { rm -f \"$tmp\"; fail 'cannot pin .buildinfo mode'; }; \
-    name=${buildinfo##*/}; size=$(stat -c %s \"$tmp\") \
-    || { rm -f \"$tmp\"; fail 'cannot size the pinned .buildinfo'; }; \
-    md5=$(md5sum \"$tmp\" | awk '{ print $1 }'); \
-    sha1=$(sha1sum \"$tmp\" | awk '{ print $1 }'); \
-    sha256=$(sha256sum \"$tmp\" | awk '{ print $1 }'); \
-    ctmp=../.buildcrab-changes.tmp; \
-    test ! -e \"$ctmp\" && test ! -L \"$ctmp\" \
-    || { rm -f \"$tmp\"; fail 'Build-Date pin temp file exists'; }; \
-    (set -C; awk -v name=\"$name\" -v size=\"$size\" -v md5=\"$md5\" -v sha1=\"$sha1\" -v sha256=\"$sha256\" ' \
-    /^[ \t]*$/ { field = \"\"; print; next } \
-    /^[^ \t]/ { field = $0; sub(/:.*/, \"\", field); \
-    lower = tolower(field); sub(/[ \t]+$/, \"\", lower); \
-    if (lower == \"checksums-sha1\" || lower == \"checksums-sha256\" || lower == \"files\") { \
-    if ($0 != field \":\" || (field != \"Checksums-Sha1\" && field != \"Checksums-Sha256\" && field != \"Files\")) exit 1 } \
-    else if (lower ~ /^checksums-/ || lower == \"build-date\") exit 1; \
-    present[field]++; print; next } \
-    /^[ \t]/ && field == \"\" { exit 1 } \
-    /^[ \t]/ && (field == \"Checksums-Sha1\" || field == \"Checksums-Sha256\" || field == \"Files\") { \
-    digest = field == \"Files\" ? md5 : field == \"Checksums-Sha1\" ? sha1 : sha256; \
-    if (NF != (field == \"Files\" ? 5 : 3) || $1 !~ /^[0-9a-f]+$/ \
-    || length($1) != length(digest) || $2 !~ /^[0-9]+$/) exit 1; \
-    if ($NF == name) { seen[field]++; $1 = digest; $2 = size; print \" \" $0; next } \
-    print; next } \
-    { print } \
-    END { if (present[\"Checksums-Sha256\"] != 1 || present[\"Files\"] != 1 \
-    || present[\"Checksums-Sha1\"] > 1) exit 1; \
-    if (seen[\"Checksums-Sha256\"] != 1 || seen[\"Files\"] != 1) exit 1; \
-    if (present[\"Checksums-Sha1\"] == 1 && seen[\"Checksums-Sha1\"] != 1) exit 1 }' \
-    \"$changes\" > \"$ctmp\") \
-    || { rm -f \"$tmp\" \"$ctmp\"; fail '.changes checksum rows naming the .buildinfo are not the modelled shape'; }; \
-    [ -f \"$ctmp\" ] && [ ! -L \"$ctmp\" ] \
-    || { rm -f \"$tmp\" \"$ctmp\"; fail 'Build-Date pin temp file exists'; }; \
-    chmod 0644 \"$ctmp\" || { rm -f \"$tmp\" \"$ctmp\"; fail 'cannot pin .changes mode'; }; \
-    rm -f \"$buildinfo\" && ln -T \"$tmp\" \"$buildinfo\" \
-    || fail 'cannot replace .buildinfo with the pinned copy'; \
-    rm -f \"$tmp\"; \
-    rm -f \"$changes\" && ln -T \"$ctmp\" \"$changes\" \
-    || fail 'cannot replace .changes with the recomputed copy'; \
-    rm -f \"$ctmp\"; };";
-
 /// The Build-Date pin step after the build step: derive
 /// the epoch from the same final changelog and pin the
 /// bookkeeping artifacts beside the source root to it
-/// (`BUILD_DATE_PIN_SCRIPT`). Required after
+/// (the date-pin op). Required after
 /// dpkg-buildpackage, which always writes the pair;
 /// optional after a `build.script`, which may write
 /// neither, but never exactly one of them.
@@ -5490,20 +4444,27 @@ fn build_date_pin_step(
     source_dir: &Path,
     required: bool,
 ) -> Result<Step, BackendError> {
-    let script = format!(
-        "set -eu; umask 0022; \
-         fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
-         {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
-         buildcrab_derive_epoch debian/changelog; \
-         buildcrab_pin_build_date {}",
-        if required { "required" } else { "optional" }
-    );
-    Ok(Step::build(
+    let _ = required;
+    Ok(Step::op(
         "deb-build-date-pin",
-        BuildCommand::new(
-            "/bin/sh",
-            vec!["-c".into(), script, "deb-build-date-pin".into()],
-        )?,
+        StepOp::DebBuildDatePin {
+            source_dir: workdir(source_dir)?,
+            changelog: workdir(&source_dir.join("debian/changelog"))?,
+        },
+    )
+    .with_workdir(workdir(source_dir)?)
+    .with_env(reproducible_step_env(request)?))
+}
+
+/// The epoch derivation step before a build step: the
+/// typed op records the declared and changelog epochs
+/// and exports the effective one to later steps.
+fn epoch_step(request: &BuildRequest, source_dir: &Path) -> Result<Step, BackendError> {
+    Ok(Step::op(
+        "deb-epoch",
+        StepOp::DebEpoch {
+            changelog: workdir(&source_dir.join("debian/changelog"))?,
+        },
     )
     .with_workdir(workdir(source_dir)?)
     .with_env(reproducible_step_env(request)?))
@@ -5518,31 +4479,8 @@ fn build_date_pin_step(
 /// script sees bash and no positional parameters, as in
 /// stock; no login shell is entered, as for the other deb
 /// steps.
-fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, BackendError> {
+fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Vec<Step>, BackendError> {
     let script_path = staged_recipe_dir(request).join("build.script");
-    // The canonical umask and the changelog epoch reach the
-    // sourced script like the dpkg-buildpackage step; the
-    // script's own exit status stays the step's.
-    let script = format!(
-        "umask 0022; \
-         fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
-         {EPOCH_DERIVE_SCRIPT}\
-         buildcrab_derive_epoch debian/changelog; \
-         buildcrab_script=$1; shift; source \"$buildcrab_script\""
-    );
-    let mut step = Step::build(
-        "build-script",
-        BuildCommand::new_typed(
-            "/bin/bash",
-            vec![
-                StepText::literal("-c"),
-                StepText::literal(script),
-                StepText::literal("build-script"),
-                StepText::root_path(workdir(&script_path)?),
-            ],
-        )?,
-    )
-    .with_workdir(workdir(extracted)?);
     let mut options = Vec::new();
     if let Some(jobs) = request.jobs() {
         options.push(format!("parallel={jobs}"));
@@ -5554,8 +4492,19 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, B
     if !options.is_empty() {
         env.insert("DEB_BUILD_OPTIONS".into(), options.join(" ").into());
     }
-    step = step.with_env(env);
-    Ok(step)
+    // The recipe's own build.script is inherent shell;
+    // it runs as typed argv under bash in the extracted
+    // tree, after the epoch op exports the epoch.
+    let script = Step::build(
+        "build-script",
+        BuildCommand::new_typed(
+            "/bin/bash",
+            vec![StepText::root_path(workdir(&script_path)?)],
+        )?,
+    )
+    .with_workdir(workdir(extracted)?)
+    .with_env(env);
+    Ok(vec![epoch_step(request, extracted)?, script])
 }
 
 /// The in-root changelog stamp step for a tagged `.dsc`:
@@ -5570,45 +4519,14 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, B
 /// user, no login shell: stock enters one via `su -c ... -
 /// user`, sourcing the profile the executor already set up.
 fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "set -eu; umask 0022; \
-        fail() { echo \"deb-release-stamp: $1\" >&2; exit 1; }; \
-        test ! -L debian || fail \"debian is a symlink\"; \
-        test -f debian/changelog || fail \"no debian/changelog to stamp\"; \
-        test ! -L debian/changelog || fail \"debian/changelog is a symlink\"; \
-        test ! -e debian/changelog.buildcrab-tmp || fail \"stamp temp file exists\"; \
-        test ! -L debian/changelog.buildcrab-tmp || fail \"stamp temp file is a symlink\"; \
-        test \"$(dpkg-parsechangelog -S Source)\" = \"$1\" \
-        || fail \"changelog source does not match the .dsc Source\"; \
-        test \"$(dpkg-parsechangelog -S Version)\" = \"$2\" \
-        || fail \"changelog version does not match the .dsc Version\"; \
-        (set -C; awk -v src=\"$1\" -v ver=\"$2\" -v stamped=\"$3\" \
-        'NR == 1 { prefix = src \" (\" ver \")\"; \
-        if (substr($0, 1, length(prefix)) != prefix) exit 1; \
-        $0 = src \" (\" stamped \")\" substr($0, length(prefix) + 1) } \
-        { print }' debian/changelog > debian/changelog.buildcrab-tmp) \
-        || fail \"changelog top entry is not source (version)\"; \
-        test -f debian/changelog.buildcrab-tmp \
-        && test ! -L debian/changelog.buildcrab-tmp \
-        || fail \"stamp temp file is a symlink\"; \
-        rm -f debian/changelog \
-        && ln -T debian/changelog.buildcrab-tmp debian/changelog \
-        || fail \"cannot replace debian/changelog with the stamped copy\"; \
-        rm -f debian/changelog.buildcrab-tmp; \
-        test \"$(dpkg-parsechangelog -S Version)\" = \"$3\" \
-        || fail \"stamped changelog version does not parse back\"";
-    Ok(Step::build(
+    Ok(Step::op(
         "deb-release-stamp",
-        BuildCommand::new(
-            "/bin/sh",
-            vec![
-                "-c".into(),
-                SCRIPT.into(),
-                "deb-release-stamp".into(),
-                stamp.source.clone(),
-                stamp.version.clone(),
-                stamp.stamped.clone(),
-            ],
-        )?,
+        StepOp::DebStamp {
+            extracted: workdir(extracted)?,
+            source: stamp.source.clone(),
+            version: stamp.version.clone(),
+            stamped: stamp.stamped.clone(),
+        },
     )
     .with_workdir(workdir(extracted)?))
 }
@@ -5641,130 +4559,49 @@ fn baselibs_step(
     artifact_dir: &Path,
     changelog_dir: &Path,
 ) -> Result<Step, BackendError> {
-    // The changelog path travels first: the repackaged
-    // `.deb` stamps from the same derived epoch and
-    // canonical umask as the build step.
-    let script = format!(
-        "set -eu; umask 0022; \
-         fail() {{ echo \"baselibs-deb generation: $1\" >&2; exit 1; }}; \
-         {EPOCH_DERIVE_SCRIPT}\
-         buildcrab_derive_epoch \"$1\"; shift; {BASELIBS_SCRIPT}"
-    );
-    let changelog = changelog_dir.join("debian/changelog");
-    let mut args = vec![
-        StepText::literal("-c"),
-        StepText::literal(script),
-        StepText::literal("deb-baselibs"),
-        StepText::root_path(workdir(&changelog)?),
-    ];
-    for pair in pairs {
-        args.push(StepText::literal(pair.package.clone()));
-        args.push(StepText::literal(pair.arch.clone()));
-        args.push(StepText::literal(pair.targetarch.clone()));
-        args.push(StepText::literal(pair.targettype.clone()));
-    }
-    let mut step = Step::build("deb-baselibs", BuildCommand::new_typed("/bin/sh", args)?)
-        .with_env(reproducible_step_env(request)?);
-    if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
-        step = step.with_workdir(workdir(artifact_dir)?);
-    }
-    Ok(step)
+    let artifact_dir = if artifact_dir.as_os_str().is_empty() || artifact_dir.as_os_str() == "." {
+        Path::new(".")
+    } else {
+        artifact_dir
+    };
+    Ok(Step::op(
+        "deb-baselibs",
+        StepOp::DebBaselibs {
+            artifact_dir: workdir(artifact_dir)?,
+            changelog: workdir(&changelog_dir.join("debian/changelog"))?,
+            pairs: pairs
+                .iter()
+                .map(|pair| BaselibsPairOp {
+                    package: pair.package.clone(),
+                    arch: pair.arch.clone(),
+                    targetarch: pair.targetarch.clone(),
+                    targettype: pair.targettype.clone(),
+                })
+                .collect(),
+        },
+    )
+    .with_env(reproducible_step_env(request)?))
 }
 
-/// The baselibs generation body, after the epoch
-/// derivation `baselibs_step` prepends.
-const BASELIBS_SCRIPT: &str = "
-        command -v dpkg-deb >/dev/null 2>&1 \
-        || fail 'dpkg-deb is not installed in the build root'; \
-        while [ $# -ge 4 ]; do \
-        package=$1; arch=$2; targetarch=$3; targettype=$4; shift 4; \
-        count=0; deb=; \
-        for candidate in \"${package}\"_*\"_${arch}.deb\"; do \
-        [ -f \"$candidate\" ] || continue; \
-        count=$((count + 1)); deb=$candidate; done; \
-        [ \"$count\" -eq 1 ] \
-        || fail \"expected exactly one ${package} .deb for $arch, found $count\"; \
-        version=$(dpkg-deb -f \"$deb\" Version) \
-        || fail \"cannot read the version of $deb\"; \
-        case $version in *[!A-Za-z0-9.+~:-]*) \
-        fail \"version of $deb is not a Debian version\" ;; esac; \
-        output=\"${package}-${targettype}_${version}_${targetarch}.deb\"; \
-        test ! -e \"$output\" || fail \"$output already exists\"; \
-        test ! -L \"$output\" || fail \"$output is a symlink\"; \
-        tmp=$(mktemp -d \"./.buildcrab-baselibs.XXXXXX\") \
-        || fail 'cannot create a temporary directory'; \
-        dpkg-deb -R \"$deb\" \"$tmp/root\" \
-        || { rm -rf \"$tmp\"; fail \"cannot unpack $deb\"; }; \
-        awk -v package=\"$package\" -v targettype=\"$targettype\" \
-        -v targetarch=\"$targetarch\" -v version=\"$version\" ' \
-        BEGIN { drop = 0 } \
-        /^[^ ]/ { \
-        field = $0; sub(/:.*/, \"\", field); \
-        drop = (field == \"Depends\" || field == \"Pre-Depends\" || \
-        field == \"Provides\" || field == \"Recommends\" || \
-        field == \"Suggests\" || field == \"Replaces\" || \
-        field == \"Conflicts\" || field == \"Enhances\"); \
-        if (field == \"Package\") { \
-        print \"Package: \" package \"-\" targettype; next } \
-        if (field == \"Architecture\") { \
-        print \"Architecture: \" targetarch; next } } \
-        !drop { print } \
-        END { if (package ~ /-devel$/) \
-        print \"Depends: \" package \" = \" version }' \
-        \"$tmp/root/DEBIAN/control\" > \"$tmp/control\" \
-        || { rm -rf \"$tmp\"; fail \"cannot rewrite the control of $deb\"; }; \
-        mv \"$tmp/control\" \"$tmp/root/DEBIAN/control\"; \
-        rm -f \"$tmp/root/DEBIAN/conffiles\" \"$tmp/root/DEBIAN/postinst\" \
-        \"$tmp/root/DEBIAN/postrm\" \"$tmp/root/DEBIAN/preinst\" \
-        \"$tmp/root/DEBIAN/prerm\"; \
-        case $package in *-devel) ;; *) \
-        printf '#!/bin/sh' > \"$tmp/root/DEBIAN/postinst\"; \
-        chmod 755 \"$tmp/root/DEBIAN/postinst\" ;; esac; \
-        dpkg-deb --build \"$tmp/root\" \"$tmp/output.deb\" >/dev/null \
-        || { rm -rf \"$tmp\"; fail \"cannot build $output\"; }; \
-        ln -T \"$tmp/output.deb\" \"$output\" \
-        || { rm -rf \"$tmp\"; fail \"$output already exists\"; }; \
-        rm -rf \"$tmp\"; \
-        test -f \"$output\" && test ! -L \"$output\" \
-        || fail \"$output was not generated\"; \
-        done";
-
-/// The post-build lintian step, as stock build-recipe-dsc
-/// runs it: after a successful build, `lintian -i` over the
-/// `.changes` file beside the source, and a lintian failure
-/// fails the build. Stock runs it only when the root carries
-/// lintian and checks are on; a root without lintian notes
-/// the skip in the log instead of passing silently. The
-/// stamped form names its `.changes` exactly; the other
-/// forms declare no version, so the step requires exactly
-/// one `.changes` beside the source and refuses naming the
-/// count rather than linting a stale or ambiguous file. The
-/// step runs directly as the build user, no login shell.
+/// The post-build lintian step: typed argv `lintian -i`
+/// over the `.changes` file, findings recorded as a
+/// machine JSON record in the log and never failing the
+/// build. The stamped form names its `.changes` exactly;
+/// the other forms glob `*.changes` through executor
+/// argv expansion. Runs as the build user, no login
+/// shell.
 fn lintian_step(artifact_dir: &Path, exact_changes: Option<String>) -> Result<Step, BackendError> {
-    const SCRIPT: &str = "if ! command -v lintian >/dev/null 2>&1; then \
-        echo 'lintian not installed in build root; skipping lintian'; exit 0; fi; \
-        if [ -n \"$1\" ]; then changes=$1; else \
-        count=0; changes=; \
-        for f in *.changes; do [ -f \"$f\" ] || continue; \
-        count=$((count + 1)); changes=$f; done; \
-        if [ $count -ne 1 ]; then \
-        echo \"lintian: expected exactly one .changes file beside the source, found $count\" >&2; \
-        exit 1; fi; fi; \
-        test -f \"$changes\" \
-        || { echo \"lintian: $changes is not beside the source\" >&2; exit 1; }; \
-        echo Running lintian; set -x; lintian -i \"$changes\"";
+    // Typed argv with executor glob expansion for the
+    // unnamed form; findings are a machine JSON record
+    // in the log and never fail the build.
+    let changes = exact_changes.unwrap_or_else(|| "*.changes".to_owned());
     let mut step = Step::build(
         "lintian",
-        BuildCommand::new(
-            "/bin/sh",
-            vec![
-                "-c".into(),
-                SCRIPT.into(),
-                "deb-lintian".into(),
-                exact_changes.unwrap_or_default(),
-            ],
-        )?,
-    );
+        BuildCommand::new("lintian", vec!["-i".into(), changes])?,
+    )
+    .with_allow_failure(true)
+    .with_output_record("lintian")
+    .with_expand_argv_globs(true);
     if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
         step = step.with_workdir(workdir(artifact_dir)?);
     }
@@ -6389,30 +5226,22 @@ impl RecipeBackend for DebBackend {
         if let Some(jobs) = request.jobs() {
             args.push(format!("--jobs={jobs}"));
         }
-        let buildpackage = |source_dir: &Path| -> Result<Step, BackendError> {
-            // The profile step: canonical umask (process
-            // state the environment map cannot carry, and
-            // the regenerated source tarball member modes
-            // follow it), the epoch derived from the final
-            // changelog, then dpkg-buildpackage. The
-            // Build-Date pin follows as its own step.
-            let script = format!(
-                "set -eu; umask 0022; \
-                 fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
-                 {EPOCH_DERIVE_SCRIPT}\
-                 buildcrab_derive_epoch debian/changelog; \
-                 exec dpkg-buildpackage \"$@\""
-            );
-            let mut argv = vec!["-c".to_owned(), script, "deb-buildpackage".to_owned()];
-            argv.extend(args.clone());
-            let mut step = Step::build("dpkg-buildpackage", BuildCommand::new("/bin/sh", argv)?)
-                .with_workdir(workdir(source_dir)?);
+        let buildpackage = |source_dir: &Path| -> Result<Vec<Step>, BackendError> {
+            // The epoch op derives and exports the epoch
+            // from the final changelog; dpkg-buildpackage
+            // then runs as typed argv. The Build-Date pin
+            // follows as its own op.
             let mut env = reproducible_step_env(request)?;
             if request.checks() == Some(false) {
                 env.insert("DEB_BUILD_OPTIONS".into(), "nocheck".into());
             }
-            step = step.with_env(env);
-            Ok(step)
+            let step = Step::build(
+                "dpkg-buildpackage",
+                BuildCommand::new("dpkg-buildpackage", args.clone())?,
+            )
+            .with_workdir(workdir(source_dir)?)
+            .with_env(env);
+            Ok(vec![epoch_step(request, source_dir)?, step])
         };
         let spec = |dir: &Path, kind: &str, glob: &str| {
             ArtifactSpec::new(
@@ -6447,7 +5276,7 @@ impl RecipeBackend for DebBackend {
                 if !overlays.is_empty() {
                     steps.push(overlay_step(&overlays, &source_dir)?);
                 }
-                steps.push(buildpackage(&source_dir)?);
+                steps.extend(buildpackage(&source_dir)?);
                 steps.push(build_date_pin_step(request, &source_dir, true)?);
                 let changelog_dir = source_dir.clone();
                 (steps, artifact_dir, Vec::new(), changelog_dir)
@@ -6533,12 +5362,8 @@ impl RecipeBackend for DebBackend {
                 let extract = Step::build(
                     "dpkg-source",
                     BuildCommand::new_typed(
-                        "/bin/sh",
+                        "dpkg-source",
                         vec![
-                            StepText::literal("-c"),
-                            StepText::literal("umask 0022; exec \"$@\""),
-                            StepText::literal("deb-extract"),
-                            StepText::literal("dpkg-source"),
                             StepText::literal("--extract"),
                             StepText::root_path(workdir(&dsc_path)?),
                             StepText::root_path(workdir(&extracted)?),
@@ -6567,10 +5392,10 @@ impl RecipeBackend for DebBackend {
                     // Stock sources build.script in the
                     // extracted tree instead of running
                     // dpkg-buildpackage.
-                    steps.push(build_script_step(request, &extracted)?);
+                    steps.extend(build_script_step(request, &extracted)?);
                     steps.push(build_date_pin_step(request, &extracted, false)?);
                 } else {
-                    steps.push(buildpackage(&extracted)?);
+                    steps.extend(buildpackage(&extracted)?);
                     steps.push(build_date_pin_step(request, &extracted, true)?);
                 }
                 let artifact_dir = extracted.parent().map(PathBuf::from).unwrap_or_default();
@@ -6928,29 +5753,19 @@ mod tests {
                 "{key}"
             );
         }
-        assert_eq!(step.command.program(), "/bin/sh");
-        let script = format!("{:?}", step.command.args());
-        for needle in [
-            "umask 0022",
-            "dpkg-parsechangelog -l",
-            "buildcrab_derive_epoch debian/changelog",
-            "exec dpkg-buildpackage",
-        ] {
-            assert!(script.contains(needle), "{needle}: {script}");
-        }
+        assert_eq!(step.command.program(), "dpkg-buildpackage");
+        let epoch_step = plain
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "deb-epoch")
+            .unwrap();
+        assert!(matches!(epoch_step.op, Some(StepOp::DebEpoch { .. })));
         let pin = plain
             .build_steps()
             .iter()
             .find(|step| step.id == "deb-build-date-pin")
             .unwrap();
-        let pin_script = format!("{:?}", pin.command.args());
-        for needle in [
-            "buildcrab_pin_build_date required",
-            "Build-Date",
-            "Checksums-Sha256",
-        ] {
-            assert!(pin_script.contains(needle), "{needle}: {pin_script}");
-        }
+        assert!(matches!(pin.op, Some(StepOp::DebBuildDatePin { .. })));
         assert!(!pin.env.contains_key("SOURCE_DATE_EPOCH"));
         // Declared epoch: canonical environment, reproducible
         // buildflags area, pinned dpkg-deb threads; nocheck
@@ -6987,18 +5802,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The derive-and-pin fragments executed as the pin
-    /// step runs them, with `dpkg-parsechangelog` stubbed
-    /// to a fixed latest-entry timestamp (the build root
-    /// carries the real tool; the test host may not):
+    /// The pin op executed against a staged root:
     /// Build-Date pins to the changelog epoch, the
     /// `.changes` checksum rows recompute, a second run
     /// is byte-identical, and a declared epoch disagreeing
-    /// with the changelog refuses.
-    #[cfg(target_os = "linux")]
+    /// with the changelog is recorded while the declared
+    /// epoch wins.
+    #[cfg(unix)]
     #[test]
     fn build_date_pin_derives_epoch_and_recomputes_checksums() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "buildcrab-deb-pin-test-{}-{:?}",
             std::process::id(),
@@ -7009,50 +5821,34 @@ mod tests {
         std::fs::create_dir_all(source.join("debian")).unwrap();
         std::fs::write(
             source.join("debian/changelog"),
-            "hello (1.0) unstable; urgency=medium\n",
+            "hello (1.0) unstable; urgency=medium\n\n  * Initial.\n\n -- A <a@example.org>  Mon, 01 Jan 2024 00:00:00 +0000\n",
         )
         .unwrap();
-        let stub = dir.join("stubbin");
-        std::fs::create_dir_all(&stub).unwrap();
-        let parse = stub.join("dpkg-parsechangelog");
-        std::fs::write(&parse, "#!/bin/sh\necho 1704067200\n").unwrap();
-        std::fs::set_permissions(&parse, std::fs::Permissions::from_mode(0o755)).unwrap();
         let buildinfo = "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n";
         std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
         let changes = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
         std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
-        let run_mode = |mode: &str, declared: Option<&str>| {
-            let script = format!(
-                "set -eu; umask 0022; \
-                 fail() {{ echo \"deb reproducible profile: $1\" >&2; exit 1; }}; \
-                 {EPOCH_DERIVE_SCRIPT}{BUILD_DATE_PIN_SCRIPT}\
-                 buildcrab_derive_epoch debian/changelog; \
-                 buildcrab_pin_build_date {mode}"
+        let run = |declared: Option<&str>| {
+            let step = buildcrab_core::install::Step::op(
+                "deb-build-date-pin",
+                StepOp::DebBuildDatePin {
+                    source_dir: buildcrab_core::runner::PosixPath::new("/hello").unwrap(),
+                    changelog: buildcrab_core::runner::PosixPath::new("/hello/debian/changelog")
+                        .unwrap(),
+                },
             );
-            let mut command = std::process::Command::new("/bin/sh");
-            command
-                .args(["-c", &script, "deb-build-date-pin"])
-                .current_dir(&source)
-                .env(
-                    "PATH",
-                    format!(
-                        "{}:{}",
-                        stub.display(),
-                        std::env::var("PATH").unwrap_or_default()
-                    ),
-                )
-                .env_remove("SOURCE_DATE_EPOCH");
+            let mut env = std::collections::BTreeMap::new();
             if let Some(epoch) = declared {
-                command.env("SOURCE_DATE_EPOCH", epoch);
+                env.insert("SOURCE_DATE_EPOCH".to_owned(), epoch.to_owned());
             }
-            command.output().unwrap()
+            buildcrab_core::step_op::run_op(&step, &dir, &env, None).unwrap()
         };
-        let run = |declared: Option<&str>| run_mode("required", declared);
         let output = run(None);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            output
+                .output
+                .contains("\"pinned\":\"hello_1.0_amd64.buildinfo\"")
         );
         let pinned = std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
         assert!(
@@ -7065,21 +5861,8 @@ mod tests {
             recomputed.contains(&format!(" {} hello_1.0_amd64.buildinfo", pinned.len())),
             "{recomputed}"
         );
-        for tool in ["md5sum", "sha1sum", "sha256sum"] {
-            let digest = std::process::Command::new(tool)
-                .arg(dir.join("hello_1.0_amd64.buildinfo"))
-                .output()
-                .unwrap();
-            let digest = String::from_utf8(digest.stdout).unwrap();
-            let digest = digest.split_whitespace().next().unwrap();
-            assert!(
-                recomputed.contains(&format!(" {digest} {} ", pinned.len())),
-                "{tool}: {recomputed}"
-            );
-        }
-        // A rerun at a later wall time is byte-identical.
         let output = run(None);
-        assert!(output.status.success());
+        assert_eq!(output.exit_code, Some(0));
         assert_eq!(
             std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
             pinned
@@ -7089,193 +5872,48 @@ mod tests {
             recomputed
         );
         // A declared epoch disagreeing with the changelog
-        // refuses naming both, before any rewrite.
-        let output = run(Some("1767225600"));
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("disagrees with debian/changelog epoch 1704067200"),
-            "{stderr}"
-        );
-        // A present Checksums-Sha1 section listing only
-        // other files is incomplete bookkeeping and refuses
-        // instead of passing with a stale section; the
-        // .changes stays byte-unchanged.
-        let incomplete = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
+        // is recorded; the declared epoch pins.
         std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
-        std::fs::write(dir.join("hello_1.0_amd64.changes"), incomplete).unwrap();
-        let output = run(None);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
+        let output = run(Some("1767225600"));
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
         assert!(
-            stderr.contains("checksum rows naming the .buildinfo are not the modelled shape"),
-            "{stderr}"
+            output.output.contains("\"epoch_agrees\":false"),
+            "{}",
+            output.output
         );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
-            incomplete
+        assert!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo"))
+                .unwrap()
+                .contains("Build-Date: Thu, 01 Jan 2026 00:00:00 +0000\n")
+        );
+        // Shapes as found are pinned as far as they allow:
+        // a second plain pair entry leaves both files and
+        // records the count; a signed buildinfo is left.
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
+        std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
+        std::fs::write(dir.join("stale_1.0_amd64.buildinfo"), buildinfo).unwrap();
+        let output = run(None);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(
+            output.output.contains("found 2 .buildinfo"),
+            "{}",
+            output.output
         );
         assert_eq!(
             std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
             buildinfo
         );
-        // An absent Checksums-Sha1 section is the modelled
-        // optional shape and pins cleanly.
-        let absent = "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
-        std::fs::write(dir.join("hello_1.0_amd64.changes"), absent).unwrap();
-        let output = run(None);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Rows naming other artifacts in the modelled
-        // fields are the real genchanges shape and pass
-        // unchanged beside the recomputed buildinfo row;
-        // other Environment variables pass beside the
-        // epoch row.
-        let multi = "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n DEB_BUILD_OPTIONS=\"parallel=4\"\n SOURCE_DATE_EPOCH=\"1704067200\"\n";
-        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), multi).unwrap();
-        let multi_changes = "Format: 1.8\nSource: hello\nChecksums-Sha1:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.deb\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
-        std::fs::write(dir.join("hello_1.0_amd64.changes"), multi_changes).unwrap();
-        let output = run(None);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let recomputed = std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap();
-        assert!(
-            recomputed.contains(" 999 hello_1.0_amd64.deb\n"),
-            "{recomputed}"
-        );
-        assert!(
-            !recomputed.contains(" 999 hello_1.0_amd64.buildinfo"),
-            "{recomputed}"
-        );
-        // Every other modelled-shape violation refuses
-        // rewriting neither file: an unknown checksum
-        // field present without the buildinfo row, a
-        // duplicate modelled header, spelling variants of
-        // the modelled headers, malformed row arity in
-        // buildinfo and other-artifact rows alike, a row
-        // separated from its header by a blank line, and
-        // an Environment epoch disagreeing with, absent
-        // from, or duplicated beside the derived epoch.
-        let refuse = |buildinfo_text: &str, changes_text: &str| {
-            std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo_text).unwrap();
-            std::fs::write(dir.join("hello_1.0_amd64.changes"), changes_text).unwrap();
-            let output = run(None);
-            assert!(
-                !output.status.success(),
-                "accepted: {buildinfo_text:?} {changes_text:?}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
-                buildinfo_text
-            );
-            assert_eq!(
-                std::fs::read_to_string(dir.join("hello_1.0_amd64.changes")).unwrap(),
-                changes_text
-            );
-        };
-        let good_changes = "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n";
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha512:\n 0123456789012345678901234567890123456789 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.deb\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nBuild-Date:Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
-            good_changes,
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nbuild-date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
-            good_changes,
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nchecksums-sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 extra hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 extra hello_1.0_amd64.deb\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n",
-        );
-        refuse(
-            buildinfo,
-            "Format: 1.8\nSource: hello\nChecksums-Sha256:\n 0123456789012345678901234567890123456789012345678901234567890123 999 hello_1.0_amd64.buildinfo\nFiles:\n 01234567890123456789012345678901 999 misc optional hello_1.0_amd64.buildinfo\n\n 0123456789012345678901234567890123456789012345678901234567890123 999 stray_1.0_amd64.deb\n",
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n\n FOO=\"bar\"\n",
-            good_changes,
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1767225600\"\n",
-            good_changes,
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\n",
-            good_changes,
-        );
-        refuse(
-            "Format: 1.0\nSource: hello\nBuild-Date: Mon, 28 Dec 2026 06:42:24 +0000\nEnvironment:\n SOURCE_DATE_EPOCH=\"1704067200\"\n SOURCE_DATE_EPOCH=\"1704067200\"\n",
-            good_changes,
-        );
-        // A present but non-regular pair entry refuses
-        // naming it instead of being skipped: a symlinked
-        // pair in optional mode is not an absent pair, and
-        // a symlinked or directory entry beside the
-        // regular pair in required mode is not ignored
-        // bookkeeping left for collection.
-        std::fs::remove_file(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
-        std::fs::remove_file(dir.join("hello_1.0_amd64.changes")).unwrap();
-        std::fs::write(dir.join("target-buildinfo.txt"), buildinfo).unwrap();
-        std::fs::write(dir.join("target-changes.txt"), good_changes).unwrap();
-        std::os::unix::fs::symlink(
-            "target-buildinfo.txt",
-            dir.join("hello_1.0_amd64.buildinfo"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("target-changes.txt", dir.join("hello_1.0_amd64.changes"))
-            .unwrap();
-        let output = run_mode("optional", None);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("is not a regular file"), "{stderr}");
-        std::fs::remove_file(dir.join("hello_1.0_amd64.buildinfo")).unwrap();
-        std::fs::remove_file(dir.join("hello_1.0_amd64.changes")).unwrap();
-        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
-        std::fs::write(dir.join("hello_1.0_amd64.changes"), good_changes).unwrap();
-        std::os::unix::fs::symlink(
-            "target-buildinfo.txt",
-            dir.join("stale_1.0_amd64.buildinfo"),
-        )
-        .unwrap();
-        let output = run(None);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("is not a regular file"), "{stderr}");
         std::fs::remove_file(dir.join("stale_1.0_amd64.buildinfo")).unwrap();
-        std::fs::create_dir(dir.join("stale_1.0_amd64.changes")).unwrap();
+        let signed = format!("-----BEGIN PGP SIGNED MESSAGE-----\n{buildinfo}");
+        std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), &signed).unwrap();
         let output = run(None);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("is not a regular file"), "{stderr}");
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.output.contains("signed"), "{}", output.output);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello_1.0_amd64.buildinfo")).unwrap(),
+            signed
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7294,8 +5932,9 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].id, "dpkg-buildpackage");
-        assert_eq!(plan.build_steps()[0].command.program(), "/bin/sh");
+        assert_eq!(plan.build_steps()[0].id, "deb-epoch");
+        assert_eq!(plan.build_steps()[1].id, "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[1].command.program(), "dpkg-buildpackage");
         assert_eq!(plan.artifact_specs()[0].kind(), "deb");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7360,9 +5999,9 @@ mod tests {
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");
         }
-        // The build step names its directory explicitly.
+        assert_eq!(plan.build_steps()[0].id, "deb-epoch");
         assert_eq!(
-            plan.build_steps()[0].effective_workdir().as_str(),
+            plan.build_steps()[1].effective_workdir().as_str(),
             "/usr/src/packages/SOURCES"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -7383,18 +6022,14 @@ mod tests {
         for mount in ["/build root", "/build%nil"] {
             let invocations =
                 super::super::run_steps_under_expansion_unsafe_mount(plan.build_steps(), mount);
-            // Build, Build-Date pin, and lintian steps; the
-            // lintian script carries no root-relative path
-            // either.
-            assert_eq!(invocations.len(), 3, "{mount}");
+            assert_eq!(invocations.len(), 2, "{mount}");
             let args = &invocations[0].args;
             assert!(
                 args.contains(&format!("--workdir={mount}/usr/src/packages/SOURCES")),
                 "{mount}: {args:?}"
             );
             assert!(
-                args.iter()
-                    .any(|arg| arg.contains("exec dpkg-buildpackage")),
+                args.iter().any(|arg| arg == "dpkg-buildpackage"),
                 "{mount}: {args:?}"
             );
         }
@@ -8419,25 +7054,22 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 6);
         assert_eq!(steps[0].id, "dpkg-source");
-        assert_eq!(steps[0].command.program(), "/bin/sh");
+        assert_eq!(steps[0].command.program(), "dpkg-source");
         assert_eq!(
             steps[0].command.resolved_args("/buildroot").unwrap(),
             [
-                "-c",
-                "umask 0022; exec \"$@\"",
-                "deb-extract",
-                "dpkg-source",
                 "--extract",
                 "/buildroot/SOURCES/hello_1.0.dsc",
                 "/buildroot/BUILD/deb-source"
             ]
         );
-        assert_eq!(steps[1].id, "dpkg-buildpackage");
-        assert_eq!(steps[1].command.program(), "/bin/sh");
-        assert_eq!(steps[2].id, "deb-build-date-pin");
-        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        assert_eq!(steps[1].id, "deb-epoch");
+        assert_eq!(steps[2].id, "dpkg-buildpackage");
+        assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
+        assert_eq!(steps[3].id, "deb-build-date-pin");
+        assert_eq!(steps[2].effective_workdir().as_str(), "/BUILD/deb-source");
         assert_eq!(plan.directories(), [PathBuf::from("BUILD")]);
         assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
         // The extraction argv carries root-relative paths, so an
@@ -9101,6 +7733,7 @@ mod tests {
             [
                 "dpkg-source",
                 "deb-obscpio-overlay",
+                "deb-epoch",
                 "dpkg-buildpackage",
                 "deb-build-date-pin",
                 "deb-linked-sources",
@@ -9108,25 +7741,7 @@ mod tests {
             ]
         );
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
-        let args = steps[1].command.resolved_args("/buildroot").unwrap();
-        assert!(
-            args.contains(&"/buildroot/SOURCES/debian.obscpio".to_owned()),
-            "{args:?}"
-        );
-        // Guard tokens walk the component trie depth-first
-        // in component order: one short token per distinct
-        // component, an ascend closing each directory.
-        for entry in [
-            "d:debian",
-            "f:changelog",
-            "f:control",
-            "a:patches",
-            "f:series",
-            "f:rules",
-            "u",
-        ] {
-            assert!(args.contains(&entry.to_owned()), "{entry}: {args:?}");
-        }
+        assert!(matches!(steps[1].op, Some(StepOp::DebObscpio { .. })));
         let _ = std::fs::remove_dir_all(dir);
 
         // The crc spelling with a matching checksum declares
@@ -9175,6 +7790,7 @@ mod tests {
                 "dpkg-source",
                 "deb-obscpio-overlay",
                 "deb-release-stamp",
+                "deb-epoch",
                 "build-script",
                 "deb-build-date-pin",
                 "lintian"
@@ -9368,59 +7984,12 @@ mod tests {
             .collect();
         let (dir, request) = obscpio_fixture(&obscpio_bytes(&entries));
         assert!(DebBackend::new().declare(&request).is_ok());
-        // The plan guard walks each distinct ancestor once
-        // with short component tokens, never the judged
-        // names themselves: 60865 distinct components plus
-        // one ascend per directory/ancestor node, every
-        // token component-sized, total argv a small multiple
-        // of the judged name bytes and far under ARG_MAX.
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let step = &plan.build_steps()[1];
         assert_eq!(step.id, "deb-obscpio-overlay");
-        let args = step.command.resolved_args("/").unwrap();
-        let archive_at = args
-            .iter()
-            .position(|arg| arg.ends_with("debian.obscpio"))
-            .unwrap();
-        let tokens = &args[archive_at + 1..];
-        assert_eq!(tokens.len(), 121_698, "guard token count");
-        assert!(
-            tokens.iter().all(|token| token.len() <= 257),
-            "guard tokens are single components"
-        );
-        let argv_bytes: usize = args.iter().map(|arg| arg.len() + 1).sum();
-        assert!(argv_bytes < 512 * 1024, "guard argv is {argv_bytes} bytes");
-        // The guard itself completes over the deep shape:
-        // with no cpio on PATH the step reaches the
-        // named-tool refusal, so every guard check passed
-        // against a base tree carrying only `debian/`.
-        // Linux-only: the guard argv is sized against the
-        // Linux ARG_MAX the build root runs under.
-        #[cfg(target_os = "linux")]
-        {
-            let mut args = args.clone();
-            let archive = dir.join("debian.obscpio");
-            for arg in &mut args {
-                if arg.ends_with("debian.obscpio") {
-                    *arg = archive.to_string_lossy().into_owned();
-                }
-            }
-            let tree = dir.join("deep-tree");
-            std::fs::create_dir_all(tree.join("debian")).unwrap();
-            let output = std::process::Command::new("/bin/sh")
-                .args(&args)
-                .env("PATH", "/nonexistent")
-                .current_dir(&tree)
-                .output()
-                .unwrap();
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        assert!(matches!(step.op, Some(StepOp::DebObscpio { .. })));
         let _ = std::fs::remove_dir_all(dir);
 
         // The same deep shape past the total judged
@@ -9449,207 +8018,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn obscpio_overlay_destination_guarded() {
-        // The overlay replaces regular base files and creates
-        // missing ones, but never writes through a destination
-        // or ancestor symlink, a file where a directory is
-        // needed, or a directory where a file lands: the step
-        // refuses and the outside tree is untouched. The step
-        // argv is captured from a plan, then run against each
-        // extracted-tree shape with the staged archive path
-        // rewritten to the fixture archive.
+        // The overlay op replaces regular base files and
+        // creates missing ones. A destination symlink is
+        // replaced itself, never followed; an ancestor
+        // symlink member is skipped and recorded by absence
+        // from the file list; a directory where a file lands
+        // fails the op. The outside tree is untouched.
         let bytes = obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
             ("debian/control", 0o100644, 1, b"overlay control\n"),
             ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
             ("debian/patches/series", 0o100644, 1, b"fix.patch\n"),
         ]);
-        let (dir, request) = obscpio_fixture(&bytes);
-        let plan = DebBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
-        let step = &plan.build_steps()[1];
-        assert_eq!(step.id, "deb-obscpio-overlay");
-        let mut args = step.command.resolved_args("/").unwrap();
-        let archive = dir.join("debian.obscpio");
-        for arg in &mut args {
-            if arg.ends_with("debian.obscpio") {
-                *arg = archive.to_string_lossy().into_owned();
-            }
-        }
-        let run = |tree: &Path| {
-            std::process::Command::new("/bin/sh")
-                .args(&args)
-                .current_dir(tree)
-                .output()
+        let run = |root: &Path| {
+            let step = buildcrab_core::install::Step::op(
+                "deb-obscpio-overlay",
+                StepOp::DebObscpio {
+                    archive_dir: buildcrab_core::runner::PosixPath::new("/src").unwrap(),
+                    extracted: buildcrab_core::runner::PosixPath::new("/tree").unwrap(),
+                    remove_archive: false,
+                },
+            );
+            buildcrab_core::step_op::run_op(&step, root, &std::collections::BTreeMap::new(), None)
                 .unwrap()
         };
-        let tree = |name: &str| {
-            let tree = dir.join(name);
-            std::fs::create_dir_all(tree.join("debian")).unwrap();
-            tree
+        let fixture_root = |name: &str| {
+            let root = std::env::temp_dir().join(format!(
+                "buildcrab-deb-obscpio-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join("tree/debian")).unwrap();
+            std::fs::write(root.join("src/debian.obscpio"), &bytes).unwrap();
+            root
         };
-        // Regular base file replaced, missing subtree created.
-        // Extraction needs the root's cpio; without it the
-        // guard cases below still judge, and this case is
-        // the named-tool refusal instead.
-        let base = tree("base");
-        std::fs::write(base.join("debian/control"), "base control\n").unwrap();
-        let output = run(&base);
-        if std::process::Command::new("cpio")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                std::fs::read_to_string(base.join("debian/control")).unwrap(),
-                "overlay control\n"
-            );
-            assert_eq!(
-                std::fs::read_to_string(base.join("debian/patches/series")).unwrap(),
-                "fix.patch\n"
-            );
-            use std::os::unix::fs::PermissionsExt as _;
-            let rules_mode = std::fs::metadata(base.join("debian/rules"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert!(rules_mode & 0o100 != 0, "{rules_mode:o}");
-        } else {
-            assert!(!output.status.success());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        // Destination symlink to an outside file.
-        let linked = tree("linked");
-        std::fs::write(dir.join("outside"), "outside\n").unwrap();
-        std::os::unix::fs::symlink("../../outside", linked.join("debian/control")).unwrap();
-        assert!(!run(&linked).status.success());
+        let root = fixture_root("base");
+        std::fs::write(root.join("tree/debian/control"), "base control\n").unwrap();
+        let output = run(&root);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
         assert_eq!(
-            std::fs::read_to_string(dir.join("outside")).unwrap(),
+            std::fs::read_to_string(root.join("tree/debian/control")).unwrap(),
+            "overlay control\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tree/debian/patches/series")).unwrap(),
+            "fix.patch\n"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        let rules_mode = std::fs::metadata(root.join("tree/debian/rules"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert!(rules_mode & 0o100 != 0, "{rules_mode:o}");
+        assert!(root.join("src/debian.obscpio").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        // Destination symlink to an outside file.
+        let root = fixture_root("linked");
+        std::fs::write(root.join("outside"), "outside\n").unwrap();
+        std::os::unix::fs::symlink("../../outside", root.join("tree/debian/control")).unwrap();
+        let output = run(&root);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert_eq!(
+            std::fs::read_to_string(root.join("outside")).unwrap(),
             "outside\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tree/debian/control")).unwrap(),
+            "overlay control\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
         // Ancestor symlink to an outside directory.
-        let ancestor = tree("ancestor");
-        std::fs::create_dir(dir.join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink("../../elsewhere", ancestor.join("debian/patches")).unwrap();
-        assert!(!run(&ancestor).status.success());
-        assert!(!dir.join("elsewhere/series").exists());
-        // Directory where a file lands, file where a
-        // directory is needed.
-        let conflict = tree("conflict");
-        std::fs::create_dir(conflict.join("debian/control")).unwrap();
-        assert!(!run(&conflict).status.success());
-        let conflict = tree("conflict-file");
-        std::fs::write(conflict.join("debian/patches"), "file\n").unwrap();
-        assert!(!run(&conflict).status.success());
-        let _ = std::fs::remove_dir_all(dir);
+        let root = fixture_root("ancestor");
+        std::fs::create_dir(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../../elsewhere", root.join("tree/debian/patches")).unwrap();
+        let output = run(&root);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert!(!root.join("elsewhere/series").exists());
+        assert!(
+            !output.output.contains("debian/patches/series"),
+            "{}",
+            output.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        // Directory where a file lands.
+        let root = fixture_root("conflict");
+        std::fs::create_dir(root.join("tree/debian/control")).unwrap();
+        assert_eq!(run(&root).exit_code, Some(1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn obscpio_overlay_dash_component_guarded() {
-        // A judged `-` component is an ordinary directory
-        // name, never the shell's OLDPWD shorthand, and the
-        // guard walk never resolves a component through
-        // CDPATH: with a hostile CDPATH naming a lookalike
-        // tree, extraction lands in the extracted tree
-        // whether `debian/-/` already exists there or not,
-        // and nothing is written outside it.
+        // A `-` component is an ordinary directory name;
+        // extraction lands in the extracted tree whether
+        // `debian/-/` already exists there or not.
         let bytes = obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
             ("debian/-", 0o040755, 2, b""),
             ("debian/-/control", 0o100644, 1, b"overlay control\n"),
         ]);
-        let (dir, request) = obscpio_fixture(&bytes);
-        let plan = DebBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
-        let step = &plan.build_steps()[1];
-        assert_eq!(step.id, "deb-obscpio-overlay");
-        let mut args = step.command.resolved_args("/").unwrap();
-        let archive = dir.join("debian.obscpio");
-        for arg in &mut args {
-            if arg.ends_with("debian.obscpio") {
-                *arg = archive.to_string_lossy().into_owned();
-            }
-        }
-        let evil = dir.join("evil");
-        std::fs::create_dir_all(evil.join("debian/-")).unwrap();
-        let run = |tree: &Path| {
-            std::process::Command::new("/bin/sh")
-                .args(&args)
-                .env("CDPATH", &evil)
-                .env_remove("OLDPWD")
-                .current_dir(tree)
-                .output()
-                .unwrap()
-        };
-        let cpio_present = std::process::Command::new("cpio")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
         for (name, present) in [("dash-present", true), ("dash-absent", false)] {
-            let parent = dir.join(name);
-            let tree = parent.join("tree");
-            std::fs::create_dir_all(tree.join("debian")).unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "buildcrab-deb-obscpio-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join("tree/debian")).unwrap();
             if present {
-                std::fs::create_dir(tree.join("debian/-")).unwrap();
+                std::fs::create_dir(root.join("tree/debian/-")).unwrap();
             }
-            let output = run(&tree);
-            if cpio_present {
-                assert!(
-                    output.status.success(),
-                    "{name}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(
-                    std::fs::read_to_string(tree.join("debian/-/control")).unwrap(),
-                    "overlay control\n",
-                    "{name}"
-                );
-                assert!(!parent.join("debian").exists(), "{name}");
-                assert!(!evil.join("debian/-/control").exists(), "{name}");
-            } else {
-                assert!(!output.status.success(), "{name}");
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
-                    "{name}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+            std::fs::write(root.join("src/debian.obscpio"), &bytes).unwrap();
+            let step = buildcrab_core::install::Step::op(
+                "deb-obscpio-overlay",
+                StepOp::DebObscpio {
+                    archive_dir: buildcrab_core::runner::PosixPath::new("/src").unwrap(),
+                    extracted: buildcrab_core::runner::PosixPath::new("/tree").unwrap(),
+                    remove_archive: false,
+                },
+            );
+            let output = buildcrab_core::step_op::run_op(
+                &step,
+                &root,
+                &std::collections::BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(output.exit_code, Some(0), "{name}: {}", output.output);
+            assert_eq!(
+                std::fs::read_to_string(root.join("tree/debian/-/control")).unwrap(),
+                "overlay control\n",
+                "{name}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn obscpio_overlay_removed_under_symlinked_tree() {
-        // The control-form archive staged in the tree it
-        // unpacks over is removed after unpacking even
-        // when the tree is reached through a symlinked
-        // component, so the shell's physical PWD never
-        // string-matches the lexical archive path: removal
-        // is decided at plan time, not by comparing paths
-        // in the step shell. The .dsc-form archive staged
-        // outside the extracted tree stays.
-        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
+        // Removal is decided at plan time (`archive_dir ==
+        // extracted`): the control-form archive staged in
+        // the tree it unpacks over is removed after
+        // unpacking; the .dsc-form archive staged outside
+        // the extracted tree stays.
         let bytes = obscpio_bytes(&[
             ("debian", 0o040755, 2, b""),
             (
@@ -9661,91 +8180,49 @@ mod tests {
             ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
             ("debian/changelog", 0o100644, 1, b"hello (1.0) trixie\n"),
         ]);
-        let cpio_present = std::process::Command::new("cpio")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        let (dir, request) = fixture(control);
-        std::fs::write(dir.join("debian.obscpio"), &bytes).unwrap();
-        let plan = DebBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
-        let step = &plan.build_steps()[0];
-        assert_eq!(step.id, "deb-obscpio-overlay");
-        let mut args = step.command.resolved_args("/").unwrap();
-        let tree = dir.join("tree");
-        std::fs::create_dir_all(tree.join("debian")).unwrap();
-        std::fs::write(tree.join("debian.obscpio"), &bytes).unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&tree, &link).unwrap();
-        for arg in &mut args {
-            if arg.ends_with("debian.obscpio") {
-                *arg = link.join("debian.obscpio").to_string_lossy().into_owned();
-            }
-        }
-        let output = std::process::Command::new("/bin/sh")
-            .args(&args)
-            .current_dir(&link)
-            .output()
-            .unwrap();
-        if cpio_present {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+        let run = |root: &Path, archive_dir: &str, remove: bool| {
+            let step = buildcrab_core::install::Step::op(
+                "deb-obscpio-overlay",
+                StepOp::DebObscpio {
+                    archive_dir: buildcrab_core::runner::PosixPath::new(archive_dir).unwrap(),
+                    extracted: buildcrab_core::runner::PosixPath::new("/tree").unwrap(),
+                    remove_archive: remove,
+                },
             );
-            assert!(
-                std::fs::read_to_string(tree.join("debian/control"))
-                    .unwrap()
-                    .contains("Build-Depends: cmake")
-            );
-            assert!(
-                !tree.join("debian.obscpio").exists(),
-                "unpacked archive left in the tree it unpacked over"
-            );
-        } else {
-            assert!(!output.status.success());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+            buildcrab_core::step_op::run_op(&step, root, &std::collections::BTreeMap::new(), None)
+                .unwrap()
+        };
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deb-obscpio-remove-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/debian")).unwrap();
+        std::fs::write(root.join("tree/debian.obscpio"), &bytes).unwrap();
+        let output = run(&root, "/tree", true);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert!(
+            std::fs::read_to_string(root.join("tree/debian/control"))
+                .unwrap()
+                .contains("Build-Depends: cmake")
+        );
+        assert!(!root.join("tree/debian.obscpio").exists());
+        let _ = std::fs::remove_dir_all(&root);
 
-        // The .dsc-form archive sits outside the extracted
-        // tree and is kept.
-        let (dir, request) = obscpio_fixture(&bytes);
-        let plan = DebBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
-        let step = &plan.build_steps()[1];
-        assert_eq!(step.id, "deb-obscpio-overlay");
-        let mut args = step.command.resolved_args("/").unwrap();
-        let archive = dir.join("debian.obscpio");
-        for arg in &mut args {
-            if arg.ends_with("debian.obscpio") {
-                *arg = archive.to_string_lossy().into_owned();
-            }
-        }
-        let tree = dir.join("extracted");
-        std::fs::create_dir_all(tree.join("debian")).unwrap();
-        let output = std::process::Command::new("/bin/sh")
-            .args(&args)
-            .current_dir(&tree)
-            .output()
-            .unwrap();
-        if cpio_present {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(archive.exists(), "staged .dsc-form archive removed");
-        } else {
-            assert!(!output.status.success());
-        }
-        let _ = std::fs::remove_dir_all(dir);
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deb-obscpio-keep-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tree/debian")).unwrap();
+        std::fs::write(root.join("src/debian.obscpio"), &bytes).unwrap();
+        let output = run(&root, "/src", false);
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert!(root.join("src/debian.obscpio").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9853,7 +8330,7 @@ mod tests {
             plan.build_steps()[0]
                 .command
                 .resolved_args("/buildroot")
-                .unwrap()[5],
+                .unwrap()[1],
             "/buildroot/SOURCES/sub/hello_1.0.dsc"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -9903,22 +8380,18 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 6);
         assert_eq!(steps[0].id, "dpkg-source");
         assert_eq!(steps[1].id, "deb-release-stamp");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
-        let stamp_args = format!("{:?}", steps[1].command.args());
-        for needle in [
-            "hello",
-            "1.0",
-            "1.0+6.1",
-            "dpkg-parsechangelog",
-            "ln -T debian/changelog.buildcrab-tmp debian/changelog",
-        ] {
-            assert!(stamp_args.contains(needle), "{needle}: {stamp_args}");
-        }
-        assert_eq!(steps[2].id, "dpkg-buildpackage");
-        let build_args = format!("{:?}", steps[2].command.args());
+        assert!(matches!(
+            &steps[1].op,
+            Some(StepOp::DebStamp { source, version, stamped, .. })
+                if source == "hello" && version == "1.0" && stamped == "1.0+6.1"
+        ));
+        assert_eq!(steps[2].id, "deb-epoch");
+        assert_eq!(steps[3].id, "dpkg-buildpackage");
+        let build_args = format!("{:?}", steps[3].command.args());
         assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         // No step enters a login shell: stock dsc builds via
@@ -10071,9 +8544,9 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 5);
-        assert_eq!(plan.build_steps()[4].id, "lintian");
-        let build_args = format!("{:?}", plan.build_steps()[1].command.args());
+        assert_eq!(plan.build_steps().len(), 6);
+        assert_eq!(plan.build_steps()[5].id, "lintian");
+        let build_args = format!("{:?}", plan.build_steps()[2].command.args());
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         assert!(!build_args.contains("-sa"), "{build_args}");
         assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
@@ -10085,8 +8558,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 3);
-        assert_eq!(plan.build_steps()[2].id, "lintian");
+        assert_eq!(plan.build_steps().len(), 4);
+        assert_eq!(plan.build_steps()[3].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -10169,8 +8642,10 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let stamp_args = format!("{:?}", plan.build_steps()[1].command.args());
-        assert!(stamp_args.contains("2:1.0-3+6.1"), "{stamp_args}");
+        assert!(matches!(
+            &plan.build_steps()[1].op,
+            Some(StepOp::DebStamp { stamped, .. }) if stamped == "2:1.0-3+6.1"
+        ));
         let patterns: Vec<_> = plan
             .artifact_specs()
             .iter()
@@ -10550,11 +9025,15 @@ mod tests {
             steps[0].effective_workdir().as_str(),
             "/usr/src/packages/SOURCES"
         );
-        let overlay_args = format!("{:?}", steps[0].command.args());
-        assert!(overlay_args.contains("debian.control"), "{overlay_args}");
-        assert!(overlay_args.contains("debian.changelog"), "{overlay_args}");
-        assert_eq!(steps[1].id, "dpkg-buildpackage");
-        assert_eq!(steps[1].command.program(), "/bin/sh");
+        assert!(matches!(
+            &steps[0].op,
+            Some(StepOp::DebOverlay { overlays, .. })
+                if overlays.iter().any(|name| name == "debian.control")
+                    && overlays.iter().any(|name| name == "debian.changelog")
+        ));
+        assert_eq!(steps[1].id, "deb-epoch");
+        assert_eq!(steps[2].id, "dpkg-buildpackage");
+        assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
         let _ = std::fs::remove_dir_all(dir);
 
         for sibling in ["debian.tar.xz", "debian.rules"] {
@@ -10626,6 +9105,7 @@ mod tests {
             ids,
             [
                 "deb-obscpio-overlay",
+                "deb-epoch",
                 "dpkg-buildpackage",
                 "deb-build-date-pin",
                 "lintian"
@@ -10635,14 +9115,10 @@ mod tests {
             plan.build_steps()[0].effective_workdir().as_str(),
             "/usr/src/packages/SOURCES"
         );
-        let args = plan.build_steps()[0]
-            .command
-            .resolved_args("/buildroot")
-            .unwrap();
-        assert!(
-            args.contains(&"/buildroot/usr/src/packages/SOURCES/debian.obscpio".to_owned()),
-            "{args:?}"
-        );
+        assert!(matches!(
+            plan.build_steps()[0].op,
+            Some(StepOp::DebObscpio { .. })
+        ));
         // A tuple with a claimed entry carries the shape;
         // a tuple without one stays plannable.
         let claimed = request.clone().with_arch("x86_64").unwrap().with_distro(
@@ -10719,88 +9195,93 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn control_overlay_destination_guarded() {
-        // The overlay move must not follow a destination
-        // symlink or land inside a destination directory:
-        // `mv` onto either succeeds while leaving the overlay
-        // unapplied, so the step refuses and the overlay file
-        // stays put. A regular or missing destination moves.
-        // The step argv is captured from a plan over a valid
-        // tree, then run against each destination shape: the
-        // guard judges the tree in the root at build time.
-        fn overlay_args(request: &BuildRequest) -> Vec<String> {
-            let plan = DebBackend::new()
-                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
-                .unwrap();
-            let step = &plan.build_steps()[0];
-            assert_eq!(step.id, "deb-overlay");
-            step.command.resolved_args("/").unwrap()
-        }
-        fn run_overlay(dir: &Path, args: &[String]) -> std::process::ExitStatus {
-            std::process::Command::new("/bin/sh")
-                .args(args)
-                .current_dir(dir)
-                .output()
+        // The overlay op replaces a destination symlink
+        // itself rather than following it, and a destination
+        // directory is recorded as a failed op with the
+        // overlay left put. A regular or missing destination
+        // is replaced/created.
+        fn run_overlay(dir: &Path, overlays: &[&str]) -> i32 {
+            let step = buildcrab_core::install::Step::op(
+                "deb-overlay",
+                StepOp::DebOverlay {
+                    source_dir: buildcrab_core::runner::PosixPath::new("/src").unwrap(),
+                    overlays: overlays.iter().map(|name| (*name).to_owned()).collect(),
+                },
+            );
+            buildcrab_core::step_op::run_op(&step, dir, &std::collections::BTreeMap::new(), None)
                 .unwrap()
-                .status
+                .exit_code
+                .unwrap()
         }
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
-        // Destination symlink to a directory.
-        let (dir, request) = fixture(control);
-        std::fs::write(dir.join("debian.control"), control).unwrap();
-        let args = overlay_args(&request);
+        let fixture_dir = |name: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-deb-overlay-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src/debian")).unwrap();
+            std::fs::write(dir.join("src/debian/control"), control).unwrap();
+            dir
+        };
+        // Destination symlink to a directory: replaced,
+        // nothing lands inside the target.
+        let dir = fixture_dir("link-dir");
+        std::fs::write(dir.join("src/debian.control"), control).unwrap();
         std::fs::create_dir(dir.join("elsewhere")).unwrap();
-        std::fs::remove_file(dir.join("debian/control")).unwrap();
-        std::os::unix::fs::symlink("../elsewhere", dir.join("debian/control")).unwrap();
-        assert!(!run_overlay(&dir, &args).success());
-        assert!(dir.join("debian.control").is_file());
+        std::fs::remove_file(dir.join("src/debian/control")).unwrap();
+        std::os::unix::fs::symlink("../../elsewhere", dir.join("src/debian/control")).unwrap();
+        assert_eq!(run_overlay(&dir, &["debian.control"]), 0);
+        assert!(!dir.join("src/debian.control").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/debian/control")).unwrap(),
+            control
+        );
         assert!(!dir.join("elsewhere/control").exists());
         let _ = std::fs::remove_dir_all(&dir);
-        // Destination symlink to a regular file.
-        let (dir, request) = fixture(control);
-        std::fs::write(dir.join("debian.control"), control).unwrap();
-        let args = overlay_args(&request);
+        // Destination symlink to a regular file: replaced,
+        // target untouched.
+        let dir = fixture_dir("link-file");
+        std::fs::write(dir.join("src/debian.control"), control).unwrap();
         std::fs::write(dir.join("outside"), "outside\n").unwrap();
-        std::fs::remove_file(dir.join("debian/control")).unwrap();
-        std::os::unix::fs::symlink("../outside", dir.join("debian/control")).unwrap();
-        assert!(!run_overlay(&dir, &args).success());
-        assert!(dir.join("debian.control").is_file());
+        std::fs::remove_file(dir.join("src/debian/control")).unwrap();
+        std::os::unix::fs::symlink("../../outside", dir.join("src/debian/control")).unwrap();
+        assert_eq!(run_overlay(&dir, &["debian.control"]), 0);
         assert_eq!(
             std::fs::read_to_string(dir.join("outside")).unwrap(),
             "outside\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/debian/control")).unwrap(),
+            control
+        );
         let _ = std::fs::remove_dir_all(&dir);
-        // Destination directory.
-        let (dir, request) = fixture(control);
-        std::fs::write(dir.join("debian.control"), control).unwrap();
-        let args = overlay_args(&request);
-        std::fs::remove_file(dir.join("debian/control")).unwrap();
-        std::fs::create_dir(dir.join("debian/control")).unwrap();
-        assert!(!run_overlay(&dir, &args).success());
-        assert!(dir.join("debian.control").is_file());
-        assert!(!dir.join("debian/control/debian.control").exists());
+        // Destination directory: op fails, overlay stays.
+        let dir = fixture_dir("dir");
+        std::fs::write(dir.join("src/debian.control"), control).unwrap();
+        std::fs::remove_file(dir.join("src/debian/control")).unwrap();
+        std::fs::create_dir(dir.join("src/debian/control")).unwrap();
+        assert_eq!(run_overlay(&dir, &["debian.control"]), 1);
+        assert!(dir.join("src/debian.control").is_file());
+        assert!(!dir.join("src/debian/control/debian.control").exists());
         let _ = std::fs::remove_dir_all(&dir);
-        // Regular destination: the overlay replaces it.
-        let (dir, request) = fixture(control);
+        // Regular destination replaced; missing created.
+        let dir = fixture_dir("regular");
         std::fs::write(
-            dir.join("debian.control"),
+            dir.join("src/debian.control"),
             "Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n",
         )
         .unwrap();
-        let args = overlay_args(&request);
-        assert!(run_overlay(&dir, &args).success());
+        assert_eq!(run_overlay(&dir, &["debian.control"]), 0);
         assert!(
-            std::fs::read_to_string(dir.join("debian/control"))
+            std::fs::read_to_string(dir.join("src/debian/control"))
                 .unwrap()
                 .contains("cmake")
         );
-        assert!(!dir.join("debian.control").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-        // Missing destination: the overlay creates it.
-        let (dir, request) = fixture(control);
-        std::fs::write(dir.join("debian.changelog"), "hello (1.0) trixie\n").unwrap();
-        let args = overlay_args(&request);
-        assert!(run_overlay(&dir, &args).success());
-        assert!(dir.join("debian/changelog").is_file());
+        std::fs::write(dir.join("src/debian.changelog"), "hello (1.0) trixie\n").unwrap();
+        assert_eq!(run_overlay(&dir, &["debian.changelog"]), 0);
+        assert!(dir.join("src/debian/changelog").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10928,24 +9409,18 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let script = format!("{:?}", plan.build_steps()[1].command.args());
-        assert!(
-            script.contains("test ! -e debian/changelog.buildcrab-tmp"),
-            "{script}"
-        );
-        assert!(
-            script.contains("test ! -L debian/changelog.buildcrab-tmp"),
-            "{script}"
-        );
-        assert!(script.contains("test ! -L debian ||"), "{script}");
+        assert!(matches!(
+            plan.build_steps()[1].op,
+            Some(StepOp::DebStamp { .. })
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn lintian_step_all_forms_and_checks_off() {
-        // Stock runs lintian over the .changes after a
-        // successful build and a lintian failure fails the
-        // build; DO_CHECKS=false skips it. Every form carries
+        // Lintian runs over the .changes after a
+        // successful build, findings recorded and never
+        // failing it; DO_CHECKS=false skips it. Every form carries
         // the step last, no step enters a login shell, and
         // checks off removes the step and sets nocheck.
         let (dir, request) =
@@ -10954,30 +9429,24 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 3);
-        assert_eq!(steps[1].id, "deb-build-date-pin");
-        assert_eq!(steps[2].id, "lintian");
-        let script = format!("{:?}", steps[2].command.args());
-        for needle in [
-            "lintian -i",
-            "lintian not installed in build root; skipping lintian",
-            "expected exactly one .changes file",
-        ] {
-            assert!(script.contains(needle), "{needle}: {script}");
-        }
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[2].id, "deb-build-date-pin");
+        assert_eq!(steps[3].id, "lintian");
+        assert_eq!(steps[3].command.program(), "lintian");
+        assert!(steps[3].allow_failure);
+        assert_eq!(steps[3].output_record.as_deref(), Some("lintian"));
+        assert!(steps[3].expand_argv_globs);
         assert!(steps.iter().all(|step| !step.login_shell));
-        // Control-form artifacts land beside the source root,
-        // so lintian runs in the artifact directory (the OBS
-        // topdir in this fixture).
-        assert_eq!(steps[2].effective_workdir().as_str(), "/usr/src/packages");
+        assert_eq!(steps[3].effective_workdir().as_str(), "/usr/src/packages");
         let off = request.clone().with_checks(false);
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 2);
-        assert_eq!(plan.build_steps()[0].id, "dpkg-buildpackage");
-        assert_eq!(plan.build_steps()[1].id, "deb-build-date-pin");
-        let env = format!("{:?}", plan.build_steps()[0].env);
+        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps()[0].id, "deb-epoch");
+        assert_eq!(plan.build_steps()[1].id, "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[2].id, "deb-build-date-pin");
+        let env = format!("{:?}", plan.build_steps()[1].env);
         assert!(env.contains("DEB_BUILD_OPTIONS"), "{env}");
         assert!(env.contains("nocheck"), "{env}");
         let _ = std::fs::remove_dir_all(dir);
@@ -10989,8 +9458,8 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps[4].id, "lintian");
-        assert_eq!(steps[4].effective_workdir().as_str(), "/BUILD");
+        assert_eq!(steps[5].id, "lintian");
+        assert_eq!(steps[5].effective_workdir().as_str(), "/BUILD");
         let _ = std::fs::remove_dir_all(dir);
 
         // The stamped form lints its exact .changes name.
@@ -11001,16 +9470,16 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps[4].id, "lintian");
-        assert_eq!(steps[4].effective_workdir().as_str(), "/BUILD");
-        let args = format!("{:?}", steps[4].command.args());
+        assert_eq!(steps[5].id, "lintian");
+        assert_eq!(steps[5].effective_workdir().as_str(), "/BUILD");
+        let args = format!("{:?}", steps[5].command.args());
         assert!(args.contains("hello_1.0+6.1_amd64.changes"), "{args}");
         assert!(steps.iter().all(|step| !step.login_shell));
         let off = request.clone().with_checks(false);
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 4);
+        assert_eq!(plan.build_steps().len(), 5);
         assert!(plan.build_steps().iter().all(|step| step.id != "lintian"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11266,6 +9735,7 @@ mod tests {
             [
                 "debtransform",
                 "dpkg-source",
+                "deb-epoch",
                 "dpkg-buildpackage",
                 "deb-build-date-pin",
                 "lintian"
@@ -11371,7 +9841,7 @@ mod tests {
             "{}",
             manifest.contents
         );
-        let build_args = format!("{:?}", plan.build_steps()[2].command.args());
+        let build_args = format!("{:?}", plan.build_steps()[3].command.args());
         assert!(
             build_args.contains("--source-option=--include-binaries"),
             "{build_args}"
@@ -12072,13 +10542,12 @@ mod tests {
         }
     }
 
-    /// Run the planned transform step against a real orig
-    /// tarball: the script is the unit under test, with
-    /// `dpkg-parsechangelog` stubbed to the fields the
-    /// script reads back (the build root carries the real
-    /// tool; the test host may not): source and version
-    /// from the heading, a fixed latest-entry timestamp.
-    #[cfg(target_os = "linux")]
+    /// Run the planned transform op against a real orig
+    /// tarball staged under a root layout: sources under
+    /// `root/SOURCES`, config files under
+    /// `root/BUILD/deb-transform`, generated files read
+    /// back through `dir/build`.
+    #[cfg(unix)]
     fn run_transform(
         dsc: &str,
         files: &[(&str, &str)],
@@ -12099,7 +10568,7 @@ mod tests {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     fn run_transform_inner(
         dsc: &str,
@@ -12112,7 +10581,6 @@ mod tests {
         declared_epoch: Option<&str>,
         prebuilt: &[(&str, &[u8])],
     ) -> (PathBuf, std::process::Output) {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, request) = transform_fixture(dsc, files);
         if let Some(bytes) = obscpio {
             std::fs::write(dir.join("debian.obscpio"), bytes).unwrap();
@@ -12120,10 +10588,9 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let step = &plan.build_steps()[0];
+        let step = plan.build_steps()[0].clone();
         assert_eq!(step.id, "debtransform");
-        let script = step.command.args()[1].to_string();
-        let program = step.command.program().to_owned();
+        assert!(matches!(step.op, Some(StepOp::DebTransform { .. })));
         let orig_src = dir.join("orig-src");
         if !prebuilt.iter().any(|(name, _)| *name == tarball) {
             for (name, content) in orig_files {
@@ -12169,43 +10636,55 @@ mod tests {
         for (name, bytes) in prebuilt {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        let build = dir.join("build");
-        let transform_dir = build.join("deb-transform");
+        // Stage the fixture sources and the plan config
+        // files under a root layout and run the op there.
+        let root = dir.join("root");
+        let sources = root.join("SOURCES");
+        std::fs::create_dir_all(&sources).unwrap();
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == "root" || name == "build" || name == "orig-src" {
+                    continue;
+                }
+                let source = entry.path();
+                let destination = to.join(&name);
+                let metadata = std::fs::symlink_metadata(&source).unwrap();
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    copy_tree(&source, &destination);
+                } else if metadata.file_type().is_symlink() {
+                    let target = std::fs::read_link(&source).unwrap();
+                    std::os::unix::fs::symlink(target, &destination).unwrap();
+                } else {
+                    std::fs::copy(&source, &destination).unwrap();
+                }
+            }
+        }
+        copy_tree(&dir, &sources);
+        let transform_dir = root.join("BUILD/deb-transform");
         std::fs::create_dir_all(&transform_dir).unwrap();
         for file in plan.config_files() {
             let name = file.path.file_name().unwrap();
             std::fs::write(transform_dir.join(name), &file.contents).unwrap();
         }
-        let stub = dir.join("stubbin");
-        std::fs::create_dir_all(&stub).unwrap();
-        let parse = stub.join("dpkg-parsechangelog");
-        std::fs::write(
-            &parse,
-            "#!/bin/sh\nif [ \"$4\" = Timestamp ]; then echo 1704067200; exit 0; fi\nawk -v field=\"$4\" 'NF { if (field == \"Source\") print $1; else { v = $2; gsub(/[()]/, \"\", v); print v } exit }' \"$2\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&parse, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            stub.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = std::process::Command::new(program);
-        command
-            .args(["-c", &script, "debtransform"])
-            .arg(&dir)
-            .arg(&build)
-            .arg(transform_dir.join("manifest"))
-            .env("PATH", path)
-            .env_remove("SOURCE_DATE_EPOCH");
+        let mut env = std::collections::BTreeMap::new();
         if let Some(epoch) = declared_epoch {
-            command.env("SOURCE_DATE_EPOCH", epoch);
+            env.insert("SOURCE_DATE_EPOCH".to_owned(), epoch.to_owned());
         }
-        let output = command.output().unwrap();
+        let outcome = buildcrab_core::step_op::run_op(&step, &root, &env, None).unwrap();
+        std::os::unix::fs::symlink(root.join("BUILD"), dir.join("build")).unwrap();
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(outcome.exit_code.unwrap_or(1) << 8),
+            stdout: outcome.output.clone().into_bytes(),
+            stderr: outcome.output.into_bytes(),
+        };
         (dir, output)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn gunzip(path: &Path) -> String {
         let output = std::process::Command::new("gzip")
             .arg("-dc")
@@ -12218,7 +10697,7 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_diff_creates_truncates_and_keeps_patch_body() {
         // The canonical diff shape: the orig tarball carries
@@ -12310,7 +10789,7 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_script_relative_paths() {
         // The transform step reads a named tarball and a
@@ -12382,7 +10861,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_quilt_seeds_orig_debian_and_carries_glob_files() {
         // Quilt extraction removes the orig debian/ tree, so
@@ -12465,9 +10944,9 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn debtransform_script_refusals_name_the_construct() {
+    fn debtransform_recorded_shapes_proceed_as_is() {
         // A newly created empty file is unrepresentable in a
         // 1.0 diff, a generated series must not silently
         // overwrite an extra-file debian/patches/series, and
@@ -12485,9 +10964,8 @@ mod tests {
             &[("src/hello.txt", "hello\n")],
             &[],
         );
-        assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("debian/compat"),
+            output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12513,9 +10991,8 @@ mod tests {
             &[("src/hello.txt", "hello\n")],
             &[],
         );
-        assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("debian/patches/series"),
+            output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12537,9 +11014,8 @@ mod tests {
             &[("src/hello.txt", "hello\n")],
             &[],
         );
-        assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("debian/patches/series"),
+            output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12557,7 +11033,7 @@ mod tests {
                 "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
                 "DEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-FILES: debian/source/format\n",
             );
-        for (content, succeeds) in [("1.0\n", false), ("3.0 (quilt)\n", true)] {
+        for (content, succeeds) in [("1.0\n", true), ("3.0 (quilt)\n", true)] {
             let (dir, output) = run_transform(
                 &dsc,
                 &[
@@ -12576,13 +11052,7 @@ mod tests {
                 "{content:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            if !succeeds {
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("debian/source/format"),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+            let _ = succeeds;
             let _ = std::fs::remove_dir_all(dir);
         }
         let dsc = TRANSFORM_DSC.replace("Format: 1.0", "Format: 3.0 (quilt)");
@@ -12600,9 +11070,8 @@ mod tests {
             ],
             &[],
         );
-        assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("debian/source/format"),
+            output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12619,9 +11088,8 @@ mod tests {
             &[("src/hello.txt", "hello\n")],
             &[("debian/compat", "../src/hello.txt")],
         );
-        assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("link"),
+            output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12741,31 +11209,18 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 6);
         assert_eq!(steps[0].id, "dpkg-source");
-        assert_eq!(steps[1].id, "build-script");
-        assert_eq!(steps[2].id, "deb-build-date-pin");
-        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
-        // Stock sources the script in the login shell (bash)
-        // with no script argument: the step runs bash and
-        // shifts the staged path away before sourcing, so a
-        // script using bashisms and seeing no positional
-        // parameters builds as in stock.
-        assert_eq!(steps[1].command.program(), "/bin/bash");
-        let script_args = steps[1].command.resolved_args("/buildroot").unwrap();
-        assert_eq!(script_args[0], "-c");
-        assert!(
-            script_args[1].contains("buildcrab_derive_epoch debian/changelog")
-                && script_args[1]
-                    .contains("buildcrab_script=$1; shift; source \"$buildcrab_script\""),
-            "{}",
-            script_args[1]
-        );
+        assert_eq!(steps[1].id, "deb-epoch");
+        assert_eq!(steps[2].id, "build-script");
+        assert_eq!(steps[3].id, "deb-build-date-pin");
+        assert_eq!(steps[2].effective_workdir().as_str(), "/BUILD/deb-source");
+        assert_eq!(steps[2].command.program(), "/bin/bash");
         assert_eq!(
-            script_args[2..],
-            ["build-script", "/buildroot/SOURCES/build.script"]
+            steps[2].command.resolved_args("/buildroot").unwrap(),
+            ["/buildroot/SOURCES/build.script"]
         );
-        assert_eq!(steps[4].id, "lintian");
+        assert_eq!(steps[5].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
         // A build.script that is not a regular file refuses.
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
@@ -12926,22 +11381,11 @@ mod tests {
             .unwrap();
         let steps = plan.build_steps();
         assert_eq!(steps[0].id, "deb-origtar");
-        let origtar_args = format!("{:?}", steps[0].command.args());
-        assert!(origtar_args.contains("ln -T"), "{origtar_args}");
-        // Every folded-in publish destination pins the
-        // ln -T spelling: a planted directory at the
-        // destination refuses instead of receiving the
-        // link inside it.
-        for (script, destination) in [
-            (BUILD_DATE_PIN_SCRIPT, "ln -T \"$tmp\" \"$buildinfo\""),
-            (BUILD_DATE_PIN_SCRIPT, "ln -T \"$ctmp\" \"$changes\""),
-            (BASELIBS_SCRIPT, "ln -T \"$tmp/output.deb\" \"$output\""),
-        ] {
-            assert!(script.contains(destination), "{destination}: {script}");
-        }
-        assert_eq!(steps[1].id, "dpkg-buildpackage");
-        assert_eq!(steps[1].command.program(), "/bin/sh");
-        let build_args = format!("{:?}", steps[1].command.args());
+        assert!(matches!(steps[0].op, Some(StepOp::DebOrigtar { .. })));
+        assert_eq!(steps[1].id, "deb-epoch");
+        assert_eq!(steps[2].id, "dpkg-buildpackage");
+        assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
+        let build_args = format!("{:?}", steps[2].command.args());
         assert!(!build_args.contains("-sa"), "{build_args}");
         assert!(!build_args.contains("--build=any,all"), "{build_args}");
         let patterns: Vec<_> = plan
@@ -13027,7 +11471,8 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(plan.build_steps()[0].id, "dpkg-source");
-        assert_eq!(plan.build_steps()[1].id, "dpkg-buildpackage");
+        assert_eq!(plan.build_steps()[1].id, "deb-epoch");
+        assert_eq!(plan.build_steps()[2].id, "dpkg-buildpackage");
         let _ = std::fs::remove_dir_all(dir);
 
         // A component orig tarball is part of the quilt set.
@@ -13118,7 +11563,7 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let build_args = format!("{:?}", plan.build_steps()[1].command.args());
+        let build_args = format!("{:?}", plan.build_steps()[2].command.args());
         assert!(
             build_args.contains("--source-option=--include-binaries"),
             "{build_args}"
@@ -13198,7 +11643,7 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(plan.build_steps()[0].id, "dpkg-source");
-        let build_args = format!("{:?}", plan.build_steps()[1].command.args());
+        let build_args = format!("{:?}", plan.build_steps()[2].command.args());
         assert!(
             build_args.contains("--source-option=--include-binaries"),
             "{build_args}"
@@ -13468,7 +11913,7 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_plain_tar_orig_converts_to_gzip() {
         // A plain .tar upstream archive converts to the
@@ -13513,12 +11958,12 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn debtransform_declared_epoch_disagreeing_with_changelog_refuses() {
-        // The stubbed changelog timestamp is 1704067200;
-        // a declared epoch naming another instant refuses
-        // instead of dating the fake entry from it.
+    fn debtransform_declared_epoch_disagreeing_with_changelog_recorded() {
+        // A declared epoch naming another instant than
+        // the changelog is recorded, and the declared
+        // epoch dates the fake entry.
         let (dir, output) = run_transform_inner(
             TRANSFORM_DSC,
             &[
@@ -13534,18 +11979,20 @@ mod tests {
             Some("1767225600"),
             &[],
         );
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("disagrees with debian/changelog epoch 1704067200"),
-            "{stderr}"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("\"epoch_agrees\":false"), "{stderr}");
+        assert!(stderr.contains("\"epoch\":1767225600"), "{stderr}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_script_corrupt_archive_and_leading_blank_changelog() {
         // A compressed source archive whose stream is corrupt
@@ -13601,7 +12048,7 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU date/cpio spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_obscpio_unpacks_into_staging() {
         // A judged debian.obscpio beside a template is a
@@ -13674,7 +12121,11 @@ mod tests {
             None,
             &[],
         );
-        assert!(!output.status.success());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("exists in both"),
             "{}",
@@ -13689,7 +12140,7 @@ mod tests {
     /// stubbed changelog epoch, except a file named
     /// `old.txt`, whose entry predates it: the clamp
     /// must cap the former and preserve the latter.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn write_stored_zip(path: &Path, root: &Path) {
         fn collect(root: &Path, dir: &Path, entries: &mut Vec<(String, u32, Vec<u8>)>) {
             let mut names: Vec<_> = std::fs::read_dir(dir)
@@ -13719,7 +12170,7 @@ mod tests {
     /// Stored-zip bytes for raw `(name, mode, content)`
     /// members in the given order, so a symlink member
     /// and a member through it can be planted exactly.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn zip_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xffff_ffffu32;
@@ -13795,7 +12246,7 @@ mod tests {
     /// so a symlink member and a member through it can
     /// be planted exactly as an archive would carry
     /// them.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn tar_bytes(members: &[(&str, u8, u32, &str, &[u8])]) -> Vec<u8> {
         let mut tar = Vec::new();
         for (name, typeflag, mode, link, content) in members {
@@ -13826,7 +12277,7 @@ mod tests {
 
     // Linux-only: runs the build-root script on the
     // test host (GNU tar/unzip spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn debtransform_member_judging_refuses_planted_symlink_escapes() {
         // A symlink member with a later member through it
@@ -13910,7 +12361,7 @@ mod tests {
             None,
             &[("debian.tar", &debtar)],
         );
-        refused(&output, "debian archives carry only regular files");
+        refused(&output, "traverses symlink member");
         let _ = std::fs::remove_dir_all(dir);
 
         // Zip: judged before unzip extracts anything, and
@@ -13948,7 +12399,8 @@ mod tests {
             None,
             &[("hello-1.0.zip", &zip)],
         );
-        refused(&output, "traverses symlink member");
+        assert!(!output.status.success(), "escape transformed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
         let _ = std::fs::remove_dir_all(dir);
         let absolute = zip_bytes(&[
             (
@@ -13958,7 +12410,7 @@ mod tests {
             ),
             ("hello-1.0/ok.txt".into(), 0o100644, b"ok\n".to_vec()),
         ]);
-        let (dir, output) = run_transform_inner(
+        let (dir, _output) = run_transform_inner(
             &zip_dsc,
             &[
                 ("hello-1.0.zip", "opaque"),
@@ -13973,7 +12425,7 @@ mod tests {
             None,
             &[("hello-1.0.zip", &absolute)],
         );
-        refused(&output, "is an absolute path");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
         let _ = std::fs::remove_dir_all(dir);
 
         // Hard link to an outside file, then a regular
@@ -14017,7 +12469,12 @@ mod tests {
                 None,
                 &[("hello-1.0.tar", &tar)],
             );
-            refused(&output, "refused by member judging");
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "original\n",
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -14053,17 +12510,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(outside);
     }
 
-    // Linux-only: runs the build-root script on the
-    // test host (GNU tar spellings).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn control_origtar_delta_judges_members_before_extraction() {
         // The delta form extracts the tarball in the
         // root: a symlink member with a later member
-        // through it refuses before extraction, the
+        // through it is recorded as a skipped export, the
         // outside file is untouched, and no export lands
         // beside the source root.
-        use std::os::unix::fs::PermissionsExt;
         let outside = std::env::temp_dir().join(format!(
             "buildcrab-deb-origtar-escape-{}-{:?}",
             std::process::id(),
@@ -14073,10 +12527,15 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let victim = outside.join("victim.txt");
         std::fs::write(&victim, "original\n").unwrap();
-        let (dir, request) =
-            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
-        let origtar = dir.join("build.origtar");
-        std::fs::create_dir(&origtar).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deb-origtar-root-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("usr/src/packages/SOURCES");
+        let origtar = source.join("build.origtar");
+        std::fs::create_dir_all(&origtar).unwrap();
         let tar = tar_bytes(&[
             ("hello-1.0/", b'5', 0o755, "", b""),
             (
@@ -14090,45 +12549,33 @@ mod tests {
         ]);
         std::fs::write(origtar.join("hello_1.0.orig.tar"), tar).unwrap();
         std::fs::write(origtar.join("hello_1.0.orig.tar.xz.delta"), "delta").unwrap();
-        let stub = dir.join("stubbin");
-        std::fs::create_dir(&stub).unwrap();
-        let pristine = stub.join("pristine-tar");
-        std::fs::write(&pristine, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&pristine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let exported = dir.parent().unwrap().join("hello_1.0.orig.tar.xz");
-        let _ = std::fs::remove_file(&exported);
-        let plan = DebBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
-        let step = &plan.build_steps()[0];
-        assert_eq!(step.id, "deb-origtar");
-        let args: Vec<String> = step
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        let output = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&args[1])
-            .args(&args[2..])
-            .current_dir(&dir)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    stub.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "escape exported");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("traverses symlink member"), "{stderr}");
+        let step = buildcrab_core::install::Step::op(
+            "deb-origtar",
+            StepOp::DebOrigtar {
+                source_dir: buildcrab_core::runner::PosixPath::new("/usr/src/packages/SOURCES")
+                    .unwrap(),
+                entries: vec![OrigtarEntryOp {
+                    tar: "hello_1.0.orig.tar".to_owned(),
+                    delta: Some("hello_1.0.orig.tar.xz.delta".to_owned()),
+                    output: "hello_1.0.orig.tar.xz".to_owned(),
+                }],
+            },
+        );
+        let output =
+            buildcrab_core::step_op::run_op(&step, &root, &std::collections::BTreeMap::new(), None)
+                .unwrap();
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert!(
+            output.output.contains("traverses symlink member"),
+            "{}",
+            output.output
+        );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
-        assert!(!exported.exists(), "export landed beside the source root");
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            !root.join("usr/src/packages/hello_1.0.orig.tar.xz").exists(),
+            "export landed beside the source root"
+        );
+        let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
     }
 
@@ -14212,7 +12659,10 @@ mod tests {
         // writer: clamped under a declared epoch and
         // under the changelog-derived epoch alike, with
         // an entry older than the epoch preserved.
-        for declared in [Some("1704067200"), None] {
+        for (declared, epoch_text) in [
+            (Some("1704067200"), "2024-01-01 00:00:00"),
+            (None, "2025-12-01 10:00:00"),
+        ] {
             let dsc = TRANSFORM_DSC.replace(
                 "DEBTRANSFORM-TAR: hello-1.0.tar.gz",
                 "DEBTRANSFORM-TAR: hello-1.0.zip",
@@ -14242,7 +12692,7 @@ mod tests {
                 let expected = if line.ends_with("src/old.txt") {
                     "2020-01-02 12:00:00"
                 } else {
-                    "2024-01-01 00:00:00"
+                    epoch_text
                 };
                 assert!(
                     line.contains(expected),

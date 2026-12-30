@@ -18,6 +18,7 @@
 //! is writable, including registry construction failure and a
 //! caught panic at the dispatch boundary; it never exits 101.
 
+pub(crate) mod bwrap_shim;
 pub(crate) mod changes;
 pub(crate) mod executor;
 pub(crate) mod json;
@@ -192,7 +193,24 @@ fn dispatch(args: &[OsString]) -> Surface {
 /// Run the binary with argv tokens after the program name; returns
 /// the process exit code. Paths on the JSON surface may be
 /// non-UTF-8.
+/// Run the binary with the full argv including the
+/// program name. The flatpak bwrap shim is installed
+/// under its own name and dispatches on argv0.
+pub fn run_cli_program_os(argv: &[OsString]) -> i32 {
+    let (program, args) = match argv.split_first() {
+        Some((program, args)) => (program.as_os_str(), args),
+        None => (OsStr::new("buildcrab"), &[][..]),
+    };
+    if let Some(code) = bwrap_shim::run_if_shim(program, args) {
+        return code;
+    }
+    run_cli_os(args)
+}
+
 pub fn run_cli_os(args: &[OsString]) -> i32 {
+    if let Some(code) = bwrap_shim::run_if_shim(OsStr::new("buildcrab"), args) {
+        return code;
+    }
     // The identity-drop helper re-executes this binary; it is
     // not a caller surface and never reaches the registry.
     if let Some(code) = executor::run_exec_helper(args) {

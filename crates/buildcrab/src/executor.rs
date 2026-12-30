@@ -80,7 +80,7 @@ use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
-    ProgramState, Step, StepExecutor, StepOutcome, classify_program_path,
+    ProgramState, Step, StepExecutor, StepOutcome, classify_program_path, expand_step_argv_globs,
     normalize_step_tar_xattrs, prepare_output_capture,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
@@ -2120,12 +2120,18 @@ impl StepExecutor for RootExecutor {
                             signal: None,
                             output,
                             timed_out: false,
+                            stderr: String::new(),
+                            spool_error: None,
+                            exported_env: Default::default(),
                         },
                         Err(error) => StepOutcome {
                             exit_code: Some(1),
                             signal: None,
                             output: format!("{}: {error}\n", step.id),
                             timed_out: false,
+                            stderr: String::new(),
+                            spool_error: None,
+                            exported_env: Default::default(),
                         },
                     },
                 );
@@ -2187,6 +2193,25 @@ impl StepExecutor for RootExecutor {
         if step.phase.is_none() {
             self.perturb_payload_dir_order()?;
         }
+        // A typed op runs in Rust against the prepared
+        // root on the host side; no command spawns and no
+        // identity drop applies to the op itself.
+        if step.op.is_some() {
+            let root_prefix = self.root.to_string_lossy().into_owned();
+            let mut env = BTreeMap::new();
+            for (key, value) in &step.env {
+                env.insert(key.clone(), value.resolve(&root_prefix));
+            }
+            #[cfg(target_os = "linux")]
+            let helper = self.helper.as_deref();
+            #[cfg(not(target_os = "linux"))]
+            let helper = std::env::current_exe().ok();
+            #[cfg(not(target_os = "linux"))]
+            let helper = helper.as_deref();
+            return buildcrab_core::step_op::run_op(step, &self.root, &env, helper);
+        }
+        let expanded = expand_step_argv_globs(step, &self.root);
+        let step = &expanded;
         // `None` is the root itself, per the core definition
         // every executor shares. A host step never
         // chroots: it runs on the engine host with the
@@ -2525,6 +2550,7 @@ impl StepExecutor for RootExecutor {
                     stderr: String::new(),
                     spool_error,
                     timed_out: true,
+                    exported_env: BTreeMap::new(),
                 });
             }
             Err(error) => {
@@ -2702,6 +2728,7 @@ impl StepExecutor for RootExecutor {
             stderr: stderr_text,
             spool_error,
             timed_out,
+            exported_env: BTreeMap::new(),
         };
         // A declared output capture publishes the captured
         // output below the root before any tar ordering: a

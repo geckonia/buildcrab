@@ -283,6 +283,140 @@ impl OutputCapture {
     }
 }
 
+/// One baselibs generation a typed op runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselibsPairOp {
+    pub package: String,
+    pub arch: String,
+    pub targetarch: String,
+    pub targettype: String,
+}
+
+/// One `build.origtar` export a typed op runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrigtarEntryOp {
+    pub tar: String,
+    pub delta: Option<String>,
+    pub output: String,
+}
+
+/// A typed engine operation a step declares instead of
+/// embedded shell: the executor runs it in Rust against
+/// the prepared root on the host side of the root (the
+/// `normalize_tar_xattrs` precedent), calling root-format
+/// tools only as typed argv where a format needs one.
+/// Every op emits one machine JSON record line naming
+/// what it found and did; validation findings inside an
+/// op are recorded, never a refusal gate -- the build
+/// runs as-is and the record is the evidence. Paths are
+/// root-relative. An op step carries no login shell,
+/// host, nested-userns, sys-chroot, devtmpfs, or
+/// tar-xattr declaration (plan validation); an install
+/// phase is allowed (bootstrap tar extraction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOp {
+    /// Derive `SOURCE_DATE_EPOCH` from a debian changelog
+    /// latest entry and export it to later steps. A
+    /// declared epoch in the step environment wins; a
+    /// disagreement is recorded, not refused.
+    DebEpoch { changelog: PosixPath },
+    /// Pin `.buildinfo` `Build-Date` beside a source
+    /// directory to the changelog epoch and recompute the
+    /// `.changes` checksum rows naming it, as far as the
+    /// files as found allow; the rest is recorded.
+    DebBuildDatePin {
+        source_dir: PosixPath,
+        changelog: PosixPath,
+    },
+    /// Repackage built `.deb` files as baselibs variants.
+    DebBaselibs {
+        artifact_dir: PosixPath,
+        changelog: PosixPath,
+        pairs: Vec<BaselibsPairOp>,
+    },
+    /// Export `build.origtar` tarballs beside a source
+    /// directory, through pristine-tar deltas where the
+    /// host tool is present, gzipped otherwise.
+    DebOrigtar {
+        source_dir: PosixPath,
+        entries: Vec<OrigtarEntryOp>,
+    },
+    /// Generate the debtransform source package from the
+    /// staged sources and the manifest/config files under
+    /// the build directory.
+    DebTransform {
+        sources_dir: PosixPath,
+        build_dir: PosixPath,
+    },
+    /// Record the apk reproducible profile as found in
+    /// the root: abuild configuration assignments naming
+    /// profile keys, and the compressor lookup. Record
+    /// only; abuild then runs as-is.
+    ApkReproRecord { recipe_dir: PosixPath },
+    /// Move `debian.*` overlay files into `debian/`.
+    DebOverlay {
+        source_dir: PosixPath,
+        overlays: Vec<String>,
+    },
+    /// Copy named source files beside the built packages
+    /// where absent.
+    DebLinkedSources {
+        sources_dir: PosixPath,
+        artifact_dir: PosixPath,
+        files: Vec<String>,
+    },
+    /// Unpack a staged `debian.obscpio` over a tree.
+    DebObscpio {
+        archive_dir: PosixPath,
+        extracted: PosixPath,
+        remove_archive: bool,
+    },
+    /// Rewrite the changelog top entry version to the
+    /// stamped release version.
+    DebStamp {
+        extracted: PosixPath,
+        source: String,
+        version: String,
+        stamped: String,
+    },
+    /// Install the engine helper binary (this binary,
+    /// re-executed by name) at a root-relative destination,
+    /// mode 0755: the flatpak bwrap no-userns shim.
+    InstallHelper { destination: PosixPath },
+    /// Extract a staged tarball (bootstrap package or
+    /// flatpak runtime/SDK) below a root-relative
+    /// destination, recording the member shapes found.
+    /// Members extract as found; a member that would
+    /// write outside the destination, and device/fifo
+    /// members, are skipped and recorded, never a
+    /// whole-archive refusal.
+    TarExtract {
+        label: String,
+        archive: PosixPath,
+        dest: PosixPath,
+        excludes: Vec<String>,
+    },
+}
+
+impl StepOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            StepOp::DebEpoch { .. } => "deb-epoch",
+            StepOp::DebBuildDatePin { .. } => "deb-build-date-pin",
+            StepOp::DebBaselibs { .. } => "deb-baselibs",
+            StepOp::DebOrigtar { .. } => "deb-origtar",
+            StepOp::DebTransform { .. } => "debtransform",
+            StepOp::ApkReproRecord { .. } => "apk-repro-record",
+            StepOp::DebOverlay { .. } => "deb-overlay",
+            StepOp::DebLinkedSources { .. } => "deb-linked-sources",
+            StepOp::DebObscpio { .. } => "deb-obscpio-overlay",
+            StepOp::DebStamp { .. } => "deb-release-stamp",
+            StepOp::InstallHelper { .. } => "install-helper",
+            StepOp::TarExtract { .. } => "tar-extract",
+        }
+    }
+}
+
 /// One plan step: typed argv run inside the prepared root,
 /// or on the engine host when it declares `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +551,23 @@ pub struct Step {
     /// An executor that cannot reach the root directory
     /// refuses the step instead of substituting a script.
     pub image_operation: Option<ImageOperation>,
+    /// A typed engine operation instead of the command:
+    /// executors run it in Rust against the root and
+    /// never spawn `command`, which names the op for
+    /// plan readers. See [`StepOp`].
+    pub op: Option<StepOp>,
+    /// Wrap the step outcome in a machine JSON record
+    /// line of this kind before its captured output, so
+    /// a tool whose findings are evidence, not a gate
+    /// (lintian), leaves a parseable record in the log.
+    pub output_record: Option<String>,
+    /// Expand literal argv entries carrying `*`/`?` as
+    /// file-name globs in the step workdir below the
+    /// root, sorted, before spawning; an entry matching
+    /// nothing stays literal. Typed argv globbing
+    /// replaces shell expansion for the steps that
+    /// declare it; undeclared steps pass argv verbatim.
+    pub expand_argv_globs: bool,
 }
 
 impl Step {
@@ -440,6 +591,9 @@ impl Step {
             devtmpfs: false,
             output_capture: None,
             image_operation: None,
+            op: None,
+            output_record: None,
+            expand_argv_globs: false,
         }
     }
 
@@ -530,6 +684,36 @@ impl Step {
 
     pub fn with_image_operation(mut self, operation: ImageOperation) -> Self {
         self.image_operation = Some(operation);
+        self
+    }
+
+    /// A build step running a typed engine operation.
+    pub fn op(id: impl Into<String>, op: StepOp) -> Self {
+        let command = BuildCommand::new("buildcrab-op", vec![op.name().to_owned()])
+            .expect("op command is well-formed");
+        Self {
+            op: Some(op),
+            ..Self::build(id, command)
+        }
+    }
+
+    /// An install step running a typed engine operation.
+    pub fn install_op(id: impl Into<String>, phase: InstallPhase, op: StepOp) -> Self {
+        let command = BuildCommand::new("buildcrab-op", vec![op.name().to_owned()])
+            .expect("op command is well-formed");
+        Self {
+            op: Some(op),
+            ..Self::install(id, phase, command)
+        }
+    }
+
+    pub fn with_output_record(mut self, kind: impl Into<String>) -> Self {
+        self.output_record = Some(kind.into());
+        self
+    }
+
+    pub fn with_expand_argv_globs(mut self, expand: bool) -> Self {
+        self.expand_argv_globs = expand;
         self
     }
 
@@ -682,6 +866,19 @@ fn validate_image_operation_step(step: &Step) -> Result<(), PlanError> {
 /// combination refuses instead of one side being
 /// silently dropped.
 fn validate_host_step(step: &Step) -> Result<(), PlanError> {
+    if step.op.is_some()
+        && (step.host
+            || step.login_shell
+            || step.nested_userns
+            || step.sys_chroot
+            || step.devtmpfs
+            || step.normalize_tar_xattrs.is_some())
+    {
+        return Err(PlanError::InvalidHostStep {
+            step_id: step.id.clone(),
+            detail: "a typed op beside a root-bound declaration",
+        });
+    }
     if step.devtmpfs && step.phase.is_some() {
         return Err(PlanError::InvalidHostStep {
             step_id: step.id.clone(),
@@ -916,6 +1113,11 @@ pub struct StepOutcome {
     /// The timeout expired, killing the step or ending
     /// a busy-spawn retry before it started.
     pub timed_out: bool,
+    /// Environment a typed op exports to later steps
+    /// (the derived `SOURCE_DATE_EPOCH`); empty for
+    /// command steps. The plan executor inserts each
+    /// entry into later steps that do not declare it.
+    pub exported_env: BTreeMap<String, String>,
 }
 
 /// Retained-output bound for one captured step stream,
@@ -2482,6 +2684,76 @@ impl std::fmt::Display for StepsError {
 
 impl std::error::Error for StepsError {}
 
+/// Expand a step's declared argv globs against its
+/// workdir below `root` (the prepared root as the
+/// executor sees it on the host). Literal entries
+/// carrying `*` or `?` match file names in that
+/// directory, sorted bytewise; an entry matching
+/// nothing, a non-literal entry, and an undeclared step
+/// pass through verbatim.
+pub fn expand_step_argv_globs(step: &Step, root: &std::path::Path) -> Step {
+    if !step.expand_argv_globs {
+        return step.clone();
+    }
+    let dir = root.join(step.effective_workdir().relative());
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    let mut args = Vec::new();
+    for arg in step.command.args() {
+        let matched: Vec<&String> = match arg.as_literal() {
+            Some(pattern) if pattern.contains(['*', '?']) => names
+                .iter()
+                .filter(|name| glob_match(pattern, name))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if matched.is_empty() {
+            args.push(arg.clone());
+        } else {
+            args.extend(
+                matched
+                    .into_iter()
+                    .map(|name| StepText::literal(name.clone())),
+            );
+        }
+    }
+    let mut expanded = step.clone();
+    if let Ok(command) = BuildCommand::new_typed(step.command.program(), args) {
+        expanded.command = command;
+    }
+    expanded
+}
+
+/// File-name glob match: `*` any run, `?` one char,
+/// everything else literal. A leading dot matches only
+/// a pattern starting with a dot, as shell expansion.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    fn inner(pattern: &[char], name: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some('*') => {
+                inner(&pattern[1..], name) || (!name.is_empty() && inner(pattern, &name[1..]))
+            }
+            Some('?') => !name.is_empty() && inner(&pattern[1..], &name[1..]),
+            Some(c) => name.first() == Some(c) && inner(&pattern[1..], &name[1..]),
+        }
+    }
+    inner(&pattern, &name)
+}
+
 /// Execute steps in order, failing on the first step that
 /// fails without `allow_failure`; later steps are skipped
 /// except `always_run` steps, which still execute (wrapup),
@@ -2503,6 +2775,8 @@ pub fn execute_steps(
     // still execute; constructed into StepsError at the end so
     // `completed` carries every step that ran.
     let mut first_failure: Option<StepsError> = None;
+    // Environment typed ops export to later steps.
+    let mut exported_env: BTreeMap<String, String> = BTreeMap::new();
 
     for (index, step) in steps.iter().enumerate() {
         if first_failure.is_some() && !step.always_run {
@@ -2560,6 +2834,23 @@ pub fn execute_steps(
             break;
         }
         let step_started = Instant::now();
+        // Later steps inherit op-exported environment
+        // entries they do not declare themselves.
+        let owned_step;
+        let step = if exported_env.is_empty() {
+            step
+        } else {
+            owned_step = {
+                let mut step = step.clone();
+                for (key, value) in &exported_env {
+                    step.env
+                        .entry(key.clone())
+                        .or_insert_with(|| StepText::literal(value.clone()));
+                }
+                step
+            };
+            &owned_step
+        };
         let outcome = match executor.run_step(step, timeout) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -2593,6 +2884,23 @@ pub fn execute_steps(
             }
         };
         let duration = step_started.elapsed();
+        let mut outcome = outcome;
+        exported_env.extend(
+            outcome
+                .exported_env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        if let Some(kind) = &step.output_record {
+            let record = serde_json::json!({
+                "record": kind,
+                "step": step.id,
+                "exit_code": outcome.exit_code,
+                "signal": outcome.signal,
+                "timed_out": outcome.timed_out,
+            });
+            outcome.output = format!("{record}\n{}", outcome.output);
+        }
         if outcome.success() {
             metrics.increment(&format!("step.{}.ok", step.stage.name()));
             completed.push(StepReport {

@@ -208,21 +208,39 @@ PYEOF
         # pipeline would read as "no escaping entry" and let
         # the extraction below run on the escaping set.
         cpio -it --quiet < "$work/src.cpio" > "$work/src.listing"
-        if grep -Eq '(^/|(^|/)\.\.(/|$))' "$work/src.listing"; then
+        # A grep error (exit 2) is not a no-match (exit 1):
+        # an unjudgeable listing refuses instead of letting
+        # extraction run on an unjudged set.
+        grep_status=0
+        grep -Eq '(^/|(^|/)\.\.(/|$))' "$work/src.listing" \
+            || grep_status=$?
+        if [ "$grep_status" -eq 0 ]; then
             echo "fetch-real-corpus: $srpm carries an absolute or escaping path; refusing" >&2
+            exit 1
+        elif [ "$grep_status" -ne 1 ]; then
+            echo "fetch-real-corpus: cannot judge the $srpm cpio listing; refusing" >&2
             exit 1
         fi
         # A symlink or hardlink entry can point extraction
-        # outside the work tree even with a relative name:
-        # refuse both entry kinds. The verbose listing
-        # carries the mode string; a leading l is a symlink
-        # and a link count above 1 on a regular file is a
-        # hardlink.
+        # outside the work tree even with a relative name,
+        # and a device, fifo, or socket entry has no place
+        # in a source package: refuse every entry kind but
+        # regular files and directories. The verbose
+        # listing carries the mode string; a link count
+        # above 1 on a regular file is a hardlink. An awk
+        # error refuses like the grep error above; exit 3
+        # is the refused-entry verdict.
         cpio -itv --quiet < "$work/src.cpio" > "$work/src.verbose"
-        if grep -Eq '^l' "$work/src.verbose" \
-            || awk '$1 ~ /^-/ && $2 > 1 { found = 1 } END { exit !found }' \
-                "$work/src.verbose"; then
-            echo "fetch-real-corpus: $srpm carries a symlink or hardlink entry; refusing" >&2
+        awk_status=0
+        awk '$1 !~ /^[-d]/ { found = 1 }
+             $1 ~ /^-/ && $2 > 1 { found = 1 }
+             END { if (found) exit 3 }' "$work/src.verbose" \
+            || awk_status=$?
+        if [ "$awk_status" -eq 3 ]; then
+            echo "fetch-real-corpus: $srpm carries a symlink, device, fifo, socket, or hardlink entry; refusing" >&2
+            exit 1
+        elif [ "$awk_status" -ne 0 ]; then
+            echo "fetch-real-corpus: cannot judge the $srpm cpio listing; refusing" >&2
             exit 1
         fi
         (cd "$work/src" && cpio -idm --quiet < "$work/src.cpio")

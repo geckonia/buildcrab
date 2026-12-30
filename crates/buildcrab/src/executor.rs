@@ -2170,13 +2170,17 @@ impl StepExecutor for RootExecutor {
             // The report is one short line the helper writes;
             // read it capped so a step that found the path
             // cannot materialise an unbounded file here.
+            // Lossy, so invalid UTF-8 or a multi-byte
+            // character split at the cap cannot discard the
+            // whole refusal kind/message prefix.
             let report = std::fs::File::open(denial.path())
                 .and_then(|file| {
                     use std::io::Read;
-                    let mut text = String::new();
-                    file.take(64 * 1024).read_to_string(&mut text)?;
-                    Ok(text)
+                    let mut bytes = Vec::new();
+                    file.take(64 * 1024).read_to_end(&mut bytes)?;
+                    Ok(bytes)
                 })
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             if let Some((kind, message)) = report.split_once('\t') {
                 let message = message.trim_end().to_owned();
@@ -3858,7 +3862,9 @@ mod tests {
         // identity runs through the helper with step env as
         // argv data (never live in the helper process), and a
         // helper refusal report maps to Unsupported naming the
-        // construct. tests/executor_helper.rs covers the
+        // construct, even with an invalid UTF-8 byte in the
+        // report (read lossily, never discarded whole).
+        // tests/executor_helper.rs covers the
         // real binary's drop, where Cargo builds the
         // matching binary for the test.
         use std::os::unix::fs::PermissionsExt;
@@ -3870,7 +3876,7 @@ mod tests {
             "#!/bin/sh\n\
              printf '%s\\n' \"$@\" > helper-argv.txt\n\
              env > helper-env.txt\n\
-             printf 'unsupported\\tunsupported: setgroups([]) denied probe\\n' > \"$4\"\n\
+             printf 'unsupported\\tunsupported: setgroups([]) denied probe \\377\\n' > \"$4\"\n\
              exit 125\n",
         )
         .unwrap();

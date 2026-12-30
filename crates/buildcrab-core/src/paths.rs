@@ -1010,6 +1010,92 @@ pub fn copy_file_masked(source: &Path, target: &Path, mode: u32) -> io::Result<u
     publish_masked(target, mode, |output| io::copy(&mut input, output))
 }
 
+/// Open `source` and verify the opened file itself is a
+/// regular file resolving inside `root_physical`: the
+/// descriptor is taken first, containment resolves after,
+/// and the resolved path must name the opened inode. A
+/// link swapped to an escaping target before the open
+/// resolves outside and refuses; a swap after the open
+/// leaves the descriptor naming the verified inside file,
+/// and a swap between the open and the resolution makes
+/// the resolved identity differ from the opened one and
+/// refuses. The copy therefore never stages bytes from
+/// outside the tree, however the caller tree mutates
+/// concurrently. On non-Unix targets no inode identity is
+/// available, so the bound is the post-open containment
+/// resolution alone.
+pub(crate) fn open_contained_file(source: &Path, root_physical: &Path) -> io::Result<fs::File> {
+    // A non-blocking open keeps a FIFO swapped in for the
+    // checked file from waiting on a writer; the opened
+    // descriptor is then judged regular before any read.
+    #[cfg(unix)]
+    let input = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(source)?
+    };
+    #[cfg(not(unix))]
+    let input = fs::File::open(source)?;
+    if !input.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", source.display()),
+        ));
+    }
+    let resolved = physical_path(source)?;
+    if !is_within(&resolved, root_physical) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} resolves outside the source tree; refusing to stage it",
+                source.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = input.metadata()?;
+        let named = fs::metadata(&resolved)?;
+        if opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} changed while it was being staged; refusing to stage it",
+                    source.display()
+                ),
+            ));
+        }
+    }
+    Ok(input)
+}
+
+/// Copy a source-tree entry to `target` like
+/// [`copy_file_masked`], with the source verified through
+/// [`open_contained_file`] against `root_physical` and
+/// the published mode derived by `mode_of` from the
+/// opened file's mode, never from a path stat a swap
+/// could redirect.
+pub fn copy_contained_file_masked(
+    source: &Path,
+    root_physical: &Path,
+    target: &Path,
+    mode_of: impl FnOnce(u32) -> u32,
+) -> io::Result<u64> {
+    remove_special_bit_file(target)?;
+    let mut input = open_contained_file(source, root_physical)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        mode_of(input.metadata()?.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = mode_of(0o644);
+    publish_masked(target, mode, |output| io::copy(&mut input, output))
+}
+
 /// Write `contents` to `target` publishing only a file
 /// already carrying `mode` (special bits masked out), via
 /// the same private-temp rename as [`copy_file_masked`].
@@ -2012,6 +2098,47 @@ mod tests {
         let fresh = dir.path().join("fresh/nested");
         ensure_staged_dir(&fresh).unwrap();
         assert_eq!(mode_of(&fresh), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_copy_verifies_the_opened_file_against_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        let tree_physical = physical_path(&tree).unwrap();
+        fs::write(tree.join("real.txt"), "real\n").unwrap();
+        let inside = tree.join("inside.txt");
+        std::os::unix::fs::symlink("real.txt", &inside).unwrap();
+        let target = dir.path().join("staged.txt");
+        copy_contained_file_masked(&inside, &tree_physical, &target, |mode| mode & 0o777).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "real\n");
+        // A plain inside file copies the same way.
+        copy_contained_file_masked(&tree.join("real.txt"), &tree_physical, &target, |mode| {
+            mode & 0o777
+        })
+        .unwrap();
+        // An escaping link refuses at copy time and
+        // publishes nothing: the containment judgement
+        // rests on the opened file, not an earlier check.
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "outside\n").unwrap();
+        let escaping = tree.join("escaping.txt");
+        std::os::unix::fs::symlink(&outside, &escaping).unwrap();
+        let refused = dir.path().join("refused.txt");
+        let error =
+            copy_contained_file_masked(&escaping, &tree_physical, &refused, |mode| mode & 0o777)
+                .unwrap_err();
+        assert!(error.to_string().contains("outside"), "{error}");
+        assert!(!refused.exists());
+        // A link to a directory is not a regular file.
+        let dir_link = tree.join("dir-link");
+        std::os::unix::fs::symlink(&tree, &dir_link).unwrap();
+        assert!(
+            copy_contained_file_masked(&dir_link, &tree_physical, &refused, |mode| mode & 0o777)
+                .is_err()
+        );
+        assert!(!refused.exists());
     }
 
     #[cfg(unix)]

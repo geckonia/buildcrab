@@ -1452,8 +1452,9 @@ fn recipe_from_file(path: &Path) -> Result<Recipe, String> {
 /// top-level names, materialised only when such entries exist.
 /// Files are copied, never hard-linked, so a backend editing its
 /// staging cannot mutate the caller's sources through the view.
-/// Symlinks anywhere in the source tree refuse, naming the path:
-/// staging one would follow it out of the tree.
+/// A symlink resolving inside the tree materialises as the
+/// regular file it names; an escaping, dangling, or
+/// non-regular target refuses, naming the path.
 struct SourceView {
     path: PathBuf,
     _temp: Option<tempfile::TempDir>,
@@ -1466,7 +1467,9 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
     // the entries and creates its own destination
     // directories), so a private 0o700 root with normalized
     // entries needs no temporary copy.
-    let needs_normalize = scan_source_tree(sources)?;
+    let sources_physical = buildcrab_core::physical_path(sources)
+        .map_err(|error| format!("cannot resolve source tree {}: {error}", sources.display()))?;
+    let needs_normalize = scan_source_tree(sources, &sources_physical)?;
     let entries: Vec<_> = fs::read_dir(sources)
         .map_err(|error| format!("cannot read source tree {}: {error}", sources.display()))?
         .collect::<Result<_, _>>()
@@ -1486,18 +1489,45 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
         .map_err(|error| format!("cannot create source view: {error}"))?;
     buildcrab_core::make_dir_private(temp.path())
         .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
-    copy_tree_stripped(sources, temp.path(), true)?;
+    copy_tree_stripped(sources, temp.path(), true, &sources_physical)?;
     Ok(SourceView {
         path: temp.path().to_owned(),
         _temp: Some(temp),
     })
 }
 
-/// Refuse symlinks and non-regular entries anywhere in the
-/// tree. Reports whether any mode differs from the normalized
-/// source mode, so the view copies instead of exposing the
-/// caller's modes.
-fn scan_source_tree(dir: &Path) -> Result<bool, String> {
+/// Whether the symlink at `path` names a regular file
+/// resolving inside the source tree at `root_physical`.
+/// Escaping, dangling, looping, and non-regular targets
+/// refuse fail-closed, naming the path.
+fn internal_source_link(path: &Path, root_physical: &Path) -> Result<(), String> {
+    let resolved = buildcrab_core::physical_path(path).map_err(|_| {
+        format!(
+            "source tree entry {} is a symlink that does not resolve inside the source tree; refusing to stage it",
+            path.display()
+        )
+    })?;
+    if resolved == root_physical || !resolved.starts_with(root_physical) {
+        return Err(format!(
+            "source tree entry {} is a symlink resolving outside the source tree; refusing to stage it",
+            path.display()
+        ));
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        _ => Err(format!(
+            "source tree entry {} is a symlink to a non-regular or missing file; refusing to stage it",
+            path.display()
+        )),
+    }
+}
+
+/// Refuse escaping symlinks and non-regular entries anywhere
+/// in the tree. Reports whether any mode differs from the
+/// normalized source mode, so the view copies instead of
+/// exposing the caller's modes; an internal symlink always
+/// copies, materialising as a plain file.
+fn scan_source_tree(dir: &Path, root_physical: &Path) -> Result<bool, String> {
     let mut needs_normalize = false;
     for entry in
         fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?
@@ -1507,13 +1537,11 @@ fn scan_source_tree(dir: &Path) -> Result<bool, String> {
             .file_type()
             .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
         if file_type.is_symlink() {
-            return Err(format!(
-                "source tree entry {} is a symlink; refusing to stage it",
-                entry.path().display()
-            ));
+            internal_source_link(&entry.path(), root_physical)?;
+            needs_normalize = true;
         } else if file_type.is_dir() {
             needs_normalize |= mode_needs_normalize(&entry.path(), true)?;
-            needs_normalize |= scan_source_tree(&entry.path())?;
+            needs_normalize |= scan_source_tree(&entry.path(), root_physical)?;
         } else if file_type.is_file() {
             needs_normalize |= mode_needs_normalize(&entry.path(), false)?;
         } else {
@@ -1548,7 +1576,6 @@ fn mode_needs_normalize(path: &Path, is_dir: bool) -> Result<bool, String> {
 /// the scan fast path and the copy path so they cannot
 /// disagree: directories and executable files 0o755,
 /// other files 0o644. Special bits never survive.
-#[cfg(unix)]
 fn normalized_source_mode(mode: u32, is_dir: bool) -> u32 {
     if is_dir || mode & 0o111 != 0 {
         0o755
@@ -1557,27 +1584,14 @@ fn normalized_source_mode(mode: u32, is_dir: bool) -> u32 {
     }
 }
 
-/// Normalized mode for one staged source file.
-fn normalized_source_file_mode(source: &Path) -> Result<u32, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let source_mode = fs::metadata(source)
-            .map_err(|error| format!("cannot stat {}: {error}", source.display()))?
-            .permissions()
-            .mode();
-        Ok(normalized_source_mode(source_mode, false))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = source;
-        Ok(0o644)
-    }
-}
-
 /// Copy the tree, stripping `_service:` prefixes at the top level
 /// only; nested names are copied verbatim.
-fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), String> {
+fn copy_tree_stripped(
+    from: &Path,
+    to: &Path,
+    top_level: bool,
+    root_physical: &Path,
+) -> Result<(), String> {
     for entry in
         fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
     {
@@ -1600,18 +1614,14 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
             .file_type()
             .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
         if file_type.is_symlink() {
-            return Err(format!(
-                "source tree entry {} is a symlink; refusing to stage it",
-                entry.path().display()
-            ));
+            internal_source_link(&entry.path(), root_physical)?;
+            copy_contained_source(&entry.path(), root_physical, &target)?;
         } else if file_type.is_dir() {
             buildcrab_core::ensure_staged_dir(&target)
                 .map_err(|error| format!("cannot ensure {}: {error}", target.display()))?;
-            copy_tree_stripped(&entry.path(), &target, false)?;
+            copy_tree_stripped(&entry.path(), &target, false, root_physical)?;
         } else if file_type.is_file() {
-            let mode = normalized_source_file_mode(&entry.path())?;
-            buildcrab_core::copy_file_masked(&entry.path(), &target, mode)
-                .map_err(|error| format!("cannot stage {}: {error}", entry.path().display()))?;
+            copy_contained_source(&entry.path(), root_physical, &target)?;
         } else {
             return Err(format!(
                 "source tree entry {} is not a regular file or directory",
@@ -1619,6 +1629,20 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
             ));
         }
     }
+    Ok(())
+}
+
+/// Stage one source-tree entry through its verified
+/// opened descriptor: containment resolves after the open
+/// and must name the opened inode, so an entry swapped
+/// after the scan cannot stage an outside file. The
+/// published mode is the normalized mode of the opened
+/// file.
+fn copy_contained_source(source: &Path, root_physical: &Path, target: &Path) -> Result<(), String> {
+    buildcrab_core::copy_contained_file_masked(source, root_physical, target, |mode| {
+        normalized_source_mode(mode, false)
+    })
+    .map_err(|error| format!("cannot stage {}: {error}", source.display()))?;
     Ok(())
 }
 
@@ -12447,6 +12471,19 @@ mod tests {
                 Err(error) => error,
             };
             assert!(error.contains("symlink"), "{error}");
+            // An internal link materialises as the plain
+            // file it names; a dangling link refuses.
+            fs::remove_file(plain.join("link")).unwrap();
+            std::os::unix::fs::symlink("demo.spec", plain.join("linked.spec")).unwrap();
+            let view = source_view(&plain).unwrap();
+            let metadata = fs::symlink_metadata(view.path.join("linked.spec")).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(
+                fs::read_to_string(view.path.join("linked.spec")).unwrap(),
+                "Name: demo\n"
+            );
+            std::os::unix::fs::symlink("missing", plain.join("dangling")).unwrap();
+            assert!(source_view(&plain).is_err());
         }
     }
 

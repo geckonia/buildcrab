@@ -1259,6 +1259,7 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         "openpgp-dsa-sha1",
         "dsa1024",
         "SHA256withDSA",
+        "xwithml-dsa",
     ] {
         assert!(
             !algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),

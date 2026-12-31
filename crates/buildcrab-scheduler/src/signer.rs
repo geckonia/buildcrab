@@ -89,9 +89,15 @@ impl SigningAlgorithmFamily {
                         // hyphen splits `sha256withml` from `dsa`,
                         // so the modern prefix rides at the end of
                         // the previous segment.
-                        || ["withml", "withslh", "withfn"]
-                            .iter()
-                            .any(|prefix| segments[index - 1].ends_with(prefix))))
+                        || ["withml", "withslh", "withfn"].iter().any(|prefix| {
+                            segments[index - 1]
+                                .strip_suffix(prefix)
+                                .and_then(|digest| digest.strip_prefix("sha"))
+                                .is_some_and(|digits| {
+                                    !digits.is_empty()
+                                        && digits.bytes().all(|byte| byte.is_ascii_digit())
+                                })
+                        })))
             {
                 continue;
             }

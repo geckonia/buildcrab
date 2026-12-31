@@ -63,11 +63,15 @@ Both patches touch only `src/backend/bs_worker`.
   within its size bound (verdict 16 MiB, rpmcrab 256 MiB),
   and matching the typed schema: verdict
   `contract_version` 1, `outcome` `success`/`failure`,
-  non-empty `stage`, `engine_version`; rpmcrab `program`
-  `rpmcrab` with either a numeric
+  non-empty `stage`, `engine_version`; the lint record
+  identity — `program` `rpmcrab` with `validator`
+  absent or `rpmcrab`, or `program` and `validator`
+  both `rpmlint` where the old-distro fallback ran —
+  with either a numeric
   errors/warnings/filtered/packages/specfiles/exit_code
   summary or the absent/broken status document (null
-  summary, `status`, numeric `exit_code`). A symlinked
+  summary, `status`, numeric `exit_code`). A mismatched
+  program/validator pair is off-schema. A symlinked
   `OTHER` refuses the copy; a symlinked or hardlinked
   collection target is unlinked first, never written
   through, and a directory at the collection target

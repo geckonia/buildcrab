@@ -1884,6 +1884,73 @@ run_case(
     False,
     "rpmcrab.json is not a JSON",
 )
+# The old-distro fallback end to end: rpmcrab absent,
+# the engine arm runs rpmlint itself, so its log is
+# rpmlint's own frame (badness and all) and the machine
+# record names program and validator rpmlint, with
+# rpmlint's own exit recorded. An I finding is
+# informational: recorded, never a warning. The stock
+# arm's identical rpmlint log compares clean.
+FALLBACK_LOG = RPMLINT.replace(
+    " 2 packages and",
+    "buildcrab-hello.noarch: I: detail\n 2 packages and")
+FALLBACK_JSON = (
+    '{"program": "rpmlint", "validator": "rpmlint", '
+    '"status": "ran", "exit_code": 1, "findings": ['
+    '{"level": "W", "check": "no-url-tag", '
+    '"package": "buildcrab-hello.noarch", "details": []}, '
+    '{"level": "I", "check": "detail", '
+    '"package": "buildcrab-hello.noarch", "details": []}], '
+    '"summary": {"errors": 0, "warnings": 1, "filtered": 0, '
+    '"packages": 2, "specfiles": 0, "exit_code": 1}}\n'
+)
+run_case(
+    "rpmlint-fallback-record",
+    {"rpmlint": FALLBACK_LOG, "rpmcrab_json": FALLBACK_JSON},
+    True,
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+# A mismatched program/validator pair is off-schema,
+# never a fallback record.
+run_case(
+    "rpmlint-fallback-mismatched-validator",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"validator": "rpmlint"', '"validator": "rpmcrab"'),
+    },
+    False,
+    "program/validator",
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+# The fallback record beside an rpmcrab-framed log: the
+# record selects the frame, so the borrowed frame diffs.
+run_case(
+    "rpmlint-fallback-record-rpmcrab-frame",
+    {"rpmlint": RPMCRAB, "rpmcrab_json": FALLBACK_JSON},
+    False,
+    "lacks the rpmlint session banner",
+)
+# Both tools absent on the fallback step: the rpmlint
+# status document beside its note log is the clean
+# skip, exactly as the rpmcrab absent status is.
+BOTH_ABSENT_NOTE = (
+    "rpmcrab and rpmlint both absent from build root; "
+    "no validator ran\n")
+run_case(
+    "rpmlint-fallback-both-absent",
+    {
+        "rpmlint": BOTH_ABSENT_NOTE,
+        "rpmcrab_json": (
+            '{"program": "rpmlint", "validator": "rpmlint", '
+            '"status": "absent", "exit_code": 0, '
+            '"findings": [], "summary": null, '
+            '"note": "rpmcrab and rpmlint both absent from '
+            'build root; no validator ran"}\n'
+        ),
+    },
+    True,
+)
 # A legitimate old-distro skip: the engine arm's machine
 # record is an absent status with exit 0 and its log is
 # just the note, beside the stock arm's full lint. The

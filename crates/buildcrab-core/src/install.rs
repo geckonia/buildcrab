@@ -1049,6 +1049,12 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 ///
 /// Beside any step, a umask past `0o777` and an empty
 /// or control-carrying `output_record` kind refuse.
+/// `run_if_program_absent` beside an install phase
+/// refuses for every step shape: the condition names a
+/// program in the prepared root, and an install step is
+/// a package transaction, so no executor probes for it
+/// (the container executor probing where the in-root
+/// executor refused gave one step two semantics).
 pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
     if step.umask.is_some_and(|umask| umask > 0o777) {
         return Some("a umask past 0o777");
@@ -1066,6 +1072,9 @@ pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
         .is_some_and(|program| !program.starts_with('/') || program.chars().any(char::is_control))
     {
         return Some("a run-if-absent program that is not an absolute path");
+    }
+    if step.run_if_program_absent.is_some() && step.phase.is_some() {
+        return Some("run-if-program-absent beside an install phase");
     }
     if step.op.is_none() && step.image_operation.is_none() {
         return None;
@@ -2391,23 +2400,32 @@ impl PreparedOutputCapture {
             }
             CaptureRender::RpmlintText => {
                 const RENDER_BOUND: u64 = 64 * 1024 * 1024;
-                let raw = if spool {
+                // One byte past the published prefix
+                // proves truncation: a report of exactly
+                // the prefix length is complete, and an
+                // incomplete trailing character in it is
+                // an encoding problem, not the bound.
+                let (raw, truncated) = if spool {
                     use std::io::Read;
                     let mut bytes = Vec::new();
                     match self.reopen_spool().and_then(|file| {
-                        file.take(RENDER_BOUND + 1)
+                        file.take(RENDER_BOUND + 2)
                             .read_to_end(&mut bytes)
                             .map_err(|error| format!("cannot read capture spool: {error}"))
                     }) {
-                        Ok(_) => bytes,
+                        Ok(_) => {
+                            let truncated = bytes.len() as u64 > RENDER_BOUND + 1;
+                            bytes.truncate((RENDER_BOUND + 1) as usize);
+                            (bytes, truncated)
+                        }
                         Err(reason) => {
                             spool_incomplete = true;
                             problems.push(format!("{}: {reason}", self.step_id));
-                            Vec::new()
+                            (Vec::new(), false)
                         }
                     }
                 } else {
-                    outcome.output.clone().into_bytes()
+                    (outcome.output.clone().into_bytes(), false)
                 };
                 if raw.len() as u64 > RENDER_BOUND {
                     notes.push(format!(
@@ -2418,7 +2436,7 @@ impl PreparedOutputCapture {
                         self.step_id
                     ));
                 }
-                if std::str::from_utf8(&raw).is_err() {
+                if rpmlint_report_not_utf8(&raw, truncated) {
                     notes.push(format!(
                         "{}: rpmlint report is not UTF-8; the published report \
                          carries replacement characters where bytes did not decode",
@@ -2925,6 +2943,24 @@ struct StagedCapture {
     temp_path: std::path::PathBuf,
 }
 
+/// Whether an rpmlint report prefix carries bytes that
+/// do not decode as UTF-8. A truncated prefix (the
+/// bounded spool read) may split a valid multibyte
+/// character at its end: an incomplete trailing
+/// sequence there is the bound's doing, already named
+/// by the size note, never an encoding problem on top.
+/// Genuinely invalid bytes anywhere — including an
+/// invalid sequence before a split trailing character,
+/// which is where decoding stops first — still report,
+/// as does an incomplete trailing sequence in a report
+/// that was not truncated.
+fn rpmlint_report_not_utf8(raw: &[u8], truncated: bool) -> bool {
+    match std::str::from_utf8(raw) {
+        Ok(_) => false,
+        Err(error) => !(truncated && error.error_len().is_none()),
+    }
+}
+
 /// The machine verdict record for an rpmlint text
 /// report, in the rpmcrab document's shape: findings
 /// parsed from `package: E: check detail` /
@@ -2973,10 +3009,13 @@ pub fn rpmlint_machine_record(text: &str, exit_code: Option<i32>) -> String {
         if check.is_empty() {
             continue;
         }
-        if level == "E" {
-            errors += 1;
-        } else {
-            warnings += 1;
+        // `I` is informational in the verdict shape:
+        // recorded as a finding, counted as neither an
+        // error nor a warning.
+        match level {
+            "E" => errors += 1,
+            "W" => warnings += 1,
+            _ => {}
         }
         finding_packages.insert(package.to_owned());
         findings.push(serde_json::json!({
@@ -4390,6 +4429,27 @@ mod tests {
                 ))])
             .is_ok()
         );
+        // Run-if-program-absent beside an install phase
+        // refuses in the shared check for an ordinary
+        // command step, so plan validation and both
+        // executors judge it identically instead of the
+        // container executor probing where the in-root
+        // executor refused.
+        let conditional_install = Step::install(
+            "install-tool",
+            InstallPhase::Bulk,
+            BuildCommand::new("tool", vec![]).unwrap(),
+        )
+        .with_run_if_program_absent("/usr/bin/rpmcrab");
+        assert_eq!(
+            step_combination_refusal(&conditional_install),
+            Some("run-if-program-absent beside an install phase")
+        );
+        assert!(validate_steps(&[conditional_install]).is_err());
+        // The same condition on a build step passes.
+        assert!(
+            validate_steps(&[command().with_run_if_program_absent("/usr/bin/rpmcrab")]).is_ok()
+        );
         // A record beside a typed op is honoured: the
         // plan executor wraps the op outcome.
         let mut executor = ScriptedExecutor::new(vec![Ok(StepOutcome {
@@ -4748,7 +4808,8 @@ mod tests {
     fn rpmlint_record_parses_findings_in_verdict_shape() {
         let record: serde_json::Value = serde_json::from_str(&rpmlint_machine_record(
             "demo.x86_64: E: no-url-tag\ndemo.x86_64: W: summary-too-long C summary\n\
-             other.noarch: W: no-documentation\n3 packages and 1 specfiles checked; 1 errors, 2 warnings.\nnot a finding line\n",
+             other.noarch: W: no-documentation\ndemo.x86_64: I: detail\n\
+             3 packages and 1 specfiles checked; 1 errors, 2 warnings.\nnot a finding line\n",
             Some(1),
         ))
         .unwrap();
@@ -4761,7 +4822,35 @@ mod tests {
         assert_eq!(record["summary"]["specfiles"], 1);
         assert_eq!(record["findings"][0]["check"], "no-url-tag");
         assert_eq!(record["findings"][1]["details"][0], "C summary");
-        assert_eq!(record["findings"].as_array().unwrap().len(), 3);
+        assert_eq!(record["findings"].as_array().unwrap().len(), 4);
+        // The `I` row is a finding, not a warning: the
+        // summary above still counts two warnings.
+        assert_eq!(record["findings"][3]["level"], "I");
+    }
+
+    #[test]
+    fn rpmlint_truncated_prefix_split_character_is_not_an_encoding_problem() {
+        // A valid multibyte character split by the bound:
+        // the incomplete trailing sequence is the
+        // truncation, not an encoding problem.
+        let split = "demo: W: touch\u{e9}".as_bytes();
+        let split = &split[..split.len() - 1];
+        assert!(!rpmlint_report_not_utf8(split, true));
+        // The same bytes untruncated are a report that
+        // ends mid-character: an encoding problem.
+        assert!(rpmlint_report_not_utf8(split, false));
+        // Genuinely invalid bytes report either way, and
+        // an invalid byte before a split trailing
+        // character is where decoding stops, so the
+        // truncation never masks it.
+        assert!(rpmlint_report_not_utf8(b"demo: \xff\n", true));
+        let mut invalid_then_split = b"demo: \xff ".to_vec();
+        invalid_then_split.extend_from_slice(split);
+        assert!(rpmlint_report_not_utf8(&invalid_then_split, true));
+        assert!(!rpmlint_report_not_utf8(
+            "demo: W: touch\u{e9}\n".as_bytes(),
+            true
+        ));
     }
 
     #[cfg(unix)]

@@ -3586,19 +3586,24 @@ def rpmlint_text_problems(text):
     return problems
 
 
-def rpmlint_problems(text, label="stock"):
+def rpmlint_problems(text, label="stock", tool=None):
     """Shape errors in one rpmlint.log evidence text.
 
-    The frame must be the arm's own linter, never the
-    other arm's: rpmlint in the stock arm (summary
-    badness present), rpmcrab in the engine arm, which
-    lints with rpmcrab only, keeps the stock log name,
-    and renders no badness. A frame borrowed from the
-    other arm is cross-accepted evidence, not parity.
+    The frame must be the linter that actually ran:
+    rpmlint in the stock arm (summary badness present),
+    rpmcrab in the engine arm by default, which keeps
+    the stock log name and renders no badness. On an
+    old distro without rpmcrab the engine arm's
+    fallback runs rpmlint itself, and the machine
+    record's validator names it, so the caller passes
+    that tool and the rpmlint frame is the engine
+    arm's own. A frame borrowed from the other
+    validator is cross-accepted evidence, not parity.
     The checks line sits in the header, before the
     findings, exactly once.
     """
-    tool = "rpmcrab" if label == "engine" else "rpmlint"
+    if tool is None:
+        tool = "rpmcrab" if label == "engine" else "rpmlint"
     lines = text.splitlines()
     problems = rpmlint_text_problems(text)
     if not lines or not re.fullmatch(
@@ -3640,16 +3645,54 @@ def rpmlint_problems(text, label="stock"):
     return problems
 
 
+def lint_record_validator(document):
+    """The validator a lint machine record names, or None.
+
+    One identity judgement for every consumer of the
+    record in OTHER/rpmcrab.json: the primary rpmcrab
+    document (program rpmcrab, validator absent — the
+    tool's own output — or rpmcrab beside it), and the
+    old-distro fallback record and both status
+    documents, which carry program and validator
+    naming the same tool (rpmcrab, or rpmlint where
+    the fallback ran). A mismatched or unmodelled pair
+    is off-schema, never a record to collect or judge
+    a log frame by.
+    """
+    if not isinstance(document, dict):
+        return None
+    program = document.get("program")
+    validator = document.get("validator")
+    if program == "rpmcrab" and validator in (None, "rpmcrab"):
+        return "rpmcrab"
+    if program == "rpmlint" and validator == "rpmlint":
+        return "rpmlint"
+    return None
+
+
+def lint_record_validator_from_text(text):
+    """lint_record_validator for a record's raw text."""
+    import json as _json
+
+    try:
+        document = _json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return lint_record_validator(document)
+
+
 def rpmcrab_status_document(text):
     """The parsed absent/broken status document, or None.
 
     A status document is the machine record publish_note
-    writes when rpmcrab is absent or broken: program,
-    an absent/broken status, no summary, a note, and an
-    exit code. Anything else (a summary document, a
-    malformed shape) is not one, so the full-session
-    log validator and the log content comparison keep
-    applying beside it.
+    writes when the validator is absent or broken —
+    rpmcrab, or rpmlint on the fallback step where both
+    tools are absent: program and validator naming the
+    tool, an absent/broken status, no summary, a note,
+    and an exit code. Anything else (a summary
+    document, a malformed shape) is not one, so the
+    full-session log validator and the log content
+    comparison keep applying beside it.
     """
     import json as _json
 
@@ -3657,9 +3700,7 @@ def rpmcrab_status_document(text):
         document = _json.loads(text)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(document, dict):
-        return None
-    if document.get("program") != "rpmcrab":
+    if lint_record_validator(document) is None:
         return None
     if document.get("status") not in ("absent", "broken"):
         return None
@@ -3679,13 +3720,16 @@ def rpmcrab_json_problems(text, log_text):
     """Shape errors in the engine arm's rpmcrab.json.
 
     The machine document is the records and typed
-    verdict summary the rendered rpmlint.log derives
-    from: program, findings whose error/warning counts
-    agree with the summary, and summary counts that
-    agree with the log summary line. An absent/broken
-    status document carries no summary and agrees with
-    a note log instead. The document is judged on its
-    own shape first; agreement with the log is checked
+    verdict summary beside rpmlint.log: the validator
+    identity (rpmcrab, or rpmlint on an old distro
+    where the fallback ran and the log is rpmlint's
+    own report), findings whose error/warning counts
+    agree with the summary — an I finding is
+    informational and counts as neither — and summary
+    counts that agree with the log summary line. An
+    absent/broken status document carries no summary
+    and agrees with a note log instead. The document
+    is judged on its own shape first; agreement with the log is checked
     only when a readable log is available (`log_text`
     is None when rpmlint.log is unlisted or unreadable,
     which diffs on its own), so listing the machine
@@ -3700,8 +3744,11 @@ def rpmcrab_json_problems(text, log_text):
     if not isinstance(document, dict):
         return ["rpmcrab.json is not a JSON object"]
     problems = []
-    if document.get("program") != "rpmcrab":
-        problems.append("rpmcrab.json program is not rpmcrab")
+    validator = lint_record_validator(document)
+    if validator is None:
+        problems.append(
+            "rpmcrab.json program/validator is not a "
+            "modelled lint record")
     summary = document.get("summary")
     if summary is None:
         if document.get("status") not in ("absent", "broken"):
@@ -3754,7 +3801,8 @@ def rpmcrab_json_problems(text, log_text):
     if log_text is not None:
         match = re.search(
             r" ([0-9]+) packages and ([0-9]+) specfiles checked; "
-            r"([0-9]+) errors, ([0-9]+) warnings, ([0-9]+) filtered;",
+            r"([0-9]+) errors, ([0-9]+) warnings, ([0-9]+) filtered"
+            r"(?:, [0-9]+ badness)?;",
             log_text,
         )
     if log_text is not None and match is None:
@@ -3769,9 +3817,19 @@ def rpmcrab_json_problems(text, log_text):
         if logged != recorded:
             problems.append(
                 "rpmcrab.json summary disagrees with rpmlint.log")
-    if summary.get("exit_code") not in (0, 64):
+    # rpmcrab's verdict exits are 0 and 64. The
+    # fallback record carries rpmlint's own exit,
+    # recorded as evidence under allow-failure, so any
+    # integer stands there; the record's top-level
+    # exit_code is the same exit the summary carries.
+    if validator == "rpmcrab" and \
+            summary.get("exit_code") not in (0, 64):
         problems.append("rpmcrab.json summary exit_code is not a "
                         "lint verdict")
+    if "exit_code" in document and \
+            document.get("exit_code") != summary.get("exit_code"):
+        problems.append(
+            "rpmcrab.json exit_code disagrees with summary")
     return problems
 
 
@@ -11485,7 +11543,16 @@ def compare(
                     if json_text is not None else None
                 )
                 if status is None:
-                    for problem in rpmlint_problems(rpmlint_text, label):
+                    # The record's validator selects the
+                    # log frame: the fallback's rpmlint
+                    # report is judged as rpmlint's own,
+                    # never demanded in rpmcrab's frame.
+                    tool = (
+                        lint_record_validator_from_text(json_text)
+                        if json_text is not None else None
+                    )
+                    for problem in rpmlint_problems(
+                            rpmlint_text, label, tool):
                         diffs.append(f"{label} {problem}")
                 else:
                     # The note log skips the session frame,

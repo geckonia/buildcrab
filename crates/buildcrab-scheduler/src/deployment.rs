@@ -71,7 +71,13 @@
 //! previous file whole or the new file whole, never a torn mix.
 //! Creating a directory fsyncs its parent. Deletions and
 //! quarantine moves fsync the affected directories before
-//! returning. Opening a transport sweeps temporary files older
+//! returning. A sync that fails after its rename, write,
+//! creation, or deletion has landed is a typed
+//! [`DeploymentError::Durability`] failure, never corruption
+//! or a failed operation: quarantine records it in
+//! [`DirectoryWorkerTransport::durability_failures`], other
+//! operations return it, and an idempotent retry converges.
+//! Opening a transport sweeps temporary files older
 //! than an hour from its directories, so a crashed writer's
 //! leavings do not accumulate; a fresh temporary file is an
 //! in-flight write and is left alone.
@@ -192,10 +198,11 @@ pub enum DeploymentError {
     },
     /// A filesystem sync failed after the operation it was
     /// making durable had already landed, so only durability
-    /// is in doubt: the stored value is not corrupt and the
-    /// operation is not retried.
+    /// is in doubt: the stored value is not corrupt, the
+    /// operation did not fail, and an idempotent retry
+    /// converges on the landed state.
     Durability {
-        /// Path of the file whose move or write landed.
+        /// Path whose move, write, creation, or deletion landed.
         path: PathBuf,
         /// What landed and which sync failed.
         reason: String,
@@ -275,6 +282,36 @@ impl DeploymentError {
     }
 }
 
+/// A directory sync, injectable in tests so a post-landing
+/// sync failure can be judged without a failing filesystem.
+type DirSync<'a> = &'a mut dyn FnMut(&Path, bool) -> Result<(), DeploymentError>;
+
+/// The typed durability failure for a sync that failed after
+/// `landed` had already happened at `path`: only the landed
+/// state's durability is in doubt, so this is never rendered
+/// as corruption or as the operation having failed. The sync
+/// error's own detail is retained without its path prefix,
+/// which the reason already names.
+fn post_landing_durability(
+    path: &Path,
+    landed: &str,
+    sync_target: &Path,
+    error: DeploymentError,
+) -> DeploymentError {
+    let detail = match &error {
+        DeploymentError::Io { source, .. } => source.to_string(),
+        DeploymentError::Corrupt { reason, .. } => reason.clone(),
+        other => other.to_string(),
+    };
+    DeploymentError::Durability {
+        path: path.to_path_buf(),
+        reason: format!(
+            "{landed} but syncing {} failed: {detail}",
+            sync_target.display()
+        ),
+    }
+}
+
 impl std::fmt::Display for DeploymentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -339,9 +376,10 @@ impl std::error::Error for DeploymentError {
 /// directory: the stored state is always the previous state whole
 /// or the new state whole. A failure before the rename leaves the
 /// previous state and removes the temporary file; a failure
-/// fsyncing the directory after the rename reports an error with
-/// the new state possibly stored, which is the [`StateStore`]
-/// contract's ambiguous case the loop converges by saving again.
+/// fsyncing the directory after the rename is a typed
+/// [`DeploymentError::Durability`] failure with the new state
+/// stored, which is the [`StateStore`] contract's ambiguous
+/// case the loop converges by saving again.
 /// A parent directory created by `save` is mode `0700` on Unix;
 /// an existing parent is left as the operator set it.
 ///
@@ -607,7 +645,12 @@ impl DirectoryWorkerTransport {
     /// whose files still stand in `outcomes/` for the next poll
     /// to retry. An operator surfaces these so a failing
     /// filesystem is fixed; nothing here is retried by polling,
-    /// because the renamed file is no longer intake.
+    /// because the renamed file is no longer intake. Other
+    /// post-landing sync failures (a published write, an
+    /// acknowledgement deletion) return the same typed
+    /// [`DeploymentError::Durability`] to their caller instead
+    /// of recording it here, because those operations have a
+    /// caller to report to and polling does not.
     pub fn durability_failures(&self) -> &[DeploymentError] {
         &self.durability_failures
     }
@@ -673,7 +716,20 @@ impl DirectoryWorkerTransport {
         original: &Path,
         reason: String,
         identity: FileIdentity,
-        sync: &mut dyn FnMut(&Path, bool) -> Result<(), DeploymentError>,
+        sync: DirSync<'_>,
+    ) -> Result<(), DeploymentError> {
+        self.quarantine_with_hooks(original, reason, identity, sync, &mut |from, to| {
+            fs::rename(from, to)
+        })
+    }
+
+    fn quarantine_with_hooks(
+        &mut self,
+        original: &Path,
+        reason: String,
+        identity: FileIdentity,
+        sync: DirSync<'_>,
+        rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<(), DeploymentError> {
         let quarantine_dir = self.quarantine_dir();
         ensure_dir(&quarantine_dir, false, false)?;
@@ -712,7 +768,28 @@ impl DirectoryWorkerTransport {
             }
             IdentityState::Same => {}
         }
-        fs::rename(original, &target).map_err(|error| DeploymentError::io(original, error))?;
+        match rename(original, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // The rename lost a race: either the judged
+                // entry vanished after the identity check, in
+                // which case it is already gone and its
+                // standing failure clears exactly as on the
+                // pre-rename vanished path, or the quarantine
+                // directory went away under a still-standing
+                // entry, which is a genuine failed move the
+                // next poll retries.
+                if matches!(
+                    fs::symlink_metadata(original),
+                    Err(probe) if probe.kind() == io::ErrorKind::NotFound
+                ) {
+                    self.clear_intake_failure(original);
+                    return Ok(());
+                }
+                return Err(DeploymentError::io(original, error));
+            }
+            Err(error) => return Err(DeploymentError::io(original, error)),
+        }
         self.quarantined.push(QuarantinedFile {
             original_path: original.to_path_buf(),
             quarantine_path: target.clone(),
@@ -724,14 +801,12 @@ impl DirectoryWorkerTransport {
         // a quarantine failure: the rename already landed.
         for dir in [self.outcomes_dir(), quarantine_dir] {
             if let Err(error) = sync(&dir, true) {
-                self.durability_failures.push(DeploymentError::Durability {
-                    path: original.to_path_buf(),
-                    reason: format!(
-                        "quarantined to {} but syncing {} failed: {error}",
-                        target.display(),
-                        dir.display()
-                    ),
-                });
+                self.durability_failures.push(post_landing_durability(
+                    original,
+                    &format!("quarantined to {}", target.display()),
+                    &dir,
+                    error,
+                ));
             }
         }
         Ok(())
@@ -953,7 +1028,33 @@ impl WorkerTransport for DirectoryWorkerTransport {
     }
 
     fn acknowledge_outcomes(&mut self, results: &[IntakeResult]) -> Result<(), Self::Error> {
+        self.acknowledge_outcomes_with_sync(results, &mut |path, nofollow| sync_dir(path, nofollow))
+    }
+}
+
+impl DirectoryWorkerTransport {
+    fn acknowledge_outcomes_with_sync(
+        &mut self,
+        results: &[IntakeResult],
+        sync: DirSync<'_>,
+    ) -> Result<(), DeploymentError> {
         if results.is_empty() {
+            // Nothing to delete, but a standing intake failure
+            // whose file has vanished must not survive an
+            // acknowledgement just because it carried no
+            // results: a complete listing confirms the
+            // disappearance and clears it, exactly as a poll
+            // or a non-empty acknowledgement does. With no
+            // standing failure there is nothing to confirm
+            // and the empty acknowledgement stays a no-op.
+            if self.quarantine_failures.is_empty() {
+                return Ok(());
+            }
+            self.ensure_layout()?;
+            let (entries, truncated) = list_json_entries(&self.outcomes_dir())?;
+            if !truncated {
+                self.clear_vanished_intake_failures(&entries);
+            }
             return Ok(());
         }
         self.ensure_layout()?;
@@ -1045,6 +1146,7 @@ impl WorkerTransport for DirectoryWorkerTransport {
         }
         let mut first_error: Option<DeploymentError> = None;
         let mut unmatched = 0usize;
+        let mut landed: Option<PathBuf> = None;
         for result in results {
             // Prune the assignment before deleting the outcome:
             // a crash between the two redelivers the outcome as
@@ -1055,9 +1157,16 @@ impl WorkerTransport for DirectoryWorkerTransport {
                 worker: result.report.worker.clone(),
                 attempt: result.report.attempt,
             };
-            if let Err(error) = self.prune_assignment(&assignment) {
-                first_error.get_or_insert(error);
-                continue;
+            match self.prune_assignment(&assignment) {
+                Ok(removed) => {
+                    if let Some(path) = removed {
+                        landed.get_or_insert(path);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
             }
             if let Some(index) = candidates
                 .iter()
@@ -1065,7 +1174,14 @@ impl WorkerTransport for DirectoryWorkerTransport {
             {
                 let (path, identity, _) = candidates.remove(index);
                 match delete_verified(&path, identity) {
-                    Ok(_) => self.clear_intake_failure(&path),
+                    Ok(_) => {
+                        // Removed, or already vanished: either
+                        // way the acknowledged file is gone and
+                        // only the directory syncs below make
+                        // that removal durable.
+                        landed.get_or_insert_with(|| path.clone());
+                        self.clear_intake_failure(&path);
+                    }
                     Err(error) => {
                         first_error.get_or_insert(error);
                     }
@@ -1090,10 +1206,16 @@ impl WorkerTransport for DirectoryWorkerTransport {
         }
         // Directory syncs run even after a removal failure, so
         // the removals that did land are durable; the first
-        // failure is the one reported.
+        // failure is the one reported. A sync that fails when
+        // every removal landed is a typed durability failure,
+        // never a failed acknowledgement: the files are gone
+        // and a repeated acknowledgement converges.
         for dir in [self.assignments_dir(), self.outcomes_dir()] {
-            if let Err(error) = sync_dir(&dir, true) {
-                first_error.get_or_insert(error);
+            if let Err(error) = sync(&dir, true) {
+                let path = landed.clone().unwrap_or_else(|| self.outcomes_dir());
+                first_error.get_or_insert_with(|| {
+                    post_landing_durability(&path, "acknowledged removals landed", &dir, error)
+                });
             }
         }
         match first_error {
@@ -1111,7 +1233,10 @@ impl DirectoryWorkerTransport {
     /// judged on its opened handle and its identity verified
     /// before deletion, so a replacement swapped in under the
     /// delivery name is never deleted unjudged.
-    fn prune_assignment(&self, assignment: &AssignmentMessage) -> Result<(), DeploymentError> {
+    fn prune_assignment(
+        &self,
+        assignment: &AssignmentMessage,
+    ) -> Result<Option<PathBuf>, DeploymentError> {
         let target = self
             .assignments_dir()
             .join(assignment_file_name(assignment));
@@ -1120,18 +1245,22 @@ impl DirectoryWorkerTransport {
             RegularOpen::Missing
             | RegularOpen::Symlink { .. }
             | RegularOpen::NotRegular { .. }
-            | RegularOpen::TooLarge { .. } => return Ok(()),
+            | RegularOpen::TooLarge { .. } => return Ok(None),
         };
         let bytes = match read_opened(&mut file, &target, MAX_MESSAGE_FILE_BYTES) {
             Ok(bytes) => bytes,
-            Err(DeploymentError::TooLarge { .. }) => return Ok(()),
+            Err(DeploymentError::TooLarge { .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
         match serde_json::from_slice::<AssignmentMessage>(&bytes) {
             Ok(existing) if existing == *assignment => {
-                delete_verified(&target, identity).map(|_| ())
+                // The removed path, or the target itself when
+                // the file vanished under the deletion: either
+                // way the assignment is gone and the caller's
+                // directory sync makes that durable.
+                delete_verified(&target, identity).map(|_| Some(target))
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 }
@@ -1214,6 +1343,14 @@ impl WorkerDirectory {
     /// replacement swapped in under the delivery name is never
     /// deleted unjudged.
     pub fn remove_assignment(&self, message: &AssignmentMessage) -> Result<bool, DeploymentError> {
+        self.remove_assignment_with_sync(message, &mut |path, nofollow| sync_dir(path, nofollow))
+    }
+
+    fn remove_assignment_with_sync(
+        &self,
+        message: &AssignmentMessage,
+        sync: DirSync<'_>,
+    ) -> Result<bool, DeploymentError> {
         validate_assignment(message)?;
         let target = self
             .root
@@ -1247,7 +1384,22 @@ impl WorkerDirectory {
             });
         }
         let removed = delete_verified(&target, identity)?;
-        sync_dir(&self.root.join("assignments"), true)?;
+        // The assignment is gone (removed here, or vanished
+        // under the deletion): a sync failure now doubts only
+        // that removal's durability, never the removal itself.
+        let assignments_dir = self.root.join("assignments");
+        sync(&assignments_dir, true).map_err(|error| {
+            post_landing_durability(
+                &target,
+                if removed {
+                    "assignment removed"
+                } else {
+                    "assignment already absent"
+                },
+                &assignments_dir,
+                error,
+            )
+        })?;
         Ok(removed)
     }
 
@@ -1903,6 +2055,19 @@ fn write_idempotent<T>(target: &Path, value: &T) -> Result<(), DeploymentError>
 where
     T: Serialize + DeserializeOwned + PartialEq,
 {
+    write_idempotent_with_sync(target, value, &mut |path, nofollow| {
+        sync_dir(path, nofollow)
+    })
+}
+
+fn write_idempotent_with_sync<T>(
+    target: &Path,
+    value: &T,
+    sync: DirSync<'_>,
+) -> Result<(), DeploymentError>
+where
+    T: Serialize + DeserializeOwned + PartialEq,
+{
     let bytes = serialize_json(target, value)?;
     if bytes.len() as u64 > MAX_MESSAGE_FILE_BYTES {
         return Err(DeploymentError::InvalidMessage {
@@ -1940,8 +2105,47 @@ where
             let same = existing == bytes
                 || matches!(serde_json::from_slice::<T>(&existing), Ok(parsed) if parsed == *value);
             if same {
-                sync_opened_file(&file, target, identity)?;
-                return sync_parent(target, true);
+                // The delivery already stands: syncing the
+                // file and its directory only makes that
+                // standing delivery durable, so a sync failure
+                // is typed durability, never a failed or
+                // corrupt delivery. Both syncs are attempted;
+                // a changed-identity refusal from the file
+                // sync stays the conflict it is.
+                let parent = match target.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                let mut first_error: Option<DeploymentError> = None;
+                if let Err(error) = sync_opened_file(&file, target, identity) {
+                    match error {
+                        DeploymentError::Conflict { .. } => return Err(error),
+                        error => {
+                            first_error.get_or_insert_with(|| {
+                                post_landing_durability(
+                                    target,
+                                    "delivery file already stands",
+                                    target,
+                                    error,
+                                )
+                            });
+                        }
+                    }
+                }
+                if let Err(error) = sync(&parent, true) {
+                    first_error.get_or_insert_with(|| {
+                        post_landing_durability(
+                            target,
+                            "delivery file already stands",
+                            &parent,
+                            error,
+                        )
+                    });
+                }
+                return match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
             }
             match serde_json::from_slice::<T>(&existing) {
                 Ok(_) => Err(DeploymentError::Conflict {
@@ -1971,6 +2175,22 @@ fn write_atomically(
     bytes: &[u8],
     private: bool,
     dir_nofollow: bool,
+) -> Result<(), DeploymentError> {
+    write_atomically_with_sync(
+        target,
+        bytes,
+        private,
+        dir_nofollow,
+        &mut |path, nofollow| sync_dir(path, nofollow),
+    )
+}
+
+fn write_atomically_with_sync(
+    target: &Path,
+    bytes: &[u8],
+    private: bool,
+    dir_nofollow: bool,
+    sync: DirSync<'_>,
 ) -> Result<(), DeploymentError> {
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -2015,7 +2235,18 @@ fn write_atomically(
                 });
             }
             fs::rename(&temp, target).map_err(|error| DeploymentError::io(target, error))?;
-            sync_dir(dir, dir_nofollow)
+            // The rename has landed: a directory sync failure
+            // doubts only the published file's durability,
+            // never the write itself, and a retry converges
+            // on the landed bytes.
+            sync(dir, dir_nofollow).map_err(|error| {
+                post_landing_durability(
+                    target,
+                    &format!("published {}", target.display()),
+                    dir,
+                    error,
+                )
+            })
         })();
         if publish.is_err() {
             // Best effort, and only our own file: after a landed
@@ -2045,6 +2276,17 @@ fn write_atomically(
 /// judgement is made on an opened directory handle, never on
 /// a metadata check alone.
 fn ensure_dir(path: &Path, private: bool, allow_symlink: bool) -> Result<(), DeploymentError> {
+    ensure_dir_with_sync(path, private, allow_symlink, &mut |path, nofollow| {
+        sync_dir(path, nofollow)
+    })
+}
+
+fn ensure_dir_with_sync(
+    path: &Path,
+    private: bool,
+    allow_symlink: bool,
+    sync: DirSync<'_>,
+) -> Result<(), DeploymentError> {
     match open_dir(path, !allow_symlink) {
         Ok(dir) => {
             let metadata = dir
@@ -2126,18 +2368,30 @@ fn ensure_dir(path: &Path, private: bool, allow_symlink: bool) -> Result<(), Dep
     }
     #[cfg(not(unix))]
     let _ = private;
+    // Every created directory's parent is synced even when
+    // an earlier sync fails; a failure is typed durability,
+    // because the directory creation itself has landed and
+    // only its durability is in doubt.
+    let mut first_error: Option<DeploymentError> = None;
     for created_dir in &created {
         let parent = match created_dir.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
         };
         // The parent may be an operator-placed link (the
         // transport root, a state directory), so it is
         // followed; the directory open still refuses a FIFO
         // or device swapped into its place.
-        sync_dir(parent, false)?;
+        if let Err(error) = sync(&parent, false) {
+            first_error.get_or_insert_with(|| {
+                post_landing_durability(created_dir, "directory created", &parent, error)
+            });
+        }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Open a directory as a handle. On Unix `O_DIRECTORY` refuses
@@ -2195,13 +2449,6 @@ fn sync_dir(path: &Path, nofollow: bool) -> Result<(), DeploymentError> {
     {
         let _ = (path, nofollow);
         Ok(())
-    }
-}
-
-fn sync_parent(path: &Path, nofollow: bool) -> Result<(), DeploymentError> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent, nofollow),
-        _ => sync_dir(Path::new("."), nofollow),
     }
 }
 
@@ -2753,6 +3000,186 @@ mod tests {
             transport.quarantine_failures().is_empty(),
             "a vanished entry leaves no standing failure"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_rename_losing_a_not_found_race_clears_its_standing_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-quarantine-rename-race",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+        let original = transport.outcomes_dir().join("garbage.json");
+        fs::write(&original, b"not json").unwrap();
+        let identity = identity_of(&fs::symlink_metadata(&original).unwrap());
+        transport.record_intake_failure(&original, "earlier failure".to_owned());
+        assert_eq!(transport.quarantine_failures().len(), 1);
+
+        // The entry vanishes between the identity check and
+        // the rename, so the rename itself reports NotFound:
+        // already gone, nothing quarantined, and the standing
+        // failure clears instead of promising a retry.
+        transport
+            .quarantine_with_hooks(
+                &original,
+                "outcome does not parse".to_owned(),
+                identity,
+                &mut |path, nofollow| sync_dir(path, nofollow),
+                &mut |from, _to| {
+                    fs::remove_file(from).unwrap();
+                    Err(io::Error::new(io::ErrorKind::NotFound, "vanished"))
+                },
+            )
+            .unwrap();
+        assert!(transport.quarantined().is_empty());
+        assert!(
+            transport.quarantine_failures().is_empty(),
+            "a rename race with a vanished entry leaves no standing failure"
+        );
+
+        // The same NotFound with the entry still standing (the
+        // quarantine directory went away) is a genuine failed
+        // move, reported for the next poll to retry.
+        fs::write(&original, b"not json").unwrap();
+        let identity = identity_of(&fs::symlink_metadata(&original).unwrap());
+        let error = transport
+            .quarantine_with_hooks(
+                &original,
+                "outcome does not parse".to_owned(),
+                identity,
+                &mut |path, nofollow| sync_dir(path, nofollow),
+                &mut |_from, _to| Err(io::Error::new(io::ErrorKind::NotFound, "no directory")),
+            )
+            .unwrap_err();
+        assert!(matches!(error, DeploymentError::Io { .. }), "{error}");
+        assert!(original.is_file(), "the standing entry is left for retry");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_landing_sync_failures_are_typed_durability() {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-post-landing-sync",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let failing = &mut |path: &Path, _nofollow: bool| {
+            Err(DeploymentError::io(path, io::Error::other("sync failed")))
+        };
+
+        // Atomic publish: the rename landed, so the sync
+        // failure is durability and the bytes stand.
+        let target = root.join("state.json");
+        let error = write_atomically_with_sync(&target, b"{}\n", true, false, failing).unwrap_err();
+        assert!(
+            matches!(error, DeploymentError::Durability { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("durability:"), "{error}");
+        assert!(!error.to_string().contains("corrupt"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"{}\n");
+
+        // Idempotent delivery already standing: the parent
+        // sync failure is durability, the file untouched.
+        let delivery = root.join("delivery.json");
+        let message = AssignmentMessage {
+            job: JobId::new("lib").unwrap(),
+            worker: "w1".to_owned(),
+            attempt: 1,
+        };
+        write_idempotent(&delivery, &message).unwrap();
+        let error = write_idempotent_with_sync(&delivery, &message, failing).unwrap_err();
+        assert!(
+            matches!(error, DeploymentError::Durability { .. }),
+            "{error}"
+        );
+        assert!(delivery.is_file());
+
+        // Directory creation: the directory landed, every
+        // created parent sync is attempted, and the failure
+        // is durability.
+        let nested = root.join("a").join("b");
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let error = ensure_dir_with_sync(&nested, false, false, &mut |path, _nofollow| {
+            synced.push(path.to_path_buf());
+            Err(DeploymentError::io(path, io::Error::other("sync failed")))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, DeploymentError::Durability { .. }),
+            "{error}"
+        );
+        assert!(nested.is_dir());
+        assert_eq!(synced.len(), 2, "both created parents are synced");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acknowledgement_and_assignment_removal_sync_failures_are_durability() {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-ack-sync",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+        let worker_dir = WorkerDirectory::open(&root).unwrap();
+        let assignment = AssignmentMessage {
+            job: JobId::new("lib").unwrap(),
+            worker: "w1".to_owned(),
+            attempt: 1,
+        };
+        transport.send_assignment(&assignment).unwrap();
+        let outcome = OutcomeReport {
+            job: JobId::new("lib").unwrap(),
+            worker: "w1".to_owned(),
+            attempt: 1,
+            outcome: JobOutcome::Succeeded,
+        };
+        worker_dir.report_outcome(&outcome).unwrap();
+        let results = vec![IntakeResult {
+            report: outcome,
+            verdict: IntakeVerdict::Recorded {
+                terminal: Some(JobOutcome::Succeeded),
+            },
+        }];
+
+        // Both directory syncs fail after the assignment prune
+        // and the outcome deletion landed: both are attempted,
+        // the removals stand, and the reported failure is
+        // typed durability, never a failed acknowledgement.
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let error = transport
+            .acknowledge_outcomes_with_sync(&results, &mut |path, _nofollow| {
+                synced.push(path.to_path_buf());
+                Err(DeploymentError::io(path, io::Error::other("sync failed")))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, DeploymentError::Durability { .. }),
+            "{error}"
+        );
+        assert_eq!(synced.len(), 2, "both directories are synced");
+        assert!(transport.pending_assignments().unwrap().is_empty());
+        assert!(transport.poll_outcomes().unwrap().is_empty());
+        // A repeated acknowledgement converges: nothing stands
+        // to remove and the syncs now succeed.
+        transport.acknowledge_outcomes(&results).unwrap();
+
+        // Worker-side assignment removal is the same class.
+        transport.send_assignment(&assignment).unwrap();
+        let error = worker_dir
+            .remove_assignment_with_sync(&assignment, &mut |path, _nofollow| {
+                Err(DeploymentError::io(path, io::Error::other("sync failed")))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, DeploymentError::Durability { .. }),
+            "{error}"
+        );
+        assert!(transport.pending_assignments().unwrap().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

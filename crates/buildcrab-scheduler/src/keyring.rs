@@ -71,6 +71,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -814,21 +816,67 @@ fn gnupg_candidates(name: &str) -> Vec<PathBuf> {
     }
 }
 
-/// The first candidate that exists as a file, or a clear
-/// refusal naming every location searched.
+/// Whether `candidate` is a file this process can execute.
+/// On Unix that is the kernel's own access judgement, so a
+/// file carrying an execute bit only for another user does
+/// not count; on Windows the candidate names the `.exe`
+/// itself and existence as a file is the shape.
+fn candidate_is_executable(candidate: &Path) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::access(candidate, rustix::fs::Access::EXEC_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The first candidate that exists as an executable file, or
+/// a clear refusal naming every location searched and every
+/// present-but-not-executable candidate skipped: a broken
+/// file at an earlier system location must not shadow a
+/// working GnuPG at a later one, and when none works the
+/// refusal names the broken files instead of leaving the
+/// operator to guess which location failed.
 fn locate_gnupg_program(name: &str, candidates: &[PathBuf]) -> Result<PathBuf, String> {
-    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
-        return Ok(found.clone());
+    let mut not_executable: Vec<&PathBuf> = Vec::new();
+    for candidate in candidates {
+        if candidate_is_executable(candidate) {
+            return Ok(candidate.clone());
+        }
+        if std::fs::symlink_metadata(candidate).is_ok() {
+            // Present in some shape (a regular file without
+            // execute permission, a directory, a broken link):
+            // skipped for a later candidate, and named in
+            // the refusal when no candidate works.
+            not_executable.push(candidate);
+        }
     }
     if candidates.is_empty() {
         return Err(format!(
             "cannot locate system {name}: no system GnuPG location is known for this platform"
         ));
     }
+    let searched = candidates
+        .iter()
+        .map(|candidate| candidate.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if not_executable.is_empty() {
+        return Err(format!(
+            "cannot locate system {name}: none of {searched} exists; \
+             install GnuPG in a system location (PATH is not searched)"
+        ));
+    }
     Err(format!(
-        "cannot locate system {name}: none of {} exists; \
+        "cannot locate system {name}: none of {searched} is executable; \
+         present but not executable: {}; \
          install GnuPG in a system location (PATH is not searched)",
-        candidates
+        not_executable
             .iter()
             .map(|candidate| candidate.display().to_string())
             .collect::<Vec<_>>()
@@ -857,6 +905,10 @@ fn run_gpg(
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
     let program = system_gnupg_program("gpg")?;
+    // The located path rides in every refusal, so a spawn
+    // failure names the exact system file that failed
+    // instead of an anonymous "gpg".
+    let label = format!("gpg ({})", program.display());
     let mut command = Command::new(program);
     command
         .current_dir(home)
@@ -875,8 +927,43 @@ fn run_gpg(
         &mut command,
         input,
         std::time::Duration::from_secs(30),
-        "gpg",
+        &label,
     )
+}
+
+/// Sets the abandon flag when the bounded child run returns,
+/// on every path, so its pipe threads stop instead of
+/// lingering detached against a pipe a descendant still
+/// holds open.
+struct AbandonOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Pipes drain nonblocking on Unix so a reader or writer
+/// thread can observe the abandon flag and close its pipe
+/// end within one poll interval of the run returning, even
+/// while a descendant holds the other end open and silent.
+/// The flag is per open file description, so the child's
+/// own ends stay blocking. A failure to set it refuses the
+/// run rather than leaving the linger unbounded. Other
+/// platforms have no equivalent std shape: their threads
+/// still check the flag between chunks, and the run's own
+/// return stays deadline-bound either way.
+#[cfg(unix)]
+fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsFd) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(pipe)
+        .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))?;
+    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
+}
+
+#[cfg(not(unix))]
+fn set_pipe_nonblocking<T>(_pipe: &T) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Run one child with bounded capture and a hard deadline that
@@ -890,7 +977,12 @@ fn run_gpg(
 /// threads keep draining past the capture cap, discarding the
 /// excess, so a spewing child can neither fill memory nor
 /// deadlock on a full pipe; output past the cap is refused
-/// whole rather than truncated into acceptance.
+/// whole rather than truncated into acceptance. When the run
+/// returns — success, refusal, or deadline — the abandon flag
+/// stops the pipe threads and closes their pipe ends within
+/// one poll interval on Unix, so a descendant inheriting a
+/// pipe cannot leave a detached thread (or the payload copy
+/// it holds) lingering until the pipe happens to close.
 fn run_child_bounded(
     command: &mut Command,
     input: Option<&[u8]>,
@@ -902,12 +994,35 @@ fn run_child_bounded(
         .map_err(|error| format!("cannot run system {label}: {error}"))?;
     let deadline = std::time::Instant::now() + timeout;
 
+    // Nonblocking pipe ends before any thread spawns, so
+    // every pipe thread can observe the abandon flag.
+    let nonblocking = (|| -> std::io::Result<()> {
+        if let Some(pipe) = &child.stdin {
+            set_pipe_nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &child.stdout {
+            set_pipe_nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &child.stderr {
+            set_pipe_nonblocking(pipe)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = nonblocking {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("cannot set nonblocking pipes for {label}: {error}"));
+    }
+    let abandon = Arc::new(AtomicBool::new(false));
+    let _abandon_on_return = AbandonOnDrop(abandon.clone());
+
     // Drain both outputs immediately, before any input moves.
     // Capture is capped, but draining is not: past the cap the
     // excess is discarded and flagged, so the child never
     // blocks on a full pipe the caller stopped reading.
     fn read_bounded<R: Read + Send + 'static>(
         reader: Option<R>,
+        abandon: Arc<AtomicBool>,
     ) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -916,34 +1031,80 @@ fn run_child_bounded(
             let mut overflow = false;
             if let Some(mut reader) = reader {
                 let mut chunk = [0u8; 8192];
-                loop {
+                while !abandon.load(Ordering::SeqCst) {
                     match reader.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(read) => {
                             let keep = (cap - buffer.len()).min(read);
                             buffer.extend_from_slice(&chunk[..keep]);
                             overflow |= keep < read;
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
                     }
                 }
             }
+            // The pipe end drops with `reader` above, before
+            // the result is reported.
             let _ = sender.send((buffer, overflow));
         });
         receiver
     }
-    let stdout = read_bounded(child.stdout.take());
-    let stderr = read_bounded(child.stderr.take());
+    let stdout = read_bounded(child.stdout.take(), abandon.clone());
+    let stderr = read_bounded(child.stderr.take(), abandon.clone());
 
     // Deliver the input concurrently; its completion (or
     // failure) is polled beside the child's exit under the
-    // same deadline.
+    // same deadline. The write loop is manual so a
+    // nonblocking pipe's partial writes and would-block
+    // pauses are handled chunk by chunk, with the abandon
+    // flag checked between them.
     let writer = input.map(|input| {
         let (sender, receiver) = std::sync::mpsc::channel::<std::io::Result<()>>();
         let stdin = child.stdin.take();
         let owned = input.to_vec();
+        let abandon = abandon.clone();
         std::thread::spawn(move || {
             let result = match stdin {
-                Some(mut stdin) => stdin.write_all(&owned),
+                Some(mut stdin) => {
+                    let mut offset = 0;
+                    let mut result = Ok(());
+                    while offset < owned.len() {
+                        if abandon.load(Ordering::SeqCst) {
+                            result = Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "input delivery abandoned",
+                            ));
+                            break;
+                        }
+                        match stdin.write(&owned[offset..]) {
+                            Ok(0) => {
+                                result = Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "stdin accepted no bytes",
+                                ));
+                                break;
+                            }
+                            Ok(written) => offset += written,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(error) => {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    // Close stdin before reporting completion,
+                    // so the child sees end of input as soon
+                    // as delivery is known to have finished.
+                    drop(stdin);
+                    result
+                }
                 None => Err(std::io::Error::other("stdin unavailable")),
             };
             let _ = sender.send(result);
@@ -2724,8 +2885,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let present = dir.join("gpg");
         std::fs::write(&present, b"not a real gpg").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755)).unwrap();
         let candidates = vec![missing[0].clone(), present.clone()];
         assert_eq!(locate_gnupg_program("gpg", &candidates).unwrap(), present);
+        // A present but not executable file at an earlier
+        // location does not shadow a working later one, and
+        // alone it is named in the refusal instead of being
+        // spawned into an anonymous permission failure.
+        #[cfg(unix)]
+        {
+            let shadow = dir.join("shadow-gpg");
+            std::fs::write(&shadow, b"not executable").unwrap();
+            std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                locate_gnupg_program("gpg", &[shadow.clone(), present.clone()]).unwrap(),
+                present
+            );
+            let error = locate_gnupg_program("gpg", std::slice::from_ref(&shadow)).unwrap_err();
+            assert!(error.contains("not executable"), "{error}");
+            assert!(error.contains(&shadow.display().to_string()), "{error}");
+        }
         // Every platform candidate is an absolute system
         // location, never a bare program name.
         for name in ["gpg", "gpgconf"] {
@@ -2835,6 +3015,63 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("more than"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_holding_stdout_does_not_leave_a_lingering_reader() {
+        // The child exits at once; a descendant holds stdout
+        // open and silent past the deadline, then writes. The
+        // run refuses at its deadline and the reader thread
+        // must stop and close its pipe end promptly after the
+        // return, so the descendant's late write meets a
+        // closed pipe instead of a detached reader still
+        // draining it.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-keyring-unit-{}-lingering-reader",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "(sleep 2; if /usr/bin/printf late; then echo ok > \"$1\"; \
+                 else echo epipe > \"$1\"; fi) & exit 0",
+                "sh",
+            ])
+            .arg(&marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = std::time::Instant::now();
+        let error = run_child_bounded(
+            &mut command,
+            None,
+            std::time::Duration::from_millis(300),
+            "gpg",
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let verdict = loop {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
+                break contents.trim().to_owned();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant never reported its late write"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert_eq!(
+            verdict, "epipe",
+            "the reader pipe end was still open for the descendant's late write"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

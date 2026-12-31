@@ -24,6 +24,7 @@ sha2 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 roxmltree = "0.20"

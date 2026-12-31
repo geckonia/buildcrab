@@ -1601,3 +1601,44 @@ fn vanished_intake_clears_its_standing_failure_on_acknowledge() {
         transport.quarantine_failures()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn vanished_intake_clears_its_standing_failure_on_empty_acknowledge() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("vanished-empty-ack");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    let worker_dir = WorkerDirectory::open(&root).unwrap();
+    let outcome = report("lib", "w1", 1, JobOutcome::Succeeded);
+    worker_dir.report_outcome(&outcome).unwrap();
+    let outcome_file = json_files(&transport.outcomes_dir())[0].clone();
+    fs::set_permissions(&outcome_file, fs::Permissions::from_mode(0o000)).unwrap();
+    let results = vec![IntakeResult {
+        report: outcome,
+        verdict: IntakeVerdict::Recorded {
+            terminal: Some(JobOutcome::Succeeded),
+        },
+    }];
+    assert!(transport.acknowledge_outcomes(&results).is_err());
+    assert_eq!(transport.quarantine_failures().len(), 1);
+
+    // An empty acknowledgement while the file still stands
+    // confirms nothing about it: the standing failure stays
+    // for the poll that can retry it.
+    transport.acknowledge_outcomes(&[]).unwrap();
+    assert_eq!(transport.quarantine_failures().len(), 1);
+
+    // Once the file has vanished, the empty acknowledgement's
+    // complete listing confirms the disappearance and clears
+    // the standing failure without waiting for a poll.
+    fs::set_permissions(&outcome_file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::remove_file(&outcome_file).unwrap();
+    transport.acknowledge_outcomes(&[]).unwrap();
+    assert!(
+        transport.quarantine_failures().is_empty(),
+        "a vanished intake file leaves no standing failure: {:?}",
+        transport.quarantine_failures()
+    );
+}

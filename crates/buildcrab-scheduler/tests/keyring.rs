@@ -1246,6 +1246,34 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
     ));
 }
 
+/// Short GnuPG home under the platform temp directory.
+/// GnuPG agent sockets have a short path limit; the test temp
+/// path on macOS exceeds it, so legacy homes stay short, and a
+/// hardcoded unix temp root does not exist on Windows.
+fn legacy_home(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("bcl-{}-{name}", std::process::id()))
+}
+
+fn prepare_legacy_home(name: &str) -> PathBuf {
+    let home = legacy_home(name);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    home
+}
+
+/// Whether system gpg can be spawned at all; a missing tool is
+/// an unavailable integration, not a test failure.
+fn gpg_available(home: &Path) -> bool {
+    std::process::Command::new("gpg")
+        .arg("--homedir")
+        .arg(home)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Generate one legacy key in a fresh GnuPG home and load its
 /// signer. Returns None when system gpg is unavailable, so the
 /// test judges the integration where the tool exists and does
@@ -1256,14 +1284,8 @@ fn legacy_signer(
     spec: &str,
     key_id: &str,
 ) -> Option<(OpenPgpGpgSigner, PathBuf, String)> {
-    // GnuPG agent sockets have a short path limit; the test
-    // temp path on macOS exceeds it, so legacy homes are short.
     let _ = dir;
-    let home = PathBuf::from(format!("/tmp/bcl-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir(&home).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = prepare_legacy_home(name);
     let generated = std::process::Command::new("gpg")
         .arg("--homedir")
         .arg(&home)
@@ -1403,11 +1425,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
     // primary refuses (it cannot sign), loading by the subkey
     // works and names the subkey's algorithm.
     {
-        let home = PathBuf::from(format!("/tmp/bcl-{}-certonly-home", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir(&home).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = prepare_legacy_home("certonly-home");
         let gpg = |args: &[&str]| {
             std::process::Command::new("gpg")
                 .arg("--homedir")
@@ -1416,7 +1434,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
                 .output()
                 .unwrap()
         };
-        if gpg(&["--version"]).status.success() {
+        if gpg_available(&home) {
             assert!(
                 gpg(&[
                     "--batch",
@@ -1478,7 +1496,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
     }
 
     for name in ["rsa-home", "dsa-home"] {
-        let _ = std::fs::remove_dir_all(format!("/tmp/bcl-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(legacy_home(name));
     }
     // Legacy keys are existing custody, never minted here.
     assert_eq!(
@@ -1498,11 +1516,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
 #[test]
 fn legacy_expired_certificate_judged_at_signing_time() {
     let dir = TempDir::new();
-    let home = PathBuf::from(format!("/tmp/bcl-{}-expiry-home", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir(&home).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = prepare_legacy_home("expiry-home");
     let gpg = |args: &[&str]| {
         std::process::Command::new("gpg")
             .arg("--homedir")
@@ -1511,7 +1525,7 @@ fn legacy_expired_certificate_judged_at_signing_time() {
             .output()
             .unwrap()
     };
-    if !gpg(&["--version"]).status.success() {
+    if !gpg_available(&home) {
         let _ = std::fs::remove_dir_all(&home);
         return;
     }

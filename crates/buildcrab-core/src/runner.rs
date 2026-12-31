@@ -265,13 +265,24 @@ impl StepText {
                     "root glob {pattern} directory cannot be listed: {error}"
                 ))
             })?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                return Err(RunnerError::Unsupported(format!(
-                    "root glob {pattern} matches a non-UTF-8 name; refusing"
-                )));
-            };
-            if glob_match(leaf, &name) {
-                names.push(name);
+            // Filter by the native name first: an
+            // unrelated non-UTF-8 filename must not fail
+            // the expansion; only a match that cannot be
+            // represented refuses.
+            let file_name = entry.file_name();
+            match file_name.to_str() {
+                Some(name) => {
+                    if glob_match(leaf, name) {
+                        names.push(name.to_owned());
+                    }
+                }
+                None => {
+                    if glob_match(leaf, &file_name.to_string_lossy()) {
+                        return Err(RunnerError::Unsupported(format!(
+                            "root glob {pattern} matches a non-UTF-8 name; refusing"
+                        )));
+                    }
+                }
             }
         }
         if names.is_empty() {
@@ -4540,8 +4551,12 @@ impl StepExecutor for ContainerExecutor {
         .with_extra_binds(self.extra_binds.clone());
         check_canonical_bind_sources(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
-        let invocation = build_invocation(&spec)
-            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        let invocation = match build_invocation(&spec) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                return Err(ExecutorError::invocation(error.to_string()));
+            }
+        };
         let outcome = self
             .executor
             .execute(&invocation, None)
@@ -4707,6 +4722,18 @@ impl StepExecutor for ContainerExecutor {
             CapturePreparation::Refused(outcome) => return Ok(outcome),
             CapturePreparation::Ready(capture) => Some(capture),
         };
+        // One deadline for probes and the invocation
+        // alike: each receives the remaining budget, so
+        // a step cannot take three times its bound.
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        let remaining = || {
+            deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        };
+        let abort_capture = || {
+            if let Some(capture) = &capture {
+                let _ = capture.abort();
+            }
+        };
         if let Some(capture) = &capture
             && capture.missing_program().is_some()
         {
@@ -4722,6 +4749,7 @@ impl StepExecutor for ContainerExecutor {
             // guessing from an exit code.
             let program = step.command.program();
             if !program.starts_with('/') {
+                abort_capture();
                 return Err(ExecutorError::unsupported(format!(
                     "unsupported: step {:?} declares a missing-program policy for \
                      relative program {program:?}, which the container executor \
@@ -4737,7 +4765,7 @@ impl StepExecutor for ContainerExecutor {
                     .map_err(|error| ExecutorError::invocation(error.to_string()))?;
                 let probe = self
                     .executor
-                    .execute(&probe_invocation, timeout)
+                    .execute(&probe_invocation, remaining())
                     .map_err(|error| ExecutorError::spawn(error.to_string()))?;
                 match probe.exit_code {
                     Some(0) if !probe.timed_out => Ok(true),
@@ -4754,25 +4782,37 @@ impl StepExecutor for ContainerExecutor {
                     ))),
                 }
             };
-            let present = probe(vec![
+            let present = match probe(vec![
                 "-e".to_owned(),
                 program.to_owned(),
                 "-o".to_owned(),
                 "-L".to_owned(),
                 program.to_owned(),
-            ])?;
+            ]) {
+                Ok(present) => present,
+                Err(error) => {
+                    abort_capture();
+                    return Err(error);
+                }
+            };
             if !present {
                 if let Some(outcome) = capture.missing_program_outcome() {
                     return Ok(outcome);
                 }
             } else {
-                let executable = probe(vec![
+                let executable = match probe(vec![
                     "-f".to_owned(),
                     program.to_owned(),
                     "-a".to_owned(),
                     "-x".to_owned(),
                     program.to_owned(),
-                ])?;
+                ]) {
+                    Ok(executable) => executable,
+                    Err(error) => {
+                        abort_capture();
+                        return Err(error);
+                    }
+                };
                 if !executable {
                     return Ok(capture.broken_program_outcome(&format!(
                         "program {program} is present in the container image but is \
@@ -4781,8 +4821,13 @@ impl StepExecutor for ContainerExecutor {
                 }
             }
         }
-        let invocation = build_invocation(&spec)
-            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        let invocation = match build_invocation(&spec) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                abort_capture();
+                return Err(ExecutorError::invocation(error.to_string()));
+            }
+        };
         // A declared capture spools the step's full
         // stdout host-side; publication never publishes
         // the bounded retention as the report.
@@ -4794,8 +4839,10 @@ impl StepExecutor for ContainerExecutor {
             None => (None, None),
         };
         let executed = match spool {
-            Some(spool) => self.executor.execute_spooled(&invocation, timeout, spool),
-            None => self.executor.execute(&invocation, timeout),
+            Some(spool) => self
+                .executor
+                .execute_spooled(&invocation, remaining(), spool),
+            None => self.executor.execute(&invocation, remaining()),
         };
         let outcome = match executed {
             Ok(outcome) => outcome,
@@ -4812,6 +4859,7 @@ impl StepExecutor for ContainerExecutor {
                 {
                     return Ok(capture.broken_program_outcome(&format!("cannot spawn: {error}")));
                 }
+                abort_capture();
                 return Err(ExecutorError::spawn(error.to_string()));
             }
         };
@@ -4959,6 +5007,35 @@ mod tests {
         let pattern = StepText::root_glob(PosixPath::new("/OTHER/demo-*.rpm").unwrap()).unwrap();
         let error = pattern.expand("/buildroot", &root.0).unwrap_err();
         assert!(error.to_string().contains("symlink"), "{error}");
+    }
+
+    // APFS refuses non-UTF-8 names outright, so the
+    // fixture only exists on Linux filesystems.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_glob_ignores_unrelated_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = TempRoot::new("glob-nonutf8");
+        let other = root.0.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("demo-1.changes"), "x").unwrap();
+        std::fs::write(
+            other.join(std::ffi::OsStr::from_bytes(b"unrelated-\xff.bin")),
+            "x",
+        )
+        .unwrap();
+        let pattern = StepText::root_glob(PosixPath::new("/OTHER/*.changes").unwrap()).unwrap();
+        assert_eq!(
+            pattern.expand("/buildroot", &root.0).unwrap(),
+            ["/buildroot/OTHER/demo-1.changes"]
+        );
+        // A non-UTF-8 name the pattern matches refuses.
+        std::fs::write(
+            other.join(std::ffi::OsStr::from_bytes(b"bad-\xff.changes")),
+            "x",
+        )
+        .unwrap();
+        assert!(pattern.expand("/buildroot", &root.0).is_err());
     }
 
     #[test]
@@ -7307,6 +7384,92 @@ mod tests {
         let error = executor.run_step(&step, None).unwrap_err();
         assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
         assert!(error.message.contains("host"), "{error}");
+    }
+
+    #[test]
+    fn container_probes_and_invocation_share_one_deadline() {
+        use crate::install::OutputCapture;
+
+        struct Slow {
+            timeouts: std::rc::Rc<std::cell::RefCell<Vec<Option<std::time::Duration>>>>,
+            fail: bool,
+        }
+        impl ProcessExecutor for Slow {
+            fn execute(
+                &mut self,
+                _invocation: &Invocation,
+                timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.timeouts.borrow_mut().push(timeout);
+                if self.fail {
+                    return Err(ProcessError {
+                        kind: std::io::ErrorKind::NotFound,
+                        message: "spawn failed".to_owned(),
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let root = TempRoot::new("container-deadline");
+        std::fs::create_dir_all(root.0.join("OTHER")).unwrap();
+        let timeouts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec(root.0.to_str().unwrap()),
+            Box::new(Slow {
+                timeouts: timeouts.clone(),
+                fail: false,
+            }),
+        )
+        .unwrap();
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", Vec::new()).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_missing_program_note("absent\n"),
+        );
+        let bound = std::time::Duration::from_secs(1);
+        executor.run_step(&step, Some(bound)).unwrap();
+        let recorded = timeouts.borrow();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        let budgets: Vec<std::time::Duration> =
+            recorded.iter().map(|timeout| timeout.unwrap()).collect();
+        assert!(budgets[0] <= bound, "{budgets:?}");
+        assert!(budgets[1] < budgets[0], "{budgets:?}");
+        assert!(budgets[2] < budgets[1], "{budgets:?}");
+        drop(recorded);
+        // Spawn failure after the spool exists, no
+        // missing-program policy: capture aborted, stale
+        // declared output cleared, no spool left.
+        std::fs::write(root.0.join("OTHER/rpmlint.log"), "stale\n").unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec(root.0.to_str().unwrap()),
+            Box::new(Slow {
+                timeouts: timeouts.clone(),
+                fail: true,
+            }),
+        )
+        .unwrap();
+        let step = Step::build(
+            "rpmlint",
+            BuildCommand::new("/usr/bin/rpmcrab", Vec::new()).unwrap(),
+        )
+        .with_output_capture(OutputCapture::new(
+            PosixPath::new("/OTHER/rpmlint.log").unwrap(),
+        ));
+        assert!(executor.run_step(&step, None).is_err());
+        assert!(!root.0.join("OTHER/rpmlint.log").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(root.0.join("OTHER"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

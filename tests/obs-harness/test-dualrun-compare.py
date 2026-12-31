@@ -323,7 +323,7 @@ def write_snapshot(root, arm=None, **overrides):
     (root / "binaries.tsv").write_text(
         "".join(
             f"{name}\t{snap.get('tsv_size_pad', '')}"
-            f"{len(raw_of(name))}"
+            f"{len(raw_of(name)) + snap.get('tsv_size_delta', {}).get(name, 0)}"
             f"\t{snap.get('binary_mtime', 1766000050)}\n"
             for name in sorted(snap["binaries"])
         )
@@ -367,6 +367,8 @@ def write_snapshot(root, arm=None, **overrides):
         return payload
 
     for name in snap["binaries"]:
+        if name in snap.get("omit_files", ()):
+            continue
         (root / "files" / name).write_bytes(raw_of(name))
         if name.endswith(".rpm"):
             (root / "rpm" / f"{name}.meta").write_text(meta_of(name))
@@ -1831,6 +1833,28 @@ run_case(
     {"no_rpmcrab_json": True},
     False,
     "lists no rpmcrab.json",
+)
+run_case(
+    "rpmcrab-json-listed-but-missing",
+    {"omit_files": ("rpmcrab.json",)},
+    False,
+    "rpmcrab.json' listed but unreadable",
+)
+run_case(
+    "rpmcrab-json-size-mismatch",
+    {"tsv_size_delta": {"rpmcrab.json": 1}},
+    False,
+    "rpmcrab.json' size",
+)
+run_case(
+    "rpmcrab-json-status-beside-summary-log",
+    {"rpmcrab_json": (
+        '{"program": "rpmcrab", "status": "absent", '
+        '"exit_code": 0, "findings": [], "summary": null, '
+        '"note": "rpmcrab not installed; skipping"}\n'
+    )},
+    False,
+    "not its note",
 )
 run_case(
     "rpmcrab-json-summary-disagrees",

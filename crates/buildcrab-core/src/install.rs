@@ -336,6 +336,11 @@ pub enum StepOp {
     DebBuildDatePin {
         source_dir: PosixPath,
         changelog: PosixPath,
+        /// Required after dpkg-buildpackage, which always
+        /// writes the .buildinfo/.changes pair; optional
+        /// after a build.script, which may write neither
+        /// but never exactly one of them.
+        required: bool,
     },
     /// Repackage built `.deb` files as baselibs variants.
     DebBaselibs {
@@ -1998,6 +2003,17 @@ impl PreparedOutputCapture {
         self.publish_note(&note, 1, "broken")
     }
 
+    /// Abandon a capture whose step never produced an
+    /// outcome to publish (spawn/wait failure, timeout
+    /// before publication): remove the spool and clear
+    /// every declared leaf, so neither the spool nor a
+    /// stale previous report stands. Returns one failure
+    /// line per leaf that could not clear.
+    pub fn abort(&self) -> Vec<String> {
+        self.cleanup_spool();
+        self.clear_declared()
+    }
+
     /// Publish the step's captured output as the declared
     /// files and frame the outcome output for the build
     /// log. The files land whatever the step's exit
@@ -2059,12 +2075,16 @@ impl PreparedOutputCapture {
         // The raw stdout source: the spool when the
         // executor spooled, else the outcome output a
         // fake or spool-less executor captured.
+        // Presence only: every reader below reopens the
+        // spool, because a cloned handle shares the file
+        // offset and the first reader would leave the
+        // next at EOF.
         let spool = match self.open_spool() {
-            Ok(spool) => spool,
+            Ok(spool) => spool.is_some(),
             Err(message) => {
                 spool_incomplete = true;
                 problems.push(format!("{}: {message}", self.step_id));
-                None
+                false
             }
         };
         let raw_fallback;
@@ -2075,35 +2095,33 @@ impl PreparedOutputCapture {
         ) = match self.capture.render {
             CaptureRender::Verbatim => {
                 let stderr = outcome.stderr.clone();
-                let primary: Box<dyn std::io::Read> = match &spool {
-                    Some(file) => match file.try_clone() {
-                        Ok(clone) => {
-                            Box::new(clone.chain(std::io::Cursor::new(stderr.into_bytes())))
+                let primary: Box<dyn std::io::Read> = if spool {
+                    match self.open_spool() {
+                        Ok(Some(file)) => {
+                            Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes())))
                         }
-                        Err(error) => {
+                        Ok(None) | Err(_) => {
                             spool_incomplete = true;
-                            problems.push(format!(
-                                "{}: cannot read capture spool: {error}",
-                                self.step_id
-                            ));
+                            problems.push(format!("{}: cannot read capture spool", self.step_id));
                             Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                         }
-                    },
-                    None => Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes())),
+                    }
+                } else {
+                    Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                 };
-                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
-                    (Some(file_decl), Some(file)) => match file.try_clone() {
-                        Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
-                        Err(error) => {
+                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
+                    (Some(file_decl), true) => match self.open_spool() {
+                        Ok(Some(file)) => Some(Box::new(file) as Box<dyn std::io::Read>),
+                        Ok(None) | Err(_) => {
                             spool_incomplete = true;
                             failures.push(format!(
-                                "{}: cannot read capture spool for machine artifact {}: {error}",
+                                "{}: cannot read capture spool for machine artifact {}",
                                 self.step_id, file_decl.path
                             ));
                             None
                         }
                     },
-                    (Some(_), None) => Some(Box::new(std::io::Cursor::new(
+                    (Some(_), false) => Some(Box::new(std::io::Cursor::new(
                         outcome.output.clone().into_bytes(),
                     ))),
                     (None, _) => None,
@@ -2117,40 +2135,43 @@ impl PreparedOutputCapture {
                 // primary report names the bound instead
                 // of truncating findings silently.
                 const RENDER_BOUND: u64 = 64 * 1024 * 1024;
-                let raw = match &spool {
-                    Some(file) => {
-                        use std::io::Read;
-                        let mut bytes = Vec::new();
-                        match file
-                            .try_clone()
-                            .and_then(|clone| clone.take(RENDER_BOUND + 1).read_to_end(&mut bytes))
-                        {
-                            Ok(_) => bytes,
-                            Err(error) => {
-                                spool_incomplete = true;
-                                problems.push(format!(
-                                    "{}: cannot read capture spool: {error}",
-                                    self.step_id
-                                ));
-                                Vec::new()
-                            }
-                        }
-                    }
-                    None => outcome.output.clone().into_bytes(),
-                };
-                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, &spool) {
-                    (Some(file_decl), Some(file)) => match file.try_clone() {
-                        Ok(clone) => Some(Box::new(clone) as Box<dyn std::io::Read>),
+                let raw = if spool {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    match self
+                        .open_spool()
+                        .and_then(|file| file.ok_or_else(|| "spool vanished".to_owned()))
+                        .and_then(|file| {
+                            file.take(RENDER_BOUND + 1)
+                                .read_to_end(&mut bytes)
+                                .map_err(|error| error.to_string())
+                        }) {
+                        Ok(_) => bytes,
                         Err(error) => {
                             spool_incomplete = true;
+                            problems.push(format!(
+                                "{}: cannot read capture spool: {error}",
+                                self.step_id
+                            ));
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    outcome.output.clone().into_bytes()
+                };
+                let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
+                    (Some(file_decl), true) => match self.open_spool() {
+                        Ok(Some(file)) => Some(Box::new(file) as Box<dyn std::io::Read>),
+                        Ok(None) | Err(_) => {
+                            spool_incomplete = true;
                             failures.push(format!(
-                                "{}: cannot read capture spool for machine artifact {}: {error}",
+                                "{}: cannot read capture spool for machine artifact {}",
                                 self.step_id, file_decl.path
                             ));
                             None
                         }
                     },
-                    (Some(_), None) => {
+                    (Some(_), false) => {
                         raw_fallback = raw.clone();
                         Some(Box::new(std::io::Cursor::new(raw_fallback)))
                     }
@@ -4513,6 +4534,86 @@ mod tests {
         let published = std::fs::read(root.join("OTHER/rpmlint.log")).unwrap();
         assert_eq!(published, whole);
         // The spool never outlives publication.
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("OTHER"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("spool"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spooled_capture_readers_each_start_at_zero() {
+        use std::io::Write as _;
+        // Rpmcrab render consumes the spool before the
+        // machine artifact publishes; verbatim stages the
+        // machine reader first. Both published files must
+        // carry the whole spool, never a shared-offset
+        // remainder.
+        let root = capture_root("spool-readers");
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer
+                .lock()
+                .unwrap()
+                .write_all(RPMCRAB_JSON.as_bytes())
+                .unwrap();
+        }
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "bounded\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap(),
+            RPMCRAB_JSON
+        );
+        assert!(
+            std::fs::read_to_string(root.join("OTHER/rpmlint.log"))
+                .unwrap()
+                .contains("demo.noarch: W: no-url-tag")
+        );
+        let verbatim = Step::build(
+            "tool",
+            BuildCommand::new("/usr/bin/tool", Vec::new()).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/report.log").unwrap())
+                .with_machine_artifact(PosixPath::new("/OTHER/report.json").unwrap()),
+        );
+        let capture = prepared_capture(&verbatim, &root);
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(b"whole spool\n").unwrap();
+        }
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "bounded\n".to_owned(),
+            stderr: "err\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/report.json")).unwrap(),
+            "whole spool\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/report.log")).unwrap(),
+            "whole spool\nerr\n"
+        );
+        // Abort removes the spool and clears stale leaves.
+        let capture = prepared_capture(&verbatim, &root);
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(b"partial").unwrap();
+        }
+        assert!(capture.abort().is_empty());
+        assert!(!root.join("OTHER/report.log").exists());
+        assert!(!root.join("OTHER/report.json").exists());
         let leftovers: Vec<_> = std::fs::read_dir(root.join("OTHER"))
             .unwrap()
             .filter_map(|entry| entry.ok())

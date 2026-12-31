@@ -31,7 +31,14 @@ fn registry_detects_and_declares_a_spec() {
     .unwrap();
     let declaration = backend.declare(&request).unwrap();
     assert_eq!(declaration.dependencies[0].name, "gcc");
-    assert_eq!(declaration.outputs.len(), 4);
+    assert_eq!(declaration.outputs.len(), 5);
+    assert!(
+        declaration
+            .outputs
+            .iter()
+            .any(|output| output.name == "rpmcrab.json"),
+        "machine lint artifact declared beside rpmlint.log"
+    );
 
     let plan = backend
         .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))

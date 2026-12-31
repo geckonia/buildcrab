@@ -490,6 +490,11 @@ impl RpmBackend {
                 kind: "rpmlint".into(),
                 name_is_placeholder: false,
             });
+            outputs.push(Output {
+                name: "rpmcrab.json".into(),
+                kind: "rpmcrab".into(),
+                name_is_placeholder: false,
+            });
         }
         if sidecar.is_some() {
             outputs.push(Output {
@@ -2506,42 +2511,15 @@ fn executor_join(directory: &Path, file_name: &str) -> Result<(String, bool), Ba
 /// skip either way. Present-but-broken is explicit
 /// under both policies, in the executors.
 fn rpmcrab_missing_program(config: &RpmConfig, request: &BuildRequest) -> MissingProgram {
-    let skip = || {
-        MissingProgram::Skip("rpmcrab not installed in build root; skipping rpmcrab\n".to_owned())
-    };
-    let fail = || {
+    if buildconfig::rpmcrab_provisioned_identity(config.macros(), request.distro()) {
         MissingProgram::Fail(
             "rpmcrab not installed in build root; this distro provisions rpmcrab, \
              refusing to skip lint\n"
                 .to_owned(),
         )
-    };
-    match buildconfig::rpmcrab_provisioned_macro_identity(config.macros()) {
-        Some(true) => return fail(),
-        Some(false) => return skip(),
-        None => {}
+    } else {
+        MissingProgram::Skip("rpmcrab not installed in build root; skipping rpmcrab\n".to_owned())
     }
-    let distro = request.distro();
-    let id = distro.id();
-    if id.contains("Factory") || id.contains("Tumbleweed") {
-        return fail();
-    }
-    if id.contains("Leap")
-        && let Some(release) = distro.release()
-        && let Some(major) = release
-            .split('.')
-            .next()
-            .and_then(|major| major.parse::<u64>().ok())
-    {
-        // Leap 42 predates the 15 numbering; it is the
-        // old-distro class, not a future major.
-        return if (15..42).contains(&major) {
-            fail()
-        } else {
-            skip()
-        };
-    }
-    skip()
 }
 
 /// The rpm `_topdir` implied by the contract layout: `SOURCES`,
@@ -3809,7 +3787,8 @@ stray prose
                 ("demo", "rpm"),
                 ("demo-devel", "rpm"),
                 ("demo", "srpm"),
-                ("rpmlint.log", "rpmlint")
+                ("rpmlint.log", "rpmlint"),
+                ("rpmcrab.json", "rpmcrab")
             ]
         );
     }
@@ -3832,7 +3811,8 @@ stray prose
                 ("demo-extra", "rpm"),
                 ("demo-extra-devel", "rpm"),
                 ("demo-extra", "srpm"),
-                ("rpmlint.log", "rpmlint")
+                ("rpmlint.log", "rpmlint"),
+                ("rpmcrab.json", "rpmcrab")
             ]
         );
     }
@@ -3926,6 +3906,25 @@ stray prose
             plan.artifact_specs()
                 .iter()
                 .any(|spec| spec.kind() == "rpmcrab")
+        );
+        // Declaration and plan agree: every required
+        // artifact kind the plan collects is a declared
+        // output, rpmcrab.json included.
+        for spec in plan.artifact_specs().iter().filter(|spec| spec.required()) {
+            assert!(
+                plan.declaration()
+                    .outputs
+                    .iter()
+                    .any(|output| output.kind == spec.kind()),
+                "required artifact kind {:?} undeclared",
+                spec.kind()
+            );
+        }
+        assert!(
+            plan.declaration()
+                .outputs
+                .iter()
+                .any(|output| output.name == "rpmcrab.json" && output.kind == "rpmcrab")
         );
         assert_eq!(plan.staging().len(), 2);
         // Without debuginfo the only macro operation is the

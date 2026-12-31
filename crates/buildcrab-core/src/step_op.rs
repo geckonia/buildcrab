@@ -40,7 +40,8 @@ pub fn run_op(
         StepOp::DebBuildDatePin {
             source_dir,
             changelog,
-        } => deb_build_date_pin(root, source_dir, changelog, env),
+            required,
+        } => deb_build_date_pin(root, source_dir, changelog, *required, env),
         StepOp::DebBaselibs {
             artifact_dir,
             changelog,
@@ -462,6 +463,7 @@ fn deb_build_date_pin(
     root: &Path,
     source_dir: &PosixPath,
     changelog: &PosixPath,
+    required: bool,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
     let (epoch, fields) = effective_epoch(&under_file(root, changelog)?, env);
@@ -566,12 +568,30 @@ fn deb_build_date_pin(
                 }
             }
         }
-        (None, _, _) => notes.push("no epoch declared or derivable; left as found".to_owned()),
-        (_, buildinfos, changes_files) => notes.push(format!(
-            "found {} .buildinfo and {} .changes beside the source; left as found",
-            buildinfos.len(),
-            changes_files.len()
-        )),
+        (None, [_], [_]) => notes.push("no epoch declared or derivable; left as found".to_owned()),
+        (None, _, _) if !required && buildinfos.is_empty() && changes_files.is_empty() => {
+            notes.push("no epoch declared or derivable; left as found".to_owned())
+        }
+        (_, buildinfos, changes_files) => {
+            // The pair policy is a verdict, not a note:
+            // required means exactly one of each, optional
+            // means neither or exactly one of each. A
+            // partial or multiplied pair fails the step
+            // instead of recording success over it.
+            if required || !buildinfos.is_empty() || !changes_files.is_empty() {
+                return Err(format!(
+                    "found {} .buildinfo and {} .changes beside the source; {}",
+                    buildinfos.len(),
+                    changes_files.len(),
+                    if required {
+                        "dpkg-buildpackage always writes the pair"
+                    } else {
+                        "a build.script writes neither or the pair, never a partial pair"
+                    }
+                ));
+            }
+            notes.push("no .buildinfo/.changes pair beside the source; left as found".to_owned());
+        }
     }
     Ok(record_outcome(serde_json::json!({
         "record": "deb-build-date-pin",
@@ -658,10 +678,25 @@ fn gzip_bytes(bytes: &[u8], level: u32) -> Result<Vec<u8>, String> {
 }
 
 fn gunzip_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    gunzip_bytes_bounded(bytes, MAX_ARCHIVE_TOTAL_BYTES)
+}
+
+/// Gunzip every member: APK v2 packages concatenate
+/// signature, control, and data gzip members, and a
+/// single-member decoder would silently drop the
+/// payload. Expansion past `limit` refuses instead of
+/// allocating the whole archive without bound.
+fn gunzip_bytes_bounded(bytes: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(bytes)
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(limit + 1)
         .read_to_end(&mut out)
         .map_err(|error| format!("gunzip failed: {error}"))?;
+    if out.len() as u64 > limit {
+        return Err(format!(
+            "gunzip expands past the {limit}-byte bound; refusing"
+        ));
+    }
     Ok(out)
 }
 
@@ -676,12 +711,18 @@ fn decompress_member(
     if name.ends_with(".gz") {
         gunzip_bytes(data)
     } else if name.ends_with(".zst") {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
+        let decoder = ruzstd::decoding::StreamingDecoder::new(data)
             .map_err(|error| format!("zstd decode failed: {error}"))?;
         let mut out = Vec::new();
         decoder
+            .take(MAX_ARCHIVE_TOTAL_BYTES + 1)
             .read_to_end(&mut out)
             .map_err(|error| format!("zstd decode failed: {error}"))?;
+        if out.len() as u64 > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!(
+                "zstd expands past the {MAX_ARCHIVE_TOTAL_BYTES}-byte bound; refusing"
+            ));
+        }
         Ok(out)
     } else if name.ends_with(".xz") {
         tool_decompress("xz", data, env)
@@ -730,6 +771,80 @@ struct TarEntryData {
 }
 
 fn read_tar(bytes: &[u8]) -> Result<Vec<TarEntryData>, String> {
+    // Concatenated tar segments (APK v2: signature,
+    // control, and data members, each a tar stream
+    // ending in zero blocks) parse segment by segment;
+    // a single archive reader stops at the first
+    // end-of-archive marker and drops the payload.
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        if bytes[offset..].iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let end = tar_segment_end(bytes, offset)?;
+        all.extend(read_tar_segment(&bytes[offset..end])?);
+        offset = end;
+    }
+    Ok(all)
+}
+
+/// End of the tar segment starting at `offset`: walk
+/// 512-byte header/data blocks to the zero-block
+/// end-of-archive marker, which the segment includes.
+fn tar_segment_end(bytes: &[u8], offset: usize) -> Result<usize, String> {
+    let mut cursor = offset;
+    loop {
+        if cursor >= bytes.len() || bytes[cursor..].iter().all(|byte| *byte == 0) {
+            return Ok(bytes.len());
+        }
+        let header = bytes
+            .get(cursor..cursor + 512)
+            .ok_or_else(|| "truncated tar header".to_owned())?;
+        if header.iter().all(|byte| *byte == 0) {
+            // One zero block may be padding between
+            // segments; consume the run and stop.
+            while bytes
+                .get(cursor..cursor + 512)
+                .is_some_and(|block| block.iter().all(|byte| *byte == 0))
+            {
+                cursor += 512;
+            }
+            return Ok(cursor);
+        }
+        let size = tar_header_size(header)?;
+        let data_blocks = size.div_ceil(512);
+        cursor = cursor
+            .checked_add(512)
+            .and_then(|next| next.checked_add(data_blocks * 512))
+            .filter(|next| *next <= bytes.len())
+            .ok_or_else(|| "truncated tar member".to_owned())?;
+    }
+}
+
+fn tar_header_size(header: &[u8]) -> Result<usize, String> {
+    let field = &header[124..136];
+    if field[0] & 0x80 != 0 {
+        // Base-256 size.
+        let mut size: u128 = u128::from(field[0] & 0x7f);
+        for byte in &field[1..] {
+            size = size
+                .checked_mul(256)
+                .and_then(|size| size.checked_add(u128::from(*byte)))
+                .ok_or_else(|| "tar member size overflows".to_owned())?;
+        }
+        return usize::try_from(size).map_err(|_| "tar member size overflows".to_owned());
+    }
+    let text = std::str::from_utf8(field)
+        .map_err(|_| "malformed tar member size".to_owned())?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if text.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(text, 8).map_err(|_| "malformed tar member size".to_owned())
+}
+
+fn read_tar_segment(bytes: &[u8]) -> Result<Vec<TarEntryData>, String> {
     let mut archive = tar::Archive::new(bytes);
     let mut entries = Vec::new();
     for entry in archive
@@ -1244,26 +1359,6 @@ fn export_origtar(
                 "recreated tree diverges from the tarball members (missing {missing:?}, extra {extra:?}); refusing the delta form"
             ));
         }
-        // The recreated tar carries the tarball's own
-        // member set exactly -- mtimes, hardlink
-        // members naming their target, modes -- now
-        // that the extracted tree is judged to match it.
-        let top_entries: Vec<TarEntryData> = members
-            .iter()
-            .map(|member| TarEntryData {
-                path: member.path.clone(),
-                mode: member.mode,
-                mtime: member.mtime,
-                kind: member.kind,
-                link: member.link.clone(),
-                data: member.data.clone(),
-            })
-            .collect();
-        write_plain(
-            &tmp.join("recreated.tar"),
-            &write_tar(&top_entries, u64::MAX)?,
-            0o644,
-        )?;
         let output = run_bounded_tool(
             "pristine-tar",
             &[
@@ -2435,6 +2530,23 @@ impl Manifest {
     }
 }
 
+/// Lines with terminators kept; a final unterminated
+/// line stays a line, empty input has none.
+fn byte_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&bytes[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    lines
+}
+
 fn deb_transform(
     root: &Path,
     sources_dir: &PosixPath,
@@ -2721,11 +2833,26 @@ fn deb_transform(
     if quilt {
         std::fs::create_dir_all(staging.join("debian/source"))
             .map_err(|error| format!("cannot create debian/source: {error}"))?;
-        write_plain(
-            &staging.join("debian/source/format"),
-            b"3.0 (quilt)\n",
-            0o644,
-        )?;
+        // A supplied format is judged, never silently
+        // overwritten: matching quilt stands, a
+        // conflicting format refuses naming it.
+        let format_path = staging.join("debian/source/format");
+        if format_path.exists() || std::fs::symlink_metadata(&format_path).is_ok() {
+            if !is_plain_file(&format_path) {
+                return Err(
+                    "supplied debian/source/format is not a regular file; refusing".to_owned(),
+                );
+            }
+            let supplied = read_text(&format_path)?;
+            if supplied.trim() != "3.0 (quilt)" {
+                return Err(format!(
+                    "supplied debian/source/format {:?} conflicts with the quilt transform; refusing to overwrite it",
+                    supplied.trim()
+                ));
+            }
+            notes.push("supplied debian/source/format already names 3.0 (quilt)".to_owned());
+        }
+        write_plain(&format_path, b"3.0 (quilt)\n", 0o644)?;
         for row in manifest.rows("patch") {
             // level, source name, patch name
             let (Some(patch_source), Some(patch)) = (row.get(1), row.get(2)) else {
@@ -2762,7 +2889,10 @@ fn deb_transform(
         )?;
         artifact_written = true;
     } else {
-        let mut diff = String::new();
+        // Byte-preserving: CRLF, a missing final
+        // newline, and non-UTF-8 bytes round-trip
+        // through the diff exactly.
+        let mut diff: Vec<u8> = Vec::new();
         let mut staging_entries = Vec::new();
         collect_tree(&staging, Path::new("."), &mut staging_entries)?;
         let mut files: Vec<&TarEntryData> = staging_entries
@@ -2781,26 +2911,32 @@ fn deb_transform(
             if old.as_deref() == Some(file.data.as_slice()) {
                 continue;
             }
-            let old_text = old
-                .as_deref()
-                .map(String::from_utf8_lossy)
-                .unwrap_or_default()
-                .into_owned();
-            let new_text = String::from_utf8_lossy(&file.data).into_owned();
-            let old_lines: Vec<&str> = old_text.lines().collect();
-            let new_lines: Vec<&str> = new_text.lines().collect();
-            diff.push_str(&format!(
-                "--- {top}.orig/{relative}\n+++ {top}/{relative}\n@@ -{},{old_count} +{},{new_count} @@\n",
-                if old_lines.is_empty() { 0 } else { 1 },
-                if new_lines.is_empty() { 0 } else { 1 },
-                old_count = old_lines.len(),
-                new_count = new_lines.len()
-            ));
+            let old_bytes: &[u8] = old.as_deref().unwrap_or_default();
+            let old_lines = byte_lines(old_bytes);
+            let new_lines = byte_lines(&file.data);
+            diff.extend_from_slice(
+                format!(
+                    "--- {top}.orig/{relative}\n+++ {top}/{relative}\n@@ -{},{old_count} +{},{new_count} @@\n",
+                    if old_lines.is_empty() { 0 } else { 1 },
+                    if new_lines.is_empty() { 0 } else { 1 },
+                    old_count = old_lines.len(),
+                    new_count = new_lines.len()
+                )
+                .as_bytes(),
+            );
             for line in &old_lines {
-                diff.push_str(&format!("-{line}\n"));
+                diff.push(b'-');
+                diff.extend_from_slice(line);
+                if !line.ends_with(b"\n") {
+                    diff.extend_from_slice(b"\n\\ No newline at end of file\n");
+                }
             }
             for line in &new_lines {
-                diff.push_str(&format!("+{line}\n"));
+                diff.push(b'+');
+                diff.extend_from_slice(line);
+                if !line.ends_with(b"\n") {
+                    diff.extend_from_slice(b"\n\\ No newline at end of file\n");
+                }
             }
         }
         for row in manifest.rows("patch") {
@@ -2810,10 +2946,10 @@ fn deb_transform(
             };
             let level: usize = level.parse().unwrap_or(1);
             let text = read_text_contained(root, &join_under(&src, patch)?)?;
-            diff.push_str(&rewrite_patch_headers(&text, level, &top));
+            diff.extend_from_slice(rewrite_patch_headers(&text, level, &top).as_bytes());
         }
         if !diff.is_empty() {
-            write_plain(&artifact_path, &gzip_bytes(diff.as_bytes(), 9)?, 0o644)?;
+            write_plain(&artifact_path, &gzip_bytes(&diff, 9)?, 0o644)?;
             artifact_written = true;
         }
     }
@@ -3177,6 +3313,64 @@ fn deb_obscpio(
     })))
 }
 
+/// Judge the changelog top entry identity against the
+/// `.dsc` source/version and the entry shape dpkg's
+/// parser requires: header with distributions and
+/// urgency, a body, and a trailer with a parseable
+/// date. A prefix match alone validates nothing past
+/// the version token.
+fn validate_changelog_identity(text: &str, source: &str, version: &str) -> Result<(), String> {
+    let prefix = format!("{source} ({version}) ");
+    let Some(rest) = text.strip_prefix(&prefix) else {
+        return Err(format!(
+            "debian/changelog top entry does not name {source} ({version}) from the .dsc; refusing to stamp"
+        ));
+    };
+    let mut lines = rest.lines();
+    let header = lines.next().unwrap_or_default();
+    let Some((distributions, metadata)) = header.split_once(';') else {
+        return Err(
+            "debian/changelog top entry header carries no urgency metadata; refusing to stamp"
+                .to_owned(),
+        );
+    };
+    if distributions.trim().is_empty()
+        || !metadata
+            .split(',')
+            .any(|field| field.trim().starts_with("urgency="))
+    {
+        return Err("debian/changelog top entry header is malformed; refusing to stamp".to_owned());
+    }
+    let mut trailer = None;
+    for line in lines {
+        if line.starts_with(" -- ") {
+            trailer = Some(line);
+            break;
+        }
+        // The next entry header before a trailer means
+        // this entry never closed.
+        if !line.is_empty() && !line.starts_with([' ', '\t']) {
+            return Err(
+                "debian/changelog top entry carries no trailer; refusing to stamp".to_owned(),
+            );
+        }
+    }
+    let Some(trailer) = trailer else {
+        return Err("debian/changelog top entry carries no trailer; refusing to stamp".to_owned());
+    };
+    let Some((maintainer, date)) = trailer[4..].rsplit_once("  ") else {
+        return Err(
+            "debian/changelog top entry trailer is malformed; refusing to stamp".to_owned(),
+        );
+    };
+    if maintainer.trim().is_empty() || parse_rfc2822(date.trim()).is_none() {
+        return Err(
+            "debian/changelog top entry trailer date does not parse; refusing to stamp".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn deb_stamp(
     root: &Path,
     extracted: &PosixPath,
@@ -3187,21 +3381,35 @@ fn deb_stamp(
     let extracted_dir = under_dir(root, extracted)?;
     let changelog = join_under(&extracted_dir, "debian/changelog")?;
     contained(root, &changelog)?;
-    let text = read_text(&changelog)?;
-    let prefix = format!("{source} ({version})");
-    let (rewritten, applied) = match text.strip_prefix(&prefix) {
-        Some(rest) => (format!("{source} ({stamped}){rest}"), true),
-        None => (text, false),
-    };
-    if applied {
-        write_plain(&changelog, rewritten.as_bytes(), file_mode(&changelog))?;
+    if !is_plain_file(&changelog) {
+        return Err(format!(
+            "debian/changelog {} is not a regular file; refusing to stamp",
+            changelog.display()
+        ));
     }
+    let text = read_text(&changelog)?;
+    validate_changelog_identity(&text, source, version)?;
+    let prefix = format!("{source} ({version})");
+    let rest = text
+        .strip_prefix(&prefix)
+        .expect("identity validated the prefix");
+    let rewritten = format!("{source} ({stamped}){rest}");
+    validate_changelog_identity(&rewritten, source, stamped)?;
+    write_plain(&changelog, rewritten.as_bytes(), file_mode(&changelog))?;
+    // Verify the stamped result as written before
+    // proceeding: a short or swapped write must not
+    // ride into the build as the stamped changelog.
+    let written = read_text(&changelog)?;
+    if written != rewritten {
+        return Err("debian/changelog stamp did not land as written; refusing".to_owned());
+    }
+    validate_changelog_identity(&written, source, stamped)?;
     Ok(record_outcome(serde_json::json!({
         "record": "deb-release-stamp",
         "source": source,
         "version": version,
         "stamped": stamped,
-        "applied": applied,
+        "applied": true,
     })))
 }
 
@@ -3248,6 +3456,7 @@ mod tests {
             &root,
             &PosixPath::new("/src").unwrap(),
             &PosixPath::new("/src/debian/changelog").unwrap(),
+            true,
             &BTreeMap::new(),
         )
         .unwrap();
@@ -3261,6 +3470,244 @@ mod tests {
         let changes = std::fs::read_to_string(root.join("hello_1.0-1_amd64.changes")).unwrap();
         assert!(changes.contains(&digest_hex("sha256", buildinfo.as_bytes())));
         assert!(changes.contains(&digest_hex("md5", buildinfo.as_bytes())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_date_pin_pair_policy() {
+        // Required (dpkg-buildpackage): the pair must be
+        // present whole. Optional (build.script): neither
+        // is fine, a partial pair never is.
+        for (required, files, ok) in [
+            (true, vec![], false),
+            (true, vec!["a.buildinfo"], false),
+            (true, vec!["a.changes"], false),
+            (false, vec![], true),
+            (false, vec!["a.buildinfo"], false),
+            (false, vec!["a.changes"], false),
+            (
+                false,
+                vec!["a.buildinfo", "b.buildinfo", "a.changes"],
+                false,
+            ),
+        ] {
+            let root = temp_root("date-pin-policy");
+            std::fs::create_dir_all(root.join("src/debian")).unwrap();
+            std::fs::write(
+                root.join("src/debian/changelog"),
+                "hello (1.0-1) unstable; urgency=medium\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n",
+            )
+            .unwrap();
+            for file in &files {
+                std::fs::write(root.join(file), "x\n").unwrap();
+            }
+            let result = deb_build_date_pin(
+                &root,
+                &PosixPath::new("/src").unwrap(),
+                &PosixPath::new("/src/debian/changelog").unwrap(),
+                required,
+                &BTreeMap::new(),
+            );
+            assert_eq!(result.is_ok(), ok, "{required} {files:?}: {result:?}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn concatenated_gzip_and_tar_members_read_whole() {
+        // APK v2 shape: signature, control, and data as
+        // separate gzip members, each a tar segment. The
+        // payload member must not be dropped.
+        let segment = |path: &str, data: &[u8]| {
+            write_tar(
+                &[TarEntryData {
+                    path: path.to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: data.to_vec(),
+                }],
+                10,
+            )
+            .unwrap()
+        };
+        let mut apk = gzip_bytes(&segment(".SIGN.RSA.key", b"sig"), 9).unwrap();
+        apk.extend(gzip_bytes(&segment(".PKGINFO", b"pkgname = hello\n"), 9).unwrap());
+        apk.extend(gzip_bytes(&segment("usr/bin/hello", b"payload"), 9).unwrap());
+        let plain = gunzip_bytes(&apk).unwrap();
+        let entries = read_tar(&plain).unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, [".SIGN.RSA.key", ".PKGINFO", "usr/bin/hello"]);
+        assert_eq!(entries[2].data, b"payload");
+        // Expansion is bounded before the whole archive
+        // is allocated.
+        assert!(gunzip_bytes_bounded(&apk, 16).is_err());
+        assert!(gunzip_bytes_bounded(&apk, plain.len() as u64).is_ok());
+    }
+
+    #[test]
+    fn deb_stamp_judges_identity_and_verifies() {
+        let root = temp_root("deb-stamp");
+        std::fs::create_dir_all(root.join("src/debian")).unwrap();
+        let changelog = root.join("src/debian/changelog");
+        let good = "hello (1.0-1) unstable; urgency=medium\n\n  * x\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n";
+        std::fs::write(&changelog, good).unwrap();
+        // Mismatched source/version refuses, never a
+        // successful applied:false.
+        assert!(
+            deb_stamp(
+                &root,
+                &PosixPath::new("/src").unwrap(),
+                "other",
+                "1.0-1",
+                "1.0-2"
+            )
+            .is_err()
+        );
+        assert!(
+            deb_stamp(
+                &root,
+                &PosixPath::new("/src").unwrap(),
+                "hello",
+                "9.9",
+                "1.0-2"
+            )
+            .is_err()
+        );
+        // Matching prefix, malformed rest refuses.
+        std::fs::write(&changelog, "hello (1.0-1) unstable\nno trailer\n").unwrap();
+        assert!(
+            deb_stamp(
+                &root,
+                &PosixPath::new("/src").unwrap(),
+                "hello",
+                "1.0-1",
+                "1.0-2"
+            )
+            .is_err()
+        );
+        // Good identity stamps and verifies as written.
+        std::fs::write(&changelog, good).unwrap();
+        let outcome = deb_stamp(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            "hello",
+            "1.0-1",
+            "1.0-2",
+        )
+        .unwrap();
+        assert!(outcome.output.contains("\"applied\":true"));
+        assert!(
+            std::fs::read_to_string(&changelog)
+                .unwrap()
+                .starts_with("hello (1.0-2) unstable; urgency=medium")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deb_transform_format_and_diff_bytes() {
+        // Quilt: a conflicting supplied format refuses;
+        // a matching one stands. Diff: CRLF, no final
+        // newline, and non-UTF-8 bytes round-trip.
+        let changelog = "hello (1.0-1) unstable; urgency=medium\n\n  * x\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n";
+        let make = |format: &str, supplied: Option<&str>, extra: &[u8]| {
+            let root = temp_root("deb-transform-bytes");
+            let src = root.join("SOURCES");
+            let build = root.join("BUILD");
+            let out = build.join("deb-transform");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            let mut entries = vec![
+                TarEntryData {
+                    path: "hello-1.0/debian/changelog".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: changelog.as_bytes().to_vec(),
+                },
+                TarEntryData {
+                    path: "hello-1.0/debian/control".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: b"Source: hello\n".to_vec(),
+                },
+                TarEntryData {
+                    path: "hello-1.0/data.bin".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: extra.to_vec(),
+                },
+            ];
+            if let Some(supplied) = supplied {
+                entries.push(TarEntryData {
+                    path: "hello-1.0/debian/source/format".to_owned(),
+                    mode: 0o644,
+                    mtime: 5,
+                    kind: tar::EntryType::Regular,
+                    link: None,
+                    data: supplied.as_bytes().to_vec(),
+                });
+            }
+            let tar = write_tar(&entries, 10).unwrap();
+            std::fs::write(src.join("hello.tar.gz"), gzip_bytes(&tar, 9).unwrap()).unwrap();
+            std::fs::write(
+                out.join("manifest"),
+                format!(
+                    "format\t{format}\nsource\thello\nversion\t1.0-1\ntar\thello.tar.gz\norig\thello_1.0.orig.tar.gz\nartifact\thello_1.0-1.diff.gz\ndsc\thello_1.0-1.dsc\nchangelog\tnone\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(out.join("hello_1.0-1.dsc"), "Format: 1.0\nSource: hello\n").unwrap();
+            (root, out)
+        };
+        let run = |root: &Path| {
+            deb_transform(
+                root,
+                &PosixPath::new("/SOURCES").unwrap(),
+                &PosixPath::new("/BUILD").unwrap(),
+                &BTreeMap::new(),
+            )
+        };
+        let (root, _out) = make("quilt", Some("1.0\n"), b"x\n");
+        let error = run(&root).unwrap_err();
+        assert!(error.contains("conflicts"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        let (root, _out) = make("quilt", Some("3.0 (quilt)\n"), b"x\n");
+        assert!(run(&root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+        // The 1.0 diff carries the exact bytes: applying
+        // its +/- lines reproduces CRLF, the missing
+        // final newline marker, and non-UTF-8 content.
+        let payload: &[u8] = b"line one\r\n\xff\xfe binary\r\nlast no newline";
+        let (root, out) = make("diff", None, b"old\r\n");
+        // Orig tree differs from staging only through
+        // the changelog rewrite; plant the payload as a
+        // provided file so the diff must carry it whole.
+        std::fs::write(root.join("SOURCES/data.bin"), payload).unwrap();
+        let manifest = std::fs::read_to_string(out.join("manifest")).unwrap();
+        std::fs::write(out.join("manifest"), format!("{manifest}file\tdata.bin\n")).unwrap();
+        run(&root).unwrap();
+        let diff = gunzip_bytes(&std::fs::read(out.join("hello_1.0-1.diff.gz")).unwrap()).unwrap();
+        assert!(
+            diff.windows(payload.len()).any(|window| window == payload)
+                || diff
+                    .windows(b"\xff\xfe binary\r\n".len())
+                    .any(|window| window == b"\xff\xfe binary\r\n"),
+            "diff lost exact bytes: {:?}",
+            String::from_utf8_lossy(&diff)
+        );
+        assert!(
+            diff.windows(b"No newline at end of file".len())
+                .any(|window| window == b"No newline at end of file"),
+            "diff lacks the no-newline marker"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

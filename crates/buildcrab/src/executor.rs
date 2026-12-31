@@ -1945,8 +1945,14 @@ impl RootExecutor {
                         workdir.join(program)
                     } else if chroot && entry.starts_with('/') {
                         self.root.join(entry.trim_start_matches('/')).join(program)
-                    } else {
+                    } else if entry.starts_with('/') {
                         PathBuf::from(entry).join(program)
+                    } else {
+                        // A relative PATH entry resolves
+                        // against the step workdir, where
+                        // the child runs, never the engine
+                        // process directory.
+                        workdir.join(entry).join(program)
                     }
                 })
                 .collect()
@@ -2382,6 +2388,14 @@ impl StepExecutor for RootExecutor {
             },
             None => (None, None),
         };
+        // Every exit after spool creation that does not
+        // publish aborts the capture: spool removed,
+        // stale declared outputs cleared.
+        let abort_capture = || {
+            if let Some(capture) = &capture {
+                let _ = capture.abort();
+            }
+        };
         // Exact identity (real and effective) runs directly;
         // anything else goes through the drop helper, which
         // clears supplementary groups before assuming it.
@@ -2426,6 +2440,7 @@ impl StepExecutor for RootExecutor {
         }
         #[cfg(not(target_os = "linux"))]
         if step.umask.is_some() {
+            abort_capture();
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: step {:?} declares a umask, which the \
                  in-root executor sets through its Linux helper; \
@@ -2441,6 +2456,7 @@ impl StepExecutor for RootExecutor {
         } else {
             #[cfg(not(target_os = "linux"))]
             {
+                abort_capture();
                 return Err(ExecutorError::unsupported(format!(
                     "unsupported: step {:?} runs as {}; identity \
                      switching (setgroups/setgid/setuid) is not supported \
@@ -2456,6 +2472,7 @@ impl StepExecutor for RootExecutor {
             #[cfg(target_os = "linux")]
             {
                 let Some(helper) = &self.helper else {
+                    abort_capture();
                     return Err(ExecutorError::unsupported(format!(
                         "unsupported: step {:?} runs as {}; the engine \
                          cannot locate its own binary for the setgroups \
@@ -2468,12 +2485,16 @@ impl StepExecutor for RootExecutor {
                         }
                     )));
                 };
-                let denial = tempfile::NamedTempFile::new().map_err(|error| {
-                    ExecutorError::other(format!(
-                        "cannot create identity-drop report file for step {:?}: {error}",
-                        step.id
-                    ))
-                })?;
+                let denial = match tempfile::NamedTempFile::new() {
+                    Ok(denial) => denial,
+                    Err(error) => {
+                        abort_capture();
+                        return Err(ExecutorError::other(format!(
+                            "cannot create identity-drop report file for step {:?}: {error}",
+                            step.id
+                        )));
+                    }
+                };
                 command = Command::new(helper);
                 command
                     .arg(EXEC_AS_TOKEN)
@@ -2565,6 +2586,7 @@ impl StepExecutor for RootExecutor {
                 if let Some(cgroup) = step_cgroup.take() {
                     cgroup.finish();
                 }
+                abort_capture();
                 return Ok(StepOutcome {
                     exit_code: None,
                     signal: None,
@@ -2594,6 +2616,7 @@ impl StepExecutor for RootExecutor {
                         workdir.display()
                     )));
                 }
+                abort_capture();
                 return Err(ExecutorError::spawn(format!(
                     "cannot run {:?} in {}: {error}",
                     effective.program(),
@@ -2629,6 +2652,7 @@ impl StepExecutor for RootExecutor {
                     let bound = Instant::now() + READER_JOIN_BOUND;
                     collect_reader(&out_reader, "stdout", bound, &mut output, &mut spool_error);
                     collect_reader(&err_reader, "stderr", bound, &mut output, &mut spool_error);
+                    abort_capture();
                     return Err(ExecutorError::other(format!(
                         "cannot wait for step {:?}: {error}{output}",
                         step.id
@@ -2730,6 +2754,7 @@ impl StepExecutor for RootExecutor {
                 {
                     return Ok(capture.broken_program_outcome(&message));
                 }
+                abort_capture();
                 return Err(match kind {
                     "unsupported" => ExecutorError::unsupported(message),
                     _ => ExecutorError::spawn(message),
@@ -3436,6 +3461,60 @@ mod tests {
         assert!(log.contains("demo-0.9-202612280506.x86_64.rpm"), "{log}");
         assert!(!log.contains('*'), "{log}");
         assert!(!log.contains("RPMLINT report"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_entry_and_spawn_failure_cleanup() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Relative PATH entry resolves against the step
+        // workdir: bin/prog under the workdir is present,
+        // so the missing-program note must not publish.
+        let bin = dir.path().join("work/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prog"), "#!/bin/sh\necho ran-from-workdir\n").unwrap();
+        std::fs::set_permissions(bin.join("prog"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let step = Step::build("probe", BuildCommand::new("prog", Vec::new()).unwrap())
+            .with_workdir(PosixPath::new("/work").unwrap())
+            .with_env(BTreeMap::from([(
+                "PATH".to_owned(),
+                StepText::literal("bin"),
+            )]))
+            .with_output_capture(
+                OutputCapture::new(PosixPath::new("/OTHER/report.log").unwrap())
+                    .with_missing_program_note("absent\n"),
+            );
+        let mut exec = executor(dir.path());
+        let outcome = exec.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("OTHER/report.log")).unwrap(),
+            "ran-from-workdir\n"
+        );
+        // Spawn failure without a missing-program policy
+        // aborts the capture: stale declared output
+        // cleared, no spool left behind.
+        std::fs::write(dir.path().join("OTHER/report.log"), "stale\n").unwrap();
+        let step = Step::build(
+            "probe",
+            BuildCommand::new(dir.path().join("work").to_str().unwrap(), Vec::new()).unwrap(),
+        )
+        .with_output_capture(OutputCapture::new(
+            PosixPath::new("/OTHER/report.log").unwrap(),
+        ));
+        assert!(exec.run_step(&step, None).is_err());
+        assert!(!dir.path().join("OTHER/report.log").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path().join("OTHER"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

@@ -3096,8 +3096,11 @@ fn checksum_record_name(name: &str) -> Option<ChecksumRecordName> {
         }
     }
     for suffix in [
+        ".blake2b512",
         ".blake2b",
+        ".blake2s256",
         ".blake2s",
+        ".b2",
         ".blake2",
         ".b2sum",
         ".sha3-512",
@@ -7787,7 +7790,13 @@ fn pc_xml_attr(block: &str, attr: &str) -> Option<String> {
                 cursor = outside;
                 continue;
             }
-            None => return None,
+            // Only a decoy in this spelling: keep
+            // searching, a later candidate in another
+            // case may be the real attribute.
+            None => {
+                cursor = found + needle.len();
+                continue;
+            }
         }
         cursor = found + needle.len();
         let before = block[..found].chars().next_back();
@@ -12266,6 +12275,16 @@ echo ok
     }
 
     #[cfg(unix)]
+    #[test]
+    fn pc_xml_attr_skips_case_differing_markup_decoy() {
+        let block = r#"<!-- href="decoy" --><location HREF = "repodata/primary.xml.gz"/>"#;
+        assert_eq!(
+            pc_xml_attr(block, "href").as_deref(),
+            Some("repodata/primary.xml.gz")
+        );
+        assert_eq!(pc_xml_attr(r#"<!-- href="decoy" -->"#, "href"), None);
+    }
+
     #[test]
     fn productcompose_repomd_encoded_href_and_comment_positions() {
         // Percent-encoded and XML-entity hrefs resolve

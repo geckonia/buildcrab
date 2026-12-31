@@ -595,7 +595,7 @@ impl StepOp {
 /// executor error (the step could not run, or a probe
 /// could not prove its condition) are different
 /// failures: the first is a verdict, the second is
-/// indeterminate \u2014 no verdict was reached and any
+/// indeterminate — no verdict was reached and any
 /// artifact the step owed is missing. A step whose
 /// exit is advisory evidence but which owes a verdict
 /// or artifact declares `AllowExit`; only a wholly
@@ -4226,7 +4226,7 @@ mod tests {
         // The fallback-validator shape: the primary step
         // recorded its skip, the fallback's exit is
         // advisory (`AllowExit`), but its presence probe
-        // could not prove the primary absent \u2014 an
+        // could not prove the primary absent — an
         // executor error, indeterminate. Execution fails
         // with that error instead of succeeding on the
         // skip record alone with no fallback verdict,

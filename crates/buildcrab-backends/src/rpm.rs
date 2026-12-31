@@ -1125,9 +1125,9 @@ impl RpmBackend {
         // report is never parsed — and the build
         // proceeds (`AllowExit`: rpmlint's exit is
         // evidence, not a gate, but an executor error is
-        // indeterminate and fails \u2014 the container
+        // indeterminate and fails — the container
         // presence probe cannot prove rpmcrab absent, or
-        // rpmlint itself cannot be judged \u2014 never
+        // rpmlint itself cannot be judged — never
         // leaving the primary skip record with no
         // verdict); both tools absent
         // publishes the explicit no-validator note.

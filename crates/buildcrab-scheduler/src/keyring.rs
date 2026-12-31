@@ -183,8 +183,16 @@ impl KeyAlgorithm {
     /// encoding, and a key that is safe to verify against. For
     /// Ed25519 a weak (small-order) point is refused outright: it
     /// can carry a signature that verifies for almost every
-    /// message.
-    fn validate_public_key(self, key_id: &str, public_key: &str) -> Result<(), KeyringError> {
+    /// message. Returns the material's signing-key fingerprints
+    /// (legacy OpenPGP only; empty otherwise), computed from the
+    /// one certificate inspection validation already performs,
+    /// so duplicate-material checks never re-inspect a
+    /// certificate per comparison.
+    fn validate_public_key(
+        self,
+        key_id: &str,
+        public_key: &str,
+    ) -> Result<Vec<String>, KeyringError> {
         let invalid = || KeyringError::InvalidPublicKey {
             key_id: key_id.to_owned(),
         };
@@ -197,15 +205,16 @@ impl KeyAlgorithm {
                 if key.is_weak() {
                     return Err(invalid());
                 }
-                Ok(())
+                Ok(Vec::new())
             }
             KeyAlgorithm::OpenPgpRsa | KeyAlgorithm::OpenPgpDsa => {
                 let bytes =
                     decode_hex_bounded(public_key, MAX_OPENPGP_CERT_BYTES).ok_or_else(invalid)?;
-                if openpgp_certificate_algorithm(&bytes) == Some(self) {
-                    Ok(())
-                } else {
-                    Err(invalid())
+                match inspect_openpgp_certificate(&bytes) {
+                    Some((algorithm, keys)) if algorithm == self => {
+                        Ok(signing_fingerprints_of(&keys))
+                    }
+                    _ => Err(invalid()),
                 }
             }
         }
@@ -443,6 +452,14 @@ impl PublicKeyEntry {
     /// and the public key is exactly that algorithm's encoding
     /// of a key that is safe to verify against.
     pub fn validate(&self) -> Result<(), KeyringError> {
+        self.validate_with_fingerprints().map(|_| ())
+    }
+
+    /// [`validate`](PublicKeyEntry::validate), also returning
+    /// the signing-key fingerprints the one certificate
+    /// inspection computed, for keyring construction to reuse
+    /// in duplicate-material checks.
+    fn validate_with_fingerprints(&self) -> Result<Vec<String>, KeyringError> {
         validate_key_id(&self.key_id)?;
         let algorithm = supported_algorithm(&self.algorithm)?;
         validate_validity(self.validity)?;
@@ -740,14 +757,13 @@ impl TempGpgHome {
 impl Drop for TempGpgHome {
     fn drop(&mut self) {
         // Stop the home's agent instead of leaving it to linger.
-        let program = [
-            "/usr/bin/gpgconf",
-            "/usr/local/bin/gpgconf",
-            "/opt/homebrew/bin/gpgconf",
-        ]
-        .into_iter()
-        .find(|candidate| Path::new(candidate).is_file())
-        .unwrap_or("gpgconf");
+        // The same explicit system location as every other GnuPG
+        // invocation: never a PATH lookup, and a missing system
+        // gpgconf simply leaves the agent to its own timeout.
+        let Ok(program) = system_gnupg_program("gpgconf") else {
+            let _ = std::fs::remove_dir_all(&self.path);
+            return;
+        };
         let _ = Command::new(program)
             .current_dir(&self.path)
             .arg("--homedir")
@@ -758,6 +774,72 @@ impl Drop for TempGpgHome {
             .status();
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// System locations GnuPG is taken from, per platform, in
+/// preference order. PATH is never searched: a PATH-planted
+/// binary must never judge signatures or hold custody, so the
+/// executable is one of these explicit system locations or the
+/// operation refuses. Windows names the GnuPG4win install and
+/// the GnuPG Git for Windows ships, the two system shapes.
+fn gnupg_candidates(name: &str) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        [
+            r"C:\Program Files (x86)\GnuPG\bin",
+            r"C:\Program Files\GnuPG\bin",
+            r"C:\Program Files\Git\usr\bin",
+            r"C:\Program Files (x86)\Git\usr\bin",
+        ]
+        .iter()
+        .map(|dir| Path::new(dir).join(format!("{name}.exe")))
+        .collect()
+    }
+    #[cfg(unix)]
+    {
+        [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/opt/local/bin",
+        ]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = name;
+        Vec::new()
+    }
+}
+
+/// The first candidate that exists as a file, or a clear
+/// refusal naming every location searched.
+fn locate_gnupg_program(name: &str, candidates: &[PathBuf]) -> Result<PathBuf, String> {
+    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    if candidates.is_empty() {
+        return Err(format!(
+            "cannot locate system {name}: no system GnuPG location is known for this platform"
+        ));
+    }
+    Err(format!(
+        "cannot locate system {name}: none of {} exists; \
+         install GnuPG in a system location (PATH is not searched)",
+        candidates
+            .iter()
+            .map(|candidate| candidate.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// The system GnuPG program `name` (`gpg`, `gpgconf`) at its
+/// explicit platform location, or a clear refusal.
+fn system_gnupg_program(name: &str) -> Result<PathBuf, String> {
+    locate_gnupg_program(name, &gnupg_candidates(name))
 }
 
 /// Run system GnuPG with fixed arguments. No shell is involved,
@@ -774,16 +856,7 @@ fn run_gpg(
     arguments: &[&str],
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
-    // System GnuPG by absolute path where one exists, so a
-    // PATH-planted binary never judges signatures.
-    let program = [
-        "/usr/bin/gpg",
-        "/usr/local/bin/gpg",
-        "/opt/homebrew/bin/gpg",
-    ]
-    .into_iter()
-    .find(|candidate| Path::new(candidate).is_file())
-    .unwrap_or("gpg");
+    let program = system_gnupg_program("gpg")?;
     let mut command = Command::new(program);
     command
         .current_dir(home)
@@ -798,53 +871,155 @@ fn run_gpg(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    run_child_bounded(
+        &mut command,
+        input,
+        std::time::Duration::from_secs(30),
+        "gpg",
+    )
+}
+
+/// Run one child with bounded capture and a hard deadline that
+/// covers input delivery as well as execution. Both outputs are
+/// drained from the moment the child spawns and the input is
+/// written on its own thread, so a child that stops reading a
+/// payload larger than the pipe buffer — or spews output while
+/// still being fed — can neither deadlock the caller nor hang
+/// it past the deadline: on timeout or write failure the child
+/// is killed and reaped before the refusal returns. Reader
+/// threads keep draining past the capture cap, discarding the
+/// excess, so a spewing child can neither fill memory nor
+/// deadlock on a full pipe; output past the cap is refused
+/// whole rather than truncated into acceptance.
+fn run_child_bounded(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
     let mut child = command
         .spawn()
-        .map_err(|error| format!("cannot run system gpg: {error}"))?;
-    if let Some(input) = input {
-        let mut stdin = child.stdin.take().ok_or("gpg stdin unavailable")?;
-        stdin
-            .write_all(input)
-            .map_err(|error| format!("cannot write to gpg: {error}"))?;
-    }
-    // Bounded capture and a hard timeout: a wedged or spewing
-    // gpg fails closed instead of hanging custody or filling
-    // memory. Reader threads cap each stream.
-    fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+        .map_err(|error| format!("cannot run system {label}: {error}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+
+    // Drain both outputs immediately, before any input moves.
+    // Capture is capped, but draining is not: past the cap the
+    // excess is discarded and flagged, so the child never
+    // blocks on a full pipe the caller stopped reading.
+    fn read_bounded<R: Read + Send + 'static>(
+        reader: Option<R>,
+    ) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let cap = MAX_OPENPGP_CERT_BYTES + MAX_OPENPGP_SIGNATURE_BYTES;
             let mut buffer = Vec::new();
-            let _ = reader
-                .by_ref()
-                .take((MAX_OPENPGP_CERT_BYTES + MAX_OPENPGP_SIGNATURE_BYTES) as u64)
-                .read_to_end(&mut buffer);
-            buffer
-        })
+            let mut overflow = false;
+            if let Some(mut reader) = reader {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            let keep = (cap - buffer.len()).min(read);
+                            buffer.extend_from_slice(&chunk[..keep]);
+                            overflow |= keep < read;
+                        }
+                    }
+                }
+            }
+            let _ = sender.send((buffer, overflow));
+        });
+        receiver
     }
-    let stdout = child.stdout.take().map(read_bounded);
-    let stderr = child.stderr.take().map(read_bounded);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let stdout = read_bounded(child.stdout.take());
+    let stderr = read_bounded(child.stderr.take());
+
+    // Deliver the input concurrently; its completion (or
+    // failure) is polled beside the child's exit under the
+    // same deadline.
+    let writer = input.map(|input| {
+        let (sender, receiver) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        let stdin = child.stdin.take();
+        let owned = input.to_vec();
+        std::thread::spawn(move || {
+            let result = match stdin {
+                Some(mut stdin) => stdin.write_all(&owned),
+                None => Err(std::io::Error::other("stdin unavailable")),
+            };
+            let _ = sender.send(result);
+        });
+        receiver
+    });
+    let mut write_result: Option<std::io::Result<()>> = None;
+
     let status = loop {
+        if write_result.is_none()
+            && let Some(receiver) = &writer
+            && let Ok(result) = receiver.try_recv()
+        {
+            write_result = Some(result);
+        }
+        if let Some(Err(error)) = &write_result {
+            // Input delivery failed: the child may still be
+            // running on a partial payload, so it is killed and
+            // reaped rather than left to finish unjudged.
+            let message = format!("cannot write to {label}: {error}");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(message);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("gpg timed out".to_owned());
+                return Err(format!("{label} timed out"));
             }
-            Err(error) => return Err(format!("cannot wait for gpg: {error}")),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for {label}: {error}"));
+            }
         }
     };
+
+    // The child has exited; the writer and readers must still
+    // finish inside the deadline (a grandchild inheriting a
+    // pipe must not hang custody past it).
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if write_result.is_none()
+        && let Some(receiver) = &writer
+    {
+        match receiver.recv_timeout(remaining) {
+            Ok(result) => write_result = Some(result),
+            Err(_) => return Err(format!("{label} timed out")),
+        }
+    }
+    if let Some(Err(error)) = &write_result {
+        return Err(format!("cannot write to {label}: {error}"));
+    }
+    let collect = |receiver: std::sync::mpsc::Receiver<(Vec<u8>, bool)>| {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        receiver.recv_timeout(remaining).ok()
+    };
+    let (Some((stdout, stdout_overflow)), Some((stderr, stderr_overflow))) =
+        (collect(stdout), collect(stderr))
+    else {
+        return Err(format!("{label} timed out"));
+    };
+    if stdout_overflow || stderr_overflow {
+        return Err(format!(
+            "{label} produced more than {} bytes of output",
+            MAX_OPENPGP_CERT_BYTES + MAX_OPENPGP_SIGNATURE_BYTES
+        ));
+    }
     Ok(std::process::Output {
         status,
-        stdout: stdout
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default(),
-        stderr: stderr
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -1006,22 +1181,35 @@ fn openpgp_verify_at(
     }) {
         return false;
     }
+    status
+        .lines()
+        .any(|line| validsig_matches(line, &fingerprints, algorithm))
+}
+
+/// Whether one GnuPG status line is a VALIDSIG for a binary
+/// document signature, SHA-256, under `algorithm`, issued by
+/// one of `fingerprints`. GnuPG's doc/DETAILS lists the
+/// trailing primary-key fingerprint as optional, so the
+/// complete line through sig-class (11 fields including the
+/// status prefix) and the form carrying the primary
+/// fingerprint (12) both count; anything shorter or longer is
+/// not the documented line and refuses.
+fn validsig_matches(line: &str, fingerprints: &[&str], algorithm: KeyAlgorithm) -> bool {
     // VALIDSIG <fpr> <date> <timestamp> <expire> <version>
-    // <reserved> <pubkey-algo> <hash-algo> <sig-class> <primary-fpr>
+    // <reserved> <pubkey-algo> <hash-algo> <sig-class>
+    // [<primary-fpr>]
+    let fields: Vec<&str> = line.split_whitespace().collect();
     let expected_id = openpgp_algorithm_id(algorithm);
-    status.lines().any(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        fields.len() >= 12
-            && fields[0] == "[GNUPG:]"
-            && fields[1] == "VALIDSIG"
-            && fingerprints.contains(&fields[2])
-            && fields[8].parse::<u32>().ok().is_some_and(|id| {
-                key_algorithm_from_openpgp_id(id) == Some(algorithm)
-                    && (expected_id == Some(id) || algorithm == KeyAlgorithm::OpenPgpRsa)
-            })
-            && fields[9] == "8"
-            && fields[10] == "00"
-    })
+    (fields.len() == 11 || fields.len() == 12)
+        && fields[0] == "[GNUPG:]"
+        && fields[1] == "VALIDSIG"
+        && fingerprints.contains(&fields[2])
+        && fields[8].parse::<u32>().ok().is_some_and(|id| {
+            key_algorithm_from_openpgp_id(id) == Some(algorithm)
+                && (expected_id == Some(id) || algorithm == KeyAlgorithm::OpenPgpRsa)
+        })
+        && fields[9] == "8"
+        && fields[10] == "00"
 }
 
 /// An existing legacy OpenPGP RSA or DSA signing key held in a
@@ -1632,41 +1820,39 @@ pub fn generate_key_file(
 /// ids is the twin that would defeat revoking either. Material
 /// is validated lowercase hex, so string equality is material
 /// equality.
+///
+/// OpenPGP certificates are non-canonical: the same signing
+/// key exports different bytes after a UID is added, so legacy
+/// material identity is the signing-key fingerprint set, never
+/// certificate-byte equality. A twin id carrying any of the
+/// same signing keys would defeat revocation. The fingerprint
+/// sets are the ones validation computed once per certificate
+/// (`held_fingerprints` parallel to `held`), reused here
+/// rather than re-inspecting a certificate per comparison.
 fn duplicate_material<'a>(
     held: &'a [PublicKeyEntry],
+    held_fingerprints: &[Vec<String>],
     entry: &PublicKeyEntry,
+    entry_fingerprints: &[String],
 ) -> Option<&'a PublicKeyEntry> {
-    // OpenPGP certificates are non-canonical: the same signing
-    // key exports different bytes after a UID is added, so
-    // legacy material identity is the signing-key fingerprint
-    // set, never certificate-byte equality. A twin id carrying
-    // any of the same signing keys would defeat revocation.
-    let entry_fingerprints = openpgp_signing_fingerprints(entry);
-    held.iter().find(|held| {
-        held.key_id != entry.key_id
-            && ((held.algorithm == entry.algorithm && held.public_key == entry.public_key)
-                || (!entry_fingerprints.is_empty()
-                    && openpgp_signing_fingerprints(held)
-                        .iter()
-                        .any(|fingerprint| entry_fingerprints.contains(fingerprint))))
-    })
+    held.iter()
+        .zip(held_fingerprints)
+        .find(|(held, held_fingerprints)| {
+            held.key_id != entry.key_id
+                && ((held.algorithm == entry.algorithm && held.public_key == entry.public_key)
+                    || (!entry_fingerprints.is_empty()
+                        && held_fingerprints
+                            .iter()
+                            .any(|fingerprint| entry_fingerprints.contains(fingerprint))))
+        })
+        .map(|(held, _)| held)
 }
 
-/// Signing-key fingerprints a legacy entry's certificate
-/// carries; empty for non-legacy or unjudgeable material.
-fn openpgp_signing_fingerprints(entry: &PublicKeyEntry) -> Vec<String> {
-    let Some(algorithm) = KeyAlgorithm::from_name(&entry.algorithm) else {
-        return Vec::new();
-    };
-    if !algorithm.is_legacy_openpgp() {
-        return Vec::new();
-    }
-    let Some(bytes) = decode_hex_bounded(&entry.public_key, MAX_OPENPGP_CERT_BYTES) else {
-        return Vec::new();
-    };
-    let Some((_, keys)) = inspect_openpgp_certificate(&bytes) else {
-        return Vec::new();
-    };
+/// Signing-key fingerprints a listed certificate carries: the
+/// non-revoked signing-capable keys, primary and subkey alike.
+/// Expiry does not remove a fingerprint: an expired signing
+/// key under a twin id is still the same material.
+fn signing_fingerprints_of(keys: &[ListedOpenPgpKey]) -> Vec<String> {
     keys.iter()
         .filter(|key| listed_key_can_sign(key))
         .filter_map(|key| key.fingerprint.clone())
@@ -1685,6 +1871,13 @@ fn openpgp_signing_fingerprints(entry: &PublicKeyEntry) -> Vec<String> {
 pub struct PublicKeyring {
     current_key_id: Option<String>,
     entries: Vec<PublicKeyEntry>,
+    /// Signing-key fingerprints per entry, parallel to
+    /// `entries`, computed once when the entry was validated
+    /// into the keyring. Duplicate-material checks reuse them
+    /// instead of re-inspecting every held certificate (a
+    /// fresh GnuPG home and process per inspection) on each
+    /// construction or addition.
+    signing_fingerprints: Vec<Vec<String>>,
 }
 
 impl PublicKeyring {
@@ -1698,11 +1891,17 @@ impl PublicKeyring {
         entries: Vec<PublicKeyEntry>,
         current_key_id: Option<String>,
     ) -> Result<Self, KeyringError> {
-        let mut entries = entries;
-        for entry in &entries {
-            entry.validate()?;
+        // Validate once per entry, keeping the signing
+        // fingerprints that validation's one certificate
+        // inspection computed; sorting carries them with their
+        // entries.
+        let mut validated: Vec<(PublicKeyEntry, Vec<String>)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let fingerprints = entry.validate_with_fingerprints()?;
+            validated.push((entry, fingerprints));
         }
-        entries.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        validated.sort_by(|a, b| a.0.key_id.cmp(&b.0.key_id));
+        let (entries, signing_fingerprints): (Vec<_>, Vec<_>) = validated.into_iter().unzip();
         for pair in entries.windows(2) {
             if pair[0].key_id == pair[1].key_id {
                 return Err(KeyringError::DuplicateKey {
@@ -1711,7 +1910,12 @@ impl PublicKeyring {
             }
         }
         for (index, entry) in entries.iter().enumerate() {
-            if let Some(existing) = duplicate_material(&entries[..index], entry) {
+            if let Some(existing) = duplicate_material(
+                &entries[..index],
+                &signing_fingerprints[..index],
+                entry,
+                &signing_fingerprints[index],
+            ) {
                 return Err(KeyringError::DuplicateKeyMaterial {
                     key_id: entry.key_id.clone(),
                     existing_key_id: existing.key_id.clone(),
@@ -1721,6 +1925,7 @@ impl PublicKeyring {
         let keyring = PublicKeyring {
             current_key_id: None,
             entries,
+            signing_fingerprints,
         };
         match current_key_id {
             None => Ok(keyring),
@@ -1764,8 +1969,13 @@ impl PublicKeyring {
     /// same material under a new id is refused too: it would
     /// keep verifying after the held id is revoked.
     pub fn add_entry(&mut self, entry: PublicKeyEntry) -> Result<(), KeyringError> {
-        entry.validate()?;
-        if let Some(existing) = duplicate_material(&self.entries, &entry) {
+        let fingerprints = entry.validate_with_fingerprints()?;
+        if let Some(existing) = duplicate_material(
+            &self.entries,
+            &self.signing_fingerprints,
+            &entry,
+            &fingerprints,
+        ) {
             return Err(KeyringError::DuplicateKeyMaterial {
                 key_id: entry.key_id,
                 existing_key_id: existing.key_id.clone(),
@@ -1780,6 +1990,7 @@ impl PublicKeyring {
             }),
             Err(index) => {
                 self.entries.insert(index, entry);
+                self.signing_fingerprints.insert(index, fingerprints);
                 Ok(())
             }
         }
@@ -2265,7 +2476,7 @@ impl fmt::Display for KeyringError {
                 write!(f, "encoding the generated key failed: {message}")
             }
             KeyringError::UnsupportedAlgorithm { algorithm } => {
-                write!(f, "keyring holds no {algorithm} keys")
+                write!(f, "unsupported key algorithm {algorithm}")
             }
             KeyringError::UnsupportedKeyFileAlgorithm { path, oid } => write!(
                 f,
@@ -2391,21 +2602,239 @@ mod tests {
     #[test]
     fn duplicate_material_is_keyed_by_algorithm_and_public_key() {
         let held = vec![entry("key-old", ED25519_ALGORITHM, &"ab".repeat(32))];
+        let held_fingerprints = vec![Vec::new()];
         // Same algorithm and material under a twin id duplicates.
         let twin = entry("key-twin", ED25519_ALGORITHM, &"ab".repeat(32));
         assert_eq!(
-            duplicate_material(&held, &twin).map(|held| held.key_id.as_str()),
+            duplicate_material(&held, &held_fingerprints, &twin, &[])
+                .map(|held| held.key_id.as_str()),
             Some("key-old")
         );
         // The same hex under a different algorithm is a different
         // key, not a twin: material identity includes the
         // algorithm that defines the encoding.
         let other_algorithm = entry("key-twin", "ml-dsa-65+ed25519", &"ab".repeat(32));
-        assert_eq!(duplicate_material(&held, &other_algorithm), None);
+        assert_eq!(
+            duplicate_material(&held, &held_fingerprints, &other_algorithm, &[]),
+            None
+        );
         // The same id re-offering its own material is the
         // duplicate-id refusal's business, not this one's.
         let itself = entry("key-old", ED25519_ALGORITHM, &"ab".repeat(32));
-        assert_eq!(duplicate_material(&held, &itself), None);
+        assert_eq!(
+            duplicate_material(&held, &held_fingerprints, &itself, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_material_matches_legacy_signing_fingerprints() {
+        // Non-canonical certificate bytes differ, but a shared
+        // signing fingerprint is the same material under a twin
+        // id. The fingerprint sets are the ones validation
+        // computed once; the check itself inspects nothing.
+        let fingerprint = "A".repeat(40);
+        let held = vec![entry("key-old", OPENPGP_RSA_ALGORITHM, &"ab".repeat(64))];
+        let held_fingerprints = vec![vec![fingerprint.clone()]];
+        let twin = entry("key-twin", OPENPGP_RSA_ALGORITHM, &"cd".repeat(64));
+        assert_eq!(
+            duplicate_material(
+                &held,
+                &held_fingerprints,
+                &twin,
+                std::slice::from_ref(&fingerprint),
+            )
+            .map(|held| held.key_id.as_str()),
+            Some("key-old")
+        );
+        // A distinct signing key is not a twin, and a legacy
+        // entry with no computed fingerprints does not match on
+        // fingerprints alone.
+        let distinct = entry("key-twin", OPENPGP_RSA_ALGORITHM, &"cd".repeat(64));
+        assert_eq!(
+            duplicate_material(&held, &held_fingerprints, &distinct, &["B".repeat(40)]),
+            None
+        );
+        assert_eq!(
+            duplicate_material(&held, &held_fingerprints, &distinct, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn validsig_accepts_optional_trailing_primary_fingerprint() {
+        let signing = "A".repeat(40);
+        let primary = "B".repeat(40);
+        let fingerprints = [signing.as_str()];
+        // Complete through sig-class: 11 fields with the status
+        // prefix, the form doc/DETAILS documents when the
+        // optional primary fingerprint is absent.
+        let without_primary =
+            format!("[GNUPG:] VALIDSIG {signing} 2026-01-01 1767225600 0 4 0 1 8 00");
+        assert!(validsig_matches(
+            &without_primary,
+            &fingerprints,
+            KeyAlgorithm::OpenPgpRsa
+        ));
+        // The same line carrying the trailing primary
+        // fingerprint: 12 fields.
+        let with_primary = format!("{without_primary} {primary}");
+        assert!(validsig_matches(
+            &with_primary,
+            &fingerprints,
+            KeyAlgorithm::OpenPgpRsa
+        ));
+        // The retained field checks still refuse: unknown
+        // signing fingerprint, wrong hash, wrong sig-class,
+        // wrong algorithm, a truncated line, and a line longer
+        // than the documented form.
+        for line in [
+            format!("[GNUPG:] VALIDSIG {primary} 2026-01-01 1767225600 0 4 0 1 8 00"),
+            format!("[GNUPG:] VALIDSIG {signing} 2026-01-01 1767225600 0 4 0 1 2 00"),
+            format!("[GNUPG:] VALIDSIG {signing} 2026-01-01 1767225600 0 4 0 1 8 01"),
+            format!("[GNUPG:] VALIDSIG {signing} 2026-01-01 1767225600 0 4 0 17 8 00"),
+            format!("[GNUPG:] VALIDSIG {signing} 2026-01-01 1767225600 0 4 0 1 8"),
+            format!("{with_primary} extra"),
+        ] {
+            assert!(
+                !validsig_matches(&line, &fingerprints, KeyAlgorithm::OpenPgpRsa),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn gnupg_location_is_explicit_and_never_a_path_fallback() {
+        // No candidate exists: a clear refusal naming the
+        // searched locations, never a bare "gpg" for PATH.
+        let missing = vec![
+            PathBuf::from("/nonexistent-buildcrab-test/gpg"),
+            PathBuf::from("/also-nonexistent-buildcrab-test/gpg"),
+        ];
+        let error = locate_gnupg_program("gpg", &missing).unwrap_err();
+        assert!(error.contains("cannot locate system gpg"), "{error}");
+        assert!(error.contains("/nonexistent-buildcrab-test/gpg"), "{error}");
+        assert!(error.contains("PATH is not searched"), "{error}");
+        // The first existing candidate wins.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-keyring-unit-{}-locate",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("gpg");
+        std::fs::write(&present, b"not a real gpg").unwrap();
+        let candidates = vec![missing[0].clone(), present.clone()];
+        assert_eq!(locate_gnupg_program("gpg", &candidates).unwrap(), present);
+        // Every platform candidate is an absolute system
+        // location, never a bare program name.
+        for name in ["gpg", "gpgconf"] {
+            for candidate in gnupg_candidates(name) {
+                assert!(candidate.is_absolute(), "{}", candidate.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_that_never_reads_input_times_out_and_is_reaped() {
+        // A payload far larger than the pipe buffer, a child
+        // that never reads stdin: input delivery is inside the
+        // deadline, so this refuses promptly instead of
+        // blocking in write_all, and the child is killed and
+        // reaped rather than left running its full sleep.
+        let payload = vec![b'x'; 1024 * 1024];
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = std::time::Instant::now();
+        let error = run_child_bounded(
+            &mut command,
+            Some(&payload),
+            std::time::Duration::from_millis(300),
+            "gpg",
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "deadline was not enforced: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_write_failure_kills_and_reaps() {
+        // The child exits without reading; delivering a payload
+        // larger than the pipe buffer fails, and the failure is
+        // reported instead of hanging or succeeding.
+        let payload = vec![b'x'; 1024 * 1024];
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exit 3"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = std::time::Instant::now();
+        let error = run_child_bounded(
+            &mut command,
+            Some(&payload),
+            std::time::Duration::from_secs(10),
+            "gpg",
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot write to gpg"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_outputs_drain_while_input_is_delivered() {
+        // cat echoes the payload: without concurrent draining,
+        // writing before reading deadlocks once both pipe
+        // buffers fill. The payload is larger than a pipe
+        // buffer and inside the capture cap, so it round-trips
+        // whole.
+        let payload = vec![b'x'; 128 * 1024];
+        let mut command = Command::new("/bin/cat");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_child_bounded(
+            &mut command,
+            Some(&payload),
+            std::time::Duration::from_secs(10),
+            "gpg",
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, payload);
+
+        // Output past the capture cap is drained and refused
+        // whole, never truncated into acceptance and never
+        // deadlocking the writer against a stopped reader.
+        let payload = vec![b'x'; 1024 * 1024];
+        let mut command = Command::new("/bin/cat");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = std::time::Instant::now();
+        let error = run_child_bounded(
+            &mut command,
+            Some(&payload),
+            std::time::Duration::from_secs(10),
+            "gpg",
+        )
+        .unwrap_err();
+        assert!(error.contains("more than"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

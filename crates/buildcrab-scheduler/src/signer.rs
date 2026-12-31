@@ -566,7 +566,8 @@ impl std::fmt::Display for SigningError {
                 repository,
             } => write!(
                 f,
-                "legacy algorithm {algorithm} is refused for {project}/{repository}:                  only named old-distro or PTF targets may use it"
+                "legacy algorithm {algorithm} is refused for {project}/{repository}: \
+                 only named old-distro or PTF targets may use it"
             ),
             SigningError::EmptySignature => write!(f, "signer returned an empty signature"),
             SigningError::MalformedRecord(reason) => {

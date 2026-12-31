@@ -749,8 +749,9 @@ impl Drop for TempGpgHome {
         .find(|candidate| Path::new(candidate).is_file())
         .unwrap_or("gpgconf");
         let _ = Command::new(program)
+            .current_dir(&self.path)
             .arg("--homedir")
-            .arg(&self.path)
+            .arg(".")
             .args(["--kill", "agent"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -762,7 +763,12 @@ impl Drop for TempGpgHome {
 /// Run system GnuPG with fixed arguments. No shell is involved,
 /// configuration files are ignored, and the caller supplies the
 /// home directory explicitly, so custody and verification never
-/// fall back to the operator's ambient keyring.
+/// fall back to the operator's ambient keyring. The process runs
+/// inside that home and names it "." rather than by path: the
+/// GnuPG shipped for Windows is an MSYS build that reads a native
+/// drive-letter path as a relative POSIX path, so spelling the
+/// home (or files in it, which callers name bare) as an absolute
+/// native path would point custody at a nonexistent directory.
 fn run_gpg(
     home: &Path,
     arguments: &[&str],
@@ -780,8 +786,9 @@ fn run_gpg(
     .unwrap_or("gpg");
     let mut command = Command::new(program);
     command
+        .current_dir(home)
         .arg("--homedir")
-        .arg(home)
+        .arg(".")
         .args(["--batch", "--yes", "--no-options", "--quiet"])
         .args(arguments)
         .stdin(if input.is_some() {
@@ -869,7 +876,7 @@ fn inspect_openpgp_certificate(
     std::fs::write(&cert_path, certificate).ok()?;
     let keys = gpg_listing(
         &home.path,
-        &["--with-colons", "--show-keys", cert_path.to_str()?],
+        &["--with-colons", "--show-keys", "certificate.gpg"],
     )
     .ok()?;
     if keys.iter().filter(|key| key.record == "pub").count() != 1 {
@@ -962,13 +969,9 @@ fn openpgp_verify_at(
     {
         return false;
     }
-    let (Some(cert), Some(sig), Some(data)) = (
-        cert_path.to_str(),
-        signature_path.to_str(),
-        payload_path.to_str(),
-    ) else {
-        return false;
-    };
+    // Bare names: run_gpg works inside the home (see its note on
+    // native Windows paths under the MSYS GnuPG build).
+    let (cert, sig, data) = ("certificate.gpg", "signature.gpg", "payload");
     match run_gpg(&home.path, &["--import", cert], None) {
         Ok(output) if output.status.success() => {}
         _ => return false,

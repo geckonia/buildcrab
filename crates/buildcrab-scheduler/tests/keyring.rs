@@ -1263,12 +1263,19 @@ fn prepare_legacy_home(name: &str) -> PathBuf {
     home
 }
 
+/// System gpg inside its home, named "." rather than by path:
+/// the Windows GnuPG is an MSYS build that reads a native
+/// drive-letter homedir as a relative POSIX path.
+fn gpg_command(home: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("gpg");
+    command.current_dir(home).arg("--homedir").arg(".");
+    command
+}
+
 /// Whether system gpg can be spawned at all; a missing tool is
 /// an unavailable integration, not a test failure.
 fn gpg_available(home: &Path) -> bool {
-    std::process::Command::new("gpg")
-        .arg("--homedir")
-        .arg(home)
+    gpg_command(home)
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success())
@@ -1286,9 +1293,7 @@ fn legacy_signer(
 ) -> Option<(OpenPgpGpgSigner, PathBuf, String)> {
     let _ = dir;
     let home = prepare_legacy_home(name);
-    let generated = std::process::Command::new("gpg")
-        .arg("--homedir")
-        .arg(&home)
+    let generated = gpg_command(&home)
         .args([
             "--batch",
             "--pinentry-mode",
@@ -1308,9 +1313,7 @@ fn legacy_signer(
         "gpg key generation failed: {}",
         String::from_utf8_lossy(&generated.stderr)
     );
-    let listing = std::process::Command::new("gpg")
-        .arg("--homedir")
-        .arg(&home)
+    let listing = gpg_command(&home)
         .args(["--batch", "--with-colons", "--list-secret-keys"])
         .output()
         .unwrap();
@@ -1393,9 +1396,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
         // Twin material: same signing key, certificate bytes
         // changed by adding a UID, is still the same material
         // and refused under a second id.
-        let added = std::process::Command::new("gpg")
-            .arg("--homedir")
-            .arg(&home)
+        let added = gpg_command(&home)
             .args([
                 "--batch",
                 "--pinentry-mode",
@@ -1426,14 +1427,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
     // works and names the subkey's algorithm.
     {
         let home = prepare_legacy_home("certonly-home");
-        let gpg = |args: &[&str]| {
-            std::process::Command::new("gpg")
-                .arg("--homedir")
-                .arg(&home)
-                .args(args)
-                .output()
-                .unwrap()
-        };
+        let gpg = |args: &[&str]| gpg_command(&home).args(args).output().unwrap();
         if gpg_available(&home) {
             assert!(
                 gpg(&[
@@ -1517,14 +1511,7 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
 fn legacy_expired_certificate_judged_at_signing_time() {
     let dir = TempDir::new();
     let home = prepare_legacy_home("expiry-home");
-    let gpg = |args: &[&str]| {
-        std::process::Command::new("gpg")
-            .arg("--homedir")
-            .arg(&home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let gpg = |args: &[&str]| gpg_command(&home).args(args).output().unwrap();
     if !gpg_available(&home) {
         let _ = std::fs::remove_dir_all(&home);
         return;

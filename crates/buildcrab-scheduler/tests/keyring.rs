@@ -1223,6 +1223,10 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
             ("SUSE:SLE-16:Update", "standard"),
             ("home:example", "standard"),
             ("openSUSE:Factory:PTF", "SLE_12"),
+            ("SUSE:PTF:Factory2024", "standard"),
+            ("SUSE:PTF", "SLES16SP1"),
+            ("SUSE:PTF", "Leap160"),
+            ("home:ptf", "Tumbleweed2025"),
         ] {
             assert!(
                 !algorithm_allowed_for_publish_target(algorithm, project, repository),
@@ -1241,7 +1245,12 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
 /// signer. Returns None when system gpg is unavailable, so the
 /// test judges the integration where the tool exists and does
 /// not fake it where it does not.
-fn legacy_signer(dir: &TempDir, name: &str, spec: &str, key_id: &str) -> Option<OpenPgpGpgSigner> {
+fn legacy_signer(
+    dir: &TempDir,
+    name: &str,
+    spec: &str,
+    key_id: &str,
+) -> Option<(OpenPgpGpgSigner, PathBuf, String)> {
     // GnuPG agent sockets have a short path limit; the test
     // temp path on macOS exceeds it, so legacy homes are short.
     let _ = dir;
@@ -1285,7 +1294,8 @@ fn legacy_signer(dir: &TempDir, name: &str, spec: &str, key_id: &str) -> Option<
             (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
         })
         .unwrap();
-    Some(OpenPgpGpgSigner::load(&home, &fingerprint, key_id, NEW_WINDOW).unwrap())
+    let signer = OpenPgpGpgSigner::load(&home, &fingerprint, key_id, NEW_WINDOW).unwrap();
+    Some((signer, home, fingerprint))
 }
 
 #[test]
@@ -1295,7 +1305,8 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
         ("rsa-home", "rsa2048", OPENPGP_RSA_ALGORITHM),
         ("dsa-home", "dsa1024", OPENPGP_DSA_ALGORITHM),
     ] {
-        let Some(signer) = legacy_signer(&dir, name, spec, "legacy-key") else {
+        let Some((signer, home, fingerprint)) = legacy_signer(&dir, name, spec, "legacy-key")
+        else {
             return;
         };
         assert_eq!(signer.algorithm(), algorithm);
@@ -1351,6 +1362,114 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
         let last = tampered.signature.pop().unwrap();
         tampered.signature.push(if last == '0' { '1' } else { '0' });
         assert!(keyring.verify_publish_set(&ptf, &tampered).is_err());
+
+        // Twin material: same signing key, certificate bytes
+        // changed by adding a UID, is still the same material
+        // and refused under a second id.
+        let added = std::process::Command::new("gpg")
+            .arg("--homedir")
+            .arg(&home)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-add-uid",
+                &fingerprint,
+                "Legacy Twin <twin@example.invalid>",
+            ])
+            .output()
+            .unwrap();
+        assert!(added.status.success());
+        let twin_signer =
+            OpenPgpGpgSigner::load(&home, &fingerprint, "legacy-twin", NEW_WINDOW).unwrap();
+        assert_ne!(twin_signer.public_key_hex(), signer.public_key_hex());
+        assert!(matches!(
+            PublicKeyring::new(
+                vec![signer.public_key_entry(), twin_signer.public_key_entry()],
+                None,
+            ),
+            Err(KeyringError::DuplicateKeyMaterial { .. })
+        ));
+    }
+
+    // Certify-only primary plus signing subkey: loading by the
+    // primary refuses (it cannot sign), loading by the subkey
+    // works and names the subkey's algorithm.
+    {
+        let home = PathBuf::from(format!("/tmp/bcl-{}-certonly-home", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gpg = |args: &[&str]| {
+            std::process::Command::new("gpg")
+                .arg("--homedir")
+                .arg(&home)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if gpg(&["--version"]).status.success() {
+            assert!(
+                gpg(&[
+                    "--batch",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    "",
+                    "--quick-gen-key",
+                    "Cert Only <cert@example.invalid>",
+                    "rsa2048",
+                    "cert",
+                    "never",
+                ])
+                .status
+                .success()
+            );
+            let listing = gpg(&["--batch", "--with-colons", "--list-secret-keys"]);
+            let primary = String::from_utf8_lossy(&listing.stdout)
+                .lines()
+                .find_map(|line| {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
+                })
+                .unwrap();
+            assert!(
+                gpg(&[
+                    "--batch",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    "",
+                    "--quick-add-key",
+                    &primary,
+                    "rsa2048",
+                    "sign",
+                    "never",
+                ])
+                .status
+                .success()
+            );
+            assert!(
+                OpenPgpGpgSigner::load(&home, &primary, "cert-key", NEW_WINDOW).is_err(),
+                "certify-only primary loaded as signer"
+            );
+            let listing = gpg(&["--batch", "--with-colons", "--list-secret-keys"]);
+            let fingerprints: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
+                })
+                .collect();
+            let subkey = fingerprints.iter().find(|fpr| *fpr != &primary).unwrap();
+            let signer = OpenPgpGpgSigner::load(&home, subkey, "cert-key", NEW_WINDOW).unwrap();
+            assert_eq!(signer.algorithm(), OPENPGP_RSA_ALGORITHM);
+            signer.public_key_entry().validate().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     for name in ["rsa-home", "dsa-home"] {

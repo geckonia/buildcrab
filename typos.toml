@@ -26,6 +26,9 @@ nd = "nd"
 siz = "siz"
 fre = "fre"
 
+# GnuPG colon-listing fingerprint record name.
+fpr = "fpr"
+
 [files]
 # Carried copy of the Leap 16.0 project config; spelling is upstream.
 extend-exclude = ["tests/obs-harness/corpus/leap.conf"]

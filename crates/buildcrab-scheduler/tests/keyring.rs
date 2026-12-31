@@ -3,8 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_scheduler::{
     Artifact, ED25519_ALGORITHM, Ed25519FileSigner, KeyFileSigner, KeyValidity, KeyringError,
-    PublicKeyEntry, PublicKeyring, PublishSet, SUPPORTED_KEY_ALGORITHMS, Signer, SigningError,
-    Verifier, generate_ed25519_key_file, generate_key_file, sign_publish_set, verify_publish_set,
+    OPENPGP_DSA_ALGORITHM, OPENPGP_RSA_ALGORITHM, OpenPgpGpgSigner, PublicKeyEntry, PublicKeyring,
+    PublishSet, SUPPORTED_KEY_ALGORITHMS, Signer, SigningError, Verifier,
+    algorithm_allowed_for_publish_target, generate_ed25519_key_file, generate_key_file,
+    sign_publish_set, verify_publish_set,
 };
 
 #[cfg(unix)]
@@ -969,10 +971,17 @@ fn entropy_and_encoding_failures_report_distinct_causes() {
 
 #[test]
 fn unknown_algorithms_fail_closed_everywhere() {
-    // The allowlist is code-side and currently Ed25519 only: a
+    // The allowlist is code-side and Ed25519 plus legacy OpenPGP RSA/DSA: a
     // plausible future name is unsupported until its dispatch
     // arms land, never negotiated down to Ed25519.
-    assert_eq!(SUPPORTED_KEY_ALGORITHMS, [ED25519_ALGORITHM]);
+    assert_eq!(
+        SUPPORTED_KEY_ALGORITHMS,
+        [
+            ED25519_ALGORITHM,
+            OPENPGP_RSA_ALGORITHM,
+            OPENPGP_DSA_ALGORITHM
+        ]
+    );
 
     let dir = TempDir::new();
     let signer = dir.signer("key.seed", 7, "key-1", OLD_WINDOW);
@@ -1179,4 +1188,185 @@ fn current_key_signing_binds_algorithm_and_material() {
         .sign_publish_set_with_current(dyn_signer, &set, 1_500)
         .unwrap();
     keyring.verify_publish_set(&set, &record).unwrap();
+}
+
+fn legacy_publish_set(project: &str, repository: &str) -> PublishSet {
+    PublishSet {
+        project: project.to_owned(),
+        repository: repository.to_owned(),
+        arch: "x86_64".to_owned(),
+        artifacts: vec![artifact("hello-1.0-1.x86_64.rpm", &"a".repeat(64))],
+    }
+}
+
+#[test]
+fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
+    for algorithm in [OPENPGP_RSA_ALGORITHM, OPENPGP_DSA_ALGORITHM] {
+        // Named old-distro and PTF targets may use legacy keys.
+        for (project, repository) in [
+            ("SUSE:Maintenance:1234", "SLE_12_SP5_Update"),
+            ("SUSE:PTF:Release", "SLES11"),
+            ("openSUSE:Leap:15.6:Update", "standard"),
+            ("home:example:ptf", "standard"),
+        ] {
+            assert!(
+                algorithm_allowed_for_publish_target(algorithm, project, repository),
+                "{algorithm} refused for {project}/{repository}"
+            );
+        }
+        // Modern and unnamed targets refuse, including a target
+        // naming both modern and legacy markers.
+        for (project, repository) in [
+            ("openSUSE:Factory", "standard"),
+            ("openSUSE:Tumbleweed", "standard"),
+            ("openSUSE:Leap:16.0", "standard"),
+            ("SUSE:SLE-16:Update", "standard"),
+            ("home:example", "standard"),
+            ("openSUSE:Factory:PTF", "SLE_12"),
+        ] {
+            assert!(
+                !algorithm_allowed_for_publish_target(algorithm, project, repository),
+                "{algorithm} allowed for {project}/{repository}"
+            );
+        }
+    }
+    assert!(algorithm_allowed_for_publish_target(
+        ED25519_ALGORITHM,
+        "openSUSE:Factory",
+        "standard"
+    ));
+}
+
+/// Generate one legacy key in a fresh GnuPG home and load its
+/// signer. Returns None when system gpg is unavailable, so the
+/// test judges the integration where the tool exists and does
+/// not fake it where it does not.
+fn legacy_signer(dir: &TempDir, name: &str, spec: &str, key_id: &str) -> Option<OpenPgpGpgSigner> {
+    // GnuPG agent sockets have a short path limit; the test
+    // temp path on macOS exceeds it, so legacy homes are short.
+    let _ = dir;
+    let home = PathBuf::from(format!("/tmp/bcl-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir(&home).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let generated = std::process::Command::new("gpg")
+        .arg("--homedir")
+        .arg(&home)
+        .args([
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-gen-key",
+            &format!("Legacy Test <{name}@example.invalid>"),
+            spec,
+            "sign",
+            "never",
+        ])
+        .output()
+        .ok()?;
+    assert!(
+        generated.status.success(),
+        "gpg key generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let listing = std::process::Command::new("gpg")
+        .arg("--homedir")
+        .arg(&home)
+        .args(["--batch", "--with-colons", "--list-secret-keys"])
+        .output()
+        .unwrap();
+    let fingerprint = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
+        })
+        .unwrap();
+    Some(OpenPgpGpgSigner::load(&home, &fingerprint, key_id, NEW_WINDOW).unwrap())
+}
+
+#[test]
+fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
+    let dir = TempDir::new();
+    for (name, spec, algorithm) in [
+        ("rsa-home", "rsa2048", OPENPGP_RSA_ALGORITHM),
+        ("dsa-home", "dsa1024", OPENPGP_DSA_ALGORITHM),
+    ] {
+        let Some(signer) = legacy_signer(&dir, name, spec, "legacy-key") else {
+            return;
+        };
+        assert_eq!(signer.algorithm(), algorithm);
+        let entry = signer.public_key_entry();
+        entry.validate().unwrap();
+        // The same certificate under the other legacy algorithm
+        // is refused: the entry algorithm is judged, not trusted.
+        let other = if algorithm == OPENPGP_RSA_ALGORITHM {
+            OPENPGP_DSA_ALGORITHM
+        } else {
+            OPENPGP_RSA_ALGORITHM
+        };
+        assert!(
+            PublicKeyEntry::with_algorithm(
+                "legacy-key",
+                other,
+                entry.public_key.clone(),
+                NEW_WINDOW,
+            )
+            .is_err()
+        );
+
+        let keyring = PublicKeyring::new(vec![entry], Some("legacy-key".to_owned())).unwrap();
+        let ptf = legacy_publish_set("SUSE:PTF:Release", "SLE_12_SP5_Update");
+        let record = keyring
+            .sign_publish_set_with_current(&signer, &ptf, 1_600)
+            .unwrap();
+        assert_eq!(record.algorithm, algorithm);
+        keyring.verify_publish_set(&ptf, &record).unwrap();
+        assert_eq!(
+            PublicKeyring::from_canonical_text(&keyring.to_canonical_text()).unwrap(),
+            keyring
+        );
+
+        // Factory can neither be legacy-signed nor verify a
+        // legacy record transplanted onto it.
+        let factory = legacy_publish_set("openSUSE:Factory", "standard");
+        assert!(matches!(
+            keyring.sign_publish_set_with_current(&signer, &factory, 1_600),
+            Err(KeyringError::Signing(
+                SigningError::LegacyAlgorithmRefused { .. }
+            ))
+        ));
+        assert!(matches!(
+            keyring.verify_publish_set(&factory, &record),
+            Err(KeyringError::Signing(
+                SigningError::LegacyAlgorithmRefused { .. }
+            ))
+        ));
+
+        // A tampered signature does not verify on the PTF target.
+        let mut tampered = record.clone();
+        let last = tampered.signature.pop().unwrap();
+        tampered.signature.push(if last == '0' { '1' } else { '0' });
+        assert!(keyring.verify_publish_set(&ptf, &tampered).is_err());
+    }
+
+    for name in ["rsa-home", "dsa-home"] {
+        let _ = std::fs::remove_dir_all(format!("/tmp/bcl-{}-{name}", std::process::id()));
+    }
+    // Legacy keys are existing custody, never minted here.
+    assert_eq!(
+        generate_key_file(
+            OPENPGP_DSA_ALGORITHM,
+            dir.join("never.seed"),
+            "legacy-key",
+            NEW_WINDOW,
+        )
+        .unwrap_err(),
+        KeyringError::GenerationUnsupported {
+            algorithm: OPENPGP_DSA_ALGORITHM.to_owned(),
+        }
+    );
 }

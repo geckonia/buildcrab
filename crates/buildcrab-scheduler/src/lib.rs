@@ -7,7 +7,7 @@
 //! decisions with persisted state and a typed worker protocol; the
 //! deployment module provides the concrete file store, directory
 //! worker transport, and cadence driver, and the keyring module
-//! provides Ed25519 file custody with rotation and revocation.
+//! provides Ed25519 file custody and legacy OpenPGP GnuPG custody with rotation and revocation.
 //! Architecture names and artifact kinds are opaque strings owned
 //! by the caller, matching the core crate's rule; capability names
 //! and EVRs are judged by the shared spec-model grammar. See
@@ -50,8 +50,8 @@ pub use formats::{
 pub use graph::{Constraints, JobId, JobOutcome, JobSpec, Schedule, solve};
 pub use keyring::{
     ED25519_ALGORITHM, Ed25519FileSigner, GeneratedEd25519Key, GeneratedKeyFile, KeyFileSigner,
-    KeyringError, PublicKeyEntry, PublicKeyring, SUPPORTED_KEY_ALGORITHMS,
-    generate_ed25519_key_file, generate_key_file,
+    KeyringError, OPENPGP_DSA_ALGORITHM, OPENPGP_RSA_ALGORITHM, OpenPgpGpgSigner, PublicKeyEntry,
+    PublicKeyring, SUPPORTED_KEY_ALGORITHMS, generate_ed25519_key_file, generate_key_file,
 };
 /// The parsed rich dependency [`DependencyExpr`] converts
 /// from, re-exported so a caller holding spec-model text
@@ -69,8 +69,9 @@ pub use service::{
     StepReport, WorkerTransport,
 };
 pub use signer::{
-    KeyValidity, SignatureRecord, Signer, SigningError, Verifier, publish_index_digest,
-    sign_publish_set, verify_publish_set,
+    KeyValidity, SignatureRecord, Signer, SigningError, Verifier,
+    algorithm_allowed_for_publish_target, publish_index_digest, sign_publish_set,
+    verify_publish_set,
 };
 
 /// A scheduler or publisher value that cannot be represented, or a

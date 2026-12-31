@@ -1258,6 +1258,7 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         "RSA_2048",
         "openpgp-dsa-sha1",
         "dsa1024",
+        "SHA256withDSA",
     ] {
         assert!(
             !algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
@@ -1281,6 +1282,9 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         "SHA512withEdDSA",
         "fn-dsa-512",
         "FNDSA",
+        "SHA256withML-DSA",
+        "SHA256withSLH-DSA",
+        "SHA384withFN-DSA",
     ] {
         assert!(
             algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
@@ -1411,6 +1415,19 @@ fn external_signer_and_verifier_get_the_same_family_decision() {
         sign_publish_set(&signer, &factory, 1_600),
         Err(SigningError::LegacyAlgorithmRefused { .. })
     ));
+    // The documented sha...with... spelling keeps the modern
+    // hyphenated family intact; an explicit Modern declaration
+    // is honoured on both sides.
+    let signer = ExternalSigner {
+        algorithm: "SHA256withML-DSA",
+        family: Some(SigningAlgorithmFamily::Modern),
+    };
+    let verifier = ExternalVerifier {
+        algorithm: "SHA256withML-DSA",
+        family: Some(SigningAlgorithmFamily::Modern),
+    };
+    let record = sign_publish_set(&signer, &factory, 1_600).unwrap();
+    verify_publish_set(&verifier, &factory, &record).unwrap();
 }
 
 /// Short GnuPG home under the platform temp directory.

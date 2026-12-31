@@ -252,6 +252,10 @@ old-distro or PTF (SLE/SLES 11 or 12, Leap 15, PTF); Factory,
 Tumbleweed, Leap 16, SLE 16, mixed, and unnamed targets refuse
 legacy signing and legacy verification alike, so a legacy
 signature cannot be downgraded onto a modern target.
+Certificate-internal revocation is absolute: a revoked legacy
+signing key verifies nothing, including records claiming a
+signing time before the revocation, unlike expiry which is
+judged at signing time.
 Dual-signing through a rotation
 overlap and hybrid post-quantum signing are tracked in
 [#486](https://github.com/geckonia/buildcrab/issues/486). The signed payload

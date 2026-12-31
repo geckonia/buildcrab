@@ -1,10 +1,11 @@
 //! Publisher signing over the canonical publish index.
 //!
-//! Key custody stays outside this crate: a [`Signer`] implementation
-//! owns the private key (a file, a service, an HSM) and only ever
-//! receives the deterministic payload bytes to sign. The core holds
-//! no key material and implements no signature algorithm; it fixes
-//! what is signed, how the record serializes, and when a signature
+//! Concrete custody is the keyring module: an Ed25519 seed file
+//! judged by permission before it is read, plus a public keyring
+//! with rotation and revocation. The [`Signer`]/[`Verifier`] traits
+//! remain the seam for external custody services; either way only
+//! deterministic payload bytes cross it, and this module fixes what
+//! is signed, how the record serializes, and when a signature
 //! counts as valid.
 //!
 //! Validity is judged at signing time. A signature is valid when
@@ -15,10 +16,9 @@
 //! cannot alter them or transplant a record to another key. The
 //! binding does not prove when signing happened: the key holder
 //! can sign a payload claiming any `signed_at` inside the window
-//! at any later time. This layer has no trusted timestamp,
-//! revocation, or freshness/rollback check; those belong to the
-//! custody and consumer layers that decide how keys are held and
-//! which records are accepted.
+//! at any later time. Revocation is judged by the keyring against the claimed
+//! signing time. Trusted timestamping and freshness/rollback
+//! checks are consumer policy.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

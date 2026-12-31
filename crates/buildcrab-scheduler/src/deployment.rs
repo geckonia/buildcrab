@@ -45,15 +45,9 @@
 //!   calls after the intake judgement is durably persisted, so an
 //!   unacknowledged report redelivers after a crash and judges
 //!   `Duplicate` against the recorded history.
-<<<<<<< HEAD
-//! - `quarantine/` — malformed outcome files (unparseable, unknown
-//!   fields, oversized, a symbolic link, or not a regular
-//!   file) are moved here with
-=======
 //! - `quarantine/` — malformed outcome files (unparsable, unknown
 //!   fields, oversized, unreadable, a symbolic link, or not a
 //!   regular file) are moved here with
->>>>>>> 57ddae9 (fix(scheduler): judge deployment and key files on opened handles)
 //!   their bytes preserved instead of being delivered or dropped,
 //!   and recorded in [`DirectoryWorkerTransport::quarantined`] for
 //!   the operator. A quarantine move that fails does not discard
@@ -182,7 +176,7 @@ pub enum DeploymentError {
         /// The underlying failure.
         source: io::Error,
     },
-    /// A stored file is not the value it must hold: unparseable,
+    /// A stored file is not the value it must hold: unparsable,
     /// unknown fields, empty, a symbolic link, or not a regular
     /// file. The file is left untouched, or quarantined when it
     /// is outcome intake.
@@ -335,7 +329,7 @@ impl std::error::Error for DeploymentError {
 /// an existing parent is left as the operator set it.
 ///
 /// `load` returns `None` only when the file does not exist. An
-/// empty, unparseable, unknown-field, oversized, symbolic-link,
+/// empty, unparsable, unknown-field, oversized, symbolic-link,
 /// or non-regular state file is refused as
 /// [`DeploymentError::Corrupt`] or [`DeploymentError::TooLarge`],
 /// and a parseable state with an unknown version or broken
@@ -893,7 +887,7 @@ impl WorkerTransport for DirectoryWorkerTransport {
                     if let Ok(report) = serde_json::from_slice::<OutcomeReport>(&bytes) {
                         candidates.push((entry, identity, report));
                     }
-                    // Unparseable intake is the next poll's to
+                    // Unparsable intake is the next poll's to
                     // quarantine; it cannot be the report being
                     // acknowledged.
                 }

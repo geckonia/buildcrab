@@ -22,6 +22,10 @@ optin = "optin"
 # SPDX license element (CC-BY-NC-ND: NoDerivatives).
 nd = "nd"
 
+# susetags field tags (=Siz:, +Fre:).
+siz = "siz"
+fre = "fre"
+
 [files]
 # Carried copy of the Leap 16.0 project config; spelling is upstream.
 extend-exclude = ["tests/obs-harness/corpus/leap.conf"]

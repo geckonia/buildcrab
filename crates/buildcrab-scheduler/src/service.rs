@@ -2,11 +2,11 @@
 //!
 //! The loop composes [`solve`], [`dispatch`], and
 //! [`publish_decision`] with persisted state and a typed worker
-//! protocol. Deployment is the caller's: the loop is a library value
-//! the caller drives with [`ServiceLoop::step`], storage rides the
-//! [`StateStore`] trait, and worker traffic rides the
-//! [`WorkerTransport`] trait. No sockets, files, or signing keys live
-//! here.
+//! protocol. The deployment module provides the concrete file
+//! store, directory worker transport, and cadence driver; storage
+//! rides the [`StateStore`] trait and worker traffic the
+//! [`WorkerTransport`] trait, so other deployments implement the
+//! same seams.
 //!
 //! Protocol contract: an assignment names a job, a worker, and an
 //! attempt number. Attempts for a job count from one and only ever

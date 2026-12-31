@@ -77,11 +77,16 @@
 //! stamps are the judged epoch. Under the
 //! profile the writer-owned output shape pins after
 //! kiwi-ng: a docker/oci archive wrapper is retarred
-//! with sorted members, zeroed owners, pinned modes,
-//! and epoch member mtimes (member shape judged whole,
-//! GNU tar required, the sha256 sidecar regenerated
-//! over the retarred bytes, SBOM generation reading
-//! the retarred archive), and after every writer step
+//! through the Rust tar implementation with sorted
+//! members, zeroed owners, pinned modes, and epoch
+//! member mtimes (member shape judged whole, the
+//! sha256 sidecar regenerated over the retarred
+//! bytes, SBOM generation reading the retarred
+//! archive); a wrapper shape the retar cannot carry
+//! (symlink, non-regular, hardlinked, unmodelled
+//! member) or a retar error pins as found, recorded
+//! skipped-as-found, and the original archive bytes
+//! remain. After every writer step
 //! every top-level regular artifact file, dotfiles
 //! included, pins mode 0644 and the epoch mtime; a
 //! non-container archive type pins its top-level
@@ -2357,6 +2362,17 @@ mod tests {
             postprocess.contains("1767225600"),
             "buildtime stamps the declared epoch: {postprocess}"
         );
+        // The SBOM step itself, found by ID, carries
+        // the flagged epoch as its buildtime.
+        let sbom_step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "kiwi-container-sbom")
+            .expect("sbom step present");
+        assert!(
+            step_record(sbom_step).contains("1767225600"),
+            "sbom step buildtime stamps the declared epoch"
+        );
         assert!(
             !postprocess.contains("1700000000"),
             "metadata buildtime does not win: {postprocess}"
@@ -2382,10 +2398,6 @@ mod tests {
             assert!(
                 !postprocess.contains("1700000000"),
                 "{flag} metadata buildtime does not win: {postprocess}"
-            );
-            assert!(
-                step_record(&plan.build_steps()[2]).contains("1767225600"),
-                "{flag} sbom buildtime stamps the flagged epoch"
             );
             let _ = std::fs::remove_dir_all(dir);
         }

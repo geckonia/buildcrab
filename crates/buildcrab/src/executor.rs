@@ -81,8 +81,8 @@ use std::time::{Duration, Instant};
 use buildcrab_core::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
     ProgramState, Step, StepExecutor, StepOutcome, classify_program_path_in_root,
-    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture, run_typed_step,
-    step_combination_refusal, typed_step_env,
+    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture, resolve_dir_in_root,
+    run_typed_step, step_combination_refusal, typed_step_env,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -2249,7 +2249,15 @@ impl StepExecutor for RootExecutor {
                 step.id
             )));
         }
-        let workdir = self.root.join(step.effective_workdir().relative());
+        // In-root resolution: an absolute symlink
+        // component resolves inside the root, never
+        // onto the host; unresolvable falls back to
+        // the root itself rather than the plain join.
+        let workdir = resolve_dir_in_root(
+            &self.root,
+            std::path::Path::new(step.effective_workdir().relative()),
+        )
+        .unwrap_or_else(|| self.root.clone());
         // Root-relative argv and environment paths resolve
         // against the prepared root directory: the root as
         // this executor sees it, matching the container

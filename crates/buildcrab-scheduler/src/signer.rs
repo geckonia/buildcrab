@@ -29,6 +29,85 @@ use crate::{PublishSet, SchedulerError, validate_name};
 /// A format change gets a new header, never a silent reinterpretation.
 const RECORD_HEADER: &str = "buildcrab-publish-signature-v1";
 
+/// Legacy OpenPGP algorithm names, judged by the target policy
+/// below. The keyring module owns their custody and encodings.
+pub(crate) const LEGACY_ALGORITHMS: [&str; 2] = ["openpgp-rsa", "openpgp-dsa"];
+
+/// Baked-in algorithm policy: which algorithms may sign or
+/// verify a publish target, judged from the target identity the
+/// signed index itself binds (`project`/`repository`).
+///
+/// Modern algorithms are allowed everywhere. Legacy OpenPGP
+/// RSA/DSA is allowed only for a target that names itself an
+/// old-distro or PTF target — SLE/SLES 11 or 12, Leap 15, or a
+/// PTF project/repository — because those are the targets whose
+/// installed keyring cannot be changed and which must be signed
+/// in the format they already trust. Every other target is
+/// modern by default and refuses legacy signing and legacy
+/// verification alike, so a legacy signature can never be
+/// downgraded onto Factory, Tumbleweed, Leap 16, SLE 16, or an
+/// unnamed target; a target naming both a modern and a legacy
+/// marker is refused as modern. There is no configuration knob:
+/// widening this list is a code change with review, never an
+/// operator setting.
+pub fn algorithm_allowed_for_publish_target(
+    algorithm: &str,
+    project: &str,
+    repository: &str,
+) -> bool {
+    if !LEGACY_ALGORITHMS.contains(&algorithm) {
+        return true;
+    }
+    let tokens: Vec<String> = format!("{project} {repository}")
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let has = |token: &str| tokens.iter().any(|held| held == token);
+    let pair = |first: &str, second: &str| {
+        tokens
+            .windows(2)
+            .any(|window| window[0] == first && window[1] == second)
+    };
+    let modern = has("factory")
+        || has("tumbleweed")
+        || has("slowroll")
+        || has("leap16")
+        || pair("leap", "16")
+        || has("sle16")
+        || has("sles16")
+        || pair("sle", "16")
+        || pair("sles", "16");
+    if modern {
+        return false;
+    }
+    has("ptf")
+        || has("ptfs")
+        || has("sle11")
+        || has("sle12")
+        || has("sles11")
+        || has("sles12")
+        || pair("sle", "11")
+        || pair("sle", "12")
+        || pair("sles", "11")
+        || pair("sles", "12")
+        || has("leap15")
+        || pair("leap", "15")
+}
+
+fn judge_algorithm_policy(algorithm: &str, set: &PublishSet) -> Result<(), SigningError> {
+    if algorithm_allowed_for_publish_target(algorithm, &set.project, &set.repository) {
+        Ok(())
+    } else {
+        Err(SigningError::LegacyAlgorithmRefused {
+            algorithm: algorithm.to_owned(),
+            project: set.project.clone(),
+            repository: set.repository.clone(),
+        })
+    }
+}
+
 /// Inclusive validity window of a signing key, in Unix seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,6 +317,7 @@ pub fn sign_publish_set<S: Signer + ?Sized>(
 ) -> Result<SignatureRecord, SigningError> {
     validate_name("key_id", signer.key_id())?;
     validate_name("algorithm", signer.algorithm())?;
+    judge_algorithm_policy(signer.algorithm(), set)?;
     signer.validity().judge(signed_at)?;
     let index_sha256 = publish_index_digest(set)?;
     let payload = signing_payload(
@@ -273,6 +353,7 @@ pub fn verify_publish_set<V: Verifier + ?Sized>(
     record: &SignatureRecord,
 ) -> Result<(), SigningError> {
     record.validate()?;
+    judge_algorithm_policy(&record.algorithm, set)?;
     if verifier.key_id() != record.key_id {
         return Err(SigningError::KeyMismatch {
             record_key_id: record.key_id.clone(),
@@ -395,6 +476,16 @@ pub enum SigningError {
     SignatureInvalid,
     /// The external signer failed; carries its own report.
     SignerFailed(String),
+    /// A legacy algorithm was offered for a target the baked-in
+    /// policy does not name as old-distro/PTF.
+    LegacyAlgorithmRefused {
+        /// Legacy algorithm refused.
+        algorithm: String,
+        /// Publish project refused for.
+        project: String,
+        /// Publish repository refused for.
+        repository: String,
+    },
     /// The external signer returned no signature bytes.
     EmptySignature,
     /// Canonical record text is not in canonical form.
@@ -445,6 +536,14 @@ impl std::fmt::Display for SigningError {
                 write!(f, "signature does not verify over the signing payload")
             }
             SigningError::SignerFailed(report) => write!(f, "signer failed: {report}"),
+            SigningError::LegacyAlgorithmRefused {
+                algorithm,
+                project,
+                repository,
+            } => write!(
+                f,
+                "legacy algorithm {algorithm} is refused for {project}/{repository}:                  only named old-distro or PTF targets may use it"
+            ),
             SigningError::EmptySignature => write!(f, "signer returned an empty signature"),
             SigningError::MalformedRecord(reason) => {
                 write!(f, "malformed signature record: {reason}")

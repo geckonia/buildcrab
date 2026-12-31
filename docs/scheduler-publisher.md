@@ -2,8 +2,8 @@
 
 `buildcrab-scheduler` is the scheduler, dispatch, and publisher
 implementation: deterministic decision core, service loop, concrete
-file deployment, repository-format writers, and Ed25519 keyring
-custody. The engine (`buildcrab-core`) does not schedule, dispatch,
+file deployment, repository-format writers, and keyring custody
+(Ed25519 files and legacy OpenPGP GnuPG homes). The engine (`buildcrab-core`) does not schedule, dispatch,
 sign, or publish.
 
 ## Decisions the core makes
@@ -15,7 +15,7 @@ sign, or publish.
 | Dispatch (`dispatch`) | Ready jobs in dispatch order; workers with architecture, capabilities, memory, disk, busy state | One assignment per worker, best fit among free eligible workers (smallest memory, then disk, then worker id); every unassigned job names its reason: no worker for the architecture, missing capability, insufficient resources, or all eligible workers busy |
 | Publish decision (`publish_decision`) | Previous publish set (or none) and next publish set for one project/repository/arch target | `Publish` with the added/removed/changed/unchanged file lists, or `SkipUnchanged` when republishing would change nothing |
 | Repository metadata (`write_rpmmd`, `write_zypp`, `write_susetags`, `write_debrepo`, `write_archrepo`, `write_apkrepo`, `write_modulemd`) | Publish set plus typed per-format inputs | Deterministic rpmmd, zypp content, susetags, Debian Packages/Release, Arch desc/files, APKINDEX, and modulemd documents; inputs and the publish set must agree exactly or the write is refused |
-| Publish signing (`sign_publish_set` / `verify_publish_set`, keyring) | A publish set, an Ed25519 file signer or public keyring, and the signing time | A `SignatureRecord` binding the canonical index digest, judged against key validity and revocation at signing time, or a refusal naming the mismatch |
+| Publish signing (`sign_publish_set` / `verify_publish_set`, keyring) | A publish set, a file or GnuPG signer or public keyring, and the signing time | A `SignatureRecord` binding the canonical index digest, judged against key validity and revocation at signing time, or a refusal naming the mismatch |
 
 Architecture names, project and repository names, and artifact
 kinds are opaque strings owned by the caller. Job ids are opaque;
@@ -215,18 +215,21 @@ candidate when the caller supplies one, and persists state.
 index through a `Signer`; `verify_publish_set` judges a
 `SignatureRecord` against a publish set through a `Verifier`.
 The concrete custody is `KeyFileSigner` (with `Ed25519FileSigner`
-for callers that pin Ed25519) plus `PublicKeyring`:
+for callers that pin Ed25519), `OpenPgpGpgSigner` for existing
+legacy OpenPGP RSA/DSA keys in a GnuPG home, plus `PublicKeyring`:
 key files are permission-judged before the key is read, key
 generation never overwrites custody, the keyring carries rotation
 and revocation, and signing uses the keyring current key. Which
 algorithms exist is a code-side allowlist
-(`SUPPORTED_KEY_ALGORITHMS`, currently Ed25519 only): entry
+(`SUPPORTED_KEY_ALGORITHMS`: Ed25519 and legacy OpenPGP
+RSA/DSA): entry
 validation, verification, key generation, and key-file loading
 dispatch per algorithm — the loader on the PKCS#8 OID inside the
 file — and an algorithm outside the allowlist fails closed at
 every entry point. The stored `public_key` is lowercase hex in
-the encoding its algorithm defines (Ed25519: the raw 32-byte
-key), deliberately not SPKI DER: the algorithm is already bound
+the encoding its algorithm defines (Ed25519: the raw 32-byte key;
+legacy OpenPGP: the binary certificate, judged by system
+GnuPG), deliberately not SPKI DER: the algorithm is already bound
 in the entry and in every signed payload, so an SPKI wrapper
 would duplicate that binding in a second place to cross-check,
 add an ASN.1 parser to the trust path, and break existing v1
@@ -237,7 +240,19 @@ Duplicate key material is judged on the `(algorithm, public_key)`
 pair, and current-key signing takes any `Signer` and binds it to
 the current entry by id, algorithm, material, and validity
 window before signing. The keyring designates a single current
-key and produces one record; dual-signing through a rotation
+key and produces one record. Legacy OpenPGP signing exists so
+a PTF or update for an old distribution is signed in the format
+its installed keyring already trusts, with custody staying in
+GnuPG and SHA-256 detached signatures verified against the
+exported certificate before they are returned; legacy keys are
+never generated here. A strict baked-in target policy
+(`algorithm_allowed_for_publish_target`, no configuration knob)
+allows legacy algorithms only for targets naming themselves
+old-distro or PTF (SLE/SLES 11 or 12, Leap 15, PTF); Factory,
+Tumbleweed, Leap 16, SLE 16, mixed, and unnamed targets refuse
+legacy signing and legacy verification alike, so a legacy
+signature cannot be downgraded onto a modern target.
+Dual-signing through a rotation
 overlap and hybrid post-quantum signing are tracked in
 [#486](https://github.com/geckonia/buildcrab/issues/486). The signed payload
 binds the key id, the algorithm, the signing time, and the index digest, so a

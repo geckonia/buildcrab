@@ -27,10 +27,15 @@
 //! and per-subpackage `Version:` / `Release:` /
 //! `Epoch:` values. `BuildPreReq:` is the legacy
 //! `BuildRequires:`
-//! alias and is modelled as such. Lua inside shell sections is
+//! alias and is modelled as such. The legacy `=>`/`=<`
+//! dependency spellings stock rpm normalises are converted
+//! through the shared typed grammar before parsing; a
+//! spelling that grammar cannot read fails closed as
+//! before. Lua inside shell sections is
 //! not declaration input; `rpmbuild` executes it at build time.
 
 use buildcrab_core::backend::{BackendError, Dependency};
+use opensuse_spec_model::capability::{DependencyTag, RichDependency, split_dependency_list};
 use opensuse_spec_model::document::{macro_spans, parse_tag_line};
 use opensuse_spec_model::spec::{
     TagNumber, is_macro_name, is_rpm_whitespace, is_separator_whitespace, numbered_tag_definition,
@@ -851,7 +856,8 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
             "unsupported construct: macro nesting past 512".into(),
         ));
     }
-    let result = rpm_spec::parser::parse_str(source);
+    let normalized = normalize_legacy_dependency_spellings(source, &scan);
+    let result = rpm_spec::parser::parse_str(&normalized);
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser
     // could not recognize at the top level or inside a `%package`
@@ -868,7 +874,7 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         ) && diagnostic
             .span
             .as_ref()
-            .and_then(|span| source.get(span.start_byte..span.end_byte))
+            .and_then(|span| normalized.get(span.start_byte..span.end_byte))
             .is_some_and(is_lua_statement)
         {
             return Err(BackendError::Unsupported(
@@ -899,7 +905,7 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
     }
 
     let mut partial = Partial::default();
-    walk_items(&result.spec.items, &mut partial, source)?;
+    walk_items(&result.spec.items, &mut partial, &normalized)?;
     // OS restrictions accumulate across repeated tags;
     // membership is case-insensitive as rpm judges it.
     let names_linux = |values: &[String]| {
@@ -927,9 +933,11 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         let modelled_package_statement = code.as_deref()
             == Some(codes::W_LINE_NOT_RECOGNIZED_IN_PACKAGE)
             && line_number
-                .and_then(|line| source.lines().nth(line.saturating_sub(1)))
+                .and_then(|line| normalized.lines().nth(line.saturating_sub(1)))
                 .and_then(bare_statement_from_line)
-                .is_some_and(|statement| modelled_bare_statement(&mut partial, source, &statement));
+                .is_some_and(|statement| {
+                    modelled_bare_statement(&mut partial, &normalized, &statement)
+                });
         if !modelled_package_statement {
             carried_warnings.push(warning);
         }
@@ -1124,6 +1132,157 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         include_present: scan.include_present,
         warnings,
     })
+}
+
+/// Dependency tags whose values read the legacy
+/// spellings. `BuildConflicts:` and `OrderWithRequires:`
+/// read plain through [`DependencyTag::from_name`]; the
+/// conversion is in the operator, not the tag.
+const LEGACY_DEP_TAGS: &[&str] = &[
+    "buildrequires",
+    "buildprereq",
+    "requires",
+    "prereq",
+    "provides",
+    "conflicts",
+    "buildconflicts",
+    "obsoletes",
+    "recommends",
+    "suggests",
+    "supplements",
+    "enhances",
+    "orderwithrequires",
+];
+
+/// Rewrite legacy `=>`/`=<` dependency spellings to the
+/// `>=`/`<=` stock rpm normalises them to, through the
+/// shared typed grammar: each affected entry is parsed
+/// with [`RichDependency::parse_tagged`] under its tag
+/// and rendered from the typed tree, never token-filtered
+/// text. Entries without a legacy spelling keep their
+/// written form, and a value the grammar cannot read
+/// (macro-bearing, malformed) is left untouched so the
+/// parser refuses it exactly as before. Only declaration
+/// position is rewritten: the main preamble and
+/// `%package` preambles, plus trigger header dependencies
+/// after `--`. Section bodies, comments, and definitions
+/// keep their text. Line count is preserved, so parser
+/// positions still name the written line.
+fn normalize_legacy_dependency_spellings(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+) -> String {
+    if !source.contains("=>") && !source.contains("=<") {
+        return source.to_owned();
+    }
+    let physical: Vec<&str> = source.split_inclusive('\n').collect();
+    if physical.len() != scan.lines.len() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut declaration = true;
+    let mut index = 0;
+    while index < physical.len() {
+        let scanned = &scan.lines[index];
+        if let Some(section) = scanned.section {
+            declaration = section == "package";
+        }
+        let line = physical[index];
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        // A trigger header carries its dependency after
+        // `--`; the scriptlet body after it is not
+        // declaration input.
+        if scanned
+            .section
+            .is_some_and(|section| section.contains("trigger"))
+            && let Some((head, value)) = body.split_once(" -- ")
+            && let Some(rendered) = normalize_dependency_value(DependencyTag::Other, value)
+        {
+            out.push_str(head);
+            out.push_str(" -- ");
+            out.push_str(&rendered);
+            out.push_str(ending);
+            index += 1;
+            continue;
+        }
+        if !declaration || scanned.kind != LineKind::Normal {
+            out.push_str(line);
+            index += 1;
+            continue;
+        }
+        // Join backslash continuations into one logical
+        // tag line; consumed lines become blank so line
+        // numbers hold.
+        let mut logical = body.to_owned();
+        let mut consumed = 0;
+        while logical.trim_ascii_end().ends_with('\\') && index + consumed + 1 < physical.len() {
+            let trimmed = logical.trim_ascii_end();
+            logical.truncate(trimmed.len() - 1);
+            consumed += 1;
+            logical.push_str(physical[index + consumed].trim_end_matches(['\n', '\r']));
+        }
+        let rewritten = parse_tag_line(&logical).and_then(|tag| {
+            if tag.number != TagNumber::Bare
+                || !LEGACY_DEP_TAGS
+                    .iter()
+                    .any(|dep| dep.eq_ignore_ascii_case(tag.name))
+            {
+                return None;
+            }
+            let rendered =
+                normalize_dependency_value(DependencyTag::from_name(tag.name), tag.value)?;
+            let mut line = logical[..tag.value_span.start].to_owned();
+            line.push_str(&rendered);
+            Some(line)
+        });
+        match rewritten {
+            Some(line) => {
+                out.push_str(&line);
+                out.push_str(ending);
+                for _ in 0..consumed {
+                    out.push('\n');
+                }
+                index += consumed + 1;
+            }
+            None => {
+                out.push_str(line);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Render one dependency tag value with its legacy
+/// spellings converted, or `None` when the value carries
+/// none or the typed grammar cannot read an affected
+/// entry.
+fn normalize_dependency_value(tag: DependencyTag, value: &str) -> Option<String> {
+    // Stock rpm reads the legacy spellings only as
+    // whitespace-delimited operator tokens: `glued=>3`
+    // is a literal capability name, never a bound.
+    let legacy = |text: &str| {
+        text.split_whitespace()
+            .any(|token| token == "=>" || token == "=<")
+    };
+    if !legacy(value) {
+        return None;
+    }
+    let mut rendered = Vec::new();
+    for entry in split_dependency_list(value) {
+        if legacy(&entry) {
+            rendered.push(RichDependency::parse_tagged(tag, &entry)?.to_string());
+        } else if entry.trim().is_empty() {
+            return None;
+        } else {
+            rendered.push(entry);
+        }
+    }
+    if rendered.is_empty() {
+        return None;
+    }
+    Some(rendered.join(", "))
 }
 
 /// One parser diagnostic as code and position. The parser's
@@ -3549,6 +3708,139 @@ echo gcc
         assert_eq!(summary.packages[1].build_arch, ["noarch"]);
         assert!(summary.dynamic_build_requires);
         assert!(summary.warnings.is_empty());
+    }
+
+    #[test]
+    fn legacy_dependency_spellings_normalise() {
+        // Stock rpm accepts the old SUSE `=>`/`=<` spellings
+        // and normalises them to `>=`/`<=` in the header.
+        // Every dependency tag reads them, qualified forms
+        // and rich operands included; the summary carries
+        // the normalised bound, never the legacy spelling.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+             BuildRequires: glibc => 2.3, helper =< 2.0\n\
+             BuildConflicts: oldthing =< 1\n\
+             Requires: glibc => 2.3\nRequires(post): helper =< 2.0\n\
+             PreReq: prep => 1\nProvides: demo-api => 1\n\
+             Conflicts: other =< 3\nObsoletes: ancient =< 0.9\n\
+             Recommends: rec => 1\nSuggests: sug =< 2\n\
+             Supplements: sup => 1\nEnhances: enh =< 1\n\
+             OrderWithRequires: ord => 1\n\
+             %package sub\nSummary: sub\nRequires: subdep => 4\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [
+                Dependency {
+                    name: "glibc".into(),
+                    constraint: Some(">= 2.3".into())
+                },
+                Dependency {
+                    name: "helper".into(),
+                    constraint: Some("<= 2.0".into())
+                },
+            ]
+        );
+        assert_eq!(
+            summary.build_conflicts,
+            [Dependency {
+                name: "oldthing".into(),
+                constraint: Some("<= 1".into())
+            }]
+        );
+        // Rich operands, glued spellings, continuations,
+        // and trigger headers read the same conversion.
+        for (label, spec) in [
+            (
+                "rich",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: (alpha => 1 or beta =< 2)\n",
+            ),
+            (
+                "glued",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glued=>3\n",
+            ),
+            (
+                "cont",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: a => 1, \\\n  b =< 2\n",
+            ),
+            (
+                "supp",
+                "Name: demo\nVersion: 1\nRelease: 1\nSupplements: packageand(one:two), sup => 1\n",
+            ),
+            (
+                "desc",
+                "Name: demo\nVersion: 1\nRelease: 1\n%description\ndemo\nRequires: prose => x\n",
+            ),
+            (
+                "trig",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin -- trig => 1\necho hi\n",
+            ),
+            (
+                "chg",
+                "Name: demo\nVersion: 1\nRelease: 1\n%changelog\n* Wed Dec 31 2026 D <d@e.invalid> - 1-1\n- Requires: prose => x\n",
+            ),
+            (
+                "desc-trig",
+                "Name: demo\nVersion: 1\nRelease: 1\n%description\ndemo\n%triggerin -- trig => 1\necho hi\n",
+            ),
+            (
+                "trig-chg",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin -- trig => 1\necho hi\n%changelog\n* Wed Dec 31 2026 D <d@e.invalid> - 1-1\n- x\n",
+            ),
+            (
+                "supp-desc",
+                "Name: demo\nVersion: 1\nRelease: 1\nSupplements: packageand(one:two), sup => 1\n%description\ndemo\n",
+            ),
+            (
+                "full-br",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: (alpha => 1 or beta =< 2), \\\n  continued =< 4\n",
+            ),
+            (
+                "desc-hyphen",
+                "Name: demo\nVersion: 1\nRelease: 1\n%description\ndemo\nRequires: prose => not-a-dependency\n",
+            ),
+            (
+                "chg-hyphen",
+                "Name: demo\nVersion: 1\nRelease: 1\n%changelog\n* Wed Dec 31 2026 D <d@e.invalid> - 1-1\n- Requires: prose => not-a-dependency\n",
+            ),
+        ] {
+            assert!(
+                parse_spec(spec).is_ok(),
+                "{label}: {:?}",
+                parse_spec(spec).err()
+            );
+        }
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+             BuildRequires: (alpha => 1 or beta =< 2), \\\n\
+               continued =< 4\n\
+             Supplements: packageand(one:two), sup => 1\n\
+             %description\ndemo\nRequires: prose => not-a-dependency\n\
+             %triggerin -- trig => 1\necho hi\n\
+             %changelog\n* Wed Dec 31 2026 Demo <demo@example.invalid> - 1-1\n\
+             - Requires: prose => not-a-dependency\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [
+                Dependency {
+                    name: "(alpha >= 1 or beta <= 2)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "continued".into(),
+                    constraint: Some("<= 4".into())
+                },
+            ]
+        );
+        // A legacy spelling the typed grammar cannot read
+        // still fails closed, never silently dropped.
+        assert!(
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glibc =>\n").is_err()
+        );
     }
 
     #[test]

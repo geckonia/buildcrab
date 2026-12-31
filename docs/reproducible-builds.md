@@ -440,10 +440,27 @@ stay executor-owned.
   `config-opts`, `secret-opts`, and `build-commands`
   are the recipe's own configure/build arguments, not
   judged env carriers. The step environment fixes the
-  builder and bundle processes, but only the epoch is
-  carried into the module sandbox: sandbox defaults
-  such as `LC_ALL=en_US.utf8`, timezone, and hash seeds
-  are flatpak-builder's, not the canonical profile's.
+  builder and bundle processes, and the canonical
+  profile reaches the module sandbox through the
+  manifest `build-options.env` carrier, the only env
+  carrier flatpak-builder spells: an engine-root plan
+  under a declared epoch always stages a rewritten
+  manifest injecting the canonical profile into the
+  top-level env, merged over the entries already there
+  (a consistent canonical entry stays as written, a
+  recipe-own entry and every other key carry over
+  whole through a generic value rewrite, and a shape
+  that cannot carry the carrier whole refuses), in the
+  same staged manifest that localises active URL
+  sources when any exist. Provider-owns-root stages
+  nothing, so under a declared epoch it refuses naming
+  the sandbox env carrier and the missing keys unless
+  the manifest already carries every canonical key at
+  top level, in which case the recipe delegates as
+  written. Sandbox defaults such as `LC_ALL=en_US.utf8`
+  therefore never stand in for the canonical profile.
+  An epoch-less plan stages no profile env and is the
+  stock shape exactly.
 
 - preinstallimage: the closure install steps (under the
   canonical umask) and the records, tar, info, and

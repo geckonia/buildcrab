@@ -98,13 +98,24 @@
 //! `build-args`, whose `--env-fd=` contents cannot be
 //! judged and fail closed; other-arch and inactive
 //! entries never reach the build and pass. The step
-//! environment fixes the builder and bundle processes;
-//! only the epoch is carried into the module sandbox
-//! (via the argv override), so sandbox defaults such as
-//! `LC_ALL=en_US.utf8` stay flatpak-builder's, not the
-//! canonical `C.UTF-8`; timezone and hash-seed values
-//! inside the sandbox are flatpak-builder's defaults,
-//! not the step environment's.
+//! environment fixes the builder and bundle processes,
+//! and the canonical profile reaches the module sandbox
+//! through the manifest: flatpak-builder spells no CLI
+//! env carrier, so an engine-root plan under a declared
+//! epoch always stages a rewritten manifest injecting
+//! the canonical profile into top-level
+//! `build-options.env`, merged over the entries already
+//! there (a consistent canonical entry stays as
+//! written), every other key carried whole through a
+//! generic value rewrite that refuses a shape it cannot
+//! carry whole. The same staged manifest localises
+//! active URL sources when any exist; one rewrite
+//! carries both. Provider-owns-root stages nothing, so
+//! under a declared epoch it refuses naming the sandbox
+//! env carrier unless the manifest already carries
+//! every canonical key at top level, in which case no
+//! carrier is needed and the recipe delegates as
+//! written.
 //! `test-args` affect tests only, and `config-opts`,
 //! `secret-opts`, and `build-commands` are the recipe's
 //! own configure/build arguments, not judged env
@@ -218,10 +229,21 @@ impl FlatpakBackend {
         let declaration = declaration(&manifest, request)?;
         validate_runtime_binding(&manifest, request)?;
         let recipe = validated_recipe(request)?;
+        // Judge the recipe as written before any rewrite:
+        // an inconsistent canonical carrier refuses naming
+        // the key, never masked by the profile injection
+        // below merging over it.
+        if let Some(epoch) = request.source_date_epoch() {
+            judge_manifest_profile_env(&manifest, request.arch(), epoch)?;
+            judge_manifest_profile_shape(&manifest, request.arch())?;
+        }
         // Active URL sources plan offline through a staged
-        // rewritten manifest; without any, the delegated
-        // manifest is the recipe as written.
-        let rewrite = offline_rewrite(
+        // rewritten manifest, and a declared epoch stages
+        // the same rewritten manifest carrying the
+        // canonical profile into the module sandbox;
+        // without either, the delegated manifest is the
+        // recipe as written.
+        let rewrite = staged_manifest_rewrite(
             &manifest,
             &manifest_text,
             manifest_format,
@@ -414,7 +436,9 @@ fn builder_and_bundle_commands(
     // honoured. The manifest build-options env is judged
     // against the profile here, where both plan shapes
     // pass, so engine-root and provider-owns-root cannot
-    // drift.
+    // drift; engine-root additionally judged the recipe
+    // as written before staging its rewritten manifest,
+    // so the injection there cannot mask an override.
     let builder = match request.source_date_epoch() {
         Some(epoch) => {
             judge_manifest_profile_env(manifest, request.arch(), epoch)?;
@@ -528,7 +552,12 @@ fn judge_manifest_profile_shape(manifest: &Manifest, arch: &str) -> Result<(), B
 /// produced. The rpm-closure shape refuses: flatpak-builder
 /// cannot install an rpm closure. Jobs and the release
 /// suffix are honoured through the shared builder/bundle
-/// commands.
+/// commands. Under a declared epoch the manifest itself
+/// must carry the canonical profile in top-level
+/// `build-options.env`: this mode stages no rewritten
+/// manifest to inject the sandbox env carrier through,
+/// so a manifest missing any canonical key refuses
+/// naming the carrier.
 fn provider_flatpak_plan(
     backend: &FlatpakBackend,
     request: &BuildRequest,
@@ -552,6 +581,14 @@ fn provider_flatpak_plan(
     let paths = LayoutPaths::from_layout(request.root_layout(), false)?;
     let (builder, bundle) =
         builder_and_bundle_commands(&manifest, request, &manifest_path, &paths)?;
+    // The builder commands judged the recipe as written;
+    // only then does the carrier check refuse a manifest
+    // whose sandbox env cannot reach the module, so an
+    // inconsistent carrier or unpinned shape keeps its
+    // own refusal.
+    if let Some(epoch) = request.source_date_epoch() {
+        judge_provider_sandbox_env(&manifest, epoch)?;
+    }
     let mut directories = vec![
         paths.other_dir.clone(),
         request.root_layout().build().to_owned(),
@@ -575,7 +612,9 @@ fn provider_flatpak_plan(
     // The profile spelling travels in provider mode too:
     // the builder argv override and the step environment
     // are the same flatpak-builder invocation the engine
-    // root runs, so no provider refusal is needed.
+    // root runs. The sandbox env carrier is the manifest
+    // itself, judged above: provider mode stages no
+    // rewritten manifest to inject it through.
     let profile_env = reproducible_step_env(request)?;
     let builder_step = if profile_env.is_empty() {
         builder_step
@@ -762,7 +801,9 @@ impl RecipeBackend for FlatpakBackend {
         // validate_metadata, never silently native. A
         // declared source_date_epoch arms the reproducible
         // profile on the builder and bundle steps in both
-        // execution modes.
+        // execution modes, and on the module sandbox
+        // through the staged or manifest-carried
+        // build-options env.
         &["release", "metadata", "source_date_epoch", "jobs"]
     }
 
@@ -1512,6 +1553,64 @@ fn judge_manifest_profile_env(
     judge_modules(&manifest.modules, arch, &profile)
 }
 
+/// Whether a manifest env value carries the profile value
+/// for its key: the exact string, or a number spelling the
+/// same digits (an unquoted epoch or hash seed in YAML).
+/// Anything else is a non-profile value.
+fn profile_env_value_consistent(value: &serde_json::Value, expected: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == expected,
+        serde_json::Value::Number(number) => {
+            number.as_u64().is_some_and(|n| n.to_string() == expected)
+        }
+        _ => false,
+    }
+}
+
+/// Judge the provider-owns-root sandbox env carrier under
+/// a declared epoch. Provider mode stages no rewritten
+/// manifest, and flatpak-builder spells no CLI env
+/// carrier, so the canonical profile reaches the module
+/// sandbox only when the manifest already carries every
+/// canonical key at top-level `build-options.env` with
+/// the profile value; module and per-arch overrides are
+/// judged inconsistent-or-pass by
+/// [`judge_manifest_profile_env`] before this runs. A
+/// manifest missing any key refuses naming the carrier
+/// and the missing keys instead of building with
+/// flatpak-builder's sandbox defaults stamped
+/// reproducible.
+fn judge_provider_sandbox_env(manifest: &Manifest, epoch: u64) -> Result<(), BackendError> {
+    let profile = buildcrab_core::reproducible::flatpak_profile_environment(epoch)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    let missing: Vec<&str> = profile
+        .iter()
+        .filter(|(key, expected)| {
+            !manifest
+                .build_options
+                .env
+                .get(*key)
+                .is_some_and(|value| profile_env_value_consistent(value, expected))
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "flatpak provider-owns-root plan cannot stage the reproducible \
+             profile environment into the module sandbox: the manifest \
+             top-level build-options env does not carry {} with the profile \
+             value, and flatpak-builder spells no CLI env carrier; refusing \
+             under the declared source_date_epoch instead of building with \
+             sandbox defaults (engine-root stages a rewritten manifest \
+             carrying the profile, or the manifest carries every canonical \
+             key itself)",
+            missing.join(", ")
+        )))
+    }
+}
+
 fn judge_build_options(
     options: &BuildOptions,
     arch: &str,
@@ -1558,14 +1657,7 @@ fn judge_profile_env(
         let Some(expected) = profile.get(key) else {
             continue;
         };
-        let consistent = match value {
-            serde_json::Value::String(text) => text == expected,
-            serde_json::Value::Number(number) => {
-                number.as_u64().is_some_and(|n| n.to_string() == *expected)
-            }
-            _ => false,
-        };
-        if !consistent {
+        if !profile_env_value_consistent(value, expected) {
             return Err(BackendError::Unsupported(format!(
                 "flatpak {where_} build-options env {key} is inconsistent \
                  with the reproducible profile value {expected:?}; refusing \
@@ -2128,45 +2220,67 @@ fn validate_runtime_binding(
     }
 }
 
-/// A staged offline rewrite of the manifest: the effective
-/// manifest with active URL sources localised, the staging
-/// entries for their materialized files, and the rewritten
-/// manifest as a config file beside the recipe.
-struct OfflineRewrite {
+/// A staged rewrite of the manifest: the effective
+/// manifest with active URL sources localised and, under
+/// a declared epoch, the canonical profile injected into
+/// top-level `build-options.env`, the staging entries for
+/// the materialized URL files, and the rewritten manifest
+/// as a config file beside the recipe.
+struct StagedManifestRewrite {
     manifest: Manifest,
     staging: Vec<StagingEntry>,
     config: ConfigFile,
     manifest_path: PathBuf,
 }
 
-/// Rewrite active archive/file URL sources to staged local
-/// files. The materialized file for each distinct active
-/// URL stages beside the manifest under a claimed name no
-/// source-tree or declared local file carries, and a staged
-/// copy of the manifest names that file as the source
-/// `path` in place of the `url`, every other key preserved.
-/// The rewritten text must re-parse to the effective
-/// manifest; a manifest shape the rewrite cannot carry
-/// whole (a merge-key source, a non-string key) refuses
-/// instead of building from a different manifest than the
-/// recipe describes. Inactive sources stage nothing; one
-/// naming an active URL localises with it, any other stays
-/// as written for the builder to skip. `None` when no
-/// active URL source exists: the recipe delegates as
-/// written.
-fn offline_rewrite(
+/// Stage a rewritten manifest when the plan needs one:
+/// active archive/file URL sources localise to staged
+/// local files, and a declared `source_date_epoch`
+/// injects the canonical profile into top-level
+/// `build-options.env`, the carrier that reaches the
+/// module sandbox. Both rewrites land in the one staged
+/// manifest, never two. The materialized file for each
+/// distinct active URL stages beside the manifest under
+/// a claimed name no source-tree or declared local file
+/// carries, and the staged copy names that file as the
+/// source `path` in place of the `url`. The profile
+/// injection merges over the entries already there: a
+/// consistent canonical entry stays as written (the
+/// caller judged the recipe as written first, so an
+/// inconsistent entry already refused naming the key),
+/// a recipe-own entry carries over, and every other key
+/// is preserved through the generic value rewrite. The
+/// rewritten text must re-parse to the effective
+/// manifest, whose typed `build_options.env` carries the
+/// same merged profile; a manifest shape the rewrite
+/// cannot carry whole (a merge-key source or carrier, a
+/// non-string key) refuses instead of building from a
+/// different manifest than the recipe describes.
+/// Inactive sources stage nothing; one naming an active
+/// URL localises with it, any other stays as written for
+/// the builder to skip. `None` when neither rewrite
+/// applies: the recipe delegates as written, the
+/// epoch-less stock shape exactly.
+fn staged_manifest_rewrite(
     manifest: &Manifest,
     text: &str,
     format: ManifestFormat,
     request: &BuildRequest,
     recipe: &Path,
     declaration: &Declaration,
-) -> Result<Option<OfflineRewrite>, BackendError> {
+) -> Result<Option<StagedManifestRewrite>, BackendError> {
     let mut urls: Vec<String> = Vec::new();
     for module in &manifest.modules {
         collect_active_urls(module, request.arch(), &mut urls)?;
     }
-    if urls.is_empty() {
+    let profile = match request.source_date_epoch() {
+        Some(epoch) => Some(
+            buildcrab_core::reproducible::flatpak_profile_environment(epoch)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        ),
+        None => None,
+    };
+    if urls.is_empty() && profile.is_none() {
         return Ok(None);
     }
     let base = recipe.parent().unwrap_or(Path::new("")).to_owned();
@@ -2218,20 +2332,37 @@ fn offline_rewrite(
     let stem = recipe
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .filter(|stem| stem.len() + extension.len() + 20 <= 255)
+        .filter(|stem| stem.len() + extension.len() + 21 <= 255)
         .unwrap_or(".buildcrab-manifest");
-    let rewritten_name = claim(&mut taken, format!("{stem}.buildcrab-offline.{extension}"));
+    let rewritten_name = claim(
+        &mut taken,
+        format!("{stem}.buildcrab-rewritten.{extension}"),
+    );
     manifest::validate_source_path("rewritten manifest", Path::new(&rewritten_name))?;
 
     // The effective manifest: every source naming a staged
     // URL localises, active or not, so the delegated argv
-    // judgement and the rewritten text agree.
+    // judgement and the rewritten text agree, and the
+    // canonical profile merges into the typed top-level
+    // build-options env the same way the generic text
+    // rewrite merges it, consistent entries staying as
+    // written in both.
     let mut effective = manifest.clone();
     let mut typed_rewritten = 0;
     for module in &mut effective.modules {
         typed_rewritten += localise_module_sources(module, &staged);
     }
-    let rewritten = rewrite_manifest_text(text, format, &staged, typed_rewritten)?;
+    if let Some(profile) = &profile {
+        for (key, value) in profile {
+            effective
+                .build_options
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| serde_json::Value::String(value.clone()));
+        }
+    }
+    let rewritten =
+        rewrite_manifest_text(text, format, &staged, typed_rewritten, profile.as_ref())?;
     let rewritten = match format {
         // The BuildVersion comment is an OBS extension the
         // bundle name already judged; carry it on the
@@ -2247,7 +2378,7 @@ fn offline_rewrite(
     };
     if parse_manifest(format, &rewritten)? != effective {
         return Err(BackendError::Unsupported(
-            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
+            "flatpak manifest cannot be rewritten whole; refusing".into(),
         ));
     }
     let staging = staged
@@ -2261,7 +2392,7 @@ fn offline_rewrite(
         .collect();
     let manifest_path =
         join_validated(request.root_layout().sources(), &base.join(&rewritten_name));
-    Ok(Some(OfflineRewrite {
+    Ok(Some(StagedManifestRewrite {
         manifest: effective,
         staging,
         config: ConfigFile {
@@ -2356,22 +2487,23 @@ fn localise_module_sources(module: &mut Module, staged: &[(String, String)]) -> 
     rewritten
 }
 
-/// The manifest text with every staged URL source localised,
-/// through a generic value so every unmodelled key carries
-/// over. The rewrite count must match the typed manifest:
-/// a source the generic walk cannot reach whole refuses
-/// instead of delegating a manifest still naming the URL.
+/// The manifest text with every staged URL source
+/// localised and, under a declared epoch, the canonical
+/// profile injected into top-level `build-options.env`,
+/// through a generic value so every unmodelled key
+/// carries over whole. The rewrite count must match the
+/// typed manifest: a source the generic walk cannot
+/// reach whole refuses instead of delegating a manifest
+/// still naming the URL.
 fn rewrite_manifest_text(
     text: &str,
     format: ManifestFormat,
     staged: &[(String, String)],
     expected: usize,
+    profile: Option<&BTreeMap<String, String>>,
 ) -> Result<String, BackendError> {
-    let refuse = || {
-        BackendError::Unsupported(
-            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
-        )
-    };
+    let refuse =
+        || BackendError::Unsupported("flatpak manifest cannot be rewritten whole; refusing".into());
     let mut value: serde_json::Value = match format {
         ManifestFormat::Json => serde_json::from_str(text).map_err(|_| refuse())?,
         ManifestFormat::Yaml => {
@@ -2387,12 +2519,84 @@ fn rewrite_manifest_text(
     if rewritten != expected {
         return Err(refuse());
     }
+    if let Some(profile) = profile {
+        inject_profile_env(&mut value, profile)?;
+    }
     match format {
         ManifestFormat::Json => serde_json::to_string_pretty(&value)
             .map(|text| format!("{text}\n"))
             .map_err(|_| refuse()),
         ManifestFormat::Yaml => yaml_serde::to_string(&value).map_err(|_| refuse()),
     }
+}
+
+/// Inject the canonical profile into the generic
+/// manifest's top-level `build-options.env`, merged over
+/// the entries already there: a consistent canonical
+/// entry stays as written (the caller judged the recipe
+/// as written first), a recipe-own entry carries over,
+/// and every other build option is untouched. The
+/// spelling the recipe used (`build-options` or its
+/// `build_options` alias) is the spelling kept; a
+/// missing or null mapping stages as a fresh one. A
+/// shape that cannot carry the carrier whole refuses
+/// naming it: both spellings at once, a non-mapping
+/// root, build-options, or env, or a YAML merge key on
+/// the carrier path, whose merged entries the typed
+/// judge never saw and the builder may or may not apply.
+fn inject_profile_env(
+    value: &mut serde_json::Value,
+    profile: &BTreeMap<String, String>,
+) -> Result<(), BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(
+            "flatpak manifest build-options shape cannot carry the reproducible \
+             profile environment into the module sandbox whole; refusing"
+                .into(),
+        )
+    };
+    let root = value.as_object_mut().ok_or_else(refuse)?;
+    if root.contains_key("<<") {
+        return Err(refuse());
+    }
+    let options_key = match (
+        root.contains_key("build-options"),
+        root.contains_key("build_options"),
+    ) {
+        (true, true) => return Err(refuse()),
+        (true, false) => "build-options",
+        (false, true) => "build_options",
+        (false, false) => {
+            root.insert(
+                "build-options".to_owned(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+            "build-options"
+        }
+    };
+    let options = root.get_mut(options_key).ok_or_else(refuse)?;
+    if options.is_null() {
+        *options = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let options = options.as_object_mut().ok_or_else(refuse)?;
+    if options.contains_key("<<") {
+        return Err(refuse());
+    }
+    let env = options
+        .entry("env".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if env.is_null() {
+        *env = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let env = env.as_object_mut().ok_or_else(refuse)?;
+    if env.contains_key("<<") {
+        return Err(refuse());
+    }
+    for (key, profile_value) in profile {
+        env.entry(key.clone())
+            .or_insert_with(|| serde_json::Value::String(profile_value.clone()));
+    }
+    Ok(())
 }
 
 /// Localise staged URL sources in a generic module list,
@@ -2441,11 +2645,8 @@ fn rewrite_json_modules(modules: &mut serde_json::Value, staged: &[(String, Stri
 /// cannot carry whole (non-string keys, tagged values)
 /// instead of dropping them from the staged manifest.
 fn yaml_to_json(value: yaml_serde::Value) -> Result<serde_json::Value, BackendError> {
-    let refuse = || {
-        BackendError::Unsupported(
-            "flatpak manifest cannot be rewritten offline whole; refusing".into(),
-        )
-    };
+    let refuse =
+        || BackendError::Unsupported("flatpak manifest cannot be rewritten whole; refusing".into());
     Ok(match value {
         yaml_serde::Value::Null => serde_json::Value::Null,
         yaml_serde::Value::Bool(value) => serde_json::Value::Bool(value),
@@ -2869,10 +3070,13 @@ modules:
         // override (replacing the builder default epoch),
         // jobs pin to one when the
         // request declares none, and both steps carry the
-        // canonical build environment.
+        // canonical build environment. Engine-root stages
+        // the sandbox env carrier; provider-owns-root
+        // under an epoch is judged on the manifest carrier
+        // in provider_owns_root_epoch_needs_manifest_sandbox_env.
         let (dir, request) = write_manifest("repro-epoch", LOCAL_YAML, bound_request());
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
-        for mode in [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot] {
+        for mode in [ExecutionMode::EngineRoot] {
             let built = backend.plan(&PlanContext::new(&request, mode)).unwrap();
             let builder = built
                 .build_steps()
@@ -3666,6 +3870,403 @@ modules:
             bound_request(),
         );
         plan(&backend, &request).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn canonical_profile_pairs() -> [(&'static str, &'static str); 9] {
+        [
+            ("SOURCE_DATE_EPOCH", "1767225600"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C.UTF-8"),
+            ("LANG", "C.UTF-8"),
+            ("HOSTNAME", "reproducible"),
+            ("PYTHONHASHSEED", "0"),
+            ("PERL_HASH_SEED", "0"),
+            ("PERL_PERTURB_KEYS", "0"),
+            ("ZERO_AR_DATE", "1"),
+        ]
+    }
+
+    fn canonical_env_manifest() -> String {
+        let mut env = String::from("build-options:\n  env:\n");
+        for (key, value) in canonical_profile_pairs() {
+            env.push_str(&format!("    {key}: '{value}'\n"));
+        }
+        LOCAL_YAML.replace("command: app\n", &format!("command: app\n{env}"))
+    }
+
+    fn staged_env(contents: &str, format: ManifestFormat) -> BTreeMap<String, serde_json::Value> {
+        parse_manifest(format, contents).unwrap().build_options.env
+    }
+
+    #[test]
+    fn reproducible_profile_stages_sandbox_env_manifest() {
+        let backend = FlatpakBackend::default();
+        // Under a declared epoch the engine-root plan stages
+        // a rewritten manifest carrying the canonical
+        // profile in top-level build-options env, the
+        // carrier that reaches the module sandbox, instead
+        // of delegating the recipe as written.
+        let (dir, request) = write_manifest("repro-sandbox-env", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.config_files().len(), 1);
+        assert!(built.staging().is_empty());
+        let config = &built.config_files()[0];
+        assert_eq!(
+            config.path,
+            PathBuf::from("SOURCES/flatpak.buildcrab-rewritten.yaml")
+        );
+        let builder = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "flatpak-builder")
+            .unwrap();
+        let args = builder.command.resolved_args("/buildroot").unwrap();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("SOURCES/flatpak.buildcrab-rewritten.yaml"),
+            "{args:?}"
+        );
+        let expected: BTreeMap<String, serde_json::Value> = canonical_profile_pairs()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value.to_owned())))
+            .collect();
+        assert_eq!(staged_env(&config.contents, ManifestFormat::Yaml), expected);
+        for preserved in [
+            "#!BuildVersion: 1.2",
+            "command: app",
+            "appstream-compose: false",
+            "install -D hello.txt /app/hello.txt",
+        ] {
+            assert!(config.contents.contains(preserved), "{preserved}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Existing build-options entries merge: a recipe-own
+        // env entry and an unmodelled build option carry
+        // over whole, a consistent canonical entry stays,
+        // and the underscore spelling the recipe used is
+        // the spelling the staged manifest keeps.
+        let merged = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild_options:\n  strip: true\n  env:\n    \
+             RECIPE_OWN: '1'\n    TZ: UTC\n",
+        );
+        let (dir, request) = write_manifest("repro-sandbox-merge", &merged, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        let config = &built.config_files()[0];
+        let mut expected = expected.clone();
+        expected.insert(
+            "RECIPE_OWN".to_owned(),
+            serde_json::Value::String("1".to_owned()),
+        );
+        assert_eq!(staged_env(&config.contents, ManifestFormat::Yaml), expected);
+        assert!(
+            config.contents.contains("build_options:"),
+            "{}",
+            config.contents
+        );
+        assert!(
+            config.contents.contains("strip: true"),
+            "{}",
+            config.contents
+        );
+        assert!(
+            !config.contents.contains("\nbuild-options:"),
+            "{}",
+            config.contents
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A consistent numeric canonical entry stays as
+        // written; the missing keys stage as strings.
+        let numeric = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild-options:\n  env:\n    SOURCE_DATE_EPOCH: 1767225600\n",
+        );
+        let (dir, request) = write_manifest("repro-sandbox-numeric", &numeric, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        let env = staged_env(&built.config_files()[0].contents, ManifestFormat::Yaml);
+        assert_eq!(env["SOURCE_DATE_EPOCH"], serde_json::json!(1767225600));
+        assert_eq!(env["TZ"], serde_json::json!("UTC"));
+        assert_eq!(env.len(), 9);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The JSON spelling stages the same carrier.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-flatpak-repro-sandbox-json-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flatpak.json"),
+            r#"{"app-id":"org.example.App","runtime":"org.example.Platform","sdk":"org.example.Sdk","runtime-version":"1","command":"app","appstream-compose":false,"modules":[{"name":"app","buildsystem":"simple","build-commands":["install -D hello.txt /app/hello.txt"],"sources":[{"type":"file","path":"hello.txt"}]}]}"#,
+        )
+        .unwrap();
+        let request = bound_request()
+            .with_recipe("flatpak.json")
+            .unwrap()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_source_date_epoch(1_767_225_600)
+            .unwrap();
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.config_files().len(), 1);
+        let config = &built.config_files()[0];
+        assert_eq!(
+            config.path,
+            PathBuf::from("SOURCES/flatpak.buildcrab-rewritten.json")
+        );
+        assert_eq!(
+            staged_env(&config.contents, ManifestFormat::Json),
+            canonical_profile_pairs()
+                .into_iter()
+                .map(|(key, value)| {
+                    (key.to_owned(), serde_json::Value::String(value.to_owned()))
+                })
+                .collect::<BTreeMap<_, _>>()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Epoch-less, no manifest stages and the recipe
+        // delegates as written: the stock shape exactly.
+        let (dir, request) = write_manifest("repro-sandbox-epochless", LOCAL_YAML, bound_request());
+        let built = plan(&backend, &request).unwrap();
+        assert!(built.config_files().is_empty());
+        assert!(built.staging().is_empty());
+        let args = built.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("SOURCES/flatpak.yaml")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_combines_url_localisation_and_sandbox_env() {
+        let backend = FlatpakBackend::default();
+        // One staged manifest carries both rewrites: the
+        // active URL source localises to its materialized
+        // file and the canonical profile env stages beside
+        // it, never two staged manifests.
+        let content = LOCAL_YAML.replace(
+            "  sources:\n  - type: file\n    path: hello.txt\n",
+            "  sources:\n  - type: archive\n    \
+             url: https://example.org/app-1.tar.gz\n    \
+             sha256: 'aaaa'\n    dest: vendor\n",
+        );
+        let (dir, request) = write_manifest("repro-sandbox-url", &content, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.config_files().len(), 1);
+        assert_eq!(built.staging().len(), 1);
+        let config = &built.config_files()[0];
+        let staged_name = built.staging()[0]
+            .destination
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            config.contents.contains(&staged_name),
+            "{}",
+            config.contents
+        );
+        assert!(
+            config.contents.contains("dest: vendor"),
+            "{}",
+            config.contents
+        );
+        assert!(
+            !config.contents.contains("https://example.org"),
+            "{}",
+            config.contents
+        );
+        let env = staged_env(&config.contents, ManifestFormat::Yaml);
+        assert_eq!(env.len(), 9);
+        assert_eq!(env["LC_ALL"], serde_json::json!("C.UTF-8"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Epoch-less, the URL rewrite stages no profile env.
+        let (dir, request) =
+            write_manifest("repro-sandbox-url-epochless", &content, bound_request());
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.config_files().len(), 1);
+        assert!(staged_env(&built.config_files()[0].contents, ManifestFormat::Yaml).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provider_owns_root_epoch_needs_manifest_sandbox_env() {
+        let backend = FlatpakBackend::default();
+        let provider = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+        };
+        // Provider-owns-root stages nothing, so under a
+        // declared epoch a manifest without the canonical
+        // profile in top-level build-options env refuses
+        // naming the carrier and the missing keys: the
+        // sandbox env cannot reach the module otherwise.
+        let (dir, request) = write_manifest("repro-provider-env", LOCAL_YAML, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = provider(&request).unwrap_err();
+        for named in ["provider-owns-root", "build-options", "sandbox", "LC_ALL"] {
+            assert!(error.to_string().contains(named), "{named}: {error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A partial carrier refuses naming what is missing.
+        let partial = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild-options:\n  env:\n    \
+             SOURCE_DATE_EPOCH: '1767225600'\n    TZ: UTC\n",
+        );
+        let (dir, request) = write_manifest("repro-provider-partial", &partial, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = provider(&request).unwrap_err();
+        assert!(error.to_string().contains("LC_ALL"), "{error}");
+        assert!(error.to_string().contains("PYTHONHASHSEED"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A manifest already carrying every canonical key
+        // at top level needs no staged carrier and plans as
+        // written, profile argv and step env included. A
+        // numeric epoch entry carries the profile value.
+        let full = canonical_env_manifest().replace(
+            "SOURCE_DATE_EPOCH: '1767225600'",
+            "SOURCE_DATE_EPOCH: 1767225600",
+        );
+        let (dir, request) = write_manifest("repro-provider-full", &full, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let built = provider(&request).unwrap();
+        assert!(built.config_files().is_empty());
+        assert!(built.staging().is_empty());
+        let builder = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "flatpak-builder")
+            .unwrap();
+        let args = builder.command.resolved_args("/buildroot").unwrap();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("SOURCES/flatpak.yaml")
+        );
+        assert!(
+            args.contains(&"--override-source-date-epoch=1767225600".to_owned()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--jobs=1".to_owned()), "{args:?}");
+        assert_eq!(
+            builder.env.get("TZ").map(|value| value.resolve("")),
+            Some("UTC".to_owned())
+        );
+        let ids: Vec<&str> = built
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        let builder_at = ids.iter().position(|id| *id == "flatpak-builder").unwrap();
+        assert_eq!(
+            &ids[builder_at - 2..builder_at],
+            ["clean-ostree-repo", "clean-builder-state"],
+            "{ids:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The full carrier does not waive the judge: a
+        // module override inconsistent with the profile
+        // still refuses.
+        let overridden = full.replace(
+            "  buildsystem: simple\n",
+            "  buildsystem: simple\n  build-options:\n    env:\n      TZ: Europe/London\n",
+        );
+        let (dir, request) =
+            write_manifest("repro-provider-override", &overridden, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = provider(&request).unwrap_err();
+        assert!(error.to_string().contains("TZ"), "{error}");
+        assert!(error.to_string().contains("build-options"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproducible_profile_refuses_uncarryable_sandbox_env_shape() {
+        // A carrier shape the generic rewrite cannot carry
+        // whole refuses naming the build-options carrier
+        // instead of staging a manifest whose sandbox env
+        // differs from the judged typed manifest.
+        let profile: BTreeMap<String, String> = canonical_profile_pairs()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        for (label, text, format) in [
+            (
+                "both spellings",
+                r#"{"build-options":{},"build_options":{}}"#,
+                ManifestFormat::Json,
+            ),
+            (
+                "non-mapping build-options",
+                r#"{"build-options":[]}"#,
+                ManifestFormat::Json,
+            ),
+            (
+                "non-mapping env",
+                r#"{"build-options":{"env":[]}}"#,
+                ManifestFormat::Json,
+            ),
+            ("non-mapping root", "[]", ManifestFormat::Json),
+            (
+                "merge-key carrier",
+                "build-options:\n  <<: {env: {TZ: Europe/London}}\n",
+                ManifestFormat::Yaml,
+            ),
+            (
+                "merge-key env",
+                "build-options:\n  env:\n    <<: {TZ: Europe/London}\n",
+                ManifestFormat::Yaml,
+            ),
+        ] {
+            let error = rewrite_manifest_text(text, format, &[], 0, Some(&profile)).unwrap_err();
+            assert!(
+                error.to_string().contains("build-options"),
+                "{label}: {error}"
+            );
+            assert!(error.to_string().contains("sandbox"), "{label}: {error}");
+        }
+        // Null mappings stage as fresh carriers.
+        let rewritten = rewrite_manifest_text(
+            "build-options:\n",
+            ManifestFormat::Yaml,
+            &[],
+            0,
+            Some(&profile),
+        )
+        .unwrap();
+        assert!(rewritten.contains("TZ: UTC"), "{rewritten}");
+        let rewritten = rewrite_manifest_text(
+            r#"{"build-options":{"env":null}}"#,
+            ManifestFormat::Json,
+            &[],
+            0,
+            Some(&profile),
+        )
+        .unwrap();
+        assert!(rewritten.contains("\"TZ\": \"UTC\""), "{rewritten}");
+        // At plan level a merge-key carrier refuses the
+        // same way: its merged entries never reached the
+        // typed judge.
+        let backend = FlatpakBackend::default();
+        let merged = LOCAL_YAML.replace(
+            "command: app\n",
+            "command: app\nbuild-options:\n  <<: {env: {TZ: Europe/London}}\n",
+        );
+        let (dir, request) = write_manifest("repro-sandbox-merge-key", &merged, bound_request());
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(error.to_string().contains("build-options"), "{error}");
+        assert!(error.to_string().contains("sandbox"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5461,7 +6062,7 @@ modules:
                 .path
                 .to_str()
                 .unwrap()
-                .ends_with(".buildcrab-offline.yaml")),
+                .ends_with(".buildcrab-rewritten.yaml")),
             "{config:?}"
         );
         assert!(

@@ -272,7 +272,8 @@ fn temp_tag(tag: &str) -> String {
 /// `create_new` at mode 0600 under an unpredictable-enough
 /// candidate name, retrying on collision, so a planted
 /// symlink at a guessed name is never followed or
-/// truncated. The caller owns removal.
+/// truncated. The caller owns removal, normally by
+/// wrapping the path in a [`TempFile`] guard.
 pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -300,6 +301,47 @@ pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::Fi
         io::ErrorKind::AlreadyExists,
         "temporary file name collision",
     ))
+}
+
+/// Removal guard for an [`exclusive_temp_file`]
+/// path: dropping removes the file, so every early
+/// return between creation and publish cleans up
+/// instead of each caller hand-removing on the
+/// error paths it remembers. The caller disarms
+/// the guard after a successful publish rename
+/// (never before it, or a failed rename leaks),
+/// so the drop never removes a name recreated
+/// after the rename.
+pub(crate) struct TempFile {
+    path: Option<PathBuf>,
+}
+
+impl TempFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard armed")
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    /// Hand the path to the caller, disarmed: the
+    /// caller owns removal from here.
+    pub(crate) fn into_path(mut self) -> PathBuf {
+        self.path.take().expect("temp file guard armed")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Create a private temporary directory in `parent`
@@ -3097,6 +3139,16 @@ mod tests {
             fs::metadata(&first).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // The guard removes on drop and stands down
+        // once disarmed for a publish rename.
+        let (guarded, _file) = exclusive_temp_file(dir.path(), "guarded").unwrap();
+        drop(TempFile::new(guarded.clone()));
+        assert!(!guarded.exists(), "guard drop removes");
+        let (kept, _file) = exclusive_temp_file(dir.path(), "kept").unwrap();
+        let mut guard = TempFile::new(kept.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(kept.exists(), "disarmed guard keeps");
         let temp_dir = exclusive_temp_dir(dir.path(), "probe").unwrap();
         assert_eq!(
             fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777,

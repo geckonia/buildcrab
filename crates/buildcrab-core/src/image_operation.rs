@@ -28,8 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::paths::{
-    contained_ancestors, contained_dir, contained_path, exclusive_temp_dir, exclusive_temp_file,
-    sanitised_bare_join, sanitised_join, set_dir_mode, set_file_mode_no_follow,
+    TempFile, contained_ancestors, contained_dir, contained_path, exclusive_temp_dir,
+    exclusive_temp_file, sanitised_bare_join, sanitised_join, set_dir_mode,
+    set_file_mode_no_follow,
 };
 
 use sha2::{Digest, Sha256};
@@ -625,43 +626,40 @@ fn write_atomic_as(path: &Path, bytes: &[u8], identity: Option<(u32, u32)>) -> R
     let dir = path.parent().unwrap_or(Path::new("."));
     let (tmp, mut file) = exclusive_temp_file(dir, "write")
         .map_err(|error| io_error("cannot write", path, &error))?;
+    let mut tmp = TempFile::new(tmp);
     let write = (|| -> Result<(), String> {
         file.write_all(bytes)
-            .map_err(|error| io_error("cannot write", &tmp, &error))?;
+            .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o666 & !current_umask()))
-                .map_err(|error| io_error("cannot write", &tmp, &error))?;
+                .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
         }
         file.sync_all()
-            .map_err(|error| io_error("cannot write", &tmp, &error))?;
+            .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
         drop(file);
         Ok(())
     })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return write;
+    write?;
+    let published = publish_temp(tmp.path(), path, identity);
+    if published.is_ok() {
+        tmp.disarm();
     }
-    publish_temp(&tmp, path, identity)
+    published
 }
 
 /// Publish the exclusive temporary file `tmp` at
 /// `path` by rename, handing it to `identity` before
 /// the rename: a hand-over the filesystem denies (a
 /// root-squash mount under a root engine) fails with
-/// the temporary removed and whatever stood at `path`
-/// still standing, never a published sidecar the
-/// caller then cannot roll back.
+/// whatever stood at `path` still standing, never a
+/// published sidecar the caller then cannot roll
+/// back. The caller's `TempFile` guard removes the
+/// temporary on failure and disarms after success.
 fn publish_temp(tmp: &Path, path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
-    if let Err(error) = hand_over(tmp, identity) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(format!("{error} (publishing {})", path.display()));
-    }
-    std::fs::rename(tmp, path).map_err(|error| {
-        let _ = std::fs::remove_file(tmp);
-        io_error("cannot publish", path, &error)
-    })
+    hand_over(tmp, identity).map_err(|error| format!("{error} (publishing {})", path.display()))?;
+    std::fs::rename(tmp, path).map_err(|error| io_error("cannot publish", path, &error))
 }
 
 /// The engine process umask, read without mutating it
@@ -849,7 +847,7 @@ pub(crate) fn run_bounded_tool_as(
     // engine's supplementary groups, that identity's
     // own groups (see ToolIdentity).
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut identity_report: Option<PathBuf> = None;
+    let mut identity_report: Option<TempFile> = None;
     let drop_needed = identity.is_some_and(|identity| {
         #[cfg(unix)]
         {
@@ -901,7 +899,7 @@ pub(crate) fn run_bounded_tool_as(
                     command.arg(format!("{key}={value}"));
                 }
                 command.arg("--").arg(program).args(args);
-                identity_report = Some(report);
+                identity_report = Some(TempFile::new(report));
                 command
             }
         }
@@ -929,13 +927,13 @@ pub(crate) fn run_bounded_tool_as(
     } else {
         command.stdin(Stdio::null());
     }
-    let mut stdout_temp: Option<PathBuf> = None;
+    let mut stdout_temp: Option<TempFile> = None;
     if let Some(path) = stdout_file {
         let dir = path.parent().unwrap_or(Path::new("."));
         let (tmp, file) = exclusive_temp_file(dir, "tool-out")
             .map_err(|error| io_error("cannot create", path, &error))?;
         command.stdout(Stdio::from(file));
-        stdout_temp = Some(tmp);
+        stdout_temp = Some(TempFile::new(tmp));
     } else {
         command.stdout(Stdio::piped());
     }
@@ -951,15 +949,9 @@ pub(crate) fn run_bounded_tool_as(
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => {
-            if let Some(tmp) = &stdout_temp {
-                let _ = std::fs::remove_file(tmp);
-            }
-            if let Some(report) = &identity_report {
-                let _ = std::fs::remove_file(report);
-            }
-            return Err(format!("cannot run {program}: {error}"));
-        }
+        // The temp guards drop with the return,
+        // removing the report and stdout temporary.
+        Err(error) => return Err(format!("cannot run {program}: {error}")),
     };
     if let Some(pipe) = &child.stdin {
         set_pipe_nonblocking(pipe);
@@ -1077,7 +1069,10 @@ pub(crate) fn run_bounded_tool_as(
                         "{program} stdout exceeds the {TOOL_STDOUT_CAP} byte capture bound; stopped"
                     ));
                 } else if let Some(tmp) = &stdout_temp
-                    && std::fs::metadata(tmp).map(|meta| meta.len()).unwrap_or(0) > TOOL_FILE_CAP
+                    && std::fs::metadata(tmp.path())
+                        .map(|meta| meta.len())
+                        .unwrap_or(0)
+                        > TOOL_FILE_CAP
                 {
                     failure = Some(format!(
                         "{program} output file exceeds the {TOOL_FILE_CAP} byte bound; stopped"
@@ -1166,7 +1161,10 @@ pub(crate) fn run_bounded_tool_as(
     }
     if failure.is_none()
         && let Some(tmp) = &stdout_temp
-        && std::fs::metadata(tmp).map(|meta| meta.len()).unwrap_or(0) > TOOL_FILE_CAP
+        && std::fs::metadata(tmp.path())
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            > TOOL_FILE_CAP
     {
         failure = Some(format!(
             "{program} output file exceeds the {TOOL_FILE_CAP} byte bound; stopped"
@@ -1179,12 +1177,6 @@ pub(crate) fn run_bounded_tool_as(
         ));
     }
     if let Some(failure) = failure {
-        if let Some(tmp) = &stdout_temp {
-            let _ = std::fs::remove_file(tmp);
-        }
-        if let Some(report) = &identity_report {
-            let _ = std::fs::remove_file(report);
-        }
         return Err(if stderr.trim().is_empty() {
             failure
         } else {
@@ -1192,12 +1184,8 @@ pub(crate) fn run_bounded_tool_as(
         });
     }
     if let Some(report) = &identity_report {
-        let denial = read_denial_report(report);
-        let _ = std::fs::remove_file(report);
+        let denial = read_denial_report(report.path());
         if !denial.trim().is_empty() {
-            if let Some(tmp) = &stdout_temp {
-                let _ = std::fs::remove_file(tmp);
-            }
             return Err(format!(
                 "cannot run {program} as the build user: {}",
                 denial.trim()
@@ -1205,12 +1193,11 @@ pub(crate) fn run_bounded_tool_as(
         }
     }
     let status = status.ok_or_else(|| format!("cannot wait for {program}"))?;
-    if let (Some(tmp), Some(path)) = (&stdout_temp, stdout_file) {
-        if status.success() {
-            publish_temp(tmp, path, identity.map(ToolIdentity::owner))?;
-        } else {
-            let _ = std::fs::remove_file(tmp);
-        }
+    if let (Some(tmp), Some(path)) = (&mut stdout_temp, stdout_file)
+        && status.success()
+    {
+        publish_temp(tmp.path(), path, identity.map(ToolIdentity::owner))?;
+        tmp.disarm();
     }
     Ok(BoundedToolOutput {
         status,
@@ -2396,11 +2383,10 @@ fn move_to_backup(path: &Path, dir: &Path) -> Result<(PathBuf, Option<(u32, u32)
     let (backup, file) = exclusive_temp_file(dir, "restore")
         .map_err(|error| io_error("cannot stage restore backup for", path, &error))?;
     drop(file);
-    std::fs::rename(path, &backup).map_err(|error| {
-        let _ = std::fs::remove_file(&backup);
-        io_error("cannot move aside", path, &error)
-    })?;
-    Ok((backup, owner))
+    let backup = TempFile::new(backup);
+    std::fs::rename(path, backup.path())
+        .map_err(|error| io_error("cannot move aside", path, &error))?;
+    Ok((backup.into_path(), owner))
 }
 
 /// One `generate_sbom` run publishing one sidecar. The
@@ -2869,12 +2855,13 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
     let (out_path, out) =
         exclusive_temp_file(archive.parent().unwrap_or(Path::new(".")), "archive")
             .map_err(|error| io_error("cannot create", archive, &error))?;
+    let mut out_path = TempFile::new(out_path);
     let write = (|| -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             out.set_permissions(std::fs::Permissions::from_mode(0o644))
-                .map_err(|error| io_error("cannot create", &out_path, &error))?;
+                .map_err(|error| io_error("cannot create", out_path.path(), &error))?;
         }
         let mut builder = tar::Builder::new(out);
         for (path, is_dir, spool) in &members {
@@ -2907,11 +2894,13 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
             .finish()
             .map_err(|error| format!("cannot retar archive {}: {error}", archive.display()))
     })();
-    if let Err(error) = write {
-        let _ = std::fs::remove_file(&out_path);
-        return Err(error);
+    write?;
+    let renamed = std::fs::rename(out_path.path(), archive)
+        .map_err(|error| io_error("cannot publish", archive, &error));
+    if renamed.is_ok() {
+        out_path.disarm();
     }
-    std::fs::rename(&out_path, archive).map_err(|error| io_error("cannot publish", archive, &error))
+    renamed
 }
 
 fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
@@ -4076,6 +4065,82 @@ mod tests {
             "denial capped: {} bytes",
             error.len()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_report_removed_on_setup_failure() {
+        // The identity report exists before stdin opens
+        // and before the stdout temporary is created;
+        // either setup failure removes it instead of
+        // leaving it in the shared temporary directory.
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("image-identity-setup");
+        let helper = root.join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+            Some(helper),
+        );
+        let reports = || {
+            let prefix = format!(".buildcrab-identity-report-{}-", std::process::id());
+            std::fs::read_dir(std::env::temp_dir())
+                .expect("list the shared temporary directory")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = reports();
+        // Failed stdin open.
+        let missing = root.join("missing-input");
+        let error = run_bounded_tool_as(
+            "true",
+            &[],
+            &[],
+            None,
+            Some(&missing),
+            None,
+            Duration::from_secs(5),
+            None,
+            Some(&identity),
+        )
+        .err()
+        .expect("missing stdin input is an error");
+        assert!(error.contains("cannot open"), "{error}");
+        // Failed stdout temporary creation.
+        let unwritable = root.join("no-such-dir").join("out");
+        let error = run_bounded_tool_as(
+            "true",
+            &[],
+            &[],
+            None,
+            None,
+            Some(&unwritable),
+            Duration::from_secs(5),
+            None,
+            Some(&identity),
+        )
+        .err()
+        .expect("uncreatable stdout temporary is an error");
+        assert!(error.contains("cannot create"), "{error}");
+        // A parallel test's in-flight report settles;
+        // a leaked one never does.
+        let mut leaked = reports();
+        for _ in 0..200 {
+            leaked = reports().difference(&before).cloned().collect();
+            if leaked.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(leaked.is_empty(), "identity report leaked: {leaked:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1260,6 +1260,21 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         "dsa1024",
         "SHA256withDSA",
         "xwithml-dsa",
+        // Segmented legacy controls: a separator inside the
+        // digest does not exempt RSA or DSA, and a modern
+        // marker behind a non-digest prefix stays legacy in
+        // segmented and glued spellings alike.
+        "SHA-256withRSA",
+        "SHA_256withDSA",
+        "SHA.256withRSA",
+        "sha-256-with-dsa",
+        "sha-256-with-rsa",
+        "x-256withml-dsa",
+        "SHA-xwithml-dsa",
+        "SHA-withml-dsa",
+        "withml-dsa",
+        "xwithmldsa",
+        "xml-dsa",
     ] {
         assert!(
             !algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
@@ -1286,6 +1301,28 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         "SHA256withML-DSA",
         "SHA256withSLH-DSA",
         "SHA384withFN-DSA",
+        // Segmented digests: the separator inside the digest
+        // does not change the family, for every modern marker
+        // and every separator spelling.
+        "SHA-256withML-DSA",
+        "SHA3_256withSLH-DSA",
+        "SHA.384withFN-DSA",
+        "SHA_256withML_DSA",
+        "SHA-3-256withML-DSA",
+        "SHA-256withEC-DSA",
+        "SHA-512withEd-DSA",
+        "SHAKE256withSLH-DSA",
+        "SHAKE-256withML-DSA",
+        "SHA256withMLDSA",
+        "SHA-256withMLDSA",
+        "openpgp-SHA-256withML-DSA",
+        "HashML-DSA",
+        "HashSLH-DSA",
+        "ec-dsa",
+        "ed-dsa",
+        "ml.dsa",
+        "slh_dsa",
+        "fn.dsa",
     ] {
         assert!(
             algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
@@ -1416,15 +1453,15 @@ fn external_signer_and_verifier_get_the_same_family_decision() {
         sign_publish_set(&signer, &factory, 1_600),
         Err(SigningError::LegacyAlgorithmRefused { .. })
     ));
-    // The documented sha...with... spelling keeps the modern
+    // The segmented-digest spelling keeps the modern
     // hyphenated family intact; an explicit Modern declaration
     // is honoured on both sides.
     let signer = ExternalSigner {
-        algorithm: "SHA256withML-DSA",
+        algorithm: "SHA-256withML-DSA",
         family: Some(SigningAlgorithmFamily::Modern),
     };
     let verifier = ExternalVerifier {
-        algorithm: "SHA256withML-DSA",
+        algorithm: "SHA-256withML-DSA",
         family: Some(SigningAlgorithmFamily::Modern),
     };
     let record = sign_publish_set(&signer, &factory, 1_600).unwrap();

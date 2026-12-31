@@ -63,11 +63,86 @@ impl SigningAlgorithmFamily {
     /// prefix, or inside a composite spelling
     /// (`sha256withrsaandmgf1`) — names that legacy family.
     /// The modern families whose names contain the DSA marker
-    /// (`ecdsa`, `eddsa`, `ml-dsa`, `slh-dsa`, `fn-dsa`, in segmented,
-    /// glued, and `sha…with…` spellings) are exempt and never
-    /// match it. Judgement is fail-closed: an unrecognised
-    /// name carrying a legacy marker is legacy.
+    /// are exempt and never match it. One set of family
+    /// markers (`ec`, `ed`, `ml`, `slh`, `fn`) derives every
+    /// exempt spelling, so the forms cannot drift apart: the
+    /// glued form (`ecdsa`, `mldsa`), the segmented form
+    /// (`ml-dsa`, `slh_dsa`, `fn.dsa`), the pre-hash form
+    /// (`hashml-dsa`), and the digest form
+    /// (`sha256withml-dsa`, `shake256withslh-dsa`). A
+    /// separator inside the digest (`sha-256withml-dsa`,
+    /// `sha3_256withslh-dsa`) rejoins before judging, so
+    /// segmentation never changes the family. The digest
+    /// form is bound to a digest name: a marker behind any
+    /// other prefix (`xwithml-dsa`, `xwithmldsa`,
+    /// `xml-dsa`) is not exempt. Judgement is fail-closed:
+    /// an unrecognised name carrying a legacy marker is
+    /// legacy.
     pub fn from_algorithm_name(algorithm: &str) -> Self {
+        /// Prefixes of the modern DSA families, the single
+        /// source every exempt spelling derives from.
+        const MODERN_DSA_MARKERS: [&str; 5] = ["ec", "ed", "ml", "slh", "fn"];
+
+        // A digest name in glued form: `sha256`, `sha3256`
+        // (segmented `sha3_256` rejoined), `shake256`.
+        fn is_digest_name(name: &str) -> bool {
+            ["sha", "shake"].iter().any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+        }
+
+        // True when the `dsa` in `segments[index]` belongs to
+        // a modern family: glued behind a marker in the same
+        // segment, or segmented behind a marker ending the
+        // previous segment. Either way a `with` between the
+        // digest and the marker must be preceded by a digest
+        // name, rejoined across any separators inside it.
+        fn is_modern_dsa(segments: &[&str], index: usize, segment: &str) -> bool {
+            // The digest may carry the same `openpgp` prefix
+            // a legacy segment may (`openpgp-sha-256withml-dsa`).
+            let joined_is_digest =
+                |joined: String| is_digest_name(joined.strip_prefix("openpgp").unwrap_or(&joined));
+            MODERN_DSA_MARKERS.iter().any(|marker| {
+                // Glued form: the marker and `dsa` share the
+                // segment (`mldsa`, `sha256withmldsa`,
+                // `256withmldsa` behind a segmented digest).
+                if let Some(prefix) = segment
+                    .find(&format!("{marker}dsa"))
+                    .map(|at| &segment[..at])
+                {
+                    return match prefix.strip_suffix("with") {
+                        Some(digest) => {
+                            joined_is_digest(format!("{}{digest}", segments[..index].concat()))
+                        }
+                        None => true,
+                    };
+                }
+                // Segmented form: `dsa` starts this segment
+                // and the marker ends the previous one
+                // (`ml-dsa`, `hashml-dsa`, `256withml-dsa`
+                // behind a segmented digest).
+                if !segment.starts_with("dsa") || index == 0 {
+                    return false;
+                }
+                let previous = segments[index - 1];
+                let previous = previous.strip_prefix("openpgp").unwrap_or(previous);
+                let Some(prefix) = previous.strip_suffix(marker) else {
+                    return false;
+                };
+                if prefix.is_empty() || prefix == "hash" {
+                    return true;
+                }
+                match prefix.strip_suffix("with") {
+                    Some(digest) => {
+                        joined_is_digest(format!("{}{digest}", segments[..index - 1].concat()))
+                    }
+                    None => false,
+                }
+            })
+        }
+
         let lowered = algorithm.to_ascii_lowercase();
         let segments: Vec<&str> = lowered
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -78,27 +153,7 @@ impl SigningAlgorithmFamily {
             if segment.contains("rsa") {
                 return SigningAlgorithmFamily::LegacyRsa;
             }
-            if segment.is_empty()
-                || ["ecdsa", "eddsa", "mldsa", "slhdsa", "fndsa"]
-                    .iter()
-                    .any(|modern| segment.contains(modern))
-                || (segment.contains("dsa")
-                    && index > 0
-                    && (matches!(segments[index - 1], "ml" | "slh" | "fn")
-                        // Documented sha...with... spelling: the
-                        // hyphen splits `sha256withml` from `dsa`,
-                        // so the modern prefix rides at the end of
-                        // the previous segment.
-                        || ["withml", "withslh", "withfn"].iter().any(|prefix| {
-                            segments[index - 1]
-                                .strip_suffix(prefix)
-                                .and_then(|digest| digest.strip_prefix("sha"))
-                                .is_some_and(|digits| {
-                                    !digits.is_empty()
-                                        && digits.bytes().all(|byte| byte.is_ascii_digit())
-                                })
-                        })))
-            {
+            if segment.is_empty() || is_modern_dsa(&segments, index, segment) {
                 continue;
             }
             if segment.contains("dsa") {

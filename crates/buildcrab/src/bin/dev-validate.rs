@@ -750,12 +750,14 @@ fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
 }
 
 /// A binding line without its visibility qualifier:
-/// `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
+/// `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`,
+/// with any whitespace Rust accepts around the
+/// parenthesised restriction (`pub (crate)`).
 fn strip_visibility(line: &str) -> &str {
     let Some(rest) = line.strip_prefix("pub") else {
         return line;
     };
-    if let Some(rest) = rest.strip_prefix('(') {
+    if let Some(rest) = rest.trim_start().strip_prefix('(') {
         // Restricted visibility: skip the balanced
         // parenthesised path.
         let mut depth = 1usize;
@@ -790,9 +792,27 @@ fn shell_bindings(head: &str) -> BTreeSet<String> {
     let mut bound = BTreeSet::new();
     for line in head.lines() {
         let trimmed = strip_visibility(line.trim_start());
-        let rest = ["let mut ", "static mut ", "const ", "static ", "let "]
-            .iter()
-            .find_map(|prefix| trimmed.strip_prefix(prefix));
+        // Keyword tokens, not fixed single-space
+        // prefixes: any whitespace run Rust accepts
+        // between visibility, keyword, `mut`, and the
+        // binding name counts the same.
+        let keyword: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let rest = match keyword.as_str() {
+            "const" => Some(trimmed[keyword.len()..].trim_start()),
+            "static" | "let" => {
+                let rest = trimmed[keyword.len()..].trim_start();
+                Some(match rest.strip_prefix("mut") {
+                    Some(after) if after.starts_with(|c: char| c.is_whitespace()) => {
+                        after.trim_start()
+                    }
+                    _ => rest,
+                })
+            }
+            _ => None,
+        };
         let Some(rest) = rest else { continue };
         let name: String = rest
             .chars()
@@ -1742,6 +1762,10 @@ mod tests {
             format!("pub(crate) const PROG: &str = \"{sh}\";"),
             format!("pub(super) static PROG: &str = \"{sh}\";"),
             format!("pub(in crate::x) static mut PROG: &str = \"{sh}\";"),
+            format!("pub (crate) const PROG: &str = \"{sh}\";"),
+            format!("pub (super) static PROG: &str = \"{sh}\";"),
+            format!("pub ( in crate::x ) static mut PROG: &str = \"{sh}\";"),
+            format!("pub(crate)  const  PROG: &str = \"{sh}\";"),
         ] {
             let text = format!("{binding}\nfn f() {{ Command::new(PROG); }}\n");
             let counts = count_production(&text);

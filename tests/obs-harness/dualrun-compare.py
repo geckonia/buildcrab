@@ -6074,10 +6074,10 @@ def normalized_rpmlint(text, label="stock"):
             index += 1
             continue
         if index == 2 and line == "configuration:":
-            index += 1
-            while index < len(lines) and \
-                    lines[index].startswith((" ", "\t")):
-                index += 1
+            # Skip to the one parsed header boundary:
+            # the checks-line comparison below judges
+            # the same index this skip lands on.
+            index = header_end
             continue
         if index == header_end and re.fullmatch(
             r"checks: [0-9]+, packages: [0-9]+", line

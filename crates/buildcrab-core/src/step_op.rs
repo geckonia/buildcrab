@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use crate::image_operation::{TOOL_TIMEOUT, run_bounded_tool};
 use crate::install::{ExecutorError, Step, StepOp, StepOutcome, typed_tool_env};
 use crate::paths::{
-    contained_ancestors, contained_dir, contained_path, exclusive_temp_dir, exclusive_temp_file,
-    sanitised_bare_join, sanitised_join,
+    TempFile, contained_ancestors, contained_dir, contained_path, exclusive_temp_dir,
+    exclusive_temp_file, sanitised_bare_join, sanitised_join,
 };
 use crate::runner::PosixPath;
 
@@ -219,6 +219,7 @@ fn write_plain(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     let (tmp, mut file) = exclusive_temp_file(&parent, "write")
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut tmp = TempFile::new(tmp);
     let write = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         #[cfg(unix)]
@@ -230,13 +231,12 @@ fn write_plain(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     })();
     drop(file);
     if let Err(error) = write {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot write {}: {error}", path.display()));
     }
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(error) = std::fs::rename(tmp.path(), path) {
         return Err(format!("cannot publish {}: {error}", path.display()));
     }
+    tmp.disarm();
     Ok(())
 }
 
@@ -256,6 +256,7 @@ fn write_stream_plain(path: &Path, reader: &mut dyn Read, mode: u32) -> Result<(
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     let (tmp, mut file) = exclusive_temp_file(&parent, "write")
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut tmp = TempFile::new(tmp);
     let write = (|| -> std::io::Result<()> {
         std::io::copy(reader, &mut file)?;
         #[cfg(unix)]
@@ -267,13 +268,12 @@ fn write_stream_plain(path: &Path, reader: &mut dyn Read, mode: u32) -> Result<(
     })();
     drop(file);
     if let Err(error) = write {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot write {}: {error}", path.display()));
     }
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(error) = std::fs::rename(tmp.path(), path) {
         return Err(format!("cannot publish {}: {error}", path.display()));
     }
+    tmp.disarm();
     Ok(())
 }
 

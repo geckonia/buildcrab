@@ -1828,6 +1828,7 @@ finally:
     compare_mod.rpmlint_header_end = _header_end
 assert len(_header_calls) == 1, _header_calls
 assert "checks: <count>, packages: 1" in _normalized, _normalized
+assert "key = value" not in _normalized, _normalized
 # The rpmcrab frame in the engine arm compares clean
 # against the stock rpmlint frame when findings agree; a
 # differing rpmcrab finding still diffs.

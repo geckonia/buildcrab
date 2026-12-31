@@ -709,10 +709,11 @@ mod unix {
             .map_err(|error| format!("cannot materialise arguments: {error}"))?;
         let handle = dup.as_raw_fd();
         std::mem::forget(dup);
-        // The original closes here, before the
-        // supervisor: still live across `exec_real`, it
-        // would be collected for raw release and then
-        // closed a second time by this drop.
+        // The original closes here: the inherited
+        // snapshot predates `args_file`, so the
+        // supervisor never collects this handle for
+        // raw release; only the duplicate above needs
+        // to survive into bwrap.
         drop(args_file);
         let mut argv: Vec<Vec<u8>> = vec![b"--args".to_vec(), handle.to_string().into_bytes()];
         argv.extend(rest);

@@ -93,21 +93,28 @@
 //! bzip2 recompress; an `appx`/`wsl` zip package
 //! sorts its members bytewise, pins DOS and
 //! UT/NTFS member timestamps at the epoch, and
-//! pins a nested root archive member inside, and
-//! a `wsl` root tar.gz pins as a layer does. The
-//! sha256 sidecar regenerates over the pinned
-//! bytes and SBOM generation reads the pinned
-//! archive. A shape the pin does not model (an
-//! unmodelled member, media type, compression, or
-//! signed appx shape; a digest or diff_id naming
-//! other bytes; a symlinked, non-regular, or
-//! hardlinked archive) refuses by name with the
-//! original bytes standing instead of pinning as
-//! found. After every writer step every top-level
-//! regular artifact file, dotfiles included, pins
-//! mode 0644 and the epoch mtime, a top-level
-//! symlink pins its own mtime, and a top-level
-//! special or hardlinked file refuses by name; a
+//! pins a nested root archive member inside (an
+//! unmodelled nested compression refuses by name or
+//! by content magic), and a `wsl` root tar.gz pins
+//! as a layer does. Travelling checksum sidecars
+//! regenerate over the pinned bytes in their
+//! modelled shape and SBOM generation reads the
+//! pinned archive; a signature sidecar, an
+//! archive-name variant beside the modelled
+//! archive, and a duplicate JSON key in a
+//! canonicalised document refuse. A shape the pin
+//! does not model (an unmodelled member, media type,
+//! compression, or signed appx shape; a digest or
+//! diff_id naming other bytes; a symlinked,
+//! non-regular, or hardlinked archive) refuses by
+//! name with the original bytes standing instead of
+//! pinning as found. After every writer step every
+//! top-level regular artifact file, dotfiles
+//! included, pins mode 0644 and the epoch mtime, a
+//! top-level symlink or directory pins its own
+//! mtime, and a top-level special or hardlinked
+//! file, an empty target, and a missing or empty
+//! beside directory refuse by name; a
 //! non-container archive type pins its top-level
 //! regular artifact files and the SBOM sidecar the
 //! same way. A declared
@@ -1182,10 +1189,13 @@ fn container_postprocess_step(
 /// package summaries, on the other offline archive
 /// types (wsl, appx, tbz) after the bundle. Each
 /// archive pins its internal bytes and wrapper
-/// pin-or-refuse, the sha256 sidecar regenerates
-/// over the pinned bytes when one travels, and every
-/// top-level regular artifact file pins mode 0644
-/// and the epoch mtime. Host execution beside the
+/// pin-or-refuse, travelling checksum sidecars
+/// regenerate over the pinned bytes in their modelled
+/// shape (a signature sidecar or archive-name variant
+/// refuses), and every top-level regular artifact
+/// file pins mode 0644 and the epoch mtime, a
+/// top-level symlink or directory its own mtime.
+/// Host execution beside the
 /// postprocess.
 fn archive_pin_step(target_dir: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
     Ok(operation_step(
@@ -1230,8 +1240,11 @@ fn container_sbom_step(
 /// top-level regular artifact files in the target
 /// directory, and the SBOM sidecar beside it on the
 /// non-container types, pin mode 0644 and the epoch
-/// mtime. An empty second directory pins the target
-/// alone (the container shape).
+/// mtime, a top-level symlink or directory pins its
+/// own mtime, and a special or hardlinked file, an
+/// empty target, or a missing or empty beside
+/// directory refuses by name. The container shape
+/// pins the target alone.
 fn output_pin_step(
     target_dir: &std::path::Path,
     other: Option<&std::path::Path>,
@@ -3098,8 +3111,10 @@ mod tests {
         // Writer-level proof for the non-container
         // offline types: top-level regular artifact
         // files and the SBOM sidecar pin mode 0644 and
-        // the epoch mtime, directories and symlinks stay,
-        // and an empty target or a special file refuses.
+        // the epoch mtime, a top-level symlink and
+        // directory pin their own mtime, and an empty
+        // target, a special file, or a hardlinked
+        // artifact refuses by name.
         let (_dir, request) = request_other_arch(&RECIPE.replace("oem", "tbz"));
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
         let plan = KiwiBackend::new()
@@ -3188,6 +3203,21 @@ mod tests {
                 "{file:?} mtime"
             );
         }
+        // The top-level symlink and directory pin
+        // their own mtime without following the link.
+        for path in [target.join("KIWIROOT-tbz"), target.join("build")] {
+            assert_eq!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                1_767_225_600,
+                "{path:?} mtime"
+            );
+        }
         // The build tree below the top level is not an
         // artifact file and stays unpinned.
         assert_eq!(
@@ -3198,34 +3228,38 @@ mod tests {
                 & 0o777,
             0o600
         );
-        // An empty target and a special file pin as
-        // found, recorded by name.
+        // An empty target, a missing beside
+        // directory, and a special file refuse by
+        // name instead of recording and passing.
         let empty = base.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let log = run_pin(&["/empty", "/other"]).expect("empty target records");
-        assert!(log.contains("no output files pinned"), "{log}");
+        let error = run_pin(&["/empty", "/other"]).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        let error = run_pin(&["/kiwi", "/missing-beside"]).unwrap_err();
+        assert!(error.contains("missing-beside"), "{error}");
         let status = std::process::Command::new("mkfifo")
             .arg(target.join("pipe"))
             .status()
             .unwrap();
         assert!(status.success());
-        let log = run_pin(&["/kiwi", "/other"]).expect("special file records");
-        assert!(log.contains("pipe: not a regular file"), "{log}");
+        let error = run_pin(&["/kiwi", "/other"]).unwrap_err();
+        assert!(error.contains("pipe"), "{error}");
         std::fs::remove_file(target.join("pipe")).unwrap();
         // A dotfile special file and a hardlinked
-        // artifact record the same way.
+        // artifact refuse the same way.
         let status = std::process::Command::new("mkfifo")
             .arg(target.join(".pipe"))
             .status()
             .unwrap();
         assert!(status.success());
-        let log = run_pin(&["/kiwi", "/other"]).expect("dotfile special records");
-        assert!(log.contains(".pipe: not a regular file"), "{log}");
+        let error = run_pin(&["/kiwi", "/other"]).unwrap_err();
+        assert!(error.contains(".pipe"), "{error}");
         std::fs::remove_file(target.join(".pipe")).unwrap();
         std::fs::write(base.join("pool-file"), "pool").unwrap();
         std::fs::hard_link(base.join("pool-file"), target.join("img.linked")).unwrap();
-        let log = run_pin(&["/kiwi", "/other"]).expect("hardlinked artifact records");
-        assert!(log.contains("img.linked: hardlinked"), "{log}");
+        let error = run_pin(&["/kiwi", "/other"]).unwrap_err();
+        assert!(error.contains("img.linked"), "{error}");
+        assert!(error.contains("hardlinked"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

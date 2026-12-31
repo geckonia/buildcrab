@@ -2149,7 +2149,10 @@ fn reproducible_step_env(
 /// iso, checksum sidecars) pin to the epoch. Shapes
 /// the pin cannot stamp writer-owned -- a top-level
 /// symlink or hardlinked regular file, a special
-/// file anywhere in the tree, an empty output, an
+/// file anywhere in the tree, an empty output, a
+/// signature/key naming pinned repodata or another
+/// modelled file, unmodelled repodata content, a
+/// self-naming or cyclic checksum sidecar, an
 /// unmodelled internal shape -- refuse by name.
 fn output_pin_step(other: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
     operation_step(

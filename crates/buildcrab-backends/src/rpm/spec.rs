@@ -721,12 +721,14 @@ fn is_dependency_tag_line(line: &str, require_colon: bool) -> bool {
 /// exact-case: `%iffoo` and `%IF` open nothing the
 /// parser recurses on, and `%endiffoo` closes nothing,
 /// where prefix counting let it cancel real nesting.
-/// Section formation for the dependency-parenthesis
-/// count is the model classification likewise, `%end`
-/// excluded as it closes a `%lua` block, no section
-/// boundary here. The parenthesis count itself stays
-/// plain: rich-dependency parentheses have no model
-/// counterpart.
+/// The dependency-parenthesis count is a conservative
+/// over-approximation, independent of exact parser
+/// classification: a line that could carry a dependency
+/// counts unless a proven section shape ends declaration
+/// position, and a trigger-like header counts from its
+/// first `--` however the separator is glued. The
+/// parenthesis count itself stays plain:
+/// rich-dependency parentheses have no model counterpart.
 fn nesting_past_bound(source: &str) -> bool {
     // The plain-counting floor (see above): `%{`, `%(`,
     // and `%[` open, `%%` is a literal percent, any
@@ -789,78 +791,248 @@ fn nesting_past_bound(source: &str) -> bool {
     // The parser recurses on rich-dependency parentheses in
     // a dependency tag value, across the lines that value
     // spans, and in a trigger header dependency after its
-    // `--` separator, on that line alone: the scriptlet
-    // body after it is not dependency input. Count
-    // cumulative depth from a dependency tag in
-    // declaration position (preamble or `%package` body)
-    // until it closes; description, comment, and changelog
-    // text is not parser recursion and does not count.
-    // Section headers read with the space/tab indent the
-    // parser reads them with, so an indented description
-    // ends declaration counting and an indented trigger
-    // header counts; VT/FF before `%` opens no section.
+    // separator, on that line alone: the scriptlet body
+    // after it is not dependency input. Count cumulative
+    // depth from a dependency tag in declaration position
+    // (preamble or `%package` body) until it closes;
+    // description, comment, and changelog text is not
+    // parser recursion and does not count.
+    //
+    // The bound over-approximates rather than mirroring
+    // parser classification. Only a proven section shape
+    // (`proven_section_open`) ends declaration counting:
+    // a header the parser does not open -- case variant,
+    // punctuation/VT/FF delimiter, arguments a section
+    // does not take, a bare form it reads as a macro
+    // statement -- leaves the following dependency
+    // counting, as does a section line a declaration
+    // continuation consumes. A line that could open a
+    // package preamble resumes counting whatever its
+    // shape. A trigger-like header counts parentheses
+    // from its first `--` substring, glued separator
+    // included, whether or not it opens a section.
+    // Over-refusing an exotic shape past the bound is
+    // acceptable; under-counting crashes the parser.
     let mut paren_depth = 0usize;
     let mut in_declaration = true;
     let mut counting = false;
     let mut depth = 0usize;
+    let mut continued = false;
     for line in source.lines() {
-        let trimmed = line.trim_start();
-        let header = line.trim_start_matches(is_separator_whitespace);
-        if let Some(rest) = header.strip_prefix('%') {
-            let word_end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            if let Some(section) = section_header(&rest[..word_end]) {
-                in_declaration = section == "package";
-                counting = false;
+        if trigger_like(line)
+            && let Some(index) = line.find("--")
+        {
+            let mut trigger_depth = 0usize;
+            for byte in line[index..].bytes() {
+                match byte {
+                    b'(' => trigger_depth += 1,
+                    b')' => trigger_depth = trigger_depth.saturating_sub(1),
+                    _ => {}
+                }
+                if trigger_depth > 512 {
+                    return true;
+                }
+            }
+        }
+        if !continued && could_open_package(line) {
+            in_declaration = true;
+            counting = false;
+            depth = 0;
+        } else if !continued && proven_section_open(line) {
+            in_declaration = false;
+            counting = false;
+            depth = 0;
+        } else {
+            if !counting
+                && in_declaration
+                && !line.trim_start().starts_with('#')
+                && is_dependency_tag_line(line, false)
+            {
+                counting = true;
                 depth = 0;
-                if section.contains("trigger")
-                    && let Some((_, value)) = split_trigger_dependency(header)
-                {
-                    let mut trigger_depth = 0usize;
-                    for byte in value.bytes() {
-                        match byte {
-                            b'(' => trigger_depth += 1,
-                            b')' => trigger_depth = trigger_depth.saturating_sub(1),
-                            _ => {}
-                        }
-                        if trigger_depth > 512 {
-                            return true;
-                        }
+            }
+            if counting {
+                for byte in line.bytes() {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    paren_depth = paren_depth.max(depth);
+                    if paren_depth > 512 {
+                        return true;
                     }
                 }
-                continue;
+                if depth == 0 && !line.trim_end().ends_with('\\') {
+                    counting = false;
+                }
             }
         }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if !counting {
-            if !in_declaration {
-                continue;
-            }
-            if !is_dependency_tag_line(line, false) {
-                continue;
-            }
-            counting = true;
-            depth = 0;
-        }
-        for byte in line.bytes() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            paren_depth = paren_depth.max(depth);
-            if paren_depth > 512 {
-                return true;
-            }
-        }
-        if depth == 0 && !line.trim_end().ends_with('\\') {
-            counting = false;
-        }
+        // A trailing backslash in declaration position
+        // continues the line, so the next line is
+        // continuation text and opens no section; in a
+        // section body it does not, and a following
+        // package header still opens.
+        continued = in_declaration && line.ends_with('\\');
     }
     false
+}
+
+/// Whether `line` is a trigger-like header for the
+/// nesting bound: a `%` directive whose name starts with
+/// a trigger section name, case-insensitively, whatever
+/// follows it. The bound counts such a line from its
+/// first `--`; a form the parser drops over-refuses past
+/// the bound rather than under-counting a glued form it
+/// reads.
+fn trigger_like(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix('%') else {
+        return false;
+    };
+    ["trigger", "filetrigger", "transfiletrigger"]
+        .iter()
+        .any(|name| {
+            rest.get(..name.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Whether `line` could open a `%package` preamble for
+/// the nesting bound: any `%package`-prefixed directive,
+/// case-insensitively. Resuming declaration counting on
+/// a form the parser drops over-refuses past the bound;
+/// missing a form it reads would hide the following
+/// dependency behind section prose.
+fn could_open_package(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('%')
+        .and_then(|rest| rest.get(.."package".len()))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("package"))
+}
+
+/// Whether a section-header argument token is a plain
+/// token the proven shapes carry: no whitespace,
+/// parentheses, or continuation backslash.
+fn plain_section_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '\\'))
+}
+
+/// Whether flag/positional section arguments are a proven
+/// shape: each flag in `flags` at most once with a plain
+/// value, and at most one plain positional token, never
+/// after `-n` (the parser drops that shape).
+fn section_flag_args_open(tokens: &[&str], flags: &[&str]) -> bool {
+    let mut positional = false;
+    let mut seen_n = false;
+    let mut seen_flags: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if flags.contains(&token) {
+            if seen_flags.contains(&token) {
+                return false;
+            }
+            seen_flags.push(token);
+            seen_n |= token == "-n";
+            let Some(value) = tokens.get(index + 1) else {
+                return false;
+            };
+            if !plain_section_token(value) {
+                return false;
+            }
+            index += 2;
+        } else if token.starts_with('-') || positional || seen_n || !plain_section_token(token) {
+            return false;
+        } else {
+            positional = true;
+            index += 1;
+        }
+    }
+    true
+}
+
+/// Whether `line` is a section header in a shape the
+/// parser provably opens, ending declaration position
+/// for the nesting bound: exact-case name, space/tab
+/// indent and delimiter (a glued `-token` only where the
+/// parser reads it as the subpackage), and the argument
+/// shapes each section family opens on. Every other
+/// header -- case variant, punctuation/VT/FF delimiter,
+/// arguments a no-argument section does not take, the
+/// bare `%trigger`/`%filetrigger`/`%transfiletrigger`/
+/// `%verifyscript` forms the parser reads as macro
+/// statements, and `%package` -- opens nothing here,
+/// and declaration counting runs through it.
+fn proven_section_open(line: &str) -> bool {
+    let header = line.trim_start_matches(is_separator_whitespace);
+    let Some(rest) = header.strip_prefix('%') else {
+        return false;
+    };
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_end);
+    if name.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = if after.is_empty() || after.chars().all(is_separator_whitespace) {
+        Vec::new()
+    } else if after.starts_with(is_separator_whitespace) {
+        after
+            .split(is_separator_whitespace)
+            .filter(|token| !token.is_empty())
+            .collect()
+    } else if after.starts_with('-') && matches!(name, "description" | "files" | "sepolicy") {
+        vec![after]
+    } else {
+        return false;
+    };
+    match name {
+        // No-argument sections open only bare.
+        "prep"
+        | "generate_buildrequires"
+        | "conf"
+        | "build"
+        | "install"
+        | "check"
+        | "clean"
+        | "changelog"
+        | "sourcelist"
+        | "patchlist" => tokens.is_empty(),
+        // Subpackage sections: bare, one plain token, or
+        // `-n` with its token.
+        "description" | "sepolicy" => match tokens.as_slice() {
+            [] => true,
+            [token] => *token != "-n" && plain_section_token(token),
+            ["-n", token] => plain_section_token(token),
+            _ => false,
+        },
+        "files" => section_flag_args_open(&tokens, &["-n", "-f"]),
+        "pre" | "post" | "preun" | "postun" | "pretrans" | "posttrans" | "preuntrans"
+        | "postuntrans" => section_flag_args_open(&tokens, &["-n", "-p"]),
+        // Trigger sections: scriptlet arguments before a
+        // standalone `--` separator, or bare of separator.
+        "triggerin"
+        | "triggerprein"
+        | "triggerun"
+        | "triggerpostun"
+        | "filetriggerin"
+        | "filetriggerun"
+        | "filetriggerpostun"
+        | "transfiletriggerin"
+        | "transfiletriggerun"
+        | "transfiletriggerpostun" => {
+            let head = match tokens.iter().position(|token| *token == "--") {
+                Some(index) => &tokens[..index],
+                None => &tokens[..],
+            };
+            section_flag_args_open(head, &["-n", "-p"])
+        }
+        _ => false,
+    }
 }
 
 /// Parse a spec file into its declaration summary. Macros are
@@ -4848,6 +5020,152 @@ echo gcc
     }
 
     #[test]
+    fn nesting_bound_glued_trigger_and_section_formation() {
+        // Glued separator forms read the same rich
+        // dependency in the parser as the standalone
+        // separator, so the count runs from the first
+        // `--` on a trigger-like header line, never from
+        // an exact separator split.
+        for header in [
+            "%triggerin --",
+            "%triggerin --- ",
+            "%triggerin ---- ",
+            "%triggerin-- ",
+            "%triggerin--",
+            "%triggerin -n sub --",
+            "%triggerprein --",
+            "%triggerun --- ",
+            "%triggerpostun --",
+            "%filetriggerin --",
+            "%transfiletriggerun --",
+            "%triggerin.foo -- ",
+            "%triggerin\u{b}-- ",
+            "\u{b}%triggerin -- ",
+            "%TriggerIn --",
+        ] {
+            let past = format!("{header}{}foo >= 1{}\n", "(".repeat(513), ")".repeat(513));
+            assert!(nesting_past_bound(&past), "{header:?} past bound");
+        }
+        let at = format!(
+            "%triggerin --{}foo >= 1{}\n",
+            "(".repeat(512),
+            ")".repeat(512)
+        );
+        assert!(!nesting_past_bound(&at), "glued at bound");
+        let error = parse_spec(&format!(
+            "{HEAD}%triggerin --{}foo >= 1{}\necho hi\n",
+            "(".repeat(513),
+            ")".repeat(513)
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("macro nesting past 512"),
+            "{error}"
+        );
+
+        // A header the parser does not open ends no
+        // declaration: punctuation/VT/FF delimiters, case
+        // variants, arguments a no-argument section does
+        // not take, bare forms the parser reads as macro
+        // statements, and argument shapes it drops all
+        // leave the following dependency counting. A
+        // section line a declaration continuation
+        // consumes opens nothing either.
+        for header in [
+            "%description.foo",
+            "%description:foo",
+            "%description\u{b}foo",
+            "%description\u{c}foo",
+            "%DESCRIPTION",
+            "%Description",
+            "%FILES",
+            "%files.foo",
+            "%changelog.foo",
+            "%prep.foo",
+            "%prep -q",
+            "%build -x",
+            "%changelog sub",
+            "%sourcelist sub",
+            "%generate_buildrequires sub",
+            "%verifyscript",
+            "%trigger",
+            "%filetrigger",
+            "%transfiletrigger",
+            "%description -n",
+            "%description -n sub extra",
+            "%description sub extra",
+            "%description -- sub",
+            "%files -- sub",
+            "%pre -z",
+            "%post -n sub extra",
+            "%triggerin.foo -- foo\necho hi",
+            "%TRIGGERIN -- foo\necho hi",
+            "%triggerin -z -- foo\necho hi",
+            "Summary: foo \\\n%description",
+            "BuildRequires: foo \\\n%description",
+            "# comment \\\n%description",
+            "Summary: foo \\\n%triggerin -- bar\necho hi",
+        ] {
+            let past = format!("{header}\nRequires: {}foo\n", "(".repeat(513));
+            assert!(nesting_past_bound(&past), "{header:?} past bound");
+        }
+        // Parentheses accumulate through a fake section
+        // and a comment inside a continued dependency.
+        let parens = "(".repeat(300);
+        assert!(nesting_past_bound(&format!(
+            "BuildRequires: {parens}foo \\\n%description.foo {parens}\n"
+        )));
+        assert!(nesting_past_bound(&format!(
+            "BuildRequires: {parens}foo \\\n# {parens}\n"
+        )));
+
+        // Proven section shapes end declaration counting:
+        // exact-case name, space/tab indent and delimiter,
+        // and the argument shapes the parser opens on.
+        for header in [
+            "%description",
+            "  %description sub",
+            "\t%description -n sub",
+            "%description-foo",
+            "%description -foo",
+            "%files -n sub",
+            "%files -f list",
+            "%files sub -f list",
+            "%prep",
+            "%build ",
+            "%changelog",
+            "%generate_buildrequires",
+            "%pre -n sub -p /bin/sh",
+            "%post sub",
+            "%sepolicy sub",
+            "%sourcelist",
+            "%patchlist",
+            "%triggerin -- foo\necho hi",
+            "%triggerin -n sub -- foo\necho hi",
+            "%filetriggerin -- /usr/bin/foo\necho hi",
+        ] {
+            let prose = format!("{header}\nRequires: {}foo\n", "(".repeat(600));
+            assert!(!nesting_past_bound(&prose), "{header:?} prose");
+        }
+        // A line that could open a package preamble
+        // resumes counting whatever its exact shape, so
+        // a package form the parser reads cannot hide a
+        // dependency behind description prose.
+        for header in [
+            "%package sub",
+            "%package -z",
+            "%package (((foo)))",
+            "%package-foo",
+        ] {
+            let past = format!(
+                "%description\nprose\n{header}\nRequires: {}foo\n",
+                "(".repeat(513)
+            );
+            assert!(nesting_past_bound(&past), "{header:?} past bound");
+        }
+    }
+
+    #[test]
     fn nesting_guard_model_differential() {
         // The guard against the model readings it is built
         // from: quoted, escaped, and mismatched closers
@@ -4926,10 +5244,11 @@ echo gcc
         assert!(nesting_past_bound(&"%if 1\n%endiffoo\n".repeat(513)));
         assert!(!nesting_past_bound(&"%if 1\n%endif\n".repeat(600)));
         // Section formation for the parenthesis count is
-        // the model classification: `%description` ends
-        // declaration counting, `%package` in any case
-        // resumes it, and `%end`/`%preparation` are no
-        // section boundary, so counting runs through them.
+        // the proven parser shape: `%description` ends
+        // declaration counting, a could-open `%package`
+        // line resumes it, and `%end`/`%preparation` are
+        // no section boundary, so counting runs through
+        // them.
         let parens = "(".repeat(300);
         assert!(!nesting_past_bound(&format!(
             "BuildRequires: {parens}\n%description\nRequires: {parens}\n"

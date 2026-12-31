@@ -1469,6 +1469,8 @@ mod tests {
         assert_eq!(env["TZ"], "UTC");
         assert_eq!(env["LC_ALL"], "C.UTF-8");
         assert_eq!(env["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert_eq!(env["HOST"], CANONICAL_HOSTNAME);
+        assert_eq!(env["PYTHONDONTWRITEBYTECODE"], "1");
         // Executor-owned identity/path keys are not stamped.
         for key in ["HOME", "USER", "PATH", "TMPDIR"] {
             assert!(!env.contains_key(key), "{key}");

@@ -2412,18 +2412,13 @@ fn apk_repro_record(
     recipe_dir: &PosixPath,
     env: &BTreeMap<String, String>,
 ) -> Result<StepOutcome, String> {
-    // Profile keys abuild configuration can override.
-    let profile_keys = [
-        "SOURCE_DATE_EPOCH",
-        "TZ",
-        "LC_ALL",
-        "LANG",
-        "HOSTNAME",
-        "PYTHONHASHSEED",
-        "PERL_HASH_SEED",
-        "PERL_PERTURB_KEYS",
-        "ZERO_AR_DATE",
-    ];
+    // Profile keys abuild configuration can override:
+    // exactly the canonical build-environment key set, so
+    // a new canonical pin is recorded without a second list.
+    let profile_keys: Vec<String> = crate::reproducible::canonical_build_environment(0)
+        .expect("zero epoch validates")
+        .into_keys()
+        .collect();
     let mut configs: Vec<PathBuf> = vec![
         root.join("usr/share/abuild/default.conf"),
         root.join("etc/abuild.conf"),
@@ -2470,7 +2465,7 @@ fn apk_repro_record(
                 continue;
             };
             let key = key.trim();
-            if profile_keys.contains(&key) {
+            if profile_keys.iter().any(|profile| profile == key) {
                 assignments.push(serde_json::json!({
                     "config": config.strip_prefix(root).unwrap_or(config).to_string_lossy(),
                     "key": key,

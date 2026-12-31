@@ -8,9 +8,9 @@ behaviour, not a per-tuple claim: engine info carries no
 reproducibility axis, and no tuple needs a validation run
 before the behaviour applies. That invariant is not yet
 established everywhere it applies: where a backend tool
-writes bytes the profile does not pin — productcompose
-tree, iso, and report contents, and kiwi archive-internal
-bytes (below) — those bytes stay the tool's own and can
+writes bytes the profile does not pin — kiwi
+archive-internal bytes (below) — those bytes stay the
+tool's own and can
 still vary with a tool-internal timestamp or ordering the
 environment and umask do not reach. Such a shape is a gap
 to fix as found, not a bound on the invariant and not a
@@ -499,24 +499,33 @@ stay executor-owned.
   product-composer step (both under the canonical
   umask), the output pin step, and the milestone
   writer step carry the canonical build environment,
-  and the writer-owned milestone
-  stamps pin mode 0644 and the epoch mtime, removing
-  any pre-existing stamp first. Between the composer
-  and the milestone writer the output shape pins:
-  every output file, directory, and symlink mtime
+  and the writer-owned milestone stamps pin mode 0644
+  and the epoch mtime, removing any pre-existing stamp
+  first. Between the composer and the milestone writer
+  the output shape and the modelled internal bytes
+  pin: every output file, directory, and symlink mtime
   stamps at the epoch (a tree file hardlinked to the
-  package pool keeps the pool mtime), top-level
+  package pool keeps the pool mtime, and refuses when
+  its bytes would be rewritten), top-level
   iso/report/checksum files pin mode 0644 and the
-  product directory 0755, and a special file in the
-  output or a top-level symlink or hardlinked regular
-  file refuses. Bounds not
-  pinned: the tree file contents, iso, and report
-  bytes stay product-composer's own, so a
-  composer-internal timestamp or ordering inside them
-  (repodata, iso volume and file timestamps, report
-  stamps) the environment and umask do not reach
-  varies until that shape is modelled; that is a gap
-  to fix, not a bound on the behaviour.
+  product directory 0755, repodata timestamps
+  (repomd revision when epoch-shaped, data timestamps,
+  package time stamps, updateinfo issued/updated
+  dates) and gzip member headers pin with repomd
+  checksums, open checksums, and sizes regenerated
+  over the pinned data, media.1/media and content
+  timestamp lines pin, report date/time stamps pin,
+  iso primary and supplementary volume descriptor
+  dates, directory record dates, and Rock Ridge TF
+  timestamps pin, and checksum sidecars naming a
+  pinned file regenerate in their modelled shape. A
+  special file in the output, a top-level symlink or
+  hardlinked regular file, an empty output, and an
+  unmodelled shape in a modelled position (a malformed
+  or UDF iso, an unmodelled report stamp, a checksum
+  shape naming a pinned file, modelled repodata under
+  an unmodelled compression) refuse by name instead of
+  passing with composer-internal bytes unpinned.
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on the offline archive types (`docker`, `oci`, `wsl`,

@@ -2191,13 +2191,22 @@ impl StepExecutor for RootExecutor {
                 || step.sys_chroot
                 || step.normalize_tar_xattrs.is_some()
                 || step.output_capture.is_some()
+                || step.run_if_program_absent.is_some()
                 || step.devtmpfs)
         {
             return Err(ExecutorError::unsupported(format!(
                 "unsupported: host step {:?} declares a root-bound mechanism \
                  (install phase, login shell, nested user namespace, sys-chroot, \
-                 tar xattr ordering, output capture, or devtmpfs), which has no \
+                 tar xattr ordering, output capture, run-if-program-absent, or \
+                 devtmpfs), which has no \
                  host meaning; refusing",
+                step.id
+            )));
+        }
+        if step.run_if_program_absent.is_some() && step.phase.is_some() {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares run-if-program-absent on an \
+                 install phase; refusing instead of judging a host path",
                 step.id
             )));
         }
@@ -2361,6 +2370,30 @@ impl StepExecutor for RootExecutor {
         }
         for (key, value) in resolved_env {
             env.insert(key.into(), value.into());
+        }
+        // A run-if-program-absent step (the fallback
+        // validator) skips whole when the primary
+        // program stands in the root, present or broken:
+        // the primary step's report and verdict stand,
+        // and this step's capture files stay untouched.
+        if let Some(program) = &step.run_if_program_absent {
+            let mut probe_step = step.clone();
+            probe_step.command =
+                buildcrab_core::backend::BuildCommand::new(program.clone(), Vec::new())
+                    .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            match self.program_state(&probe_step, chroot, &env, &workdir) {
+                ProgramState::Absent => {}
+                ProgramState::Present | ProgramState::Broken(_) => {
+                    return Ok(StepOutcome {
+                        exit_code: Some(0),
+                        output: format!(
+                            "step {:?} skipped: {program} present in build root\n",
+                            step.id
+                        ),
+                        ..Default::default()
+                    });
+                }
+            }
         }
         // A declared output capture prepares against the
         // prepared root before the step runs, and a
@@ -3461,7 +3494,8 @@ mod tests {
                 )
         };
         // Absent rpmcrab: the note publishes as the log and
-        // the step succeeds, never falling back to rpmlint.
+        // the step succeeds; the fallback step then
+        // overwrites it where rpmlint stands.
         let mut exec = executor(dir.path());
         let absent = Step::build(
             "rpmlint",
@@ -3511,6 +3545,52 @@ mod tests {
         assert!(log.contains("demo-0.9-202612280506.x86_64.rpm"), "{log}");
         assert!(!log.contains('*'), "{log}");
         assert!(!log.contains("RPMLINT report"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_if_program_absent_skips_whole_when_primary_present() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use buildcrab_core::install::OutputCapture;
+        use buildcrab_core::runner::PosixPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("rpmlint.log"), "primary report\n").unwrap();
+        let primary = dir.path().join("rpmcrab-stub");
+        std::fs::write(&primary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fallback = |condition: &std::path::Path| {
+            Step::build(
+                "rpmlint-fallback",
+                BuildCommand::new("/bin/echo", vec!["fallback ran".to_owned()]).unwrap(),
+            )
+            .with_output_capture(OutputCapture::new(
+                PosixPath::new("/OTHER/rpmlint.log").unwrap(),
+            ))
+            .with_run_if_program_absent(condition.to_str().unwrap())
+        };
+        let mut exec = executor(dir.path());
+        // Primary present: skipped whole, capture file
+        // untouched.
+        let outcome = exec.run_step(&fallback(&primary), None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(outcome.output.contains("skipped"), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
+            "primary report\n"
+        );
+        // Primary absent: the fallback runs and publishes.
+        let outcome = exec
+            .run_step(&fallback(&dir.path().join("no-rpmcrab")), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
+            "fallback ran\n"
+        );
     }
 
     #[cfg(unix)]

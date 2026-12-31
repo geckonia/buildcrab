@@ -4743,6 +4743,65 @@ impl StepExecutor for ContainerExecutor {
         refuse_shadowed_tar_xattr_archive(&spec, step)?;
         check_canonical_bind_sources(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        // A run-if-program-absent step skips whole when
+        // the primary program stands in the image,
+        // present or broken, before any capture prepares:
+        // the primary report stands untouched. Absence
+        // is the same typed `test` probe the
+        // missing-program policy uses.
+        // One deadline for the condition probe, the
+        // missing-program probes, and the invocation.
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        if let Some(program) = &step.run_if_program_absent {
+            let mut probe_spec = spec.clone();
+            probe_spec.command = BuildCommand::new(
+                "/usr/bin/test",
+                vec![
+                    "-e".to_owned(),
+                    program.clone(),
+                    "-o".to_owned(),
+                    "-L".to_owned(),
+                    program.clone(),
+                ],
+            )
+            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            let probe_invocation = build_invocation(&probe_spec)
+                .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            let probe = self
+                .executor
+                .execute(
+                    &probe_invocation,
+                    deadline.map(|deadline| {
+                        deadline.saturating_duration_since(std::time::Instant::now())
+                    }),
+                )
+                .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+            match probe.exit_code {
+                Some(0) if !probe.timed_out => {
+                    return Ok(StepOutcome {
+                        exit_code: Some(0),
+                        output: format!(
+                            "step {:?} skipped: {program} present in build root\n",
+                            step.id
+                        ),
+                        ..Default::default()
+                    });
+                }
+                Some(1) if !probe.timed_out => {}
+                _ => {
+                    return Err(ExecutorError::other(format!(
+                        "step {:?}: cannot prove program {program:?} present or \
+                         absent in the container image: probe exited {:?} \
+                         (signal {:?}, timed out {}): {}",
+                        step.id,
+                        probe.exit_code,
+                        probe.signal,
+                        probe.timed_out,
+                        probe.output.trim()
+                    )));
+                }
+            }
+        }
         // A declared output capture prepares against the
         // host root before the container runs: the report
         // publishes host-side below the same tree the mount
@@ -4755,7 +4814,6 @@ impl StepExecutor for ContainerExecutor {
         // One deadline for probes and the invocation
         // alike: each receives the remaining budget, so
         // a step cannot take three times its bound.
-        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
         let remaining = || {
             deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
         };

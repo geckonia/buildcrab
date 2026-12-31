@@ -118,7 +118,7 @@ table below is remaining scope.
 | Fleet deployment/scaling | Helm + Kubernetes |
 | Signing | OBS bs_signer, after worker return; engine never sees keys |
 | Publishing decision, publish-set model | `buildcrab-scheduler`; repo-format metadata writers consume the model |
-| Scheduling, dispatch, constraints | `buildcrab-scheduler` decision core; transport and service loop are caller concerns |
+| Scheduling, dispatch, constraints | `buildcrab-scheduler` decision core and in-process service loop; deployment, storage, and transport are caller concerns |
 | Source/binary transport, result upload | bs_worker |
 
 ### Spec document model boundary

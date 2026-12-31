@@ -5,17 +5,20 @@
 //! per-job buildinfo, which jobs in that graph can run, which
 //! worker a ready job goes to, whether a repository publish
 //! set changed, and the repository-format metadata written
-//! from a publish set with typed header inputs. No I/O, no
-//! transport, and no signing keys live here; callers own
-//! those. Architecture names and artifact kinds are opaque
-//! strings owned by the caller, matching the core crate's
-//! rule; capability names and EVRs are judged by the shared
-//! spec-model grammar. See `docs/scheduler-publisher.md`.
+//! from a publish set with typed header inputs. The service
+//! loop composes those decisions with persisted state and a
+//! typed worker protocol; deployment, storage, transport,
+//! and signing keys stay with the caller. Architecture names
+//! and artifact kinds are opaque strings owned by the caller,
+//! matching the core crate's rule; capability names and EVRs
+//! are judged by the shared spec-model grammar. See
+//! `docs/scheduler-publisher.md`.
 mod dispatch;
 mod expand;
 mod graph;
 mod publish;
 mod rpmmd;
+mod service;
 
 pub use dispatch::{Assignment, DispatchPlan, UnassignedReason, WorkerSpec, dispatch};
 pub use expand::{
@@ -28,6 +31,12 @@ pub use publish::{Artifact, PublishDecision, PublishDiff, PublishSet, publish_de
 pub use rpmmd::{
     RpmmdDependency, RpmmdDependencyFlags, RpmmdHeaderRange, RpmmdInput, RpmmdMetadata,
     RpmmdPackage, write_rpmmd,
+};
+pub use service::{
+    AbandonOutcome, AbandonedAssignment, AssignmentMessage, InFlight, IntakeResult, IntakeVerdict,
+    MemoryStore, MemoryTransport, OutcomeRecord, OutcomeReport, RefusalReason, RetryPolicy,
+    SERVICE_STATE_VERSION, ServiceError, ServiceLoop, ServiceState, StateError, StateStore,
+    StepReport, WorkerTransport,
 };
 
 /// A scheduler or publisher value that cannot be represented, or a

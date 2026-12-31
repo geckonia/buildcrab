@@ -83,19 +83,7 @@ pub fn dispatch(ready: &[JobSpec], workers: &[WorkerSpec]) -> Result<DispatchPla
             });
         }
     }
-    let mut seen_workers = BTreeSet::new();
-    for worker in workers {
-        validate_name("id", &worker.id)?;
-        validate_name("arch", &worker.arch)?;
-        for capability in &worker.capabilities {
-            validate_name("capabilities", capability)?;
-        }
-        if !seen_workers.insert(&worker.id) {
-            return Err(SchedulerError::DuplicateWorker {
-                worker: worker.id.clone(),
-            });
-        }
-    }
+    validate_workers(workers)?;
 
     let mut taken: BTreeSet<&str> = BTreeSet::new();
     let mut plan = DispatchPlan::default();
@@ -164,4 +152,23 @@ fn unassigned_reason(job: &JobSpec, workers: &[WorkerSpec]) -> UnassignedReason 
         return UnassignedReason::InsufficientResources;
     }
     UnassignedReason::AllEligibleWorkersBusy
+}
+
+/// Judge worker specs alone, so a caller can refuse duplicate or
+/// malformed workers before acting on them.
+pub(crate) fn validate_workers(workers: &[WorkerSpec]) -> Result<(), SchedulerError> {
+    let mut seen_workers = BTreeSet::new();
+    for worker in workers {
+        validate_name("id", &worker.id)?;
+        validate_name("arch", &worker.arch)?;
+        for capability in &worker.capabilities {
+            validate_name("capabilities", capability)?;
+        }
+        if !seen_workers.insert(&worker.id) {
+            return Err(SchedulerError::DuplicateWorker {
+                worker: worker.id.clone(),
+            });
+        }
+    }
+    Ok(())
 }

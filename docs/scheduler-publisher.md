@@ -1,10 +1,12 @@
 # Scheduler and publisher core
 
 `buildcrab-scheduler` is the decision core for the scheduler,
-dispatch, and publisher roles. It is a pure library: typed inputs,
-deterministic decisions, no I/O. The engine (`buildcrab-core`) does
-not schedule, dispatch, sign, or publish; callers compose the core
-with transport and storage.
+dispatch, and publisher roles, plus the in-process service loop
+that composes those decisions. It is a library: typed inputs,
+deterministic decisions, no I/O of its own. The engine
+(`buildcrab-core`) does not schedule, dispatch, sign, or publish;
+the caller owns deployment and supplies storage and transport
+through typed traits.
 
 ## Decisions the core makes
 
@@ -110,6 +112,63 @@ the artifacts at the repository root, and owns compression and
 signing. The remaining formats (zypp, susetags, debrepo, archrepo,
 apkrepo, modulemd) are separate leaves on the same pattern.
 
+## Service loop
+
+`ServiceLoop` is an in-process library loop; the caller drives it
+with `step` on its own cadence and runtime, in whatever process the
+deployment puts it. One step polls outcome reports, records them
+under the loop-owned retry policy, solves the graph, dispatches
+ready jobs that are not already in flight, judges a publish
+candidate when the caller supplies one, and persists state.
+
+- State (`ServiceState`) carries the jobs, terminal outcomes,
+  completed attempts, in-flight assignments, the recorded outcome
+  history, and the last confirmed publish set. It serializes as one
+  versioned value; unknown versions and internally inconsistent
+  state are refused on restore. Storage is the caller's
+  `StateStore` implementation, whose save replaces the state
+  wholesale and atomically; the loop saves only when a step or
+  mutation changed the state, and a failed save leaves the
+  in-memory state ahead of the store until the next successful
+  save. The history is retained whole for exact replay judgement,
+  so state size grows with the total attempts ever recorded; one
+  loop serves one build round.
+- Worker traffic is the caller's `WorkerTransport` implementation.
+  An assignment names job, worker, and attempt (counting from one,
+  only increasing). A worker treats a repeated assignment with the
+  same job and attempt as the same assignment; a crash between
+  sending and persisting can resend that attempt to a different
+  worker, and only the holder recorded in flight is authoritative,
+  so a predecessor holder's report is refused and job execution
+  must tolerate running more than once per attempt. An outcome
+  report names the job, worker, and attempt it answers; exact
+  replays deduplicate, conflicting, stale, or misaddressed reports
+  are refused without being recorded, and conflicting reports for
+  one attempt in one poll resolve `Failed` first. Intake order is
+  fixed by the loop, independent of delivery order. Delivery is
+  at-least-once: the transport retains every report until the loop
+  acknowledges it after the intake judgement is durably persisted,
+  so a crash between polling and persisting redelivers instead of
+  losing the report.
+- Retry policy (`RetryPolicy`) is owned by the loop: a failed job
+  re-enters the graph until its total attempt cap is used, then its
+  outcome is terminal `Failed` and dependents stay in
+  `failed_dependencies`. A worker holding an in-flight assignment
+  counts as busy for this loop whatever the caller reports. A
+  stuck assignment is the caller's lease-expiry call:
+  `abandon_in_flight` settles that attempt as failed under the
+  same cap, frees the worker, and lets the next step dispatch the
+  next attempt; the holder's late report then deduplicates or is
+  refused as a conflicting replay.
+- The publish hook judges the caller's candidate set against the
+  last confirmed publish set. The baseline advances only when the
+  caller confirms with `mark_published`, so an interrupted publish
+  re-decides `Publish` instead of skipping. The confirmed set is
+  trusted as-is; confirming a set for a different target makes
+  later candidates for the old target fail until re-marked.
+- `MemoryStore` and `MemoryTransport` are in-memory trait
+  implementations for tests and single-process callers.
+
 ## Boundaries
 
 - Signing keys never enter the core. A signer consumes the
@@ -122,8 +181,8 @@ apkrepo, modulemd) are separate leaves on the same pattern.
   consuming `PublishSet` with their own typed inputs; the model
   carries no format-specific fields. rpmmd exists; zypp, susetags,
   debrepo, archrepo, apkrepo, and modulemd do not yet.
-- Transport, persistence, worker protocol, and the service loop
-  that feeds outcomes back into `solve` are caller concerns.
-- A failed job's dependents do not run. Retrying is a caller
-  decision: the caller re-enters the job without a terminal outcome
-  and solves again.
+- Deployment shape, the concrete storage and transport behind the
+  traits, and the cadence `step` runs on are caller concerns. The
+  loop itself opens no sockets and touches no files.
+- A failed job's dependents do not run. Retrying is the loop's
+  bounded policy, not a caller decision per failure.

@@ -2104,6 +2104,7 @@ fn verify_restored_mode(path: &Path, mode: Option<u32>, failures: &mut Vec<Strin
 
 /// Verify a restored symlink points at the captured
 /// target and carries the captured owner.
+#[cfg(unix)]
 fn verify_restored_symlink(
     path: &Path,
     target: &Path,

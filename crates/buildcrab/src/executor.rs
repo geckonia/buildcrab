@@ -2203,13 +2203,6 @@ impl StepExecutor for RootExecutor {
                 step.id
             )));
         }
-        if step.run_if_program_absent.is_some() && step.phase.is_some() {
-            return Err(ExecutorError::unsupported(format!(
-                "unsupported: step {:?} declares run-if-program-absent on an \
-                 install phase; refusing instead of judging a host path",
-                step.id
-            )));
-        }
         // Devtmpfs mounts into the chroot /dev; a step
         // shape that never chroots (install phase, host)
         // refuses instead of dropping the declaration.
@@ -3559,6 +3552,11 @@ mod tests {
         let other = dir.path().join("OTHER");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("rpmlint.log"), "primary report\n").unwrap();
+        std::fs::write(
+            other.join("rpmcrab.json"),
+            "{\"program\":\"rpmcrab\",\"validator\":\"rpmcrab\"}\n",
+        )
+        .unwrap();
         let primary = dir.path().join("rpmcrab-stub");
         std::fs::write(&primary, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3567,9 +3565,10 @@ mod tests {
                 "rpmlint-fallback",
                 BuildCommand::new("/bin/echo", vec!["fallback ran".to_owned()]).unwrap(),
             )
-            .with_output_capture(OutputCapture::new(
-                PosixPath::new("/OTHER/rpmlint.log").unwrap(),
-            ))
+            .with_output_capture(
+                OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                    .with_rpmlint_text(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
+            )
             .with_run_if_program_absent(condition.to_str().unwrap())
         };
         let mut exec = executor(dir.path());
@@ -3581,6 +3580,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
             "primary report\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmcrab.json")).unwrap(),
+            "{\"program\":\"rpmcrab\",\"validator\":\"rpmcrab\"}\n"
+        );
+        // Primary present but broken (a dangling
+        // symlink): still present, so the fallback skips
+        // whole and the original capture — report and
+        // machine record alike — survives untouched,
+        // never masked by a fallback verdict.
+        let broken = dir.path().join("rpmcrab-broken");
+        std::os::unix::fs::symlink(dir.path().join("no-such-rpmcrab"), &broken).unwrap();
+        let outcome = exec.run_step(&fallback(&broken), None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(outcome.output.contains("skipped"), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
+            "primary report\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("rpmcrab.json")).unwrap(),
+            "{\"program\":\"rpmcrab\",\"validator\":\"rpmcrab\"}\n"
         );
         // Primary absent: the fallback runs and publishes.
         let outcome = exec

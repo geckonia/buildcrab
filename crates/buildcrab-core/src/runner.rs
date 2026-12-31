@@ -7476,6 +7476,136 @@ mod tests {
         assert!(error.message.contains("host"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn container_run_if_program_absent_probe_judges_the_fallback() {
+        use crate::install::OutputCapture;
+
+        // Scripted fake runtime: one queued outcome per
+        // invocation, every invocation recorded, so the
+        // probe's judgement — present skips, absent
+        // runs, failure or timeout never runs the
+        // fallback — is pinned without a container.
+        struct Scripted {
+            recorded: std::rc::Rc<std::cell::RefCell<Vec<Invocation>>>,
+            outcomes: std::collections::VecDeque<Result<ProcessOutcome, ProcessError>>,
+        }
+        impl ProcessExecutor for Scripted {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.recorded.borrow_mut().push(invocation.clone());
+                self.outcomes
+                    .pop_front()
+                    .expect("scripted outcome per invocation")
+            }
+        }
+        let root = TempRoot::new("container-fallback-probe");
+        let other = root.0.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        let step = Step::build(
+            "rpmlint-fallback",
+            BuildCommand::new("/usr/bin/rpmlint", Vec::new()).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_rpmlint_text(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
+        )
+        .with_run_if_program_absent("/usr/bin/rpmcrab");
+        let run = |outcomes: Vec<Result<ProcessOutcome, ProcessError>>| {
+            std::fs::write(other.join("rpmlint.log"), "primary report\n").unwrap();
+            std::fs::write(other.join("rpmcrab.json"), "primary record\n").unwrap();
+            let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut executor = ContainerExecutor::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root_spec(root.0.to_str().unwrap()),
+                Box::new(Scripted {
+                    recorded: recorded.clone(),
+                    outcomes: outcomes.into(),
+                }),
+            )
+            .unwrap();
+            let outcome = executor.run_step(&step, None);
+            let invocations = recorded.borrow().clone();
+            (outcome, invocations)
+        };
+        let primary_untouched = |other: &std::path::Path| {
+            assert_eq!(
+                std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
+                "primary report\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(other.join("rpmcrab.json")).unwrap(),
+                "primary record\n"
+            );
+        };
+        // Present (probe exit 0): skipped whole, the
+        // fallback never invoked, capture untouched.
+        let (outcome, invocations) = run(vec![Ok(ProcessOutcome::exited(0))]);
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(outcome.output.contains("skipped"), "{}", outcome.output);
+        assert_eq!(invocations.len(), 1, "{invocations:?}");
+        // The probe shape itself: `-e <program> -o -L
+        // <program>`, so a dangling-symlink primary
+        // counts present in the container too.
+        assert!(
+            invocations[0]
+                .args
+                .windows(5)
+                .any(|window| window == ["-e", "/usr/bin/rpmcrab", "-o", "-L", "/usr/bin/rpmcrab"]),
+            "{:?}",
+            invocations[0].args
+        );
+        primary_untouched(&other);
+        // Absent (probe exit 1): the fallback runs and
+        // publishes its report and machine record over
+        // the primary note.
+        let (outcome, invocations) = run(vec![
+            Ok(ProcessOutcome::exited(1)),
+            Ok(ProcessOutcome {
+                output: "demo.noarch: W: no-url-tag\n\
+                         1 packages and 0 specfiles checked; 0 errors, 1 warnings.\n"
+                    .to_owned(),
+                ..ProcessOutcome::exited(0)
+            }),
+        ]);
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(invocations.len(), 2, "{invocations:?}");
+        assert!(
+            std::fs::read_to_string(other.join("rpmlint.log"))
+                .unwrap()
+                .contains("no-url-tag")
+        );
+        let record = std::fs::read_to_string(other.join("rpmcrab.json")).unwrap();
+        assert!(record.contains("\"program\":\"rpmlint\""), "{record}");
+        assert!(record.contains("\"validator\":\"rpmlint\""), "{record}");
+        // Probe failure, timeout, and spawn failure
+        // alike: an error, never a fallback run, and
+        // the primary capture stands.
+        for probe in [
+            Ok(ProcessOutcome::exited(2)),
+            Ok(ProcessOutcome {
+                exit_code: None,
+                timed_out: true,
+                ..ProcessOutcome::default()
+            }),
+            Err(ProcessError {
+                kind: std::io::ErrorKind::NotFound,
+                message: "podman not found".to_owned(),
+            }),
+        ] {
+            let (outcome, invocations) = run(vec![probe]);
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert_eq!(invocations.len(), 1, "{invocations:?}");
+            primary_untouched(&other);
+        }
+    }
+
     // Bind-mount host roots are POSIX paths; the
     // container executor refuses a Windows host root.
     #[cfg(unix)]

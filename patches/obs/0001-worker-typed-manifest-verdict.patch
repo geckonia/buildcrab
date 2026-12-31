@@ -1,6 +1,6 @@
 --- a/src/backend/bs_worker
 +++ b/src/backend/bs_worker
-@@ -3907,6 +3907,216 @@
+@@ -3907,6 +3907,233 @@
  
  $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
  
@@ -77,6 +77,25 @@
 +sub buildcrab_count {
 +  my ($value) = @_;
 +  return defined $value && !ref($value) && $value =~ /^-?[0-9]+$/;
++}
++# The lint record identity, one judgement for both
++# record shapes below: the primary rpmcrab document
++# (program rpmcrab, validator absent or rpmcrab), and
++# the old-distro fallback record and both status
++# documents, which carry program and validator naming
++# the same tool -- rpmlint where the fallback ran.
++# A mismatched or unmodelled pair is off-schema.
++sub buildcrab_lint_record {
++  my ($lint) = @_;
++  return 0 unless $lint && ref($lint) eq 'HASH';
++  my $program = $lint->{'program'};
++  my $validator = $lint->{'validator'};
++  return 0 if !defined $program || ref($program);
++  return 1 if $program eq 'rpmcrab'
++    && (!defined $validator
++        || (!ref($validator) && $validator eq 'rpmcrab'));
++  return $program eq 'rpmlint' && defined $validator
++    && !ref($validator) && $validator eq 'rpmlint';
 +}
 +
 +# Collect $path as OTHER/$name under $resultdir. A
@@ -177,8 +196,7 @@
 +      JSON::XS::decode_json(readstr($lint_path));
 +    };
 +    my $summary = ($lint && ref($lint) eq 'HASH') ? $lint->{'summary'} : undef;
-+    if ($lint && ref($lint) eq 'HASH'
-+        && defined $lint->{'program'} && $lint->{'program'} eq 'rpmcrab'
++    if (buildcrab_lint_record($lint)
 +        && ref($lint->{'findings'}) eq 'ARRAY'
 +        && ref($summary) eq 'HASH'
 +        && buildcrab_count($summary->{'errors'})
@@ -192,8 +210,7 @@
 +        . " filtered $summary->{'filtered'}\n";
 +      buildcrab_collect($resultdir, $lint_path, 'rpmcrab.json')
 +        if $lint_path ne "$resultdir/OTHER/rpmcrab.json";
-+    } elsif ($lint && ref($lint) eq 'HASH'
-+        && defined $lint->{'program'} && $lint->{'program'} eq 'rpmcrab'
++    } elsif (buildcrab_lint_record($lint)
 +        && ref($lint->{'findings'}) eq 'ARRAY'
 +        && !defined $summary
 +        && defined $lint->{'status'} && !ref($lint->{'status'})

@@ -3983,12 +3983,13 @@ pub fn kill_process_group(pid: u32) {
 /// and keeps stderr apart from the machine document.
 enum OutputChunk {
     Data { stdout: bool, bytes: Vec<u8> },
-    ReadError(String),
+    ReadError { stdout: bool, message: String },
     Done,
 }
 
 /// Drain queued output chunks into `output` for at most
 /// `wait`; returns true when every reader reached EOF.
+#[allow(clippy::too_many_arguments)]
 fn collect_chunks(
     receiver: &std::sync::mpsc::Receiver<OutputChunk>,
     output: &mut BoundedStepOutput,
@@ -3997,6 +3998,7 @@ fn collect_chunks(
     readers_done: &mut usize,
     readers: usize,
     wait: std::time::Duration,
+    read_error: &mut Option<String>,
 ) -> bool {
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -4023,9 +4025,21 @@ fn collect_chunks(
                     stderr.push(&bytes);
                 }
             }
-            Ok(OutputChunk::ReadError(message)) => {
+            Ok(OutputChunk::ReadError {
+                stdout: is_stdout,
+                message,
+            }) => {
                 output.push(message.as_bytes());
-                stderr.push(message.as_bytes());
+                if is_stdout {
+                    // A stdout read failure leaves the
+                    // spool partial: record it so the
+                    // capture does not publish as whole.
+                    if read_error.is_none() {
+                        *read_error = Some(message.trim().to_owned());
+                    }
+                } else {
+                    stderr.push(message.as_bytes());
+                }
                 *readers_done += 1;
             }
             Ok(OutputChunk::Done) => *readers_done += 1,
@@ -4184,9 +4198,12 @@ impl SystemExecutor {
                         // the step output like the adapter
                         // executor records it, never silent EOF.
                         Err(error) => {
-                            let _ = sender.send(OutputChunk::ReadError(format!(
-                                "\n[buildcrab: reading step {name} failed: {error}]\n"
-                            )));
+                            let _ = sender.send(OutputChunk::ReadError {
+                                stdout: name == "stdout",
+                                message: format!(
+                                    "\n[buildcrab: reading step {name} failed: {error}]\n"
+                                ),
+                            });
                             return;
                         }
                     }
@@ -4209,6 +4226,7 @@ impl SystemExecutor {
         };
         let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
+        let mut read_error: Option<String> = None;
         let mut timed_out = false;
         let status = loop {
             // Keep draining while the process runs so output is
@@ -4227,6 +4245,7 @@ impl SystemExecutor {
                 &mut readers_done,
                 readers,
                 collect_wait,
+                &mut read_error,
             );
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -4252,6 +4271,7 @@ impl SystemExecutor {
                                     &mut readers_done,
                                     readers,
                                     bounds.drain_grace,
+                                    &mut read_error,
                                 );
                                 return Err(process_error(error));
                             }
@@ -4276,6 +4296,7 @@ impl SystemExecutor {
                         &mut readers_done,
                         readers,
                         bounds.drain_grace,
+                        &mut read_error,
                     );
                     return Err(process_error(error));
                 }
@@ -4293,6 +4314,7 @@ impl SystemExecutor {
             &mut readers_done,
             readers,
             bounds.drain_grace,
+            &mut read_error,
         ) {
             if let Some(container) = &container {
                 container.remove(false, bounds.remove_wait);
@@ -4306,6 +4328,7 @@ impl SystemExecutor {
                 &mut readers_done,
                 readers,
                 bounds.drain_grace,
+                &mut read_error,
             );
         }
         #[cfg(unix)]
@@ -4315,12 +4338,19 @@ impl SystemExecutor {
         };
         #[cfg(not(unix))]
         let signal = None;
+        // Readers that never confirmed completion may
+        // still be writing the spool: the capture is
+        // partial and must not publish as whole.
+        if read_error.is_none() && readers_done < readers {
+            read_error =
+                Some("output reader did not confirm completion; capture is partial".to_owned());
+        }
         Ok(ProcessOutcome {
             exit_code: status.code(),
             signal,
             output: String::from_utf8_lossy(&output.finish()).into_owned(),
             stderr: String::from_utf8_lossy(&stderr.finish()).into_owned(),
-            spool_error: stdout.take_spool_error(),
+            spool_error: stdout.take_spool_error().or(read_error),
             timed_out,
         })
     }
@@ -8657,6 +8687,7 @@ mod tests {
             &mut readers_done,
             1,
             std::time::Duration::from_millis(10),
+            &mut None,
         );
         assert!(!finished, "queued output reported as drained");
         assert!(
@@ -8665,6 +8696,46 @@ mod tests {
             started.elapsed()
         );
         drop(sender);
+        // A stdout read error carries its stream: it
+        // records the capture error and never lands in
+        // stderr; a stderr read error does the reverse.
+        let (sender, receiver) = std::sync::mpsc::channel::<OutputChunk>();
+        sender
+            .send(OutputChunk::ReadError {
+                stdout: true,
+                message: "\n[buildcrab: reading step stdout failed: boom]\n".into(),
+            })
+            .unwrap();
+        sender
+            .send(OutputChunk::ReadError {
+                stdout: false,
+                message: "\n[buildcrab: reading step stderr failed: bang]\n".into(),
+            })
+            .unwrap();
+        let mut output = BoundedStepOutput::new();
+        let mut stdout = BoundedStepOutput::new();
+        let mut stderr = BoundedStepOutput::new();
+        let mut readers_done = 0usize;
+        let mut read_error = None;
+        assert!(collect_chunks(
+            &receiver,
+            &mut output,
+            &mut stdout,
+            &mut stderr,
+            &mut readers_done,
+            2,
+            std::time::Duration::from_secs(1),
+            &mut read_error,
+        ));
+        assert!(
+            read_error
+                .as_deref()
+                .is_some_and(|error| error.contains("stdout")),
+            "{read_error:?}"
+        );
+        let stderr_text = String::from_utf8_lossy(&stderr.finish()).into_owned();
+        assert!(stderr_text.contains("stderr"), "{stderr_text}");
+        assert!(!stderr_text.contains("stdout"), "{stderr_text}");
     }
 
     #[test]

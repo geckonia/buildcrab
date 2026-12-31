@@ -240,6 +240,43 @@ fn write_plain(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Stream `reader` to `path` at `mode` through the
+/// same exclusive sibling temp publish as
+/// [`write_plain`], without holding the content in
+/// memory.
+fn write_stream_plain(path: &Path, reader: &mut dyn Read, mode: u32) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = mode;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let (tmp, mut file) = exclusive_temp_file(&parent, "write")
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let write = (|| -> std::io::Result<()> {
+        std::io::copy(reader, &mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot publish {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn copy_plain(source: &Path, destination: &Path, mode: u32) -> Result<(), String> {
     let bytes = std::fs::read(source)
         .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
@@ -649,9 +686,18 @@ fn parse_ar(bytes: &[u8]) -> Result<Vec<ArMember>, String> {
 fn write_ar(members: &[ArMember], epoch: u64) -> Vec<u8> {
     let mut out = b"!<arch>\n".to_vec();
     for member in members {
+        // The name field is 16 bytes: the `/` terminator
+        // only fits beside a shorter name. A full-width
+        // name stands without it; appending it would
+        // shift every later header field.
+        let name = if member.name.len() < 16 {
+            format!("{}/", member.name)
+        } else {
+            member.name.clone()
+        };
         let header = format!(
             "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
-            format!("{}/", member.name),
+            name,
             epoch.min(member.mtime.max(1)),
             0,
             0,
@@ -738,20 +784,53 @@ fn tool_decompress(
     data: &[u8],
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
+    // The expanded archive streams into a bounded file
+    // sink, never the diagnostic stdout capture: a
+    // member expanding past the capture bound is judged
+    // against the archive bound, as the gzip and zstd
+    // paths judge it.
+    let dir = exclusive_temp_dir(&std::env::temp_dir(), "tool-decompress")
+        .map_err(|error| format!("host {program}: cannot stage expansion: {error}"))?;
+    let out = dir.join("expanded");
+    let result =
+        tool_decompress_to_file(program, Some(data.to_vec()), None, &out, env).and_then(|()| {
+            let len = std::fs::metadata(&out).map(|meta| meta.len()).unwrap_or(0);
+            if len > MAX_ARCHIVE_TOTAL_BYTES {
+                return Err(format!(
+                    "{program} expands past the {MAX_ARCHIVE_TOTAL_BYTES}-byte bound; refusing"
+                ));
+            }
+            std::fs::read(&out).map_err(|error| format!("host {program}: {error}"))
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Run a host decompressor with stdout bound to `out`
+/// (published by the tool runner only on success), so
+/// expansion is bounded by the archive file bound, not
+/// the diagnostic capture bound.
+fn tool_decompress_to_file(
+    program: &str,
+    stdin_bytes: Option<Vec<u8>>,
+    stdin_file: Option<&Path>,
+    out: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let envs: Vec<(String, String)> = typed_tool_env(env).into_iter().collect();
     let output = run_bounded_tool(
         program,
         &["-dc".to_owned()],
         &envs,
-        Some(data.to_vec()),
-        None,
-        None,
+        stdin_bytes,
+        stdin_file,
+        Some(out),
         TOOL_TIMEOUT,
         None,
     )
     .map_err(|error| format!("host {program}: {error}"))?;
     if output.status.success() {
-        Ok(output.stdout)
+        Ok(())
     } else {
         Err(format!(
             "host {program} exited with {}: {}",
@@ -1222,6 +1301,18 @@ fn deb_origtar(
     })))
 }
 
+/// The top directories a tar's members stand under,
+/// with leading `./` components normalized away: a
+/// `./pkg-1.0/file` member's top is `pkg-1.0`, never
+/// the `.` prefix.
+fn tar_top_directories(members: &[TarEntryData]) -> BTreeSet<&str> {
+    members
+        .iter()
+        .filter_map(|member| member.path.trim_start_matches("./").split('/').next())
+        .filter(|top| !top.is_empty() && *top != "." && *top != "..")
+        .collect()
+}
+
 fn export_origtar(
     source: &Path,
     origtar_dir: &Path,
@@ -1253,11 +1344,7 @@ fn export_origtar(
     let bytes = std::fs::read(tar_path)
         .map_err(|error| format!("cannot read {}: {error}", tar_path.display()))?;
     let members = read_tar(&bytes)?;
-    let tops: BTreeSet<&str> = members
-        .iter()
-        .filter_map(|member| member.path.split('/').next())
-        .filter(|top| !top.is_empty() && *top != "." && *top != "..")
-        .collect();
+    let tops = tar_top_directories(&members);
     if tops.len() != 1 {
         return Err(format!(
             "tarball carries {} top directories; the pristine-tar delta form needs exactly one, refusing a gzipped substitute",
@@ -1599,76 +1686,112 @@ fn extract_tar_entries_mode(
     resolve_symlinks: bool,
     strict: bool,
 ) -> Result<(usize, Vec<String>), String> {
-    let mut extracted = 0usize;
-    let mut notes: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    // Member mtimes (and directory modes) stamp after
-    // every member lands: writing children into a
-    // directory moves its mtime, and a hardlink shares
-    // its target's inode, so an in-order stamp would
-    // be overwritten by later members.
-    let mut stamps: Vec<(String, PathBuf, u64, StampKind, u32)> = Vec::new();
-    let mut inode_mtimes: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    let note = |notes: &mut Vec<String>, message: String| {
-        if notes.len() < 100 {
-            notes.push(message);
-        }
-    };
+    let mut extractor = TarExtractor::new(destination, resolve_symlinks, strict);
     for entry in entries {
-        let relative = entry.path.trim_start_matches("./");
+        extractor.push(
+            &entry.path,
+            entry.mode,
+            entry.mtime,
+            entry.kind,
+            entry.link.as_deref(),
+            &mut std::io::Cursor::new(&entry.data),
+        )?;
+    }
+    extractor.finish()
+}
+
+/// Streaming tar extraction state: members land one at
+/// a time from a reader, so a multi-GiB archive never
+/// holds the compressed bytes, the expanded tar, and
+/// every member's contents in memory together. Only
+/// member metadata (seen names, queued stamps) is
+/// retained, which duplicate handling needs.
+struct TarExtractor {
+    destination: PathBuf,
+    resolve_symlinks: bool,
+    strict: bool,
+    extracted: usize,
+    notes: Vec<String>,
+    seen: BTreeSet<String>,
+    stamps: Vec<(String, PathBuf, u64, StampKind, u32)>,
+    inode_mtimes: BTreeMap<PathBuf, u64>,
+}
+
+impl TarExtractor {
+    fn new(destination: &Path, resolve_symlinks: bool, strict: bool) -> Self {
+        Self {
+            destination: destination.to_path_buf(),
+            resolve_symlinks,
+            strict,
+            extracted: 0,
+            notes: Vec::new(),
+            seen: BTreeSet::new(),
+            stamps: Vec::new(),
+            inode_mtimes: BTreeMap::new(),
+        }
+    }
+
+    fn note(&mut self, message: String) {
+        if self.notes.len() < 100 {
+            self.notes.push(message);
+        }
+    }
+
+    fn push(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u64,
+        kind: tar::EntryType,
+        link: Option<&str>,
+        data: &mut dyn Read,
+    ) -> Result<(), String> {
+        let relative = path.trim_start_matches("./");
         if relative.is_empty() {
-            continue;
+            return Ok(());
         }
-        if entry.kind != tar::EntryType::Directory && !seen.insert(relative.to_owned()) {
-            note(
-                &mut notes,
-                format!("duplicate member {relative} extracted as found"),
-            );
+        if kind != tar::EntryType::Directory && !self.seen.insert(relative.to_owned()) {
+            self.note(format!("duplicate member {relative} extracted as found"));
         }
-        if entry.mode & 0o7000 != 0 {
-            note(
-                &mut notes,
-                format!(
-                    "member {relative} special mode {:o} stripped",
-                    entry.mode & 0o7000
-                ),
-            );
+        if mode & 0o7000 != 0 {
+            self.note(format!(
+                "member {relative} special mode {:o} stripped",
+                mode & 0o7000
+            ));
         }
         if relative.starts_with('/') {
-            if strict {
+            if self.strict {
                 return Err(format!("tar member {relative} escapes the destination"));
             }
-            note(
-                &mut notes,
-                format!("member {relative} skipped: absolute path escapes the destination"),
-            );
-            continue;
+            self.note(format!(
+                "member {relative} skipped: absolute path escapes the destination"
+            ));
+            return Ok(());
         }
-        if !resolve_symlinks && traverses_symlink(destination, relative) {
-            if strict {
+        if !self.resolve_symlinks && traverses_symlink(&self.destination, relative) {
+            if self.strict {
                 return Err(format!("tar member {relative} traverses symlink member"));
             }
-            note(
-                &mut notes,
-                format!("member {relative} skipped: traverses symlink member"),
-            );
-            continue;
+            self.note(format!(
+                "member {relative} skipped: traverses symlink member"
+            ));
+            return Ok(());
         }
-        let resolved = match resolve_member(destination, relative) {
+        let resolved = match resolve_member(&self.destination, relative) {
             Ok(resolved) => resolved,
             Err(error) => {
-                if strict {
+                if self.strict {
                     return Err(error);
                 }
-                note(&mut notes, format!("member {relative} skipped: {error}"));
-                continue;
+                self.note(format!("member {relative} skipped: {error}"));
+                return Ok(());
             }
         };
         if resolved.is_empty() {
-            continue;
+            return Ok(());
         }
-        let target = destination.join(&resolved);
-        match entry.kind {
+        let target = self.destination.join(&resolved);
+        match kind {
             tar::EntryType::Directory => {
                 if std::fs::symlink_metadata(&target)
                     .map(|metadata| !metadata.is_dir() || metadata.file_type().is_symlink())
@@ -1678,14 +1801,14 @@ fn extract_tar_entries_mode(
                 }
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-                stamps.push((
+                self.stamps.push((
                     resolved.clone(),
                     target,
-                    entry.mtime,
+                    mtime,
                     StampKind::Directory,
-                    entry.mode & 0o777,
+                    mode & 0o777,
                 ));
-                extracted += 1;
+                self.extracted += 1;
             }
             tar::EntryType::Symlink => {
                 if let Some(parent) = target.parent() {
@@ -1702,54 +1825,48 @@ fn extract_tar_entries_mode(
                     let _ = std::fs::remove_file(&target);
                 }
                 #[cfg(unix)]
-                if let Some(link) = &entry.link {
+                if let Some(link) = &link {
                     std::os::unix::fs::symlink(link, &target)
                         .map_err(|error| format!("cannot link {}: {error}", target.display()))?;
                 }
-                stamps.push((
+                self.stamps.push((
                     resolved.clone(),
                     target,
-                    entry.mtime,
+                    mtime,
                     StampKind::Symlink,
-                    entry.mode & 0o777,
+                    mode & 0o777,
                 ));
-                extracted += 1;
+                self.extracted += 1;
             }
             tar::EntryType::Link => {
-                let Some(link) = &entry.link else {
-                    if strict {
+                let Some(link) = &link else {
+                    if self.strict {
                         return Err(format!("tar member {relative} hardlink has no target"));
                     }
-                    note(
-                        &mut notes,
-                        format!("member {relative} skipped: hardlink has no target"),
-                    );
-                    continue;
+                    self.note(format!("member {relative} skipped: hardlink has no target"));
+                    return Ok(());
                 };
                 let link_relative = link.trim_start_matches("./");
                 if link_relative.starts_with('/') {
-                    if strict {
+                    if self.strict {
                         return Err(format!("tar member {relative} escapes the destination"));
                     }
-                    note(
-                        &mut notes,
-                        format!(
-                            "member {relative} skipped: hardlink target escapes the destination"
-                        ),
-                    );
-                    continue;
+                    self.note(format!(
+                        "member {relative} skipped: hardlink target escapes the destination"
+                    ));
+                    return Ok(());
                 }
-                let source_resolved = match resolve_member(destination, link_relative) {
+                let source_resolved = match resolve_member(&self.destination, link_relative) {
                     Ok(resolved) => resolved,
                     Err(error) => {
-                        if strict {
+                        if self.strict {
                             return Err(format!("tar member {relative} traverses symlink member"));
                         }
-                        note(&mut notes, format!("member {relative} skipped: {error}"));
-                        continue;
+                        self.note(format!("member {relative} skipped: {error}"));
+                        return Ok(());
                     }
                 };
-                let source = destination.join(&source_resolved);
+                let source = self.destination.join(&source_resolved);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -1774,26 +1891,24 @@ fn extract_tar_entries_mode(
                 // member stamped differently from its
                 // target member cannot recreate faithfully
                 // and records the divergence.
-                if let Some(target_mtime) = inode_mtimes.get(&source)
-                    && *target_mtime != entry.mtime
+                if let Some(target_mtime) = self.inode_mtimes.get(&source)
+                    && *target_mtime != mtime
                 {
-                    note(
-                        &mut notes,
-                        format!(
-                            "hardlink member {relative} mtime {} diverges from its target mtime {target_mtime}",
-                            entry.mtime
-                        ),
-                    );
+                    self.note(format!(
+                        "hardlink member {relative} mtime {} diverges from its target mtime {target_mtime}",
+                        mtime
+                    ),
+                );
                 }
-                inode_mtimes.insert(target.clone(), entry.mtime);
-                stamps.push((
+                self.inode_mtimes.insert(target.clone(), mtime);
+                self.stamps.push((
                     resolved.clone(),
                     target,
-                    entry.mtime,
+                    mtime,
                     StampKind::File,
-                    entry.mode & 0o777,
+                    mode & 0o777,
                 ));
-                extracted += 1;
+                self.extracted += 1;
             }
             kind if kind.is_file() => {
                 if std::fs::symlink_metadata(&target)
@@ -1803,94 +1918,99 @@ fn extract_tar_entries_mode(
                     std::fs::remove_dir_all(&target)
                         .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
                 }
-                write_plain(&target, &entry.data, entry.mode & 0o777)?;
-                inode_mtimes.insert(target.clone(), entry.mtime);
-                stamps.push((
+                write_stream_plain(&target, data, mode & 0o777)?;
+                self.inode_mtimes.insert(target.clone(), mtime);
+                self.stamps.push((
                     resolved.clone(),
                     target,
-                    entry.mtime,
+                    mtime,
                     StampKind::File,
-                    entry.mode & 0o777,
+                    mode & 0o777,
                 ));
-                extracted += 1;
+                self.extracted += 1;
             }
             _ => {
-                note(&mut notes, format!("special member {relative} skipped"));
+                self.note(format!("special member {relative} skipped"));
             }
         }
+        Ok(())
     }
-    // Stamp member mtimes faithfully: files and
-    // symlinks in member order, then directories
-    // deepest first with their modes, so no later
-    // write moves a stamped directory.
-    let mut dir_stamps: Vec<&(String, PathBuf, u64, StampKind, u32)> = stamps
-        .iter()
-        .filter(|stamp| stamp.3 == StampKind::Directory)
-        .collect();
-    dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.1.components().count()));
-    let mut stale: Option<String> = None;
-    for (relative, path, mtime, kind, mode) in stamps
-        .iter()
-        .filter(|stamp| stamp.3 != StampKind::Directory)
-        .chain(dir_stamps)
-    {
-        if let Some(reason) = stamp_replacement(destination, relative, path, *kind) {
-            if strict {
-                stale.get_or_insert_with(|| {
-                    format!("member {relative} {reason} at stamp time; refusing")
-                });
-            } else {
-                note(
-                    &mut notes,
-                    format!("member {relative} stamp skipped: {reason}"),
-                );
+
+    fn finish(mut self) -> Result<(usize, Vec<String>), String> {
+        // Stamp member mtimes faithfully: files and
+        // symlinks in member order, then directories
+        // deepest first with their modes, so no later
+        // write moves a stamped directory.
+        let mut dir_stamps: Vec<(String, PathBuf, u64, StampKind, u32)> = self
+            .stamps
+            .iter()
+            .filter(|stamp| stamp.3 == StampKind::Directory)
+            .cloned()
+            .collect();
+        dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.1.components().count()));
+        let mut stale: Option<String> = None;
+        let stamps = self.stamps.clone();
+        for (relative, path, mtime, kind, mode) in stamps
+            .iter()
+            .filter(|stamp| stamp.3 != StampKind::Directory)
+            .chain(dir_stamps.iter())
+        {
+            if let Some(reason) = stamp_replacement(&self.destination, relative, path, *kind) {
+                if self.strict {
+                    stale.get_or_insert_with(|| {
+                        format!("member {relative} {reason} at stamp time; refusing")
+                    });
+                } else {
+                    self.note(format!("member {relative} stamp skipped: {reason}"));
+                }
+                continue;
             }
-            continue;
-        }
-        if *kind == StampKind::Directory {
-            #[cfg(not(unix))]
-            {
-                let _ = mode;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                if let Err(error) =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+            if *kind == StampKind::Directory {
+                #[cfg(not(unix))]
                 {
-                    if strict {
-                        return Err(format!(
-                            "cannot stamp directory mode {}: {error}",
+                    let _ = mode;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) =
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+                    {
+                        if self.strict {
+                            return Err(format!(
+                                "cannot stamp directory mode {}: {error}",
+                                path.display()
+                            ));
+                        }
+                        self.note(format!(
+                            "directory {} mode not stamped: {error}",
                             path.display()
                         ));
                     }
-                    note(
-                        &mut notes,
-                        format!("directory {} mode not stamped: {error}", path.display()),
-                    );
                 }
             }
-        }
-        if let Err(error) = set_member_mtime(path, *mtime) {
-            if strict {
-                return Err(format!(
-                    "cannot stamp member mtime {}: {error}",
+            if let Err(error) = set_member_mtime(path, *mtime) {
+                if self.strict {
+                    return Err(format!(
+                        "cannot stamp member mtime {}: {error}",
+                        path.display()
+                    ));
+                }
+                self.note(format!(
+                    "member {} mtime not stamped: {error}",
                     path.display()
                 ));
             }
-            note(
-                &mut notes,
-                format!("member {} mtime not stamped: {error}", path.display()),
-            );
         }
+        if let Some(error) = stale {
+            return Err(error);
+        }
+        if self.notes.len() == 100 {
+            self.notes
+                .push("further extraction divergence notes truncated".to_owned());
+        }
+        Ok((self.extracted, std::mem::take(&mut self.notes)))
     }
-    if let Some(error) = stale {
-        return Err(error);
-    }
-    if notes.len() == 100 {
-        notes.push("further extraction divergence notes truncated".to_owned());
-    }
-    Ok((extracted, notes))
 }
 
 /// Extract a staged bootstrap/runtime tarball as found,
@@ -1906,67 +2026,194 @@ fn tar_extract(
 ) -> Result<StepOutcome, String> {
     let archive_path = under_file(root, archive)?;
     let dest_path = under_dir(root, dest)?;
-    let bytes = std::fs::read(&archive_path).map_err(|error| {
-        format!(
-            "cannot read {label} archive {}: {error}",
-            archive_path.display()
-        )
-    })?;
-    let plain = decompress_archive(archive.as_str(), &bytes, env)?;
-    let entries = read_tar(&plain)?;
-    std::fs::create_dir_all(&dest_path)
-        .map_err(|error| format!("cannot create {}: {error}", dest_path.display()))?;
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut kept: Vec<TarEntryData> = Vec::new();
-    let mut excluded = 0usize;
-    for entry in entries {
-        let relative = entry.path.trim_start_matches("./").trim_end_matches('/');
-        if excludes.iter().any(|exclude| exclude == relative) {
-            excluded += 1;
-            continue;
+    // The archive expands into a bounded staging file
+    // and members extract one at a time from it: the
+    // compressed bytes, the expanded tar, and member
+    // contents never stand in memory together, however
+    // large the staged runtime tarball is.
+    let staging = exclusive_temp_dir(&std::env::temp_dir(), "tar-extract")
+        .map_err(|error| format!("cannot stage {label} archive expansion: {error}"))?;
+    let result = (|| -> Result<StepOutcome, String> {
+        let plain_path = staging.join("expanded.tar");
+        decompress_archive_to_file(archive.as_str(), &archive_path, &plain_path, env)?;
+        std::fs::create_dir_all(&dest_path)
+            .map_err(|error| format!("cannot create {}: {error}", dest_path.display()))?;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut excluded = 0usize;
+        let mut members = 0usize;
+        let mut extractor = TarExtractor::new(&dest_path, true, false);
+        let plain_len = std::fs::metadata(&plain_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let mut offset = 0u64;
+        while offset < plain_len {
+            let segment_end = tar_segment_end_file(&plain_path, offset, plain_len)?;
+            if segment_end <= offset {
+                break;
+            }
+            let mut segment = std::fs::File::open(&plain_path)
+                .map_err(|error| format!("cannot read expanded {label} archive: {error}"))?;
+            use std::io::{Seek, SeekFrom};
+            segment
+                .seek(SeekFrom::Start(offset))
+                .map_err(|error| format!("cannot read expanded {label} archive: {error}"))?;
+            let mut archive_reader = tar::Archive::new(segment.take(segment_end - offset));
+            for entry in archive_reader
+                .entries()
+                .map_err(|error| format!("cannot list tar: {error}"))?
+            {
+                let mut entry = entry.map_err(|error| format!("cannot read tar entry: {error}"))?;
+                let path = entry
+                    .path()
+                    .map_err(|error| format!("cannot read tar entry path: {error}"))?
+                    .to_string_lossy()
+                    .into_owned();
+                let header = entry.header();
+                let kind = header.entry_type();
+                let mode = header.mode().unwrap_or(0o644);
+                let mtime = header.mtime().unwrap_or(0);
+                let link = header
+                    .link_name()
+                    .ok()
+                    .flatten()
+                    .map(|name| name.to_string_lossy().into_owned());
+                members += 1;
+                let relative = path.trim_start_matches("./").trim_end_matches('/');
+                if excludes.iter().any(|exclude| exclude == relative) {
+                    excluded += 1;
+                    continue;
+                }
+                let kind_name = match kind {
+                    tar::EntryType::Directory => "directory",
+                    tar::EntryType::Symlink => "symlink",
+                    tar::EntryType::Link => "hardlink",
+                    kind if kind.is_file() => "file",
+                    _ => "special",
+                };
+                *counts.entry(kind_name.to_owned()).or_default() += 1;
+                extractor.push(&path, mode, mtime, kind, link.as_deref(), &mut entry)?;
+            }
+            offset = segment_end;
         }
-        let kind = match entry.kind {
-            tar::EntryType::Directory => "directory",
-            tar::EntryType::Symlink => "symlink",
-            tar::EntryType::Link => "hardlink",
-            kind if kind.is_file() => "file",
-            _ => "special",
-        };
-        *counts.entry(kind.to_owned()).or_default() += 1;
-        kept.push(entry);
-    }
-    let members = kept.len() + excluded;
-    let (extracted, notes) = extract_tar_entries_mode(&kept, &dest_path, true, false)?;
-    Ok(record_outcome(serde_json::json!({
-        "record": "tar-extract",
-        "label": label,
-        "archive": archive.as_str(),
-        "dest": dest.as_str(),
-        "members": members,
-        "extracted": extracted,
-        "excluded": excluded,
-        "kinds": counts,
-        "notes": notes,
-    })))
+        let (extracted, notes) = extractor.finish()?;
+        Ok(record_outcome(serde_json::json!({
+            "record": "tar-extract",
+            "label": label,
+            "archive": archive.as_str(),
+            "dest": dest.as_str(),
+            "members": members,
+            "extracted": extracted,
+            "excluded": excluded,
+            "kinds": counts,
+            "notes": notes,
+        })))
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
-/// Decompress a staged tarball by magic, falling back to
-/// the name suffix; plain tar passes through.
-fn decompress_archive(
+/// End of the tar segment starting at `offset` in the
+/// expanded archive file: the file counterpart of
+/// [`tar_segment_end`], walking header blocks only so
+/// member data never loads to find the boundary.
+fn tar_segment_end_file(path: &Path, offset: u64, len: u64) -> Result<u64, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read expanded archive: {error}"))?;
+    use std::io::{Seek, SeekFrom};
+    let mut cursor = offset;
+    loop {
+        if cursor >= len {
+            return Ok(len);
+        }
+        let mut header = [0u8; 512];
+        file.seek(SeekFrom::Start(cursor))
+            .and_then(|_| file.read_exact(&mut header))
+            .map_err(|_| "truncated tar header".to_owned())?;
+        if header.iter().all(|byte| *byte == 0) {
+            // Zero-block run: padding between segments
+            // or the end of the archive.
+            while cursor < len {
+                let mut block = [0u8; 512];
+                let read = file
+                    .seek(SeekFrom::Start(cursor))
+                    .and_then(|_| file.read(&mut block))
+                    .unwrap_or(0);
+                if read == 0 || !block[..read].iter().all(|byte| *byte == 0) {
+                    break;
+                }
+                cursor += 512;
+            }
+            return Ok(cursor.min(len));
+        }
+        let size = tar_header_size(&header)? as u64;
+        let data_len = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or_else(|| "tar member size overflows".to_owned())?;
+        cursor = cursor
+            .checked_add(512)
+            .and_then(|next| next.checked_add(data_len))
+            .filter(|next| *next <= len)
+            .ok_or_else(|| "truncated tar member".to_owned())?;
+    }
+}
+
+/// Copy an expanded stream into `out`, refusing past
+/// the archive bound.
+fn copy_expanded_to_file(reader: impl Read, out: &Path, what: &str) -> Result<(), String> {
+    let mut file = std::fs::File::create(out)
+        .map_err(|error| format!("cannot stage expanded archive: {error}"))?;
+    let copied = std::io::copy(&mut reader.take(MAX_ARCHIVE_TOTAL_BYTES + 1), &mut file)
+        .map_err(|error| format!("{what} failed: {error}"))?;
+    if copied > MAX_ARCHIVE_TOTAL_BYTES {
+        return Err(format!(
+            "{what} expands past the {MAX_ARCHIVE_TOTAL_BYTES}-byte bound; refusing"
+        ));
+    }
+    Ok(())
+}
+
+/// Decompress a staged tarball file into `out` by
+/// magic, falling back to the name suffix; plain tar
+/// copies through. Every shape streams into the
+/// bounded file sink.
+fn decompress_archive_to_file(
     name: &str,
-    bytes: &[u8],
+    archive_path: &Path,
+    out: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<Vec<u8>, String> {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        gunzip_bytes(bytes)
-    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        decompress_member("archive.zst", bytes, env)
-    } else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
-        tool_decompress("xz", bytes, env)
-    } else if bytes.starts_with(b"BZh") {
-        tool_decompress("bzip2", bytes, env)
+) -> Result<(), String> {
+    let mut magic = [0u8; 6];
+    let magic_len = std::fs::File::open(archive_path)
+        .and_then(|mut file| file.read(&mut magic))
+        .map_err(|error| format!("cannot read archive {}: {error}", archive_path.display()))?;
+    let magic = &magic[..magic_len];
+    let open = || {
+        std::fs::File::open(archive_path)
+            .map_err(|error| format!("cannot read archive {}: {error}", archive_path.display()))
+    };
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        copy_expanded_to_file(flate2::read::MultiGzDecoder::new(open()?), out, "gunzip")
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(open()?)
+            .map_err(|error| format!("zstd decode failed: {error}"))?;
+        copy_expanded_to_file(decoder, out, "zstd decode")
+    } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        tool_decompress_to_file("xz", None, Some(archive_path), out, env)
+    } else if magic.starts_with(b"BZh") {
+        tool_decompress_to_file("bzip2", None, Some(archive_path), out, env)
+    } else if name.ends_with(".gz") {
+        copy_expanded_to_file(flate2::read::MultiGzDecoder::new(open()?), out, "gunzip")
+    } else if name.ends_with(".zst") {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(open()?)
+            .map_err(|error| format!("zstd decode failed: {error}"))?;
+        copy_expanded_to_file(decoder, out, "zstd decode")
+    } else if name.ends_with(".xz") {
+        tool_decompress_to_file("xz", None, Some(archive_path), out, env)
+    } else if name.ends_with(".bz2") {
+        tool_decompress_to_file("bzip2", None, Some(archive_path), out, env)
     } else {
-        decompress_member(name, bytes, env)
+        copy_expanded_to_file(open()?, out, "archive copy")
     }
 }
 
@@ -3295,13 +3542,26 @@ fn deb_obscpio(
     }
     let bytes = std::fs::read(&archive)
         .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
-    let (names, mut notes) = extract_newc(&bytes, &under_dir(root, extracted)?)?;
+    let extracted_dir = under_dir(root, extracted)?;
+    let (names, mut notes) = extract_newc(&bytes, &extracted_dir)?;
+    // Removal is decided on the physical tree: the
+    // plan flag covers the equal-path shape, and an
+    // archive directory that is a symlink alias of the
+    // extracted tree is the same tree it unpacked over
+    // however the plan spelled it.
+    let aliased = match (
+        std::fs::canonicalize(under_dir(root, archive_dir)?),
+        std::fs::canonicalize(&extracted_dir),
+    ) {
+        (Ok(archive_physical), Ok(extracted_physical)) => archive_physical == extracted_physical,
+        _ => false,
+    };
     // The record states what actually happened to the
     // archive, not what was declared: a removal that
     // did not happen (not a plain file, remove failed)
     // records false and names why.
     let mut archive_removed = false;
-    if remove_archive {
+    if remove_archive || aliased {
         if is_plain_file(&archive) {
             match std::fs::remove_file(&archive) {
                 Ok(()) => archive_removed = std::fs::symlink_metadata(&archive).is_err(),
@@ -4138,6 +4398,78 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn ar_full_width_name_keeps_header_sixty_bytes() {
+        let members = vec![
+            ArMember {
+                name: "1234567890123456".to_owned(),
+                mode: 0o100644,
+                mtime: 42,
+                data: b"data".to_vec(),
+            },
+            ArMember {
+                name: "short".to_owned(),
+                mode: 0o100644,
+                mtime: 42,
+                data: b"x".to_vec(),
+            },
+        ];
+        let bytes = write_ar(&members, 100);
+        // Global magic plus a 60-byte header per member.
+        assert_eq!(&bytes[8 + 16..8 + 28], b"42          ");
+        assert_eq!(&bytes[8 + 58..8 + 60], b"`\n");
+        let parsed = parse_ar(&bytes).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "1234567890123456");
+        assert_eq!(parsed[0].data, b"data");
+        assert_eq!(parsed[1].name, "short");
+        assert_eq!(parsed[1].data, b"x");
+    }
+
+    #[test]
+    fn tar_top_directories_normalize_dot_slash() {
+        let member = |path: &str| TarEntryData {
+            path: path.to_owned(),
+            mode: 0o644,
+            mtime: 0,
+            kind: tar::EntryType::Regular,
+            link: None,
+            data: Vec::new(),
+        };
+        let members = vec![member("./pkg-1.0/file"), member("./pkg-1.0/other")];
+        assert_eq!(tar_top_directories(&members), BTreeSet::from(["pkg-1.0"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_decompress_streams_past_capture_bound() {
+        // A member expanding past the 64 MiB diagnostic
+        // capture bound decompresses through the file
+        // sink, judged against the archive bound.
+        if std::process::Command::new("xz")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let plain = vec![0u8; 65 * 1024 * 1024];
+        let mut child = std::process::Command::new("xz")
+            .args(["-c", "-0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(&plain).unwrap();
+        }
+        let compressed = child.wait_with_output().unwrap().stdout;
+        let expanded = tool_decompress("xz", &compressed, &BTreeMap::new()).unwrap();
+        assert_eq!(expanded.len(), plain.len());
+    }
+
     #[test]
     fn write_plain_replaces_symlink_never_writes_through() {
         let root = temp_root("write-symlink");

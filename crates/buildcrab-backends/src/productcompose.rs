@@ -2294,11 +2294,14 @@ impl RecipeBackend for ProductComposeBackend {
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_run_as(run_as)
             .with_env(profile_env.clone());
-        if matches!(request.source_date_epoch(), Some(epoch) if epoch > 0) {
+        if request.source_date_epoch().is_some() {
             // Declared, not wrapped in shell: the
-            // executor sets the canonical mask. An
-            // explicit zero epoch arms no umask, as the
-            // closure install steps beside it do not.
+            // executor sets the canonical mask. A
+            // declared epoch, zero included, arms the
+            // profile environment and the output pin
+            // beside this step, so the composer modes
+            // pin with them instead of following the
+            // ambient umask.
             composer = composer.with_umask(0o022);
         }
         let mut steps = vec![composer];
@@ -2720,8 +2723,10 @@ packagesets:
         assert!(script(&plan).contains("epoch: None"), "{}", script(&plan));
         assert!(script(&plan).contains("Beta1"), "{}", script(&plan));
 
-        // Explicit zero epoch: no umask anywhere, as
-        // the closure install steps arm none on zero.
+        // Explicit zero epoch: the profile and output
+        // pin arm at zero, so the composer pins the
+        // canonical umask beside them; the closure
+        // install steps arm none on zero.
         let zero = request.clone().with_source_date_epoch(0).unwrap();
         let plan = ProductComposeBackend::new()
             .plan(&PlanContext::new(&zero, ExecutionMode::EngineRoot))
@@ -2730,9 +2735,15 @@ packagesets:
             plan.install()
                 .steps()
                 .iter()
-                .chain(plan.build_steps())
                 .all(|step| step.umask.is_none()),
-            "epoch-zero plan declares no umask"
+            "epoch-zero install steps declare no umask"
+        );
+        assert!(
+            plan.build_steps()
+                .iter()
+                .find(|step| step.id == "product-composer")
+                .is_some_and(|step| step.umask == Some(0o022)),
+            "epoch-zero composer pins the canonical umask"
         );
 
         // Declared epoch: the field is honoured instead of

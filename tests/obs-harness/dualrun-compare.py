@@ -3562,6 +3562,7 @@ def rpmlint_time_report_problems(lines):
         return problem
     *check_rows, total_row = matches
     if total_row.group(1) != "TOTAL" \
+            or float(total_row.group(2)) < 0 \
             or float(total_row.group(3)) != 100.0:
         return problem
     for match in check_rows:
@@ -3570,6 +3571,19 @@ def rpmlint_time_report_problems(lines):
                 or not 1.0 <= float(match.group(3)) <= 100.0:
             return problem
     return []
+
+
+def rpmlint_text_problems(text):
+    """Common rpmlint.log text shape: LF-terminated,
+    printable lines. Applies to the full session log
+    and the status-note log alike."""
+    problems = []
+    problem = terminator_problem(text, "rpmlint.log")
+    if problem:
+        problems.append(problem)
+    if not all(printable_line(line) for line in text.splitlines()):
+        problems.append("rpmlint.log carries control characters")
+    return problems
 
 
 def rpmlint_problems(text, label="stock"):
@@ -3586,12 +3600,7 @@ def rpmlint_problems(text, label="stock"):
     """
     tool = "rpmcrab" if label == "engine" else "rpmlint"
     lines = text.splitlines()
-    problems = []
-    problem = terminator_problem(text, "rpmlint.log")
-    if problem:
-        problems.append(problem)
-    if not all(printable_line(line) for line in lines):
-        problems.append("rpmlint.log carries control characters")
+    problems = rpmlint_text_problems(text)
     if not lines or not re.fullmatch(
         rf"={{10,}} {tool} session starts ={{10,}}", lines[0]
     ):
@@ -3646,7 +3655,7 @@ def rpmcrab_status_document(text):
 
     try:
         document = _json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(document, dict):
         return None
@@ -3686,7 +3695,7 @@ def rpmcrab_json_problems(text, log_text):
 
     try:
         document = _json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return ["rpmcrab.json is not a JSON document"]
     if not isinstance(document, dict):
         return ["rpmcrab.json is not a JSON object"]
@@ -3729,6 +3738,14 @@ def rpmcrab_json_problems(text, log_text):
             break
         if finding["level"] in counts:
             counts[finding["level"]] += 1
+    # Exact integer types: a JSON boolean is an int
+    # subclass in Python, so false would pass as zero
+    # errors and true as one warning without this.
+    for key in ("packages", "specfiles", "errors",
+                "warnings", "filtered", "exit_code"):
+        if type(summary.get(key)) is not int:
+            problems.append(
+                f"rpmcrab.json summary {key} is not an integer")
     for key, level in (("errors", "E"), ("warnings", "W")):
         if summary.get(key) != counts[level]:
             problems.append(
@@ -5837,7 +5854,7 @@ def normalized_sbom(text):
     """
     try:
         document = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text
 
     def normalize(value, key=None):
@@ -11469,6 +11486,13 @@ def compare(
                 )
                 if status is None:
                     for problem in rpmlint_problems(rpmlint_text, label):
+                        diffs.append(f"{label} {problem}")
+                else:
+                    # The note log skips the session frame,
+                    # never the common text shape: a note
+                    # missing its final newline or carrying
+                    # control characters still diffs.
+                    for problem in rpmlint_text_problems(rpmlint_text):
                         diffs.append(f"{label} {problem}")
 
     skeys, sproblem = statistics_shape(stock, package, arch, backend)

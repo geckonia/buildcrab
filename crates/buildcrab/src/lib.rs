@@ -190,12 +190,11 @@ fn dispatch(args: &[OsString]) -> Surface {
     }
 }
 
-/// Run the binary with argv tokens after the program name; returns
-/// the process exit code. Paths on the JSON surface may be
-/// non-UTF-8.
 /// Run the binary with the full argv including the
-/// program name. The flatpak bwrap shim is installed
-/// under its own name and dispatches on argv0.
+/// program name; returns the process exit code. Paths
+/// on the JSON surface may be non-UTF-8. The flatpak
+/// bwrap shim is installed under its own name and
+/// dispatches on argv0.
 pub fn run_cli_program_os(argv: &[OsString]) -> i32 {
     let (program, args) = match argv.split_first() {
         Some((program, args)) => (program.as_os_str(), args),
@@ -207,6 +206,8 @@ pub fn run_cli_program_os(argv: &[OsString]) -> i32 {
     run_cli_os(args)
 }
 
+/// Run the binary with argv tokens after the program
+/// name; returns the process exit code.
 pub fn run_cli_os(args: &[OsString]) -> i32 {
     if let Some(code) = bwrap_shim::run_if_shim(OsStr::new("buildcrab"), args) {
         return code;

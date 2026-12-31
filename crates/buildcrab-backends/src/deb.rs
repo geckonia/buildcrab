@@ -4463,13 +4463,22 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Vec<Ste
         env.insert("DEB_BUILD_OPTIONS".into(), options.join(" ").into());
     }
     // The recipe's own build.script is inherent shell;
-    // it runs as typed argv under bash in the extracted
-    // tree, after the epoch op exports the epoch.
+    // it is sourced as typed argv under bash in the
+    // extracted tree, after the epoch op exports the
+    // epoch. The staged path rides as $1 and shifts
+    // away before sourcing, so the script sees $0 as
+    // bash, no positional parameters, and a top-level
+    // `return` ends it with that status, as in stock.
     let script = Step::build(
         "build-script",
         BuildCommand::new_typed(
             "/bin/bash",
-            vec![StepText::root_path(workdir(&script_path)?)],
+            vec![
+                StepText::literal("-c"),
+                StepText::literal("script=$1; shift; . \"$script\""),
+                StepText::literal("bash"),
+                StepText::root_path(workdir(&script_path)?),
+            ],
         )?,
     )
     .with_workdir(workdir(extracted)?)
@@ -4529,11 +4538,6 @@ fn baselibs_step(
     artifact_dir: &Path,
     changelog_dir: &Path,
 ) -> Result<Step, BackendError> {
-    let artifact_dir = if artifact_dir.as_os_str().is_empty() || artifact_dir.as_os_str() == "." {
-        Path::new(".")
-    } else {
-        artifact_dir
-    };
     Ok(Step::op(
         "deb-baselibs",
         StepOp::DebBaselibs {
@@ -8208,6 +8212,89 @@ mod tests {
         assert_eq!(output.exit_code, Some(0), "{}", output.output);
         assert!(root.join("src/debian.obscpio").exists());
         let _ = std::fs::remove_dir_all(&root);
+
+        // The planner decision itself: equal archive and
+        // extracted paths remove, distinct paths keep.
+        for (archive_dir, extracted, expected) in [("tree", "tree", true), ("src", "tree", false)] {
+            let step = obscpio_step(Path::new(archive_dir), Path::new(extracted)).unwrap();
+            match step.op {
+                Some(StepOp::DebObscpio { remove_archive, .. }) => {
+                    assert_eq!(remove_archive, expected, "{archive_dir} {extracted}");
+                }
+                other => panic!("obscpio op: {other:?}"),
+            }
+        }
+
+        // An aliased tree: the archive directory is a
+        // symlink to the extracted tree, so the planner
+        // paths differ and remove_archive is false, yet
+        // the archive stands in the tree it unpacked
+        // over and leaves with it.
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deb-obscpio-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/debian")).unwrap();
+        std::fs::write(root.join("tree/debian.obscpio"), &bytes).unwrap();
+        std::os::unix::fs::symlink("tree", root.join("alias")).unwrap();
+        let step = obscpio_step(Path::new("alias"), Path::new("tree")).unwrap();
+        let output =
+            buildcrab_core::step_op::run_op(&step, &root, &std::collections::BTreeMap::new(), None)
+                .unwrap();
+        assert_eq!(output.exit_code, Some(0), "{}", output.output);
+        assert!(
+            !root.join("tree/debian.obscpio").exists(),
+            "aliased archive removed: {}",
+            output.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_script_step_sources_with_return_semantics() {
+        // The planned step sources the script with the
+        // path shifted away: $0 is bash, no positional
+        // parameters, and a top-level `return` ends the
+        // script with that status instead of erroring
+        // as it would under `bash path`.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.script"]);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "build-script")
+            .expect("build-script step");
+        assert_eq!(step.command.program(), "/bin/bash");
+        let args: Vec<String> = step
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert_eq!(args[0], "-c", "{args:?}");
+        assert_eq!(args[1], "script=$1; shift; . \"$script\"", "{args:?}");
+        assert_eq!(args[2], "bash", "{args:?}");
+        assert!(args[3].ends_with("build.script"), "{args:?}");
+        // Execute the exact planned argv shape against a
+        // script using return and checking $0/$#.
+        let script = dir.join("probe.script");
+        std::fs::write(
+            &script,
+            "test \"$0\" = bash && test $# -eq 0 || return 9\nreturn 7\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new("/bin/bash")
+            .args(["-c", &args[1], "bash"])
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -11200,7 +11287,12 @@ mod tests {
         assert_eq!(steps[2].command.program(), "/bin/bash");
         assert_eq!(
             steps[2].command.resolved_args("/buildroot").unwrap(),
-            ["/buildroot/SOURCES/build.script"]
+            [
+                "-c",
+                "script=$1; shift; . \"$script\"",
+                "bash",
+                "/buildroot/SOURCES/build.script"
+            ]
         );
         assert_eq!(steps[5].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);

@@ -1863,6 +1863,27 @@ run_case(
     False,
     "rpmcrab.json summary",
 )
+# JSON booleans are not counts: false is not zero
+# errors or exit code 0, true is not one warning.
+for _name, _old, _new in (
+    ("rpmcrab-json-bool-errors", '"errors": 0', '"errors": false'),
+    ("rpmcrab-json-bool-warnings", '"warnings": 1', '"warnings": true'),
+    ("rpmcrab-json-bool-exit", '"exit_code": 0', '"exit_code": false'),
+):
+    run_case(
+        _name,
+        {"rpmcrab_json": RPMCRAB_JSON.replace(_old, _new)},
+        False,
+        "is not an integer",
+    )
+# Deeply nested JSON is a malformed document, never a
+# RecursionError terminating the comparison.
+run_case(
+    "rpmcrab-json-deeply-nested",
+    {"rpmcrab_json": "[" * 100000 + "]" * 100000 + "\n"},
+    False,
+    "rpmcrab.json is not a JSON",
+)
 # A legitimate old-distro skip: the engine arm's machine
 # record is an absent status with exit 0 and its log is
 # just the note, beside the stock arm's full lint. The
@@ -1882,6 +1903,23 @@ run_case(
         ),
     },
     True,
+)
+# A status-note log missing its final newline diffs:
+# the note validator skips the session frame, never
+# the common text shape.
+run_case(
+    "rpmcrab-skip-note-no-final-newline",
+    {
+        "rpmlint": SKIP_NOTE.rstrip("\n"),
+        "rpmcrab_json": (
+            '{"program": "rpmcrab", "status": "absent", '
+            '"exit_code": 0, "findings": [], "summary": null, '
+            '"note": "rpmcrab not installed in build root; '
+            'skipping rpmcrab"}\n'
+        ),
+    },
+    False,
+    "lacks a final newline",
 )
 # An absent status that fails (a distro that provisions
 # rpmcrab) is not a clean skip: the note log still
@@ -2804,6 +2842,13 @@ for name, report in (
     (
         "rpmlint-time-report-no-blank",
         RPMLINT_TIME_REPORT.removesuffix("\n"),
+    ),
+    (
+        "rpmlint-time-report-negative-total",
+        RPMLINT_TIME_REPORT.replace(
+            "    TOTAL                                        0.4",
+            "    TOTAL                                       -0.4",
+        ),
     ),
     (
         "rpmlint-time-report-no-total",

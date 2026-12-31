@@ -768,10 +768,14 @@ impl BuildConfig {
 /// (SLE 12, Leap 42 era), `None` where they prove
 /// neither.
 pub fn rpmcrab_provisioned_macro_identity(macros: &MacroSet) -> Option<bool> {
+    // `0` is the unset sentinel for the identity
+    // macros, never a proven old distro: it does not
+    // select the identity source.
     let count = |name: &str| {
         macros
             .get(name)
             .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
     };
     if let Some(sle_version) = count("sle_version") {
         return Some(sle_version >= 150_000);
@@ -1365,6 +1369,22 @@ Macros:
         assert_eq!(hints.support, ["rpmcrab"]);
         assert!(rpmcrab_provisioned_identity(
             &factory.macros,
+            &DistroConfig::new("openSUSE:Factory").unwrap()
+        ));
+        // `0` is the unset sentinel, never a proven old
+        // distro: it does not select the identity source
+        // ahead of suse_version or the Factory fallback.
+        let zero_sle =
+            parse_buildconfig("Macros:\n%sle_version 0\n%suse_version 1699\n:Macros\n").unwrap();
+        assert_eq!(
+            rpmcrab_provisioned_macro_identity(&zero_sle.macros),
+            Some(true)
+        );
+        let zero_only =
+            parse_buildconfig("Macros:\n%sle_version 0\n%suse_version 0\n:Macros\n").unwrap();
+        assert_eq!(rpmcrab_provisioned_macro_identity(&zero_only.macros), None);
+        assert!(rpmcrab_provisioned_identity(
+            &zero_only.macros,
             &DistroConfig::new("openSUSE:Factory").unwrap()
         ));
         // Directive names are case-insensitive.

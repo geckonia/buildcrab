@@ -305,7 +305,11 @@ mod unix {
     fn parse_int(value: &[u8], what: &str, radix: u32, maximum: u32) -> Result<u32, String> {
         let text = std::str::from_utf8(value).map_err(|_| format!("{what} is not an integer"))?;
         if text.is_empty() || text.len() > 16 {
-            return Err(format!("{what} is out of range: {text:?}"));
+            return Err(format!(
+                "{what} is out of range: {} bytes, starting {:?}",
+                text.len(),
+                &text[..text.len().min(32)]
+            ));
         }
         let number = u32::from_str_radix(text, radix)
             .map_err(|_| format!("{what} is not an integer: {text:?}"))?;
@@ -371,7 +375,26 @@ mod unix {
                 break;
             }
             let Some(arity) = arity(arg) else {
-                // Unknown shape: pass everything as found.
+                // Unknown shape: pass everything as found,
+                // unless a top-level `--args` follows
+                // before `--`: the unknown option's arity
+                // is unmodelled, so the pair could be its
+                // argument or the command stream, and
+                // filtering it as a nested stream would
+                // silently drop the supplied command.
+                // Refuse the ambiguous invocation naming
+                // the option instead.
+                if argv[index + 1..]
+                    .iter()
+                    .take_while(|token| token.as_slice() != b"--")
+                    .any(|token| token.as_slice() == b"--args")
+                {
+                    return Err(format!(
+                        "unmodelled bwrap option {:?} before --args; \
+                         refusing an ambiguous invocation",
+                        String::from_utf8_lossy(&arg[..arg.len().min(32)])
+                    ));
+                }
                 note(format!(
                     "unmodelled bwrap option {:?} passed through as found",
                     String::from_utf8_lossy(&arg[..arg.len().min(32)])
@@ -657,6 +680,25 @@ mod unix {
                     "--unshare-user",
                 ])
             );
+        }
+
+        #[test]
+        fn unknown_option_before_args_refuses_ambiguous() {
+            // The unmodelled option's arity is unknown, so
+            // the following --args pair could be its
+            // argument or the command stream: refuse
+            // instead of dropping the stream as nested.
+            let error = main(args(&["--frobnicate", "x", "--args", "5", "--", "cmd"])).unwrap_err();
+            assert!(error.contains("--frobnicate"), "{error}");
+            assert!(error.contains("ambiguous"), "{error}");
+        }
+
+        #[test]
+        fn parse_int_diagnostic_bounds_the_token() {
+            let long = vec![b'9'; 4096];
+            let error = parse_int(&long, "--args descriptor", 10, i32::MAX as u32).unwrap_err();
+            assert!(error.contains("4096 bytes"), "{error}");
+            assert!(error.len() < 128, "diagnostic unbounded: {}", error.len());
         }
 
         #[test]

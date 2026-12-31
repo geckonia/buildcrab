@@ -2970,9 +2970,12 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
 //   and the stored/deflate choice stay, deflate
 //   recompresses at a fixed level. A nested root
 //   archive member (tar, tar.gz, tbz) pins through
-//   the same root pin; a nested archive under an
-//   unmodelled compression (zip, xz, zstd and kin,
-//   by name or by content magic) refuses, as does a
+//   the same root pin, a plain gzip/bzip2 member
+//   judges its inner payload the same way (a root
+//   tar inside pins, an unmodelled archive inside
+//   refuses); a nested archive under an unmodelled
+//   compression (zip, xz, zstd, cab, lz4 and kin, by
+//   name or by content magic) refuses, as does a
 //   signed appx shape, because pinning would
 //   invalidate the signature.
 // - Legacy docker members judge whole: a layer
@@ -2982,17 +2985,24 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
 //   `repositories` is a judged tag map. A duplicate
 //   JSON key in a canonicalised document refuses
 //   instead of collapsing silently. Travelling
-//   checksum sidecars beyond `.sha256` regenerate in
-//   their modelled shape; a signature sidecar and an
-//   archive-name variant beside the modelled archive
-//   refuse.
+//   checksum records (sums records and sidecars in
+//   every modelled spelling, chains naming another
+//   record included) regenerate over the pinned
+//   bytes in their modelled shape; an unmodelled
+//   checksum algorithm naming the archive, a
+//   signature over the archive or over a regenerated
+//   record, and an archive-name variant beside the
+//   modelled archive refuse. Record naming judges
+//   through the one shared shape every pin uses.
 // - gzip headers pin mtime at the epoch with no
 //   filename at a fixed level; bzip2 recompresses
 //   at a fixed level (the format carries no stamp).
 // - A top-level special or hardlinked file, and a
 //   symlinked, non-regular, or hardlinked archive,
-//   refuse by name. A top-level symlink pins its
-//   own mtime without following it.
+//   refuse by name; an archive-variant or record
+//   shape refuses as a symlink or a directory the
+//   same as a regular file. A plain top-level
+//   symlink pins its own mtime without following it.
 
 /// Epoch ceiling the internal formats carry exactly:
 /// 2100-01-01T00:00:00Z, the profile ceiling.
@@ -3006,6 +3016,115 @@ const KIWI_PIN_JSON_CAP: u64 = 16 * 1024 * 1024;
 const KIWI_PIN_MEMBER_CAP: usize = 2_000_000;
 /// Member name bound, bytes.
 const KIWI_PIN_NAME_CAP: usize = 4096;
+
+/// One checksum-record name, judged the same by every
+/// pin (kiwi archive, productcompose tree, final
+/// top-level): a sums record (`SHA256SUMS`,
+/// `SHA256SUMS.txt`, `checksums.txt`, and kin) or a
+/// sidecar naming its stem file (`<file>.sha256`,
+/// `<file>.sha256.txt`, `<file>.sha384`, and kin).
+/// `algo` is `None` for an inferred-algorithm sums
+/// record (`checksums.txt`), whose lines name their
+/// own digest length; `stem` is `None` for a sums
+/// record. An unmodelled-algorithm record (blake2,
+/// sha3, and kin) cannot regenerate, so naming a
+/// pinned or regenerated file refuses instead of
+/// travelling stale.
+enum ChecksumRecordName {
+    Modelled {
+        algo: Option<PcAlgo>,
+        stem: Option<String>,
+    },
+    Unmodelled {
+        stem: Option<String>,
+    },
+}
+
+fn checksum_record_name(name: &str) -> Option<ChecksumRecordName> {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".txt").unwrap_or(&lower);
+    let sums = match base {
+        "md5sums" => Some(Some(PcAlgo::Md5)),
+        "sha1sums" => Some(Some(PcAlgo::Sha1)),
+        "sha224sums" => Some(Some(PcAlgo::Sha224)),
+        "sha256sums" => Some(Some(PcAlgo::Sha256)),
+        "sha384sums" => Some(Some(PcAlgo::Sha384)),
+        "sha512sums" => Some(Some(PcAlgo::Sha512)),
+        "checksums" | "checksum" => Some(None),
+        _ => None,
+    };
+    if let Some(algo) = sums {
+        return Some(ChecksumRecordName::Modelled { algo, stem: None });
+    }
+    if matches!(base, "blake2sums" | "b2sums" | "sha3sums") {
+        return Some(ChecksumRecordName::Unmodelled { stem: None });
+    }
+    // The stem keeps the name's own case; only the
+    // suffix judgement is case-insensitive, and an
+    // optional `.txt` tail rides the same shape.
+    let stem_of = |suffix: &str| -> Option<String> {
+        let tail = if base.len() < lower.len() {
+            suffix.len() + ".txt".len()
+        } else {
+            suffix.len()
+        };
+        if base.ends_with(suffix) && name.len() > tail {
+            Some(name[..name.len() - tail].to_owned())
+        } else {
+            None
+        }
+    };
+    for (suffix, algo) in [
+        (".sha256sum", PcAlgo::Sha256),
+        (".sha512sum", PcAlgo::Sha512),
+        (".sha384sum", PcAlgo::Sha384),
+        (".sha224sum", PcAlgo::Sha224),
+        (".sha1sum", PcAlgo::Sha1),
+        (".md5sum", PcAlgo::Md5),
+        (".sha256", PcAlgo::Sha256),
+        (".sha512", PcAlgo::Sha512),
+        (".sha384", PcAlgo::Sha384),
+        (".sha224", PcAlgo::Sha224),
+        (".sha1", PcAlgo::Sha1),
+        (".md5", PcAlgo::Md5),
+    ] {
+        if let Some(stem) = stem_of(suffix) {
+            return Some(ChecksumRecordName::Modelled {
+                algo: Some(algo),
+                stem: Some(stem),
+            });
+        }
+    }
+    for suffix in [
+        ".blake2b",
+        ".blake2s",
+        ".blake2",
+        ".b2sum",
+        ".sha3-512",
+        ".sha3-384",
+        ".sha3-256",
+        ".sha3-224",
+        ".sha3",
+        ".sha512-256",
+        ".sha512-224",
+    ] {
+        if let Some(stem) = stem_of(suffix) {
+            return Some(ChecksumRecordName::Unmodelled { stem: Some(stem) });
+        }
+    }
+    None
+}
+
+/// The stem a signature/key name records over, when it
+/// carries a signature suffix (case-insensitively).
+fn signature_record_stem(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    PC_SIGNATURE_SUFFIXES
+        .iter()
+        .find(|suffix| lower.ends_with(*suffix))
+        .map(|suffix| &name[..name.len() - suffix.len()])
+        .filter(|stem| !stem.is_empty())
+}
 
 fn kiwi_pin_is_archive(name: &str) -> bool {
     name.ends_with(".docker.tar")
@@ -3034,74 +3153,73 @@ fn kiwi_archive_variant(name: &str) -> bool {
     .any(|suffix| lower.ends_with(suffix))
 }
 
-/// The archive a checksum/signature record name
-/// records over, when its stem names a pinned
-/// archive (case-insensitively, as the sidecar
-/// suffix itself may vary in case).
-fn kiwi_record_archive<'a>(
-    name: &str,
-    archives: &'a [String],
-    suffixes: &[&str],
-) -> Option<&'a String> {
-    let lower = name.to_ascii_lowercase();
-    let stem = suffixes
-        .iter()
-        .find_map(|suffix| lower.strip_suffix(suffix))?;
-    archives
-        .iter()
-        .find(|archive| archive.to_ascii_lowercase() == stem)
+/// Whether a checksum-record name records over a
+/// pinned archive, directly or through another record
+/// (`img.tbz.sha256`, `SHA256SUMS`, and a record over
+/// either): its bytes regenerate, so a signature over
+/// it cannot stand.
+fn kiwi_record_names_archive(name: &str, archives: &[String]) -> bool {
+    match checksum_record_name(name) {
+        Some(ChecksumRecordName::Modelled { stem: None, .. })
+        | Some(ChecksumRecordName::Unmodelled { stem: None }) => true,
+        Some(ChecksumRecordName::Modelled {
+            stem: Some(stem), ..
+        })
+        | Some(ChecksumRecordName::Unmodelled { stem: Some(stem) }) => {
+            archives
+                .iter()
+                .any(|archive| archive.eq_ignore_ascii_case(&stem))
+                || kiwi_record_names_archive(&stem, archives)
+        }
+        None => false,
+    }
 }
 
-/// One travelling checksum sidecar beyond the stock
-/// `<archive>.sha256`: another algorithm beside its
-/// archive, or a sums record naming archives among
-/// its lines. It regenerates over the pinned bytes
-/// in its modelled shape or refuses.
+/// One travelling checksum record beside the pinned
+/// archives: a sums record, a sidecar naming an
+/// archive, another record, or a plain file (whose
+/// lines may still name an archive). It regenerates
+/// over the pinned bytes in its modelled shape, an
+/// unmodelled algorithm naming a pinned or
+/// regenerated file refuses, and a record naming only
+/// plain unchanged files stands.
 struct KiwiChecksumSidecar {
     name: String,
-    algo: PcAlgo,
-    stem_archive: Option<String>,
+    algo: Option<PcAlgo>,
+    stem: Option<String>,
+    unmodelled: bool,
 }
 
 fn kiwi_checksum_sidecars(names: &[String], archives: &[String]) -> Vec<KiwiChecksumSidecar> {
     let mut sidecars = Vec::new();
     for name in names {
-        let lower = name.to_ascii_lowercase();
-        let sums_algo = match lower.strip_suffix(".txt").unwrap_or(&lower) {
-            "sha256sums" => Some(PcAlgo::Sha256),
-            "sha512sums" => Some(PcAlgo::Sha512),
-            "sha1sums" => Some(PcAlgo::Sha1),
-            "md5sums" => Some(PcAlgo::Md5),
-            _ => None,
-        };
-        if let Some(algo) = sums_algo {
-            sidecars.push(KiwiChecksumSidecar {
-                name: name.clone(),
-                algo,
-                stem_archive: None,
-            });
+        // The exact stock `<archive>.sha256` rewrites
+        // through `write_sha256_sidecar` at publish;
+        // its final bytes still feed the digest chain.
+        if archives
+            .iter()
+            .any(|archive| name == &format!("{archive}.sha256"))
+        {
             continue;
         }
-        for (suffix, algo) in [
-            (".sha256sum", PcAlgo::Sha256),
-            (".sha512", PcAlgo::Sha512),
-            (".sha1", PcAlgo::Sha1),
-            (".md5", PcAlgo::Md5),
-            // A case-variant `.SHA256` regenerates in
-            // shape; the exact stock name rewrites
-            // through `write_sha256_sidecar` instead.
-            (".sha256", PcAlgo::Sha256),
-        ] {
-            if let Some(archive) = kiwi_record_archive(name, archives, &[suffix]) {
-                if name != &format!("{archive}.sha256") {
-                    sidecars.push(KiwiChecksumSidecar {
-                        name: name.clone(),
-                        algo,
-                        stem_archive: Some(archive.clone()),
-                    });
-                }
-                break;
+        match checksum_record_name(name) {
+            Some(ChecksumRecordName::Modelled { algo, stem }) => {
+                sidecars.push(KiwiChecksumSidecar {
+                    name: name.clone(),
+                    algo,
+                    stem,
+                    unmodelled: false,
+                });
             }
+            Some(ChecksumRecordName::Unmodelled { stem }) => {
+                sidecars.push(KiwiChecksumSidecar {
+                    name: name.clone(),
+                    algo: None,
+                    stem,
+                    unmodelled: true,
+                });
+            }
+            None => {}
         }
     }
     sidecars
@@ -3125,40 +3243,115 @@ fn kiwi_digest_file(path: &Path, algo: PcAlgo) -> Result<String, String> {
     Ok(hasher.finalize_hex())
 }
 
-/// Regenerate one kiwi checksum sidecar over the
-/// pinned archive digests, in the modelled shapes
-/// the productcompose pin regenerates (the
+/// Regenerate one kiwi checksum record over the final
+/// digests `digest_of` resolves (a pinned archive, or
+/// another record's final bytes), in the modelled
+/// shapes the productcompose pin regenerates (the
 /// `sha256sum` line, the BSD line, a `name: digest`
-/// line, and a bare digest beside its archive). A
-/// record naming only plain files stands; an
-/// unmodelled shape naming a pinned archive, or a
-/// bare digest in a sums record, refuses.
+/// line, and a bare digest beside its file). A record
+/// naming only plain files stands; an unmodelled
+/// shape or algorithm naming a pinned archive or a
+/// regenerated record, a bare digest in a sums
+/// record, and a line naming a missing regenerated
+/// record refuse.
 fn kiwi_regen_checksum(
     text: &str,
     sidecar: &KiwiChecksumSidecar,
     archives: &[String],
-    digests: &BTreeMap<(String, usize), String>,
+    record_names: &[String],
+    digest_of: &dyn Fn(&str, PcAlgo) -> Option<String>,
 ) -> Result<Vec<u8>, String> {
-    let algo = sidecar.algo;
-    let digest_of = |archive: &str| -> String {
-        digests
-            .get(&(archive.to_owned(), algo.digest_len()))
-            .cloned()
-            .unwrap_or_default()
+    let stem_pinned = sidecar.stem.as_deref().is_some_and(|stem| {
+        archives
+            .iter()
+            .any(|archive| archive.eq_ignore_ascii_case(stem))
+            || kiwi_record_names_archive(stem, archives)
+    });
+    if sidecar.unmodelled && stem_pinned {
+        return Err(format!(
+            "{}: unmodelled checksum algorithm naming a pinned \
+             archive; refusing instead of travelling stale",
+            sidecar.name
+        ));
+    }
+    // A name a line carries resolves to the pinned
+    // archive or regenerated record it names
+    // (case-insensitively, by basename); a record
+    // shape naming a pinned archive that is not
+    // travelling refuses as missing.
+    let resolve = |named: &str| -> Result<Option<String>, String> {
+        let basename = named.rsplit('/').next().unwrap_or(named);
+        if let Some(archive) = archives
+            .iter()
+            .find(|archive| archive.eq_ignore_ascii_case(basename))
+        {
+            return Ok(Some(archive.clone()));
+        }
+        if let Some(record) = record_names
+            .iter()
+            .find(|record| record.eq_ignore_ascii_case(basename))
+        {
+            return Ok(Some(record.clone()));
+        }
+        if kiwi_record_names_archive(basename, archives) {
+            return Err(format!(
+                "{}: checksum names missing regenerated record \
+                 {named}; refusing",
+                sidecar.name
+            ));
+        }
+        Ok(None)
     };
-    let is_hex = |value: &str| {
-        value.len() == algo.digest_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    let names_pinned = |line: &str| {
+        archives
+            .iter()
+            .any(|archive| line.contains(archive.as_str()))
+            || record_names
+                .iter()
+                .any(|record| line.contains(record.as_str()))
     };
     let pinned = pc_map_lines(text, |line| {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return Ok(line.to_owned());
         }
-        if is_hex(trimmed) {
-            return match &sidecar.stem_archive {
-                Some(archive) => Ok(line.replacen(trimmed, &digest_of(archive), 1)),
+        let hex_algo = |value: &str| -> Option<PcAlgo> {
+            if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            match sidecar.algo {
+                Some(algo) if value.len() == algo.digest_len() => Some(algo),
+                Some(_) => None,
+                None => PcAlgo::from_digest_len(value.len()),
+            }
+        };
+        if sidecar.unmodelled {
+            // An unmodelled algorithm cannot regenerate:
+            // a line naming a pinned archive or a
+            // regenerated record refuses, the rest stands.
+            let named = trimmed
+                .split_whitespace()
+                .any(|word| resolve(word.trim_matches('*')).ok().flatten().is_some());
+            if named || names_pinned(line) {
+                return Err(format!(
+                    "{}: unmodelled checksum algorithm naming a pinned \
+                     archive; refusing instead of travelling stale",
+                    sidecar.name
+                ));
+            }
+            return Ok(line.to_owned());
+        }
+        if let Some(algo) = hex_algo(trimmed) {
+            return match &sidecar.stem {
+                Some(stem) => match resolve(stem)? {
+                    Some(target) => match digest_of(&target, algo) {
+                        Some(digest) => Ok(line.replacen(trimmed, &digest, 1)),
+                        None => Ok(line.to_owned()),
+                    },
+                    None => Ok(line.to_owned()),
+                },
                 None => Err(format!(
-                    "{}: bare digest in a sums record beside a pinned \\
+                    "{}: bare digest in a sums record beside a pinned \
                      archive cannot be judged; refusing",
                     sidecar.name
                 )),
@@ -3168,8 +3361,12 @@ fn kiwi_regen_checksum(
             let open = trimmed.find(" (")?;
             let close = trimmed.find(") = ")?;
             let digest = trimmed[close + 4..].trim();
-            if PcAlgo::from_name(&trimmed[..open]) == Some(algo) && is_hex(digest) {
-                Some((digest.to_owned(), trimmed[open + 2..close].to_owned()))
+            let algo = PcAlgo::from_name(&trimmed[..open])?;
+            if sidecar.algo.is_none_or(|want| want == algo)
+                && digest.len() == algo.digest_len()
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                Some((digest.to_owned(), trimmed[open + 2..close].to_owned(), algo))
             } else {
                 None
             }
@@ -3180,36 +3377,29 @@ fn kiwi_regen_checksum(
                 .trim_start()
                 .strip_prefix('*')
                 .unwrap_or(rest.trim_start());
-            if is_hex(digest) && !name.is_empty() {
-                Some((digest.to_owned(), name.trim().to_owned()))
-            } else {
-                None
+            let algo = hex_algo(digest)?;
+            if name.is_empty() {
+                return None;
             }
+            Some((digest.to_owned(), name.trim().to_owned(), algo))
         })();
         let colon = (|| {
             let (name, digest) = trimmed.rsplit_once(": ")?;
-            if is_hex(digest.trim()) {
-                Some((digest.trim().to_owned(), name.trim().to_owned()))
-            } else {
-                None
-            }
+            let algo = hex_algo(digest.trim())?;
+            Some((digest.trim().to_owned(), name.trim().to_owned(), algo))
         })();
         match bsd.or(standard).or(colon) {
-            Some((digest, named)) => {
-                let basename = named.rsplit('/').next().unwrap_or(&named);
-                match archives.iter().find(|archive| archive.as_str() == basename) {
-                    Some(archive) => Ok(line.replacen(&digest, &digest_of(archive), 1)),
+            Some((digest, named, algo)) => match resolve(&named)? {
+                Some(target) => match digest_of(&target, algo) {
+                    Some(final_digest) => Ok(line.replacen(&digest, &final_digest, 1)),
                     None => Ok(line.to_owned()),
-                }
-            }
+                },
+                None => Ok(line.to_owned()),
+            },
             None => {
-                if sidecar.stem_archive.is_some()
-                    || archives
-                        .iter()
-                        .any(|archive| line.contains(archive.as_str()))
-                {
+                if stem_pinned || names_pinned(line) {
                     Err(format!(
-                        "{}: unmodelled checksum format naming a pinned \\
+                        "{}: unmodelled checksum format naming a pinned \
                          archive; refusing",
                         sidecar.name
                     ))
@@ -3261,49 +3451,47 @@ fn kiwi_internal_archive_pin(
     // moves: a special or hardlinked file refuses by
     // name, an archive that is a symlink, non-regular,
     // or hardlinked refuses, an archive-name variant
-    // beside the modelled archive refuses, a
-    // signature naming a pinned archive refuses (it
-    // cannot regenerate over the pinned bytes), and a
-    // travelling checksum/signature sidecar that is a
-    // symlink refuses instead of being written
-    // through or publishing a stale record.
+    // or checksum/signature record shape beside the
+    // modelled archive refuses as a symlink or a
+    // directory the same as a regular file, and a
+    // signature naming a pinned archive or a
+    // regenerated checksum record refuses (it cannot
+    // regenerate over the pinned bytes).
+    let signature_refuses = |name: &str| {
+        signature_record_stem(name).is_some_and(|stem| {
+            archives
+                .iter()
+                .any(|archive| archive.eq_ignore_ascii_case(stem))
+                || kiwi_record_names_archive(stem, &archives)
+                || (checksum_record_name(stem).is_some()
+                    && names.iter().any(|entry| entry.eq_ignore_ascii_case(stem)))
+        })
+    };
     for name in &names {
         let path = dir.join(name);
         let is_archive = kiwi_pin_is_archive(name);
+        let record_shape =
+            checksum_record_name(name).is_some() || signature_record_stem(name).is_some();
         if is_symlink(&path) {
-            let record = kiwi_record_archive(
-                name,
-                &archives,
-                &[
-                    ".sha256sum",
-                    ".sha256",
-                    ".sha512",
-                    ".sha1",
-                    ".md5",
-                    ".asc",
-                    ".sig",
-                    ".gpg",
-                    ".sign",
-                    ".key",
-                ],
-            )
-            .is_some()
-                || {
-                    let lower = name.to_ascii_lowercase();
-                    matches!(
-                        lower.strip_suffix(".txt").unwrap_or(&lower),
-                        "sha256sums" | "sha512sums" | "sha1sums" | "md5sums"
-                    )
-                };
-            if is_archive || record {
+            let signature_sibling = signature_record_stem(name)
+                .is_some_and(|stem| names.iter().any(|entry| entry == stem));
+            if is_archive || kiwi_archive_variant(name) || record_shape || signature_sibling {
                 return Err(format!(
-                    "kiwi archive or sidecar {name} is a symlink; refusing \
-                     instead of replacing the link or pinning through it"
+                    "kiwi archive, variant, or record {name} is a symlink; \
+                     refusing instead of replacing the link or pinning \
+                     through it"
                 ));
             }
             continue;
         }
         if path.is_dir() {
+            if kiwi_archive_variant(name) || record_shape {
+                return Err(format!(
+                    "top-level {name} is a directory with an archive or \
+                     record shape beside the pinned archive; refusing \
+                     instead of pinning its wrapper mtime alone"
+                ));
+            }
             continue;
         }
         if !path.is_file() {
@@ -3325,10 +3513,11 @@ fn kiwi_internal_archive_pin(
                  wrapper mtime alone"
             ));
         }
-        if kiwi_record_archive(name, &archives, PC_SIGNATURE_SUFFIXES).is_some() {
+        if signature_refuses(name) {
             return Err(format!(
-                "signature/key {name} naming a pinned archive cannot \
-                 regenerate over the pinned bytes; refusing"
+                "signature/key {name} naming a pinned archive or a \
+                 regenerated checksum record cannot regenerate over \
+                 the pinned bytes; refusing"
             ));
         }
         if is_archive {
@@ -3370,40 +3559,153 @@ fn kiwi_internal_archive_pin(
         kiwi_pin_archive_file(&archive, tmp_file, name, epoch)?;
         staged.push((name.clone(), tmp));
     }
-    // Plan the travelling checksum sidecars beyond
-    // the stock `.sha256` over the staged pinned
-    // bytes, so an unmodelled shape refuses before
-    // any archive publishes.
+    // Plan the travelling checksum records beyond the
+    // stock `.sha256` over the staged pinned bytes, so
+    // an unmodelled shape refuses before any archive
+    // publishes. A record naming another record
+    // settles by iteration, bounded by the record
+    // count plus a confirming pass: a self-naming or
+    // cyclic record changes every pass and refuses
+    // instead of publishing digests that name other
+    // bytes.
     let checksum_sidecars = kiwi_checksum_sidecars(&names, &archives);
+    let mut record_names: Vec<String> = checksum_sidecars
+        .iter()
+        .map(|sidecar| sidecar.name.clone())
+        .collect();
+    record_names.extend(sidecars.iter().cloned());
     let mut planned_sidecars: Vec<(String, Vec<u8>)> = Vec::new();
     if !checksum_sidecars.is_empty() {
-        let mut digests: BTreeMap<(String, usize), String> = BTreeMap::new();
-        for (name, tmp) in &staged {
-            for sidecar in &checksum_sidecars {
-                let key = (name.clone(), sidecar.algo.digest_len());
-                if let std::collections::btree_map::Entry::Vacant(entry) = digests.entry(key) {
-                    entry.insert(kiwi_digest_file(tmp.path(), sidecar.algo)?);
+        let mut algos: Vec<PcAlgo> = Vec::new();
+        for sidecar in &checksum_sidecars {
+            match sidecar.algo {
+                Some(algo) => {
+                    if !algos.contains(&algo) {
+                        algos.push(algo);
+                    }
                 }
+                None if !sidecar.unmodelled => {
+                    for algo in PcAlgo::ALL {
+                        if !algos.contains(&algo) {
+                            algos.push(algo);
+                        }
+                    }
+                }
+                None => {}
             }
         }
+        if !sidecars.is_empty() && !algos.contains(&PcAlgo::Sha256) {
+            algos.push(PcAlgo::Sha256);
+        }
+        let mut archive_digests: BTreeMap<(String, PcAlgo), String> = BTreeMap::new();
+        for (name, tmp) in &staged {
+            for algo in &algos {
+                archive_digests.insert((name.clone(), *algo), kiwi_digest_file(tmp.path(), *algo)?);
+            }
+        }
+        // Final bytes per record name: the stock
+        // sidecar's regenerated shape, and each planned
+        // record starting from its travelling bytes.
+        let mut planned: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for archive in &archives {
+            let stock = format!("{archive}.sha256");
+            if sidecars.contains(&stock) {
+                let digest = archive_digests
+                    .get(&(archive.clone(), PcAlgo::Sha256))
+                    .cloned()
+                    .unwrap_or_default();
+                planned.insert(stock, format!("{digest}  {archive}\n").into_bytes());
+            }
+        }
+        let mut originals: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut texts: BTreeMap<String, String> = BTreeMap::new();
         for sidecar in &checksum_sidecars {
             let path = dir.join(&sidecar.name);
             let bytes = kiwi_read_bounded(&path, &sidecar.name)?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| {
-                format!(
-                    "{}: checksum sidecar is not UTF-8 text; refusing",
-                    sidecar.name
-                )
-            })?;
-            planned_sidecars.push((
-                sidecar.name.clone(),
-                kiwi_regen_checksum(text, sidecar, &archives, &digests)?,
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    texts.insert(sidecar.name.clone(), text.to_owned());
+                }
+                Err(_) => {
+                    let stem_pinned = sidecar.stem.as_deref().is_some_and(|stem| {
+                        archives
+                            .iter()
+                            .any(|archive| archive.eq_ignore_ascii_case(stem))
+                            || kiwi_record_names_archive(stem, &archives)
+                    });
+                    let names_pinned = archives.iter().chain(record_names.iter()).any(|named| {
+                        bytes
+                            .windows(named.len())
+                            .any(|window| window == named.as_bytes())
+                    });
+                    if sidecar.stem.is_none() || stem_pinned || names_pinned {
+                        return Err(format!(
+                            "{}: checksum record is not UTF-8 text; refusing",
+                            sidecar.name
+                        ));
+                    }
+                    // A non-text record naming only plain
+                    // unchanged bytes stands as found.
+                }
+            }
+            planned.insert(sidecar.name.clone(), bytes.clone());
+            originals.insert(sidecar.name.clone(), bytes);
+        }
+        let mut converged = false;
+        for _ in 0..=checksum_sidecars.len() + 1 {
+            let mut changed = false;
+            for sidecar in &checksum_sidecars {
+                let Some(text) = texts.get(&sidecar.name) else {
+                    continue;
+                };
+                let digest_of = |target: &str, algo: PcAlgo| -> Option<String> {
+                    if let Some(digest) = archive_digests.get(&(target.to_owned(), algo)) {
+                        return Some(digest.clone());
+                    }
+                    planned
+                        .get(target)
+                        .map(|bytes| pc_digest_bytes(algo, bytes))
+                };
+                let regenerated =
+                    kiwi_regen_checksum(text, sidecar, &archives, &record_names, &digest_of)?;
+                if planned.get(&sidecar.name) != Some(&regenerated) {
+                    changed = true;
+                    planned.insert(sidecar.name.clone(), regenerated);
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            let names: Vec<&str> = checksum_sidecars
+                .iter()
+                .take(8)
+                .map(|sidecar| sidecar.name.as_str())
+                .collect();
+            return Err(format!(
+                "checksum records {} do not converge (self-naming or \
+                 cyclic record shape); refusing instead of publishing \
+                 stale digests",
+                names.join(", ")
             ));
+        }
+        for sidecar in &checksum_sidecars {
+            let bytes = planned.remove(&sidecar.name).unwrap_or_default();
+            if originals.get(&sidecar.name) != Some(&bytes) {
+                planned_sidecars.push((sidecar.name.clone(), bytes));
+            }
         }
     }
     // Publish phase: same-directory renames, sidecar
     // regeneration over the pinned bytes, then the
-    // top-level pin.
+    // top-level pin. Judgement is whole before this
+    // point, so a refusal leaves every original
+    // standing; the renames themselves publish
+    // sequentially, so an IO failure mid-publish can
+    // leave a partially pinned set (each rename is
+    // atomic, the set is not).
     for (name, mut tmp) in staged {
         let archive = dir.join(&name);
         std::fs::rename(tmp.path(), &archive)
@@ -5296,6 +5598,24 @@ fn kiwi_dos_datetime(epoch: u64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
+/// Whether a payload head carries an unmodelled
+/// archive/compression magic (xz, zstd, 7z, rar, zip,
+/// cab, lz4): its internal timestamps cannot pin, so
+/// it refuses by name wherever it rides, plain member
+/// or wrapped inside a modelled compression alike.
+fn kiwi_unmodelled_magic(head: &[u8]) -> bool {
+    head.starts_with(b"\xfd7zXZ\x00")
+        || head.starts_with(b"\x28\xb5\x2f\xfd")
+        || head.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || head.starts_with(b"Rar!")
+        || head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+        || head.starts_with(b"MSCF")
+        || head.starts_with(b"\x04\x22\x4d\x18")
+        || head.starts_with(b"\x02\x21\x4c\x18")
+}
+
 /// Pin one nested archive member of a zip package
 /// into a fresh spool: root tar/tar.gz/tbz through
 /// the root pin, a plain gzip/bzip2 payload through
@@ -5344,10 +5664,10 @@ fn kiwi_pin_zip_nested(
         ));
     }
     // Content magic judges beside the name: an xz,
-    // zstd, 7z, rar, or zip payload under a plain
-    // member name refuses the same way, and a gzip,
-    // bzip2, or tar payload under a plain name pins
-    // through its modelled pin.
+    // zstd, 7z, rar, zip, cab, or lz4 payload under a
+    // plain member name refuses the same way, and a
+    // gzip, bzip2, or tar payload under a plain name
+    // pins through its modelled pin.
     let head = {
         let mut file =
             std::fs::File::open(source).map_err(|error| io_error("cannot open", source, &error))?;
@@ -5365,13 +5685,7 @@ fn kiwi_pin_zip_nested(
         head.truncate(read);
         head
     };
-    let refuse_magic = head.starts_with(b"\xfd7zXZ\x00")
-        || head.starts_with(b"\x28\xb5\x2f\xfd")
-        || head.starts_with(b"7z\xbc\xaf\x27\x1c")
-        || head.starts_with(b"Rar!")
-        || head.starts_with(b"PK\x03\x04")
-        || head.starts_with(b"PK\x05\x06")
-        || head.starts_with(b"PK\x07\x08");
+    let refuse_magic = kiwi_unmodelled_magic(&head);
     if refuse_magic {
         return Err(format!(
             "{label}: nested archive member {name} is unmodelled; refusing"
@@ -5379,13 +5693,17 @@ fn kiwi_pin_zip_nested(
     }
     let kind = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         "tar.gz"
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz") || lower.ends_with(".tbz2") {
+    } else if lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tar.bz")
+        || lower.ends_with(".tbz")
+        || lower.ends_with(".tbz2")
+    {
         "tbz"
     } else if lower.ends_with(".tar") {
         "tar"
     } else if lower.ends_with(".gz") {
         "gz"
-    } else if lower.ends_with(".bz2") {
+    } else if lower.ends_with(".bz2") || lower.ends_with(".bz") {
         "bz2"
     } else if head.starts_with(&[0x1f, 0x8b]) {
         "gz"
@@ -5423,26 +5741,92 @@ fn kiwi_pin_zip_nested(
                 .finish()
                 .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
         }
-        "gz" => {
-            let mut decoder = flate2::read::MultiGzDecoder::new(file);
-            let mut encoder = flate2::GzBuilder::new()
-                .mtime(epoch as u32)
-                .write(out, flate2::Compression::new(6));
-            copy_expanded_bounded(&mut decoder, &mut encoder, TOOL_FILE_CAP)
-                .map_err(|error| format!("{member_label}: {error}"))?;
-            encoder
-                .finish()
-                .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+        "gz" | "bz2" => {
+            // A plain gzip/bzip2 payload judges its
+            // inner bytes whole: an unmodelled archive
+            // or a nested compression inside refuses
+            // instead of carrying its internal stamps
+            // under a pinned header, and a root tar
+            // inside pins through the root pin whatever
+            // the member name spells.
+            *counter += 1;
+            let inner_path = tmp.0.join(format!("nested-inner-{counter}"));
+            {
+                let mut inner = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&inner_path)
+                    .map_err(|error| io_error("cannot create", &inner_path, &error))?;
+                if kind == "gz" {
+                    let mut decoder = flate2::read::MultiGzDecoder::new(file);
+                    copy_expanded_bounded(&mut decoder, &mut inner, TOOL_FILE_CAP)
+                        .map_err(|error| format!("{member_label}: {error}"))?;
+                } else {
+                    let mut decoder = bzip2::read::MultiBzDecoder::new(file);
+                    copy_expanded_bounded(&mut decoder, &mut inner, TOOL_FILE_CAP)
+                        .map_err(|error| format!("{member_label}: {error}"))?;
+                }
+            }
+            let inner_head = {
+                let mut inner = std::fs::File::open(&inner_path)
+                    .map_err(|error| io_error("cannot open", &inner_path, &error))?;
+                let mut head = vec![0u8; 512];
+                let mut read = 0usize;
+                while read < head.len() {
+                    let count = inner
+                        .read(&mut head[read..])
+                        .map_err(|error| io_error("cannot read", &inner_path, &error))?;
+                    if count == 0 {
+                        break;
+                    }
+                    read += count;
+                }
+                head.truncate(read);
+                head
+            };
+            let nested_compression = inner_head.starts_with(&[0x1f, 0x8b])
+                || (inner_head.starts_with(b"BZh")
+                    && inner_head
+                        .get(3)
+                        .is_some_and(|byte| (b'1'..=b'9').contains(byte)));
+            if kiwi_unmodelled_magic(&inner_head) || nested_compression {
+                return Err(format!(
+                    "{label}: nested archive member {name} wraps an \
+                     unmodelled archive payload; refusing"
+                ));
+            }
+            let inner = std::fs::File::open(&inner_path)
+                .map_err(|error| io_error("cannot open", &inner_path, &error))?;
+            let inner_is_tar = inner_head.len() >= 265 && &inner_head[257..262] == b"ustar";
+            if kind == "gz" {
+                let mut encoder = flate2::GzBuilder::new()
+                    .mtime(epoch as u32)
+                    .write(out, flate2::Compression::new(6));
+                if inner_is_tar {
+                    kiwi_pin_root_tar(inner, &mut encoder, epoch, &member_label)?;
+                } else {
+                    let mut inner = inner;
+                    std::io::copy(&mut inner, &mut encoder)
+                        .map_err(|error| format!("{member_label}: {error}"))?;
+                }
+                encoder
+                    .finish()
+                    .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+            } else {
+                let mut encoder = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(9));
+                if inner_is_tar {
+                    kiwi_pin_root_tar(inner, &mut encoder, epoch, &member_label)?;
+                } else {
+                    let mut inner = inner;
+                    std::io::copy(&mut inner, &mut encoder)
+                        .map_err(|error| format!("{member_label}: {error}"))?;
+                }
+                encoder
+                    .finish()
+                    .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+            }
         }
-        _ => {
-            let mut decoder = bzip2::read::MultiBzDecoder::new(file);
-            let mut encoder = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(9));
-            copy_expanded_bounded(&mut decoder, &mut encoder, TOOL_FILE_CAP)
-                .map_err(|error| format!("{member_label}: {error}"))?;
-            encoder
-                .finish()
-                .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
-        }
+        _ => unreachable!("judged nested kind"),
     }
     Ok(Some(spool))
 }
@@ -5657,51 +6041,34 @@ enum TopPin {
     Mtime(PathBuf),
 }
 
-/// Whether a top-level symlink name is a checksum or
-/// signature record naming a sibling entry (or a
-/// sums record, whose records name siblings): the
-/// record bytes do not travel with the link, so the
-/// digest or signature it points at cannot be shown
-/// to name the pinned sibling.
-fn top_symlink_is_record(name: &str, siblings: &[String]) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "sha256sums" | "sha512sums" | "sha1sums" | "md5sums"
-    ) {
-        return true;
-    }
-    for suffix in [
-        ".sha256sum",
-        ".sha256",
-        ".sha512",
-        ".sha1",
-        ".md5",
-        ".asc",
-        ".sig",
-        ".gpg",
-        ".sign",
-        ".key",
-    ] {
-        if let Some(stem) = lower.strip_suffix(suffix) {
-            let stem_name = &name[..name.len() - suffix.len()];
-            return siblings.iter().any(|sibling| sibling == stem_name)
-                || kiwi_pin_is_archive(stem);
-        }
-    }
-    false
+/// Whether a top-level name carries an archive or
+/// checksum/signature record shape: as a symlink or a
+/// directory it cannot pin writer-owned (the record
+/// bytes do not travel with the link, and a directory
+/// pins only its wrapper mtime), so it refuses the
+/// same as the regular-file shape judges elsewhere.
+/// A signature naming a sibling entry refuses too.
+fn top_record_shape(name: &str, siblings: &[String]) -> bool {
+    kiwi_archive_variant(name)
+        || checksum_record_name(name).is_some()
+        || signature_record_stem(name).is_some_and(|stem| {
+            siblings.iter().any(|sibling| sibling == stem)
+                || kiwi_archive_variant(stem)
+                || checksum_record_name(stem).is_some()
+        })
 }
 
 /// Judge every top-level entry of one final-pin
 /// directory whole before any byte pins: a regular
-/// file pins mode and mtime, a symlink or directory
-/// pins its own mtime without following it, and a
-/// special file, a hardlinked file (a shared inode
-/// pinning would stamp through another name), an
-/// archive-shaped symlink, or a checksum/signature
-/// symlink naming a sibling refuses by name. The
-/// primary directory must carry an artifact file or
-/// link; a beside directory must carry something.
+/// file pins mode and mtime, a plain symlink or
+/// directory pins its own mtime without following
+/// it, and a special file, a hardlinked file (a
+/// shared inode pinning would stamp through another
+/// name), or an archive/record-shaped symlink or
+/// directory refuses by name. Every directory,
+/// primary or beside, must carry an artifact file or
+/// link; a directory carrying only subdirectories
+/// carries no artifact and refuses.
 fn judge_top_level(dir: &Path, primary: bool) -> Result<Vec<TopPin>, String> {
     let names = entries(dir)?;
     let mut judged = Vec::new();
@@ -5711,16 +6078,23 @@ fn judge_top_level(dir: &Path, primary: bool) -> Result<Vec<TopPin>, String> {
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|error| io_error("cannot stat", &path, &error))?;
         if metadata.file_type().is_symlink() {
-            if kiwi_pin_is_archive(name) || top_symlink_is_record(name, &names) {
+            if top_record_shape(name, &names) {
                 return Err(format!(
-                    "top-level {name} is a symlink naming a pinned \
-                     artifact or its checksum/signature record; \
-                     refusing instead of publishing the link unpinned"
+                    "top-level {name} is a symlink with an archive or \
+                     checksum/signature record shape; refusing instead \
+                     of publishing the link unpinned"
                 ));
             }
             artifacts += 1;
             judged.push(TopPin::Mtime(path));
         } else if metadata.is_dir() {
+            if top_record_shape(name, &names) {
+                return Err(format!(
+                    "top-level {name} is a directory with an archive or \
+                     checksum/signature record shape; refusing instead \
+                     of pinning its wrapper mtime alone"
+                ));
+            }
             judged.push(TopPin::Mtime(path));
         } else if !metadata.is_file() {
             return Err(format!(
@@ -5737,16 +6111,11 @@ fn judge_top_level(dir: &Path, primary: bool) -> Result<Vec<TopPin>, String> {
             judged.push(TopPin::File(path));
         }
     }
-    if primary && artifacts == 0 {
+    if artifacts == 0 {
         return Err(format!(
-            "output directory {} is empty: no top-level artifact \
+            "{} output directory {} is empty: no top-level artifact \
              files; refusing",
-            dir.display()
-        ));
-    }
-    if !primary && judged.is_empty() {
-        return Err(format!(
-            "beside output directory {} is empty; refusing",
+            if primary { "primary" } else { "beside" },
             dir.display()
         ));
     }
@@ -5822,7 +6191,10 @@ fn output_pin(
 /// skip would publish bytes the epoch does not pin.
 /// Planning is whole-tree first: every rewrite is
 /// computed and judged before any byte is published, so
-/// a refusal leaves the output as found.
+/// a refusal leaves the output as found. The publish
+/// itself renames sequentially, so an IO failure
+/// mid-publish can leave a partially pinned tree (each
+/// file publish is atomic, the tree is not).
 fn pin_tree(
     dir: &Path,
     epoch: u64,
@@ -5902,7 +6274,11 @@ fn pin_tree(
                     }
                 }
             }
-            PcKind::Plain | PcKind::Repomd { .. } | PcKind::Checksum(_) | PcKind::Signature => {}
+            PcKind::Plain
+            | PcKind::Repomd { .. }
+            | PcKind::Checksum(_)
+            | PcKind::ChecksumUnmodelled
+            | PcKind::Signature => {}
         }
     }
     // Phase 2: repomd records the pinned data files:
@@ -5938,6 +6314,15 @@ fn pin_tree(
     // confirming pass: a self-naming or cyclic sidecar
     // changes every pass and refuses instead of
     // publishing digests that name other bytes.
+    // An unmodelled-algorithm record cannot
+    // regenerate: naming a modelled or rewritten file
+    // refuses, naming only plain unchanged bytes it
+    // stands.
+    for file in &files {
+        if file.kind == PcKind::ChecksumUnmodelled {
+            pc_judge_unmodelled_checksum(file, &files, &rewrites)?;
+        }
+    }
     let checksum_files: Vec<&PcFile> = files
         .iter()
         .filter(|file| matches!(file.kind, PcKind::Checksum(_)))
@@ -6070,11 +6455,13 @@ const PC_TREE_ENTRY_BOUND: usize = 4_000_000;
 /// Bound for iso date patches collected in one image.
 const PC_ISO_PATCH_BOUND: usize = 4_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PcAlgo {
     Md5,
     Sha1,
+    Sha224,
     Sha256,
+    Sha384,
     Sha512,
 }
 
@@ -6083,16 +6470,37 @@ impl PcAlgo {
         match self {
             PcAlgo::Md5 => 32,
             PcAlgo::Sha1 => 40,
+            PcAlgo::Sha224 => 56,
             PcAlgo::Sha256 => 64,
+            PcAlgo::Sha384 => 96,
             PcAlgo::Sha512 => 128,
         }
+    }
+
+    /// Every modelled algorithm, for an inferred-algorithm
+    /// sums record whose lines name their own digest length.
+    const ALL: [PcAlgo; 6] = [
+        PcAlgo::Md5,
+        PcAlgo::Sha1,
+        PcAlgo::Sha224,
+        PcAlgo::Sha256,
+        PcAlgo::Sha384,
+        PcAlgo::Sha512,
+    ];
+
+    fn from_digest_len(len: usize) -> Option<PcAlgo> {
+        PcAlgo::ALL
+            .into_iter()
+            .find(|algo| algo.digest_len() == len)
     }
 
     fn from_name(name: &str) -> Option<PcAlgo> {
         match name.to_ascii_lowercase().as_str() {
             "md5" => Some(PcAlgo::Md5),
             "sha1" => Some(PcAlgo::Sha1),
+            "sha224" => Some(PcAlgo::Sha224),
             "sha256" => Some(PcAlgo::Sha256),
+            "sha384" => Some(PcAlgo::Sha384),
             "sha512" => Some(PcAlgo::Sha512),
             _ => None,
         }
@@ -6112,7 +6520,16 @@ enum PcKind {
     },
     Media,
     Content,
-    Checksum(PcAlgo),
+    /// A checksum record in a modelled algorithm
+    /// (`None` for an inferred-algorithm sums record
+    /// whose lines name their own digest length): it
+    /// regenerates over the pinned bytes.
+    Checksum(Option<PcAlgo>),
+    /// A checksum record in an unmodelled algorithm
+    /// (blake2, sha3, and kin): naming a modelled or
+    /// rewritten file refuses, naming only plain
+    /// unchanged bytes it stands.
+    ChecksumUnmodelled,
     /// A signature or key record (`.asc`, `.sig`,
     /// `.gpg`, `.sign`, `.key`): it cannot regenerate
     /// over pinned bytes, so naming a modelled file
@@ -6226,7 +6643,7 @@ fn pc_collect(dir: &Path) -> Result<PcTree, String> {
 
 /// Signature and key suffixes: a record over another
 /// file's bytes that pinning cannot regenerate.
-const PC_SIGNATURE_SUFFIXES: &[&str] = &[".asc", ".sig", ".gpg", ".sign", ".key"];
+const PC_SIGNATURE_SUFFIXES: &[&str] = &[".asc", ".sig", ".gpg", ".sign", ".key", ".minisig"];
 
 /// The stem a signature/key name records over, when it
 /// carries a signature suffix.
@@ -6261,6 +6678,7 @@ fn pc_judge_signature(file: &PcFile, files: &[PcFile]) -> Result<(), String> {
         || stem_name == "repomd.xml.gz"
         || stem_name.ends_with(".iso")
         || stem_name.ends_with(".report")
+        || checksum_record_name(&stem_name).is_some()
         || (stem_name.ends_with(".xml.gz")
             && stem.split('/').any(|component| component == "repodata"));
     if target.is_some_and(|target| target.kind != PcKind::Plain) || modelled_stem {
@@ -6283,23 +6701,14 @@ fn pc_judge_signature(file: &PcFile, files: &[PcFile]) -> Result<(), String> {
 /// timestamps or a travelling signature unpinned.
 fn pc_classify(rel: &str, name: &str) -> Result<PcKind, String> {
     let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "sha256sums" => return Ok(PcKind::Checksum(PcAlgo::Sha256)),
-        "sha512sums" => return Ok(PcKind::Checksum(PcAlgo::Sha512)),
-        "sha1sums" => return Ok(PcKind::Checksum(PcAlgo::Sha1)),
-        "md5sums" => return Ok(PcKind::Checksum(PcAlgo::Md5)),
-        _ => {}
-    }
-    for (suffix, algo) in [
-        (".sha256sum", PcAlgo::Sha256),
-        (".sha256", PcAlgo::Sha256),
-        (".sha512", PcAlgo::Sha512),
-        (".sha1", PcAlgo::Sha1),
-        (".md5", PcAlgo::Md5),
-    ] {
-        if lower.ends_with(suffix) {
+    match checksum_record_name(name) {
+        Some(ChecksumRecordName::Modelled { algo, .. }) => {
             return Ok(PcKind::Checksum(algo));
         }
+        Some(ChecksumRecordName::Unmodelled { .. }) => {
+            return Ok(PcKind::ChecksumUnmodelled);
+        }
+        None => {}
     }
     let components: Vec<&str> = rel.split('/').collect();
     let in_repodata = components[..components.len() - 1].contains(&"repodata");
@@ -7014,7 +7423,9 @@ fn pc_pin_content(text: &str, epoch: u64, rel: &str) -> Result<String, String> {
 enum PcHasher {
     Md5(md5::Md5),
     Sha1(sha1::Sha1),
+    Sha224(sha2::Sha224),
     Sha256(Sha256),
+    Sha384(sha2::Sha384),
     Sha512(sha2::Sha512),
 }
 
@@ -7023,7 +7434,9 @@ impl PcHasher {
         match algo {
             PcAlgo::Md5 => PcHasher::Md5(md5::Md5::new()),
             PcAlgo::Sha1 => PcHasher::Sha1(sha1::Sha1::new()),
+            PcAlgo::Sha224 => PcHasher::Sha224(sha2::Sha224::new()),
             PcAlgo::Sha256 => PcHasher::Sha256(Sha256::new()),
+            PcAlgo::Sha384 => PcHasher::Sha384(sha2::Sha384::new()),
             PcAlgo::Sha512 => PcHasher::Sha512(sha2::Sha512::new()),
         }
     }
@@ -7032,7 +7445,9 @@ impl PcHasher {
         match self {
             PcHasher::Md5(hasher) => hasher.update(bytes),
             PcHasher::Sha1(hasher) => hasher.update(bytes),
+            PcHasher::Sha224(hasher) => hasher.update(bytes),
             PcHasher::Sha256(hasher) => hasher.update(bytes),
+            PcHasher::Sha384(hasher) => hasher.update(bytes),
             PcHasher::Sha512(hasher) => hasher.update(bytes),
         }
     }
@@ -7041,7 +7456,9 @@ impl PcHasher {
         let digest: Vec<u8> = match self {
             PcHasher::Md5(hasher) => hasher.finalize().to_vec(),
             PcHasher::Sha1(hasher) => hasher.finalize().to_vec(),
+            PcHasher::Sha224(hasher) => hasher.finalize().to_vec(),
             PcHasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            PcHasher::Sha384(hasher) => hasher.finalize().to_vec(),
             PcHasher::Sha512(hasher) => hasher.finalize().to_vec(),
         };
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -7350,35 +7767,47 @@ fn pc_decode_href(href: &str) -> Option<String> {
 /// One attribute value of an XML block, judged at a
 /// real attribute position (whitespace before the
 /// name, outside comments), never a comment-embedded
-/// or suffix-matched shape.
+/// or suffix-matched shape. Any whitespace spelling
+/// around the `=` (space, tab, newline) and an
+/// uppercase attribute spelling judge as the same
+/// attribute instead of standing stale.
 fn pc_xml_attr(block: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{attr}={quote}");
-        let mut cursor = 0usize;
-        while let Some(found) =
-            pc_find_outside_markup(&block[cursor..], &needle).map(|offset| cursor + offset)
-        {
-            let before = block[..found].chars().next_back();
-            if before.is_some_and(|c| c.is_whitespace()) {
-                let rest = &block[found + needle.len()..];
-                if let Some(close) = rest.find(quote) {
-                    return Some(rest[..close].to_owned());
-                }
-                return None;
+    let lower = block.to_ascii_lowercase();
+    let needle = attr.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(found) = lower[cursor..].find(&needle).map(|offset| cursor + offset) {
+        // A candidate inside a comment/CDATA/PI is a
+        // judged position, never a rewrite target: the
+        // first outside-markup occurrence of this exact
+        // spelling decides.
+        let exact = &block[found..found + needle.len()];
+        match pc_find_outside_markup(&block[cursor..], exact).map(|offset| cursor + offset) {
+            Some(outside) if outside == found => {}
+            Some(outside) => {
+                cursor = outside;
+                continue;
             }
-            cursor = found + needle.len();
+            None => return None,
         }
-        // Whitespace around the `=` is the same shape.
-        let spaced = format!("{attr} = {quote}");
-        if let Some(found) = pc_find_outside_markup(block, &spaced) {
-            let before = block[..found].chars().next_back();
-            if before.is_some_and(|c| c.is_whitespace()) {
-                let rest = &block[found + spaced.len()..];
-                if let Some(close) = rest.find(quote) {
-                    return Some(rest[..close].to_owned());
-                }
-            }
+        cursor = found + needle.len();
+        let before = block[..found].chars().next_back();
+        if !before.is_some_and(|c| c.is_whitespace()) {
+            continue;
         }
+        let rest = block[found + needle.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let mut chars = rest.chars();
+        let Some(quote @ ('"' | '\'')) = chars.next() else {
+            continue;
+        };
+        let value = chars.as_str();
+        if let Some(close) = value.find(quote) {
+            return Some(value[..close].to_owned());
+        }
+        return None;
     }
     None
 }
@@ -7544,16 +7973,77 @@ fn pc_repomd_checksum_element(
     pc_replace_element_text(block, element, &digest, repomd)
 }
 
-/// Regenerate a checksum sidecar's records naming a
-/// modelled or rewritten file. Modelled shapes: the
+/// Judge an unmodelled-algorithm checksum record: it
+/// cannot regenerate, so a stem or line naming a
+/// modelled or rewritten file refuses by name; a
+/// record naming only plain unchanged bytes stands.
+fn pc_judge_unmodelled_checksum(
+    file: &PcFile,
+    files: &[PcFile],
+    rewrites: &BTreeMap<PathBuf, PcRewrite>,
+) -> Result<(), String> {
+    let name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = match checksum_record_name(&name) {
+        Some(ChecksumRecordName::Unmodelled { stem }) => stem,
+        _ => None,
+    };
+    let dir = file.path.parent().unwrap_or(Path::new("."));
+    let stem_modelled = stem.as_deref().is_some_and(|stem| {
+        files.iter().any(|candidate| {
+            candidate.path == dir.join(stem)
+                && candidate.path != file.path
+                && (candidate.kind != PcKind::Plain || rewrites.contains_key(&candidate.path))
+        }) || checksum_record_name(stem).is_some()
+    });
+    let bytes = pc_read_bounded(&file.path, &file.rel)?;
+    let modelled_names: Vec<String> = files
+        .iter()
+        .filter(|candidate| {
+            candidate.kind != PcKind::Plain || rewrites.contains_key(&candidate.path)
+        })
+        .filter_map(|candidate| {
+            candidate
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    let names_modelled = modelled_names.iter().any(|modelled| {
+        bytes
+            .windows(modelled.len())
+            .any(|window| window == modelled.as_bytes())
+    });
+    if stem_modelled || names_modelled {
+        return Err(format!(
+            "{}: unmodelled checksum algorithm naming a pinned file; \
+             refusing instead of travelling stale",
+            file.rel
+        ));
+    }
+    Ok(())
+}
+
+/// Regenerate a checksum record's lines naming a
+/// modelled or rewritten file, including another
+/// checksum record (the iteration in the tree pin
+/// settles chains). Modelled shapes: the
 /// `sha256sum` line, the BSD line, a `name: digest`
-/// line, and a bare digest beside its file. An
-/// unmodelled line naming a pinned file refuses; a
-/// record naming only plain unchanged files stands.
+/// line, and a bare digest beside its file; an
+/// inferred-algorithm sums record (`checksums.txt`)
+/// reads each line's algorithm from its digest
+/// length. An unmodelled line naming a pinned file,
+/// a bare digest in a sums record beside modelled
+/// files, and a line naming a missing modelled file
+/// refuse; a record naming only plain unchanged
+/// files stands.
 fn pc_pin_checksum(
     text: &str,
     file: &PcFile,
-    algo: PcAlgo,
+    algo: Option<PcAlgo>,
     files: &[PcFile],
     rewrites: &BTreeMap<PathBuf, PcRewrite>,
 ) -> Result<Vec<u8>, String> {
@@ -7562,35 +8052,32 @@ fn pc_pin_checksum(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem = [".sha256sum", ".sha256", ".sha512", ".sha1", ".md5"]
-        .iter()
-        .find_map(|suffix| {
-            name.to_ascii_lowercase()
-                .strip_suffix(suffix)
-                .map(|_| name[..name.len() - suffix.len()].to_owned())
-        })
-        .unwrap_or_else(|| name.clone());
+    let stem = match checksum_record_name(&name) {
+        Some(ChecksumRecordName::Modelled { stem, .. }) => stem,
+        _ => Some(name.clone()),
+    };
     let dir = file.path.parent().unwrap_or(Path::new("."));
-    let stem_target = files
-        .iter()
-        .find(|candidate| candidate.path == dir.join(&stem) && candidate.path != file.path)
-        .or_else(|| {
-            let prefix = format!("{stem}.");
-            let mut matches = files.iter().filter(|candidate| {
-                candidate.path != file.path
-                    && candidate.path.parent() == Some(dir)
-                    && candidate
-                        .path
-                        .file_name()
-                        .is_some_and(|candidate| candidate.to_string_lossy().starts_with(&prefix))
-                    && candidate.kind != PcKind::Plain
-                    && !matches!(candidate.kind, PcKind::Checksum(_))
-            });
-            match (matches.next(), matches.next()) {
-                (Some(candidate), None) => Some(candidate),
-                _ => None,
-            }
-        });
+    let stem_target = stem.as_deref().and_then(|stem| {
+        files
+            .iter()
+            .find(|candidate| candidate.path == dir.join(stem) && candidate.path != file.path)
+            .or_else(|| {
+                let prefix = format!("{stem}.");
+                let mut matches = files.iter().filter(|candidate| {
+                    candidate.path != file.path
+                        && candidate.path.parent() == Some(dir)
+                        && candidate.path.file_name().is_some_and(|candidate| {
+                            candidate.to_string_lossy().starts_with(&prefix)
+                        })
+                        && candidate.kind != PcKind::Plain
+                        && !matches!(candidate.kind, PcKind::Checksum(_))
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(candidate), None) => Some(candidate),
+                    _ => None,
+                }
+            })
+    });
     let stem_modelled = stem_target.is_some_and(|target| target.kind != PcKind::Plain);
     let modelled_names: Vec<String> = files
         .iter()
@@ -7602,8 +8089,19 @@ fn pc_pin_checksum(
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .collect();
-    let is_hex = |value: &str| {
-        value.len() == algo.digest_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    let any_modelled = files.iter().any(|candidate| {
+        candidate.path != file.path
+            && (candidate.kind != PcKind::Plain || rewrites.contains_key(&candidate.path))
+    });
+    let hex_algo = |value: &str| -> Option<PcAlgo> {
+        if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        match algo {
+            Some(algo) if value.len() == algo.digest_len() => Some(algo),
+            Some(_) => None,
+            None => PcAlgo::from_digest_len(value.len()),
+        }
     };
     let pinned = pc_map_lines(text, |line| {
         let trimmed = line.trim();
@@ -7611,17 +8109,23 @@ fn pc_pin_checksum(
             return Ok(line.to_owned());
         }
         // Bare digest beside its file.
-        if is_hex(trimmed) {
+        if let Some(line_algo) = hex_algo(trimmed) {
             return match stem_target {
                 Some(target)
                     if target.kind != PcKind::Plain || rewrites.contains_key(&target.path) =>
                 {
-                    Ok(line.replacen(trimmed, &pc_final_digest(target, algo, rewrites)?, 1))
+                    Ok(line.replacen(trimmed, &pc_final_digest(target, line_algo, rewrites)?, 1))
                 }
                 Some(_) => Ok(line.to_owned()),
-                None if stem.contains('.') => Err(format!(
-                    "{}: checksum for missing modelled file {stem}; refusing",
+                None if stem.is_none() && any_modelled => Err(format!(
+                    "{}: bare digest in a sums record beside a pinned \
+                     file cannot be judged; refusing",
                     file.rel
+                )),
+                None if stem.as_deref().is_some_and(|stem| stem.contains('.')) => Err(format!(
+                    "{}: checksum for missing modelled file {}; refusing",
+                    file.rel,
+                    stem.as_deref().unwrap_or_default()
                 )),
                 None => Ok(line.to_owned()),
             };
@@ -7630,11 +8134,16 @@ fn pc_pin_checksum(
         let bsd = (|| {
             let open = trimmed.find(" (")?;
             let close = trimmed.find(") = ")?;
-            let digest = &trimmed[close + 4..];
-            if PcAlgo::from_name(&trimmed[..open]) == Some(algo) && is_hex(digest.trim()) {
+            let digest = trimmed[close + 4..].trim();
+            let line_algo = PcAlgo::from_name(&trimmed[..open])?;
+            if algo.is_none_or(|want| want == line_algo)
+                && digest.len() == line_algo.digest_len()
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
                 Some((
-                    digest.trim().to_owned(),
+                    digest.to_owned(),
                     trimmed[open + 2..close].to_owned(),
+                    line_algo,
                 ))
             } else {
                 None
@@ -7647,33 +8156,40 @@ fn pc_pin_checksum(
                 .trim_start()
                 .strip_prefix('*')
                 .unwrap_or(rest.trim_start());
-            if is_hex(digest) && !name.is_empty() {
-                Some((digest.to_owned(), name.trim().to_owned()))
-            } else {
-                None
+            let line_algo = hex_algo(digest)?;
+            if name.is_empty() {
+                return None;
             }
+            Some((digest.to_owned(), name.trim().to_owned(), line_algo))
         })();
         // name: digest shape.
         let colon = (|| {
             let (name, digest) = trimmed.rsplit_once(": ")?;
-            if is_hex(digest.trim()) {
-                Some((digest.trim().to_owned(), name.trim().to_owned()))
-            } else {
-                None
-            }
+            let line_algo = hex_algo(digest.trim())?;
+            Some((digest.trim().to_owned(), name.trim().to_owned(), line_algo))
         })();
         match bsd.or(standard).or(colon) {
-            Some((digest, named)) => match pc_resolve_named(file, &named, files) {
+            Some((digest, named, line_algo)) => match pc_resolve_named(file, &named, files) {
                 Some(target)
                     if target.kind != PcKind::Plain || rewrites.contains_key(&target.path) =>
                 {
-                    Ok(line.replacen(&digest, &pc_final_digest(target, algo, rewrites)?, 1))
+                    Ok(line.replacen(&digest, &pc_final_digest(target, line_algo, rewrites)?, 1))
                 }
                 Some(_) => Ok(line.to_owned()),
                 None if stem_modelled
                     || modelled_names
                         .iter()
-                        .any(|modelled| named.rsplit('/').next() == Some(modelled)) =>
+                        .any(|modelled| named.rsplit('/').next() == Some(modelled))
+                    || checksum_record_name(named.rsplit('/').next().unwrap_or(&named))
+                        .is_some_and(|record| match record {
+                            ChecksumRecordName::Modelled { stem, .. }
+                            | ChecksumRecordName::Unmodelled { stem } => {
+                                stem.is_none()
+                                    || stem.as_deref().is_some_and(|stem| {
+                                        modelled_names.iter().any(|modelled| modelled == stem)
+                                    })
+                            }
+                        }) =>
                 {
                     Err(format!(
                         "{}: checksum names missing modelled file {named}; refusing",
@@ -7998,7 +8514,43 @@ fn pc_iso_judge_dates(bytes: &[u8], rel: &str, what: &str) -> Result<(), String>
                     .unwrap_or(99),
             )
     });
-    if compact || pc_contains_timestamp_shape(&text) {
+    // A compact calendar date and a bounded epoch
+    // second, each standing as its own token, are the
+    // same stamp in a shorter spelling.
+    let bytes = text.as_bytes();
+    let token = |start: usize, len: usize| {
+        (start == 0 || !bytes[start - 1].is_ascii_digit())
+            && bytes
+                .get(start + len)
+                .is_none_or(|byte| !byte.is_ascii_digit())
+    };
+    let short_date = bytes.windows(8).enumerate().any(|(start, window)| {
+        window.iter().all(|byte| byte.is_ascii_digit())
+            && (window.starts_with(b"19") || window.starts_with(b"20"))
+            && token(start, 8)
+            && pc_valid_components(
+                std::str::from_utf8(&window[4..6])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                std::str::from_utf8(&window[6..8])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                0,
+                0,
+                0,
+            )
+    });
+    let epoch_text = bytes.windows(10).enumerate().any(|(start, window)| {
+        window.iter().all(|byte| byte.is_ascii_digit())
+            && token(start, 10)
+            && std::str::from_utf8(window)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|value| (1_000_000_000..=4_102_444_800).contains(&value))
+    });
+    if compact || short_date || epoch_text || pc_contains_timestamp_shape(&text) {
         return Err(format!("{rel}: unmodelled iso {what} timestamp; refusing"));
     }
     Ok(())
@@ -8082,8 +8634,35 @@ fn pc_pin_iso(path: &Path, rel: &str, epoch: u64) -> Result<BTreeMap<u64, Vec<u8
                 }
             }
             1 | 2 => {
-                // Application use carries no modelled
-                // stamp; a timestamp shape there refuses.
+                // The identifier fields (system, volume,
+                // volume set, publisher, preparer,
+                // application, and the copyright/abstract/
+                // bibliographic file names) and the
+                // application-use area carry no modelled
+                // stamp; a timestamp shape in any of them
+                // refuses instead of carrying verbatim.
+                // A Joliet descriptor spells its
+                // identifiers UTF-16, judged zero-stripped
+                // beside the raw bytes. A binary epoch in
+                // application data carries no shape the
+                // pin can judge and stands as that bound.
+                for (field_start, field_end) in [
+                    (8usize, 40usize),
+                    (40, 72),
+                    (190, 318),
+                    (318, 446),
+                    (446, 574),
+                    (574, 702),
+                    (702, 739),
+                    (739, 776),
+                    (776, 813),
+                ] {
+                    let field = &descriptor[field_start..field_end];
+                    pc_iso_judge_dates(field, rel, "descriptor identifier")?;
+                    let stripped: Vec<u8> =
+                        field.iter().copied().filter(|byte| *byte != 0).collect();
+                    pc_iso_judge_dates(&stripped, rel, "descriptor identifier")?;
+                }
                 pc_iso_judge_dates(&descriptor[883..1395], rel, "application data")?;
                 if descriptor[0] == 1 {
                     primary = true;
@@ -12026,5 +12605,514 @@ echo ok
             },
             "summary.report",
         );
+    }
+    #[test]
+    fn kiwi_record_naming_regenerated_sidecars_judges_whole() {
+        // A signature over a regenerated sums/sidecar
+        // record refuses; a sums line naming another
+        // sidecar regenerates over its final bytes; the
+        // sums-name spellings regenerate in their
+        // modelled shape or refuse naming the archive.
+        let root_tar = kiwi_layer(1_800_000_000, "alice");
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+        encoder.write_all(&root_tar).unwrap();
+        let fixture = encoder.finish().unwrap();
+        for (shape, extras, needle) in [
+            (
+                "sums-asc",
+                vec![
+                    ("SHA256SUMS", format!("{}  img.tbz\n", "0".repeat(64))),
+                    ("SHA256SUMS.asc", "signature".to_owned()),
+                ],
+                "SHA256SUMS.asc",
+            ),
+            (
+                "sidecar-asc",
+                vec![
+                    ("img.tbz.sha256", format!("{}  img.tbz\n", "0".repeat(64))),
+                    ("img.tbz.sha256.asc", "signature".to_owned()),
+                ],
+                "img.tbz.sha256.asc",
+            ),
+            (
+                "sha512-asc",
+                vec![
+                    ("img.tbz.sha512", format!("{}  img.tbz\n", "0".repeat(128))),
+                    ("img.tbz.sha512.asc", "signature".to_owned()),
+                ],
+                "img.tbz.sha512.asc",
+            ),
+            (
+                "checksums-asc",
+                vec![
+                    ("checksums.txt", format!("{}  img.tbz\n", "0".repeat(64))),
+                    ("checksums.txt.asc", "signature".to_owned()),
+                ],
+                "checksums.txt.asc",
+            ),
+            (
+                "blake2",
+                vec![("img.tbz.blake2", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "img.tbz.blake2",
+            ),
+            (
+                "blake2sums",
+                vec![("blake2sums", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "blake2sums",
+            ),
+        ] {
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-record-{shape}"), "img.tbz", &fixture);
+            for (name, text) in &extras {
+                std::fs::write(root.join("OTHER").join(name), text).unwrap();
+            }
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(needle), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Sums naming the archive and its sidecars, in
+        // every modelled spelling, regenerate over the
+        // final published bytes.
+        let (root, archive) = kiwi_pin_dir("kiwi-record-regen", "img.tbz", &fixture);
+        let other = root.join("OTHER");
+        std::fs::write(
+            other.join("img.tbz.sha256"),
+            format!("{}  img.tbz\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("img.tbz.sha512"),
+            format!("{}  img.tbz\n", "0".repeat(128)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("SHA256SUMS"),
+            format!(
+                "{}  img.tbz\n{}  img.tbz.sha512\n{}  img.tbz.sha256\n",
+                "0".repeat(64),
+                "1".repeat(64),
+                "2".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("SHA256SUMS.txt"),
+            format!("{}  img.tbz\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("checksums.txt"),
+            format!(
+                "{}  img.tbz\n{}  img.tbz.sha512\n",
+                "0".repeat(64),
+                "0".repeat(128)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("img.tbz.sha256.txt"),
+            format!("{}  img.tbz\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("img.tbz.sha384"),
+            format!("{}  img.tbz\n", "0".repeat(96)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("img.tbz.sha224"),
+            format!("{}  img.tbz\n", "0".repeat(56)),
+        )
+        .unwrap();
+        kiwi_run_pin(&root).unwrap();
+        let pinned = std::fs::read(&archive).unwrap();
+        let sums = std::fs::read_to_string(other.join("SHA256SUMS")).unwrap();
+        assert!(
+            sums.contains(&format!("{}  img.tbz\n", kiwi_sha(&pinned))),
+            "{sums}"
+        );
+        assert!(
+            sums.contains(&format!(
+                "{}  img.tbz.sha512",
+                kiwi_sha(&std::fs::read(other.join("img.tbz.sha512")).unwrap())
+            )),
+            "sums line naming a sidecar regenerated: {sums}"
+        );
+        assert!(
+            sums.contains(&format!(
+                "{}  img.tbz.sha256",
+                kiwi_sha(&std::fs::read(other.join("img.tbz.sha256")).unwrap())
+            )),
+            "sums line naming the stock sidecar regenerated: {sums}"
+        );
+        let sums_txt = std::fs::read_to_string(other.join("SHA256SUMS.txt")).unwrap();
+        assert!(sums_txt.starts_with(&kiwi_sha(&pinned)), "{sums_txt}");
+        let checksums = std::fs::read_to_string(other.join("checksums.txt")).unwrap();
+        assert!(
+            checksums.contains(&format!("{}  img.tbz\n", kiwi_sha(&pinned))),
+            "{checksums}"
+        );
+        assert!(
+            checksums.contains(&format!(
+                "{}  img.tbz.sha512",
+                pc_digest_bytes(
+                    PcAlgo::Sha512,
+                    &std::fs::read(other.join("img.tbz.sha512")).unwrap()
+                )
+            )),
+            "inferred-algorithm line naming a sidecar regenerated: {checksums}"
+        );
+        let sha256_txt = std::fs::read_to_string(other.join("img.tbz.sha256.txt")).unwrap();
+        assert!(sha256_txt.starts_with(&kiwi_sha(&pinned)), "{sha256_txt}");
+        let sha384 = std::fs::read_to_string(other.join("img.tbz.sha384")).unwrap();
+        let expected384: String = sha2::Sha384::digest(&pinned)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(sha384.starts_with(&expected384), "{sha384}");
+        let sha224 = std::fs::read_to_string(other.join("img.tbz.sha224")).unwrap();
+        let expected224: String = sha2::Sha224::digest(&pinned)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(sha224.starts_with(&expected224), "{sha224}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_variant_symlink_and_directory_refuse() {
+        let root_tar = kiwi_layer(1_800_000_000, "alice");
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+        encoder.write_all(&root_tar).unwrap();
+        let fixture = encoder.finish().unwrap();
+        for (shape, name, directory) in [
+            ("link-tar-xz", "other.tar.xz", false),
+            ("link-upper", "other.TBZ", false),
+            ("link-sums-txt", "SHA256SUMS.txt", false),
+            ("dir-tar-xz", "other.tar.xz", true),
+            ("dir-sums", "SHA256SUMS", true),
+        ] {
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-variant-{shape}"), "img.tbz", &fixture);
+            let path = root.join("OTHER").join(name);
+            if directory {
+                std::fs::create_dir_all(&path).unwrap();
+            } else {
+                std::os::unix::fs::symlink("img.tbz", &path).unwrap();
+            }
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(name), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_pin_variant_and_directory_only_shapes_refuse() {
+        // The final top-level pin judges variant and
+        // record shapes the same as regular files: a
+        // variant/record symlink or directory refuses,
+        // and a beside directory carrying only a
+        // subdirectory carries no artifact.
+        let epoch = 1_767_225_600u64;
+        let run = |root: &Path, dirs: &[&str]| {
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: dirs.iter().map(|dir| posix(dir)).collect(),
+                    epoch,
+                    tree: false,
+                },
+                root,
+                &BTreeMap::new(),
+            )
+        };
+        for (shape, name, directory) in [
+            ("link-tar-xz", "other.tar.xz", false),
+            ("link-upper", "other.TBZ", false),
+            ("link-sums-txt", "SHA256SUMS.txt", false),
+            ("dir-tar-xz", "other.tar.xz", true),
+            ("dir-sums-txt", "SHA256SUMS.txt", true),
+        ] {
+            let root = temp_root(&format!("pin-variant-{shape}"));
+            let dir = root.join("OTHER");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plain"), b"x").unwrap();
+            let path = dir.join(name);
+            if directory {
+                std::fs::create_dir_all(&path).unwrap();
+            } else {
+                std::os::unix::fs::symlink("plain", &path).unwrap();
+            }
+            let error = run(&root, &["/OTHER"]).unwrap_err();
+            assert!(error.contains(name), "{shape}: {error}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let root = temp_root("pin-beside-directory-only");
+        std::fs::create_dir_all(root.join("OTHER")).unwrap();
+        std::fs::write(root.join("OTHER/plain"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("beside/sub")).unwrap();
+        let error = run(&root, &["/OTHER", "/beside"]).unwrap_err();
+        assert!(error.contains("beside"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_nested_cab_lz4_and_wrapped_inner_judge() {
+        // Cab/lz4 magic under a plain member name, and
+        // an unmodelled payload inside a plain gzip,
+        // refuse; a plain gzip of a root tar pins the
+        // tar inside instead of carrying its stamps.
+        for (shape, member, payload) in [
+            (
+                "cab-magic",
+                "payload.bin",
+                b"MSCF\x00\x00\x00\x00".as_slice(),
+            ),
+            (
+                "lz4-magic",
+                "payload.bin",
+                b"\x04\x22\x4d\x18\x64\x40\xa7".as_slice(),
+            ),
+        ] {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer
+                .start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(payload).unwrap();
+            let fixture = writer.finish().unwrap().into_inner();
+            let (root, archive) = kiwi_pin_dir(&format!("kiwi-zip-{shape}"), "img.appx", &fixture);
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(member), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let wrapped_xz = kiwi_gzip(b"\xfd7zXZ\x00\x00\x01payload", 1_800_000_000);
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("data.gz", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&wrapped_xz).unwrap();
+        let fixture = writer.finish().unwrap().into_inner();
+        let (root, archive) = kiwi_pin_dir("kiwi-zip-gzip-of-xz", "img.appx", &fixture);
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("data.gz"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), fixture);
+        let _ = std::fs::remove_dir_all(&root);
+        let wrapped_tar = kiwi_gzip(&kiwi_layer(1_800_000_000, "alice"), 1_800_000_000);
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("install.gz", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&wrapped_tar).unwrap();
+        let fixture = writer.finish().unwrap().into_inner();
+        let (root, archive) = kiwi_pin_dir("kiwi-zip-gzip-of-tar", "img.appx", &fixture);
+        kiwi_run_pin(&root).unwrap();
+        let mut reader =
+            zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&archive).unwrap())).unwrap();
+        let mut member = Vec::new();
+        reader
+            .by_name("install.gz")
+            .unwrap()
+            .read_to_end(&mut member)
+            .unwrap();
+        let mut tar_bytes = Vec::new();
+        flate2::read::GzDecoder::new(member.as_slice())
+            .read_to_end(&mut tar_bytes)
+            .unwrap();
+        let mut tar = tar::Archive::new(tar_bytes.as_slice());
+        let first = tar.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(first.header().mtime().unwrap(), KIWI_EPOCH);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn productcompose_sums_spellings_and_signature_over_sums_judge() {
+        let epoch = 1_767_225_600u64;
+        let run = |root: &Path| {
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                root,
+                &BTreeMap::new(),
+            )
+        };
+        let root = temp_root("pin-sums-spellings");
+        let other = root.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("disc.iso"), minimal_iso(124, "2024010203040500")).unwrap();
+        std::fs::write(
+            other.join("disc.iso.sha512"),
+            format!("{}  disc.iso\n", "0".repeat(128)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("SHA256SUMS.txt"),
+            format!(
+                "{}  disc.iso\n{}  disc.iso.sha512\n",
+                "0".repeat(64),
+                "1".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("checksums.txt"),
+            format!("{}  disc.iso\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("disc.iso.sha256.txt"),
+            format!("{}  disc.iso\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("disc.iso.sha384"),
+            format!("{}  disc.iso\n", "0".repeat(96)),
+        )
+        .unwrap();
+        run(&root).unwrap();
+        let iso_sha = sha256_hex(&other.join("disc.iso")).unwrap();
+        let sums = std::fs::read_to_string(other.join("SHA256SUMS.txt")).unwrap();
+        assert!(sums.contains(&format!("{iso_sha}  disc.iso\n")), "{sums}");
+        assert!(
+            sums.contains(&format!(
+                "{}  disc.iso.sha512",
+                sha256_hex(&other.join("disc.iso.sha512")).unwrap()
+            )),
+            "sums line naming a sidecar regenerated: {sums}"
+        );
+        let checksums = std::fs::read_to_string(other.join("checksums.txt")).unwrap();
+        assert!(checksums.starts_with(&iso_sha), "{checksums}");
+        let sha256_txt = std::fs::read_to_string(other.join("disc.iso.sha256.txt")).unwrap();
+        assert!(sha256_txt.starts_with(&iso_sha), "{sha256_txt}");
+        let sha384 = std::fs::read_to_string(other.join("disc.iso.sha384")).unwrap();
+        let expected384: String =
+            sha2::Sha384::digest(std::fs::read(other.join("disc.iso")).unwrap())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+        assert!(sha384.starts_with(&expected384), "{sha384}");
+        let _ = std::fs::remove_dir_all(&root);
+        for (shape, extras, needle) in [
+            (
+                "sums-txt-asc",
+                vec![
+                    ("SHA256SUMS.txt", format!("{}  disc.iso\n", "0".repeat(64))),
+                    ("SHA256SUMS.txt.asc", "signature".to_owned()),
+                ],
+                "SHA256SUMS.txt.asc",
+            ),
+            (
+                "checksums-asc",
+                vec![
+                    ("checksums.txt", format!("{}  disc.iso\n", "0".repeat(64))),
+                    ("checksums.txt.asc", "signature".to_owned()),
+                ],
+                "checksums.txt.asc",
+            ),
+            (
+                "blake2",
+                vec![("disc.iso.blake2", format!("{}  disc.iso\n", "0".repeat(64)))],
+                "disc.iso.blake2",
+            ),
+        ] {
+            let root = temp_root(&format!("pin-sums-{shape}"));
+            let other = root.join("OTHER");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("disc.iso"), minimal_iso(124, "2024010203040500")).unwrap();
+            for (name, text) in &extras {
+                std::fs::write(other.join(name), text).unwrap();
+            }
+            let error = run(&root).unwrap_err();
+            assert!(error.contains(needle), "{shape}: {error}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn productcompose_iso_identifier_and_repomd_href_spellings_judge() {
+        let epoch = 1_767_225_600u64;
+        // A timestamp shape in a descriptor identifier
+        // field refuses instead of carrying verbatim.
+        for (shape, offset, text) in [
+            ("publisher", 318usize, "built 2024-01-02"),
+            ("volume", 40usize, "disc20240102030405"),
+            ("preparer", 446usize, "epoch 1700000000"),
+        ] {
+            let root = temp_root(&format!("pin-iso-identifier-{shape}"));
+            let other = root.join("OTHER");
+            std::fs::create_dir_all(&other).unwrap();
+            let mut iso = minimal_iso(124, "2024010203040500");
+            let at = 16 * 2048 + offset;
+            iso[at..at + text.len()].copy_from_slice(text.as_bytes());
+            std::fs::write(other.join("disc.iso"), iso).unwrap();
+            let error = run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+            assert!(error.contains("disc.iso"), "{shape}: {error}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Whitespace around the repomd href `=` (tab,
+        // newline) and an uppercase HREF spelling
+        // resolve and regenerate like the plain shape.
+        for (shape, href_attr) in [
+            ("tab", "href\t=\t\"repodata/abc-primary.xml.gz\""),
+            ("newline", "href\n=\n\"repodata/abc-primary.xml.gz\""),
+            ("upper", "HREF=\"repodata/abc-primary.xml.gz\""),
+        ] {
+            let root = temp_root(&format!("pin-repomd-href-{shape}"));
+            let repodata = root.join("OTHER/product/repodata");
+            std::fs::create_dir_all(&repodata).unwrap();
+            let primary = "<metadata><package><time file=\"1700000000\" \
+                           build=\"1700000000\"/></package></metadata>";
+            let mut encoder = flate2::GzBuilder::new()
+                .mtime(1_700_000_000)
+                .write(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(primary.as_bytes()).unwrap();
+            std::fs::write(
+                repodata.join("abc-primary.xml.gz"),
+                encoder.finish().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                repodata.join("repomd.xml"),
+                format!(
+                    "<repomd><data type=\"primary\">\
+                     <checksum type=\"sha256\">{}</checksum>\
+                     <location {href_attr}/>\
+                     <timestamp>1700000000</timestamp><size>1</size></data></repomd>",
+                    "0".repeat(64)
+                ),
+            )
+            .unwrap();
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let repomd = std::fs::read_to_string(repodata.join("repomd.xml")).unwrap();
+            assert!(
+                repomd.contains(&sha256_hex(&repodata.join("abc-primary.xml.gz")).unwrap()),
+                "{shape}: checksum regenerated: {repomd}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

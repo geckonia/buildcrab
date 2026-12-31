@@ -2425,10 +2425,11 @@ fn staged_manifest_rewrite(
     // The effective manifest: every source naming a staged
     // URL localises, active or not, so the delegated argv
     // judgement and the rewritten text agree, and the
-    // canonical profile merges into the typed top-level
-    // build-options env the same way the generic text
-    // rewrite merges it, consistent entries staying as
-    // written in both.
+    // canonical profile merges into every active scope
+    // (the typed top-level build-options env, each
+    // active module, and their arch scopes) the same
+    // way the generic text rewrite merges it,
+    // consistent entries staying as written in both.
     let mut effective = manifest.clone();
     let mut typed_rewritten = 0;
     for module in &mut effective.modules {

@@ -1302,17 +1302,15 @@ fn gnupg_candidates(name: &str) -> Vec<PathBuf> {
 
 fn system_gnupg_program(name: &str) -> Option<PathBuf> {
     gnupg_candidates(name).into_iter().find(|candidate| {
-        if !candidate.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
-            std::fs::metadata(candidate)
-                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            candidate.is_file()
+                && std::fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
         }
         #[cfg(not(unix))]
         {
-            true
+            candidate.is_file()
         }
     })
 }

@@ -491,6 +491,7 @@ dependencies = [
  "getrandom",
  "libc",
  "opensuse-spec-model",
+ "pkcs8",
  "quick-xml",
  "roxmltree",
  "serde",

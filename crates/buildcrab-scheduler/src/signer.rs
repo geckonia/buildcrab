@@ -1,6 +1,6 @@
 //! Publisher signing over the canonical publish index.
 //!
-//! Concrete custody is the keyring module: an Ed25519 seed file
+//! Concrete custody is the keyring module: an algorithm-agile key file
 //! judged by permission before it is read, plus a public keyring
 //! with rotation and revocation. The [`Signer`]/[`Verifier`] traits
 //! remain the seam for external custody services; either way only
@@ -79,6 +79,15 @@ pub trait Signer {
     fn algorithm(&self) -> &str;
     /// Validity window judged against the signing time.
     fn validity(&self) -> KeyValidity;
+    /// Public key material as lowercase hex, in the encoding the
+    /// signer's algorithm defines, when the signer exposes it.
+    /// The keyring's current-key signing binds the offered signer
+    /// against its entry by this material and refuses a signer
+    /// that exposes none; plain [`sign_publish_set`] does not
+    /// consult it.
+    fn public_key_hex(&self) -> Option<String> {
+        None
+    }
     /// Sign the payload bytes. The error string is the signer's own
     /// failure report (custody service down, key locked, …).
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String>;

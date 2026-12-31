@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use buildcrab_scheduler::{
-    Artifact, ED25519_ALGORITHM, Ed25519FileSigner, KeyValidity, KeyringError, PublicKeyEntry,
-    PublicKeyring, PublishSet, SigningError, generate_ed25519_key_file, sign_publish_set,
-    verify_publish_set,
+    Artifact, ED25519_ALGORITHM, Ed25519FileSigner, KeyFileSigner, KeyValidity, KeyringError,
+    PublicKeyEntry, PublicKeyring, PublishSet, SUPPORTED_KEY_ALGORITHMS, Signer, SigningError,
+    Verifier, generate_ed25519_key_file, generate_key_file, sign_publish_set, verify_publish_set,
 };
 
 #[cfg(unix)]
@@ -965,4 +965,218 @@ fn entropy_and_encoding_failures_report_distinct_causes() {
     .to_string();
     assert!(encoding.contains("encoding"), "{encoding}");
     assert!(!encoding.contains("randomness"), "{encoding}");
+}
+
+#[test]
+fn unknown_algorithms_fail_closed_everywhere() {
+    // The allowlist is code-side and currently Ed25519 only: a
+    // plausible future name is unsupported until its dispatch
+    // arms land, never negotiated down to Ed25519.
+    assert_eq!(SUPPORTED_KEY_ALGORITHMS, [ED25519_ALGORITHM]);
+
+    let dir = TempDir::new();
+    let signer = dir.signer("key.seed", 7, "key-1", OLD_WINDOW);
+    let entry = signer.public_key_entry();
+    assert_eq!(
+        PublicKeyEntry::with_algorithm("key-1", ED25519_ALGORITHM, &entry.public_key, OLD_WINDOW)
+            .unwrap(),
+        entry
+    );
+
+    for algorithm in ["ml-dsa-65+ed25519", "rsa-4096", "ed448", "ED25519", ""] {
+        assert_eq!(
+            PublicKeyEntry::with_algorithm("key-x", algorithm, &entry.public_key, OLD_WINDOW),
+            Err(KeyringError::UnsupportedAlgorithm {
+                algorithm: algorithm.to_owned()
+            }),
+            "algorithm {algorithm:?} was accepted"
+        );
+        // An entry mutated to the unknown algorithm neither
+        // validates nor verifies, and canonical text naming it
+        // keeps the typed refusal.
+        let mut mutated = entry.clone();
+        mutated.algorithm = algorithm.to_owned();
+        assert!(matches!(
+            mutated.validate(),
+            Err(KeyringError::UnsupportedAlgorithm { .. })
+        ));
+        // Even a signature that verifies under Ed25519 does not
+        // verify under an unknown algorithm name.
+        let signature = signer.sign(b"payload").unwrap();
+        assert!(entry.verify(b"payload", &signature));
+        assert!(!mutated.verify(b"payload", &signature));
+        let text = format!(
+            "buildcrab-keyring-v1\ncurrent=\nkey_id=key-1\nalgorithm={algorithm}\npublic_key={}\nnot_before=1000\nnot_after=2000\nrevoked_at=\n",
+            entry.public_key
+        );
+        assert!(matches!(
+            PublicKeyring::from_canonical_text(&text),
+            Err(KeyringError::UnsupportedAlgorithm { .. })
+        ));
+        // Generation refuses before writing anything.
+        let path = dir.join("never-written.seed");
+        assert!(matches!(
+            generate_key_file(algorithm, &path, "key-x", OLD_WINDOW),
+            Err(KeyringError::UnsupportedAlgorithm { .. })
+        ));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn key_file_signer_dispatches_on_pkcs8_oid() {
+    let dir = TempDir::new();
+    let path = dir.join("key.seed");
+    let generated = generate_key_file(ED25519_ALGORITHM, &path, "key-1", OLD_WINDOW).unwrap();
+    assert_eq!(generated.signer.algorithm(), ED25519_ALGORITHM);
+    assert_eq!(generated.entry.algorithm, ED25519_ALGORITHM);
+
+    let loaded = KeyFileSigner::load(&path, "key-1", OLD_WINDOW).unwrap();
+    assert_eq!(loaded.public_key_entry(), generated.entry);
+    assert_eq!(loaded.public_key_hex(), generated.entry.public_key);
+    // Debug stays redacted through the generalised signer.
+    assert!(format!("{loaded:?}").contains("<redacted>"));
+
+    // The generalised signer signs through the current-key path,
+    // which now takes any Signer.
+    let keyring =
+        PublicKeyring::new(vec![generated.entry.clone()], Some("key-1".to_owned())).unwrap();
+    let set = publish_set();
+    let record = keyring
+        .sign_publish_set_with_current(&loaded, &set, 1_500)
+        .unwrap();
+    keyring.verify_publish_set(&set, &record).unwrap();
+
+    // The same file with its OID mutated to id-Ed448
+    // (1.3.101.113, same DER length) is a well-formed PKCS#8 key
+    // file of an algorithm the allowlist does not hold: refused
+    // by OID from both loaders, never parsed as Ed25519.
+    let mut der = std::fs::read(&path).unwrap();
+    let oid_at = der
+        .windows(5)
+        .position(|window| window == [0x06, 0x03, 0x2b, 0x65, 0x70])
+        .unwrap();
+    der[oid_at + 4] = 0x71;
+    let ed448_path = dir.join("ed448.seed");
+    write_seed_file(&ed448_path, &der, 0o600);
+    for error in [
+        KeyFileSigner::load(&ed448_path, "key-1", OLD_WINDOW).unwrap_err(),
+        Ed25519FileSigner::load(&ed448_path, "key-1", OLD_WINDOW).unwrap_err(),
+    ] {
+        assert_eq!(
+            error,
+            KeyringError::UnsupportedKeyFileAlgorithm {
+                path: ed448_path.clone(),
+                oid: "1.3.101.113".to_owned(),
+            }
+        );
+    }
+
+    // A file past the Ed25519 size bound refuses on length even
+    // though the generalised read ceiling is higher, and a file
+    // past that ceiling refuses capped at one byte past it.
+    let oversize = dir.join("oversize.seed");
+    write_seed_file(&oversize, &[7u8; 2048], 0o600);
+    assert_eq!(
+        KeyFileSigner::load(&oversize, "key-1", OLD_WINDOW).unwrap_err(),
+        KeyringError::InvalidKeyFile {
+            path: oversize.clone(),
+            length: 2048,
+        }
+    );
+    let huge = dir.join("huge.seed");
+    write_seed_file(&huge, &[7u8; 20_000], 0o600);
+    assert_eq!(
+        KeyFileSigner::load(&huge, "key-1", OLD_WINDOW).unwrap_err(),
+        KeyringError::InvalidKeyFile {
+            path: huge.clone(),
+            length: 16 * 1024 + 1,
+        }
+    );
+}
+
+/// A signer that reports whatever identity it is told to, for
+/// the current-key binding checks.
+struct ReportedSigner {
+    key_id: String,
+    algorithm: String,
+    validity: KeyValidity,
+    public_key: Option<String>,
+}
+
+impl Signer for ReportedSigner {
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    fn algorithm(&self) -> &str {
+        &self.algorithm
+    }
+
+    fn validity(&self) -> KeyValidity {
+        self.validity
+    }
+
+    fn public_key_hex(&self) -> Option<String> {
+        self.public_key.clone()
+    }
+
+    fn sign(&self, _payload: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(vec![9u8; 64])
+    }
+}
+
+#[test]
+fn current_key_signing_binds_algorithm_and_material() {
+    let dir = TempDir::new();
+    let signer = dir.signer("key.seed", 7, "key-1", OLD_WINDOW);
+    let entry = signer.public_key_entry();
+    let keyring = PublicKeyring::new(vec![entry.clone()], Some("key-1".to_owned())).unwrap();
+    let set = publish_set();
+    let reported = |algorithm: &str, public_key: Option<String>| ReportedSigner {
+        key_id: "key-1".to_owned(),
+        algorithm: algorithm.to_owned(),
+        validity: OLD_WINDOW,
+        public_key,
+    };
+
+    // A different algorithm wearing the current id refuses, even
+    // carrying the entry's material hex.
+    assert_eq!(
+        keyring
+            .sign_publish_set_with_current(
+                &reported("ml-dsa-65+ed25519", Some(entry.public_key.clone())),
+                &set,
+                1_500,
+            )
+            .unwrap_err(),
+        KeyringError::CurrentKeyAlgorithmMismatch {
+            key_id: "key-1".to_owned(),
+            entry_algorithm: ED25519_ALGORITHM.to_owned(),
+            signer_algorithm: "ml-dsa-65+ed25519".to_owned(),
+        }
+    );
+    // A signer exposing no material cannot be bound to the entry
+    // and refuses, as does one exposing different material.
+    for public_key in [None, Some("ab".repeat(32))] {
+        assert_eq!(
+            keyring
+                .sign_publish_set_with_current(
+                    &reported(ED25519_ALGORITHM, public_key),
+                    &set,
+                    1_500,
+                )
+                .unwrap_err(),
+            KeyringError::CurrentKeyMaterialMismatch {
+                key_id: "key-1".to_owned()
+            }
+        );
+    }
+    // The real signer, offered as a trait object, signs and the
+    // record verifies.
+    let dyn_signer: &dyn Signer = &signer;
+    let record = keyring
+        .sign_publish_set_with_current(dyn_signer, &set, 1_500)
+        .unwrap();
+    keyring.verify_publish_set(&set, &record).unwrap();
 }

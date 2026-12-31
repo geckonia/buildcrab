@@ -340,11 +340,12 @@ stay executor-owned.
   sequence, so an assignment there never wins over the
   stamped identity. A record step between keygen and
   abuild statically scans the configuration files for
-  assignments naming profile keys and records each
-  value beside the stamped one, plus `pigz` presence
-  and the `gzip` symlink target, as a machine JSON
-  record; abuild then runs as found, on whatever epoch
-  and compressor the root carries. The scan does not
+  assignments naming profile keys and refuses a
+  value disagreeing with the stamped one, an unjudged
+  (skipped) configuration, or `pigz` presence in the
+  root, naming the shape; agreeing assignments record
+  as a machine JSON record and abuild runs on the
+  stamped epoch and compressor. The scan does not
   evaluate conditional or indirect shell assignments,
   `PATH`/function compressor shapes, or aports
   derivation.

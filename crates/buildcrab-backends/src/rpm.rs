@@ -917,14 +917,17 @@ impl RpmBackend {
         // packages too, stock creates them after the lint),
         // machine records in OTHER/rpmcrab.json and the
         // human report rendered from them in
-        // OTHER/rpmlint.log. rpmcrab is the only linter: no
-        // rpmlint binary is ever invoked, and a root without
-        // rpmcrab never falls back to one. Absence is
-        // enforced where the distro provisions rpmcrab and
-        // a noted skip on old distros that carry no such
-        // package (see `rpmcrab_missing_program`); a
-        // present-but-broken rpmcrab fails explicitly in
-        // every executor. The log keeps the stock
+        // OTHER/rpmlint.log. rpmcrab is the preferred
+        // validator. Absence is enforced where the distro
+        // provisions rpmcrab; on old distros carrying no
+        // rpmcrab package (SLE 12-era, where nobody
+        // backports it) a fallback step runs the root's
+        // rpmlint instead, so the build is validated by
+        // default rather than not at all (see
+        // `rpmcrab_missing_program`). The fallback runs
+        // only where rpmcrab is absent, never beside or
+        // instead of a present-but-broken rpmcrab, which
+        // fails explicitly in every executor. The log keeps the stock
         // `rpmlint.log` name, artifact kind, and step id:
         // OBS collection, `_statistics` TIME_rpmlint, and
         // build summaries key on them.
@@ -1093,7 +1096,9 @@ impl RpmBackend {
             PosixPath::new(lint_json.clone())
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
         );
-        let capture = match rpmcrab_missing_program(&config, request) {
+        let missing = rpmcrab_missing_program(&config, request);
+        let fallback = matches!(missing, MissingProgram::Skip(_));
+        let capture = match missing {
             MissingProgram::Skip(note) => capture.with_missing_program_note(note),
             MissingProgram::Fail(note) => capture.with_missing_program_failure(note),
         };
@@ -1110,6 +1115,57 @@ impl RpmBackend {
         if let Some(env) = &epoch_env {
             lint_step = lint_step.with_env(env.clone());
         }
+        // Old-distro fallback: the root's rpmlint over
+        // the same packages, publishing the same two
+        // artifacts with `validator: rpmlint` in the
+        // machine record. It runs only where rpmcrab is
+        // absent (the executors skip it whole otherwise,
+        // capture files untouched), findings are
+        // recorded and the build proceeds
+        // (`allow_failure`: rpmlint's exit is evidence,
+        // not a gate), and both tools absent publishes
+        // the explicit no-validator note. New distros
+        // provision rpmcrab and get no fallback step:
+        // absence there stays the enforced failure.
+        let fallback_step = if fallback && !lint_files.is_empty() {
+            let mut rpmlint_args = Vec::new();
+            for (file, absolute) in &lint_files {
+                if file.contains('*') {
+                    rpmlint_args.push(
+                        PosixPath::new(file.clone())
+                            .and_then(StepText::root_glob)
+                            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                    );
+                } else {
+                    rpmlint_args.push(step_path(file, *absolute)?);
+                }
+            }
+            let capture = OutputCapture::new(
+                PosixPath::new(lint_log.clone())
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            )
+            .with_frame("\nRPMLINT report:\n===============\n", "\n")
+            .with_rpmlint_text(
+                PosixPath::new(lint_json.clone())
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            )
+            .with_missing_program_note(
+                "rpmcrab and rpmlint both absent from build root; no validator ran\n",
+            );
+            let mut step = Step::build(
+                "rpmlint-fallback",
+                BuildCommand::new_typed("/usr/bin/rpmlint", rpmlint_args)?,
+            )
+            .with_output_capture(capture)
+            .with_allow_failure(true)
+            .with_run_if_program_absent("/usr/bin/rpmcrab");
+            if let Some(env) = &epoch_env {
+                step = step.with_env(env.clone());
+            }
+            Some(step)
+        } else {
+            None
+        };
 
         // Dynamic build-requires: probe with `rpmbuild -br`
         // before the build, as stock obs-build does, and write
@@ -1233,6 +1289,9 @@ impl RpmBackend {
             true,
         )?);
         build_steps.push(lint_step);
+        if let Some(fallback_step) = fallback_step {
+            build_steps.push(fallback_step);
+        }
         // Baselibs generation runs in the root after the
         // post-build checks and rpmcrab, as stock
         // obs-build creates baselibs last, deriving each
@@ -3100,6 +3159,9 @@ stray prose
                 "rpmbuild",
                 "post-build-checks",
                 "rpmlint",
+                // Unknown-identity distro: the rpmlint
+                // fallback validator follows rpmcrab.
+                "rpmlint-fallback",
                 "baselibs",
                 "post-mkbaselibs-checks",
                 "modulemd"
@@ -6320,8 +6382,8 @@ data:
             .find(|step| step.id == "rpmlint")
             .unwrap();
         // The lint step is typed rpmcrab argv, never a shell
-        // script and never an rpmlint binary path: rpmcrab is
-        // the only linter, and the executor capture writes
+        // script and never an rpmlint binary path: rpmcrab
+        // is the preferred validator, and the capture writes
         // the declared rpmlint.log artifact.
         assert_eq!(rpmlint.command.program(), "/usr/bin/rpmcrab");
         let args: Vec<String> = rpmlint
@@ -6342,7 +6404,7 @@ data:
         // The declared log publishes through the executor
         // capture at the artifact path, framed for the build
         // log, with the absent-rpmcrab note as the only
-        // fallback -- never an rpmlint invocation.
+        // fallback step, never this step invoking rpmlint.
         let capture = rpmlint.output_capture.as_ref().expect("log capture");
         assert_eq!(capture.path().as_str(), "/OTHER/rpmlint.log");
         assert_eq!(

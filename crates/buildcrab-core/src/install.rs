@@ -130,6 +130,13 @@ pub enum CaptureRender {
     /// its records and typed verdict summary (see
     /// [`render_rpmcrab_report`]).
     RpmcrabJson,
+    /// Stdout is an rpmlint text report: the primary
+    /// file carries it verbatim and the machine artifact
+    /// records the parsed findings in the same verdict
+    /// shape as the rpmcrab document, naming
+    /// `validator: rpmlint` (see
+    /// [`rpmlint_machine_record`]).
+    RpmlintText,
 }
 
 /// The judged state of a step program where the step
@@ -367,6 +374,16 @@ impl OutputCapture {
     pub fn with_rpmcrab_json(mut self, machine_path: PosixPath) -> Self {
         self.machine_path = Some(machine_path);
         self.render = CaptureRender::RpmcrabJson;
+        self
+    }
+
+    /// The step's stdout is an rpmlint text report
+    /// published verbatim as the primary report; the
+    /// machine artifact at `machine_path` records its
+    /// parsed findings with `validator: rpmlint`.
+    pub fn with_rpmlint_text(mut self, machine_path: PosixPath) -> Self {
+        self.machine_path = Some(machine_path);
+        self.render = CaptureRender::RpmlintText;
         self
     }
 
@@ -722,6 +739,15 @@ pub struct Step {
     /// never mutated for one step. Undeclared steps
     /// inherit the executor's ambient mask.
     pub umask: Option<u32>,
+    /// Run only when this absolute program path is
+    /// absent from the root; present or present-but-
+    /// broken skips the step without touching its
+    /// declared capture files. The fallback-validator
+    /// shape: a secondary tool runs only where the
+    /// primary is not provisioned, and never masks a
+    /// broken primary. Root-bound: a host or typed-op
+    /// step carrying it refuses.
+    pub run_if_program_absent: Option<String>,
 }
 
 impl Step {
@@ -749,6 +775,7 @@ impl Step {
             output_record: None,
             expand_argv_globs: false,
             umask: None,
+            run_if_program_absent: None,
         }
     }
 
@@ -877,6 +904,11 @@ impl Step {
 
     pub fn with_umask(mut self, umask: u32) -> Self {
         self.umask = Some(umask);
+        self
+    }
+
+    pub fn with_run_if_program_absent(mut self, program: impl Into<String>) -> Self {
+        self.run_if_program_absent = Some(program.into());
         self
     }
 
@@ -1028,6 +1060,13 @@ pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
     {
         return Some("an empty or control-carrying output record kind");
     }
+    if step
+        .run_if_program_absent
+        .as_deref()
+        .is_some_and(|program| !program.starts_with('/') || program.chars().any(char::is_control))
+    {
+        return Some("a run-if-absent program that is not an absolute path");
+    }
     if step.op.is_none() && step.image_operation.is_none() {
         return None;
     }
@@ -1051,6 +1090,8 @@ pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
         "sys-chroot beside a typed operation"
     } else if step.devtmpfs {
         "devtmpfs beside a typed operation"
+    } else if step.run_if_program_absent.is_some() {
+        "run-if-program-absent beside a typed operation"
     } else if step.normalize_tar_xattrs.is_some() {
         "tar xattr ordering beside a typed operation"
     } else if step.op.is_some() && step.host {
@@ -1105,6 +1146,8 @@ fn validate_host_step(step: &Step) -> Result<(), PlanError> {
         "sys-chroot"
     } else if step.normalize_tar_xattrs.is_some() {
         "tar xattr ordering"
+    } else if step.run_if_program_absent.is_some() {
+        "run-if-program-absent"
     } else if step.output_capture.is_some() {
         "output capture"
     } else if step.devtmpfs {
@@ -1169,6 +1212,8 @@ fn validate_output_capture_step(step: &Step) -> Result<(), PlanError> {
         "the machine artifact naming the capture file itself"
     } else if capture.render == CaptureRender::RpmcrabJson && capture.machine_path.is_none() {
         "an rpmcrab JSON render with no machine artifact to publish it at"
+    } else if capture.render == CaptureRender::RpmlintText && capture.machine_path.is_none() {
+        "an rpmlint text render with no machine artifact to publish it at"
     } else if [
         capture.header.as_deref(),
         capture.footer.as_deref(),
@@ -2344,6 +2389,59 @@ impl PreparedOutputCapture {
                     replay,
                 )
             }
+            CaptureRender::RpmlintText => {
+                const RENDER_BOUND: u64 = 64 * 1024 * 1024;
+                let raw = if spool {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    match self.reopen_spool().and_then(|file| {
+                        file.take(RENDER_BOUND + 1)
+                            .read_to_end(&mut bytes)
+                            .map_err(|error| format!("cannot read capture spool: {error}"))
+                    }) {
+                        Ok(_) => bytes,
+                        Err(reason) => {
+                            spool_incomplete = true;
+                            problems.push(format!("{}: {reason}", self.step_id));
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    outcome.output.clone().into_bytes()
+                };
+                if raw.len() as u64 > RENDER_BOUND {
+                    notes.push(format!(
+                        "{}: rpmlint report past the {RENDER_BOUND} byte render \
+                         bound; the published report and machine record carry \
+                         the bounded prefix, named here instead of truncating \
+                         silently",
+                        self.step_id
+                    ));
+                }
+                if std::str::from_utf8(&raw).is_err() {
+                    notes.push(format!(
+                        "{}: rpmlint report is not UTF-8; the published report \
+                         carries replacement characters where bytes did not decode",
+                        self.step_id
+                    ));
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let mut primary_text = text.clone();
+                if !primary_text.is_empty() && !primary_text.ends_with('\n') {
+                    primary_text.push('\n');
+                }
+                primary_text.push_str(&outcome.stderr);
+                let record = rpmlint_machine_record(&text, outcome.exit_code);
+                let mut bounded = BoundedStepOutput::new();
+                bounded.push(primary_text.as_bytes());
+                let replay = String::from_utf8_lossy(&bounded.finish()).into_owned();
+                (
+                    Box::new(std::io::Cursor::new(primary_text.into_bytes())),
+                    Some(Box::new(std::io::Cursor::new(record.into_bytes()))
+                        as Box<dyn std::io::Read>),
+                    replay,
+                )
+            }
         };
         let mut machine = machine;
         if spool_incomplete {
@@ -2410,9 +2508,23 @@ impl PreparedOutputCapture {
         let mut machine_content: Option<std::io::Cursor<Vec<u8>>> = None;
         if let Some(_file) = &self.machine {
             let document = match self.capture.render {
+                CaptureRender::RpmlintText => {
+                    serde_json::json!({
+                        "program": "rpmlint",
+                        "validator": "rpmlint",
+                        "status": status,
+                        "exit_code": exit_code,
+                        "findings": [],
+                        "summary": null,
+                        "note": note.trim_end(),
+                    })
+                    .to_string()
+                        + "\n"
+                }
                 CaptureRender::RpmcrabJson => {
                     serde_json::json!({
                         "program": "rpmcrab",
+                        "validator": "rpmcrab",
                         "status": status,
                         "exit_code": exit_code,
                         "findings": [],
@@ -2811,6 +2923,86 @@ struct StagedCapture {
     temp_name: String,
     #[cfg(not(unix))]
     temp_path: std::path::PathBuf,
+}
+
+/// The machine verdict record for an rpmlint text
+/// report, in the rpmcrab document's shape: findings
+/// parsed from `package: E: check detail` /
+/// `package: W: check detail` lines, summary counts
+/// derived from them, `validator: rpmlint` naming the
+/// tool that actually ran. Lines in no finding shape
+/// stay in the primary report only; the record never
+/// invents a finding from them.
+pub fn rpmlint_machine_record(text: &str, exit_code: Option<i32>) -> String {
+    let mut findings = Vec::new();
+    let mut finding_packages = std::collections::BTreeSet::new();
+    let (mut errors, mut warnings) = (0u64, 0u64);
+    // rpmlint's own session summary, when present:
+    // `N packages and M specfiles checked; X errors, Y
+    // warnings.` Checked counts come from there, never
+    // from the finding packages alone.
+    let (mut checked_packages, mut checked_specfiles) = (None, None);
+    for line in text.lines() {
+        if let Some((packages, rest)) = line.split_once(" packages and ")
+            && let Some((specfiles, _)) = rest.split_once(" specfiles checked")
+            && let (Ok(packages), Ok(specfiles)) = (
+                packages.trim().parse::<u64>(),
+                specfiles.trim().parse::<u64>(),
+            )
+        {
+            checked_packages = Some(packages);
+            checked_specfiles = Some(specfiles);
+            continue;
+        }
+        let Some((package, rest)) = line.split_once(": ") else {
+            continue;
+        };
+        let Some((level, rest)) = rest.split_once(": ") else {
+            continue;
+        };
+        if package.is_empty()
+            || package.chars().any(char::is_whitespace)
+            || !matches!(level, "E" | "W" | "I")
+        {
+            continue;
+        }
+        let (check, detail) = match rest.split_once(char::is_whitespace) {
+            Some((check, detail)) => (check, detail.trim()),
+            None => (rest, ""),
+        };
+        if check.is_empty() {
+            continue;
+        }
+        if level == "E" {
+            errors += 1;
+        } else {
+            warnings += 1;
+        }
+        finding_packages.insert(package.to_owned());
+        findings.push(serde_json::json!({
+            "level": level,
+            "check": check,
+            "package": package,
+            "details": if detail.is_empty() { Vec::new() } else { vec![detail] },
+        }));
+    }
+    serde_json::json!({
+        "program": "rpmlint",
+        "validator": "rpmlint",
+        "status": "ran",
+        "exit_code": exit_code,
+        "findings": findings,
+        "summary": {
+            "errors": errors,
+            "warnings": warnings,
+            "filtered": 0,
+            "packages": checked_packages.unwrap_or(finding_packages.len() as u64),
+            "specfiles": checked_specfiles.unwrap_or(0),
+            "exit_code": exit_code,
+        },
+    })
+    .to_string()
+        + "\n"
 }
 
 /// Render the human lint report from an rpmcrab
@@ -4553,6 +4745,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn rpmlint_record_parses_findings_in_verdict_shape() {
+        let record: serde_json::Value = serde_json::from_str(&rpmlint_machine_record(
+            "demo.x86_64: E: no-url-tag\ndemo.x86_64: W: summary-too-long C summary\n\
+             other.noarch: W: no-documentation\n3 packages and 1 specfiles checked; 1 errors, 2 warnings.\nnot a finding line\n",
+            Some(1),
+        ))
+        .unwrap();
+        assert_eq!(record["program"], "rpmlint");
+        assert_eq!(record["validator"], "rpmlint");
+        assert_eq!(record["status"], "ran");
+        assert_eq!(record["summary"]["errors"], 1);
+        assert_eq!(record["summary"]["warnings"], 2);
+        assert_eq!(record["summary"]["packages"], 3);
+        assert_eq!(record["summary"]["specfiles"], 1);
+        assert_eq!(record["findings"][0]["check"], "no-url-tag");
+        assert_eq!(record["findings"][1]["details"][0], "C summary");
+        assert_eq!(record["findings"].as_array().unwrap().len(), 3);
+    }
+
     fn rpmcrab_capture_step(missing_fails: bool) -> Step {
         let capture = OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
             .with_frame("\nRPMLINT report:\n===============\n", "\n")

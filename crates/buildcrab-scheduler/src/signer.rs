@@ -56,7 +56,10 @@ pub fn algorithm_allowed_for_publish_target(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    if !matches!(normalized_algorithm.as_str(), "openpgprsa" | "openpgpdsa") {
+    if !matches!(
+        normalized_algorithm.as_str(),
+        "openpgprsa" | "openpgpdsa" | "rsa" | "dsa"
+    ) {
         return true;
     }
     let tokens: Vec<String> = format!("{project} {repository}")
@@ -75,9 +78,10 @@ pub fn algorithm_allowed_for_publish_target(
     // the same modern targets as separated ones; judge prefixes
     // so spelling cannot flip the mixed-target refusal.
     let glued = |prefix: &str| tokens.iter().any(|token| token.starts_with(prefix));
-    let modern = glued("factory")
-        || glued("tumbleweed")
-        || glued("slowroll")
+    let contains = |marker: &str| tokens.iter().any(|token| token.contains(marker));
+    let modern = contains("factory")
+        || contains("tumbleweed")
+        || contains("slowroll")
         || glued("leap16")
         || pair("leap", "16")
         || glued("sle16")
@@ -87,17 +91,26 @@ pub fn algorithm_allowed_for_publish_target(
     if modern {
         return false;
     }
+    // Legacy glue must not swallow a longer version number:
+    // SLES12SP5 is SLE 12, SLE120 is not.
+    let legacy_glued = |prefix: &str| {
+        tokens.iter().any(|token| {
+            token
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    };
     has("ptf")
         || has("ptfs")
-        || glued("sle11")
-        || glued("sle12")
-        || glued("sles11")
-        || glued("sles12")
+        || legacy_glued("sle11")
+        || legacy_glued("sle12")
+        || legacy_glued("sles11")
+        || legacy_glued("sles12")
         || pair("sle", "11")
         || pair("sle", "12")
         || pair("sles", "11")
         || pair("sles", "12")
-        || glued("leap15")
+        || legacy_glued("leap15")
         || pair("leap", "15")
 }
 

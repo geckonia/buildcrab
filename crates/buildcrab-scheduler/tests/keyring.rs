@@ -570,10 +570,13 @@ fn tamper_wrong_key_unknown_key_and_algorithm_refuse() {
     wrong_algorithm.algorithm = "rsa".to_owned();
     assert_eq!(
         keyring.verify_publish_set(&set, &wrong_algorithm),
-        Err(KeyringError::Signing(SigningError::AlgorithmMismatch {
-            record_algorithm: "rsa".to_owned(),
-            verifier_algorithm: ED25519_ALGORITHM.to_owned(),
-        }))
+        Err(KeyringError::Signing(
+            SigningError::LegacyAlgorithmRefused {
+                algorithm: "rsa".to_owned(),
+                project: "home:example".to_owned(),
+                repository: "standard".to_owned(),
+            }
+        ))
     );
 }
 
@@ -1227,6 +1230,8 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
             ("SUSE:PTF", "SLES16SP1"),
             ("SUSE:PTF", "Leap160"),
             ("home:ptf", "Tumbleweed2025"),
+            ("SUSE:PTF:myfactory", "standard"),
+            ("home:example", "SLE120"),
         ] {
             assert!(
                 !algorithm_allowed_for_publish_target(algorithm, project, repository),

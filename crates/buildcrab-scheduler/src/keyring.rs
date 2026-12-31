@@ -640,6 +640,7 @@ struct ListedOpenPgpKey {
     bits: u32,
     algorithm_id: u32,
     created: i64,
+    expires: i64,
     capabilities: String,
     fingerprint: Option<String>,
 }
@@ -656,6 +657,7 @@ fn parse_openpgp_listing(text: &str) -> Vec<ListedOpenPgpKey> {
                     bits: fields[2].parse().unwrap_or(0),
                     algorithm_id: fields[3].parse().unwrap_or(0),
                     created: fields[5].parse().unwrap_or(0),
+                    expires: fields[6].parse().unwrap_or(0),
                     capabilities: fields[11].to_owned(),
                     fingerprint: None,
                 });
@@ -738,7 +740,15 @@ impl TempGpgHome {
 impl Drop for TempGpgHome {
     fn drop(&mut self) {
         // Stop the home's agent instead of leaving it to linger.
-        let _ = Command::new("gpgconf")
+        let program = [
+            "/usr/bin/gpgconf",
+            "/usr/local/bin/gpgconf",
+            "/opt/homebrew/bin/gpgconf",
+        ]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .unwrap_or("gpgconf");
+        let _ = Command::new(program)
             .arg("--homedir")
             .arg(&self.path)
             .args(["--kill", "agent"])
@@ -920,10 +930,26 @@ fn openpgp_verify_at(
     if cert_algorithm != algorithm {
         return false;
     }
+    // Only a non-revoked signing key unexpired at the judged
+    // time may carry the signature. Judged time is the claimed
+    // signing time when known, else now; GnuPG exits 0 with
+    // VALIDSIG beside EXPKEYSIG/REVKEYSIG, so status is judged
+    // explicitly below as well.
+    let judged_at = signed_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(i64::MAX)
+    });
     let fingerprints: Vec<&str> = keys
         .iter()
+        .filter(|key| listed_key_can_sign(key))
+        .filter(|key| key.expires == 0 || judged_at < key.expires)
         .filter_map(|key| key.fingerprint.as_deref())
         .collect();
+    if fingerprints.is_empty() {
+        return false;
+    }
     let Some(home) = TempGpgHome::new() else {
         return false;
     };
@@ -967,10 +993,20 @@ fn openpgp_verify_at(
     if !output.status.success() {
         return false;
     }
+    let status = String::from_utf8_lossy(&output.stdout);
+    if status.lines().any(|line| {
+        line.starts_with("[GNUPG:] EXPKEYSIG")
+            || line.starts_with("[GNUPG:] REVKEYSIG")
+            || line.starts_with("[GNUPG:] EXPSIG")
+            || line.starts_with("[GNUPG:] BADSIG")
+            || line.starts_with("[GNUPG:] ERRSIG")
+    }) {
+        return false;
+    }
     // VALIDSIG <fpr> <date> <timestamp> <expire> <version>
     // <reserved> <pubkey-algo> <hash-algo> <sig-class> <primary-fpr>
     let expected_id = openpgp_algorithm_id(algorithm);
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+    status.lines().any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         fields.len() >= 12
             && fields[0] == "[GNUPG:]"

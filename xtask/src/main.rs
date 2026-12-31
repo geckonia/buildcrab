@@ -725,7 +725,7 @@ fn shell_bindings(head: &str) -> BTreeSet<String> {
     let mut bound = BTreeSet::new();
     for line in head.lines() {
         let trimmed = line.trim_start();
-        let rest = ["const ", "static ", "let ", "let mut "]
+        let rest = ["let mut ", "static mut ", "const ", "static ", "let "]
             .iter()
             .find_map(|prefix| trimmed.strip_prefix(prefix));
         let Some(rest) = rest else { continue };
@@ -2038,7 +2038,7 @@ fn parse_engine_argv(args: &[String]) -> ArgvParse {
         match name {
             "sysrq" => {
                 parse.verbs += 1;
-                if value.len() != 1 {
+                if value.chars().count() != 1 {
                     parse.bad = true;
                 }
             }
@@ -2127,10 +2127,16 @@ fn classify_command(args: &[String]) -> Result<u8, String> {
 // No OBS stack, no dual-run corpus, no distro matrix.
 
 fn run_bounded(root: &Path, program: &str, args: &[&str], bound: Duration) -> Result<(), String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root).stdin(Stdio::null());
+    // Dedicated process group: the timeout terminates
+    // the group, so harness children do not outlive it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("spawn {program}: {error}"))?;
     let deadline = Instant::now() + bound;
@@ -2145,6 +2151,7 @@ fn run_bounded(root: &Path, program: &str, args: &[&str], bound: Duration) -> Re
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    buildcrab_core::runner::kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -2342,10 +2349,12 @@ mod tests {
              let e = Command::new(PROG);\n\
              let f = Command::new(\"rpm\");\n\
              let g = PosixPath::new(\"/bin/{sh}\");\n\
+             let mut prog = \"{sh}\";\n\
+             let h = Command::new(prog);\n\
              }}\n"
         );
         let counts = count_production(&text);
-        assert_eq!(counts.get("shell-invocation"), Some(&5), "{counts:?}");
+        assert_eq!(counts.get("shell-invocation"), Some(&6), "{counts:?}");
         // The /usr/bin path counts once, never also as
         // its /bin tail; the path-constructor declaration
         // beside it is the second literal, not an
@@ -2614,6 +2623,8 @@ tier_packages() {
             "lifecycle"
         );
         assert_eq!(classify_argv(&argv(&["--sysrq", "b"])), "lifecycle");
+        // One multibyte character is one character.
+        assert_eq!(classify_argv(&argv(&["--sysrq", "é"])), "lifecycle");
         assert_eq!(
             classify_argv(&argv(&["--wipe", "--root", "/root", "hello.spec"])),
             "bad"
@@ -2635,5 +2646,29 @@ tier_packages() {
             "bad"
         );
         assert_eq!(classify_argv(&argv(&["hello.spec"])), "bad");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_timeout_terminates_the_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("child-survived");
+        let script = format!(
+            "import subprocess, sys, time\n\
+             subprocess.Popen([sys.executable, '-c', \
+             'import time, pathlib; time.sleep(2); \
+             pathlib.Path({marker:?}).write_text(\"x\")'])\n\
+             time.sleep(30)\n",
+            marker = marker.to_string_lossy()
+        );
+        let result = run_bounded(
+            dir.path(),
+            "python3",
+            &["-c", &script],
+            Duration::from_millis(300),
+        );
+        assert!(result.is_err(), "{result:?}");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!marker.exists(), "harness child outlived the timeout");
     }
 }

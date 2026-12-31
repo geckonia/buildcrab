@@ -1197,7 +1197,7 @@ fn introspect(
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let file = std::fs::File::open(archive)
             .map_err(|error| io_error("cannot open", archive, &error))?;
-        let mut decoder = flate2::read::GzDecoder::new(file);
+        let mut decoder = flate2::read::MultiGzDecoder::new(file);
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

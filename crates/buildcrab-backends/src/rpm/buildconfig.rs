@@ -15,6 +15,7 @@
 //! solver-hint shape, rendering, and error mapping.
 
 use buildcrab_core::backend::BackendError;
+use buildcrab_core::contract::DistroConfig;
 use opensuse_spec_model::prjconf::{
     ConditionError, ConditionalKind, PrjconfLine, PrjconfMacros, classify_line,
 };
@@ -665,8 +666,8 @@ impl BuildConfig {
         out
     }
 
-    fn rpmcrab_provisioned_identity(&self) -> bool {
-        rpmcrab_provisioned_macro_identity(&self.macros) == Some(true)
+    fn rpmcrab_provisioned_identity(&self, distro: &DistroConfig) -> bool {
+        rpmcrab_provisioned_identity(&self.macros, distro)
     }
 
     /// The solver/root hints, without the macro environment.
@@ -696,8 +697,8 @@ impl BuildConfig {
     /// noted-skip lint policy for those roots instead of
     /// rewriting provisioning onto a package the distro
     /// does not carry.
-    pub fn solver_hints(&self) -> SolverHints {
-        let translate = self.rpmcrab_provisioned_identity();
+    pub fn solver_hints(&self, distro: &DistroConfig) -> SolverHints {
+        let translate = self.rpmcrab_provisioned_identity(distro);
         let provisioned = |packages: &[String]| -> Vec<String> {
             if !translate {
                 return packages.to_vec();
@@ -773,11 +774,43 @@ pub fn rpmcrab_provisioned_macro_identity(macros: &MacroSet) -> Option<bool> {
     count("suse_version").map(|suse_version| suse_version >= 1500)
 }
 
+/// The one rpmcrab-provisioning identity decision,
+/// shared by provisioning (`solver_hints`) and the
+/// missing-program policy so the two never disagree:
+/// macro identity first, then a Factory/Tumbleweed
+/// distro id or a Leap release. An identity proving
+/// neither new nor old does not provision rpmcrab.
+pub fn rpmcrab_provisioned_identity(macros: &MacroSet, distro: &DistroConfig) -> bool {
+    if let Some(provisioned) = rpmcrab_provisioned_macro_identity(macros) {
+        return provisioned;
+    }
+    let id = distro.id();
+    if id.contains("Factory") || id.contains("Tumbleweed") {
+        return true;
+    }
+    if id.contains("Leap")
+        && let Some(release) = distro.release()
+        && let Some(major) = release
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u64>().ok())
+    {
+        // Leap 42 predates the 15 numbering; it is the
+        // old-distro class, not a future major.
+        return (15..42).contains(&major);
+    }
+    false
+}
+
 /// Merge a buildconfig's macros into the backend config and
 /// return its solver/root hints for the caller.
-pub fn apply_buildconfig(config: &mut RpmConfig, buildconfig: &BuildConfig) -> SolverHints {
+pub fn apply_buildconfig(
+    config: &mut RpmConfig,
+    buildconfig: &BuildConfig,
+    distro: &DistroConfig,
+) -> SolverHints {
     config.macros_mut().merge(&buildconfig.macros);
-    buildconfig.solver_hints()
+    buildconfig.solver_hints(distro)
 }
 
 #[cfg(test)]
@@ -1171,7 +1204,11 @@ RegistryURL: https://registry.opensuse.org\n\
     fn apply_merges_macros_and_returns_hints() {
         let buildconfig = parse_buildconfig(CONFIG).unwrap();
         let mut config = RpmConfig::default();
-        let hints = apply_buildconfig(&mut config, &buildconfig);
+        let hints = apply_buildconfig(
+            &mut config,
+            &buildconfig,
+            &DistroConfig::new("example").unwrap(),
+        );
         assert_eq!(config.macros().get("dist"), Some(".example"));
         assert_eq!(hints.prefer, ["perl-DBI"]);
     }
@@ -1236,7 +1273,7 @@ Macros:
         // Rendering carries every field back through the parser.
         assert_eq!(parse_buildconfig(&config.render()).unwrap(), config);
         // Solver hints carry the same fields, macros aside.
-        let hints = config.solver_hints();
+        let hints = config.solver_hints(&DistroConfig::new("example").unwrap());
         assert_eq!(hints.substitutes, config.substitutes);
         assert_eq!(hints.prefer, config.prefer);
         assert_eq!(hints.conflicts, config.conflicts);
@@ -1276,7 +1313,7 @@ Macros:
              :Macros\n",
         )
         .unwrap();
-        let hints = lint.solver_hints();
+        let hints = lint.solver_hints(&DistroConfig::new("example").unwrap());
         assert_eq!(hints.support, ["rpmcrab", "rpmlint-strict"]);
         assert_eq!(hints.preinstall, ["rpmcrab"]);
         assert_eq!(hints.required, ["rpmcrab"]);
@@ -1305,7 +1342,7 @@ Macros:
                  Requiredforbuild: rpmlint\n{macros}"
             ))
             .unwrap();
-            let hints = old.solver_hints();
+            let hints = old.solver_hints(&DistroConfig::new("example").unwrap());
             assert_eq!(
                 hints.support,
                 ["rpmlint-mini", "rpmlint-strict"],
@@ -1314,6 +1351,17 @@ Macros:
             assert_eq!(hints.preinstall, ["rpmlint", "rpmlint-mini"], "{macros}");
             assert_eq!(hints.required_for_build, ["rpmlint"], "{macros}");
         }
+        // No version macros, Factory distro, stock
+        // rpmlint hint: provisioning translates, the
+        // same identity the missing-program policy
+        // enforces on.
+        let factory = parse_buildconfig("Support: rpmlint\n").unwrap();
+        let hints = factory.solver_hints(&DistroConfig::new("openSUSE:Factory").unwrap());
+        assert_eq!(hints.support, ["rpmcrab"]);
+        assert!(rpmcrab_provisioned_identity(
+            &factory.macros,
+            &DistroConfig::new("openSUSE:Factory").unwrap()
+        ));
         // Directive names are case-insensitive.
         let lower = parse_buildconfig("prefer: x\nVMINSTALL: y\nfileprovides: /bin/x x\n").unwrap();
         assert_eq!(lower.prefer, ["x"]);

@@ -547,24 +547,42 @@ mod unix {
             }
             Ok(materialised)
         })();
-        let stream = match result {
-            Ok(stream) => stream,
-            Err(error) => {
-                for path in &created {
+        // Scope guard from materialisation to exec
+        // handoff: every error creating, writing,
+        // seeking, or duplicating the args file removes
+        // the payloads, the private directory, and the
+        // named args file.
+        struct MaterialisedGuard {
+            created: Vec<std::path::PathBuf>,
+            private_dir: Option<std::path::PathBuf>,
+            args_path: Option<std::path::PathBuf>,
+        }
+        impl Drop for MaterialisedGuard {
+            fn drop(&mut self) {
+                for path in &self.created {
                     let _ = std::fs::remove_file(path);
                 }
-                if let Some(dir) = &private_dir {
+                if let Some(path) = &self.args_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some(dir) = &self.private_dir {
                     let _ = std::fs::remove_dir(dir);
                 }
-                return Err(error);
             }
+        }
+        let mut guard = MaterialisedGuard {
+            created,
+            private_dir,
+            args_path: None,
         };
+        let stream = result?;
         // Rewrite the args stream on a fresh exclusive
         // private descriptor; the name unlinks before
         // exec so no other process can open it by path.
         let (args_path, mut args_file) =
             buildcrab_core::exclusive_temp_file(&std::env::temp_dir(), "bwrap-args")
                 .map_err(|error| format!("cannot materialise arguments: {error}"))?;
+        guard.args_path = Some(args_path.clone());
         if !stream.is_empty() {
             let mut bytes = Vec::new();
             for arg in &stream {
@@ -588,7 +606,7 @@ mod unix {
         std::mem::forget(dup);
         let mut argv: Vec<Vec<u8>> = vec![b"--args".to_vec(), handle.to_string().into_bytes()];
         argv.extend(rest);
-        exec_real(&argv, &created, private_dir.as_ref())
+        exec_real(&argv, &guard.created, guard.private_dir.as_ref())
     }
 
     #[cfg(test)]

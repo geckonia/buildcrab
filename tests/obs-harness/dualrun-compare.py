@@ -3658,6 +3658,20 @@ def rpmcrab_json_problems(text, log_text):
         if document.get("status") not in ("absent", "broken"):
             problems.append(
                 "rpmcrab.json carries neither summary nor status")
+        # A status document agrees with its note log:
+        # the log is the note itself, never a full
+        # successful lint summary beside an absent or
+        # broken document.
+        note = document.get("note")
+        if not isinstance(note, str) or not note.strip():
+            problems.append("rpmcrab.json status carries no note")
+        elif log_text.strip() != note.strip():
+            problems.append(
+                "rpmcrab.json status beside a log that is "
+                "not its note")
+        if not isinstance(document.get("exit_code"), int):
+            problems.append(
+                "rpmcrab.json status carries no exit_code")
         return problems
     findings = document.get("findings")
     if not isinstance(findings, list) or not isinstance(summary, dict):
@@ -11306,18 +11320,53 @@ def compare(
             if rpmlint_text is not None:
                 for problem in rpmlint_problems(rpmlint_text, label):
                     diffs.append(f"{label} {problem}")
+            else:
+                diffs.append(
+                    f"{label} binary 'rpmlint.log' listed but "
+                    "unreadable")
             if label == "engine" and "rpmcrab.json" in snap["binaries"]:
+                # The machine document is excluded from
+                # normal binary validation, so it is judged
+                # here whole: a readable, nonempty regular
+                # file of the listed size, agreeing with
+                # the log. A failed read is a difference,
+                # never a skipped comparison.
                 try:
-                    json_text = read_regular_text(
+                    json_bytes = read_regular_bytes(
                         snap["dir"] / "files" / "rpmcrab.json"
                     )
-                except (OSError, ValueError):
-                    json_text = None
-                if json_text is not None and rpmlint_text is not None:
-                    for problem in rpmcrab_json_problems(
-                        json_text, rpmlint_text
-                    ):
-                        diffs.append(f"{label} {problem}")
+                except (OSError, ValueError) as error:
+                    diffs.append(
+                        "engine binary 'rpmcrab.json' listed "
+                        f"but unreadable: {error}")
+                    json_bytes = None
+                if json_bytes is not None:
+                    listed_size = snap["binary_sizes"].get(
+                        "rpmcrab.json")
+                    if not json_bytes:
+                        diffs.append(
+                            "engine binary 'rpmcrab.json' is empty")
+                    elif len(json_bytes) != listed_size:
+                        diffs.append(
+                            "engine binary 'rpmcrab.json' size "
+                            f"{len(json_bytes)} does not match "
+                            f"the binary list {listed_size}")
+                    elif rpmlint_text is None:
+                        diffs.append(
+                            "engine rpmcrab.json beside an "
+                            "unreadable rpmlint.log")
+                    else:
+                        try:
+                            json_text = json_bytes.decode("utf-8")
+                        except ValueError:
+                            diffs.append(
+                                "engine binary 'rpmcrab.json' "
+                                "is not UTF-8")
+                        else:
+                            for problem in rpmcrab_json_problems(
+                                json_text, rpmlint_text
+                            ):
+                                diffs.append(f"{label} {problem}")
 
     skeys, sproblem = statistics_shape(stock, package, arch, backend)
     ekeys, eproblem = statistics_shape(engine, package, arch, backend)

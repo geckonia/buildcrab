@@ -120,8 +120,8 @@ impl DerivedSde {
 /// Why a reproducible-build value refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReproError {
-    /// A declared epoch is zero or past the plausibility
-    /// ceiling.
+    /// A declared epoch is past the plausibility ceiling.
+    /// Zero is a real epoch and validates as-is.
     ImplausibleEpoch { field: &'static str, epoch: u64 },
     /// Declared inputs disagree on the source epoch.
     /// Disagreement is an error, not a coin flip.

@@ -1344,13 +1344,9 @@ fn judge_obscpio(path: &Path) -> Result<ObscpioJudged, BackendError> {
     const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_ENTRIES: usize = 100_000;
     const MAX_NAME_BYTES: usize = 4096;
-    // Total judged name bytes bound the plan step as well
-    // as declaration: the step carries one short token per
-    // distinct component (see `obscpio_step`), a small
-    // multiple of these bytes, so the bound keeps its argv
-    // far under ARG_MAX and its guard walk bounded, while
-    // admitting thousands of ordinary `debian/` entries. It
-    // also keeps distinct components far under the shared
+    // Total judged name bytes bound declaration while
+    // admitting thousands of ordinary `debian/` entries,
+    // and keep distinct components far under the shared
     // archive-name bound the index enforces.
     const MAX_TOTAL_NAME_BYTES: usize = 128 * 1024;
     const MAX_CONTROL_BYTES: usize = 1024 * 1024;
@@ -4350,48 +4346,23 @@ fn linked_sources_step(
     ))
 }
 
-/// The `debian.obscpio` overlay step: unpack the staged
-/// archive over the extracted tree (`.dsc` form) or the
-/// staged source root (control form), as stock unpacks it
-/// before recipe preparation, so its
-/// `debian/` contents replace the debian-in-archive copies
-/// file by file and create the ones the base lacks. The
-/// listing was judged at declaration; the step still guards
-/// every destination in the root at build time, because the
-/// base tree is archive content too: an ancestor or
-/// destination that is a symlink, a file where a directory
-/// is needed, or a non-regular destination for a file
-/// refuses instead of letting `cpio` write through it, and
-/// every judged entry is verified present afterwards.
-/// An archive staged in the tree it unpacks over (the
-/// control form) is removed after unpacking, as stock
-/// removes each unpacked `.obscpio` from SOURCES, so the
+/// The `debian.obscpio` overlay step: the typed
+/// `DebObscpio` operation unpacks the staged archive
+/// over the extracted tree (`.dsc` form) or the staged
+/// source root (control form), as stock unpacks it
+/// before recipe preparation, so its `debian/` contents
+/// replace the debian-in-archive copies file by file
+/// and create the ones the base lacks. The listing was
+/// judged at declaration; the operation still guards
+/// every destination in the root at build time, because
+/// the base tree is archive content too. An archive
+/// staged in the tree it unpacks over (the control
+/// form) is removed after unpacking, as stock removes
+/// each unpacked `.obscpio` from SOURCES, so the
 /// regenerated source tarball does not carry it; the
-/// plan decides removal (`archive_dir == extracted`) and
-/// passes it as a flag, never by comparing the archive
-/// path against the shell's PWD, which a symlinked tree
-/// component makes physical while the path stays
-/// lexical. A root without `cpio` refuses naming the
-/// tool. Values travel as positional parameters, never
-/// interpolated: the removal flag and archive path
-/// first, then the guard tokens from
-/// `obscpio_guard_tokens` — one short token per distinct
-/// component, walked with `cd` so each distinct ancestor
-/// is guarded once by its short name (`./`-prefixed, so a
-/// `-` component is a name, never the shell's OLDPWD
-/// shorthand, and CDPATH never resolves a component),
-/// never by rebuilding and re-testing every entry's
-/// full prefix. Below a
-/// missing ancestor nothing can exist, so the walk counts
-/// past that subtree without testing it. The judged total
-/// name-byte bound keeps the token argv far under ARG_MAX
-/// however deep or numerous the entries run.
-fn obscpio_step(
-    entries: &[ObscpioEntry],
-    archive_dir: &Path,
-    extracted: &Path,
-) -> Result<Step, BackendError> {
-    let _ = entries;
+/// plan decides removal (`archive_dir == extracted`)
+/// and passes it as a flag.
+fn obscpio_step(archive_dir: &Path, extracted: &Path) -> Result<Step, BackendError> {
     Ok(Step::op(
         "deb-obscpio-overlay",
         StepOp::DebObscpio {
@@ -4445,12 +4416,12 @@ fn build_date_pin_step(
     source_dir: &Path,
     required: bool,
 ) -> Result<Step, BackendError> {
-    let _ = required;
     Ok(Step::op(
         "deb-build-date-pin",
         StepOp::DebBuildDatePin {
             source_dir: workdir(source_dir)?,
             changelog: workdir(&source_dir.join("debian/changelog"))?,
+            required,
         },
     )
     .with_env(reproducible_step_env(request)?))
@@ -4502,7 +4473,8 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Vec<Ste
         )?,
     )
     .with_workdir(workdir(extracted)?)
-    .with_env(env);
+    .with_env(env)
+    .with_umask(0o022);
     Ok(vec![epoch_step(request, extracted)?, script])
 }
 
@@ -5238,7 +5210,11 @@ impl RecipeBackend for DebBackend {
                 BuildCommand::new("dpkg-buildpackage", args.clone())?,
             )
             .with_workdir(workdir(source_dir)?)
-            .with_env(env);
+            .with_env(env)
+            // The epoch environment cannot set process
+            // creation modes; the canonical mask is
+            // declared on the step itself.
+            .with_umask(0o022);
             Ok(vec![epoch_step(request, source_dir)?, step])
         };
         let spec = |dir: &Path, kind: &str, glob: &str| {
@@ -5260,13 +5236,13 @@ impl RecipeBackend for DebBackend {
                 let source_dir = staged_control_dir(request)?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
                 let mut steps = Vec::new();
-                if let Some(entries) = &obscpio {
+                if obscpio.is_some() {
                     // Stock unpacks the archive over the
                     // source root before recipe preparation:
                     // before the origtar export and the
                     // overlay move, so the overlay still wins
                     // over the merged tree.
-                    steps.push(obscpio_step(entries, &source_dir, &source_dir)?);
+                    steps.push(obscpio_step(&source_dir, &source_dir)?);
                 }
                 if !origtar.is_empty() {
                     steps.push(origtar_step(&origtar, &source_dir)?);
@@ -5367,9 +5343,10 @@ impl RecipeBackend for DebBackend {
                             StepText::root_path(workdir(&extracted)?),
                         ],
                     )?,
-                );
+                )
+                .with_umask(0o022);
                 steps.push(extract);
-                if let Some(entries) = &obscpio {
+                if obscpio.is_some() {
                     // The overlay lands on the extracted
                     // debian/ base before the stamp judges
                     // the changelog and before the build, as
@@ -5377,11 +5354,7 @@ impl RecipeBackend for DebBackend {
                     // preparation. A template carries its
                     // obscpio inside the transform instead, so
                     // this is the stock form only.
-                    steps.push(obscpio_step(
-                        entries,
-                        &staged_recipe_dir(request),
-                        &extracted,
-                    )?);
+                    steps.push(obscpio_step(&staged_recipe_dir(request), &extracted)?);
                 }
                 if let Some(stamp) = &stamp {
                     steps.push(stamp_step(stamp, &extracted)?);
@@ -5763,7 +5736,11 @@ mod tests {
             .iter()
             .find(|step| step.id == "deb-build-date-pin")
             .unwrap();
-        assert!(matches!(pin.op, Some(StepOp::DebBuildDatePin { .. })));
+        assert!(matches!(
+            pin.op,
+            Some(StepOp::DebBuildDatePin { required: true, .. })
+        ));
+        assert_eq!(step.umask, Some(0o022));
         assert!(!pin.env.contains_key("SOURCE_DATE_EPOCH"));
         // Declared epoch: canonical environment, reproducible
         // buildflags area, pinned dpkg-deb threads; nocheck
@@ -5833,6 +5810,7 @@ mod tests {
                     source_dir: buildcrab_core::runner::PosixPath::new("/hello").unwrap(),
                     changelog: buildcrab_core::runner::PosixPath::new("/hello/debian/changelog")
                         .unwrap(),
+                    required: true,
                 },
             );
             let mut env = std::collections::BTreeMap::new();
@@ -5885,14 +5863,13 @@ mod tests {
                 .unwrap()
                 .contains("Build-Date: Thu, 01 Jan 2026 00:00:00 +0000\n")
         );
-        // Shapes as found are pinned as far as they allow:
-        // a second plain pair entry leaves both files and
-        // records the count; a signed buildinfo is left.
+        // A multiplied pair fails the required policy and
+        // leaves both files; a signed buildinfo is left.
         std::fs::write(dir.join("hello_1.0_amd64.buildinfo"), buildinfo).unwrap();
         std::fs::write(dir.join("hello_1.0_amd64.changes"), changes).unwrap();
         std::fs::write(dir.join("stale_1.0_amd64.buildinfo"), buildinfo).unwrap();
         let output = run(None);
-        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.exit_code, Some(1), "{}", output.output);
         assert!(
             output.output.contains("found 2 .buildinfo"),
             "{}",
@@ -9464,6 +9441,12 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
+        assert_eq!(steps[0].umask, Some(0o022));
+        assert_eq!(steps[2].umask, Some(0o022));
+        assert!(matches!(
+            steps[3].op,
+            Some(StepOp::DebBuildDatePin { required: true, .. })
+        ));
         assert_eq!(steps[5].id, "lintian");
         assert_eq!(steps[5].effective_workdir().as_str(), "/BUILD");
         let _ = std::fs::remove_dir_all(dir);
@@ -11033,7 +11016,7 @@ mod tests {
                 "DEBTRANSFORM-TAR: hello-1.0.tar.gz\n",
                 "DEBTRANSFORM-TAR: hello-1.0.tar.gz\nDEBTRANSFORM-FILES: debian/source/format\n",
             );
-        for (content, succeeds) in [("1.0\n", true), ("3.0 (quilt)\n", true)] {
+        for (content, succeeds) in [("1.0\n", false), ("3.0 (quilt)\n", true)] {
             let (dir, output) = run_transform(
                 &dsc,
                 &[
@@ -11052,7 +11035,6 @@ mod tests {
                 "{content:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let _ = succeeds;
             let _ = std::fs::remove_dir_all(dir);
         }
         let dsc = TRANSFORM_DSC.replace("Format: 1.0", "Format: 3.0 (quilt)");
@@ -11071,7 +11053,7 @@ mod tests {
             &[],
         );
         assert!(
-            output.status.success(),
+            !output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );

@@ -46,7 +46,7 @@ jobs:
       # it silently between local runs. The xtask loop also
       # judges the corpus tables and the embedded-shell
       # allowlist, which only shrinks.
-      - run: cargo xtask dev-validate
+      - run: cargo run --locked -p xtask -- dev-validate
       # The bench leg runs here, on the runner and cache the
       # clippy --all-targets leg already warmed: benchmarks
       # compile in CI, and absolute timings on shared runners

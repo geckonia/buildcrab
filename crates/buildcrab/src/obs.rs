@@ -8349,47 +8349,85 @@ fn finish(
             }
         }
     }
+    // Finalize staging and record-copy results before
+    // publishing the verdict or rendering the final
+    // log: a layout or copy failure demotes a success
+    // verdict, so neither record can claim a success
+    // that was never staged, and the log's finished
+    // line follows the final code.
+    let mut verdict_document = match verdict {
+        Some(verdict) => verdict.clone(),
+        None => Verdict::stable_refusal(
+            engine::ENGINE_VERSION,
+            ErrorKind::InvalidRequest,
+            init_error.unwrap_or("init refusal").to_owned(),
+        ),
+    };
+    let mut record_error: Option<String> = None;
+    if let Some(message) = &layout_error {
+        verdict_document = verdict_document.demote_to_failure(
+            ErrorKind::Engine,
+            message.clone(),
+            if disk_full {
+                RetryHint::Retry
+            } else {
+                RetryHint::None
+            },
+        );
+    }
+    // The rpmcrab copy is gated on this invocation
+    // producing the artifact: an init refusal, a failed
+    // layout, or a verdict whose manifest lists no
+    // rpmcrab document never copies whatever a reused
+    // root already carries in OTHER/.
+    let produced_rpmcrab = verdict.is_some()
+        && layout_error.is_none()
+        && verdict_document
+            .manifest()
+            .artifacts()
+            .iter()
+            .any(|artifact| artifact.kind() == "rpmcrab");
+    if produced_rpmcrab
+        && let Err(message) = copy_typed_rpmcrab(&context.typed_records, &context.root)
+    {
+        eprintln!("{}", sanitize_log_field(&message));
+        verdict_document =
+            verdict_document.demote_to_failure(ErrorKind::Engine, message.clone(), RetryHint::None);
+        record_error = Some(message);
+    }
+    if verdict.is_some() {
+        code = exit_code(&verdict_document, args.reason.as_deref());
+        disk_full = code == 3 && root_filesystem_full(&context.root);
+        if code == 1 && root_filesystem_full(&context.root) {
+            // A failure verdict on a full root retries,
+            // as before; the verdict document itself
+            // already records the failure.
+            code = 3;
+            disk_full = true;
+        }
+    }
+    if let Err(message) = write_typed_verdict(&context.typed_records, &verdict_document) {
+        eprintln!("{}", sanitize_log_field(&message));
+        if matches!(code, 0 | 2) {
+            code = 1;
+        }
+        if record_error.is_none() {
+            record_error = Some(message);
+        }
+    }
     let mut stdout = std::io::stdout().lock();
     if let Err(message) = write_log(
         args,
         context,
         recipe,
-        init_error.or(layout_error.as_deref()),
+        init_error
+            .or(layout_error.as_deref())
+            .or(record_error.as_deref()),
         code,
         disk_full,
         &mut stdout,
     ) {
         eprintln!("{message}");
-    }
-    // The typed records are the producer half of the
-    // worker interface: the verdict document (a refusal
-    // verdict on init refusal) and the staged rpmcrab
-    // document land at the worker-named paths. A record
-    // that cannot be written is named and flips a
-    // success code: the worker must not collect a
-    // success whose typed record never landed.
-    let typed_verdict;
-    let verdict_document = match verdict {
-        Some(verdict) => verdict,
-        None => {
-            typed_verdict = Verdict::stable_refusal(
-                engine::ENGINE_VERSION,
-                ErrorKind::InvalidRequest,
-                init_error.unwrap_or("init refusal").to_owned(),
-            );
-            &typed_verdict
-        }
-    };
-    for result in [
-        write_typed_verdict(&context.typed_records, verdict_document),
-        copy_typed_rpmcrab(&context.typed_records, &context.root),
-    ] {
-        if let Err(message) = result {
-            eprintln!("{}", sanitize_log_field(&message));
-            if matches!(code, 0 | 2) {
-                code = 1;
-            }
-        }
     }
     i32::from(code)
 }
@@ -9274,8 +9312,17 @@ mod tests {
             dir.path().join("other.json").to_str().unwrap().to_owned(),
         );
         assert!(typed_records(&disagreeing).is_err());
-        // An init refusal still writes the verdict record.
+        // An init refusal still writes the verdict record,
+        // and never copies a previous job's rpmcrab
+        // document out of a reused root.
         let root = dir.path().join("root");
+        let stale_other = root.join(TOPDIR).join("OTHER");
+        fs::create_dir_all(&stale_other).unwrap();
+        fs::write(
+            stale_other.join("rpmcrab.json"),
+            "{\"program\":\"stale\"}\n",
+        )
+        .unwrap();
         let args: Vec<String> = [
             "--root",
             root.to_str().unwrap(),
@@ -9294,6 +9341,10 @@ mod tests {
         .unwrap();
         assert_eq!(verdict["outcome"], "failure", "{verdict}");
         assert_eq!(verdict["contract_version"], 1, "{verdict}");
+        assert!(
+            !dir.path().join(".build.rpmcrab.json").exists(),
+            "init refusal copied a stale rpmcrab document"
+        );
         // The staged rpmcrab document copies to the named
         // path; a symlinked target refuses.
         let other = root.join(TOPDIR).join("OTHER");

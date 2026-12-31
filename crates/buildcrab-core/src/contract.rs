@@ -4647,6 +4647,69 @@ impl Verdict {
         Ok(self)
     }
 
+    /// Demote a success verdict to a failure when a
+    /// later stage (layout staging, record copy) fails
+    /// after the build itself succeeded: the published
+    /// verdict must not claim a success that was never
+    /// staged. The manifest becomes the partial set,
+    /// the artifacts stage records the failure, and a
+    /// retry hint rides only an engine/caller kind. A
+    /// failure verdict stands as it is.
+    pub fn demote_to_failure(
+        mut self,
+        error_kind: ErrorKind,
+        diagnostic: impl Into<String>,
+        retry: RetryHint,
+    ) -> Self {
+        if self.outcome == Outcome::Failure {
+            return self;
+        }
+        let diagnostic: String = diagnostic
+            .into()
+            .chars()
+            .map(|c| {
+                if c.is_control() && !matches!(c, '\t' | '\n') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let diagnostic = diagnostic.trim();
+        let diagnostic = if diagnostic.is_empty() {
+            "build failed".to_owned()
+        } else {
+            diagnostic.to_owned()
+        };
+        self.outcome = Outcome::Failure;
+        self.unchanged = false;
+        self.retry = if matches!(error_kind, ErrorKind::Engine | ErrorKind::Caller) {
+            retry
+        } else {
+            RetryHint::None
+        };
+        self.stage = Stage::Artifacts.into();
+        self.error_kind = Some(error_kind.into());
+        self.manifest.complete = false;
+        for result in &mut self.stages {
+            if result.stage.known() == Some(Stage::Artifacts) {
+                result.outcome = StageOutcome::Failed;
+                result.exit_code = Some(1);
+                result.message = Some(
+                    diagnostic
+                        .lines()
+                        .next()
+                        .unwrap_or("build failed")
+                        .trim()
+                        .to_owned(),
+                );
+            }
+        }
+        self.diagnostic = Some(diagnostic);
+        debug_assert!(self.validate().is_ok(), "{:?}", self.validate());
+        self
+    }
+
     /// Attach a retry hint to a failure verdict.
     pub fn with_retry(mut self, retry: RetryHint) -> Result<Self, ContractError> {
         self.retry = retry;
@@ -6529,6 +6592,45 @@ mod tests {
         assert_eq!(rendered.lines().count(), 1);
         assert!(!rendered.contains("secret-segment"), "{rendered}");
     }
+    #[test]
+    fn verdict_demote_to_failure_replaces_success() {
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", "RPMS/x86_64/demo-1-1.x86_64.rpm")
+                    .unwrap()
+                    .with_size_bytes(3)
+                    .with_sha256("a".repeat(64))
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
+        let verdict = Verdict::success(
+            "0.1.0",
+            Some("rpm".into()),
+            manifest,
+            Stage::ALL
+                .into_iter()
+                .map(|stage| StageResult::succeeded(stage, Duration::from_millis(1)))
+                .collect(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let demoted =
+            verdict.demote_to_failure(ErrorKind::Engine, "cannot stage layout", RetryHint::Retry);
+        assert_eq!(demoted.outcome(), Outcome::Failure);
+        assert_eq!(demoted.retry(), RetryHint::Retry);
+        assert!(!demoted.manifest().is_complete());
+        assert_eq!(demoted.diagnostic(), Some("cannot stage layout"));
+        assert!(demoted.validate().is_ok());
+        // A failure verdict stands.
+        let again = demoted
+            .clone()
+            .demote_to_failure(ErrorKind::Engine, "other", RetryHint::None);
+        assert_eq!(again, demoted);
+    }
+
     #[test]
     fn verdict_round_trips_and_preserves_unknown_names() {
         let manifest = ArtifactManifest::new(

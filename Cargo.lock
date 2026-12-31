@@ -487,6 +487,7 @@ dependencies = [
 name = "buildcrab-scheduler"
 version = "0.1.1"
 dependencies = [
+ "ed25519-dalek",
  "opensuse-spec-model",
  "quick-xml",
  "roxmltree",

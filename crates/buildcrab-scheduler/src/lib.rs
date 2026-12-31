@@ -4,14 +4,16 @@
 //! recipe and buildconfig inputs expand into a job graph with
 //! per-job buildinfo, which jobs in that graph can run, which
 //! worker a ready job goes to, whether a repository publish
-//! set changed, and the repository-format metadata written
-//! from a publish set with typed header inputs. The service
-//! loop composes those decisions with persisted state and a
-//! typed worker protocol; deployment, storage, transport,
-//! and signing keys stay with the caller. Architecture names
-//! and artifact kinds are opaque strings owned by the caller,
-//! matching the core crate's rule; capability names and EVRs
-//! are judged by the shared spec-model grammar. See
+//! set changed, the repository-format metadata written from
+//! a publish set with typed header inputs, and whether a
+//! signature over its canonical index counts as valid. The
+//! service loop composes those decisions with persisted
+//! state and a typed worker protocol; deployment, storage,
+//! transport, and signing keys stay with the caller, key
+//! custody included. Architecture names and artifact kinds
+//! are opaque strings owned by the caller, matching the core
+//! crate's rule; capability names and EVRs are judged by the
+//! shared spec-model grammar. See
 //! `docs/scheduler-publisher.md`.
 mod dispatch;
 mod expand;
@@ -19,6 +21,7 @@ mod graph;
 mod publish;
 mod rpmmd;
 mod service;
+mod signer;
 
 pub use dispatch::{Assignment, DispatchPlan, UnassignedReason, WorkerSpec, dispatch};
 pub use expand::{
@@ -37,6 +40,10 @@ pub use service::{
     MemoryStore, MemoryTransport, OutcomeRecord, OutcomeReport, RefusalReason, RetryPolicy,
     SERVICE_STATE_VERSION, ServiceError, ServiceLoop, ServiceState, StateError, StateStore,
     StepReport, WorkerTransport,
+};
+pub use signer::{
+    KeyValidity, SignatureRecord, Signer, SigningError, Verifier, publish_index_digest,
+    sign_publish_set, verify_publish_set,
 };
 
 /// A scheduler or publisher value that cannot be represented, or a

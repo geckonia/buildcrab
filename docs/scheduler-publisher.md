@@ -17,6 +17,7 @@ through typed traits.
 | Dispatch (`dispatch`) | Ready jobs in dispatch order; workers with architecture, capabilities, memory, disk, busy state | One assignment per worker, best fit among free eligible workers (smallest memory, then disk, then worker id); every unassigned job names its reason: no worker for the architecture, missing capability, insufficient resources, or all eligible workers busy |
 | Publish decision (`publish_decision`) | Previous publish set (or none) and next publish set for one project/repository/arch target | `Publish` with the added/removed/changed/unchanged file lists, or `SkipUnchanged` when republishing would change nothing |
 | rpmmd metadata (`write_rpmmd`) | Publish set plus one typed package-header input per artifact, a repomd revision, and a timestamp | Deterministic uncompressed `repomd.xml` and `primary.xml`; header inputs and the publish set must agree exactly or the write is refused |
+| Publish signing (`sign_publish_set` / `verify_publish_set`) | A publish set, a caller-owned signer or verifier, and the signing time | A `SignatureRecord` binding the canonical index digest, or a refusal naming the mismatch: key, algorithm, validity window, index digest, or signature |
 
 Architecture names, project and repository names, and artifact
 kinds are opaque strings owned by the caller. Job ids are opaque;
@@ -168,11 +169,38 @@ candidate when the caller supplies one, and persists state.
   later candidates for the old target fail until re-marked.
 - `MemoryStore` and `MemoryTransport` are in-memory trait
   implementations for tests and single-process callers.
+## Publisher signing
+
+`sign_publish_set` signs the SHA-256 digest of the canonical
+index through a caller-owned `Signer`; `verify_publish_set`
+judges a `SignatureRecord` against a publish set through a
+caller-owned `Verifier`. The signed payload binds the key id,
+the algorithm, the signing time, and the index digest, so a
+third party cannot alter those fields or transplant a record
+to another key or set. The binding does not prove when signing
+happened: the key holder can sign a payload claiming any
+`signed_at` inside the validity window at any later time. The
+record serializes to a deterministic canonical text
+form and parses back strictly: anything not byte-identical to
+the canonical form is refused.
+
+Validity is judged at signing time: a signature counts when
+`signed_at` falls inside the key validity window, bounds
+included. Signing outside the window is refused, and the key
+expiring after signing does not invalidate the record —
+verification takes no current-time input.
 
 ## Boundaries
 
-- Signing keys never enter the core. A signer consumes the
-  canonical index or the published artifacts outside this crate.
+- Signing keys never enter the core. Key custody (file,
+  service, HSM) and the signature algorithm belong to the
+  `Signer` / `Verifier` implementation outside this crate;
+  the core passes payload bytes out and takes signature bytes
+  back.
+- Trusted timestamping, key revocation, and freshness or
+  rollback checks are not in this layer. They belong to the
+  custody and consumer layers; a record from this core proves
+  only that the key holder signed the claimed fields.
 - Recipe and buildconfig text parsing stays with the caller and
   the backends; expansion consumes the typed result. Buildinfo
   format writing (OBS buildinfo XML and friends) consumes

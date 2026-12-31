@@ -1941,19 +1941,17 @@ impl TarExtractor {
         // symlinks in member order, then directories
         // deepest first with their modes, so no later
         // write moves a stamped directory.
-        let mut dir_stamps: Vec<(String, PathBuf, u64, StampKind, u32)> = self
-            .stamps
+        let stamps = std::mem::take(&mut self.stamps);
+        let mut dir_stamps: Vec<&(String, PathBuf, u64, StampKind, u32)> = stamps
             .iter()
             .filter(|stamp| stamp.3 == StampKind::Directory)
-            .cloned()
             .collect();
         dir_stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.1.components().count()));
         let mut stale: Option<String> = None;
-        let stamps = self.stamps.clone();
         for (relative, path, mtime, kind, mode) in stamps
             .iter()
             .filter(|stamp| stamp.3 != StampKind::Directory)
-            .chain(dir_stamps.iter())
+            .chain(dir_stamps)
         {
             if let Some(reason) = stamp_replacement(&self.destination, relative, path, *kind) {
                 if self.strict {
@@ -2036,15 +2034,21 @@ fn tar_extract(
     let result = (|| -> Result<StepOutcome, String> {
         let plain_path = staging.join("expanded.tar");
         decompress_archive_to_file(archive.as_str(), &archive_path, &plain_path, env)?;
+        let plain_len = std::fs::metadata(&plain_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        // Every segment parses whole before the
+        // destination is touched: a malformed later
+        // segment refuses with the destination standing
+        // as found, never with an earlier segment
+        // already installed over it.
+        validate_tar_segments_file(&plain_path, plain_len)?;
         std::fs::create_dir_all(&dest_path)
             .map_err(|error| format!("cannot create {}: {error}", dest_path.display()))?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut excluded = 0usize;
         let mut members = 0usize;
         let mut extractor = TarExtractor::new(&dest_path, true, false);
-        let plain_len = std::fs::metadata(&plain_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
         let mut offset = 0u64;
         while offset < plain_len {
             let segment_end = tar_segment_end_file(&plain_path, offset, plain_len)?;
@@ -2110,6 +2114,43 @@ fn tar_extract(
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Parse every segment of the expanded archive file
+/// whole -- headers and member data -- without writing
+/// anywhere, so extraction into a live destination
+/// only starts on an archive already known to parse
+/// end to end.
+fn validate_tar_segments_file(path: &Path, len: u64) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let mut offset = 0u64;
+    while offset < len {
+        let segment_end = tar_segment_end_file(path, offset, len)?;
+        if segment_end <= offset {
+            break;
+        }
+        let mut segment = std::fs::File::open(path)
+            .map_err(|error| format!("cannot read expanded archive: {error}"))?;
+        segment
+            .seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("cannot read expanded archive: {error}"))?;
+        let mut archive_reader = tar::Archive::new(segment.take(segment_end - offset));
+        for entry in archive_reader
+            .entries()
+            .map_err(|error| format!("cannot list tar: {error}"))?
+        {
+            let mut entry = entry.map_err(|error| format!("cannot read tar entry: {error}"))?;
+            let member = entry
+                .path()
+                .map_err(|error| format!("cannot read tar entry path: {error}"))?
+                .to_string_lossy()
+                .into_owned();
+            std::io::copy(&mut entry, &mut std::io::sink())
+                .map_err(|error| format!("cannot read tar member {member}: {error}"))?;
+        }
+        offset = segment_end;
+    }
+    Ok(())
 }
 
 /// End of the tar segment starting at `offset` in the
@@ -4627,6 +4668,45 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn tar_extract_bad_second_segment_preserves_destination() {
+        let root = temp_root("tar-bad-second");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"old").unwrap();
+        let member = |path: &str, data: &[u8]| TarEntryData {
+            path: path.to_owned(),
+            mode: 0o644,
+            mtime: 5,
+            kind: tar::EntryType::Regular,
+            link: None,
+            data: data.to_vec(),
+        };
+        // Valid first segment, then a second segment
+        // whose header checksum no longer matches its
+        // contents: the archive is malformed as a whole
+        // and nothing from the first segment may land.
+        let mut archive =
+            write_tar(&[member("keep.txt", b"new"), member("added.txt", b"x")], 10).unwrap();
+        let mut second = write_tar(&[member("later.txt", b"y")], 10).unwrap();
+        second[0] ^= 0xff;
+        archive.extend(second);
+        std::fs::write(root.join("a.tar"), archive).unwrap();
+        let error = tar_extract(
+            &root,
+            "test",
+            &PosixPath::new("/a.tar").unwrap(),
+            &PosixPath::new("/dest").unwrap(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty(), "{error}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"old");
+        assert!(!dest.join("added.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

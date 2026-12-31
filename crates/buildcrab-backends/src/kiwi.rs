@@ -3460,10 +3460,19 @@ mod tests {
                 "{name}"
             );
         }
-        // Artifacts carry the stock redirect mode
+        // The uncompressed archive is pinned 0644;
+        // the sidecars carry the stock redirect mode
         // (0666 & ~umask) of the engine process.
+        assert_eq!(
+            std::fs::metadata(target.join("img.docker.tar"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "img.docker.tar mode"
+        );
         for name in [
-            "img.docker.tar",
             "img.docker.containerinfo",
             "img.docker.cdx.json",
             "img.docker.spdx.json",

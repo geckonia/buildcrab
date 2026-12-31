@@ -1131,15 +1131,25 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
         if movable.is_empty() {
             return Err("kiwi bundle produced no files".into());
         }
-        // Every replacement name and destination shape
-        // is judged before any target file is touched:
-        // an existing directory at a destination refuses
+        // Every replacement name, staging shape, and
+        // destination shape is judged before any target
+        // file is touched: a staged directory or an
+        // existing directory at a destination refuses
         // here, never after an earlier rename already
         // replaced its target.
         let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         for name in &movable {
             let from = sanitised_bare_join(&bundle_dir, name).map_err(|error| error.to_string())?;
             let to = sanitised_bare_join(&target_dir, name).map_err(|error| error.to_string())?;
+            if std::fs::symlink_metadata(&from)
+                .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "bundle staging {} is a directory; refusing",
+                    from.display()
+                ));
+            }
             if std::fs::symlink_metadata(&to)
                 .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
                 .unwrap_or(false)
@@ -1151,56 +1161,24 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
             }
             moves.push((from, to));
         }
-        // Old target files move to a backup inside the
-        // staging directory first and replacements move
-        // in after: a failure part-way rolls every
-        // moved replacement back out and restores the
-        // old files, so the target never stands half
-        // replaced. The backup leaves with the staging
-        // directory on success.
-        let backup_dir = bundle_dir.join(".bundle-backup");
-        std::fs::create_dir(&backup_dir)
-            .map_err(|error| io_error("cannot create bundle backup in", &bundle_dir, &error))?;
-        let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut moved_in: Vec<PathBuf> = Vec::new();
-        let commit = (|| -> Result<(), String> {
-            for (_, to) in &moves {
-                if std::fs::symlink_metadata(to).is_ok() {
-                    let backup =
-                        backup_dir.join(to.file_name().expect("bundle destination carries a name"));
-                    std::fs::rename(to, &backup)
-                        .map_err(|error| io_error("cannot back up bundle file", to, &error))?;
-                    backed_up.push((backup, to.clone()));
-                }
-            }
-            for (from, to) in &moves {
-                std::fs::rename(from, to)
-                    .map_err(|error| io_error("cannot move bundle file", from, &error))?;
-                moved_in.push(to.clone());
-            }
-            Ok(())
-        })();
-        if let Err(error) = commit {
-            for to in &moved_in {
-                let _ = std::fs::remove_file(to);
-            }
-            for (backup, to) in &backed_up {
-                let _ = std::fs::rename(backup, to);
-            }
-            return Err(error);
-        }
-        // Replacements stand; stale plain files the
-        // bundle did not replace leave now, and only now.
+        // Stale plain files the bundle does not replace
+        // are judged now too, so the whole publication
+        // -- replacements in, stale out -- commits or
+        // rolls back as one set.
+        let mut stale: Vec<PathBuf> = Vec::new();
         for name in entries(&target_dir)? {
             if movable.contains(&name) {
                 continue;
             }
             let path = target_dir.join(&name);
             if path.is_file() && !is_symlink(&path) {
-                std::fs::remove_file(&path)
-                    .map_err(|error| io_error("cannot remove", &path, &error))?;
+                stale.push(path);
             }
         }
+        let backup_dir = bundle_dir.join(".bundle-backup");
+        std::fs::create_dir(&backup_dir)
+            .map_err(|error| io_error("cannot create bundle backup in", &bundle_dir, &error))?;
+        commit_bundle_moves(&moves, &stale, &backup_dir)?;
         Ok(())
     })();
     match result {
@@ -1217,6 +1195,114 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
             bundle_dir.display()
         )),
     }
+}
+
+/// Publish judged bundle moves as one set: old target
+/// files move to a backup inside the staging directory
+/// first, replacements move in, stale files move to the
+/// backup last. A failure part-way rolls every moved
+/// replacement back to staging and restores the old
+/// files, so the target never stands half replaced; the
+/// backup leaves with the staging directory on success.
+/// Rollback failures are reported, naming the backup
+/// path that still holds the old file.
+fn commit_bundle_moves(
+    moves: &[(PathBuf, PathBuf)],
+    stale: &[PathBuf],
+    backup_dir: &Path,
+) -> Result<(), String> {
+    let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut moved_in: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let commit = (|| -> Result<(), String> {
+        for (_, to) in moves {
+            if std::fs::symlink_metadata(to).is_ok() {
+                let backup =
+                    backup_dir.join(to.file_name().expect("bundle destination carries a name"));
+                std::fs::rename(to, &backup)
+                    .map_err(|error| io_error("cannot back up bundle file", to, &error))?;
+                backed_up.push((backup, to.clone()));
+            }
+        }
+        for (from, to) in moves {
+            std::fs::rename(from, to)
+                .map_err(|error| io_error("cannot move bundle file", from, &error))?;
+            moved_in.push((from.clone(), to.clone()));
+        }
+        if !stale.is_empty() {
+            let stale_dir = backup_dir.join("stale");
+            std::fs::create_dir(&stale_dir)
+                .map_err(|error| io_error("cannot create bundle backup in", backup_dir, &error))?;
+            for path in stale {
+                let backup =
+                    stale_dir.join(path.file_name().expect("stale bundle file carries a name"));
+                std::fs::rename(path, &backup)
+                    .map_err(|error| io_error("cannot remove stale bundle file", path, &error))?;
+                backed_up.push((backup, path.clone()));
+            }
+        }
+        Ok(())
+    })();
+    match commit {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let rollback = rollback_bundle(&moved_in, &backed_up);
+            if rollback.is_empty() {
+                Err(error)
+            } else {
+                Err(format!(
+                    "{error}; rollback incomplete: {}",
+                    rollback.join("; ")
+                ))
+            }
+        }
+    }
+}
+
+/// Undo a part-committed bundle publication: moved
+/// replacements rename back to staging (a directory
+/// shape included -- `remove_file` would strand it and
+/// block the restore), then backed-up old files rename
+/// back over their names. Every failure is returned,
+/// naming the backup path still holding the old file.
+fn rollback_bundle(
+    moved_in: &[(PathBuf, PathBuf)],
+    backed_up: &[(PathBuf, PathBuf)],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (from, to) in moved_in.iter().rev() {
+        if let Err(error) = std::fs::rename(to, from) {
+            failures.push(format!(
+                "cannot move {} back to {}: {error}",
+                to.display(),
+                from.display()
+            ));
+            // Clear the name anyway so the backed-up
+            // original can still restore over it.
+            let cleared = if std::fs::symlink_metadata(to)
+                .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                std::fs::remove_dir_all(to)
+            } else {
+                std::fs::remove_file(to)
+            };
+            if let Err(error) = cleared
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                failures.push(format!("cannot clear {}: {error}", to.display()));
+            }
+        }
+    }
+    for (backup, to) in backed_up.iter().rev() {
+        if let Err(error) = std::fs::rename(backup, to) {
+            failures.push(format!(
+                "cannot restore {} from backup {}: {error}",
+                to.display(),
+                backup.display()
+            ));
+        }
+    }
+    failures
 }
 
 /// Copy an expanded stream to `out`, refusing once it
@@ -1559,34 +1645,66 @@ enum Replaced {
     Backup(PathBuf),
 }
 
-fn restore_made(made: &[MadeFile]) {
+/// Restore the pre-run shape of every made file,
+/// returning each failure instead of discarding it: a
+/// backup that could not rename back is named, so the
+/// only copy of the old file is never silently lost.
+fn restore_made(made: &[MadeFile]) -> Vec<String> {
+    fn clear(path: &Path, failures: &mut Vec<String>) {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("cannot clear {}: {error}", path.display()));
+        }
+    }
+    let mut failures = Vec::new();
     for file in made.iter().rev() {
         match &file.replaced {
-            Replaced::Absent => {
-                let _ = std::fs::remove_file(&file.path);
-            }
-            Replaced::Bytes { bytes, mode } => {
-                if write_atomic(&file.path, bytes).is_ok()
-                    && let Some(mode) = mode
-                {
-                    let _ = set_mode(&file.path, *mode);
+            Replaced::Absent => clear(&file.path, &mut failures),
+            Replaced::Bytes { bytes, mode } => match write_atomic(&file.path, bytes) {
+                Ok(()) => {
+                    if let Some(mode) = mode
+                        && let Err(error) = set_mode(&file.path, *mode)
+                    {
+                        failures.push(format!(
+                            "cannot restore mode of {}: {error}",
+                            file.path.display()
+                        ));
+                    }
                 }
-            }
+                Err(error) => {
+                    failures.push(format!("cannot restore {}: {error}", file.path.display()))
+                }
+            },
             Replaced::Symlink(target) => {
-                let _ = std::fs::remove_file(&file.path);
+                clear(&file.path, &mut failures);
                 #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(target, &file.path);
+                if let Err(error) = std::os::unix::fs::symlink(target, &file.path) {
+                    failures.push(format!(
+                        "cannot restore symlink {}: {error}",
+                        file.path.display()
+                    ));
                 }
                 #[cfg(not(unix))]
-                let _ = target;
+                failures.push(format!(
+                    "cannot restore symlink {} to {} on this platform",
+                    file.path.display(),
+                    target.display()
+                ));
             }
             Replaced::Backup(backup) => {
-                let _ = std::fs::remove_file(&file.path);
-                let _ = std::fs::rename(backup, &file.path);
+                clear(&file.path, &mut failures);
+                if let Err(error) = std::fs::rename(backup, &file.path) {
+                    failures.push(format!(
+                        "cannot restore {} from backup {}: {error}",
+                        file.path.display(),
+                        backup.display()
+                    ));
+                }
             }
         }
     }
+    failures
 }
 
 /// Success path for moved-aside originals: the backups
@@ -1833,7 +1951,7 @@ fn sbom_generate(
     spec: &SbomSpec,
 ) -> Result<(), String> {
     let mut made: Vec<MadeFile> = Vec::new();
-    let result = (|| -> Result<(), String> {
+    let mut result = (|| -> Result<(), String> {
         match target {
             SbomTarget::Archive {
                 archive,
@@ -1914,6 +2032,7 @@ fn sbom_generate(
         // A later format failing restores any
         // pre-existing sidecar this run replaced and
         // removes sidecars it created new.
+        let rollback = restore_made(&made);
         ctx.line(
             serde_json::json!({
                 "record": "sbom-generate",
@@ -1924,7 +2043,10 @@ fn sbom_generate(
             })
             .to_string(),
         );
-        restore_made(&made);
+        if !rollback.is_empty() {
+            result = result
+                .map_err(|error| format!("{error}; rollback incomplete: {}", rollback.join("; ")));
+        }
     } else {
         discard_made(&made);
     }
@@ -1942,7 +2064,7 @@ fn kiwi_container_postprocess(
         return Err(format!("target directory {} is missing", dir.display()));
     }
     let mut made: Vec<MadeFile> = Vec::new();
-    let result = (|| -> Result<(), String> {
+    let mut result = (|| -> Result<(), String> {
         for name in entries(&dir)? {
             if !(name.ends_with(".docker.tar.xz") || name.ends_with(".oci.tar.xz")) {
                 continue;
@@ -2068,6 +2190,7 @@ fn kiwi_container_postprocess(
         Ok(())
     })();
     if result.is_err() && !made.is_empty() {
+        let rollback = restore_made(&made);
         ctx.line(
             serde_json::json!({
                 "record": "kiwi-container-postprocess",
@@ -2078,7 +2201,10 @@ fn kiwi_container_postprocess(
             })
             .to_string(),
         );
-        restore_made(&made);
+        if !rollback.is_empty() {
+            result = result
+                .map_err(|error| format!("{error}; rollback incomplete: {}", rollback.join("; ")));
+        }
     } else {
         discard_made(&made);
     }
@@ -2904,6 +3030,103 @@ mod tests {
         assert!(error.contains("existing directory"), "{error}");
         assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"old a");
         assert!(target.join("b.txt").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_bundle_staged_directory_refuses_before_moving() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("bundle-staged-dir");
+        let target = root.join("kiwi");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.txt"), b"old a").unwrap();
+        std::fs::write(target.join("b.txt"), b"old b").unwrap();
+        let stub_dir = root.join("stub");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub = stub_dir.join("kiwi-ng");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --bundle-dir ]; then dir=$2; fi\n  shift\ndone\nmkdir \"$dir/a.txt\"\nprintf 'new b' > \"$dir/b.txt\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let error = run_image_operation(
+            &ImageOperation::KiwiBundle {
+                target: posix("/kiwi"),
+                bundle_id: "test".into(),
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("is a directory"), "{error}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"old b");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundle_commit_failure_after_first_move_rolls_back() {
+        let root = temp_root("bundle-rollback");
+        let staging = root.join("staging");
+        let target = root.join("target");
+        let backup = root.join("backup");
+        std::fs::create_dir_all(staging.join("sub")).unwrap();
+        std::fs::write(staging.join("sub/inner"), b"new").unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("sub"), b"old sub").unwrap();
+        std::fs::write(target.join("b.txt"), b"old b").unwrap();
+        std::fs::write(target.join("stale.txt"), b"stale").unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        // A staged directory moves in first, then the
+        // second source is missing: the directory
+        // renames back to staging and every backed-up
+        // original restores, stale file included.
+        let moves = vec![
+            (staging.join("sub"), target.join("sub")),
+            (staging.join("missing"), target.join("b.txt")),
+        ];
+        let error = commit_bundle_moves(&moves, &[target.join("stale.txt")], &backup).unwrap_err();
+        assert!(error.contains("cannot move bundle file"), "{error}");
+        assert_eq!(std::fs::read(target.join("sub")).unwrap(), b"old sub");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"old b");
+        assert_eq!(std::fs::read(target.join("stale.txt")).unwrap(), b"stale");
+        assert_eq!(std::fs::read(staging.join("sub/inner")).unwrap(), b"new");
+        // Failure while clearing stale files rolls the
+        // replacements and the already-cleared stale
+        // file back the same way.
+        let moves = vec![(staging.join("sub"), target.join("sub"))];
+        let error = commit_bundle_moves(
+            &moves,
+            &[target.join("stale.txt"), target.join("missing-stale")],
+            &backup,
+        )
+        .unwrap_err();
+        assert!(error.contains("stale"), "{error}");
+        assert_eq!(std::fs::read(target.join("sub")).unwrap(), b"old sub");
+        assert_eq!(std::fs::read(target.join("stale.txt")).unwrap(), b"stale");
+        assert_eq!(std::fs::read(staging.join("sub/inner")).unwrap(), b"new");
+        // A restore that cannot land reports the backup
+        // path still holding the old file.
+        let failures = rollback_bundle(
+            &[],
+            &[(backup.join("kept"), root.join("no-such-dir/b.txt"))],
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains(&backup.join("kept").display().to_string()),
+            "{failures:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

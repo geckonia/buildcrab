@@ -207,10 +207,12 @@
 //! over an image with no rpm packages. Stock
 //! introspects as root; the modelled step is a typed
 //! image operation the executor runs in the engine
-//! process as root, and the operation unpacks rootless
-//! and chroots the image rpm inside a nested user
-//! namespace (both declared on the job), the output
-//! shape unchanged. A chroot that cannot execute the
+//! process, with its external tools spawned as the
+//! build user (`RunAs::BuildUser`) and its sidecars
+//! handed to that identity, and the operation unpacks
+//! rootless and chroots the image rpm inside a nested
+//! user namespace (both declared on the job), the
+//! output shape unchanged. A chroot that cannot execute the
 //! image rpm (a foreign-arch image) falls back to the
 //! host rpm over the unpacked rootfs, as the kiwi
 //! summaries introspection does, so a cross-platform
@@ -240,7 +242,7 @@ use buildcrab_core::image_operation::{
     ImageOperation, PackageListJob, PackageQuery, PackageSource, SbomSpec, SbomTarget,
 };
 use buildcrab_core::install::Step;
-use buildcrab_core::runner::StepText;
+use buildcrab_core::runner::{RunAs, StepText};
 
 use super::docker_containerinfo::{
     ContainerInfo, Repo, RepoPriority, normalize_tag, sbom_file_name, stock_file_stem,
@@ -249,9 +251,9 @@ use super::docker_containerinfo::{
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
     IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, operation_step,
-    other_artifact_spec, package_identity, package_summaries_enabled, parse_dockerarg, read_recipe,
-    scm_timestamp, staged_recipe_dir, validate_buildflags, validate_distro_settings,
-    validate_image_init, validate_image_plan, workdir,
+    operation_step_as, other_artifact_spec, package_identity, package_summaries_enabled,
+    parse_dockerarg, read_recipe, scm_timestamp, staged_recipe_dir, validate_buildflags,
+    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
 };
 
 /// The docker backend.
@@ -1411,7 +1413,9 @@ fn pkgsummaries_requested(request: &BuildRequest) -> Result<bool, BackendError> 
 }
 
 /// The `.packages`/`.basepackages`/`.pkgsummaries`
-/// introspection as a typed operation, modelled on the
+/// introspection as a typed operation run as the
+/// build user (host tools and sidecars carry that
+/// identity, as stock), modelled on the
 /// stock `create_container_package_list` shape: skopeo
 /// through the saved archive's transport to OCI, umoci
 /// unpack rootless, `rpm -qa` with the stock query
@@ -1456,10 +1460,15 @@ fn packages_step(
     if let Some(summaries) = summaries {
         jobs.push(job(archive, transport, PackageQuery::Summaries, summaries)?);
     }
-    operation_step("docker-packages", ImageOperation::PackageLists { jobs })
+    operation_step_as(
+        "docker-packages",
+        ImageOperation::PackageLists { jobs },
+        RunAs::BuildUser,
+    )
 }
 
-/// The SBOM generation as a typed operation: one
+/// The SBOM generation as a typed operation run as
+/// the build user, as the previous host step did: one
 /// `generate_sbom` run per requested format over the
 /// saved archive in stock argv shape, the document
 /// parsed as a JSON record before it publishes to the
@@ -1480,7 +1489,7 @@ fn sbom_step(
     for (format, out) in outputs {
         typed_outputs.push((format.clone(), workdir(out)?));
     }
-    Ok(operation_step(
+    Ok(operation_step_as(
         "docker-sbom",
         ImageOperation::SbomGenerate {
             target: SbomTarget::Archive {
@@ -1500,6 +1509,7 @@ fn sbom_step(
                 exclusive: false,
             },
         },
+        RunAs::BuildUser,
     )?
     .with_host(true))
 }
@@ -4292,10 +4302,10 @@ mod tests {
         // Typed operation shape: rootless unpack and the
         // nested-userns image-rpm chroot ride the job,
         // never a shell script on the step.
-        // The operation runs in the engine process; the
-        // rootless shape rides the job, not the step
-        // identity.
-        assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
+        // The operation runs in the engine process as
+        // the build user for its tools and sidecars;
+        // the rootless shape rides the job.
+        assert_eq!(step.run_as, buildcrab_core::runner::RunAs::BuildUser);
         assert!(record.contains("PackageLists"), "{record}");
         assert!(record.contains("rootless: true"), "{record}");
         assert!(record.contains("nested_chroot: true"), "{record}");
@@ -4485,6 +4495,7 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-sbom")
             .expect("sbom generation step");
+        assert_eq!(step.run_as, RunAs::BuildUser);
         assert!(step.host, "stock generate_sbom runs host-side");
         let record = step_record(step);
         assert!(
@@ -4585,6 +4596,9 @@ mod tests {
                 .iter()
                 .find(|step| step.id == "docker-packages")
                 .expect("packages step");
+            // Host introspection tools and their sidecars
+            // carry the build-user identity, not the engine's.
+            assert_eq!(packages_step.run_as, RunAs::BuildUser);
             let jobs = match &packages_step.image_operation {
                 Some(ImageOperation::PackageLists { jobs }) => jobs,
                 other => panic!("packages operation: {other:?}"),
@@ -4709,6 +4723,7 @@ mod tests {
             .iter()
             .find(|step| step.id == "docker-sbom")
             .expect("sbom generation step");
+        assert_eq!(step.run_as, RunAs::BuildUser);
         let (spec, outputs) = match step.image_operation.clone() {
             Some(ImageOperation::SbomGenerate {
                 target:

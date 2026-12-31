@@ -760,9 +760,13 @@ pub struct Step {
     /// refuses the step instead of substituting a script.
     /// The combination rules match [`StepOp`]: no typed
     /// op, output capture, argv glob, umask, workdir, or
-    /// root-bound mechanism beside it, [`RunAs::Root`]
-    /// only, the step environment alone, and the step
-    /// timeout judged as for a typed op. A `host`
+    /// root-bound mechanism beside it, the step
+    /// environment alone, and the step timeout judged
+    /// as for a typed op. [`RunAs::BuildUser`] is
+    /// honoured, never dropped: the operation's
+    /// external tools spawn as the build user and its
+    /// published sidecars belong to that identity. A
+    /// `host`
     /// declaration is the stock host-side shape and
     /// passes; an install phase refuses.
     pub image_operation: Option<ImageOperation>,
@@ -1093,10 +1097,12 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 /// one step), a workdir (operation paths are
 /// root-relative), a login shell, a nested user
 /// namespace, sys-chroot, devtmpfs, and tar xattr
-/// ordering each refuse beside it. It runs as
-/// [`RunAs::Root`] -- the engine identity -- so a
-/// build-user declaration refuses instead of being
-/// dropped. An op beside `host` refuses (its paths are
+/// ordering each refuse beside it. A typed op runs
+/// as [`RunAs::Root`] -- the engine identity -- so a
+/// build-user declaration beside it refuses instead
+/// of being dropped; an image operation honours the
+/// build user for its spawned tools and published
+/// sidecars. An op beside `host` refuses (its paths are
 /// root-relative); an image operation beside `host` is
 /// the stock host-side shape and passes, and beside an
 /// install phase refuses, where an op install phase
@@ -1146,7 +1152,7 @@ pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
         "a umask beside a typed operation"
     } else if step.workdir.is_some() {
         "a workdir beside a typed operation"
-    } else if step.run_as != RunAs::Root {
+    } else if step.op.is_some() && step.run_as != RunAs::Root {
         "the build user beside a typed operation"
     } else if step.login_shell {
         "a login shell beside a typed operation"
@@ -4450,6 +4456,9 @@ mod tests {
         // host-side shape; an install-phase op is the
         // bootstrap extraction shape. Both pass.
         assert!(validate_steps(&[image().with_host(true)]).is_ok());
+        // The build user beside an image operation is
+        // honoured for its tools and sidecars.
+        assert!(validate_steps(&[image().with_run_as(RunAs::BuildUser)]).is_ok());
         assert!(
             InstallPlan::new(vec![Step::install_op(
                 "extract",
@@ -4484,7 +4493,6 @@ mod tests {
                 "workdir",
             ),
             (op().with_run_as(RunAs::BuildUser), "build user"),
-            (image().with_run_as(RunAs::BuildUser), "build user"),
             (op().with_host(true), "host"),
             (op().with_login_shell(true), "login shell"),
             (image().with_sys_chroot(true), "sys-chroot"),

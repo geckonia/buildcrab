@@ -2140,7 +2140,11 @@ fn reproducible_step_env(
 /// symlink mtime in the output tree stamps at the
 /// epoch except a tree file hardlinked to the package
 /// pool, top-level regular files pin mode 0644 and
-/// top-level directories 0755.
+/// top-level directories 0755. Shapes the pin cannot
+/// stamp writer-owned -- a top-level symlink or
+/// hardlinked regular file, a special file anywhere
+/// in the tree, an empty output -- record by name
+/// and leave as found instead of refusing.
 fn output_pin_step(other: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
     operation_step(
         "productcompose-output-pin",
@@ -2914,9 +2918,8 @@ packagesets:
         // pins top-level file/directory modes, preserves
         // tree file modes, and leaves a hardlinked pool
         // file's shared inode untouched. A top-level
-        // symlink, a special file, and an empty output
-        // refuse instead of publishing an unmodelled
-        // shape.
+        // symlink or hardlink, a special file, and an
+        // empty output record by name and leave as found.
         let text = format!("{RECIPE}milestone: Beta1\n");
         let (dir, request) = request_with(&text);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();

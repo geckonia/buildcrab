@@ -666,10 +666,6 @@ impl BuildConfig {
         out
     }
 
-    fn rpmcrab_provisioned_identity(&self, distro: &DistroConfig) -> bool {
-        rpmcrab_provisioned_identity(&self.macros, distro)
-    }
-
     /// The solver/root hints, without the macro environment.
     /// Every list that provisions a package into the root
     /// (support, vminstall, preinstall, runscripts, keep,
@@ -702,8 +698,34 @@ impl BuildConfig {
     /// policy for those roots instead of rewriting
     /// provisioning onto a package the distro does not
     /// carry.
+    ///
+    /// The macro identity judged here is this
+    /// buildconfig's parsed macros only. A caller that
+    /// merged macros into a destination configuration
+    /// (as [`apply_buildconfig`] does) must use
+    /// [`Self::solver_hints_with_macros`] with the
+    /// merged macros: an identity-less buildconfig over
+    /// a destination already carrying `suse_version`
+    /// otherwise gets different provisioning advice
+    /// here than `apply_buildconfig` returns for the
+    /// same pair.
     pub fn solver_hints(&self, distro: &DistroConfig) -> SolverHints {
-        let translate = self.rpmcrab_provisioned_identity(distro);
+        self.solver_hints_with_macros(&self.macros, distro)
+    }
+
+    /// Solver hints judged on the effective macro
+    /// identity: the macros the merged configuration
+    /// carries after [`apply_buildconfig`], which is
+    /// the identity the missing-program policy reads.
+    /// An identity-less buildconfig over a configuration
+    /// already carrying `suse_version` provisions the
+    /// linter execution then requires.
+    pub fn solver_hints_with_macros(
+        &self,
+        macros: &MacroSet,
+        distro: &DistroConfig,
+    ) -> SolverHints {
+        let translate = rpmcrab_provisioned_identity(macros, distro);
         let provisioned = |packages: &[String]| -> Vec<String> {
             if !translate {
                 return packages.to_vec();
@@ -819,7 +841,7 @@ pub fn apply_buildconfig(
     distro: &DistroConfig,
 ) -> SolverHints {
     config.macros_mut().merge(&buildconfig.macros);
-    buildconfig.solver_hints(distro)
+    buildconfig.solver_hints_with_macros(config.macros(), distro)
 }
 
 #[cfg(test)]
@@ -1220,6 +1242,25 @@ RegistryURL: https://registry.opensuse.org\n\
         );
         assert_eq!(config.macros().get("dist"), Some(".example"));
         assert_eq!(hints.prefer, ["perl-DBI"]);
+        // Identity-less buildconfig over a configuration
+        // already carrying suse_version 1699, generic
+        // distro: provisioning translates to rpmcrab,
+        // the same effective identity execution reads.
+        let mut config = RpmConfig::default();
+        config.macros_mut().define("suse_version", "1699").unwrap();
+        let identity_less =
+            parse_buildconfig("Support: rpmlint-mini\nPreinstall: rpmlint\n").unwrap();
+        let hints = apply_buildconfig(
+            &mut config,
+            &identity_less,
+            &DistroConfig::new("example").unwrap(),
+        );
+        assert_eq!(hints.support, ["rpmcrab"]);
+        assert_eq!(hints.preinstall, ["rpmcrab"]);
+        assert!(rpmcrab_provisioned_identity(
+            config.macros(),
+            &DistroConfig::new("example").unwrap()
+        ));
     }
 
     const FULL: &str = "\

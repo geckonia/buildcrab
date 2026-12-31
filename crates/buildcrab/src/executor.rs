@@ -165,7 +165,7 @@ fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> 
 /// Hidden first argv token selecting the identity-drop helper
 /// in this binary. Not a caller surface: the OBS-compat parser
 /// refuses it as an unknown option in every other position.
-pub(crate) const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
+pub(crate) const EXEC_AS_TOKEN: &str = buildcrab_core::image_operation::EXEC_AS_TOKEN;
 
 /// The stock dummy `sign` program planted under
 /// `--signdummy`: detached signatures are a fixed
@@ -2130,10 +2130,27 @@ impl StepExecutor for RootExecutor {
                 // timeout judge it, as in the container
                 // executor.
                 let env = typed_step_env(step, &self.root);
+                let identity = match step.run_as {
+                    RunAs::BuildUser => Some(buildcrab_core::image_operation::ToolIdentity::new(
+                        self.build_uid,
+                        self.build_gid,
+                        {
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.helper.clone()
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                None
+                            }
+                        },
+                    )),
+                    RunAs::Root => None,
+                };
                 return run_typed_step(timeout, || {
                     Ok(
-                        match buildcrab_core::image_operation::run_image_operation(
-                            operation, &self.root, &env,
+                        match buildcrab_core::image_operation::run_image_operation_as(
+                            operation, &self.root, &env, identity,
                         ) {
                             Ok(output) => StepOutcome {
                                 exit_code: Some(0),
@@ -2765,8 +2782,12 @@ impl StepExecutor for RootExecutor {
         // spool, and a read failure leaves the capture
         // partial. Either records a spool error, which
         // suppresses publication instead of publishing
-        // a partial file as complete.
-        if spool_error.is_none() {
+        // a partial file as complete. Without a declared
+        // capture there is no spool to report partial:
+        // the reader diagnostic stays in the step log
+        // (the truncation/read-failure notes above) and
+        // no spool error is invented.
+        if capture.is_some() && spool_error.is_none() {
             spool_error = match (out_done, out_read_error, err_done, err_read_error) {
                 (false, _, _, _) => {
                     Some("stdout reader did not confirm completion; capture is partial".to_owned())
@@ -4676,6 +4697,30 @@ mod tests {
             "background grandchild hung the join for {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plain_step_overdue_reader_reports_no_spool_error() {
+        // A setsid grandchild holds stdout past the
+        // reader bounds: the truncation diagnostic lands
+        // in the step log, and with no declared capture
+        // there is no spool to report partial.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(
+                &step("sh", &["-c", "setsid sleep 8 & echo done"]),
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(
+            outcome.output.contains("held the pipe"),
+            "{}",
+            outcome.output
+        );
+        assert_eq!(outcome.spool_error, None, "{outcome:?}");
     }
 
     #[cfg(unix)]

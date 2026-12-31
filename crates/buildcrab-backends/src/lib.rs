@@ -56,7 +56,7 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, RootPreparation};
 use buildcrab_core::install::{InstallPhase, Step, StepOp};
-use buildcrab_core::runner::{PosixPath, StepText};
+use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
 /// Engine host arch in RPM spelling: Rust target names
 /// and RPM arches differ even natively (a little-endian
@@ -1708,8 +1708,18 @@ pub(crate) fn operation_step(
     id: &str,
     operation: buildcrab_core::image_operation::ImageOperation,
 ) -> Result<Step, BackendError> {
-    // The operation runs in the engine process, so the
-    // step declares root, never the build user.
+    operation_step_as(id, operation, RunAs::Root)
+}
+
+/// An image-operation step declaring `run_as`: the
+/// engine logic stays in the engine process, while
+/// the operation's external tools spawn as that
+/// identity and its published sidecars belong to it.
+pub(crate) fn operation_step_as(
+    id: &str,
+    operation: buildcrab_core::image_operation::ImageOperation,
+    run_as: RunAs,
+) -> Result<Step, BackendError> {
     Ok(Step::new(
         id,
         buildcrab_core::Stage::Build,
@@ -1718,6 +1728,7 @@ pub(crate) fn operation_step(
             vec![StepText::literal(operation.name())],
         )?,
     )
+    .with_run_as(run_as)
     .with_image_operation(operation))
 }
 
@@ -2054,6 +2065,7 @@ mod tests {
         for step in &steps {
             assert!(step.env.is_empty(), "{} env", step.id);
             assert_eq!(step.command.program(), "rpm", "{}", step.id);
+            assert!(step.umask.is_none(), "{} umask", step.id);
         }
         // Judged epoch with no declared epoch beside it
         // (the kiwi container-timestamp flag shape): both
@@ -2100,6 +2112,7 @@ mod tests {
                 step.id
             );
             assert!(!step.env.contains_key("TZ"), "{} env", step.id);
+            assert!(step.umask.is_none(), "{} umask", step.id);
         }
     }
 

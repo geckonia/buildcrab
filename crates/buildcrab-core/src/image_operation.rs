@@ -163,6 +163,9 @@ pub enum ImageOperation {
     SbomGenerate { target: SbomTarget, spec: SbomSpec },
     /// Pin one container archive wrapper (docker): retar
     /// an OCI archive, then pin the file mode and mtime.
+    /// A symlinked, non-regular, or hardlinked archive,
+    /// and an OCI wrapper that cannot retar, refuse by
+    /// name under the declared epoch.
     ArchivePin {
         archive: PosixPath,
         epoch: u64,
@@ -175,8 +178,11 @@ pub enum ImageOperation {
     /// by name; nothing pins as found.
     KiwiArchivePin { dir: PosixPath, epoch: u64 },
     /// Pin writer-owned output shape at an epoch:
-    /// top-level regular files, or the whole product
-    /// tree when `tree` is set.
+    /// top-level regular files (a top-level symlink or
+    /// directory pins its own mtime; a special or
+    /// hardlinked file, an empty output, and a missing
+    /// or empty beside directory refuse by name), or
+    /// the whole product tree when `tree` is set.
     OutputPin {
         dirs: Vec<PosixPath>,
         epoch: u64,
@@ -435,26 +441,35 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
         } => {
             // Ancestors are contained; the final
             // component is judged here. A symlinked,
-            // non-regular, or hardlinked archive pins as
-            // found, recorded, whichever way a link
-            // resolves and whether or not it would
-            // retar: retar never opens or replaces it
-            // and the pin never chmods or stamps through
-            // a shared inode, the same record the kiwi
-            // archive pin makes.
+            // non-regular, or hardlinked archive refuses
+            // by name under the declared epoch, whichever
+            // way a link resolves and whether or not it
+            // would retar: retar never opens or replaces
+            // it and the pin never chmods or stamps
+            // through a shared inode, and publishing the
+            // wrapper unpinned beside a reproducible
+            // claim is the shape the kiwi archive pin
+            // refuses the same way.
             let archive = ctx.resolve(archive)?;
-            if let Some(detail) = archive_pin_skip_detail(&archive) {
-                record_archive_pin_skipped(ctx, &archive, detail.to_owned());
-                return Ok(());
+            if let Some(detail) = archive_pin_refusal_detail(&archive) {
+                return Err(format!(
+                    "archive {} {detail}; refusing instead of publishing \
+                     it unpinned under the declared epoch",
+                    archive.display()
+                ));
             }
             ctx.contained(&archive)?;
             if *oci {
-                // A wrapper shape that cannot retar pins
-                // as found, recorded, instead of failing
-                // the pin whole.
-                if let Err(error) = retar_pinned(&archive, *epoch) {
-                    record_archive_pin_skipped(ctx, &archive, error);
-                }
+                // A wrapper shape that cannot retar
+                // refuses by name; the original bytes
+                // stand and nothing publishes unpinned.
+                retar_pinned(&archive, *epoch).map_err(|error| {
+                    format!(
+                        "archive {} cannot retar under the declared \
+                         epoch: {error}; refusing",
+                        archive.display()
+                    )
+                })?;
             }
             pin_file(&archive, *epoch)
         }
@@ -490,39 +505,26 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Why an archive pins as found instead of retarring
-/// and pinning: a symlink (retar would replace the
-/// link, the pin would chmod through it), a
-/// non-regular file (retar would open a special file,
-/// the pin would stamp it), or a hardlink (the pin
-/// would chmod and stamp the shared inode through
-/// every other name, inside the root or outside it).
-/// A missing archive is none of these: it errors as
-/// before instead of recording as found.
-fn archive_pin_skip_detail(path: &Path) -> Option<&'static str> {
+/// Why an archive refuses instead of retarring and
+/// pinning: a symlink (retar would replace the link,
+/// the pin would chmod through it), a non-regular
+/// file (retar would open a special file, the pin
+/// would stamp it), or a hardlink (the pin would
+/// chmod and stamp the shared inode through every
+/// other name, inside the root or outside it). A
+/// missing archive is none of these: it errors as
+/// before.
+fn archive_pin_refusal_detail(path: &Path) -> Option<&'static str> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink() {
-        Some("archive is a symlink")
+        Some("is a symlink")
     } else if !metadata.is_file() {
-        Some("archive is not a regular file")
+        Some("is not a regular file")
     } else if hardlinked(path) {
-        Some("archive is hardlinked, shared inode left as found")
+        Some("is hardlinked, shared inode left as found")
     } else {
         None
     }
-}
-
-/// One machine record for an archive left as found.
-fn record_archive_pin_skipped(ctx: &mut Context<'_>, archive: &Path, detail: String) {
-    ctx.line(
-        serde_json::json!({
-            "record": "archive-pin",
-            "archive": archive.file_name().map(|name| name.to_string_lossy().into_owned()),
-            "retar": "skipped-as-found",
-            "detail": detail,
-        })
-        .to_string(),
-    );
 }
 
 /// Set `mode` without following a final symlink: a
@@ -2928,7 +2930,7 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
     renamed
 }
 
-// ---- kiwi archive-internal pin (slice C) ----
+// ---- kiwi archive-internal pin ----
 //
 // Pin-or-refuse internal pinning for the offline kiwi
 // archive types (docker, oci, wsl, appx, tbz) under a
@@ -2968,8 +2970,22 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
 //   and the stored/deflate choice stay, deflate
 //   recompresses at a fixed level. A nested root
 //   archive member (tar, tar.gz, tbz) pins through
-//   the same root pin; a signed appx shape refuses
-//   because pinning would invalidate the signature.
+//   the same root pin; a nested archive under an
+//   unmodelled compression (zip, xz, zstd and kin,
+//   by name or by content magic) refuses, as does a
+//   signed appx shape, because pinning would
+//   invalidate the signature.
+// - Legacy docker members judge whole: a layer
+//   `json` pins every modelled timestamp field and
+//   refuses an unmodelled timestamp string, `VERSION`
+//   carries only its declared version text, and
+//   `repositories` is a judged tag map. A duplicate
+//   JSON key in a canonicalised document refuses
+//   instead of collapsing silently. Travelling
+//   checksum sidecars beyond `.sha256` regenerate in
+//   their modelled shape; a signature sidecar and an
+//   archive-name variant beside the modelled archive
+//   refuse.
 // - gzip headers pin mtime at the epoch with no
 //   filename at a fixed level; bzip2 recompresses
 //   at a fixed level (the format carries no stamp).
@@ -2999,9 +3015,216 @@ fn kiwi_pin_is_archive(name: &str) -> bool {
         || name.ends_with(".wsl")
 }
 
+/// Whether a top-level name beside a modelled kiwi
+/// archive is an archive shape the pin does not
+/// model: a modelled suffix in another case, a
+/// modelled archive under another compression, or
+/// another archive/compressed-artifact suffix whose
+/// internal timestamps would ride unpinned.
+fn kiwi_archive_variant(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if kiwi_pin_is_archive(&lower) {
+        return true;
+    }
+    [
+        ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst",
+        ".zip", ".gz", ".bz2", ".xz", ".zst", ".lzma", ".7z", ".rar", ".cab",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+/// The archive a checksum/signature record name
+/// records over, when its stem names a pinned
+/// archive (case-insensitively, as the sidecar
+/// suffix itself may vary in case).
+fn kiwi_record_archive<'a>(
+    name: &str,
+    archives: &'a [String],
+    suffixes: &[&str],
+) -> Option<&'a String> {
+    let lower = name.to_ascii_lowercase();
+    let stem = suffixes
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))?;
+    archives
+        .iter()
+        .find(|archive| archive.to_ascii_lowercase() == stem)
+}
+
+/// One travelling checksum sidecar beyond the stock
+/// `<archive>.sha256`: another algorithm beside its
+/// archive, or a sums record naming archives among
+/// its lines. It regenerates over the pinned bytes
+/// in its modelled shape or refuses.
+struct KiwiChecksumSidecar {
+    name: String,
+    algo: PcAlgo,
+    stem_archive: Option<String>,
+}
+
+fn kiwi_checksum_sidecars(names: &[String], archives: &[String]) -> Vec<KiwiChecksumSidecar> {
+    let mut sidecars = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        let sums_algo = match lower.strip_suffix(".txt").unwrap_or(&lower) {
+            "sha256sums" => Some(PcAlgo::Sha256),
+            "sha512sums" => Some(PcAlgo::Sha512),
+            "sha1sums" => Some(PcAlgo::Sha1),
+            "md5sums" => Some(PcAlgo::Md5),
+            _ => None,
+        };
+        if let Some(algo) = sums_algo {
+            sidecars.push(KiwiChecksumSidecar {
+                name: name.clone(),
+                algo,
+                stem_archive: None,
+            });
+            continue;
+        }
+        for (suffix, algo) in [
+            (".sha256sum", PcAlgo::Sha256),
+            (".sha512", PcAlgo::Sha512),
+            (".sha1", PcAlgo::Sha1),
+            (".md5", PcAlgo::Md5),
+            // A case-variant `.SHA256` regenerates in
+            // shape; the exact stock name rewrites
+            // through `write_sha256_sidecar` instead.
+            (".sha256", PcAlgo::Sha256),
+        ] {
+            if let Some(archive) = kiwi_record_archive(name, archives, &[suffix]) {
+                if name != &format!("{archive}.sha256") {
+                    sidecars.push(KiwiChecksumSidecar {
+                        name: name.clone(),
+                        algo,
+                        stem_archive: Some(archive.clone()),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    sidecars
+}
+
+/// Stream one staged archive into a digest.
+fn kiwi_digest_file(path: &Path, algo: PcAlgo) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| io_error("cannot open", path, &error))?;
+    let mut hasher = PcHasher::new(algo);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Regenerate one kiwi checksum sidecar over the
+/// pinned archive digests, in the modelled shapes
+/// the productcompose pin regenerates (the
+/// `sha256sum` line, the BSD line, a `name: digest`
+/// line, and a bare digest beside its archive). A
+/// record naming only plain files stands; an
+/// unmodelled shape naming a pinned archive, or a
+/// bare digest in a sums record, refuses.
+fn kiwi_regen_checksum(
+    text: &str,
+    sidecar: &KiwiChecksumSidecar,
+    archives: &[String],
+    digests: &BTreeMap<(String, usize), String>,
+) -> Result<Vec<u8>, String> {
+    let algo = sidecar.algo;
+    let digest_of = |archive: &str| -> String {
+        digests
+            .get(&(archive.to_owned(), algo.digest_len()))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let is_hex = |value: &str| {
+        value.len() == algo.digest_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let pinned = pc_map_lines(text, |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(line.to_owned());
+        }
+        if is_hex(trimmed) {
+            return match &sidecar.stem_archive {
+                Some(archive) => Ok(line.replacen(trimmed, &digest_of(archive), 1)),
+                None => Err(format!(
+                    "{}: bare digest in a sums record beside a pinned \\
+                     archive cannot be judged; refusing",
+                    sidecar.name
+                )),
+            };
+        }
+        let bsd = (|| {
+            let open = trimmed.find(" (")?;
+            let close = trimmed.find(") = ")?;
+            let digest = trimmed[close + 4..].trim();
+            if PcAlgo::from_name(&trimmed[..open]) == Some(algo) && is_hex(digest) {
+                Some((digest.to_owned(), trimmed[open + 2..close].to_owned()))
+            } else {
+                None
+            }
+        })();
+        let standard = (|| {
+            let (digest, rest) = trimmed.split_once(char::is_whitespace)?;
+            let name = rest
+                .trim_start()
+                .strip_prefix('*')
+                .unwrap_or(rest.trim_start());
+            if is_hex(digest) && !name.is_empty() {
+                Some((digest.to_owned(), name.trim().to_owned()))
+            } else {
+                None
+            }
+        })();
+        let colon = (|| {
+            let (name, digest) = trimmed.rsplit_once(": ")?;
+            if is_hex(digest.trim()) {
+                Some((digest.trim().to_owned(), name.trim().to_owned()))
+            } else {
+                None
+            }
+        })();
+        match bsd.or(standard).or(colon) {
+            Some((digest, named)) => {
+                let basename = named.rsplit('/').next().unwrap_or(&named);
+                match archives.iter().find(|archive| archive.as_str() == basename) {
+                    Some(archive) => Ok(line.replacen(&digest, &digest_of(archive), 1)),
+                    None => Ok(line.to_owned()),
+                }
+            }
+            None => {
+                if sidecar.stem_archive.is_some()
+                    || archives
+                        .iter()
+                        .any(|archive| line.contains(archive.as_str()))
+                {
+                    Err(format!(
+                        "{}: unmodelled checksum format naming a pinned \\
+                         archive; refusing",
+                        sidecar.name
+                    ))
+                } else {
+                    Ok(line.to_owned())
+                }
+            }
+        }
+    })?;
+    Ok(pinned.into_bytes())
+}
+
 /// The kiwi archive pin: pin every offline archive in
 /// the directory internal bytes and wrapper alike,
-/// regenerate each travelling sha256 sidecar, then
+/// regenerate each travelling checksum sidecar, then
 /// pin the top-level artifact files. All archives
 /// transform to same-directory temporaries first, so
 /// a refusal anywhere leaves every original archive
@@ -3037,17 +3260,45 @@ fn kiwi_internal_archive_pin(
     // Judge every top-level shape before any byte
     // moves: a special or hardlinked file refuses by
     // name, an archive that is a symlink, non-regular,
-    // or hardlinked refuses, and a travelling sidecar
-    // in any of those shapes refuses instead of being
-    // written through.
+    // or hardlinked refuses, an archive-name variant
+    // beside the modelled archive refuses, a
+    // signature naming a pinned archive refuses (it
+    // cannot regenerate over the pinned bytes), and a
+    // travelling checksum/signature sidecar that is a
+    // symlink refuses instead of being written
+    // through or publishing a stale record.
     for name in &names {
         let path = dir.join(name);
         let is_archive = kiwi_pin_is_archive(name);
         if is_symlink(&path) {
-            if is_archive {
+            let record = kiwi_record_archive(
+                name,
+                &archives,
+                &[
+                    ".sha256sum",
+                    ".sha256",
+                    ".sha512",
+                    ".sha1",
+                    ".md5",
+                    ".asc",
+                    ".sig",
+                    ".gpg",
+                    ".sign",
+                    ".key",
+                ],
+            )
+            .is_some()
+                || {
+                    let lower = name.to_ascii_lowercase();
+                    matches!(
+                        lower.strip_suffix(".txt").unwrap_or(&lower),
+                        "sha256sums" | "sha512sums" | "sha1sums" | "md5sums"
+                    )
+                };
+            if is_archive || record {
                 return Err(format!(
-                    "kiwi archive {name} is a symlink; refusing instead of \
-                     replacing the link or pinning through it"
+                    "kiwi archive or sidecar {name} is a symlink; refusing \
+                     instead of replacing the link or pinning through it"
                 ));
             }
             continue;
@@ -3065,6 +3316,19 @@ fn kiwi_internal_archive_pin(
             return Err(format!(
                 "top-level {name} is hardlinked; refusing instead of \
                  pinning the shared inode through another name"
+            ));
+        }
+        if !is_archive && kiwi_archive_variant(name) {
+            return Err(format!(
+                "top-level {name} is an unmodelled archive shape beside \
+                 the pinned archive; refusing instead of pinning its \
+                 wrapper mtime alone"
+            ));
+        }
+        if kiwi_record_archive(name, &archives, PC_SIGNATURE_SUFFIXES).is_some() {
+            return Err(format!(
+                "signature/key {name} naming a pinned archive cannot \
+                 regenerate over the pinned bytes; refusing"
             ));
         }
         if is_archive {
@@ -3106,6 +3370,37 @@ fn kiwi_internal_archive_pin(
         kiwi_pin_archive_file(&archive, tmp_file, name, epoch)?;
         staged.push((name.clone(), tmp));
     }
+    // Plan the travelling checksum sidecars beyond
+    // the stock `.sha256` over the staged pinned
+    // bytes, so an unmodelled shape refuses before
+    // any archive publishes.
+    let checksum_sidecars = kiwi_checksum_sidecars(&names, &archives);
+    let mut planned_sidecars: Vec<(String, Vec<u8>)> = Vec::new();
+    if !checksum_sidecars.is_empty() {
+        let mut digests: BTreeMap<(String, usize), String> = BTreeMap::new();
+        for (name, tmp) in &staged {
+            for sidecar in &checksum_sidecars {
+                let key = (name.clone(), sidecar.algo.digest_len());
+                if let std::collections::btree_map::Entry::Vacant(entry) = digests.entry(key) {
+                    entry.insert(kiwi_digest_file(tmp.path(), sidecar.algo)?);
+                }
+            }
+        }
+        for sidecar in &checksum_sidecars {
+            let path = dir.join(&sidecar.name);
+            let bytes = kiwi_read_bounded(&path, &sidecar.name)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                format!(
+                    "{}: checksum sidecar is not UTF-8 text; refusing",
+                    sidecar.name
+                )
+            })?;
+            planned_sidecars.push((
+                sidecar.name.clone(),
+                kiwi_regen_checksum(text, sidecar, &archives, &digests)?,
+            ));
+        }
+    }
     // Publish phase: same-directory renames, sidecar
     // regeneration over the pinned bytes, then the
     // top-level pin.
@@ -3118,6 +3413,9 @@ fn kiwi_internal_archive_pin(
             write_sha256_sidecar(&archive, ctx.owner())?;
         }
     }
+    for (name, bytes) in &planned_sidecars {
+        write_atomic_as(&dir.join(name), bytes, ctx.owner())?;
+    }
     let mut pinned = 0usize;
     for name in entries(&dir)? {
         let path = dir.join(&name);
@@ -3127,7 +3425,10 @@ fn kiwi_internal_archive_pin(
             set_mtime(&path, epoch)?;
             pinned += 1;
         } else if path.is_dir() {
-            continue;
+            // A top-level directory pins its own mtime;
+            // its contents are not artifact files.
+            set_mtime(&path, epoch)?;
+            pinned += 1;
         } else if path.is_file() {
             if hardlinked(&path) {
                 return Err(format!(
@@ -3656,8 +3957,133 @@ fn kiwi_read_json(path: &Path, label: &str) -> Result<serde_json::Value, String>
         ));
     }
     let bytes = std::fs::read(path).map_err(|error| io_error("cannot read", path, &error))?;
+    crate::reproducible::judge_duplicate_json_keys(&bytes, label)?;
     serde_json::from_slice(&bytes)
         .map_err(|error| format!("{label}: json does not parse: {error}; refusing"))
+}
+
+/// Read one bounded legacy text member whole.
+fn kiwi_read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size > KIWI_PIN_JSON_CAP {
+        return Err(format!(
+            "{label}: member over the {KIWI_PIN_JSON_CAP} byte bound; refusing"
+        ));
+    }
+    std::fs::read(path).map_err(|error| io_error("cannot read", path, &error))
+}
+
+/// Whether a JSON key names a timestamp field the pin
+/// models: `created` and its annotation spelling,
+/// build/creation/modification stamps, and the
+/// `_time`/`_date`/`-time`/`-date` families.
+/// `created_by` names a command, not a stamp.
+fn kiwi_is_time_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower == "created_by" {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "created"
+            | "created_at"
+            | "creation_time"
+            | "build_time"
+            | "buildtime"
+            | "timestamp"
+            | "date"
+            | "time"
+            | "modified"
+            | "modification_time"
+            | "generated"
+            | "generation_time"
+    ) || lower.ends_with(".created")
+        || lower.contains("timestamp")
+        || lower.ends_with("_time")
+        || lower.ends_with("_date")
+        || lower.ends_with("-time")
+        || lower.ends_with("-date")
+}
+
+/// Pin one timestamp field value at the epoch in its
+/// own shape: an RFC 3339 or ISO date string, an
+/// epoch-digit string, or an epoch number. Another
+/// shape in a modelled timestamp position refuses.
+fn kiwi_pin_time_value(
+    value: &mut serde_json::Value,
+    epoch: u64,
+    label: &str,
+    key: &str,
+) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+                && (9..=11).contains(&trimmed.len())
+            {
+                *text = epoch.to_string();
+                Ok(())
+            } else if pc_contains_timestamp_shape(trimmed) {
+                *text = kiwi_epoch_rfc3339(epoch);
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label}: {key} is not a modelled timestamp value; refusing"
+                ))
+            }
+        }
+        serde_json::Value::Number(number) => {
+            if number
+                .as_u64()
+                .is_some_and(|value| (100_000_000..=99_999_999_999).contains(&value))
+            {
+                *value = serde_json::Value::from(epoch);
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label}: {key} is not a modelled timestamp value; refusing"
+                ))
+            }
+        }
+        _ => Err(format!("{label}: {key} is not a timestamp value; refusing")),
+    }
+}
+
+/// Walk a JSON document pinning every modelled
+/// timestamp field at the epoch. In `strict` mode (a
+/// legacy layer `json`, unreferenced writer metadata)
+/// a timestamp-shaped string under any other key also
+/// refuses; in a modelled config the recipe's own
+/// strings (environment, commands, tags) stand.
+fn kiwi_pin_time_fields(
+    value: &mut serde_json::Value,
+    epoch: u64,
+    label: &str,
+    strict: bool,
+) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if kiwi_is_time_key(key) {
+                    kiwi_pin_time_value(entry, epoch, label, key)?;
+                } else {
+                    kiwi_pin_time_fields(entry, epoch, label, strict)?;
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for entry in items {
+                kiwi_pin_time_fields(entry, epoch, label, strict)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::String(text) if strict && pc_contains_timestamp_shape(text) => Err(
+            format!("{label}: unmodelled timestamp string {text:?}; refusing"),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Canonical JSON bytes: object keys sort bytewise at
@@ -3712,8 +4138,10 @@ fn kiwi_pin_created_field(
     Ok(())
 }
 
-/// Pin the `org.opencontainers.image.created` entry
-/// of a labels/annotations map when it travels.
+/// Pin every modelled timestamp entry of a
+/// labels/annotations map when it travels: the
+/// `org.opencontainers.image.created` entry and any
+/// sibling build/creation stamp beside it.
 fn kiwi_pin_created_annotation(
     object: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -3724,7 +4152,11 @@ fn kiwi_pin_created_annotation(
         let map = map
             .as_object_mut()
             .ok_or_else(|| format!("{label}: {key} is not an object; refusing"))?;
-        kiwi_pin_created_field(map, "org.opencontainers.image.created", epoch, label)?;
+        for (entry_key, entry) in map.iter_mut() {
+            if kiwi_is_time_key(entry_key) {
+                kiwi_pin_time_value(entry, epoch, label, entry_key)?;
+            }
+        }
     }
     Ok(())
 }
@@ -3740,6 +4172,11 @@ fn kiwi_pin_config(
     diffs: &[(String, String)],
     label: &str,
 ) -> Result<(), String> {
+    // Every modelled timestamp field pins, not only
+    // the top-level `created`: a sibling build stamp
+    // in the config or its labels carries no wall
+    // time past the pin.
+    kiwi_pin_time_fields(value, epoch, label, false)?;
     let object = kiwi_json_object(value, label)?;
     kiwi_pin_created_field(object, "created", epoch, label)?;
     if let Some(config) = object.get_mut("config") {
@@ -4334,14 +4771,27 @@ fn kiwi_pin_docker(
         });
     }
     // Unreferenced members: only the legacy shapes the
-    // pin models may ride.
+    // pin models may ride. A legacy `json`/`VERSION`
+    // rides only in the layer-directory shape
+    // (`<layer>/json`, `<layer>/VERSION`); the same
+    // name at another depth is an unmodelled member.
     for name in wrapper.files.keys() {
         if referenced.contains(name) {
             continue;
         }
+        let layer_member = |leaf: &str| {
+            name.strip_suffix(leaf).is_some_and(|dir| {
+                !dir.is_empty()
+                    && !dir.contains('/')
+                    && dir != "."
+                    && dir
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+        };
         let legacy = name == "repositories"
-            || name.ends_with("/VERSION")
-            || name.ends_with("/json")
+            || layer_member("/VERSION")
+            || layer_member("/json")
             || (hybrid
                 && (name == "index.json"
                     || name == "oci-layout"
@@ -4416,8 +4866,12 @@ fn kiwi_pin_docker(
     for (path, spool) in pinned_configs.values() {
         kiwi_insert_final(&mut files, path.clone(), spool.clone(), label)?;
     }
-    // Legacy members: `json` created stamps pin,
-    // VERSION and repositories carry as declared text.
+    // Legacy members judge whole: a layer `json`
+    // pins every modelled timestamp field and refuses
+    // an unmodelled timestamp string, `VERSION`
+    // carries only its declared version text, and
+    // `repositories` is a judged tag map rendered
+    // canonical with no timestamp string travelling.
     let legacy: Vec<String> = wrapper
         .files
         .keys()
@@ -4432,14 +4886,64 @@ fn kiwi_pin_docker(
         .collect();
     for name in legacy {
         let source = wrapper.files[&name].clone();
+        let member_label = format!("{label} member {name}");
         if name.ends_with("/json") {
-            let mut document = kiwi_read_json(&source, &format!("{label} member {name}"))?;
-            let object = kiwi_json_object(&mut document, &format!("{label} member {name}"))?;
-            kiwi_pin_created_field(object, "created", epoch, &format!("{label} member {name}"))?;
+            let mut document = kiwi_read_json(&source, &member_label)?;
+            kiwi_json_object(&mut document, &member_label)?;
+            kiwi_pin_time_fields(&mut document, epoch, &member_label, true)?;
             let spool = wrapper.spool_bytes(&kiwi_canonical_json(&document))?;
             kiwi_insert_final(&mut files, name, spool, label)?;
-        } else {
+        } else if name.ends_with("/VERSION") {
+            let bytes = kiwi_read_bounded(&source, &member_label)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("{member_label}: VERSION is not UTF-8 text; refusing"))?;
+            let version = text.trim();
+            let declared = !version.is_empty()
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && !version.starts_with('.')
+                && !version.ends_with('.')
+                && !version.contains("..");
+            if !declared {
+                return Err(format!(
+                    "{member_label}: unmodelled VERSION content; refusing \
+                     instead of carrying it verbatim"
+                ));
+            }
             kiwi_insert_final(&mut files, name, source, label)?;
+        } else {
+            // `repositories`: a repository-to-tag-to-layer
+            // map, judged whole and rendered canonical.
+            let document = kiwi_read_json(&source, &member_label)?;
+            let object = document.as_object().ok_or_else(|| {
+                format!("{member_label}: repositories is not an object; refusing")
+            })?;
+            for (repository, tags) in object {
+                let tags = tags.as_object().ok_or_else(|| {
+                    format!(
+                        "{member_label}: repositories entry {repository:?} \
+                         is not a tag map; refusing"
+                    )
+                })?;
+                for (tag, layer) in tags {
+                    let layer = layer.as_str().ok_or_else(|| {
+                        format!(
+                            "{member_label}: repositories tag {tag:?} does \
+                             not name a layer; refusing"
+                        )
+                    })?;
+                    if pc_contains_timestamp_shape(repository)
+                        || pc_contains_timestamp_shape(tag)
+                        || pc_contains_timestamp_shape(layer)
+                    {
+                        return Err(format!(
+                            "{member_label}: unmodelled timestamp in \
+                             repositories; refusing"
+                        ));
+                    }
+                }
+            }
+            let spool = wrapper.spool_bytes(&kiwi_canonical_json(&document))?;
+            kiwi_insert_final(&mut files, name, spool, label)?;
         }
     }
     let manifest_spool = wrapper.spool_bytes(&kiwi_canonical_json(&manifest))?;
@@ -4795,8 +5299,12 @@ fn kiwi_dos_datetime(epoch: u64) -> zip::DateTime {
 /// Pin one nested archive member of a zip package
 /// into a fresh spool: root tar/tar.gz/tbz through
 /// the root pin, a plain gzip/bzip2 payload through
-/// a header-pinned recompress, a nested zip package
-/// refuses. Other members return `None` (carry).
+/// a header-pinned recompress. A nested archive
+/// under an unmodelled compression (zip, xz, zstd,
+/// lzma, 7z, rar, cab, lz4, brotli), by name or by
+/// content magic, refuses by name instead of
+/// carrying its internal timestamps. Other members
+/// return `None` (carry).
 fn kiwi_pin_zip_nested(
     tmp: &TempDir,
     counter: &mut usize,
@@ -4806,18 +5314,72 @@ fn kiwi_pin_zip_nested(
     label: &str,
 ) -> Result<Option<PathBuf>, String> {
     let lower = name.to_ascii_lowercase();
-    let nested_zip = lower.ends_with(".zip")
-        || lower.ends_with(".appx")
-        || lower.ends_with(".wsl")
-        || lower.ends_with(".jar");
-    if nested_zip {
+    let unmodelled = [
+        ".zip",
+        ".appx",
+        ".wsl",
+        ".jar",
+        ".tar.xz",
+        ".txz",
+        ".tar.zst",
+        ".tzst",
+        ".xz",
+        ".zst",
+        ".lzma",
+        ".tar.lzma",
+        ".7z",
+        ".rar",
+        ".cab",
+        ".lz4",
+        ".tar.lz4",
+        ".br",
+        ".tar.br",
+        ".taz",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix));
+    if unmodelled {
         return Err(format!(
-            "{label}: nested zip member {name} is unmodelled; refusing"
+            "{label}: nested archive member {name} is unmodelled; refusing"
+        ));
+    }
+    // Content magic judges beside the name: an xz,
+    // zstd, 7z, rar, or zip payload under a plain
+    // member name refuses the same way, and a gzip,
+    // bzip2, or tar payload under a plain name pins
+    // through its modelled pin.
+    let head = {
+        let mut file =
+            std::fs::File::open(source).map_err(|error| io_error("cannot open", source, &error))?;
+        let mut head = vec![0u8; 512];
+        let mut read = 0usize;
+        while read < head.len() {
+            let count = file
+                .read(&mut head[read..])
+                .map_err(|error| io_error("cannot read", source, &error))?;
+            if count == 0 {
+                break;
+            }
+            read += count;
+        }
+        head.truncate(read);
+        head
+    };
+    let refuse_magic = head.starts_with(b"\xfd7zXZ\x00")
+        || head.starts_with(b"\x28\xb5\x2f\xfd")
+        || head.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || head.starts_with(b"Rar!")
+        || head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08");
+    if refuse_magic {
+        return Err(format!(
+            "{label}: nested archive member {name} is unmodelled; refusing"
         ));
     }
     let kind = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         "tar.gz"
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz") {
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz") || lower.ends_with(".tbz2") {
         "tbz"
     } else if lower.ends_with(".tar") {
         "tar"
@@ -4825,6 +5387,14 @@ fn kiwi_pin_zip_nested(
         "gz"
     } else if lower.ends_with(".bz2") {
         "bz2"
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        "gz"
+    } else if head.starts_with(b"BZh")
+        && head.get(3).is_some_and(|byte| (b'1'..=b'9').contains(byte))
+    {
+        "bz2"
+    } else if head.len() >= 265 && &head[257..262] == b"ustar" {
+        "tar"
     } else {
         return Ok(None);
     };
@@ -5037,16 +5607,20 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
     Ok(())
 }
 
-// ---- end kiwi archive-internal pin (slice C) ----
+// ---- end kiwi archive-internal pin ----
 
 fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
     kiwi_internal_archive_pin(ctx, dir, epoch)
 }
 
-/// One machine record for a pin pass: what pinned and
-/// every as-found shape left standing, named. A pin
-/// never fails on an as-found shape and never skips one
-/// silently.
+/// One machine record for a pin pass: how many
+/// entries pinned and every shape left standing,
+/// named. Only the productcompose tree pin records a
+/// skip (a pool-hardlinked tree file whose bytes need
+/// no rewrite keeps the pool mtime, the declared pool
+/// shape); the kiwi archive pin and the top-level pin
+/// refuse an as-found shape by name instead of
+/// recording and passing it.
 fn record_pin(ctx: &mut Context<'_>, dir: &Path, pinned: usize, skipped: Vec<String>) {
     ctx.line(
         serde_json::json!({
@@ -5074,39 +5648,123 @@ fn hardlinked(path: &Path) -> bool {
     }
 }
 
-/// Pin every top-level regular file in `dir` mode 0644
-/// and the epoch mtime. Directories stay; symlinks,
-/// special files, and hardlinked files (a shared inode
-/// pinning would stamp through another name) stay as
-/// found and are named in the returned skip list.
-/// Returns how many files pinned and the skip list.
-fn pin_top_level(dir: &Path, epoch: u64) -> Result<(usize, Vec<String>), String> {
+/// One judged top-level entry of the final output pin.
+enum TopPin {
+    /// A regular file: mode 0644 and the epoch mtime.
+    File(PathBuf),
+    /// A symlink or directory: its own mtime at the
+    /// epoch, never followed into.
+    Mtime(PathBuf),
+}
+
+/// Whether a top-level symlink name is a checksum or
+/// signature record naming a sibling entry (or a
+/// sums record, whose records name siblings): the
+/// record bytes do not travel with the link, so the
+/// digest or signature it points at cannot be shown
+/// to name the pinned sibling.
+fn top_symlink_is_record(name: &str, siblings: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "sha256sums" | "sha512sums" | "sha1sums" | "md5sums"
+    ) {
+        return true;
+    }
+    for suffix in [
+        ".sha256sum",
+        ".sha256",
+        ".sha512",
+        ".sha1",
+        ".md5",
+        ".asc",
+        ".sig",
+        ".gpg",
+        ".sign",
+        ".key",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            let stem_name = &name[..name.len() - suffix.len()];
+            return siblings.iter().any(|sibling| sibling == stem_name)
+                || kiwi_pin_is_archive(stem);
+        }
+    }
+    false
+}
+
+/// Judge every top-level entry of one final-pin
+/// directory whole before any byte pins: a regular
+/// file pins mode and mtime, a symlink or directory
+/// pins its own mtime without following it, and a
+/// special file, a hardlinked file (a shared inode
+/// pinning would stamp through another name), an
+/// archive-shaped symlink, or a checksum/signature
+/// symlink naming a sibling refuses by name. The
+/// primary directory must carry an artifact file or
+/// link; a beside directory must carry something.
+fn judge_top_level(dir: &Path, primary: bool) -> Result<Vec<TopPin>, String> {
+    let names = entries(dir)?;
+    let mut judged = Vec::new();
+    let mut artifacts = 0usize;
+    for name in &names {
+        let path = dir.join(name);
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| io_error("cannot stat", &path, &error))?;
+        if metadata.file_type().is_symlink() {
+            if kiwi_pin_is_archive(name) || top_symlink_is_record(name, &names) {
+                return Err(format!(
+                    "top-level {name} is a symlink naming a pinned \
+                     artifact or its checksum/signature record; \
+                     refusing instead of publishing the link unpinned"
+                ));
+            }
+            artifacts += 1;
+            judged.push(TopPin::Mtime(path));
+        } else if metadata.is_dir() {
+            judged.push(TopPin::Mtime(path));
+        } else if !metadata.is_file() {
+            return Err(format!(
+                "top-level {name} is not a regular file; refusing \
+                 instead of leaving a special file unpinned"
+            ));
+        } else if hardlinked(&path) {
+            return Err(format!(
+                "top-level {name} is hardlinked; refusing instead of \
+                 pinning the shared inode through another name"
+            ));
+        } else {
+            artifacts += 1;
+            judged.push(TopPin::File(path));
+        }
+    }
+    if primary && artifacts == 0 {
+        return Err(format!(
+            "output directory {} is empty: no top-level artifact \
+             files; refusing",
+            dir.display()
+        ));
+    }
+    if !primary && judged.is_empty() {
+        return Err(format!(
+            "beside output directory {} is empty; refusing",
+            dir.display()
+        ));
+    }
+    Ok(judged)
+}
+
+/// Pin the judged top-level entries of one directory.
+/// Returns how many entries pinned.
+fn pin_top_level(judged: &[TopPin], epoch: u64) -> Result<usize, String> {
     let mut pinned = 0;
-    let mut skipped = Vec::new();
-    for name in entries(dir)? {
-        let path = dir.join(&name);
-        if is_symlink(&path) {
-            skipped.push(format!("{name}: symlink left as found"));
-            continue;
+    for entry in judged {
+        match entry {
+            TopPin::File(path) => pin_file(path, epoch)?,
+            TopPin::Mtime(path) => set_mtime(path, epoch)?,
         }
-        if path.is_dir() {
-            continue;
-        }
-        if !path.is_file() {
-            skipped.push(format!("{name}: not a regular file, left as found"));
-            continue;
-        }
-        if hardlinked(&path) {
-            skipped.push(format!("{name}: hardlinked, shared inode left as found"));
-            continue;
-        }
-        pin_file(&path, epoch)?;
         pinned += 1;
     }
-    if pinned == 0 {
-        skipped.push("no output files pinned".to_owned());
-    }
-    Ok((pinned, skipped))
+    Ok(pinned)
 }
 
 fn output_pin(
@@ -5115,28 +5773,35 @@ fn output_pin(
     epoch: u64,
     tree: bool,
 ) -> Result<(), String> {
-    for (index, dir) in dirs.iter().enumerate() {
+    // Every directory judges whole first: a missing
+    // or empty beside directory, or an unpinned shape
+    // in any directory, refuses before the primary
+    // directory pins anything.
+    let mut resolved = Vec::new();
+    for dir in dirs {
         let dir = ctx.resolve_dir(dir)?;
         if !dir.is_dir() {
-            if index == 0 {
-                return Err(format!("output directory {} is missing", dir.display()));
-            }
-            // The beside directory may carry nothing in
-            // the container shape; recorded, not silent.
-            record_pin(
-                ctx,
-                &dir,
-                0,
-                vec!["beside directory missing, left as found".to_owned()],
-            );
-            continue;
+            return Err(format!(
+                "output directory {} is missing; refusing instead of \
+                 pinning the remaining directories alone",
+                dir.display()
+            ));
         }
-        if tree {
-            let (pinned, skipped) = pin_tree(&dir, epoch, ctx.owner())?;
-            record_pin(ctx, &dir, pinned, skipped);
-        } else {
-            let (pinned, skipped) = pin_top_level(&dir, epoch)?;
-            record_pin(ctx, &dir, pinned, skipped);
+        resolved.push(dir);
+    }
+    if tree {
+        for dir in &resolved {
+            let (pinned, skipped) = pin_tree(dir, epoch, ctx.owner())?;
+            record_pin(ctx, dir, pinned, skipped);
+        }
+    } else {
+        let mut judged = Vec::new();
+        for (index, dir) in resolved.iter().enumerate() {
+            judged.push(judge_top_level(dir, index == 0)?);
+        }
+        for (dir, judged) in resolved.iter().zip(&judged) {
+            let pinned = pin_top_level(judged, epoch)?;
+            record_pin(ctx, dir, pinned, Vec::new());
         }
     }
     Ok(())
@@ -5174,6 +5839,15 @@ fn pin_tree(
             dir.display()
         ));
     }
+    // A signature or key naming a modelled file
+    // cannot regenerate over the pinned bytes the way
+    // a checksum sidecar does; it refuses by name
+    // instead of travelling stale beside them.
+    for file in &files {
+        if file.kind == PcKind::Signature {
+            pc_judge_signature(file, &files)?;
+        }
+    }
     let mut rewrites: BTreeMap<PathBuf, PcRewrite> = BTreeMap::new();
     let mut open_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     // Phase 1: modelled internal bytes except repomd
@@ -5199,21 +5873,17 @@ fn pin_tree(
                     rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned.into_bytes()));
                 }
             }
-            PcKind::Repodata { gz, modelled } => {
+            PcKind::Repodata { gz } => {
                 let bytes = pc_read_bounded(&file.path, &file.rel)?;
                 if gz {
                     let (open, canonical) = pc_gzip_open(&bytes, &file.rel, epoch)?;
-                    let pinned_open = if modelled {
-                        pc_pin_xml(
-                            pc_utf8(&open, &file.rel)?,
-                            epoch,
-                            PcXml::Repodata,
-                            &file.rel,
-                        )?
-                        .into_bytes()
-                    } else {
-                        open.clone()
-                    };
+                    let pinned_open = pc_pin_xml(
+                        pc_utf8(&open, &file.rel)?,
+                        epoch,
+                        PcXml::Repodata,
+                        &file.rel,
+                    )?
+                    .into_bytes();
                     let pinned =
                         pc_gzip_pinned(&bytes, &pinned_open, canonical, epoch, pinned_open != open);
                     open_bytes.insert(file.path.clone(), pinned_open);
@@ -5232,7 +5902,7 @@ fn pin_tree(
                     }
                 }
             }
-            PcKind::Plain | PcKind::Repomd { .. } | PcKind::Checksum(_) => {}
+            PcKind::Plain | PcKind::Repomd { .. } | PcKind::Checksum(_) | PcKind::Signature => {}
         }
     }
     // Phase 2: repomd records the pinned data files:
@@ -5264,12 +5934,16 @@ fn pin_tree(
     // Phase 3: checksum sidecars naming a pinned file
     // regenerate; an unmodelled shape naming one refuses.
     // A sidecar naming another sidecar settles by
-    // iteration, bounded by the sidecar count.
+    // iteration, bounded by the sidecar count plus a
+    // confirming pass: a self-naming or cyclic sidecar
+    // changes every pass and refuses instead of
+    // publishing digests that name other bytes.
     let checksum_files: Vec<&PcFile> = files
         .iter()
         .filter(|file| matches!(file.kind, PcKind::Checksum(_)))
         .collect();
-    for _ in 0..=checksum_files.len() {
+    let mut converged = checksum_files.is_empty();
+    for _ in 0..=checksum_files.len() + 1 {
         let mut changed = false;
         for file in &checksum_files {
             let PcKind::Checksum(algo) = file.kind else {
@@ -5297,8 +5971,22 @@ fn pin_tree(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        let names: Vec<&str> = checksum_files
+            .iter()
+            .take(8)
+            .map(|file| file.rel.as_str())
+            .collect();
+        return Err(format!(
+            "checksum sidecars {} do not converge (self-naming or \
+             cyclic sidecar shape); refusing instead of publishing \
+             stale digests",
+            names.join(", ")
+        ));
     }
     // A hardlinked file whose bytes would be rewritten
     // cannot pin: the shared inode is the pool's, and
@@ -5366,12 +6054,10 @@ fn pin_tree(
     Ok((pinned, skipped))
 }
 
-// ===== productcompose internal pin (#206 slice B) =====
-// Clearly delimited new functions for the tree pin's
+// ===== productcompose internal pin =====
+// Clearly delimited functions for the tree pin's
 // internal-byte modelling. Everything `pc_`-prefixed
-// below, up to `milestone_stamps`, is this slice; the
-// kiwi archive pin and the top-level pin keep their
-// recorded as-found behaviour untouched.
+// below, up to `milestone_stamps`, is this pin.
 
 /// Bound for one modelled text/gzip file, compressed
 /// and expanded alike. Repodata for a full product fits
@@ -5418,11 +6104,21 @@ enum PcKind {
     Plain,
     Iso,
     Report,
-    Repomd { gz: bool },
-    Repodata { gz: bool, modelled: bool },
+    Repomd {
+        gz: bool,
+    },
+    Repodata {
+        gz: bool,
+    },
     Media,
     Content,
     Checksum(PcAlgo),
+    /// A signature or key record (`.asc`, `.sig`,
+    /// `.gpg`, `.sign`, `.key`): it cannot regenerate
+    /// over pinned bytes, so naming a modelled file
+    /// refuses; naming only plain unchanged bytes it
+    /// stands.
+    Signature,
 }
 
 #[derive(Debug)]
@@ -5528,10 +6224,63 @@ fn pc_collect(dir: &Path) -> Result<PcTree, String> {
     })
 }
 
+/// Signature and key suffixes: a record over another
+/// file's bytes that pinning cannot regenerate.
+const PC_SIGNATURE_SUFFIXES: &[&str] = &[".asc", ".sig", ".gpg", ".sign", ".key"];
+
+/// The stem a signature/key name records over, when it
+/// carries a signature suffix.
+fn pc_signature_stem<'a>(rel: &'a str, name: &str) -> Option<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    PC_SIGNATURE_SUFFIXES
+        .iter()
+        .find(|suffix| lower.ends_with(*suffix))
+        .map(|suffix| &rel[..rel.len() - suffix.len()])
+}
+
+/// Judge a signature/key record against the tree: one
+/// naming a modelled file (whose bytes pin or whose
+/// record regenerates), or naming a modelled shape
+/// outright, refuses by name because the signature
+/// cannot regenerate over the pinned bytes. One
+/// naming only plain unchanged bytes stands.
+fn pc_judge_signature(file: &PcFile, files: &[PcFile]) -> Result<(), String> {
+    let name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(stem) = pc_signature_stem(&file.rel, &name) else {
+        return Ok(());
+    };
+    let target = files
+        .iter()
+        .find(|candidate| candidate.rel.eq_ignore_ascii_case(stem));
+    let stem_name = stem.rsplit('/').next().unwrap_or(stem).to_ascii_lowercase();
+    let modelled_stem = stem_name == "repomd.xml"
+        || stem_name == "repomd.xml.gz"
+        || stem_name.ends_with(".iso")
+        || stem_name.ends_with(".report")
+        || (stem_name.ends_with(".xml.gz")
+            && stem.split('/').any(|component| component == "repodata"));
+    if target.is_some_and(|target| target.kind != PcKind::Plain) || modelled_stem {
+        return Err(format!(
+            "{}: signature/key naming pinned {}; refusing instead of \
+             travelling stale beside the pinned bytes",
+            file.rel,
+            target.map_or(stem, |target| target.rel.as_str())
+        ));
+    }
+    Ok(())
+}
+
 /// Classify one regular file by its modelled internal
-/// shape. A modelled repodata name under an unmodelled
-/// compression refuses by name instead of passing with
-/// its timestamps unpinned.
+/// shape. Repodata carries modelled XML only: a
+/// signature or key in repodata, repodata under an
+/// unmodelled compression, another repodata gzip
+/// payload, and a plain non-XML repodata member all
+/// refuse by name instead of passing with content
+/// timestamps or a travelling signature unpinned.
 fn pc_classify(rel: &str, name: &str) -> Result<PcKind, String> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
@@ -5552,14 +6301,24 @@ fn pc_classify(rel: &str, name: &str) -> Result<PcKind, String> {
             return Ok(PcKind::Checksum(algo));
         }
     }
+    let components: Vec<&str> = rel.split('/').collect();
+    let in_repodata = components[..components.len() - 1].contains(&"repodata");
+    if pc_signature_stem(rel, name).is_some() {
+        if in_repodata {
+            return Err(format!(
+                "{rel}: signature/key beside pinned repodata cannot \
+                 regenerate over the pinned bytes; refusing"
+            ));
+        }
+        return Ok(PcKind::Signature);
+    }
     if lower.ends_with(".iso") {
         return Ok(PcKind::Iso);
     }
     if lower.ends_with(".report") {
         return Ok(PcKind::Report);
     }
-    let components: Vec<&str> = rel.split('/').collect();
-    if components.len() >= 2 && components[components.len() - 2] == "repodata" {
+    if in_repodata {
         let (base, gz) = match lower.strip_suffix(".gz") {
             Some(base) => (base, true),
             None => (lower.as_str(), false),
@@ -5573,31 +6332,12 @@ fn pc_classify(rel: &str, name: &str) -> Result<PcKind, String> {
             // group) pin the same modelled timestamp
             // positions; changelog dates stand.
             let _ = stem;
-            return Ok(PcKind::Repodata { gz, modelled: true });
+            return Ok(PcKind::Repodata { gz });
         }
-        let modelled_stem = ["repomd", "primary", "filelists", "other", "updateinfo"]
-            .iter()
-            .any(|kind| {
-                base == *kind
-                    || base.starts_with(&format!("{kind}."))
-                    || base.contains(&format!("-{kind}."))
-                    || base.contains(&format!("-{kind}-"))
-            });
-        if modelled_stem {
-            return Err(format!(
-                "{rel}: modelled repodata under an unmodelled compression; refusing"
-            ));
-        }
-        if gz {
-            // Another repodata gzip member: its header
-            // pins even where its content shape is not
-            // modelled.
-            return Ok(PcKind::Repodata {
-                gz: true,
-                modelled: false,
-            });
-        }
-        return Ok(PcKind::Plain);
+        return Err(format!(
+            "{rel}: unmodelled repodata content (modelled XML only); \
+             refusing instead of passing it unpinned"
+        ));
     }
     if components.len() >= 2 && components[components.len() - 2] == "media.1" && lower == "media" {
         return Ok(PcKind::Media);
@@ -5905,6 +6645,11 @@ fn pc_pin_xml(text: &str, epoch: u64, mode: PcXml, rel: &str) -> Result<String, 
                 .find("-->")
                 .map(|offset| index + 4 + offset + 3)
                 .ok_or_else(|| malformed("unclosed comment"))?;
+            if mode == PcXml::Report && pc_contains_timestamp_shape(&text[index + 4..end - 3]) {
+                return Err(format!(
+                    "{rel}: unmodelled report timestamp in comment; refusing"
+                ));
+            }
             out.push_str(&text[index..end]);
             index = end;
             continue;
@@ -5928,6 +6673,12 @@ fn pc_pin_xml(text: &str, epoch: u64, mode: PcXml, rel: &str) -> Result<String, 
                 .find("?>")
                 .map(|offset| index + 2 + offset + 2)
                 .ok_or_else(|| malformed("unclosed processing instruction"))?;
+            if mode == PcXml::Report && pc_contains_timestamp_shape(&text[index + 2..end - 2]) {
+                return Err(format!(
+                    "{rel}: unmodelled report timestamp in processing \
+                     instruction; refusing"
+                ));
+            }
             out.push_str(&text[index..end]);
             index = end;
             continue;
@@ -6505,6 +7256,133 @@ fn pc_resolve_named<'a>(naming: &PcFile, name: &str, files: &'a [PcFile]) -> Opt
     }
 }
 
+/// Find `needle` in XML text outside comments, CDATA
+/// sections, and processing instructions: a shape
+/// embedded in a comment is a judged position, never
+/// a rewrite target. Returns the byte offset.
+fn pc_find_outside_markup(text: &str, needle: &str) -> Option<usize> {
+    let mut cursor = 0usize;
+    loop {
+        let found = text[cursor..].find(needle).map(|offset| cursor + offset)?;
+        // Walk markup from the cursor to the match,
+        // skipping comment/CDATA/PI spans whole.
+        let mut at = cursor;
+        let mut inside = false;
+        while at < found {
+            let rest = &text[at..];
+            let span = if rest.starts_with("<!--") {
+                rest.find("-->").map(|end| end + 3)
+            } else if rest.starts_with("<![CDATA[") {
+                rest.find("]]>").map(|end| end + 3)
+            } else if rest.starts_with("<?") {
+                rest.find("?>").map(|end| end + 2)
+            } else {
+                None
+            };
+            match span {
+                Some(len) if at + len > found => {
+                    inside = true;
+                    at += len;
+                    break;
+                }
+                Some(len) => at += len,
+                None => {
+                    at += rest.find('<').filter(|offset| *offset > 0).unwrap_or(1);
+                }
+            }
+        }
+        if !inside {
+            return Some(found);
+        }
+        cursor = at.max(found + needle.len());
+        if cursor >= text.len() {
+            return None;
+        }
+    }
+}
+
+/// Decode a repomd href for tree resolution:
+/// percent-encoding and the XML entities (named and
+/// numeric) decode to the name they spell. `None`
+/// for a malformed encoding, which the caller
+/// refuses when it names a tree shape.
+fn pc_decode_href(href: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(href.len());
+    let raw = href.as_bytes();
+    let mut at = 0usize;
+    while at < raw.len() {
+        match raw[at] {
+            b'%' => {
+                let hex = href.get(at + 1..at + 3)?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                at += 3;
+            }
+            b'&' => {
+                let end = href[at..].find(';').map(|offset| at + offset)?;
+                let entity = &href[at + 1..end];
+                let decoded = match entity {
+                    "amp" => "&".to_owned(),
+                    "lt" => "<".to_owned(),
+                    "gt" => ">".to_owned(),
+                    "quot" => "\"".to_owned(),
+                    "apos" => "'".to_owned(),
+                    _ => {
+                        let code = if let Some(hex) = entity.strip_prefix("#x") {
+                            u32::from_str_radix(hex, 16).ok()?
+                        } else {
+                            entity.strip_prefix('#')?.parse().ok()?
+                        };
+                        char::from_u32(code)?.to_string()
+                    }
+                };
+                bytes.extend_from_slice(decoded.as_bytes());
+                at = end + 1;
+            }
+            byte => {
+                bytes.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// One attribute value of an XML block, judged at a
+/// real attribute position (whitespace before the
+/// name, outside comments), never a comment-embedded
+/// or suffix-matched shape.
+fn pc_xml_attr(block: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        let mut cursor = 0usize;
+        while let Some(found) =
+            pc_find_outside_markup(&block[cursor..], &needle).map(|offset| cursor + offset)
+        {
+            let before = block[..found].chars().next_back();
+            if before.is_some_and(|c| c.is_whitespace()) {
+                let rest = &block[found + needle.len()..];
+                if let Some(close) = rest.find(quote) {
+                    return Some(rest[..close].to_owned());
+                }
+                return None;
+            }
+            cursor = found + needle.len();
+        }
+        // Whitespace around the `=` is the same shape.
+        let spaced = format!("{attr} = {quote}");
+        if let Some(found) = pc_find_outside_markup(block, &spaced) {
+            let before = block[..found].chars().next_back();
+            if before.is_some_and(|c| c.is_whitespace()) {
+                let rest = &block[found + spaced.len()..];
+                if let Some(close) = rest.find(quote) {
+                    return Some(rest[..close].to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Regenerate the checksum/size records of every repomd
 /// data entry naming a tree file, over its pinned
 /// bytes. An entry naming no tree file stands (its
@@ -6519,7 +7397,7 @@ fn pc_repomd_data_updates(
 ) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    while let Some(found) = text[cursor..].find("<data") {
+    while let Some(found) = pc_find_outside_markup(&text[cursor..], "<data") {
         let start = cursor + found;
         let after = text[start + 5..].chars().next();
         if !after.is_some_and(|character| character.is_whitespace() || character == '>') {
@@ -6527,21 +7405,33 @@ fn pc_repomd_data_updates(
             cursor = start + 5;
             continue;
         }
-        let end = text[start..]
-            .find("</data>")
+        let end = pc_find_outside_markup(&text[start..], "</data>")
             .map(|offset| start + offset + "</data>".len())
             .ok_or_else(|| format!("{}: malformed repomd data entry; refusing", repomd.rel))?;
         let block = &text[start..end];
-        let href = ["href=\"", "href='"].iter().find_map(|needle| {
-            block.find(needle).and_then(|at| {
-                let rest = &block[at + needle.len()..];
-                rest.find(needle.chars().last().unwrap())
-                    .map(|close| rest[..close].to_owned())
-            })
-        });
-        let target = href
-            .as_deref()
-            .and_then(|href| pc_resolve_named(repomd, href, files));
+        let href = pc_xml_attr(block, "href");
+        // An encoded href resolves by the name it
+        // spells; a malformed encoding naming a tree
+        // shape refuses instead of standing stale.
+        let target = match href.as_deref() {
+            None => None,
+            Some(href) => match pc_decode_href(href) {
+                Some(decoded) => pc_resolve_named(repomd, &decoded, files),
+                None if href.contains("repodata")
+                    || ["repomd", "primary", "filelists", "other", "updateinfo"]
+                        .iter()
+                        .any(|stem| href.contains(stem)) =>
+                {
+                    return Err(format!(
+                        "{}: unmodelled encoded repomd href {href:?}; refusing",
+                        repomd.rel
+                    ));
+                }
+                // A malformed encoding naming no tree
+                // shape stands as an external entry.
+                None => None,
+            },
+        };
         out.push_str(&text[cursor..start]);
         match target {
             None => out.push_str(block),
@@ -6580,7 +7470,12 @@ fn pc_replace_element_text(
     repomd: &PcFile,
 ) -> Result<String, String> {
     let open = format!("<{element}");
-    let Some(start) = block.find(&open) else {
+    let Some(start) = pc_find_outside_markup(block, &open).filter(|start| {
+        block[start + open.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+    }) else {
         return Ok(block.to_owned());
     };
     let tag_end = block[start..]
@@ -6594,8 +7489,7 @@ fn pc_replace_element_text(
         ));
     }
     let close = format!("</{element}>");
-    let close_start = block[tag_end..]
-        .find(&close)
+    let close_start = pc_find_outside_markup(&block[tag_end..], &close)
         .map(|offset| tag_end + offset)
         .ok_or_else(|| format!("{}: malformed repomd <{element}>; refusing", repomd.rel))?;
     Ok(format!(
@@ -6616,7 +7510,12 @@ fn pc_repomd_checksum_element(
     open_bytes: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<String, String> {
     let needle = format!("<{element}");
-    let Some(start) = block.find(&needle) else {
+    let Some(start) = pc_find_outside_markup(block, &needle).filter(|start| {
+        block[start + needle.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+    }) else {
         return Ok(block.to_owned());
     };
     let tag_end = block[start..]
@@ -6624,13 +7523,7 @@ fn pc_repomd_checksum_element(
         .map(|offset| start + offset)
         .ok_or_else(|| format!("{}: malformed repomd <{element}>; refusing", repomd.rel))?;
     let tag = &block[start..tag_end];
-    let algo_name = ["type=\"", "type='"].iter().find_map(|needle| {
-        tag.find(needle).and_then(|at| {
-            let rest = &tag[at + needle.len()..];
-            rest.find(needle.chars().last().unwrap())
-                .map(|close| rest[..close].to_owned())
-        })
-    });
+    let algo_name = pc_xml_attr(tag, "type");
     let algo = algo_name
         .as_deref()
         .and_then(PcAlgo::from_name)
@@ -7065,11 +7958,52 @@ fn pc_iso_system_use(
 /// unspecified expiration/effective field stands),
 /// every directory record date in both trees, and Rock
 /// Ridge TF timestamps including CE continuation areas.
+/// A boot descriptor or descriptor application data
+/// carrying a timestamp shape (or a nonzero boot
+/// system-use tail) refuses as unmodelled.
 /// Descriptor and record shape judges whole: bad magic,
 /// a truncated image, an unmodelled descriptor (UDF
 /// recognition included), or a malformed record refuses
 /// by name. Returns the date patches by file offset;
 /// the caller streams the patched image out atomically.
+/// Judge an unmodelled iso descriptor region (boot
+/// record, application use) for a timestamp shape:
+/// an ISO date or a compact descriptor datetime
+/// refuses by name instead of carrying verbatim.
+fn pc_iso_judge_dates(bytes: &[u8], rel: &str, what: &str) -> Result<(), String> {
+    let text = String::from_utf8_lossy(bytes);
+    let compact = text.as_bytes().windows(14).any(|window| {
+        window.iter().all(|byte| byte.is_ascii_digit())
+            && (window.starts_with(b"19") || window.starts_with(b"20"))
+            && pc_valid_components(
+                std::str::from_utf8(&window[4..6])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                std::str::from_utf8(&window[6..8])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                std::str::from_utf8(&window[8..10])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                std::str::from_utf8(&window[10..12])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+                std::str::from_utf8(&window[12..14])
+                    .unwrap_or("99")
+                    .parse()
+                    .unwrap_or(99),
+            )
+    });
+    if compact || pc_contains_timestamp_shape(&text) {
+        return Err(format!("{rel}: unmodelled iso {what} timestamp; refusing"));
+    }
+    Ok(())
+}
+
 fn pc_pin_iso(path: &Path, rel: &str, epoch: u64) -> Result<BTreeMap<u64, Vec<u8>>, String> {
     use std::io::{Seek, SeekFrom};
     let (year, month, day, hour, minute, second, _) = pc_epoch_civil(epoch);
@@ -7131,8 +8065,26 @@ fn pc_pin_iso(path: &Path, rel: &str, epoch: u64) -> Result<BTreeMap<u64, Vec<u8
             ));
         }
         match descriptor[0] {
-            0 => {}
+            0 => {
+                // Boot record: the boot system
+                // identifier and identifier judge for a
+                // timestamp shape, the catalog pointer
+                // stands, and the reserved system-use
+                // tail must be zero -- a nonzero tail is
+                // an unmodelled shape that can carry a
+                // stamp the pin cannot judge.
+                pc_iso_judge_dates(&descriptor[7..71], rel, "boot descriptor")?;
+                if descriptor[75..].iter().any(|byte| *byte != 0) {
+                    return Err(format!(
+                        "{rel}: unmodelled iso boot descriptor system use; \
+                         refusing"
+                    ));
+                }
+            }
             1 | 2 => {
+                // Application use carries no modelled
+                // stamp; a timestamp shape there refuses.
+                pc_iso_judge_dates(&descriptor[883..1395], rel, "application data")?;
                 if descriptor[0] == 1 {
                     primary = true;
                 }
@@ -7769,30 +8721,107 @@ echo ok
 
     #[cfg(unix)]
     #[test]
-    fn output_pin_records_as_found_shapes() {
-        let root = temp_root("pin-as-found");
+    fn output_pin_refuses_as_found_shapes() {
+        use std::os::unix::fs::MetadataExt;
+        // Pin-or-refuse after every writer: a top-level
+        // symlink pins its own mtime without following
+        // it, a top-level directory pins its mtime, and
+        // a hardlinked, special, empty, or
+        // missing-beside shape refuses by name instead
+        // of recording and passing.
+        let epoch = 1_767_225_600u64;
+        let run = |root: &Path, dirs: &[&str]| {
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: dirs.iter().map(|dir| posix(dir)).collect(),
+                    epoch,
+                    tree: false,
+                },
+                root,
+                &BTreeMap::new(),
+            )
+        };
+        let root = temp_root("pin-top-level");
         let dir = root.join("OTHER");
-        std::fs::create_dir_all(&dir).unwrap();
+        let beside = root.join("beside");
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
         std::fs::write(dir.join("plain"), b"x").unwrap();
-        std::fs::write(dir.join("shared"), b"y").unwrap();
-        std::fs::hard_link(dir.join("shared"), dir.join("shared-alias")).unwrap();
+        std::fs::write(beside.join("sidecar"), b"y").unwrap();
+        set_mtime(&dir.join("plain"), 42).unwrap();
         std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
-        let env = BTreeMap::new();
-        let log = run_image_operation(
-            &ImageOperation::OutputPin {
-                dirs: vec![posix("/OTHER"), posix("/beside")],
-                epoch: 1_767_225_600,
-                tree: false,
-            },
-            &root,
-            &env,
-        )
-        .unwrap();
-        assert!(log.contains("skipped_as_found"), "{log}");
-        assert!(log.contains("link: symlink left as found"), "{log}");
-        assert!(log.contains("hardlinked"), "{log}");
-        assert!(log.contains("beside directory missing"), "{log}");
+        set_mtime(&dir.join("link"), 42).unwrap();
+        set_mtime(&dir.join("build"), 42).unwrap();
+        let log = run(&root, &["/OTHER", "/beside"]).unwrap();
+        assert!(!log.contains("left as found"), "{log}");
+        assert_eq!(
+            std::fs::symlink_metadata(dir.join("link")).unwrap().mtime(),
+            epoch as i64,
+            "symlink mtime pins without following it"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("build")).unwrap().mtime(),
+            epoch as i64,
+            "top-level directory mtime pins"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("plain")).unwrap().mtime(),
+            epoch as i64
+        );
         let _ = std::fs::remove_dir_all(&root);
+        // Each unpinned shape refuses by name, and the
+        // refusal pins nothing in the directory.
+        for shape in [
+            "hardlink",
+            "fifo",
+            "empty",
+            "missing-beside",
+            "empty-beside",
+        ] {
+            let root = temp_root(&format!("pin-refuse-{shape}"));
+            let dir = root.join("OTHER");
+            std::fs::create_dir_all(&dir).unwrap();
+            if shape != "empty" {
+                std::fs::write(dir.join("plain"), b"x").unwrap();
+                set_mtime(&dir.join("plain"), 42).unwrap();
+            }
+            let dirs: &[&str] = match shape {
+                "hardlink" => {
+                    std::fs::hard_link(dir.join("plain"), dir.join("shared")).unwrap();
+                    &["/OTHER"]
+                }
+                "fifo" => {
+                    let status = Command::new("mkfifo")
+                        .arg(dir.join("pipe"))
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    &["/OTHER"]
+                }
+                "missing-beside" => &["/OTHER", "/beside"],
+                "empty-beside" => {
+                    std::fs::create_dir_all(root.join("beside")).unwrap();
+                    &["/OTHER", "/beside"]
+                }
+                _ => &["/OTHER"],
+            };
+            let error = run(&root, dirs).unwrap_err();
+            let needle = match shape {
+                "hardlink" => "shared",
+                "fifo" => "pipe",
+                "empty" => "empty",
+                _ => "beside",
+            };
+            assert!(error.contains(needle), "{shape}: {error}");
+            if shape != "empty" {
+                assert_eq!(
+                    std::fs::metadata(dir.join("plain")).unwrap().mtime(),
+                    42,
+                    "{shape}: refusal pins nothing"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[cfg(unix)]
@@ -8945,13 +9974,15 @@ echo ok
 
     #[cfg(unix)]
     #[test]
-    fn archive_pin_hardlinked_records_as_found() {
+    fn archive_pin_hardlinked_refuses() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // A hardlinked archive records skipped-as-found
-        // with and without the OCI retar: retar never
+        // A hardlinked archive refuses by name with
+        // and without the OCI retar: retar never
         // replaces the shared name and the pin never
         // chmods or stamps the shared inode, so the
-        // outside name keeps bytes, mode, and mtime.
+        // outside name keeps bytes, mode, and mtime,
+        // and no unpinned wrapper publishes under the
+        // declared epoch.
         for oci in [false, true] {
             let root = temp_root(&format!("pin-hardlink-{oci}"));
             let outside = root.parent().unwrap().join(format!(
@@ -8963,7 +9994,7 @@ echo ok
             set_mtime(&outside, 42).unwrap();
             let archive = root.join("archive.tar");
             std::fs::hard_link(&outside, &archive).unwrap();
-            let log = run_image_operation(
+            let error = run_image_operation(
                 &ImageOperation::ArchivePin {
                     archive: posix("/archive.tar"),
                     epoch: 1_767_225_600,
@@ -8972,9 +10003,9 @@ echo ok
                 &root,
                 &BTreeMap::new(),
             )
-            .unwrap();
-            assert!(log.contains("skipped-as-found"), "oci={oci}: {log}");
-            assert!(log.contains("hardlinked"), "oci={oci}: {log}");
+            .unwrap_err();
+            assert!(error.contains("archive.tar"), "oci={oci}: {error}");
+            assert!(error.contains("hardlinked"), "oci={oci}: {error}");
             assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
             let outside_meta = std::fs::metadata(&outside).unwrap();
             assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
@@ -8989,11 +10020,11 @@ echo ok
 
     #[cfg(unix)]
     #[test]
-    fn archive_pin_non_regular_records_as_found() {
+    fn archive_pin_non_regular_refuses() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         // A non-regular archive (directory or fifo)
-        // records skipped-as-found with and without the
-        // OCI retar: retar never opens it and the pin
+        // refuses by name with and without the OCI
+        // retar: retar never opens it and the pin
         // never chmods or stamps it.
         for oci in [false, true] {
             for shape in ["directory", "fifo"] {
@@ -9009,7 +10040,7 @@ echo ok
                 };
                 std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(mode)).unwrap();
                 set_mtime(&archive, 42).unwrap();
-                let log = run_image_operation(
+                let error = run_image_operation(
                     &ImageOperation::ArchivePin {
                         archive: posix("/archive.tar"),
                         epoch: 1_767_225_600,
@@ -9018,11 +10049,11 @@ echo ok
                     &root,
                     &BTreeMap::new(),
                 )
-                .unwrap();
-                assert!(log.contains("skipped-as-found"), "{shape} oci={oci}: {log}");
+                .unwrap_err();
+                assert!(error.contains("archive.tar"), "{shape} oci={oci}: {error}");
                 assert!(
-                    log.contains("not a regular file"),
-                    "{shape} oci={oci}: {log}"
+                    error.contains("not a regular file"),
+                    "{shape} oci={oci}: {error}"
                 );
                 let meta = std::fs::symlink_metadata(&archive).unwrap();
                 assert_eq!(meta.permissions().mode() & 0o777, mode);
@@ -9037,7 +10068,7 @@ echo ok
         }
     }
 
-    // ---- kiwi archive-internal pin (slice C) ----
+    // ---- kiwi archive-internal pin ----
 
     const KIWI_EPOCH: u64 = 1_767_225_600;
 
@@ -9590,6 +10621,239 @@ echo ok
     }
 
     #[test]
+    fn kiwi_legacy_nested_sidecar_and_duplicate_shapes_judge_whole() {
+        // Legacy docker members: every timestamp field
+        // of a layer `json` pins, VERSION and
+        // repositories judge as declared text, and a
+        // legacy member outside the layer-directory
+        // shape, an unmodelled timestamp, or a
+        // duplicate JSON key refuses by name.
+        let wall = "2027-06-01T12:00:00Z";
+        let docker = |legacy: Vec<KiwiMember>| -> Vec<u8> {
+            let layer = kiwi_layer(1_800_000_000, "alice");
+            let config = format!(
+                "{{\"architecture\":\"x86_64\",\"created\":\"{wall}\",\
+                 \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}}}}",
+                kiwi_sha(&layer)
+            );
+            let manifest = "[{\"Config\":\"cfg.json\",\"RepoTags\":[\"img:latest\"],\
+                            \"Layers\":[\"layer1/layer.tar\"]}]";
+            let mut members = vec![
+                kiwi_member("manifest.json", 1_800_000_000, manifest.as_bytes()),
+                kiwi_member(
+                    "cfg.json",
+                    1_800_000_000,
+                    Box::leak(config.into_boxed_str()).as_bytes(),
+                ),
+                kiwi_member(
+                    "layer1/layer.tar",
+                    1_800_000_000,
+                    Box::leak(layer.into_boxed_slice()),
+                ),
+            ];
+            members.extend(legacy);
+            kiwi_tar(&members)
+        };
+        let legacy_json = format!(
+            "{{\"created\":\"{wall}\",\"build_time\":1800000000,\
+             \"config\":{{\"Labels\":{{\"org.opencontainers.image.created\":\"{wall}\"}}}} ,\
+             \"history\":[{{\"created\":\"{wall}\"}}]}}"
+        );
+        let fixture = docker(vec![
+            kiwi_member("layer1/VERSION", 1_800_000_000, b"1.0\n"),
+            kiwi_member(
+                "layer1/json",
+                1_800_000_000,
+                Box::leak(legacy_json.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(
+                "repositories",
+                1_800_000_000,
+                b"{\"img\":{\"latest\":\"layer1\"}}",
+            ),
+        ]);
+        let (root, archive) = kiwi_pin_dir("kiwi-legacy-pin", "img.docker.tar", &fixture);
+        kiwi_run_pin(&root).unwrap();
+        let members = kiwi_wrapper_members(&std::fs::read(&archive).unwrap());
+        let legacy: serde_json::Value = serde_json::from_slice(&members["layer1/json"]).unwrap();
+        assert_eq!(legacy["created"], "2026-01-01T00:00:00Z");
+        assert_eq!(legacy["build_time"], KIWI_EPOCH);
+        assert_eq!(
+            legacy["config"]["Labels"]["org.opencontainers.image.created"],
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(legacy["history"][0]["created"], "2026-01-01T00:00:00Z");
+        let _ = std::fs::remove_dir_all(&root);
+        for (shape, legacy, needle) in [
+            (
+                "deep-json",
+                vec![kiwi_member("a/b/json", 1_800_000_000, b"{}")],
+                "a/b/json",
+            ),
+            (
+                "version-stamp",
+                vec![kiwi_member(
+                    "layer1/VERSION",
+                    1_800_000_000,
+                    b"built 2027-06-01T12:00:00Z\n",
+                )],
+                "VERSION",
+            ),
+            (
+                "repositories-stamp",
+                vec![kiwi_member(
+                    "repositories",
+                    1_800_000_000,
+                    b"{\"img\":{\"latest\":\"2027-06-01T12:00:00Z\"}}",
+                )],
+                "repositories",
+            ),
+            (
+                "json-note-stamp",
+                vec![kiwi_member(
+                    "layer1/json",
+                    1_800_000_000,
+                    Box::leak(format!("{{\"note\":\"built {wall}\"}}").into_boxed_str()).as_bytes(),
+                )],
+                "layer1/json",
+            ),
+            (
+                "json-duplicate",
+                vec![kiwi_member(
+                    "layer1/json",
+                    1_800_000_000,
+                    b"{\"created\":\"2027-06-01T12:00:00Z\",\"created\":\"2027-06-01T12:00:00Z\"}",
+                )],
+                "duplicate",
+            ),
+        ] {
+            let fixture = docker(legacy);
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-legacy-{shape}"), "img.docker.tar", &fixture);
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(needle), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // A duplicate key in the manifest refuses too:
+        // canonical JSON never silently collapses it.
+        let layer = kiwi_layer(1_800_000_000, "alice");
+        let config = format!(
+            "{{\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}}}}",
+            kiwi_sha(&layer)
+        );
+        let fixture = kiwi_tar(&[
+            kiwi_member(
+                "manifest.json",
+                1_800_000_000,
+                b"[{\"Config\":\"cfg.json\",\"Config\":\"cfg.json\",\"Layers\":[\"layer1/layer.tar\"]}]",
+            ),
+            kiwi_member(
+                "cfg.json",
+                1_800_000_000,
+                Box::leak(config.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(
+                "layer1/layer.tar",
+                1_800_000_000,
+                Box::leak(layer.into_boxed_slice()),
+            ),
+        ]);
+        let (root, _archive) = kiwi_pin_dir("kiwi-duplicate-manifest", "img.docker.tar", &fixture);
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("duplicate"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Zip nested archive compression variants and
+        // archive-magic payloads refuse by name.
+        for (shape, member, payload) in [
+            ("tar-xz", "root.tar.xz", b"xz-bytes".as_slice()),
+            ("tar-zst", "root.tar.zst", b"zst-bytes".as_slice()),
+            ("xz", "data.xz", b"xz-bytes".as_slice()),
+            ("zst", "data.zst", b"zst-bytes".as_slice()),
+            (
+                "xz-magic",
+                "payload.bin",
+                b"\xfd7zXZ\x00\x00\x01".as_slice(),
+            ),
+            (
+                "zstd-magic",
+                "payload.bin",
+                b"\x28\xb5\x2f\xfd\x00".as_slice(),
+            ),
+        ] {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer
+                .start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(payload).unwrap();
+            let fixture = writer.finish().unwrap().into_inner();
+            let (root, archive) = kiwi_pin_dir(&format!("kiwi-zip-{shape}"), "img.appx", &fixture);
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(member), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // Checksum sidecars beyond `.sha256` naming a
+        // pinned archive regenerate; a signature
+        // sidecar and an archive-name variant beside
+        // the modelled archive refuse.
+        let root_tar = kiwi_layer(1_800_000_000, "alice");
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+        encoder.write_all(&root_tar).unwrap();
+        let fixture = encoder.finish().unwrap();
+        let (root, archive) = kiwi_pin_dir("kiwi-sidecars", "img.tbz", &fixture);
+        std::fs::write(
+            root.join("OTHER/img.tbz.sha512"),
+            format!("{}  img.tbz\n", "0".repeat(128)),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("OTHER/SHA256SUMS"),
+            format!(
+                "{}  img.tbz\n{}  notes.txt\n",
+                "0".repeat(64),
+                "1".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("OTHER/notes.txt"), b"notes").unwrap();
+        kiwi_run_pin(&root).unwrap();
+        let pinned = std::fs::read(&archive).unwrap();
+        let sha512 = std::fs::read_to_string(root.join("OTHER/img.tbz.sha512")).unwrap();
+        assert_eq!(
+            sha512,
+            format!("{}  img.tbz\n", pc_digest_bytes(PcAlgo::Sha512, &pinned)),
+            "sha512 sidecar regenerated"
+        );
+        let sums = std::fs::read_to_string(root.join("OTHER/SHA256SUMS")).unwrap();
+        assert!(
+            sums.contains(&format!("{}  img.tbz", kiwi_sha(&pinned))),
+            "SHA256SUMS regenerated: {sums}"
+        );
+        assert!(
+            sums.contains(&format!("{}  notes.txt", "1".repeat(64))),
+            "plain record stands: {sums}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        for (shape, extra, needle) in [
+            ("signature", "img.tbz.asc", "img.tbz.asc"),
+            ("variant-gz", "img.docker.tar.gz", "img.docker.tar.gz"),
+            ("variant-upper", "other.TBZ", "other.TBZ"),
+            ("variant-tar", "other.tar", "other.tar"),
+        ] {
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-sidecar-{shape}"), "img.tbz", &fixture);
+            std::fs::write(root.join("OTHER").join(extra), b"extra").unwrap();
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains(needle), "{shape}: {error}");
+            assert_eq!(std::fs::read(&archive).unwrap(), fixture, "{shape}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
     fn kiwi_internal_unmodelled_shapes_refuse_by_name() {
         // Docker manifest naming a layer the archive
         // does not carry.
@@ -9960,13 +11224,15 @@ echo ok
 
     #[cfg(unix)]
     #[test]
-    fn archive_pin_symlink_records_as_found() {
+    fn archive_pin_symlink_and_retar_error_refuse() {
         use std::os::unix::fs::PermissionsExt;
-        // A symlinked archive records skipped-as-found
-        // and succeeds, resolving inside the root,
-        // outside it, or nowhere, with and without the
-        // OCI retar: the link stands, its target keeps
-        // mode and bytes, and nothing replaces the link.
+        // A symlinked archive refuses by name,
+        // resolving inside the root, outside it, or
+        // nowhere, with and without the OCI retar: the
+        // link stands, its target keeps mode and
+        // bytes, and nothing replaces the link. An OCI
+        // wrapper that cannot retar refuses the same
+        // way instead of publishing unpinned.
         for (name, target) in [
             ("inside", "real.tar"),
             ("outside", "OUTSIDE"),
@@ -9990,7 +11256,7 @@ echo ok
                 std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
                 let link = root.join("link.tar");
                 std::os::unix::fs::symlink(&target, &link).unwrap();
-                let log = run_image_operation(
+                let error = run_image_operation(
                     &ImageOperation::ArchivePin {
                         archive: posix("/link.tar"),
                         epoch: 1_767_225_600,
@@ -9999,12 +11265,9 @@ echo ok
                     &root,
                     &BTreeMap::new(),
                 )
-                .unwrap();
-                assert!(log.contains("skipped-as-found"), "{name} oci={oci}: {log}");
-                assert!(
-                    log.contains("archive is a symlink"),
-                    "{name} oci={oci}: {log}"
-                );
+                .unwrap_err();
+                assert!(error.contains("link.tar"), "{name} oci={oci}: {error}");
+                assert!(error.contains("symlink"), "{name} oci={oci}: {error}");
                 assert!(
                     std::fs::symlink_metadata(&link)
                         .unwrap()
@@ -10026,7 +11289,29 @@ echo ok
                 let _ = std::fs::remove_dir_all(&root);
             }
         }
+        // An OCI archive whose wrapper cannot retar
+        // refuses by name; the bytes stand.
+        let root = temp_root("pin-retar-error");
+        std::fs::write(root.join("image.tar"), b"not a tar wrapper").unwrap();
+        set_mtime(&root.join("image.tar"), 42).unwrap();
+        let error = run_image_operation(
+            &ImageOperation::ArchivePin {
+                archive: posix("/image.tar"),
+                epoch: 1_767_225_600,
+                oci: true,
+            },
+            &root,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("image.tar"), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("image.tar")).unwrap(),
+            b"not a tar wrapper"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
+
     /// Minimal ISO9660 image: primary + Joliet
     /// supplementary descriptors, a Rock Ridge TF
     /// timestamp on the primary records, wall-clock
@@ -10403,6 +11688,117 @@ echo ok
 
     #[cfg(unix)]
     #[test]
+    fn productcompose_repomd_encoded_href_and_comment_positions() {
+        // Percent-encoded and XML-entity hrefs resolve
+        // to the tree file they name and regenerate;
+        // comment-embedded data/checksum shapes are
+        // judged positions, never rewritten.
+        let epoch = 1_767_225_600u64;
+        for (shape, file_name, href) in [
+            (
+                "percent",
+                "abc-primary.xml.gz",
+                "repodata/abc%2Dprimary.xml.gz",
+            ),
+            (
+                "entity",
+                "a&b-primary.xml.gz",
+                "repodata/a&amp;b-primary.xml.gz",
+            ),
+        ] {
+            let root = temp_root(&format!("pin-repomd-{shape}"));
+            let repodata = root.join("OTHER/product/repodata");
+            std::fs::create_dir_all(&repodata).unwrap();
+            let primary = "<metadata><package><time file=\"1700000000\" \
+                           build=\"1700000000\"/></package></metadata>";
+            let mut encoder = flate2::GzBuilder::new()
+                .mtime(1_700_000_000)
+                .write(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(primary.as_bytes()).unwrap();
+            std::fs::write(repodata.join(file_name), encoder.finish().unwrap()).unwrap();
+            let fake = format!(
+                "<!-- <data><checksum type=\"sha256\">{}</checksum></data> -->",
+                "9".repeat(64)
+            );
+            std::fs::write(
+                repodata.join("repomd.xml"),
+                format!(
+                    "<repomd>{fake}<data type=\"primary\">\
+                     <!-- <checksum type=\"sha256\">{}</checksum> -->\
+                     <checksum type=\"sha256\">{}</checksum>\
+                     <location href=\"{href}\"/>\
+                     <timestamp>1700000000</timestamp><size>1</size></data></repomd>",
+                    "8".repeat(64),
+                    "0".repeat(64)
+                ),
+            )
+            .unwrap();
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let repomd = std::fs::read_to_string(repodata.join("repomd.xml")).unwrap();
+            assert!(
+                repomd.contains(&sha256_hex(&repodata.join(file_name)).unwrap()),
+                "{shape}: checksum regenerated: {repomd}"
+            );
+            assert!(repomd.contains(&fake), "{shape}: comment stands: {repomd}");
+            assert!(
+                repomd.contains(&"8".repeat(64)),
+                "{shape}: in-block comment stands: {repomd}"
+            );
+            assert!(
+                repomd.contains(&format!("<timestamp>{epoch}</timestamp>")),
+                "{shape}: {repomd}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // A legitimate sidecar chain settles and both
+        // digests name the published bytes.
+        let root = temp_root("pin-checksum-chain");
+        let other = root.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("disc.iso"), minimal_iso(124, "2024010203040500")).unwrap();
+        std::fs::write(
+            other.join("b.sha256"),
+            format!("{}  disc.iso\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("a.sha256"),
+            format!("{}  b.sha256\n", "1".repeat(64)),
+        )
+        .unwrap();
+        run_image_operation(
+            &ImageOperation::OutputPin {
+                dirs: vec![posix("/OTHER")],
+                epoch,
+                tree: true,
+            },
+            &root,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let b = std::fs::read_to_string(other.join("b.sha256")).unwrap();
+        assert!(
+            b.starts_with(&sha256_hex(&other.join("disc.iso")).unwrap()),
+            "{b}"
+        );
+        let a = std::fs::read_to_string(other.join("a.sha256")).unwrap();
+        assert!(
+            a.starts_with(&sha256_hex(&other.join("b.sha256")).unwrap()),
+            "{a}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn productcompose_tree_pin_refuses_as_found_and_unmodelled() {
         let epoch = 1_767_225_600u64;
         let run = |root: &Path| {
@@ -10487,6 +11883,137 @@ echo ok
                 std::fs::write(other.join("disc.iso.sha256"), "not-a-digest disc.iso\n").unwrap();
             },
             "disc.iso.sha256",
+        );
+        // A signature or key beside pinned repodata
+        // cannot regenerate over the pinned bytes, so
+        // it refuses by name instead of travelling
+        // stale beside the pinned repomd.
+        for (shape, name) in [
+            ("repomd-asc", "repomd.xml.asc"),
+            ("repomd-key", "repomd.xml.key"),
+            ("primary-asc", "abc-primary.xml.gz.asc"),
+            ("primary-sig", "abc-primary.xml.gz.sig"),
+        ] {
+            case(
+                &format!("pin-refuse-{shape}"),
+                &|_root, other| {
+                    let repodata = other.join("product/repodata");
+                    std::fs::create_dir_all(&repodata).unwrap();
+                    std::fs::write(
+                        repodata.join("repomd.xml"),
+                        "<repomd><revision>1700000000</revision></repomd>",
+                    )
+                    .unwrap();
+                    std::fs::write(repodata.join(name), "signature").unwrap();
+                },
+                name,
+            );
+        }
+        // Unmodelled repodata content: only modelled
+        // XML pins; another gzip payload or a plain
+        // non-XML member refuses by name instead of
+        // passing with content timestamps unpinned.
+        case(
+            "pin-refuse-repodata-yaml-gz",
+            &|_root, other| {
+                let repodata = other.join("product/repodata");
+                std::fs::create_dir_all(&repodata).unwrap();
+                let mut encoder = flate2::GzBuilder::new()
+                    .mtime(1_700_000_000)
+                    .write(Vec::new(), flate2::Compression::fast());
+                encoder
+                    .write_all(b"document: modulemd\ndata:\n  time: 1700000000\n")
+                    .unwrap();
+                std::fs::write(repodata.join("modules.yaml.gz"), encoder.finish().unwrap())
+                    .unwrap();
+            },
+            "modules.yaml.gz",
+        );
+        case(
+            "pin-refuse-repodata-plain",
+            &|_root, other| {
+                let repodata = other.join("product/repodata");
+                std::fs::create_dir_all(&repodata).unwrap();
+                std::fs::write(repodata.join("primary.sqlite"), b"sqlite").unwrap();
+            },
+            "primary.sqlite",
+        );
+        // A checksum sidecar naming itself, or a cycle
+        // of sidecars naming each other, never
+        // converges: it refuses instead of publishing
+        // digests that name other bytes.
+        case(
+            "pin-refuse-checksum-self",
+            &|_root, other| {
+                std::fs::write(
+                    other.join("a.sha256"),
+                    format!("{}  a.sha256\n", "0".repeat(64)),
+                )
+                .unwrap();
+            },
+            "cyclic",
+        );
+        case(
+            "pin-refuse-checksum-cycle",
+            &|_root, other| {
+                std::fs::write(
+                    other.join("a.sha256"),
+                    format!("{}  b.sha256\n", "0".repeat(64)),
+                )
+                .unwrap();
+                std::fs::write(
+                    other.join("b.sha256"),
+                    format!("{}  a.sha256\n", "1".repeat(64)),
+                )
+                .unwrap();
+            },
+            "cyclic",
+        );
+        case(
+            "pin-refuse-report-comment-stamp",
+            &|_root, other| {
+                std::fs::write(
+                    other.join("summary.report"),
+                    "<report><!-- built 2024-01-02 --></report>",
+                )
+                .unwrap();
+            },
+            "summary.report",
+        );
+        case(
+            "pin-refuse-report-pi-stamp",
+            &|_root, other| {
+                std::fs::write(
+                    other.join("summary.report"),
+                    "<?build 2024-01-02?><report/>",
+                )
+                .unwrap();
+            },
+            "summary.report",
+        );
+        // ISO boot descriptor system use and descriptor
+        // application data carry no unjudged timestamp.
+        case(
+            "pin-refuse-iso-boot-use",
+            &|_root, other| {
+                let mut iso = minimal_iso(124, "2024010203040500");
+                let base = 17 * 2048;
+                iso[base] = 0;
+                iso[base + 7..base + 30].copy_from_slice(b"EL TORITO SPECIFICATION");
+                iso[base + 100] = 1;
+                std::fs::write(other.join("disc.iso"), iso).unwrap();
+            },
+            "disc.iso",
+        );
+        case(
+            "pin-refuse-iso-application-data",
+            &|_root, other| {
+                let mut iso = minimal_iso(124, "2024010203040500");
+                let at = 16 * 2048 + 883;
+                iso[at..at + 16].copy_from_slice(b"2024010203040500");
+                std::fs::write(other.join("disc.iso"), iso).unwrap();
+            },
+            "disc.iso",
         );
         case(
             "pin-refuse-report-stamp",

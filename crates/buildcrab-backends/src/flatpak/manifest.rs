@@ -177,10 +177,20 @@ pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest,
                 .map(|location| (location.line(), location.column()));
             manifest_parse_error("YAML", location)
         })?,
-        ManifestFormat::Json => serde_json::from_str(&body).map_err(|err| {
-            let location = (err.line() > 0).then(|| (err.line(), err.column()));
-            manifest_parse_error("JSON", location)
-        })?,
+        ManifestFormat::Json => {
+            // A duplicate key would silently collapse
+            // in the typed parse and in any staged
+            // rewrite; refuse it by name.
+            buildcrab_core::reproducible::judge_duplicate_json_keys(
+                body.as_bytes(),
+                "flatpak manifest",
+            )
+            .map_err(BackendError::InvalidRecipe)?;
+            serde_json::from_str(&body).map_err(|err| {
+                let location = (err.line() > 0).then(|| (err.line(), err.column()));
+                manifest_parse_error("JSON", location)
+            })?
+        }
     };
     raw.into_manifest(build_version, build_version_declared)
 }

@@ -389,7 +389,10 @@ stay executor-owned.
   `SOURCE_DATE_EPOCH`; a gzip docker archive, whose
   save zeroes member mtimes, pins only the archive
   file mode and mtime, as the OCI archive file does
-  beside its retar. The bound is the recipe's own
+  beside its retar. A symlinked, non-regular, or
+  hardlinked archive, and an OCI wrapper that cannot
+  retar, refuse by name under the declared epoch
+  instead of publishing the wrapper unpinned. The bound is the recipe's own
   command shape (a valueless predefined proxy `ARG`,
   which takes the host value into `RUN`, refuses as an
   unjudged host transfer): a `RUN` line assigning its own
@@ -446,19 +449,24 @@ stay executor-owned.
   manifest `build-options.env` carrier, the only env
   carrier flatpak-builder spells: an engine-root plan
   under a declared epoch always stages a rewritten
-  manifest injecting the canonical profile into the
-  top-level env, merged over the entries already there
-  (a consistent canonical entry stays as written, a
-  recipe-own entry and every other key carry over
-  whole through a generic value rewrite, and a shape
-  that cannot carry the carrier whole refuses), in the
-  same staged manifest that localises active URL
+  manifest injecting the canonical profile into every
+  active `build-options.env` scope itself (top level,
+  its existing request-arch entry, every active module
+  nested included, and each module's existing
+  request-arch entry; an arch entry is never created),
+  merged over the entries already there (a consistent
+  canonical entry stays as written, a recipe-own entry
+  and every other key carry over whole through a
+  generic value rewrite, and a shape that cannot carry
+  the carrier whole refuses), so the carrier does not
+  rest on the builder merging env across scopes, in
+  the same staged manifest that localises active URL
   sources when any exist. Provider-owns-root stages
   nothing, so under a declared epoch it refuses naming
-  the sandbox env carrier and the missing keys unless
-  the manifest already carries every canonical key at
-  top level, in which case the recipe delegates as
-  written. Sandbox defaults such as `LC_ALL=en_US.utf8`
+  the sandbox env carrier and the missing scope/keys
+  unless the manifest already carries every canonical
+  key in every active scope, in which case the recipe
+  delegates as written. Sandbox defaults such as `LC_ALL=en_US.utf8`
   therefore never stand in for the canonical profile.
   An epoch-less plan stages no profile env and is the
   stock shape exactly.
@@ -519,14 +527,22 @@ stay executor-owned.
   iso primary and supplementary volume descriptor
   dates, directory record dates, and Rock Ridge TF
   timestamps pin, and checksum sidecars naming a
-  pinned file regenerate in their modelled shape. A
+  pinned file regenerate in their modelled shape
+  (a self-naming or cyclic sidecar refuses instead of
+  publishing stale digests; repomd hrefs resolve by
+  the percent/entity-decoded name they spell, and
+  comment-embedded shapes are never rewritten). A
   special file in the output, a top-level symlink or
   hardlinked regular file, an empty output, and an
   unmodelled shape in a modelled position (a malformed
-  or UDF iso, an unmodelled report stamp, a checksum
-  shape naming a pinned file, modelled repodata under
-  an unmodelled compression) refuse by name instead of
-  passing with composer-internal bytes unpinned.
+  or UDF iso, an iso boot descriptor or application
+  data carrying a timestamp, an unmodelled report
+  stamp in text, a comment, or a processing
+  instruction, a checksum shape naming a pinned file,
+  a signature or key naming pinned repodata or another
+  modelled file, unmodelled repodata content beside
+  the modelled XML) refuse by name instead of passing
+  with composer-internal bytes unpinned.
 
 - kiwi: a declared `source_date_epoch` arms the profile
   on the offline archive types (`docker`, `oci`, `wsl`,
@@ -569,9 +585,16 @@ stay executor-owned.
   and oci graphs pins both), then retars the
   wrapper sorted with
   zeroed owners, pinned modes, and epoch member
-  mtimes (the sha256 sidecar regenerated over the
-  pinned bytes, SBOM generation reading the pinned
-  archive); a `tbz` root archive pins its tar
+  mtimes (the travelling checksum sidecars --
+  `.sha256`, another algorithm, a sums record --
+  regenerated over the pinned bytes in their modelled
+  shape, a signature sidecar or an archive-name
+  variant beside the modelled archive refusing, SBOM
+  generation reading the pinned archive; legacy
+  layer `json`/`VERSION`/`repositories` members judge
+  whole with every timestamp field pinned, and a
+  duplicate JSON key in a canonicalised document
+  refuses); a `tbz` root archive pins its tar
   members the same way under a fixed-level bzip2
   recompress; an `appx`/`wsl` zip package sorts
   members bytewise, pins DOS and UT/NTFS member
@@ -579,21 +602,24 @@ stay executor-owned.
   comments dropped, external attributes and the
   stored/deflate choice preserved, deflate at a
   fixed level), and pins a nested root archive
-  member inside, and a `wsl` root tar.gz pins as a
-  layer does. A shape the pin does not model — an
-  unmodelled member, media type, or compression
-  (zstd/xz layers included), a signed appx shape,
-  a digest or diff_id naming other bytes, a
-  symlinked, non-regular, or hardlinked archive —
+  member inside (a nested archive under an unmodelled
+  compression -- zip, xz, zstd and kin, by name or by
+  content magic -- refuses), and a `wsl` root tar.gz
+  pins as a layer does. A shape the pin does not
+  model — an unmodelled member, media type, or
+  compression (zstd/xz layers included), a signed
+  appx shape, a digest or diff_id naming other bytes,
+  a symlinked, non-regular, or hardlinked archive —
   refuses by name with the original bytes standing
   instead of pinning as found. After every writer
   step every top-level regular artifact file,
   dotfiles included, pins mode 0644 and the epoch
-  mtime, a top-level symlink pins its own mtime,
-  and a top-level special or hardlinked file
-  refuses; a non-container archive type pins its
-  top-level regular artifact files and the SBOM
-  sidecar the same way. Payload content a recipe
+  mtime, a top-level symlink or directory pins its
+  own mtime, and a top-level special or hardlinked
+  file, an empty target, and a missing or empty
+  beside directory refuse by name; a non-container
+  archive type pins its top-level regular artifact
+  files and the SBOM sidecar the same way. Payload content a recipe
   embeds stays declared content, detected by the
   perturbed rerun only when its perturbations
   trigger it in the compared outputs.

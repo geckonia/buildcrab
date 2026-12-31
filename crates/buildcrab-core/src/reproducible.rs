@@ -48,6 +48,171 @@ pub const FALLBACK_SOURCE_DATE_EPOCH: u64 = 315_532_800;
 /// 2100-01-01T00:00:00Z, matching the request contract.
 pub const MAX_SOURCE_DATE_EPOCH: u64 = 4_102_444_800;
 
+/// Refuse a JSON document carrying a duplicate object
+/// key at any depth: canonical rendering would
+/// silently collapse the pair to whichever value the
+/// parser kept last, publishing a document the writer
+/// did not declare. The scan judges keys only;
+/// malformed JSON stands for the parser to refuse.
+pub fn judge_duplicate_json_keys(bytes: &[u8], label: &str) -> Result<(), String> {
+    struct Scan<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl Scan<'_> {
+        fn ws(&mut self) {
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                self.at += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.ws();
+            self.bytes.get(self.at).copied()
+        }
+        fn string(&mut self) -> Option<String> {
+            if self.peek()? != b'"' {
+                return None;
+            }
+            self.at += 1;
+            let mut out = String::new();
+            loop {
+                let byte = *self.bytes.get(self.at)?;
+                self.at += 1;
+                match byte {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let esc = *self.bytes.get(self.at)?;
+                        self.at += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hex = |scan: &mut Scan<'_>| -> Option<u32> {
+                                    let text = scan.bytes.get(scan.at..scan.at + 4)?;
+                                    let value =
+                                        u32::from_str_radix(std::str::from_utf8(text).ok()?, 16)
+                                            .ok()?;
+                                    scan.at += 4;
+                                    Some(value)
+                                };
+                                let mut unit = hex(self)?;
+                                if (0xd800..0xdc00).contains(&unit)
+                                    && self.bytes.get(self.at..self.at + 2) == Some(b"\\u")
+                                {
+                                    self.at += 2;
+                                    let low = hex(self)?;
+                                    if (0xdc00..0xe000).contains(&low) {
+                                        unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                                    }
+                                }
+                                out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => {
+                        // Copy one UTF-8 scalar whole.
+                        let start = self.at - 1;
+                        let mut end = self.at;
+                        while end < self.bytes.len()
+                            && std::str::from_utf8(&self.bytes[start..end]).is_err()
+                        {
+                            end += 1;
+                        }
+                        out.push_str(std::str::from_utf8(&self.bytes[start..end]).ok()?);
+                        self.at = end;
+                    }
+                }
+            }
+        }
+        fn value(&mut self, depth: usize, label: &str) -> Result<bool, String> {
+            if depth > 256 {
+                return Ok(false);
+            }
+            match self.peek() {
+                Some(b'{') => {
+                    self.at += 1;
+                    let mut keys = std::collections::BTreeSet::new();
+                    if self.peek() == Some(b'}') {
+                        self.at += 1;
+                        return Ok(true);
+                    }
+                    loop {
+                        let Some(key) = self.string() else {
+                            return Ok(false);
+                        };
+                        if !keys.insert(key.clone()) {
+                            return Err(format!(
+                                "{label}: duplicate json key {key:?}; refusing \
+                                 instead of collapsing it in canonical rendering"
+                            ));
+                        }
+                        if self.peek() != Some(b':') {
+                            return Ok(false);
+                        }
+                        self.at += 1;
+                        if !self.value(depth + 1, label)? {
+                            return Ok(false);
+                        }
+                        match self.peek() {
+                            Some(b',') => self.at += 1,
+                            Some(b'}') => {
+                                self.at += 1;
+                                return Ok(true);
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.at += 1;
+                    if self.peek() == Some(b']') {
+                        self.at += 1;
+                        return Ok(true);
+                    }
+                    loop {
+                        if !self.value(depth + 1, label)? {
+                            return Ok(false);
+                        }
+                        match self.peek() {
+                            Some(b',') => self.at += 1,
+                            Some(b']') => {
+                                self.at += 1;
+                                return Ok(true);
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                }
+                Some(b'"') => Ok(self.string().is_some()),
+                Some(_) => {
+                    let start = self.at;
+                    while self.bytes.get(self.at).is_some_and(|byte| {
+                        !byte.is_ascii_whitespace() && !matches!(byte, b',' | b'}' | b']')
+                    }) {
+                        self.at += 1;
+                    }
+                    Ok(self.at > start)
+                }
+                None => Ok(false),
+            }
+        }
+    }
+    let mut scan = Scan { bytes, at: 0 };
+    scan.value(0, label)?;
+    Ok(())
+}
+
 /// Where a derived `SOURCE_DATE_EPOCH` came from. Recorded in
 /// the manifest so a hash comparison stays auditable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -1993,11 +1993,10 @@ fn judge_profile_carriers(
 /// mtimes at the epoch; a gzip docker archive's save
 /// already zeroes member mtimes, so only the archive
 /// file pins mode 0644 and the epoch mtime. An archive
-/// shape that cannot retar (a symlink, a non-regular
-/// or hardlinked file, an unmodelled wrapper) pins as
-/// found instead, recorded as a skipped-as-found
-/// archive-pin record, so the wrapper bytes can remain
-/// unchanged.
+/// shape that cannot pin (a symlink, a non-regular
+/// or hardlinked file, an unmodelled wrapper) refuses
+/// by name under the declared epoch instead of
+/// publishing the wrapper unpinned.
 fn archive_pin_step(
     archive: &std::path::Path,
     epoch: u64,

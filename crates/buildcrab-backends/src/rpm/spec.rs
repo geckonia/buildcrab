@@ -598,6 +598,76 @@ pub(crate) fn validate_flavor_literal(flavor: &str) -> Result<(), BackendError> 
     validate_literal_scalar("flavor", flavor, package_name_grammar())
 }
 
+/// Dependency tags whose values carry dependency
+/// expressions: the single source for the nesting bound,
+/// the non-ASCII guard, and the legacy-spelling
+/// conversion, so an alias (`prereq`) cannot reach one
+/// reader and miss another. The legacy conversion is in
+/// the operator, not the tag; [`DependencyTag::from_name`]
+/// still decides the zypp spellings each tag reads.
+const DEPENDENCY_TAGS: &[&str] = &[
+    "buildrequires",
+    "buildprereq",
+    "requires",
+    "prereq",
+    "provides",
+    "conflicts",
+    "buildconflicts",
+    "obsoletes",
+    "recommends",
+    "suggests",
+    "supplements",
+    "enhances",
+    "orderwithrequires",
+];
+
+fn is_dependency_tag(name: &str) -> bool {
+    DEPENDENCY_TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+/// Whether `line` opens a dependency tag value, in plain
+/// (`Requires:`) and qualified (`Requires(post):`,
+/// `Requires.x86_64:`) forms. With `require_colon` the
+/// colon must stand after the qualifiers, so a dependency
+/// word without it (`Requires(foo) prose`) is not a value;
+/// without it a qualifier opener alone counts, the
+/// nesting bound's over-approximation: it refuses
+/// recursion the parser might reach, never less.
+fn is_dependency_tag_line(line: &str, require_colon: bool) -> bool {
+    let trimmed = line.trim_start();
+    let tag_end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    if !is_dependency_tag(&trimmed[..tag_end]) {
+        return false;
+    }
+    let mut rest = trimmed[tag_end..].trim_ascii_start();
+    loop {
+        if let Some(after) = rest.strip_prefix('(') {
+            if !require_colon {
+                return true;
+            }
+            let Some(close) = after.find(')') else {
+                return false;
+            };
+            rest = after[close + 1..].trim_ascii_start();
+        } else if let Some(after) = rest.strip_prefix('.') {
+            let arch_end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(after.len());
+            if arch_end == 0 {
+                return false;
+            }
+            rest = after[arch_end..].trim_ascii_start();
+        } else {
+            break;
+        }
+    }
+    rest.starts_with(':')
+}
+
 /// Whether nesting in `source` passes the bound the
 /// parser recursion is refused at: macro nesting,
 /// conditional nesting, or rich-dependency parentheses
@@ -698,21 +768,6 @@ fn nesting_past_bound(source: &str) -> bool {
     // in declaration position (preamble or `%package` body)
     // until it closes; description, comment, and changelog
     // text is not parser recursion and does not count.
-    const DEPENDENCY_TAGS: &[&str] = &[
-        "requires",
-        "buildrequires",
-        "buildprereq",
-        "prereq",
-        "conflicts",
-        "buildconflicts",
-        "recommends",
-        "suggests",
-        "supplements",
-        "enhances",
-        "provides",
-        "obsoletes",
-        "orderwithrequires",
-    ];
     let mut paren_depth = 0usize;
     let mut in_declaration = true;
     let mut counting = false;
@@ -737,23 +792,7 @@ fn nesting_past_bound(source: &str) -> bool {
             if !in_declaration {
                 continue;
             }
-            // A dependency tag: name, optional arch qualifier
-            // or `(context)`, then the colon.
-            let tag_end = trimmed
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(trimmed.len());
-            let tag = &trimmed[..tag_end];
-            let rest = trimmed[tag_end..].trim_start();
-            let rest = rest.strip_prefix('.').map_or(rest, |qualified| {
-                qualified
-                    .find(':')
-                    .map_or(qualified, |colon| &qualified[colon..])
-            });
-            let is_dependency = DEPENDENCY_TAGS
-                .iter()
-                .any(|dependency| dependency.eq_ignore_ascii_case(tag))
-                && (rest.starts_with(':') || rest.starts_with('('));
-            if !is_dependency {
+            if !is_dependency_tag_line(line, false) {
                 continue;
             }
             counting = true;
@@ -808,41 +847,25 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
     // rpm-spec's byte-index slicing; refuse before it.
     // Covers every dependency tag, qualified forms, and
     // backslash-continued values.
-    const DEP_TAGS: &[&str] = &[
-        "buildrequires",
-        "requires",
-        "provides",
-        "buildprereq",
-        "conflicts",
-        "buildconflicts",
-        "recommends",
-        "suggests",
-        "supplements",
-        "enhances",
-        "obsoletes",
-        "orderwithrequires",
-    ];
     let mut dep_continued = false;
     for line in source.lines() {
-        let lower = line.trim_ascii_start().to_ascii_lowercase();
-        let is_dep = dep_continued
-            || DEP_TAGS.iter().any(|tag| {
-                lower.strip_prefix(tag).is_some_and(|rest| {
-                    let rest = rest.trim_ascii_start();
-                    rest.starts_with(':')
-                        || (rest.starts_with('(')
-                            && rest.split_once(')').is_some_and(|(_, after)| {
-                                after.trim_ascii_start().starts_with(':')
-                            }))
-                })
-            });
+        let is_dep = dep_continued || is_dependency_tag_line(line, true);
         if is_dep && !line.is_ascii() {
             return Err(BackendError::InvalidRecipe(
                 "spec dependency contains non-ASCII characters; refusing".into(),
             ));
         }
         dep_continued = is_dep && line.trim_ascii_end().ends_with('\\');
-        if lower.starts_with("%trigger") && !line.is_ascii() {
+        let trigger = line
+            .trim_ascii_start()
+            .strip_prefix('%')
+            .is_some_and(|rest| {
+                let word_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                section_header(&rest[..word_end]).is_some_and(|section| section.contains("trigger"))
+            });
+        if trigger && !line.is_ascii() {
             return Err(BackendError::InvalidRecipe(
                 "spec dependency contains non-ASCII characters; refusing".into(),
             ));
@@ -1135,25 +1158,28 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
     })
 }
 
-/// Dependency tags whose values read the legacy
-/// spellings. The conversion is in the operator, not
-/// the tag; [`DependencyTag::from_name`] still decides
-/// the zypp spellings each tag reads.
-const LEGACY_DEP_TAGS: &[&str] = &[
-    "buildrequires",
-    "buildprereq",
-    "requires",
-    "prereq",
-    "provides",
-    "conflicts",
-    "buildconflicts",
-    "obsoletes",
-    "recommends",
-    "suggests",
-    "supplements",
-    "enhances",
-    "orderwithrequires",
-];
+/// Split a trigger header at its standalone `--`
+/// separator: the token stands on space/tab boundaries
+/// (or the line ends), so a tab-separated header reads
+/// like a space-separated one and glued text (`dep--dep`,
+/// `--dep`, `dep--`) is capability text, never the
+/// separator. The head carries the separator and the
+/// whitespace after it as written; the value is empty
+/// when the separator ends the line.
+fn split_trigger_dependency(body: &str) -> Option<(&str, &str)> {
+    for (index, _) in body.match_indices("--") {
+        let before_ok = index == 0 || matches!(body.as_bytes()[index - 1], b' ' | b'\t');
+        let after = index + 2;
+        let after_ok = after == body.len() || matches!(body.as_bytes()[after], b' ' | b'\t');
+        if before_ok && after_ok {
+            let value_start = body[after..]
+                .find(|c: char| c != ' ' && c != '\t')
+                .map_or(body.len(), |offset| after + offset);
+            return Some((&body[..value_start], &body[value_start..]));
+        }
+    }
+    None
+}
 
 /// Rewrite legacy `=>`/`=<` dependency spellings to the
 /// `>=`/`<=` stock rpm normalises them to, through the
@@ -1197,11 +1223,10 @@ fn normalize_legacy_dependency_spellings(
         if scanned
             .section
             .is_some_and(|section| section.contains("trigger"))
-            && let Some((head, value)) = body.split_once(" -- ")
+            && let Some((head, value)) = split_trigger_dependency(body)
             && let Some(rendered) = normalize_dependency_value(DependencyTag::Other, value)
         {
             out.push_str(head);
-            out.push_str(" -- ");
             out.push_str(&rendered);
             out.push_str(ending);
             index += 1;
@@ -1224,11 +1249,7 @@ fn normalize_legacy_dependency_spellings(
             logical.push_str(physical[index + consumed].trim_end_matches(['\n', '\r']));
         }
         let rewritten = parse_tag_line(&logical).and_then(|tag| {
-            if tag.number != TagNumber::Bare
-                || !LEGACY_DEP_TAGS
-                    .iter()
-                    .any(|dep| dep.eq_ignore_ascii_case(tag.name))
-            {
+            if tag.number != TagNumber::Bare || !is_dependency_tag(tag.name) {
                 return None;
             }
             let rendered =
@@ -3791,6 +3812,22 @@ echo gcc
                 "Name: demo\nVersion: 1\nRelease: 1\n%triggerin -- trig => 1\necho hi\n",
             ),
             (
+                "trig-tab",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin\t--\ttrig => 1\necho hi\n",
+            ),
+            (
+                "trig-mixed",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin \t--\t trig =< 2\necho hi\n",
+            ),
+            (
+                "trig-sub-tab",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin -n sub\t--\ttrig => 1\necho hi\n",
+            ),
+            (
+                "filetrig-tab",
+                "Name: demo\nVersion: 1\nRelease: 1\n%filetriggerin\t--\ttrig => 1\necho hi\n",
+            ),
+            (
                 "chg",
                 "Name: demo\nVersion: 1\nRelease: 1\n%changelog\n* Wed Dec 31 2026 D <d@e.invalid> - 1-1\n- Requires: prose => x\n",
             ),
@@ -3854,6 +3891,73 @@ echo gcc
         assert!(
             parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glibc =>\n").is_err()
         );
+    }
+
+    #[test]
+    fn trigger_dependency_split_boundaries() {
+        // The separator is the standalone `--` token on
+        // space/tab boundaries, at either line end too;
+        // glued dashes are capability text.
+        for (body, split) in [
+            ("-- dep => 1", Some(("-- ", "dep => 1"))),
+            ("%triggerin --", Some(("%triggerin --", ""))),
+            ("%triggerin\t--\t", Some(("%triggerin\t--\t", ""))),
+            (
+                "%triggerin\t--\tdep => 1",
+                Some(("%triggerin\t--\t", "dep => 1")),
+            ),
+            (
+                "%triggerin \t--\t dep =< 2",
+                Some(("%triggerin \t--\t ", "dep =< 2")),
+            ),
+            (
+                "%triggerin dep--dep -- real => 1",
+                Some(("%triggerin dep--dep -- ", "real => 1")),
+            ),
+            ("%triggerin dep--dep => 1", None),
+            ("%triggerin --dep => 1", None),
+            ("%triggerin dep-- => 1", None),
+            ("%triggerin --- dep => 1", None),
+            ("%triggerin dep => 1", None),
+        ] {
+            assert_eq!(split_trigger_dependency(body), split, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn dependency_tag_line_qualified_forms() {
+        // One tag list, plain and qualified forms: every
+        // alias reads the same, the colon decides a value,
+        // and the nesting reading counts a qualifier
+        // opener alone.
+        assert!(is_dependency_tag("PreReq"));
+        assert!(!is_dependency_tag("Summary"));
+        for line in [
+            "Requires: foo",
+            "requires(post): foo",
+            "Requires (post) : foo",
+            "PreReq: foo",
+            "prereq(post): foo",
+            "Requires.x86_64: foo",
+            "Requires(post).x86_64: foo",
+            "Requires.x86_64(post): foo",
+            "  BuildPreReq:\tfoo",
+        ] {
+            assert!(is_dependency_tag_line(line, true), "{line:?}");
+        }
+        for line in [
+            "Requires(foo) prose",
+            "Requires.x86_64 prose",
+            "Requiresfoo: foo",
+            "Requires2: foo",
+            "Summary: foo",
+            "# Requires: foo",
+        ] {
+            assert!(!is_dependency_tag_line(line, true), "{line:?}");
+        }
+        assert!(is_dependency_tag_line("Requires(post) prose", false));
+        assert!(is_dependency_tag_line("Requires.x86_64(post) prose", false));
+        assert!(!is_dependency_tag_line("Requires.x86_64 prose", false));
     }
 
     #[test]
@@ -4436,6 +4540,11 @@ echo gcc
             format!("{HEAD}Requires(post): café\n"),
             format!("{HEAD}BuildRequires: gcc \\\ncafé\n"),
             format!("{HEAD}%triggerin -- café\n"),
+            format!("{HEAD}PreReq: café\n"),
+            format!("{HEAD}PreReq(post): café\n"),
+            format!("{HEAD}Requires.x86_64: café\n"),
+            format!("{HEAD}%filetriggerin -- café\n"),
+            format!("{HEAD}%transfiletriggerin\t--\tcafé\n"),
         ] {
             let error = parse_spec(&source).unwrap_err();
             assert!(
@@ -4445,12 +4554,31 @@ echo gcc
                 "{source:?}: {error}"
             );
         }
+        // Every tag on the shared list guards, plain and
+        // qualified, so no alias reaches the parser
+        // unguarded.
+        for tag in DEPENDENCY_TAGS {
+            for source in [
+                format!("{HEAD}{tag}: café\n"),
+                format!("{HEAD}{tag}(post): café\n"),
+                format!("{HEAD}{tag}.x86_64: café\n"),
+            ] {
+                let error = parse_spec(&source).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("spec dependency contains non-ASCII characters"),
+                    "{source:?}: {error}"
+                );
+            }
+        }
         // Non-dependency text, a dependency word without its
         // colon, a continued non-dependency line, and an ASCII
         // trigger are not dependency input to that guard.
         for source in [
             "Name: demo\nVersion: 1\nRelease: 1\nSummary: café\nLicense: MIT\n".to_owned(),
             format!("{HEAD}Requires(foo) café\n"),
+            format!("{HEAD}PreReq(foo) café\n"),
             "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo \\\ncafé\nLicense: MIT\n".to_owned(),
             format!("{HEAD}BuildRequires: gcc\nCustom: café\n"),
             format!("{HEAD}\n%triggerin -- demo\n/bin/true\n"),

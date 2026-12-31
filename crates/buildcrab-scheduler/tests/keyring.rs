@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use buildcrab_scheduler::{
     Artifact, ED25519_ALGORITHM, Ed25519FileSigner, KeyFileSigner, KeyValidity, KeyringError,
     OPENPGP_DSA_ALGORITHM, OPENPGP_RSA_ALGORITHM, OpenPgpGpgSigner, PublicKeyEntry, PublicKeyring,
-    PublishSet, SUPPORTED_KEY_ALGORITHMS, Signer, SigningError, Verifier,
+    PublishSet, SUPPORTED_KEY_ALGORITHMS, Signer, SigningAlgorithmFamily, SigningError, Verifier,
     algorithm_allowed_for_publish_target, generate_ed25519_key_file, generate_key_file,
     sign_publish_set, verify_publish_set,
 };
@@ -1243,6 +1243,173 @@ fn legacy_algorithm_policy_is_baked_in_and_fail_closed() {
         ED25519_ALGORITHM,
         "openSUSE:Factory",
         "standard"
+    ));
+    // Hash/size suffixes do not change the algorithm family:
+    // an external signer spelling the same legacy family with
+    // a digest suffix gets the same target decision.
+    // Composite JCA spelling, split so the typos check does
+    // not read the glued marker as a word.
+    let composite = ["SHA256withRSA", "andMGF1"].concat();
+    for algorithm in [
+        composite.as_str(),
+        "ecdsarsa",
+        "openpgp-rsa-sha256",
+        "rsa-sha512",
+        "RSA_2048",
+        "openpgp-dsa-sha1",
+        "dsa1024",
+    ] {
+        assert!(
+            !algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
+            "{algorithm} allowed for Factory"
+        );
+        assert!(
+            algorithm_allowed_for_publish_target(algorithm, "SUSE:PTF:Release", "SLE_12"),
+            "{algorithm} refused for PTF"
+        );
+    }
+    // Names merely containing the legacy letters are not the
+    // legacy families.
+    for algorithm in [
+        "ecdsa-p256",
+        "ml-dsa-65+ed25519",
+        "ed25519",
+        "EdDSA",
+        "SLH-DSA-SHA2-128s",
+        "hash-slh-dsa",
+        "SHA256withECDSA",
+        "SHA512withEdDSA",
+        "fn-dsa-512",
+        "FNDSA",
+    ] {
+        assert!(
+            algorithm_allowed_for_publish_target(algorithm, "openSUSE:Factory", "standard"),
+            "{algorithm} refused for Factory"
+        );
+    }
+}
+
+/// External custody reporting a free-form algorithm name and,
+/// optionally, an explicit family.
+struct ExternalSigner {
+    algorithm: &'static str,
+    family: Option<SigningAlgorithmFamily>,
+}
+
+impl Signer for ExternalSigner {
+    fn key_id(&self) -> &str {
+        "external-key"
+    }
+    fn algorithm(&self) -> &str {
+        self.algorithm
+    }
+    fn algorithm_family(&self) -> SigningAlgorithmFamily {
+        self.family
+            .unwrap_or_else(|| SigningAlgorithmFamily::from_algorithm_name(self.algorithm))
+    }
+    fn validity(&self) -> KeyValidity {
+        NEW_WINDOW
+    }
+    fn sign(&self, _payload: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(vec![7u8; 64])
+    }
+}
+
+struct ExternalVerifier {
+    algorithm: &'static str,
+    family: Option<SigningAlgorithmFamily>,
+}
+
+impl Verifier for ExternalVerifier {
+    fn key_id(&self) -> &str {
+        "external-key"
+    }
+    fn algorithm(&self) -> &str {
+        self.algorithm
+    }
+    fn algorithm_family(&self) -> SigningAlgorithmFamily {
+        self.family
+            .unwrap_or_else(|| SigningAlgorithmFamily::from_algorithm_name(self.algorithm))
+    }
+    fn validity(&self) -> KeyValidity {
+        NEW_WINDOW
+    }
+    fn verify(&self, _payload: &[u8], _signature: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn external_signer_and_verifier_get_the_same_family_decision() {
+    let factory = legacy_publish_set("openSUSE:Factory", "standard");
+    let ptf = legacy_publish_set("SUSE:PTF:Release", "SLE_12_SP5_Update");
+    // Alias spelling of the legacy family, no explicit family:
+    // signer and verifier are both refused on Factory and
+    // both accepted on the named old target.
+    let signer = ExternalSigner {
+        algorithm: "openpgp-rsa-sha256",
+        family: None,
+    };
+    let verifier = ExternalVerifier {
+        algorithm: "openpgp-rsa-sha256",
+        family: None,
+    };
+    assert!(matches!(
+        sign_publish_set(&signer, &factory, 1_600),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
+    ));
+    let record = sign_publish_set(&signer, &ptf, 1_600).unwrap();
+    verify_publish_set(&verifier, &ptf, &record).unwrap();
+    assert!(matches!(
+        verify_publish_set(&verifier, &factory, &record),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
+    ));
+    // An explicit legacy family restricts a name that does not
+    // spell it, on both sides.
+    let signer = ExternalSigner {
+        algorithm: "external-legacy",
+        family: Some(SigningAlgorithmFamily::LegacyDsa),
+    };
+    let verifier = ExternalVerifier {
+        algorithm: "external-legacy",
+        family: Some(SigningAlgorithmFamily::LegacyDsa),
+    };
+    assert!(matches!(
+        sign_publish_set(&signer, &factory, 1_600),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
+    ));
+    let record = sign_publish_set(&signer, &ptf, 1_600).unwrap();
+    verify_publish_set(&verifier, &ptf, &record).unwrap();
+    assert!(matches!(
+        verify_publish_set(&verifier, &factory, &record),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
+    ));
+    // Declaring Modern cannot launder a legacy-spelled name,
+    // on the verifier side either.
+    let verifier = ExternalVerifier {
+        algorithm: "openpgp-rsa-sha256",
+        family: Some(SigningAlgorithmFamily::Modern),
+    };
+    let record = sign_publish_set(
+        &ExternalSigner {
+            algorithm: "openpgp-rsa-sha256",
+            family: Some(SigningAlgorithmFamily::Modern),
+        },
+        &ptf,
+        1_600,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_publish_set(&verifier, &factory, &record),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
+    ));
+    let signer = ExternalSigner {
+        algorithm: "openpgp-dsa-sha1",
+        family: Some(SigningAlgorithmFamily::Modern),
+    };
+    assert!(matches!(
+        sign_publish_set(&signer, &factory, 1_600),
+        Err(SigningError::LegacyAlgorithmRefused { .. })
     ));
 }
 

@@ -217,16 +217,34 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 }
 
 /// Base64 shape judgement: standard alphabet, length a multiple
-/// of four, padding only at the end and at most two characters.
+/// of four, padding only at the end and at most two characters,
+/// and canonical pad bits — the unused low bits of the final
+/// body character are zero, so one byte string has one
+/// spelling.
 fn validate_base64(field: &'static str, value: &str) -> Result<(), SchedulerError> {
     let padding = value.bytes().rev().take_while(|b| *b == b'=').count();
     let body = &value[..value.len().saturating_sub(padding)];
+    let alphabet = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let pad_bits_canonical = match (padding, body.bytes().next_back()) {
+        (0, _) => true,
+        (1, Some(last)) => alphabet(last).is_some_and(|value| value & 0b11 == 0),
+        (2, Some(last)) => alphabet(last).is_some_and(|value| value & 0b1111 == 0),
+        _ => false,
+    };
     if value.is_empty()
         || !value.len().is_multiple_of(4)
         || padding > 2
-        || !body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        || !body.bytes().all(|b| alphabet(b).is_some())
+        || !pad_bits_canonical
     {
         return Err(invalid(field, "must be base64"));
     }
@@ -1166,10 +1184,12 @@ impl DebOperator {
     }
 }
 
-/// One alternative of a Debian dependency: a package name with
-/// an optional architecture qualifier (`name:arch`), version
-/// relation, and architecture restriction list
-/// (`[amd64 !arm64]`).
+/// One alternative of a Debian dependency in a binary
+/// `Packages` relationship: a package name with an optional
+/// architecture qualifier (`name:arch`) and version relation.
+/// Architecture restriction lists (`[amd64 !arm64]`) are
+/// source-template (`debian/control`) syntax only and are
+/// refused here; resolve them before building this model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DebPackageRef {
@@ -1184,8 +1204,11 @@ pub struct DebPackageRef {
     /// Compared version; requires `operator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Architecture restrictions; a leading `!` negates.
-    /// Order carries no meaning.
+    /// Architecture restrictions. Must be empty: the bracket
+    /// syntax is permitted only in the source template, never
+    /// in a binary relationship. The field is retained so a
+    /// caller carrying restrictions is refused explicitly
+    /// instead of having them silently dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arch_restrictions: Vec<String>,
 }
@@ -1214,12 +1237,11 @@ impl DebPackageRef {
                 ));
             }
         }
-        for restriction in &self.arch_restrictions {
-            token(
+        if !self.arch_restrictions.is_empty() {
+            return Err(invalid(
                 "arch restrictions",
-                restriction.strip_prefix('!').unwrap_or(restriction),
-                "-",
-            )?;
+                "not permitted in a binary relationship; resolve source-template restrictions before rendering",
+            ));
         }
         Ok(())
     }
@@ -1232,10 +1254,6 @@ impl DebPackageRef {
         }
         if let (Some(operator), Some(version)) = (&self.operator, &self.version) {
             rendered.push_str(&format!(" ({} {version})", operator.as_str()));
-        }
-        let restrictions = sorted_dedup(self.arch_restrictions.iter().cloned());
-        if !restrictions.is_empty() {
-            rendered.push_str(&format!(" [{}]", restrictions.join(" ")));
         }
         rendered
     }
@@ -2111,7 +2129,8 @@ impl ArchPackage {
                 && file.trim() == file
                 && !file.chars().any(char::is_control)
                 && !file
-                    .trim_end_matches('/')
+                    .strip_suffix('/')
+                    .unwrap_or(file)
                     .split('/')
                     .any(|part| part.is_empty() || part == "." || part == "..");
             if !shape_ok {
@@ -2365,7 +2384,14 @@ impl ApkPackage {
     fn validate(&self) -> Result<(), SchedulerError> {
         validate_bare_file_name(&self.file_name)?;
         let checksum = &self.control_checksum;
-        if checksum.len() != 30 || !checksum.starts_with("Q1") || !checksum.ends_with('=') {
+        // Exactly one padding character: 28 base64 characters
+        // with one pad decode to the 20-byte SHA-1; two pads
+        // would decode to 19 bytes at the same encoded length.
+        if checksum.len() != 30
+            || !checksum.starts_with("Q1")
+            || !checksum.ends_with('=')
+            || checksum.ends_with("==")
+        {
             return Err(invalid(
                 "control_checksum",
                 "must be Q1 followed by the base64 SHA-1 of the control segment",

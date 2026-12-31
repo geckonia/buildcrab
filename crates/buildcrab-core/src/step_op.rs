@@ -4470,6 +4470,7 @@ mod tests {
         assert_eq!(expanded.len(), plain.len());
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_plain_replaces_symlink_never_writes_through() {
         let root = temp_root("write-symlink");

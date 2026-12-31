@@ -1256,20 +1256,100 @@ fn legacy_home(name: &str) -> PathBuf {
 
 fn prepare_legacy_home(name: &str) -> PathBuf {
     let home = legacy_home(name);
-    let _ = std::fs::remove_dir_all(&home);
+    cleanup_legacy_home(&home);
     std::fs::create_dir_all(&home).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     home
 }
 
+/// Explicit system locations GnuPG is taken from, the same
+/// locations production custody uses: PATH is never searched,
+/// so a PATH-planted binary cannot mint the legacy keys
+/// these tests then judge, and a present but not executable
+/// candidate does not shadow a working later one.
+fn gnupg_candidates(name: &str) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        [
+            r"C:\Program Files (x86)\GnuPG\bin",
+            r"C:\Program Files\GnuPG\bin",
+            r"C:\Program Files\Git\usr\bin",
+            r"C:\Program Files (x86)\Git\usr\bin",
+        ]
+        .iter()
+        .map(|dir| Path::new(dir).join(format!("{name}.exe")))
+        .collect()
+    }
+    #[cfg(unix)]
+    {
+        [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/opt/local/bin",
+        ]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = name;
+        Vec::new()
+    }
+}
+
+fn system_gnupg_program(name: &str) -> Option<PathBuf> {
+    gnupg_candidates(name).into_iter().find(|candidate| {
+        if !candidate.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            std::fs::metadata(candidate)
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
 /// System gpg inside its home, named "." rather than by path:
 /// the Windows GnuPG is an MSYS build that reads a native
-/// drive-letter homedir as a relative POSIX path.
+/// drive-letter homedir as a relative POSIX path. The program
+/// itself is the explicit system location above; when none
+/// is executable the first candidate path stands in so the
+/// spawn fails at that named location, never through PATH.
 fn gpg_command(home: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("gpg");
+    let program = system_gnupg_program("gpg").unwrap_or_else(|| {
+        gnupg_candidates("gpg")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/gpg"))
+    });
+    let mut command = std::process::Command::new(program);
     command.current_dir(home).arg("--homedir").arg(".");
     command
+}
+
+/// Stop the home's agent through the explicit system gpgconf
+/// location, then remove the home: a missing gpgconf leaves
+/// the agent to its own timeout, never a PATH lookup.
+fn cleanup_legacy_home(home: &Path) {
+    if let Some(gpgconf) = system_gnupg_program("gpgconf") {
+        let _ = std::process::Command::new(gpgconf)
+            .current_dir(home)
+            .arg("--homedir")
+            .arg(".")
+            .args(["--kill", "agent"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(home);
 }
 
 /// Whether system gpg can be spawned at all; a missing tool is
@@ -1486,11 +1566,11 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
             assert_eq!(signer.algorithm(), OPENPGP_RSA_ALGORITHM);
             signer.public_key_entry().validate().unwrap();
         }
-        let _ = std::fs::remove_dir_all(&home);
+        cleanup_legacy_home(&home);
     }
 
     for name in ["rsa-home", "dsa-home"] {
-        let _ = std::fs::remove_dir_all(legacy_home(name));
+        cleanup_legacy_home(&legacy_home(name));
     }
     // Legacy keys are existing custody, never minted here.
     assert_eq!(
@@ -1513,9 +1593,13 @@ fn legacy_expired_certificate_judged_at_signing_time() {
     let home = prepare_legacy_home("expiry-home");
     let gpg = |args: &[&str]| gpg_command(&home).args(args).output().unwrap();
     if !gpg_available(&home) {
-        let _ = std::fs::remove_dir_all(&home);
+        cleanup_legacy_home(&home);
         return;
     }
+    // The expiry window covers generation, loading, and
+    // signing on a loaded runner, with margin: a window the
+    // setup itself can overrun would judge the runner, not
+    // the signing-time rule.
     assert!(
         gpg(&[
             "--batch",
@@ -1527,7 +1611,7 @@ fn legacy_expired_certificate_judged_at_signing_time() {
             "Expiry Test <expiry@example.invalid>",
             "rsa2048",
             "sign",
-            "seconds=3",
+            "seconds=8",
         ])
         .status
         .success()
@@ -1548,7 +1632,7 @@ fn legacy_expired_certificate_judged_at_signing_time() {
         .unwrap()
         .as_secs() as i64;
     assert!(entry.verify_at(b"payload", &signature, signed_at));
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    std::thread::sleep(std::time::Duration::from_secs(9));
     // After expiry the record still verifies at its signing
     // time, and refuses at a claimed time after expiry and in
     // plain present-time verification.
@@ -1556,7 +1640,7 @@ fn legacy_expired_certificate_judged_at_signing_time() {
     assert!(!entry.verify_at(b"payload", &signature, signed_at + 60));
     assert!(!entry.verify(b"payload", &signature));
     let _ = dir;
-    let _ = std::fs::remove_dir_all(&home);
+    cleanup_legacy_home(&home);
 }
 
 #[test]

@@ -494,6 +494,7 @@ dependencies = [
  "pkcs8",
  "quick-xml",
  "roxmltree",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

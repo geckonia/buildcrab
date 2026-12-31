@@ -2453,8 +2453,15 @@ fn apk_repro_record(
             notes.push(format!("config skipped: {error}"));
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(config) else {
-            continue;
+        let text = match std::fs::read_to_string(config) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "apk reproducible profile: cannot read {}: {error}; refusing",
+                    config.display()
+                ));
+            }
         };
         for line in text.lines() {
             let line = line.trim();
@@ -2503,6 +2510,9 @@ fn apk_repro_record(
     let gzip_target = std::fs::read_link(root.join("usr/bin/gzip"))
         .ok()
         .map(|target| target.to_string_lossy().into_owned());
+    // Success implies no pigz was found (presence refuses
+    // above), so the record always carries `"pigz": null`;
+    // presence is reported by the refusal, not the record.
     Ok(record_outcome(serde_json::json!({
         "record": "apk-repro-record",
         "epoch": env.get("SOURCE_DATE_EPOCH"),
@@ -4243,17 +4253,22 @@ mod tests {
         ]);
         let error = apk_repro_record(&root, &PosixPath::root(), &env).unwrap_err();
         assert!(error.contains("TZ=Europe/Prague"), "{error}");
-        std::fs::write(
-            root.join("etc/abuild.conf"),
-            "TZ=UTC
-",
-        )
-        .unwrap();
+        std::fs::write(root.join("etc/abuild.conf"), "TZ=UTC\n").unwrap();
         let error = apk_repro_record(&root, &PosixPath::root(), &env).unwrap_err();
         assert!(error.contains("pigz"), "{error}");
         std::fs::remove_file(root.join("usr/bin/pigz")).unwrap();
         let outcome = apk_repro_record(&root, &PosixPath::root(), &env).unwrap();
         assert!(outcome.output.contains("\"agrees\":true"));
+        assert!(
+            outcome.output.contains("\"pigz\":null"),
+            "{}",
+            outcome.output
+        );
+        // Non-UTF-8 config beside absent optional configs refuses.
+        std::fs::write(root.join("etc/abuild.conf"), b"TZ=Europe/Prague\n# \xff\n").unwrap();
+        let error = apk_repro_record(&root, &PosixPath::root(), &env).unwrap_err();
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains("abuild.conf"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]

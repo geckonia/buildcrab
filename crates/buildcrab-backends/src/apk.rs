@@ -834,16 +834,10 @@ mod tests {
         );
         std::fs::write(
             root.join("etc/abuild.conf"),
-            "SOURCE_DATE_EPOCH=1767225600
-",
+            "SOURCE_DATE_EPOCH=1767225600\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("SOURCES/.abuild"),
-            "HOSTNAME=reproducible
-",
-        )
-        .unwrap();
+        std::fs::write(root.join("SOURCES/.abuild"), "HOSTNAME=reproducible\n").unwrap();
         std::fs::remove_file(root.join("usr/bin/pigz")).unwrap();
         std::fs::remove_file(root.join("usr/bin/gzip")).unwrap();
         let outcome = buildcrab_core::step_op::run_op(&step, &root, &env, None).unwrap();

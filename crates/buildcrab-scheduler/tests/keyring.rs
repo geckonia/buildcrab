@@ -1494,3 +1494,66 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
         }
     );
 }
+
+#[test]
+fn legacy_expired_certificate_judged_at_signing_time() {
+    let dir = TempDir::new();
+    let home = PathBuf::from(format!("/tmp/bcl-{}-expiry-home", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir(&home).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let gpg = |args: &[&str]| {
+        std::process::Command::new("gpg")
+            .arg("--homedir")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    if !gpg(&["--version"]).status.success() {
+        let _ = std::fs::remove_dir_all(&home);
+        return;
+    }
+    assert!(
+        gpg(&[
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-gen-key",
+            "Expiry Test <expiry@example.invalid>",
+            "rsa2048",
+            "sign",
+            "seconds=3",
+        ])
+        .status
+        .success()
+    );
+    let listing = gpg(&["--batch", "--with-colons", "--list-secret-keys"]);
+    let fingerprint = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
+        })
+        .unwrap();
+    let signer = OpenPgpGpgSigner::load(&home, &fingerprint, "expiry-key", NEW_WINDOW).unwrap();
+    let entry = signer.public_key_entry();
+    let signature = signer.sign(b"payload").unwrap();
+    let signed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(entry.verify_at(b"payload", &signature, signed_at));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    // After expiry the record still verifies at its signing
+    // time, and refuses at a claimed time after expiry and in
+    // plain present-time verification.
+    assert!(entry.verify_at(b"payload", &signature, signed_at));
+    assert!(!entry.verify_at(b"payload", &signature, signed_at + 60));
+    assert!(!entry.verify(b"payload", &signature));
+    let _ = dir;
+    let _ = std::fs::remove_dir_all(&home);
+}

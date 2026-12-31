@@ -82,10 +82,10 @@ pub fn algorithm_allowed_for_publish_target(
     let modern = contains("factory")
         || contains("tumbleweed")
         || contains("slowroll")
-        || glued("leap16")
+        || contains("leap16")
         || pair("leap", "16")
-        || glued("sle16")
-        || glued("sles16")
+        || contains("sle16")
+        || contains("sles16")
         || pair("sle", "16")
         || pair("sles", "16");
     if modern {
@@ -110,7 +110,7 @@ pub fn algorithm_allowed_for_publish_target(
         || pair("sle", "12")
         || pair("sles", "11")
         || pair("sles", "12")
-        || legacy_glued("leap15")
+        || glued("leap15")
         || pair("leap", "15")
 }
 

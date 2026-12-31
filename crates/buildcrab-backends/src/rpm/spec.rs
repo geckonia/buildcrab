@@ -1186,11 +1186,13 @@ fn split_trigger_dependency(body: &str) -> Option<(&str, &str)> {
 /// shared typed grammar: each affected entry is parsed
 /// with [`RichDependency::parse_tagged`] under its tag
 /// and rendered from the typed tree, never token-filtered
-/// text. Entries without a legacy spelling keep their
-/// written form, and a value the grammar cannot read
-/// (macro-bearing, malformed) is left untouched so the
-/// parser refuses it exactly as before. Only declaration
-/// position is rewritten: the main preamble and
+/// text. A macro-bearing entry records as the typed
+/// macro-capability node, its name and EVR atoms
+/// unexpanded and the bound normalised. Entries without
+/// a legacy spelling keep their written form, and a
+/// value the grammar cannot read is left untouched so
+/// the parser refuses it exactly as before. Only
+/// declaration position is rewritten: the main preamble and
 /// `%package` preambles, plus trigger header dependencies
 /// after `--`. Section bodies, comments, and definitions
 /// keep their text. Line count is preserved, so parser
@@ -3891,6 +3893,172 @@ echo gcc
         assert!(
             parse_spec("Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glibc =>\n").is_err()
         );
+    }
+
+    #[test]
+    fn macro_legacy_dependency_spellings_normalise() {
+        // Macro-bearing legacy spellings convert through
+        // the typed grammar like literal ones: the macro
+        // atoms stay unexpanded and the bound normalises,
+        // so the summary reads exactly as the modern
+        // spelling of the same dependency. Every
+        // dependency tag reads them, qualified forms and
+        // the BuildPreReq alias included.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+             BuildRequires: %{name}-devel => %{version}, helper =< %{ver}\n\
+             BuildPreReq: prep => %{ver}\n\
+             BuildConflicts: oldthing =< %{ver}\n\
+             Requires: glibc => %{ver}\nRequires(post): %{helper} =< 2.0\n\
+             PreReq: prep => %{ver}\nProvides: %{name} => %{version}\n\
+             Conflicts: other =< %{ver}\nObsoletes: ancient =< %{ver}\n\
+             Recommends: rec => %{ver}\nSuggests: sug =< %{ver}\n\
+             Supplements: sup => %{ver}\nEnhances: enh =< %{ver}\n\
+             OrderWithRequires: ord => %{ver}\n\
+             %package sub\nSummary: sub\nRequires: subdep => %{ver}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [
+                Dependency {
+                    name: "%{name}-devel".into(),
+                    constraint: Some(">= %{version}".into())
+                },
+                Dependency {
+                    name: "helper".into(),
+                    constraint: Some("<= %{ver}".into())
+                },
+                Dependency {
+                    name: "prep".into(),
+                    constraint: Some(">= %{ver}".into())
+                },
+            ]
+        );
+        assert_eq!(
+            summary.build_conflicts,
+            [Dependency {
+                name: "oldthing".into(),
+                constraint: Some("<= %{ver}".into())
+            }]
+        );
+        // The legacy and modern spellings of one macro
+        // dependency summarise identically.
+        let legacy = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             BuildRequires: %{name}-devel => %{version}, helper =< %{ver}\n",
+        )
+        .unwrap();
+        let modern = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             BuildRequires: %{name}-devel >= %{version}, helper <= %{ver}\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.build_requires, modern.build_requires);
+        // Rich operands, continuations, trigger headers,
+        // and the macro atom shapes the grammar records
+        // read the same conversion.
+        for (label, spec) in [
+            (
+                "rich",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: (%{a} => %{v} or beta =< 2)\n",
+            ),
+            (
+                "cont",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{a} => %{v}, \\\n  b =< %{w}\n",
+            ),
+            (
+                "mixed",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glibc => 2.3, %{name} =< %{version}, plain >= 1\n",
+            ),
+            (
+                "trailing-comma",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{name} => %{version},\n",
+            ),
+            (
+                "trig",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin -- %{trig} => %{ver}\necho hi\n",
+            ),
+            (
+                "filetrig",
+                "Name: demo\nVersion: 1\nRelease: 1\n%filetriggerin -- %{trig} =< %{ver}\necho hi\n",
+            ),
+            (
+                "cond-evr",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo => 1.0%{?dist}\n",
+            ),
+            (
+                "epoch",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo =< %{epoch}:%{version}\n",
+            ),
+            (
+                "cond-epoch",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo => %{?epoch:%{epoch}:}1.0\n",
+            ),
+            (
+                "plain-macro",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %name => %version\n",
+            ),
+            (
+                "pkgconfig",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: pkgconfig(%{foo}) => %{ver}\n",
+            ),
+            (
+                "path",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: /usr/%{libdir}/foo => 1\n",
+            ),
+            (
+                "arch-qualified",
+                "Name: demo\nVersion: 1\nRelease: 1\nRequires.x86_64: %{name} => %{version}\n",
+            ),
+            (
+                "tab",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{name}\t=>\t%{version}\n",
+            ),
+            (
+                "alternative",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{name} => %{version} | other\n",
+            ),
+            (
+                "bindir-path",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{bindir}/foo => 1\n",
+            ),
+            (
+                "space-list",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{name} => %{version} extra\n",
+            ),
+            (
+                "supp",
+                "Name: demo\nVersion: 1\nRelease: 1\nSupplements: packageand(one:two), sup => %{ver}\n",
+            ),
+        ] {
+            assert!(
+                parse_spec(spec).is_ok(),
+                "{label}: {:?}",
+                parse_spec(spec).err()
+            );
+        }
+        // A macro spelling the typed grammar cannot read
+        // still fails closed, never silently dropped: a
+        // conditional construct alone, a dangling bound,
+        // and tag-converting spellings with a macro
+        // operand.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{?foo:bar} => 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo => %{?ver}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: %{name} =>\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nProvides: locale(%{foo}:de) => 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSupplements: packageand(%{a}:%{b}) => 1\n",
+            // An expression or shell atom is a declaration hazard
+            // the summary cannot represent, in the modern
+            // spelling as in the legacy one.
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo => %[%{major} + 1]\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo >= %[%{major} + 1]\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo => %(echo 1)\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: foo >= %(echo 1)\n",
+        ] {
+            assert!(parse_spec(spec).is_err(), "{spec:?}");
+        }
     }
 
     #[test]

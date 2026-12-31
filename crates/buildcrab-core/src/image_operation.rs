@@ -959,6 +959,17 @@ pub(crate) fn run_bounded_tool_as(
         Ok(child) => child,
         // The temp guards drop with the return,
         // removing the report and stdout temporary.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                && timeout <= SPAWN_BUSY_WAIT =>
+        {
+            // Busy for the whole tool timeout is a
+            // timeout, as the runner classifies it.
+            return Err(format!(
+                "{program} timed out after {}s; stopped",
+                timeout.as_secs()
+            ));
+        }
         Err(error) => return Err(format!("cannot run {program}: {error}")),
     };
     if let Some(pipe) = &child.stdin {
@@ -1059,7 +1070,9 @@ pub(crate) fn run_bounded_tool_as(
         receiver
     });
     let pid = child.id();
-    let deadline = spawn_started + timeout;
+    // A timeout too large to represent never expires
+    // instead of panicking on the addition.
+    let deadline = spawn_started.checked_add(timeout);
     let mut failure: Option<String> = None;
     let mut exited_after_deadline = false;
     let status = loop {
@@ -1068,7 +1081,7 @@ pub(crate) fn run_bounded_tool_as(
                 // The exit may only be observed after the
                 // deadline; that is a timeout, not a
                 // success the poll happened to miss.
-                exited_after_deadline = Instant::now() >= deadline;
+                exited_after_deadline = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 break Some(status);
             }
             Ok(None) => {
@@ -1086,7 +1099,8 @@ pub(crate) fn run_bounded_tool_as(
                         "{program} output file exceeds the {TOOL_FILE_CAP} byte bound; stopped"
                     ));
                 }
-                if failure.is_none() && Instant::now() >= deadline {
+                if failure.is_none() && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
                     failure = Some(format!(
                         "{program} timed out after {}s; stopped",
                         timeout.as_secs()
@@ -3173,7 +3187,7 @@ mod tests {
         PosixPath::new(path).unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn bounded_tool_spawn_retries_text_file_busy() {
         use std::os::unix::fs::PermissionsExt;

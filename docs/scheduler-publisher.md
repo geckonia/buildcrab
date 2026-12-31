@@ -251,7 +251,13 @@ allows legacy algorithms only for targets naming themselves
 old-distro or PTF (SLE/SLES 11 or 12, Leap 15, PTF); Factory,
 Tumbleweed, Leap 16, SLE 16, mixed, and unnamed targets refuse
 legacy signing and legacy verification alike, so a legacy
-signature cannot be downgraded onto a modern target.
+signature cannot be downgraded onto a modern target. Policy
+judges the canonical algorithm family
+(`SigningAlgorithmFamily`), derived from the reported
+algorithm name — a digest suffix does not change the family —
+or declared explicitly by an external signer or verifier;
+declaring a modern family never overrides a name that spells
+a legacy one.
 Certificate-internal revocation is absolute: a revoked legacy
 signing key verifies nothing, including records claiming a
 signing time before the revocation, unlike expiry which is

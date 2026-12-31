@@ -521,6 +521,42 @@ fn debrepo_refuses_mismatches_and_bad_fields() {
         write_debrepo(&set, &input),
         Err(SchedulerError::InvalidField { .. })
     ));
+    // Architecture restrictions are source-template syntax;
+    // a binary Packages relationship must not carry them, in
+    // any dependency section.
+    for section in ["depends", "provides"] {
+        let mut input = debrepo_input();
+        let dependency = DebDependency {
+            alternatives: vec![DebPackageRef {
+                name: "libc6".to_owned(),
+                arch: None,
+                operator: None,
+                version: None,
+                arch_restrictions: vec!["amd64".to_owned()],
+            }],
+        };
+        if section == "depends" {
+            input.packages[0].depends = vec![dependency];
+        } else {
+            input.packages[0].provides = vec![dependency];
+        }
+        assert!(
+            matches!(
+                write_debrepo(&deb_set(), &input),
+                Err(SchedulerError::InvalidField { .. })
+            ),
+            "{section} arch restriction accepted"
+        );
+    }
+    // The separate `:arch` qualifier is binary syntax and stays.
+    let mut input = debrepo_input();
+    input.packages[0].depends[0].alternatives[0].arch = Some("amd64".to_owned());
+    let metadata = write_debrepo(&deb_set(), &input).expect("arch qualifier renders");
+    assert!(
+        metadata
+            .packages
+            .contains("Depends: libc6:amd64 (>= 2.38) | musl\n")
+    );
     // Package architecture away from the publish target.
     let set_arm64 = publish(
         "arm64",
@@ -679,7 +715,42 @@ fn archrepo_refuses_mismatches_and_bad_fields() {
         Err(SchedulerError::InvalidField { .. })
     ));
     let mut package = arch_package();
+    package.pgp_signature = Some("aGVsbG9=".to_owned());
+    assert!(matches!(
+        write_archrepo(
+            &set,
+            &ArchrepoInput {
+                packages: vec![package]
+            }
+        ),
+        Err(SchedulerError::InvalidField { .. })
+    ));
+    let mut package = arch_package();
     package.files = vec!["/usr/bin/hello".to_owned()];
+    assert!(matches!(
+        write_archrepo(
+            &set,
+            &ArchrepoInput {
+                packages: vec![package]
+            }
+        ),
+        Err(SchedulerError::InvalidField { .. })
+    ));
+    // One trailing slash is the directory marker; a second
+    // slash is an empty path component.
+    let mut package = arch_package();
+    package.files = vec!["foo/".to_owned()];
+    assert!(
+        write_archrepo(
+            &set,
+            &ArchrepoInput {
+                packages: vec![package]
+            }
+        )
+        .is_ok()
+    );
+    let mut package = arch_package();
+    package.files = vec!["foo//".to_owned()];
     assert!(matches!(
         write_archrepo(
             &set,
@@ -782,6 +853,33 @@ fn apkrepo_refuses_mismatches_and_bad_fields() {
     // A whole-artifact SHA-256 is not a control checksum.
     let mut package = apk_package();
     package.control_checksum = sha('e');
+    assert!(matches!(
+        write_apkrepo(
+            &set,
+            &ApkrepoInput {
+                packages: vec![package]
+            }
+        ),
+        Err(SchedulerError::InvalidField { .. })
+    ));
+    // Same encoded length with two padding characters decodes
+    // to 19 bytes, not the 20-byte SHA-1.
+    let mut package = apk_package();
+    package.control_checksum = format!("Q1{}==", "a".repeat(26));
+    assert_eq!(package.control_checksum.len(), 30);
+    assert!(matches!(
+        write_apkrepo(
+            &set,
+            &ApkrepoInput {
+                packages: vec![package]
+            }
+        ),
+        Err(SchedulerError::InvalidField { .. })
+    ));
+    // Non-canonical pad bits: the final base64 character
+    // carries two unused bits that must be zero.
+    let mut package = apk_package();
+    package.control_checksum = "Q1aGVsbG9jb250cm9saGFzaDEyMzR=".to_owned();
     assert!(matches!(
         write_apkrepo(
             &set,

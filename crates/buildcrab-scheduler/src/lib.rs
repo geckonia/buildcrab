@@ -69,9 +69,9 @@ pub use service::{
     StepReport, WorkerTransport,
 };
 pub use signer::{
-    KeyValidity, SignatureRecord, Signer, SigningError, Verifier,
-    algorithm_allowed_for_publish_target, publish_index_digest, sign_publish_set,
-    verify_publish_set,
+    KeyValidity, SignatureRecord, Signer, SigningAlgorithmFamily, SigningError, Verifier,
+    algorithm_allowed_for_publish_target, algorithm_family_allowed_for_publish_target,
+    publish_index_digest, sign_publish_set, verify_publish_set,
 };
 
 /// A scheduler or publisher value that cannot be represented, or a

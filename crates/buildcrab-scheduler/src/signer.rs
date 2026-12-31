@@ -29,6 +29,91 @@ use crate::{PublishSet, SchedulerError, validate_name};
 /// A format change gets a new header, never a silent reinterpretation.
 const RECORD_HEADER: &str = "buildcrab-publish-signature-v1";
 
+/// Canonical signing-algorithm family, the unit target policy
+/// judges. External custody reports a free-form algorithm
+/// name; the family is derived from that name by
+/// [`SigningAlgorithmFamily::from_algorithm_name`] and judged
+/// at the stricter of the derived family and any family the
+/// signer or verifier declares explicitly through
+/// [`Signer::algorithm_family`] / [`Verifier::algorithm_family`].
+/// A digest or size suffix (`openpgp-rsa-sha256`, `rsa2048`)
+/// never changes the family, so the same algorithm spelled
+/// two ways gets the same target decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningAlgorithmFamily {
+    /// Legacy OpenPGP RSA, in any spelling carrying the RSA
+    /// family marker.
+    LegacyRsa,
+    /// Legacy OpenPGP DSA, in any spelling carrying the DSA
+    /// family marker. ECDSA, EdDSA, ML-DSA, SLH-DSA, and
+    /// FN-DSA are not this family.
+    LegacyDsa,
+    /// Everything else: modern algorithms, including names
+    /// that merely contain the legacy letters (`ecdsa-p256`,
+    /// `ml-dsa-65+ed25519`).
+    Modern,
+}
+
+impl SigningAlgorithmFamily {
+    /// Derive the canonical family from a reported algorithm
+    /// name. Judged per name segment (split on
+    /// non-alphanumerics): a segment carrying the `rsa` or
+    /// `dsa` marker anywhere — alone, glued to a digest or
+    /// size (`rsa2048`, `rsasha256`), behind an `openpgp`
+    /// prefix, or inside a composite spelling
+    /// (`sha256withrsaandmgf1`) — names that legacy family.
+    /// The modern families whose names contain the DSA marker
+    /// (`ecdsa`, `eddsa`, `ml-dsa`, `slh-dsa`, `fn-dsa`, in segmented,
+    /// glued, and `sha…with…` spellings) are exempt and never
+    /// match it. Judgement is fail-closed: an unrecognised
+    /// name carrying a legacy marker is legacy.
+    pub fn from_algorithm_name(algorithm: &str) -> Self {
+        let lowered = algorithm.to_ascii_lowercase();
+        let segments: Vec<&str> = lowered
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        for (index, segment) in segments.iter().enumerate() {
+            let segment = segment.strip_prefix("openpgp").unwrap_or(segment);
+            if segment.contains("rsa") {
+                return SigningAlgorithmFamily::LegacyRsa;
+            }
+            if segment.is_empty()
+                || ["ecdsa", "eddsa", "mldsa", "slhdsa", "fndsa"]
+                    .iter()
+                    .any(|modern| segment.contains(modern))
+                || (segment.contains("dsa")
+                    && index > 0
+                    && matches!(segments[index - 1], "ml" | "slh" | "fn"))
+            {
+                continue;
+            }
+            if segment.contains("dsa") {
+                return SigningAlgorithmFamily::LegacyDsa;
+            }
+        }
+        SigningAlgorithmFamily::Modern
+    }
+
+    /// True for the legacy families target policy restricts.
+    pub fn is_legacy(self) -> bool {
+        !matches!(self, SigningAlgorithmFamily::Modern)
+    }
+
+    /// The stricter of a declared family and the family the
+    /// reported name derives: declaring `Modern` cannot
+    /// launder a name that spells a legacy family, and
+    /// declaring legacy restricts a modern-sounding name.
+    fn effective(declared: Self, algorithm: &str) -> Self {
+        let derived = Self::from_algorithm_name(algorithm);
+        if derived.is_legacy() {
+            derived
+        } else {
+            declared
+        }
+    }
+}
+
 /// Baked-in algorithm policy: which algorithms may sign or
 /// verify a publish target, judged from the target identity the
 /// signed index itself binds (`project`/`repository`).
@@ -51,15 +136,22 @@ pub fn algorithm_allowed_for_publish_target(
     project: &str,
     repository: &str,
 ) -> bool {
-    let normalized_algorithm: String = algorithm
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    if !matches!(
-        normalized_algorithm.as_str(),
-        "openpgprsa" | "openpgpdsa" | "rsa" | "dsa"
-    ) {
+    algorithm_family_allowed_for_publish_target(
+        SigningAlgorithmFamily::from_algorithm_name(algorithm),
+        project,
+        repository,
+    )
+}
+
+/// [`algorithm_allowed_for_publish_target`] judged on the
+/// canonical family directly, for a signer or verifier that
+/// declares its family explicitly.
+pub fn algorithm_family_allowed_for_publish_target(
+    family: SigningAlgorithmFamily,
+    project: &str,
+    repository: &str,
+) -> bool {
+    if !family.is_legacy() {
         return true;
     }
     let tokens: Vec<String> = format!("{project} {repository}")
@@ -114,8 +206,13 @@ pub fn algorithm_allowed_for_publish_target(
         || pair("leap", "15")
 }
 
-fn judge_algorithm_policy(algorithm: &str, set: &PublishSet) -> Result<(), SigningError> {
-    if algorithm_allowed_for_publish_target(algorithm, &set.project, &set.repository) {
+fn judge_algorithm_policy(
+    declared: SigningAlgorithmFamily,
+    algorithm: &str,
+    set: &PublishSet,
+) -> Result<(), SigningError> {
+    let family = SigningAlgorithmFamily::effective(declared, algorithm);
+    if algorithm_family_allowed_for_publish_target(family, &set.project, &set.repository) {
         Ok(())
     } else {
         Err(SigningError::LegacyAlgorithmRefused {
@@ -172,8 +269,19 @@ impl KeyValidity {
 pub trait Signer {
     /// Opaque key identifier recorded in the signature record.
     fn key_id(&self) -> &str;
-    /// Opaque algorithm name recorded in the signature record.
+    /// Algorithm name recorded in the signature record. The
+    /// name is free-form, but target policy judges its
+    /// canonical family, so a legacy family spelled with a
+    /// digest suffix is still legacy.
     fn algorithm(&self) -> &str;
+    /// Canonical family target policy judges. Defaults to the
+    /// family derived from [`Signer::algorithm`]; override to
+    /// declare the family explicitly when the reported name
+    /// does not spell it. Declaring `Modern` never overrides
+    /// a name that spells a legacy family.
+    fn algorithm_family(&self) -> SigningAlgorithmFamily {
+        SigningAlgorithmFamily::from_algorithm_name(self.algorithm())
+    }
     /// Validity window judged against the signing time.
     fn validity(&self) -> KeyValidity;
     /// Public key material as lowercase hex, in the encoding the
@@ -196,8 +304,13 @@ pub trait Signer {
 pub trait Verifier {
     /// Opaque key identifier; must match the record's.
     fn key_id(&self) -> &str;
-    /// Opaque algorithm name; must match the record's.
+    /// Algorithm name; must match the record's.
     fn algorithm(&self) -> &str;
+    /// Canonical family target policy judges, as on
+    /// [`Signer::algorithm_family`].
+    fn algorithm_family(&self) -> SigningAlgorithmFamily {
+        SigningAlgorithmFamily::from_algorithm_name(self.algorithm())
+    }
     /// Validity window judged against the record's signing time.
     fn validity(&self) -> KeyValidity;
     /// True when `signature` is this key's signature over `payload`.
@@ -217,7 +330,8 @@ pub trait Verifier {
 pub struct SignatureRecord {
     /// Key that produced the signature, opaque to the core.
     pub key_id: String,
-    /// Signature algorithm, opaque to the core.
+    /// Signature algorithm name; target policy judges its
+    /// canonical family.
     pub algorithm: String,
     /// Signing time, Unix seconds. Judged against the key validity
     /// window; part of the signed payload.
@@ -341,7 +455,7 @@ pub fn sign_publish_set<S: Signer + ?Sized>(
 ) -> Result<SignatureRecord, SigningError> {
     validate_name("key_id", signer.key_id())?;
     validate_name("algorithm", signer.algorithm())?;
-    judge_algorithm_policy(signer.algorithm(), set)?;
+    judge_algorithm_policy(signer.algorithm_family(), signer.algorithm(), set)?;
     signer.validity().judge(signed_at)?;
     let index_sha256 = publish_index_digest(set)?;
     let payload = signing_payload(
@@ -377,7 +491,18 @@ pub fn verify_publish_set<V: Verifier + ?Sized>(
     record: &SignatureRecord,
 ) -> Result<(), SigningError> {
     record.validate()?;
-    judge_algorithm_policy(&record.algorithm, set)?;
+    // The record's own family is judged first: a legacy record
+    // transplanted onto a modern target refuses as legacy even
+    // when the verifier would also mismatch it. The verifier's
+    // declared family is judged after the identity checks, so
+    // a verifier naming a different algorithm reports the
+    // mismatch rather than a policy refusal about a record it
+    // does not claim.
+    judge_algorithm_policy(
+        SigningAlgorithmFamily::from_algorithm_name(&record.algorithm),
+        &record.algorithm,
+        set,
+    )?;
     if verifier.key_id() != record.key_id {
         return Err(SigningError::KeyMismatch {
             record_key_id: record.key_id.clone(),
@@ -390,6 +515,7 @@ pub fn verify_publish_set<V: Verifier + ?Sized>(
             verifier_algorithm: verifier.algorithm().to_owned(),
         });
     }
+    judge_algorithm_policy(verifier.algorithm_family(), &record.algorithm, set)?;
     verifier.validity().judge(record.signed_at)?;
     let index_digest = publish_index_digest(set)?;
     if index_digest != record.index_sha256 {

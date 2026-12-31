@@ -46,9 +46,9 @@ jobs:
       # it silently between local runs. The loop also
       # judges the corpus tables and the embedded-shell
       # allowlist, which only shrinks. Its unit tests run
-      # first: the feature-gated bin is outside the plain
-      # workspace test leg below.
-      - run: cargo test --locked -p buildcrab --features dev-validate --bin dev-validate
+      # in every test leg below via extra-test-args: the
+      # feature-gated bin is outside the plain workspace
+      # test leg, on every toolchain and platform.
       - run: cargo run --locked -p buildcrab --features dev-validate --bin dev-validate
       # The bench leg runs here, on the runner and cache the
       # clippy --all-targets leg already warmed: benchmarks
@@ -65,6 +65,7 @@ jobs:
           checks: fmt,clippy,test,bench
           clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
+          extra-test-args: "-p buildcrab --features dev-validate --bin dev-validate"
           bench-args: "--locked --workspace --no-run"
           gen-bin: buildcrab-gen
       # rust-deny and assets-drift run as steps here instead of
@@ -101,6 +102,7 @@ jobs:
           checks: clippy,test
           clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
+          extra-test-args: "-p buildcrab --features dev-validate --bin dev-validate"
 
   rust-msrv:
     name: ${{ github.event.pull_request.draft && 'rust-msrv (draft)' || 'rust-msrv' }}
@@ -152,6 +154,7 @@ jobs:
           checks: test,clippy
           clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
+          extra-test-args: "-p buildcrab --features dev-validate --bin dev-validate"
       - id: outcome
         if: always()
         env:
@@ -190,3 +193,4 @@ jobs:
           checks: test,clippy
           clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
+          extra-test-args: "-p buildcrab --features dev-validate --bin dev-validate"

@@ -219,10 +219,10 @@ use buildcrab_core::runner::{RunAs, StepText};
 use super::docker_containerinfo::{ContainerInfo, Repo};
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
-    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, operation_step, other_artifact_spec,
-    package_identity, package_summaries_enabled, read_recipe, rpm_install_plan, scm_timestamp,
-    staged_recipe_dir, validate_bare_name, validate_buildflags, validate_distro_settings,
-    validate_image_init, validate_image_plan, workdir,
+    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, operation_step, operation_step_as,
+    other_artifact_spec, package_identity, package_summaries_enabled, read_recipe,
+    rpm_install_plan, scm_timestamp, staged_recipe_dir, validate_bare_name, validate_buildflags,
+    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
 };
 
 /// The kiwi backend.
@@ -1000,8 +1000,15 @@ fn repos_prep_step(
     ))
 }
 
+/// The summaries introspection as a typed operation
+/// run as the build user, as the docker package-list
+/// step does: the same stock introspection tools spawn
+/// with that identity, the unpack is rootless, the
+/// image rpm chroots through a nested user namespace,
+/// and the `.pkgsummaries` sidecar belongs to the
+/// build user even under a root engine.
 fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError> {
-    operation_step(
+    operation_step_as(
         "kiwi-pkgsummaries",
         ImageOperation::PackageLists {
             jobs: vec![PackageListJob {
@@ -1010,10 +1017,11 @@ fn pkgsummaries_step(target_dir: &std::path::Path) -> Result<Step, BackendError>
                 },
                 query: PackageQuery::Summaries,
                 output: None,
-                rootless: false,
-                nested_chroot: false,
+                rootless: true,
+                nested_chroot: true,
             }],
         },
+        RunAs::BuildUser,
     )
 }
 
@@ -1132,20 +1140,25 @@ fn judge_container_postprocess(
 /// containerinfo record per archive, then generate
 /// each requested SBOM format from that archive. The
 /// step declares host execution, as stock runs it
-/// host-side over the bundle artifacts.
+/// host-side over the bundle artifacts, and runs as
+/// the build user: the uncompression and SBOM tools
+/// spawn with that identity and the published archive,
+/// containerinfo, sha256, and SBOM sidecars belong to
+/// it, matching the docker SBOM step.
 fn container_postprocess_step(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
     target_dir: &std::path::Path,
     sbom_formats: &[String],
 ) -> Result<Step, BackendError> {
-    Ok(operation_step(
+    Ok(operation_step_as(
         "kiwi-container-postprocess",
         ImageOperation::KiwiContainerPostprocess {
             dir: workdir(target_dir)?,
             containerinfo: containerinfo_record(request, recipe)?,
             sbom: container_sbom_spec(request, recipe, sbom_formats)?,
         },
+        RunAs::BuildUser,
     )?
     .with_host(true))
 }
@@ -1175,7 +1188,10 @@ fn container_archive_pin_step(
 
 /// The container SBOM generation as a typed operation
 /// under a judged epoch, run after the archive pin so
-/// generation reads the retarred archive bytes.
+/// generation reads the retarred archive bytes. It
+/// runs as the build user, as the docker SBOM step
+/// does: the generator spawns with that identity and
+/// the sidecars belong to it.
 fn container_sbom_step(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
@@ -1184,7 +1200,7 @@ fn container_sbom_step(
 ) -> Result<Step, BackendError> {
     let spec = container_sbom_spec(request, recipe, sbom_formats)?
         .expect("container sbom step carries formats");
-    Ok(operation_step(
+    Ok(operation_step_as(
         "kiwi-container-sbom",
         ImageOperation::SbomGenerate {
             target: SbomTarget::ContainerDir {
@@ -1192,6 +1208,7 @@ fn container_sbom_step(
             },
             spec,
         },
+        RunAs::BuildUser,
     )?
     .with_host(true))
 }
@@ -1362,6 +1379,10 @@ fn bundle_step(request: &BuildRequest, target_dir: &std::path::Path) -> Result<S
     .with_run_as(RunAs::Root))
 }
 
+/// The non-container SBOM step runs as the build
+/// user, as the docker SBOM step does: the generator
+/// spawns with that identity and the sidecar belongs
+/// to it.
 fn sbom_step(
     request: &BuildRequest,
     recipe: &KiwiRecipe,
@@ -1369,7 +1390,7 @@ fn sbom_step(
     target_dir: &std::path::Path,
     formats: &[String],
 ) -> Result<Step, BackendError> {
-    Ok(operation_step(
+    Ok(operation_step_as(
         "kiwi-sbom",
         ImageOperation::SbomGenerate {
             target: SbomTarget::ImageRoot {
@@ -1388,6 +1409,7 @@ fn sbom_step(
                 exclusive: true,
             },
         },
+        RunAs::BuildUser,
     )?
     .with_host(true))
 }
@@ -2347,6 +2369,25 @@ mod tests {
             ],
             "container SBOM generates from the retarred archive and the pkgsummaries sidecar pins after it is written"
         );
+        // The tool-spawning sidecar steps run as the
+        // build user, matching the docker package-list
+        // and SBOM steps; the archive and output pins
+        // stay engine-identity writer shape over the
+        // bundle files.
+        for (index, expected) in [
+            (2, RunAs::BuildUser),
+            (3, RunAs::Root),
+            (4, RunAs::BuildUser),
+            (5, RunAs::BuildUser),
+            (6, RunAs::Root),
+        ] {
+            assert_eq!(
+                plan.build_steps()[index].run_as,
+                expected,
+                "step {} identity",
+                plan.build_steps()[index].id
+            );
+        }
         // The postprocess carries no SBOM format under the
         // profile: generation waits for the retarred bytes.
         assert!(
@@ -3161,6 +3202,7 @@ mod tests {
             .find(|step| step.id == "kiwi-sbom")
             .expect("sbom generation step");
         assert!(step.host, "stock generate_sbom runs host-side");
+        assert_eq!(step.run_as, RunAs::BuildUser, "sbom step identity");
         let spec = match step.image_operation.clone() {
             Some(ImageOperation::SbomGenerate { spec, .. }) => spec,
             other => panic!("sbom operation: {other:?}"),
@@ -3692,6 +3734,7 @@ mod tests {
             .find(|step| step.id == "kiwi-container-sbom")
             .expect("epoch defers container SBOM generation past the archive pin");
         assert!(step.host, "stock generate_sbom runs host-side");
+        assert_eq!(step.run_as, RunAs::BuildUser, "sbom step identity");
         let spec = match step.image_operation.clone() {
             Some(ImageOperation::SbomGenerate { spec, .. }) => spec,
             other => panic!("container sbom operation: {other:?}"),
@@ -4941,10 +4984,11 @@ mod tests {
         stub("skopeo", "exit 0");
         stub(
             "umoci",
-            "mkdir -p \"$4/rootfs/usr/bin\"; \
+            "mkdir -p \"$5/rootfs/usr/bin\"; \
              printf '#!/bin/sh\\necho \"bash|(none)|5.2|1|x86_64|The GNU Bourne Again Shell\"\\n' \
-             > \"$4/rootfs/usr/bin/rpm\"; chmod +x \"$4/rootfs/usr/bin/rpm\"",
+             > \"$5/rootfs/usr/bin/rpm\"; chmod +x \"$5/rootfs/usr/bin/rpm\"",
         );
+        stub("unshare", "shift 2; exec \"$@\"");
         stub(
             "chroot",
             "root=$1; shift 2; exec \"$root/usr/bin/rpm\" \"$@\"",
@@ -4960,8 +5004,8 @@ mod tests {
                 },
                 query: PackageQuery::Summaries,
                 output: None,
-                rootless: false,
-                nested_chroot: false,
+                rootless: true,
+                nested_chroot: true,
             }],
         };
         let run = |_target: &std::path::Path| {

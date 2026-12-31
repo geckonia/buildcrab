@@ -3993,7 +3993,7 @@ enum OutputChunk {
 fn collect_chunks(
     receiver: &std::sync::mpsc::Receiver<OutputChunk>,
     output: &mut BoundedStepOutput,
-    stdout: &mut BoundedStepOutput,
+    mut stdout: Option<&mut BoundedStepOutput>,
     stderr: &mut BoundedStepOutput,
     readers_done: &mut usize,
     readers: usize,
@@ -4020,7 +4020,14 @@ fn collect_chunks(
             }) => {
                 output.push(&bytes);
                 if is_stdout {
-                    stdout.push(&bytes);
+                    // Stdout retention exists only beside
+                    // a spool; without a declared capture
+                    // the combined output already retains
+                    // these bytes, so no second bounded
+                    // copy is kept and discarded.
+                    if let Some(stdout) = stdout.as_deref_mut() {
+                        stdout.push(&bytes);
+                    }
                 } else {
                     stderr.push(&bytes);
                 }
@@ -4031,10 +4038,12 @@ fn collect_chunks(
             }) => {
                 output.push(message.as_bytes());
                 if is_stdout {
-                    // A stdout read failure leaves the
-                    // spool partial: record it so the
-                    // capture does not publish as whole.
-                    if read_error.is_none() {
+                    // A stdout read failure leaves a
+                    // declared spool partial: record it
+                    // so the capture does not publish as
+                    // whole. Without a spool the note in
+                    // the combined output is the record.
+                    if stdout.is_some() && read_error.is_none() {
                         *read_error = Some(message.trim().to_owned());
                     }
                 } else {
@@ -4217,13 +4226,11 @@ impl SystemExecutor {
         // so a spewing step cannot grow engine memory or
         // block on a full pipe.
         let mut output = BoundedStepOutput::new();
-        // Stdout spools whole to a declared capture; its
-        // bounded retention here is discarded, stderr
+        // Stdout spools whole to a declared capture;
+        // without one no second bounded retention is
+        // kept beside the combined output. Stderr
         // retention is reported apart from the combined.
-        let mut stdout = match spool {
-            Some(spool) => BoundedStepOutput::new().with_spool(spool),
-            None => BoundedStepOutput::new(),
-        };
+        let mut stdout = spool.map(|spool| BoundedStepOutput::new().with_spool(spool));
         let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let mut read_error: Option<String> = None;
@@ -4240,7 +4247,7 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
-                &mut stdout,
+                stdout.as_mut(),
                 &mut stderr,
                 &mut readers_done,
                 readers,
@@ -4266,7 +4273,7 @@ impl SystemExecutor {
                                 collect_chunks(
                                     &receiver,
                                     &mut output,
-                                    &mut stdout,
+                                    stdout.as_mut(),
                                     &mut stderr,
                                     &mut readers_done,
                                     readers,
@@ -4291,7 +4298,7 @@ impl SystemExecutor {
                     collect_chunks(
                         &receiver,
                         &mut output,
-                        &mut stdout,
+                        stdout.as_mut(),
                         &mut stderr,
                         &mut readers_done,
                         readers,
@@ -4309,7 +4316,7 @@ impl SystemExecutor {
         if !collect_chunks(
             &receiver,
             &mut output,
-            &mut stdout,
+            stdout.as_mut(),
             &mut stderr,
             &mut readers_done,
             readers,
@@ -4323,7 +4330,7 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
-                &mut stdout,
+                stdout.as_mut(),
                 &mut stderr,
                 &mut readers_done,
                 readers,
@@ -4341,7 +4348,7 @@ impl SystemExecutor {
         // Readers that never confirmed completion may
         // still be writing the spool: the capture is
         // partial and must not publish as whole.
-        if read_error.is_none() && readers_done < readers {
+        if stdout.is_some() && read_error.is_none() && readers_done < readers {
             read_error =
                 Some("output reader did not confirm completion; capture is partial".to_owned());
         }
@@ -4350,7 +4357,10 @@ impl SystemExecutor {
             signal,
             output: String::from_utf8_lossy(&output.finish()).into_owned(),
             stderr: String::from_utf8_lossy(&stderr.finish()).into_owned(),
-            spool_error: stdout.take_spool_error().or(read_error),
+            spool_error: stdout
+                .as_mut()
+                .and_then(|stdout| stdout.take_spool_error())
+                .or(read_error),
             timed_out,
         })
     }
@@ -4413,6 +4423,18 @@ impl std::error::Error for ContainerError {}
 /// running as root inside the per-build container or Pod
 /// with the in-root executor, and this executor carries no
 /// deployment claim.
+///
+/// Embedder contract: a build-user image operation whose
+/// identity differs from the engine process runs its tools
+/// through the buildcrab binary re-executed as the
+/// identity-drop helper, and an install-helper op copies
+/// that same binary into the root. The binary surfaces
+/// re-execute themselves; an embedder driving this
+/// executor from another process must name the buildcrab
+/// binary with [`ContainerExecutor::with_helper_program`].
+/// Without it the default re-executes the embedder's own
+/// binary, which fails closed unless the embedder
+/// implements the helper protocol itself.
 pub struct ContainerExecutor {
     engine: ContainerEngine,
     image: String,
@@ -4423,6 +4445,11 @@ pub struct ContainerExecutor {
     read_only_rootfs: bool,
     allow_image_volumes: bool,
     base_env: BTreeMap<String, String>,
+    /// The buildcrab binary re-executed as the
+    /// identity-drop helper and installed by
+    /// install-helper ops; the current executable
+    /// unless an embedder names it explicitly.
+    helper: Option<PathBuf>,
     executor: Box<dyn ProcessExecutor>,
 }
 
@@ -4445,6 +4472,7 @@ impl ContainerExecutor {
             read_only_rootfs: true,
             allow_image_volumes: false,
             base_env: BTreeMap::new(),
+            helper: std::env::current_exe().ok(),
             executor,
         })
     }
@@ -4485,6 +4513,19 @@ impl ContainerExecutor {
 
     pub fn with_base_env(mut self, base_env: BTreeMap<String, String>) -> Self {
         self.base_env = base_env;
+        self
+    }
+
+    /// Point the identity-drop helper at `helper`
+    /// instead of the current executable. An embedder
+    /// whose own executable does not implement the
+    /// buildcrab helper protocol must name the
+    /// buildcrab binary explicitly: a build-user image
+    /// operation needing a UID change otherwise
+    /// launches the embedder, and an install-helper op
+    /// installs it into the root.
+    pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
+        self.helper = Some(helper);
         self
     }
 }
@@ -4626,12 +4667,21 @@ impl StepExecutor for ContainerExecutor {
         // it, as in the in-root executor.
         if let Some(operation) = &step.image_operation {
             let env = typed_step_env(step, &self.root.host_root);
+            let identity = match step.run_as {
+                RunAs::BuildUser => Some(crate::image_operation::ToolIdentity::new(
+                    self.root.user.uid,
+                    self.root.user.gid,
+                    self.helper.clone(),
+                )),
+                RunAs::Root => None,
+            };
             return run_typed_step(timeout, || {
                 Ok(
-                    match crate::image_operation::run_image_operation(
+                    match crate::image_operation::run_image_operation_as(
                         operation,
                         &self.root.host_root,
                         &env,
+                        identity,
                     ) {
                         Ok(output) => StepOutcome {
                             exit_code: Some(0),
@@ -4699,7 +4749,7 @@ impl StepExecutor for ContainerExecutor {
         // the host root; no container invocation spawns.
         if step.op.is_some() {
             let env = typed_step_env(step, &self.root.host_root);
-            let helper = std::env::current_exe().ok();
+            let helper = self.helper.clone();
             return run_typed_step(timeout, || {
                 crate::step_op::run_op(step, &self.root.host_root, &env, helper.as_deref())
             });
@@ -7478,6 +7528,119 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn container_executor_embedder_names_the_helper_program() {
+        use std::os::unix::fs::PermissionsExt;
+        // An embedding caller whose own executable is
+        // not the helper: the build-user image operation
+        // must launch the named helper, never
+        // `current_exe` (this test binary), and the
+        // install-helper op must install that same
+        // named program into the root.
+        let root = TempRoot::new("container-helper");
+        std::fs::write(root.0.join("image.tar"), "archive").unwrap();
+        let log = root.0.join("helper.log");
+        let helper = root.0.join("named-helper");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\n' \"$@\" >> {}\n\
+                 count=$5; shift 5; shift \"$count\"; shift; exec \"$@\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sbom_tool = root.0.join("generate_sbom");
+        std::fs::write(&sbom_tool, "#!/bin/sh\nprintf '{\"ok\":true}\n'\n").unwrap();
+        std::fs::set_permissions(&sbom_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let foreign_uid = rustix::process::geteuid().as_raw() + 4242;
+        // A root engine's own gid is not a build-user
+        // identity the spec accepts.
+        let foreign_gid = match rustix::process::getegid().as_raw() {
+            0 => 4242,
+            gid => gid,
+        };
+        let spec_root = RootSpec::new(
+            root.0.clone(),
+            "buildhost",
+            BuildUser::abuild(foreign_uid, foreign_gid).unwrap(),
+        )
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            spec_root,
+            Box::new(RecordingExecutor {
+                invocations: Vec::new(),
+                outcome: Ok(ProcessOutcome::exited(0)),
+            }),
+        )
+        .unwrap()
+        .with_helper_program(helper.clone());
+        let step = Step::build("sbom", command())
+            .with_run_as(RunAs::BuildUser)
+            .with_env(BTreeMap::from([(
+                "BUILDCRAB_GENERATE_SBOM".to_owned(),
+                StepText::literal(sbom_tool.to_string_lossy().into_owned()),
+            )]))
+            .with_image_operation(crate::image_operation::ImageOperation::SbomGenerate {
+                target: crate::image_operation::SbomTarget::Archive {
+                    archive: PosixPath::new("/image.tar").unwrap(),
+                    archive_flag: "--container-docker-archive".into(),
+                    outputs: vec![("spdx".into(), PosixPath::new("/image.spdx.json").unwrap())],
+                },
+                spec: crate::image_operation::SbomSpec {
+                    dist: None,
+                    configdir: None,
+                    arch: None,
+                    vcs: None,
+                    disturl: None,
+                    buildtime: None,
+                    no_files_generation: false,
+                    formats: vec!["spdx".into()],
+                    exclusive: false,
+                },
+            });
+        // Publishing the sidecar to the foreign identity
+        // is denied under a non-root engine; the helper
+        // launch is the judgement here, not the publish.
+        let _outcome = executor.run_step(&step, None).unwrap();
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some(crate::image_operation::EXEC_AS_TOKEN),
+            "{recorded}"
+        );
+        assert_eq!(
+            lines.get(1).copied(),
+            Some(foreign_uid.to_string().as_str()),
+            "{recorded}"
+        );
+        assert!(
+            lines.contains(&sbom_tool.to_string_lossy().as_ref()),
+            "named helper launched the tool: {recorded}"
+        );
+        // The install-helper op copies the named
+        // program, not the embedding executable.
+        let install = Step::op(
+            "install-helper",
+            crate::install::StepOp::InstallHelper {
+                destination: PosixPath::new("/bwrap-no-userns").unwrap(),
+            },
+        );
+        let outcome = executor.run_step(&install, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read(root.0.join("bwrap-no-userns")).unwrap(),
+            std::fs::read(&helper).unwrap(),
+            "installed helper is the named program"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn container_run_if_program_absent_probe_judges_the_fallback() {
         use crate::install::OutputCapture;
 
@@ -8875,7 +9038,7 @@ mod tests {
         let finished = collect_chunks(
             &receiver,
             &mut output,
-            &mut stdout,
+            Some(&mut stdout),
             &mut stderr,
             &mut readers_done,
             1,
@@ -8913,7 +9076,7 @@ mod tests {
         assert!(collect_chunks(
             &receiver,
             &mut output,
-            &mut stdout,
+            Some(&mut stdout),
             &mut stderr,
             &mut readers_done,
             2,
@@ -8929,6 +9092,40 @@ mod tests {
         let stderr_text = String::from_utf8_lossy(&stderr.finish()).into_owned();
         assert!(stderr_text.contains("stderr"), "{stderr_text}");
         assert!(!stderr_text.contains("stdout"), "{stderr_text}");
+        // Without a spool, stdout chunks and a stdout
+        // read error land in the combined output alone:
+        // no second retention, no capture error.
+        let (sender, receiver) = std::sync::mpsc::channel::<OutputChunk>();
+        sender
+            .send(OutputChunk::Data {
+                stdout: true,
+                bytes: b"plain-out\n".to_vec(),
+            })
+            .unwrap();
+        sender
+            .send(OutputChunk::ReadError {
+                stdout: true,
+                message: "\n[buildcrab: reading step stdout failed: boom]\n".into(),
+            })
+            .unwrap();
+        let mut output = BoundedStepOutput::new();
+        let mut stderr = BoundedStepOutput::new();
+        let mut readers_done = 0usize;
+        let mut read_error = None;
+        assert!(collect_chunks(
+            &receiver,
+            &mut output,
+            None,
+            &mut stderr,
+            &mut readers_done,
+            1,
+            std::time::Duration::from_secs(1),
+            &mut read_error,
+        ));
+        assert!(read_error.is_none(), "{read_error:?}");
+        let combined = String::from_utf8_lossy(&output.finish()).into_owned();
+        assert!(combined.contains("plain-out"), "{combined}");
+        assert!(combined.contains("stdout failed"), "{combined}");
     }
 
     #[test]

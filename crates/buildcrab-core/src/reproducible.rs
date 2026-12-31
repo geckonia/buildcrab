@@ -627,8 +627,9 @@ pub fn preinstallimage_profile_environment(
 /// canonical umask), the output pin step, and the
 /// milestone writer step, pins the writer-owned
 /// output shape (output mtimes at the epoch, top-level
-/// modes, special files and top-level symlinks and
-/// hardlinked regular files refused),
+/// modes; special files and top-level symlinks and
+/// hardlinked regular files record by name and leave
+/// as found),
 /// and the writer-owned milestone stamps pin mode 0644
 /// and the epoch mtime. The bound is the composer
 /// itself: the tree file contents, iso, and report bytes

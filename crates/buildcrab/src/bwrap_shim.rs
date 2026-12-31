@@ -187,9 +187,9 @@ mod unix {
             (b"--exec-label", 1),
             (b"--file-label", 1),
             (b"--argv0", 1),
-            (b"--overlay", 2),
-            (b"--tmp-overlay", 2),
-            (b"--ro-overlay", 2),
+            (b"--overlay", 3),
+            (b"--tmp-overlay", 1),
+            (b"--ro-overlay", 1),
             (b"--overlay-src", 1),
             (b"--chmod", 2),
             (b"--add-seccomp-fd", 1),
@@ -323,10 +323,85 @@ mod unix {
         Ok(number)
     }
 
+    /// Inherited descriptors past the standard three,
+    /// snapshotted at shim entry before the shim opens
+    /// anything of its own: the fd-carrying options
+    /// bwrap was handed (`--info-fd`, `--block-fd`,
+    /// the args stream, payload descriptors) and
+    /// anything else the caller left open. A snapshot
+    /// taken later would also collect Rust-owned
+    /// descriptors the shim created (the rewritten
+    /// args file, payload copies), and releasing one
+    /// of those by raw number leaves its owner's drop
+    /// to close whatever reused the number.
+    fn inherited_fds() -> Vec<i32> {
+        let Ok(file) = std::fs::File::open("/proc/self/fd") else {
+            return Vec::new();
+        };
+        inherited_fds_from(file, &[])
+    }
+
+    /// The inherited descriptors listed by the open
+    /// `/proc/self/fd` directory `file`, excluding the
+    /// directory descriptor itself and every descriptor
+    /// in `exclude`: those close with their Rust
+    /// owners, and releasing one again would close
+    /// whatever reused its number in between.
+    fn inherited_fds_from(file: std::fs::File, exclude: &[i32]) -> Vec<i32> {
+        use std::os::fd::AsRawFd as _;
+        let dir_fd = file.as_raw_fd();
+        let Ok(dir) = rustix::fs::Dir::new(file) else {
+            return Vec::new();
+        };
+        let mut fds: Vec<i32> = Vec::new();
+        for entry in dir {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Ok(name) = entry.file_name().to_str()
+                && let Ok(fd) = name.parse::<i32>()
+                && fd > 2
+                && fd != dir_fd
+                && !exclude.contains(&fd)
+            {
+                fds.push(fd);
+            }
+        }
+        fds.sort_unstable();
+        fds
+    }
+
+    /// Release the supervisor copies of `fds`. The
+    /// child keeps its copies; holding ours until wait
+    /// blocks EOF on a pipe bwrap closed its writer
+    /// of, deadlocking a caller that reads the startup
+    /// record to EOF before releasing `--block-fd`.
+    /// The supervisor needs none of them to wait or to
+    /// unlink the payloads.
+    fn release_fds(fds: &[i32]) {
+        #[cfg(target_os = "linux")]
+        for fd in fds {
+            if *fd > 2 {
+                let _ = nix::unistd::close(*fd);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = fds;
+    }
+
+    fn wait_releasing(
+        child: &mut std::process::Child,
+        fds: &[i32],
+    ) -> std::io::Result<std::process::ExitStatus> {
+        release_fds(fds);
+        child.wait()
+    }
+
     fn exec_real(
         argv: &[Vec<u8>],
         created: &[PathBuf],
         private_dir: Option<&PathBuf>,
+        inherited: &[i32],
     ) -> Result<i32, String> {
         let args: Vec<OsString> = argv
             .iter()
@@ -342,8 +417,7 @@ mod unix {
             .args(&args)
             .spawn()
             .map_err(|error| format!("cannot exec /usr/bin/bwrap: {error}"))?;
-        let status = child
-            .wait()
+        let status = wait_releasing(&mut child, inherited)
             .map_err(|error| format!("cannot wait for bwrap: {error}"))?;
         for path in created {
             let _ = std::fs::remove_file(path);
@@ -358,6 +432,10 @@ mod unix {
     }
 
     pub(super) fn main(argv: Vec<Vec<u8>>) -> Result<i32, String> {
+        // Snapshot before opening anything: only these
+        // caller descriptors are the supervisor's to
+        // release after spawn.
+        let inherited = inherited_fds();
         let mut args_fd: Option<i32> = None;
         let mut rest: Vec<Vec<u8>> = Vec::new();
         let mut index = 0;
@@ -415,7 +493,7 @@ mod unix {
         }
         let rest = filtered(&rest);
         let Some(args_fd) = args_fd else {
-            return exec_real(&rest, &[], None);
+            return exec_real(&rest, &[], None, &inherited);
         };
         // Read the NUL-separated args stream.
         let mut data = Vec::new();
@@ -631,9 +709,19 @@ mod unix {
             .map_err(|error| format!("cannot materialise arguments: {error}"))?;
         let handle = dup.as_raw_fd();
         std::mem::forget(dup);
+        // The original closes here, before the
+        // supervisor: still live across `exec_real`, it
+        // would be collected for raw release and then
+        // closed a second time by this drop.
+        drop(args_file);
         let mut argv: Vec<Vec<u8>> = vec![b"--args".to_vec(), handle.to_string().into_bytes()];
         argv.extend(rest);
-        exec_real(&argv, &guard.created, guard.private_dir.as_ref())
+        exec_real(
+            &argv,
+            &guard.created,
+            guard.private_dir.as_ref(),
+            &inherited,
+        )
     }
 
     #[cfg(test)]
@@ -684,6 +772,95 @@ mod unix {
                     "--unshare-user",
                 ])
             );
+        }
+
+        #[test]
+        fn filter_overlay_arities_keep_following_option() {
+            // bwrap --help: --overlay takes three
+            // arguments, --tmp-overlay/--ro-overlay one
+            // each; the option immediately following each
+            // must stay in option position (a dropped
+            // user-namespace option proves the scan
+            // reached it as an option, not an argument).
+            for (option, operands) in [
+                ("--overlay", vec!["rwsrc", "workdir", "dest"]),
+                ("--tmp-overlay", vec!["dest"]),
+                ("--ro-overlay", vec!["dest"]),
+            ] {
+                let mut input = vec![option];
+                input.extend(operands.iter().copied());
+                input.extend(["--unshare-user", "--ro-bind", "/a", "/b"]);
+                let mut expected = vec![option];
+                expected.extend(operands.iter().copied());
+                expected.extend(["--ro-bind", "/a", "/b"]);
+                assert_eq!(filtered(&args(&input)), args(&expected), "{option}");
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn supervisor_release_delivers_eof_while_child_runs() {
+            use std::io::Read as _;
+            use std::os::unix::io::AsRawFd as _;
+            let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let writer_fd = writer.as_raw_fd();
+            std::mem::forget(writer);
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut byte = [0u8; 1];
+                let _ = sender.send(reader.read(&mut byte));
+            });
+            // Release exactly as the supervisor does
+            // after spawn, without waiting first.
+            release_fds(&[writer_fd]);
+            let read = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("EOF arrives while the child is still running")
+                .unwrap();
+            assert_eq!(read, 0, "EOF, not data");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child still running at EOF"
+            );
+            child.kill().unwrap();
+            let _ = child.wait();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn inherited_fds_exclude_the_enumeration_descriptor() {
+            use std::os::unix::io::AsRawFd as _;
+            let known = std::fs::File::open("/dev/null").unwrap();
+            let known_fd = known.as_raw_fd();
+            let dir = std::fs::File::open("/proc/self/fd").unwrap();
+            let dir_fd = dir.as_raw_fd();
+            let fds = inherited_fds_from(dir, &[]);
+            assert!(fds.contains(&known_fd), "known fd listed: {fds:?}");
+            assert!(!fds.contains(&dir_fd), "enumeration fd excluded: {fds:?}");
+            // A Rust-owned descriptor named in the
+            // exclusion list never reaches the release
+            // list, so its owner's drop is the only
+            // close.
+            let dir = std::fs::File::open("/proc/self/fd").unwrap();
+            let fds = inherited_fds_from(dir, &[known_fd]);
+            assert!(!fds.contains(&known_fd), "owned fd excluded: {fds:?}");
+            // The entry snapshot predates descriptors
+            // the shim itself opens: one opened after
+            // the snapshot is absent from it while both
+            // are live, so the supervisor can never
+            // raw-close a shim-created descriptor.
+            let snapshot = inherited_fds();
+            let created = std::fs::File::open("/dev/null").unwrap();
+            assert!(
+                !snapshot.contains(&created.as_raw_fd()),
+                "shim-created fd in snapshot: {snapshot:?}"
+            );
+            drop(created);
+            drop(known);
         }
 
         #[test]

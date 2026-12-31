@@ -36,6 +36,42 @@ use sha2::{Digest, Sha256};
 
 use crate::runner::{PosixPath, kill_process_group};
 
+/// Hidden first argv token selecting the identity-drop
+/// helper in the engine binary. The helper protocol is
+/// `--buildcrab-exec-as <uid> <gid> <report-file>
+/// <env-count> <KEY=VALUE>... -- <program> [args...]`;
+/// it runs setgroups/setgid/setuid, applies the carried
+/// environment, and execs the program.
+pub const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
+
+/// The identity an operation's external tools spawn as
+/// and its published sidecars belong to: the prepared
+/// root's build user. Dropping to a different identity
+/// routes through the engine binary's identity-drop
+/// helper, which clears supplementary groups before
+/// the drop; without a helper the spawn refuses. When
+/// the engine already runs as that uid/gid the tool
+/// spawns directly and carries the engine's
+/// supplementary groups, which are that identity's own
+/// groups; clearing them would need a privilege a
+/// same-identity process does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    pub helper: Option<PathBuf>,
+}
+
+impl ToolIdentity {
+    pub fn new(uid: u32, gid: u32, helper: Option<PathBuf>) -> Self {
+        Self { uid, gid, helper }
+    }
+
+    fn owner(&self) -> (u32, u32) {
+        (self.uid, self.gid)
+    }
+}
+
 /// One typed image-backend operation. Paths are
 /// root-relative; the executor resolves them against the
 /// prepared root directory it owns.
@@ -213,9 +249,18 @@ struct Context<'a> {
     root: &'a Path,
     env: &'a BTreeMap<String, String>,
     log: String,
+    /// The identity external tools spawn as and
+    /// published sidecars belong to, when the step
+    /// declares the build user. `None` is the engine
+    /// identity.
+    identity: Option<ToolIdentity>,
 }
 
 impl Context<'_> {
+    fn owner(&self) -> Option<(u32, u32)> {
+        self.identity.as_ref().map(ToolIdentity::owner)
+    }
+
     /// Resolve a root-relative path, refusing a symlinked
     /// ancestor below the root that resolves outside it.
     fn resolve(&self, path: &PosixPath) -> Result<PathBuf, String> {
@@ -269,10 +314,27 @@ pub fn run_image_operation(
     root: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
+    run_image_operation_as(operation, root, env, None)
+}
+
+/// Run one operation with its external tools spawned
+/// as `identity` (the prepared root's build user) and
+/// its published sidecars owned by that identity, so
+/// a root engine never leaves build-user outputs the
+/// build user cannot update. The engine logic itself
+/// stays in the engine process; only the spawned
+/// tools drop and the published files hand over.
+pub fn run_image_operation_as(
+    operation: &ImageOperation,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    identity: Option<ToolIdentity>,
+) -> Result<String, String> {
     let mut ctx = Context {
         root,
         env,
         log: String::new(),
+        identity,
     };
     let result = run_operation(&mut ctx, operation);
     match result {
@@ -453,6 +515,43 @@ fn pin_file(path: &Path, epoch: u64) -> Result<(), String> {
     set_mtime(path, epoch)
 }
 
+/// Hand a published file to `identity` when the
+/// engine identity differs: a root engine publishing
+/// a build-user sidecar chowns it so the build user
+/// can still update its own output. Already-owned
+/// files need no syscall.
+fn hand_over(path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
+    let Some((uid, gid)) = identity else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        if rustix::process::geteuid().as_raw() == uid && rustix::process::getegid().as_raw() == gid
+        {
+            return Ok(());
+        }
+        rustix::fs::chownat(
+            rustix::fs::CWD,
+            path,
+            Some(rustix::process::Uid::from_raw(uid)),
+            Some(rustix::process::Gid::from_raw(gid)),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot hand {} to {uid}:{gid}: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, gid);
+        Err(format!(
+            "cannot hand {} to {uid}:{gid}: identity switching is not \
+             supported on this platform",
+            path.display()
+        ))
+    }
+    #[cfg(unix)]
+    Ok(())
+}
+
 /// Publish `bytes` at `path` through an exclusive
 /// private same-directory temporary file and rename,
 /// mode `0666 & ~umask`. A planted symlink at a guessed
@@ -460,6 +559,10 @@ fn pin_file(path: &Path, epoch: u64) -> Result<(), String> {
 /// replaced rather than written through, and a failed
 /// publish leaves the existing file standing.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_as(path, bytes, None)
+}
+
+fn write_atomic_as(path: &Path, bytes: &[u8], identity: Option<(u32, u32)>) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let (tmp, mut file) = exclusive_temp_file(dir, "write")
         .map_err(|error| io_error("cannot write", path, &error))?;
@@ -475,12 +578,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all()
             .map_err(|error| io_error("cannot write", &tmp, &error))?;
         drop(file);
-        std::fs::rename(&tmp, path).map_err(|error| io_error("cannot publish", path, &error))
+        Ok(())
     })();
     if write.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return write;
     }
-    write
+    publish_temp(&tmp, path, identity)
+}
+
+/// Publish the exclusive temporary file `tmp` at
+/// `path` by rename, handing it to `identity` before
+/// the rename: a hand-over the filesystem denies (a
+/// root-squash mount under a root engine) fails with
+/// the temporary removed and whatever stood at `path`
+/// still standing, never a published sidecar the
+/// caller then cannot roll back.
+fn publish_temp(tmp: &Path, path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
+    if let Err(error) = hand_over(tmp, identity) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("{error} (publishing {})", path.display()));
+    }
+    std::fs::rename(tmp, path).map_err(|error| {
+        let _ = std::fs::remove_file(tmp);
+        io_error("cannot publish", path, &error)
+    })
 }
 
 /// The engine process umask, read without mutating it
@@ -503,8 +625,20 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Result<Self, String> {
+        Self::new_as(tag, None)
+    }
+
+    /// A private temp directory the identity's tools
+    /// can write into: handed over after creation, so
+    /// a build-user tool never faces a root-owned
+    /// 0700 directory.
+    fn new_as(tag: &str, identity: Option<(u32, u32)>) -> Result<Self, String> {
         let path = exclusive_temp_dir(&std::env::temp_dir(), tag)
             .map_err(|error| format!("cannot create temporary directory: {error}"))?;
+        if let Err(error) = hand_over(&path, identity) {
+            let _ = std::fs::remove_dir(&path);
+            return Err(error);
+        }
         Ok(Self(path))
     }
 }
@@ -585,6 +719,25 @@ fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsFd) {
 #[cfg(not(unix))]
 fn set_pipe_nonblocking<T>(_pipe: &T) {}
 
+/// Bound for the identity-drop denial report read:
+/// the report is one short line the helper writes;
+/// read it capped so a tool that found the path
+/// cannot materialise an unbounded file here. Lossy,
+/// so invalid UTF-8 or a multi-byte character split
+/// at the cap cannot discard the refusal prefix.
+const DENIAL_REPORT_CAP: u64 = 64 * 1024;
+
+fn read_denial_report(report: &Path) -> String {
+    std::fs::File::open(report)
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(DENIAL_REPORT_CAP).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
 /// Spawn one external tool with typed argv under a wall
 /// timeout and bounded capture. Stdin binds to bytes or
 /// a file; stdout binds to an exclusive private temp
@@ -604,14 +757,109 @@ pub(crate) fn run_bounded_tool(
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<BoundedToolOutput, String> {
-    let mut command = Command::new(program);
-    command.args(args);
+    run_bounded_tool_as(
+        program,
+        args,
+        envs,
+        stdin_bytes,
+        stdin_file,
+        stdout_file,
+        timeout,
+        cwd,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bounded_tool_as(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    stdin_bytes: Option<Vec<u8>>,
+    stdin_file: Option<&Path>,
+    stdout_file: Option<&Path>,
+    timeout: Duration,
+    cwd: Option<&Path>,
+    identity: Option<&ToolIdentity>,
+) -> Result<BoundedToolOutput, String> {
+    // Dropping to a different identity routes through
+    // the identity-drop helper: a bare uid/gid spawn
+    // would inherit the engine's supplementary groups.
+    // Without a helper the spawn refuses instead. The
+    // same uid/gid spawns directly and carries the
+    // engine's supplementary groups, that identity's
+    // own groups (see ToolIdentity).
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut identity_report: Option<PathBuf> = None;
+    let drop_needed = identity.is_some_and(|identity| {
+        #[cfg(unix)]
+        {
+            rustix::process::geteuid().as_raw() != identity.uid
+                || rustix::process::getegid().as_raw() != identity.gid
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = identity;
+            true
+        }
+    });
+    // The helper carries the tool environment in its
+    // argv and applies it after the identity switch;
+    // its own process environment stays clear, exactly
+    // as the in-root executor launches it. A direct
+    // tool launch carries the environment itself.
+    let via_helper = identity.is_some() && drop_needed;
+    let mut command = match identity {
+        Some(identity) if drop_needed => {
+            #[cfg(not(unix))]
+            {
+                return Err(format!(
+                    "cannot run {program} as {}:{}: identity switching \
+                     is not supported on this platform",
+                    identity.uid, identity.gid
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let Some(helper) = &identity.helper else {
+                    return Err(format!(
+                        "cannot run {program} as {}:{}: no identity-drop \
+                         helper is available, refusing instead of \
+                         inheriting supplementary groups",
+                        identity.uid, identity.gid
+                    ));
+                };
+                let (report, _file) = exclusive_temp_file(&std::env::temp_dir(), "identity-report")
+                    .map_err(|error| format!("cannot create identity-drop report file: {error}"))?;
+                let mut command = Command::new(helper);
+                command
+                    .arg(EXEC_AS_TOKEN)
+                    .arg(identity.uid.to_string())
+                    .arg(identity.gid.to_string())
+                    .arg(&report)
+                    .arg(envs.len().to_string());
+                for (key, value) in envs {
+                    command.arg(format!("{key}={value}"));
+                }
+                command.arg("--").arg(program).args(args);
+                identity_report = Some(report);
+                command
+            }
+        }
+        _ => {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+    };
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     command.env_clear();
-    for (key, value) in envs {
-        command.env(key, value);
+    if !via_helper {
+        for (key, value) in envs {
+            command.env(key, value);
+        }
     }
     if stdin_bytes.is_some() {
         command.stdin(Stdio::piped());
@@ -647,6 +895,9 @@ pub(crate) fn run_bounded_tool(
         Err(error) => {
             if let Some(tmp) = &stdout_temp {
                 let _ = std::fs::remove_file(tmp);
+            }
+            if let Some(report) = &identity_report {
+                let _ = std::fs::remove_file(report);
             }
             return Err(format!("cannot run {program}: {error}"));
         }
@@ -872,16 +1123,32 @@ pub(crate) fn run_bounded_tool(
         if let Some(tmp) = &stdout_temp {
             let _ = std::fs::remove_file(tmp);
         }
+        if let Some(report) = &identity_report {
+            let _ = std::fs::remove_file(report);
+        }
         return Err(if stderr.trim().is_empty() {
             failure
         } else {
             format!("{failure}; stderr: {}", stderr.trim())
         });
     }
+    if let Some(report) = &identity_report {
+        let denial = read_denial_report(report);
+        let _ = std::fs::remove_file(report);
+        if !denial.trim().is_empty() {
+            if let Some(tmp) = &stdout_temp {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(format!(
+                "cannot run {program} as the build user: {}",
+                denial.trim()
+            ));
+        }
+    }
     let status = status.ok_or_else(|| format!("cannot wait for {program}"))?;
     if let (Some(tmp), Some(path)) = (&stdout_temp, stdout_file) {
         if status.success() {
-            std::fs::rename(tmp, path).map_err(|error| io_error("cannot publish", path, &error))?;
+            publish_temp(tmp, path, identity.map(ToolIdentity::owner))?;
         } else {
             let _ = std::fs::remove_file(tmp);
         }
@@ -912,7 +1179,7 @@ fn run_tool(
         envs.push(((*key).to_owned(), (*value).to_owned()));
     }
     let timeout = tool_timeout(ctx.env);
-    let output = run_bounded_tool(
+    let output = run_bounded_tool_as(
         program,
         args,
         &envs,
@@ -921,6 +1188,7 @@ fn run_tool(
         stdout_file,
         timeout,
         None,
+        ctx.identity.as_ref(),
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() {
@@ -968,15 +1236,16 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
 }
 
 /// Regenerate a `<archive>.sha256` sidecar in the stock
-/// `sha256sum` shape.
-fn write_sha256_sidecar(archive: &Path) -> Result<(), String> {
+/// `sha256sum` shape, owned by `identity` when the
+/// operation declares one.
+fn write_sha256_sidecar(archive: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
     let name = archive
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let digest = sha256_hex(archive)?;
     let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
-    write_atomic(&sidecar, format!("{digest}  {name}\n").as_bytes())
+    write_atomic_as(&sidecar, format!("{digest}  {name}\n").as_bytes(), identity)
 }
 
 fn kiwi_repos_prep(
@@ -1325,6 +1594,28 @@ fn copy_expanded_bounded(
     Ok(copied)
 }
 
+/// Create the staged container file the build-user
+/// `skopeo copy` then reads, handing it to the
+/// operation identity before any bytes land: created
+/// by a root engine under a restrictive umask it
+/// would otherwise stand root-owned at mode 0600,
+/// unreadable to the build user, exactly as the
+/// staging directory beside it would without its
+/// hand-over. The xz branch stages through the tool
+/// stdout publish, which hands over the same way.
+fn create_staged_container(
+    container: &Path,
+    owner: Option<(u32, u32)>,
+) -> Result<std::fs::File, String> {
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(container)
+        .map_err(|error| io_error("cannot create", container, &error))?;
+    hand_over(container, owner)?;
+    Ok(out)
+}
+
 /// Introspect one container archive into package
 /// records through skopeo, umoci, and the image rpm.
 fn introspect(
@@ -1343,7 +1634,7 @@ fn introspect(
     {
         return Err(format!("archive {} is missing or empty", archive.display()));
     }
-    let tmp = TempDir::new("packages")?;
+    let tmp = TempDir::new_as("packages", ctx.owner())?;
     let container = tmp.0.join("cont");
     let name = archive.to_string_lossy();
     if name.ends_with(".xz") {
@@ -1352,11 +1643,7 @@ fn introspect(
         let file = std::fs::File::open(archive)
             .map_err(|error| io_error("cannot open", archive, &error))?;
         let decoder = flate2::read::MultiGzDecoder::new(file);
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&container)
-            .map_err(|error| io_error("cannot create", &container, &error))?;
+        let mut out = create_staged_container(&container, ctx.owner())?;
         // Cumulative across every gzip member, at the
         // same bound the xzdec tool path carries: an
         // archive expanding past it stops here, before
@@ -1366,11 +1653,7 @@ fn introspect(
     } else if name.ends_with(".tar") {
         let mut source = std::fs::File::open(archive)
             .map_err(|error| io_error("cannot open", archive, &error))?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&container)
-            .map_err(|error| io_error("cannot create", &container, &error))?;
+        let mut out = create_staged_container(&container, ctx.owner())?;
         copy_expanded_bounded(&mut source, &mut out, TOOL_FILE_CAP)
             .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
     } else {
@@ -1566,9 +1849,10 @@ fn package_list(ctx: &mut Context<'_>, job: &PackageListJob) -> Result<(), Strin
             })
             .to_string(),
         );
-        write_atomic(
+        write_atomic_as(
             &output,
             render_package_records(&records, job.query).as_bytes(),
+            ctx.owner(),
         )?;
     }
     Ok(())
@@ -1633,11 +1917,15 @@ fn sbom_suffix(format: &str) -> &str {
 
 /// A file this run published, moved, or removed, with
 /// what stood at its name before: on a later failure
-/// the pre-existing shape restores exactly -- bytes
-/// and mode, a symlink's target, or the moved-aside
-/// original itself -- and a file this run created new
-/// is removed, so a failed run preserves what was
-/// there and ships no partial set.
+/// the pre-existing shape restores exactly -- bytes,
+/// mode, and owner, a symlink's target and owner, or
+/// the moved-aside original itself -- and a file this
+/// run created new is removed, so a failed run
+/// preserves what was there and ships no partial set.
+/// Ownership rides every shape: restoring a build-user
+/// sidecar as the engine identity would leave the
+/// build user unable to update its own output while
+/// the rollback reported success.
 struct MadeFile {
     path: PathBuf,
     replaced: Replaced,
@@ -1646,14 +1934,45 @@ struct MadeFile {
 enum Replaced {
     /// Nothing stood at the name; restore removes it.
     Absent,
-    /// A regular file's bytes and mode.
-    Bytes { bytes: Vec<u8>, mode: Option<u32> },
-    /// A symlink's target; restore relinks it.
-    Symlink(PathBuf),
+    /// A regular file's bytes, mode, and owner.
+    Bytes {
+        bytes: Vec<u8>,
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+    },
+    /// A symlink's target and owner; restore relinks
+    /// it and hands the link itself back.
+    Symlink {
+        target: PathBuf,
+        owner: Option<(u32, u32)>,
+    },
     /// The original moved aside to this backup name
-    /// (a removed archive or sidecar); restore renames
-    /// it back, success discards it.
-    Backup(PathBuf),
+    /// (a removed archive or sidecar), with its owner
+    /// judged before the move; restore renames it
+    /// back, success discards it. The rename preserves
+    /// the inode, so contents and ownership travel
+    /// with it and restore verifies both by name.
+    Backup {
+        backup: PathBuf,
+        owner: Option<(u32, u32)>,
+    },
+}
+
+/// The owner a captured shape restores to, judged
+/// from its own metadata, never the operation
+/// identity: the pre-existing file may belong to
+/// neither the engine nor the build user.
+fn captured_owner(metadata: &std::fs::Metadata) -> Option<(u32, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.uid(), metadata.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 /// Outcome of restoring the made set: the names that
@@ -1664,6 +1983,99 @@ struct RestoreOutcome {
     restored: Vec<String>,
     failed: Vec<String>,
     failures: Vec<String>,
+}
+
+/// Verify a restored regular file carries the
+/// captured contents, mode, and owner: a restore
+/// that landed different bytes or a different owner
+/// is a failed restore, never a reported success.
+fn verify_restored_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    owner: Option<(u32, u32)>,
+    failures: &mut Vec<String>,
+) {
+    match std::fs::read(path) {
+        Ok(restored) if restored == bytes => {}
+        Ok(_) => failures.push(format!(
+            "cannot verify restored {}: contents differ",
+            path.display()
+        )),
+        Err(error) => failures.push(format!(
+            "cannot verify restored {}: {error}",
+            path.display()
+        )),
+    }
+    if let Some(mode) = mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.permissions().mode() & 0o7777 == mode => {}
+                Ok(metadata) => failures.push(format!(
+                    "cannot verify restored {}: mode {:o} is not {mode:o}",
+                    path.display(),
+                    metadata.permissions().mode() & 0o7777
+                )),
+                Err(error) => failures.push(format!(
+                    "cannot verify restored {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+    verify_restored_owner(path, owner, failures);
+}
+
+/// Verify a restored symlink points at the captured
+/// target and carries the captured owner.
+fn verify_restored_symlink(
+    path: &Path,
+    target: &Path,
+    owner: Option<(u32, u32)>,
+    failures: &mut Vec<String>,
+) {
+    match std::fs::read_link(path) {
+        Ok(restored) if restored == target => {}
+        Ok(restored) => failures.push(format!(
+            "cannot verify restored symlink {}: target {} is not {}",
+            path.display(),
+            restored.display(),
+            target.display()
+        )),
+        Err(error) => failures.push(format!(
+            "cannot verify restored symlink {}: {error}",
+            path.display()
+        )),
+    }
+    verify_restored_owner(path, owner, failures);
+}
+
+/// Verify the name at `path` stands with the captured
+/// owner, the link itself for a symlink.
+fn verify_restored_owner(path: &Path, owner: Option<(u32, u32)>, failures: &mut Vec<String>) {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            failures.push(format!(
+                "cannot verify restored {}: {error}",
+                path.display()
+            ));
+            return;
+        }
+    };
+    if let Some(owner) = owner
+        && captured_owner(&metadata) != Some(owner)
+    {
+        failures.push(format!(
+            "cannot verify restored {}: owner {:?} is not {owner:?}",
+            path.display(),
+            captured_owner(&metadata)
+        ));
+    }
 }
 
 /// Restore the pre-run shape of every made file,
@@ -1694,24 +2106,40 @@ fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
         let failures_before = outcome.failures.len();
         match &file.replaced {
             Replaced::Absent => {
-                clear(&file.path, &mut outcome.failures);
-            }
-            Replaced::Bytes { bytes, mode } => match write_atomic(&file.path, bytes) {
-                Ok(()) => {
-                    if let Some(mode) = mode
-                        && let Err(error) = set_mode(&file.path, *mode)
-                    {
-                        outcome.failures.push(format!(
-                            "cannot restore mode of {}: {error}",
-                            file.path.display()
-                        ));
-                    }
+                if clear(&file.path, &mut outcome.failures)
+                    && std::fs::symlink_metadata(&file.path).is_ok()
+                {
+                    outcome.failures.push(format!(
+                        "cannot verify restored {}: name still stands",
+                        file.path.display()
+                    ));
                 }
-                Err(error) => outcome
-                    .failures
-                    .push(format!("cannot restore {}: {error}", file.path.display())),
-            },
-            Replaced::Symlink(target) => {
+            }
+            Replaced::Bytes { bytes, mode, owner } => {
+                match write_atomic_as(&file.path, bytes, *owner) {
+                    Ok(()) => {
+                        if let Some(mode) = mode
+                            && let Err(error) = set_mode(&file.path, *mode)
+                        {
+                            outcome.failures.push(format!(
+                                "cannot restore mode of {}: {error}",
+                                file.path.display()
+                            ));
+                        }
+                        verify_restored_file(
+                            &file.path,
+                            bytes,
+                            *mode,
+                            *owner,
+                            &mut outcome.failures,
+                        );
+                    }
+                    Err(error) => outcome
+                        .failures
+                        .push(format!("cannot restore {}: {error}", file.path.display())),
+                }
+            }
+            Replaced::Symlink { target, owner } => {
                 if !clear(&file.path, &mut outcome.failures) {
                     outcome.failures.push(format!(
                         "cannot restore symlink {} to {}: name could not be cleared",
@@ -1720,21 +2148,41 @@ fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
                     ));
                 } else {
                     #[cfg(unix)]
-                    if let Err(error) = std::os::unix::fs::symlink(target, &file.path) {
-                        outcome.failures.push(format!(
-                            "cannot restore symlink {}: {error}",
-                            file.path.display()
-                        ));
+                    {
+                        match std::os::unix::fs::symlink(target, &file.path) {
+                            Ok(()) => {
+                                if let Err(error) = hand_over(&file.path, *owner) {
+                                    outcome.failures.push(format!(
+                                        "cannot restore owner of symlink {}: {error}",
+                                        file.path.display()
+                                    ));
+                                } else {
+                                    verify_restored_symlink(
+                                        &file.path,
+                                        target,
+                                        *owner,
+                                        &mut outcome.failures,
+                                    );
+                                }
+                            }
+                            Err(error) => outcome.failures.push(format!(
+                                "cannot restore symlink {}: {error}",
+                                file.path.display()
+                            )),
+                        }
                     }
                     #[cfg(not(unix))]
-                    outcome.failures.push(format!(
-                        "cannot restore symlink {} to {} on this platform",
-                        file.path.display(),
-                        target.display()
-                    ));
+                    {
+                        let _ = owner;
+                        outcome.failures.push(format!(
+                            "cannot restore symlink {} to {} on this platform",
+                            file.path.display(),
+                            target.display()
+                        ));
+                    }
                 }
             }
-            Replaced::Backup(backup) => {
+            Replaced::Backup { backup, owner } => {
                 if !clear(&file.path, &mut outcome.failures) {
                     // Name the backup still holding the
                     // only copy of the old file.
@@ -1749,6 +2197,8 @@ fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
                         file.path.display(),
                         backup.display()
                     ));
+                } else {
+                    verify_restored_owner(&file.path, *owner, &mut outcome.failures);
                 }
             }
         }
@@ -1785,7 +2235,7 @@ fn rollback_record(ctx: &mut Context<'_>, record: &str, made: &[MadeFile]) -> Ve
 /// leave, the published set stands.
 fn discard_made(made: &[MadeFile]) {
     for file in made {
-        if let Replaced::Backup(backup) = &file.replaced {
+        if let Replaced::Backup { backup, .. } = &file.replaced {
             let _ = std::fs::remove_file(backup);
         }
     }
@@ -1817,7 +2267,10 @@ fn capture_replaced(path: &Path) -> Result<Replaced, String> {
                 path.display()
             )
         })?;
-        return Ok(Replaced::Symlink(target));
+        return Ok(Replaced::Symlink {
+            target,
+            owner: captured_owner(&metadata),
+        });
     }
     if !metadata.is_file() {
         return Err(format!(
@@ -1844,14 +2297,22 @@ fn capture_replaced(path: &Path) -> Result<Replaced, String> {
     };
     #[cfg(not(unix))]
     let mode = None;
-    Ok(Replaced::Bytes { bytes, mode })
+    Ok(Replaced::Bytes {
+        bytes,
+        mode,
+        owner: captured_owner(&metadata),
+    })
 }
 
 /// Move `path` aside to an exclusive backup name in
-/// `dir`, returning the backup path. The original
-/// shape -- file, symlink, hardlink -- survives the
-/// rename exactly for restore.
-fn move_to_backup(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+/// `dir`, returning the backup path and the owner
+/// judged before the move. The original shape --
+/// file, symlink, hardlink -- survives the rename
+/// exactly for restore.
+fn move_to_backup(path: &Path, dir: &Path) -> Result<(PathBuf, Option<(u32, u32)>), String> {
+    let owner = std::fs::symlink_metadata(path)
+        .map(|metadata| captured_owner(&metadata))
+        .unwrap_or(None);
     let (backup, file) = exclusive_temp_file(dir, "restore")
         .map_err(|error| io_error("cannot stage restore backup for", path, &error))?;
     drop(file);
@@ -1859,7 +2320,7 @@ fn move_to_backup(path: &Path, dir: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&backup);
         io_error("cannot move aside", path, &error)
     })?;
-    Ok(backup)
+    Ok((backup, owner))
 }
 
 /// One `generate_sbom` run publishing one sidecar. The
@@ -1960,7 +2421,7 @@ fn generate_one_sbom(
     // a symlink, an unreadable or hardlinked sidecar
     // refuses here with the original standing.
     let replaced = capture_replaced(output)?;
-    write_atomic(output, document.as_bytes())?;
+    write_atomic_as(output, document.as_bytes(), ctx.owner())?;
     Ok(MadeFile {
         path: output.to_path_buf(),
         replaced,
@@ -2183,23 +2644,23 @@ fn kiwi_container_postprocess(
             set_mode(&tar, 0o644)?;
             let xz_sidecar = PathBuf::from(format!("{}.sha256", xz.display()));
             if xz_sidecar.exists() || is_symlink(&xz_sidecar) {
-                let backup = move_to_backup(&xz_sidecar, &dir)?;
+                let (backup, owner) = move_to_backup(&xz_sidecar, &dir)?;
                 made.push(MadeFile {
                     path: xz_sidecar,
-                    replaced: Replaced::Backup(backup),
+                    replaced: Replaced::Backup { backup, owner },
                 });
                 let tar_sidecar = PathBuf::from(format!("{}.sha256", tar.display()));
                 let replaced = capture_replaced(&tar_sidecar)?;
-                write_sha256_sidecar(&tar)?;
+                write_sha256_sidecar(&tar, ctx.owner())?;
                 made.push(MadeFile {
                     path: tar_sidecar,
                     replaced,
                 });
             }
-            let backup = move_to_backup(&xz, &dir)?;
+            let (backup, owner) = move_to_backup(&xz, &dir)?;
             made.push(MadeFile {
                 path: xz,
-                replaced: Replaced::Backup(backup),
+                replaced: Replaced::Backup { backup, owner },
             });
         }
         let archives = container_archives(&dir)?;
@@ -2242,7 +2703,7 @@ fn kiwi_container_postprocess(
                 object.insert("file".into(), serde_json::Value::String(name.clone()));
             }
             ctx.line(serde_json::json!({"containerinfo_record": record}).to_string());
-            write_atomic(&info, render_containerinfo(&record).as_bytes())?;
+            write_atomic_as(&info, render_containerinfo(&record).as_bytes(), ctx.owner())?;
             made.push(MadeFile {
                 path: info,
                 replaced: Replaced::Absent,
@@ -2419,7 +2880,7 @@ fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Resul
                     .to_string(),
                 );
             } else {
-                write_sha256_sidecar(archive)?;
+                write_sha256_sidecar(archive, ctx.owner())?;
             }
         }
     }
@@ -2993,13 +3454,17 @@ mod tests {
                 replaced: Replaced::Bytes {
                     bytes: b"old".to_vec(),
                     mode: None,
+                    owner: None,
                 },
             },
             // The backup is missing, so this restore
             // cannot succeed.
             MadeFile {
                 path: root.join("b/kept.json"),
-                replaced: Replaced::Backup(root.join("b/kept.json.backup")),
+                replaced: Replaced::Backup {
+                    backup: root.join("b/kept.json.backup"),
+                    owner: None,
+                },
             },
         ];
         let env = BTreeMap::new();
@@ -3007,6 +3472,7 @@ mod tests {
             root: &root,
             env: &env,
             log: String::new(),
+            identity: None,
         };
         let failures = rollback_record(&mut ctx, "sbom-generate", &made);
         assert_eq!(failures.len(), 1, "{failures:?}");
@@ -3275,6 +3741,589 @@ mod tests {
         assert!(error.contains("empty archive"), "{error}");
         assert!(!dir.join("image.docker.tar").exists(), "empty tar removed");
         assert!(dir.join("image.docker.tar.xz").exists(), "xz stands");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_user_identity_reaches_tools_and_sidecars() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The declared identity spawns every external
+        // tool and owns every published sidecar, so a
+        // root engine leaves outputs the build user can
+        // still update. The test identity is the test
+        // process's own, which the drop can always take.
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            None,
+        );
+        let root = temp_root("image-identity");
+        let stub_dir = root.join("stubs");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let log = root.join("uids.log");
+        for tool in ["skopeo", "umoci", "rpm", "generate_sbom"] {
+            let stub = stub_dir.join(tool);
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\nprintf '{tool} %s\\n' \"$(id -u)\" >> {}\n\
+                     case \"$0\" in\n\
+                     *umoci) mkdir -p \"$5/rootfs\" ;;\n\
+                     *rpm) printf 'demo|0|1|1|noarch||MIT\\n' ;;\n\
+                     *generate_sbom) printf '{{\"uid\":%s}}\\n' \"$(id -u)\" ;;\n\
+                     esac\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.join("image.tar"), "archive").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        env.insert(
+            "BUILDCRAB_GENERATE_SBOM".to_owned(),
+            stub_dir
+                .join("generate_sbom")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        run_image_operation_as(
+            &ImageOperation::PackageLists {
+                jobs: vec![PackageListJob {
+                    source: PackageSource::Archive {
+                        archive: posix("/image.tar"),
+                        transport: "docker-archive".into(),
+                    },
+                    query: PackageQuery::Packages,
+                    output: Some(posix("/image.packages")),
+                    rootless: true,
+                    nested_chroot: false,
+                }],
+            },
+            &root,
+            &env,
+            Some(identity.clone()),
+        )
+        .unwrap();
+        run_image_operation_as(
+            &ImageOperation::SbomGenerate {
+                target: SbomTarget::Archive {
+                    archive: posix("/image.tar"),
+                    archive_flag: "--container-docker-archive".into(),
+                    outputs: vec![("spdx".into(), posix("/image.spdx.json"))],
+                },
+                spec: SbomSpec {
+                    dist: None,
+                    configdir: None,
+                    arch: None,
+                    vcs: None,
+                    disturl: None,
+                    buildtime: None,
+                    no_files_generation: false,
+                    formats: vec!["spdx".into()],
+                    exclusive: false,
+                },
+            },
+            &root,
+            &env,
+            Some(identity.clone()),
+        )
+        .unwrap();
+        let uids = std::fs::read_to_string(&log).unwrap();
+        for tool in ["skopeo", "umoci", "rpm", "generate_sbom"] {
+            assert!(
+                uids.contains(&format!("{tool} {}\n", identity.uid)),
+                "{tool} identity: {uids}"
+            );
+        }
+        for sidecar in ["image.packages", "image.spdx.json"] {
+            let metadata = std::fs::metadata(root.join(sidecar)).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (identity.uid, identity.gid),
+                "{sidecar} owner"
+            );
+            // The build user can update its own output.
+            std::fs::write(root.join(sidecar), "updated").unwrap();
+        }
+        // A different identity without the drop helper
+        // refuses instead of inheriting supplementary
+        // groups.
+        let foreign = ToolIdentity::new(identity.uid + 4242, identity.gid, None);
+        let error = match run_bounded_tool_as(
+            "true",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            None,
+            Some(&foreign),
+        ) {
+            Ok(_) => panic!("foreign identity without helper must refuse"),
+            Err(error) => error,
+        };
+        assert!(error.contains("supplementary groups"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_drop_helper_protocol_and_denial_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        // A foreign identity routes through the helper
+        // with the EXEC_AS_TOKEN protocol: uid, gid,
+        // report file, env count and entries, then the
+        // program. The stub helper records its argv and
+        // execs the program, so the spawn shape is
+        // pinned at this layer; the setgroups/setgid/
+        // setuid sequence itself is the engine helper's.
+        let root = temp_root("image-identity-helper");
+        let log = root.join("helper.log");
+        let helper = root.join("helper");
+        // The helper process environment is clear: the
+        // stub records to a path baked into the script,
+        // never one read from its environment, and
+        // records that environment beside the argv.
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" >> {}\n\
+                 printf 'helper-env:%s\\n' \"${{MARKER:-unset}}\" >> {}\n\
+                 count=$5; shift 5; \
+                 while [ \"$count\" -gt 0 ]; do export \"$1\"; shift; count=$((count-1)); done; \
+                 shift; exec \"$@\"\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+            Some(helper.clone()),
+        );
+        let output = run_bounded_tool_as(
+            "sh",
+            &["-c".into(), "echo marker=$MARKER".into()],
+            &[
+                ("HELPER_LOG".into(), log.to_string_lossy().into_owned()),
+                ("MARKER".into(), "yes".into()),
+            ],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+            Some(&identity),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "marker=yes\n");
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines[0], EXEC_AS_TOKEN, "{recorded}");
+        assert_eq!(lines[1], identity.uid.to_string(), "{recorded}");
+        assert_eq!(lines[2], identity.gid.to_string(), "{recorded}");
+        assert_eq!(lines[4], "2", "env count: {recorded}");
+        assert!(
+            lines.contains(&"MARKER=yes"),
+            "env entry carried: {recorded}"
+        );
+        assert!(
+            lines.contains(&"helper-env:unset"),
+            "helper environment clear, tool env only in argv: {recorded}"
+        );
+        assert!(
+            lines.windows(2).any(|pair| pair == ["--", "sh"]),
+            "separator before program: {recorded}"
+        );
+        // A direct launch (no identity drop) carries
+        // the tool environment in its own process
+        // environment, unchanged.
+        let direct = run_bounded_tool_as(
+            "sh",
+            &["-c".into(), "echo marker=$MARKER".into()],
+            &[("MARKER".into(), "direct".into())],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&direct.stdout), "marker=direct\n");
+        // A denial report past the cap surfaces capped,
+        // never materialised whole into the error.
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' x > \"$4\"\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = run_bounded_tool_as(
+            "sh",
+            &["-c".into(), "true".into()],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+            Some(&identity),
+        )
+        .err()
+        .expect("denial is an error");
+        assert!(
+            error.starts_with("cannot run sh as the build user: xxx"),
+            "{}",
+            &error[..error.len().min(80)]
+        );
+        assert!(
+            error.len() <= DENIAL_REPORT_CAP as usize + 64,
+            "denial capped: {} bytes",
+            error.len()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hand_over_failure_leaves_the_original_standing() {
+        // Publishing hands the temporary to the identity
+        // before the rename, so a denied hand-over
+        // (foreign uid under a non-root engine) fails
+        // with the pre-existing sidecar untouched and
+        // no temporary left beside it; rollback never
+        // has to restore a replaced original.
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let root = temp_root("image-hand-over");
+        let sidecar = root.join("image.spdx.json");
+        std::fs::write(&sidecar, "original").unwrap();
+        let foreign = Some((
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+        ));
+        let error = write_atomic_as(&sidecar, b"replacement", foreign).unwrap_err();
+        assert!(error.contains("cannot hand"), "{error}");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "original");
+        assert_eq!(entries(&root).unwrap(), ["image.spdx.json"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_multi_output_sbom_restores_owner_contents_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The first format publishes over a pre-existing
+        // build-user sidecar, the second fails: rollback
+        // restores the original bytes, mode, and owner,
+        // verified, and the failed format's sidecar
+        // never stands.
+        let root = temp_root("sbom-rollback-owner");
+        std::fs::write(root.join("image.tar"), "archive").unwrap();
+        let sidecar = root.join("image.spdx.json");
+        std::fs::write(&sidecar, "original\n").unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let stub_dir = root.join("stubs");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub = stub_dir.join("generate_sbom");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *' cyclonedx '*) exit 1 ;;\n\
+             *) printf '{\"ok\":true}\n' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            None,
+        );
+        let mut env = BTreeMap::new();
+        env.insert(
+            "BUILDCRAB_GENERATE_SBOM".to_owned(),
+            stub.to_string_lossy().into_owned(),
+        );
+        let error = run_image_operation_as(
+            &ImageOperation::SbomGenerate {
+                target: SbomTarget::Archive {
+                    archive: posix("/image.tar"),
+                    archive_flag: "--container-docker-archive".into(),
+                    outputs: vec![
+                        ("spdx".into(), posix("/image.spdx.json")),
+                        ("cyclonedx".into(), posix("/image.cdx.json")),
+                    ],
+                },
+                spec: SbomSpec {
+                    dist: None,
+                    configdir: None,
+                    arch: None,
+                    vcs: None,
+                    disturl: None,
+                    buildtime: None,
+                    no_files_generation: false,
+                    formats: vec!["spdx".into(), "cyclonedx".into()],
+                    exclusive: false,
+                },
+            },
+            &root,
+            &env,
+            Some(identity.clone()),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("generate_sbom failed for cyclonedx"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("rollback incomplete"),
+            "rollback verified whole: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "original\n");
+        let metadata = std::fs::metadata(&sidecar).unwrap();
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o640,
+            "mode restored"
+        );
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (identity.uid, identity.gid),
+            "owner restored"
+        );
+        assert!(
+            !root.join("image.cdx.json").exists(),
+            "failed format absent"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_to_a_foreign_owner_never_reports_a_wrong_owner_restored() {
+        use std::os::unix::fs::MetadataExt;
+        // A captured sidecar owned by neither the engine
+        // nor the operation identity: restore hands it
+        // back to that owner (root engine) or fails
+        // naming the restore (non-root engine, hand-over
+        // denied before the rename, the new file still
+        // standing). It never restores the bytes under
+        // the engine owner and reports success. The
+        // symlink shape carries its owner the same way.
+        let root = temp_root("rollback-foreign-owner");
+        let foreign = (
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+        );
+        let sidecar = root.join("image.spdx.json");
+        std::fs::write(&sidecar, "new\n").unwrap();
+        let link = root.join("image.cdx.json");
+        std::fs::write(&link, "new\n").unwrap();
+        let made = vec![
+            MadeFile {
+                path: sidecar.clone(),
+                replaced: Replaced::Bytes {
+                    bytes: b"old\n".to_vec(),
+                    mode: Some(0o640),
+                    owner: Some(foreign),
+                },
+            },
+            MadeFile {
+                path: link.clone(),
+                replaced: Replaced::Symlink {
+                    target: PathBuf::from("image.spdx.json"),
+                    owner: Some(foreign),
+                },
+            },
+        ];
+        let outcome = restore_made(&made);
+        if rustix::process::geteuid().as_raw() == 0 {
+            assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+            assert_eq!(outcome.restored.len(), 2, "{:?}", outcome.restored);
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "old\n");
+            let metadata = std::fs::symlink_metadata(&sidecar).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), foreign, "file owner");
+            let metadata = std::fs::symlink_metadata(&link).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), foreign, "link owner");
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                PathBuf::from("image.spdx.json")
+            );
+        } else {
+            assert_eq!(outcome.failed.len(), 2, "{:?}", outcome.failed);
+            assert!(outcome.restored.is_empty(), "{:?}", outcome.restored);
+            assert_eq!(outcome.failures.len(), 2, "{:?}", outcome.failures);
+            // The denied hand-over leaves what stood
+            // before rollback, never a wrong-owner copy
+            // of the original.
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "new\n");
+        }
+        // Capture records the owner it found.
+        let captured = capture_replaced(&sidecar).unwrap();
+        match captured {
+            Replaced::Bytes { owner, .. } => {
+                let metadata = std::fs::metadata(&sidecar).unwrap();
+                assert_eq!(owner, Some((metadata.uid(), metadata.gid())));
+            }
+            _ => panic!("regular file captures as bytes"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_container_handed_to_build_user_under_restrictive_umask() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The umask is process-global, so the restrictive
+        // shape runs in a child test process, single
+        // threaded, as the relative-log test does.
+        if std::env::var_os("BUILDCRAB_STAGED_CONT_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(
+                    "image_operation::tests::\
+                     staged_container_handed_to_build_user_under_restrictive_umask",
+                )
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("BUILDCRAB_STAGED_CONT_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let previous = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
+        assert_eq!(current_umask(), 0o077, "restrictive umask in child");
+        let root = temp_root("staged-cont-umask");
+        // The shared staging creation both the .tar and
+        // the gzip branch use hands the file to the
+        // identity: a root engine lands it foreign-owned
+        // at 0600, a non-root engine is denied naming
+        // the staged file, never a silent engine-owned
+        // 0600 the build user cannot read.
+        let foreign = (
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+        );
+        for name in ["cont-tar", "cont-gzip"] {
+            let container = root.join(name);
+            match create_staged_container(&container, Some(foreign)) {
+                Ok(out) => {
+                    drop(out);
+                    assert_eq!(
+                        rustix::process::geteuid().as_raw(),
+                        0,
+                        "only a root engine hands over"
+                    );
+                    let metadata = std::fs::metadata(&container).unwrap();
+                    assert_eq!((metadata.uid(), metadata.gid()), foreign, "{name} owner");
+                    assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{name} mode");
+                }
+                Err(error) => {
+                    assert_ne!(rustix::process::geteuid().as_raw(), 0, "{error}");
+                    assert!(error.contains("cannot hand"), "{name}: {error}");
+                    assert!(error.contains(name), "{name}: {error}");
+                }
+            }
+        }
+        // Both archive branches end to end under the
+        // restrictive umask: the staged cont the
+        // build-user skopeo reads is owner-readable
+        // 0600, and the sidecar publishes.
+        let stub_dir = root.join("stubs");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let log = root.join("skopeo.log");
+        let skopeo = stub_dir.join("skopeo");
+        std::fs::write(
+            &skopeo,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do case \"$arg\" in *:*/cont) path=${{arg#*:}} ;; esac; done\n\
+                 stat -c '%u %g %a' \"$path\" >> {}\n\
+                 test -r \"$path\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&skopeo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for tool in ["umoci", "rpm"] {
+            let stub = stub_dir.join(tool);
+            std::fs::write(
+                &stub,
+                if tool == "umoci" {
+                    "#!/bin/sh\nmkdir -p \"$5/rootfs\"\n"
+                } else {
+                    "#!/bin/sh\nprintf 'demo|0|1|1|noarch||MIT\\n'\n"
+                },
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.join("image.tar"), "archive").unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"archive").unwrap();
+        std::fs::write(root.join("image.tar.gz"), encoder.finish().unwrap()).unwrap();
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            None,
+        );
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        for archive in ["/image.tar", "/image.tar.gz"] {
+            run_image_operation_as(
+                &ImageOperation::PackageLists {
+                    jobs: vec![PackageListJob {
+                        source: PackageSource::Archive {
+                            archive: posix(archive),
+                            transport: "docker-archive".into(),
+                        },
+                        query: PackageQuery::Packages,
+                        output: Some(posix("/image.packages")),
+                        rootless: true,
+                        nested_chroot: false,
+                    }],
+                },
+                &root,
+                &env,
+                Some(identity.clone()),
+            )
+            .unwrap_or_else(|error| panic!("{archive} under umask 0077: {error}"));
+            assert!(root.join("image.packages").exists(), "{archive} sidecar");
+        }
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let expected = format!("{} {} 600\n", identity.uid, identity.gid);
+        assert_eq!(recorded, expected.repeat(2), "staged cont owner/mode");
+        let _ = rustix::process::umask(previous);
         let _ = std::fs::remove_dir_all(&root);
     }
 

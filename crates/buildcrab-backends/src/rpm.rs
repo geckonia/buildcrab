@@ -932,10 +932,14 @@ impl RpmBackend {
         // OBS collection, `_statistics` TIME_rpmlint, and
         // build summaries key on them.
         let layout = TopdirLayout::from_config(&config);
-        // (path, already executor-absolute): a relative layout
-        // path travels root-relative for the executor to
-        // resolve against the prepared root or mount point.
-        let mut lint_files: Vec<(String, bool)> = Vec::new();
+        // (path, executor-absolute, legacyversion glob):
+        // a relative layout path travels root-relative
+        // for the executor to resolve against the
+        // prepared root or mount point;
+        // the glob shape is the artifact's declared
+        // legacyversion pattern, never inferred from an
+        // incidental asterisk in a file name.
+        let mut lint_files: Vec<(String, bool, bool)> = Vec::new();
         for artifact in &artifacts {
             if artifact.kind == ArtifactKind::Binary
                 && (artifact.package.ends_with("-debuginfo")
@@ -946,7 +950,8 @@ impl RpmBackend {
             {
                 continue;
             }
-            lint_files.push(executor_join(&artifact.directory, &artifact.file_name)?);
+            let (file, absolute) = executor_join(&artifact.directory, &artifact.file_name)?;
+            lint_files.push((file, absolute, artifact.legacy_version.is_some()));
         }
         let other = layout.other.clone();
         let (lint_log, _) = executor_join(&other, "rpmlint.log")?;
@@ -1063,30 +1068,40 @@ impl RpmBackend {
         // machine-format run whose records and typed
         // verdict summary publish as rpmcrab.json and
         // render the rpmlint.log report, framed in the
-        // build log with the stock report header. A
-        // legacyversion baselibs artifact reaches the step
-        // as its dated-release glob pattern; the executor
-        // expands it in-root, leaving an unmatched pattern
-        // literal for rpmcrab to fail naming. With no
+        // build log with the stock report header.
+        // Baselibs-generated packages (legacyversion
+        // included) are excluded above, as stock creates
+        // them after the lint; a legacyversion pattern
+        // reaching argv would travel as its declared
+        // dated-release glob, expanded in-root by the
+        // executor, never inferred from an asterisk in
+        // an ordinary file name. With no
         // binary packages rpmcrab still runs and reports
         // the empty session, so both artifacts are always
         // a real lint report or the absent/broken note.
-        let mut rpmcrab_args = vec![
-            StepText::literal("--info"),
-            StepText::literal("--format"),
-            StepText::literal("json"),
-        ];
-        for (file, absolute) in &lint_files {
-            if file.contains('*') {
-                rpmcrab_args.push(
+        // One file argv for both validators: the
+        // fallback judges the same package set in the
+        // same declared-glob shape, never a second
+        // construction that can drift (an asterisk in
+        // an ordinary file name is not a glob).
+        let mut lint_file_args = Vec::new();
+        for (file, absolute, legacy_glob) in &lint_files {
+            if *legacy_glob {
+                lint_file_args.push(
                     PosixPath::new(file.clone())
                         .and_then(StepText::root_glob)
                         .map_err(|error| BackendError::Unsupported(error.to_string()))?,
                 );
             } else {
-                rpmcrab_args.push(step_path(file, *absolute)?);
+                lint_file_args.push(step_path(file, *absolute)?);
             }
         }
+        let mut rpmcrab_args = vec![
+            StepText::literal("--info"),
+            StepText::literal("--format"),
+            StepText::literal("json"),
+        ];
+        rpmcrab_args.extend(lint_file_args.iter().cloned());
         let capture = OutputCapture::new(
             PosixPath::new(lint_log.clone())
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
@@ -1135,18 +1150,7 @@ impl RpmBackend {
         // fallback step: absence there stays the
         // enforced failure.
         let fallback_step = if fallback && !lint_files.is_empty() {
-            let mut rpmlint_args = Vec::new();
-            for (file, absolute) in &lint_files {
-                if file.contains('*') {
-                    rpmlint_args.push(
-                        PosixPath::new(file.clone())
-                            .and_then(StepText::root_glob)
-                            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
-                    );
-                } else {
-                    rpmlint_args.push(step_path(file, *absolute)?);
-                }
-            }
+            let rpmlint_args = lint_file_args.clone();
             let capture = OutputCapture::new(
                 PosixPath::new(lint_log.clone())
                     .map_err(|error| BackendError::Unsupported(error.to_string()))?,
@@ -3191,6 +3195,34 @@ stray prose
             fallback.run_if_program_absent.as_deref(),
             Some("/usr/bin/rpmcrab")
         );
+        // The lint argv excludes the baselibs-generated
+        // package, as stock creates it after the lint:
+        // no 32bit name and no glob pattern reaches
+        // rpmcrab, on the fallback step either: both
+        // steps share the one argv.
+        for step_id in ["rpmlint", "rpmlint-fallback"] {
+            let lint = plan
+                .build_steps()
+                .iter()
+                .find(|step| step.id == step_id)
+                .expect("lint step");
+            let lint_args: Vec<String> = lint
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.resolve(""))
+                .collect();
+            assert!(
+                lint_args.iter().any(|arg| arg.contains("demo-1-1")),
+                "{step_id}: {lint_args:?}"
+            );
+            assert!(
+                lint_args
+                    .iter()
+                    .all(|arg| !arg.contains("32bit") && !arg.contains('*')),
+                "baselibs excluded from {step_id} argv: {lint_args:?}"
+            );
+        }
         // Hook steps run only regular executable files:
         // a subdirectory in a hook directory is searchable
         // (-x) but must never be executed.

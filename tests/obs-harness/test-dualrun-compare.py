@@ -1801,6 +1801,33 @@ run_case(
     False,
     "artifact content differs",
 )
+# The header position parses once per normalization,
+# however long the configuration block and report are:
+# recomputing it per line walks the block every time.
+_header_end = compare_mod.rpmlint_header_end
+_header_calls = []
+def _counting_header_end(lines):
+    _header_calls.append(1)
+    return _header_end(lines)
+compare_mod.rpmlint_header_end = _counting_header_end
+try:
+    _long_log = "\n".join(
+        [
+            "=" * 28 + " rpmlint session starts " + "=" * 28,
+            "rpmlint: 2.10.0",
+            "configuration:",
+            *["  key = value"] * 50,
+            "checks: 3, packages: 1",
+            *["demo.noarch: W: no-url-tag"] * 20,
+            "1 packages and 0 specfiles checked; 0 errors, "
+            "1 warnings, 0 filtered, 0 badness; has taken 0.1 s",
+        ]
+    ) + "\n"
+    _normalized = compare_mod.normalized_rpmlint(_long_log)
+finally:
+    compare_mod.rpmlint_header_end = _header_end
+assert len(_header_calls) == 1, _header_calls
+assert "checks: <count>, packages: 1" in _normalized, _normalized
 # The rpmcrab frame in the engine arm compares clean
 # against the stock rpmlint frame when findings agree; a
 # differing rpmcrab finding still diffs.
@@ -2241,6 +2268,34 @@ run_case(
     )},
     False,
     "artifact content differs",
+)
+# A configuration block longer than any fixed header
+# index still frames the header checks line: the
+# tool-specific count normalizes at the parsed header
+# position in both arms, and a later checks-shaped
+# finding still compares verbatim.
+_long_config = "configuration:\n" + "".join(
+    f"  option-{index}: value\n" for index in range(50))
+run_case(
+    "rpmlint-long-configuration",
+    {"rpmlint": RPMCRAB.replace(
+        "rpmcrab: 0.4.8\n", "rpmcrab: 0.4.8\n" + _long_config)},
+    True,
+    stock_overrides={"rpmlint": RPMLINT.replace(
+        "rpmlint: 2.10.0\n", "rpmlint: 2.10.0\n" + _long_config)},
+)
+run_case(
+    "rpmlint-long-configuration-frame-finding",
+    {"rpmlint": RPMCRAB.replace(
+        "rpmcrab: 0.4.8\n", "rpmcrab: 0.4.8\n" + _long_config).replace(
+        "buildcrab-hello.noarch: W: no-url-tag\n",
+        "buildcrab-hello.noarch: W: no-url-tag\n"
+        "checks: 1, packages: 99\n",
+    )},
+    False,
+    "artifact content differs",
+    stock_overrides={"rpmlint": RPMLINT.replace(
+        "rpmlint: 2.10.0\n", "rpmlint: 2.10.0\n" + _long_config)},
 )
 # Post-build-checks and brp verdicts are judged, not waived
 # with the rest of the log text: a clean postcheck section
@@ -4259,8 +4314,13 @@ try:
         # An unreadable snapshot directory diffs with per-arm
         # problems attributed by the driver-layout directory
         # name, never one unattributed generic line.
-        stock = write_snapshot(tmp / "stock" / "buildcrab-hello")
-        engine = write_snapshot(tmp / "engine" / "buildcrab-hello")
+        # Nested driver-layout paths end in the package
+        # name, so the arm is explicit: root.name alone
+        # would select the stock arm for both snapshots
+        # and the engine evidence shape never applies.
+        stock = write_snapshot(tmp / "stock" / "buildcrab-hello", arm="stock")
+        engine = write_snapshot(
+            tmp / "engine" / "buildcrab-hello", arm="engine")
         for snap in (stock, engine):
             os.chmod(snap, 0)
         try:

@@ -749,6 +749,39 @@ fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
     bound.contains(name)
 }
 
+/// A binding line without its visibility qualifier:
+/// `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
+fn strip_visibility(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix("pub") else {
+        return line;
+    };
+    if let Some(rest) = rest.strip_prefix('(') {
+        // Restricted visibility: skip the balanced
+        // parenthesised path.
+        let mut depth = 1usize;
+        for (index, byte) in rest.bytes().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return rest[index + 1..].trim_start();
+                    }
+                }
+                _ => {}
+            }
+        }
+        return line;
+    }
+    // Bare `pub` must end at whitespace, so an
+    // identifier like `public` never strips.
+    if rest.starts_with(|c: char| c.is_whitespace()) {
+        rest.trim_start()
+    } else {
+        line
+    }
+}
+
 /// Identifiers bound to a shell spelling in this file:
 /// `const`/`static`/`let` bindings whose value is a shell
 /// literal or a `concat!` join spelling one. A constructor
@@ -756,7 +789,7 @@ fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
 fn shell_bindings(head: &str) -> BTreeSet<String> {
     let mut bound = BTreeSet::new();
     for line in head.lines() {
-        let trimmed = line.trim_start();
+        let trimmed = strip_visibility(line.trim_start());
         let rest = ["let mut ", "static mut ", "const ", "static ", "let "]
             .iter()
             .find_map(|prefix| trimmed.strip_prefix(prefix));
@@ -791,7 +824,12 @@ fn count_shell_literals(head: &str) -> usize {
     let mut count = 0;
     let mut rest = head;
     while !rest.is_empty() {
-        match paths.iter().find(|path| rest.starts_with(path.as_str())) {
+        match paths.iter().find(|path| {
+            rest.starts_with(path.as_str())
+                && rest[path.len()..].chars().next().is_none_or(|next| {
+                    !(next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '.'))
+                })
+        }) {
             Some(path) => {
                 count += 1;
                 rest = &rest[path.len()..];
@@ -927,7 +965,13 @@ fn collect_shell_counts(root: &Path) -> Result<ShellCounts, String> {
             continue;
         }
         let text = read_text(&file)?;
-        counts.harness.insert(relative, text.lines().count());
+        let lines = text.lines().count();
+        // An empty script carries no harness shell; a
+        // zero entry would not round-trip the allowlist
+        // parser, which refuses zero counts.
+        if lines > 0 {
+            counts.harness.insert(relative, lines);
+        }
     }
     Ok(counts)
 }
@@ -985,7 +1029,9 @@ fn render_allowlist(counts: &ShellCounts) -> String {
         let _ = writeln!(out, "production {path} {pattern} {count}");
     }
     for (path, lines) in &counts.harness {
-        let _ = writeln!(out, "harness {path} lines {lines}");
+        if *lines > 0 {
+            let _ = writeln!(out, "harness {path} lines {lines}");
+        }
     }
     out
 }
@@ -1689,6 +1735,32 @@ mod tests {
         // beside it is the second literal, not an
         // invocation.
         assert_eq!(counts.get("shell-literal"), Some(&2), "{counts:?}");
+        // Visibility-qualified bindings count, public
+        // and restricted alike, const and static.
+        for binding in [
+            format!("pub const PROG: &str = \"{sh}\";"),
+            format!("pub(crate) const PROG: &str = \"{sh}\";"),
+            format!("pub(super) static PROG: &str = \"{sh}\";"),
+            format!("pub(in crate::x) static mut PROG: &str = \"{sh}\";"),
+        ] {
+            let text = format!("{binding}\nfn f() {{ Command::new(PROG); }}\n");
+            let counts = count_production(&text);
+            assert_eq!(
+                counts.get("shell-invocation"),
+                Some(&1),
+                "{binding}: {counts:?}"
+            );
+        }
+        // A program name merely starting with a shell
+        // name is not a shell literal; a real shell
+        // path beside it counts once.
+        let text = format!(
+            "fn f() {{ Command::new(\"/bin/{sh}a256sum\"); \
+             Command::new(\"/bin/{sh}\"); }}\n"
+        );
+        let counts = count_production(&text);
+        assert_eq!(counts.get("shell-literal"), Some(&1), "{counts:?}");
+        assert_eq!(counts.get("shell-invocation"), Some(&1), "{counts:?}");
     }
 
     #[test]
@@ -1700,7 +1772,14 @@ mod tests {
         counts
             .harness
             .insert("tests/obs-harness/run.sh".to_owned(), 10);
-        let parsed = parse_allowlist(&render_allowlist(&counts)).unwrap();
+        // A zero-line harness entry renders omitted, so
+        // the printed allowlist round-trips the parser
+        // that refuses zero counts.
+        counts.harness.insert("tests/empty.sh".to_owned(), 0);
+        let rendered = render_allowlist(&counts);
+        assert!(!rendered.contains("empty.sh"), "{rendered}");
+        counts.harness.remove("tests/empty.sh");
+        let parsed = parse_allowlist(&rendered).unwrap();
         assert_eq!(parsed, counts);
         assert!(shell_gate_diff(&counts, &parsed).is_empty());
         let mut shrunk = ShellCounts::default();

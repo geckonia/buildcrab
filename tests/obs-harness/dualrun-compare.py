@@ -3586,6 +3586,22 @@ def rpmlint_text_problems(text):
     return problems
 
 
+def rpmlint_header_end(lines):
+    """Index of the header checks line: banner, version,
+    an optional configuration block of any length, then
+    the checks line. The one parsed header position the
+    validator and the normalizer share, so a long
+    configuration block never pushes the header past a
+    fixed index limit."""
+    header_end = 2
+    if header_end < len(lines) and lines[header_end] == "configuration:":
+        header_end += 1
+        while header_end < len(lines) and \
+                lines[header_end].startswith((" ", "\t")):
+            header_end += 1
+    return header_end
+
+
 def rpmlint_problems(text, label="stock", tool=None):
     """Shape errors in one rpmlint.log evidence text.
 
@@ -3623,12 +3639,7 @@ def rpmlint_problems(text, label="stock", tool=None):
     # configuration block, then the checks line; a
     # checks-shaped finding later is a finding, and a
     # second header checks line is garbage.
-    header_end = 2
-    if header_end < len(lines) and lines[header_end] == "configuration:":
-        header_end += 1
-        while header_end < len(lines) and \
-                lines[header_end].startswith((" ", "\t")):
-            header_end += 1
+    header_end = rpmlint_header_end(lines)
     if checks != [header_end]:
         problems.append("rpmlint.log lacks the header checks line")
     summary = next((line for line in reversed(lines) if line.strip()), "")
@@ -6036,6 +6047,10 @@ def normalized_rpmlint(text, label="stock"):
     inside the report block.
     """
     lines = text.splitlines()
+    # The parsed header position once: recomputing it
+    # per report line walks the configuration block
+    # every time and scales quadratically.
+    header_end = rpmlint_header_end(lines)
     summary_at = max(
         (index for index, line in enumerate(lines) if line.strip()),
         default=-1,
@@ -6064,7 +6079,7 @@ def normalized_rpmlint(text, label="stock"):
                     lines[index].startswith((" ", "\t")):
                 index += 1
             continue
-        if index <= 40 and not out[2:] and re.fullmatch(
+        if index == header_end and re.fullmatch(
             r"checks: [0-9]+, packages: [0-9]+", line
         ):
             # The header checks line: only the check

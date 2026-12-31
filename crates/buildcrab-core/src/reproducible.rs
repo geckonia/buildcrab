@@ -636,18 +636,20 @@ pub fn preinstallimage_profile_environment(
 /// canonical umask), the output pin step, and the
 /// milestone writer step, pins the writer-owned
 /// output shape (output mtimes at the epoch, top-level
-/// modes; special files and top-level symlinks and
-/// hardlinked regular files record by name and leave
-/// as found),
-/// and the writer-owned milestone stamps pin mode 0644
-/// and the epoch mtime. The bound is the composer
-/// itself: the tree file contents, iso, and report bytes
-/// product-composer writes stay its own, so a
-/// composer-internal timestamp or ordering inside them
-/// the environment and umask do not reach is detected by
-/// the perturbed-rerun gate only when the chosen
-/// perturbations trigger it in the compared outputs; a
-/// clean rerun does not pin those bytes.
+/// modes) and the modelled internal bytes (repodata
+/// timestamps and gzip headers with repomd checksums
+/// regenerated, media/content timestamp lines, report
+/// date/time stamps, iso volume descriptor, directory
+/// record, and Rock Ridge TF dates, checksum sidecars
+/// naming a pinned file regenerated), and the
+/// writer-owned milestone stamps pin mode 0644 and
+/// the epoch mtime. Shapes the pin cannot stamp
+/// writer-owned -- a special file, a top-level symlink
+/// or hardlinked regular file, an empty output, a
+/// hardlinked file needing an internal rewrite, an
+/// unmodelled shape in a modelled position -- refuse
+/// by name instead of passing with composer-internal
+/// bytes unpinned.
 pub fn productcompose_profile_environment(
     epoch: u64,
 ) -> Result<BTreeMap<String, String>, ReproError> {

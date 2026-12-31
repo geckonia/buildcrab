@@ -3069,7 +3069,7 @@ fn output_pin(
             continue;
         }
         if tree {
-            let (pinned, skipped) = pin_tree(&dir, epoch)?;
+            let (pinned, skipped) = pin_tree(&dir, epoch, ctx.owner())?;
             record_pin(ctx, &dir, pinned, skipped);
         } else {
             let (pinned, skipped) = pin_top_level(&dir, epoch)?;
@@ -3082,66 +3082,2139 @@ fn output_pin(
 /// Productcompose tree pin: top-level modes pin, every
 /// file/directory/symlink mtime stamps at the epoch
 /// except a hardlinked tree file, whose shared inode
-/// stays the pool's. As-found shapes that cannot pin
-/// (top-level symlink or hardlink, special file) stay
-/// standing and are named in the skip list instead of
-/// failing the pin whole.
-fn pin_tree(dir: &Path, epoch: u64) -> Result<(usize, Vec<String>), String> {
-    fn walk(
-        path: &Path,
-        epoch: u64,
-        top: bool,
-        pinned: &mut usize,
-        skipped: &mut Vec<String>,
-    ) -> Result<usize, String> {
-        let mut found = 0;
-        for name in entries(path)? {
-            let child = path.join(&name);
-            found += 1;
-            if is_symlink(&child) {
-                if top {
-                    skipped.push(format!("{name}: top-level symlink left as found"));
-                } else {
-                    set_mtime(&child, epoch)?;
-                    *pinned += 1;
+/// stays the pool's, and the modelled internal bytes
+/// (repodata, media/content stamps, report stamps, iso
+/// volume and record dates, checksum sidecars naming a
+/// pinned file) pin to the epoch or refuse by name.
+/// As-found shapes that cannot pin writer-owned (a
+/// top-level symlink or hardlinked regular file, a
+/// special file anywhere, an empty output, a
+/// hardlinked file whose bytes would be rewritten)
+/// refuse instead of recording and passing: a recorded
+/// skip would publish bytes the epoch does not pin.
+/// Planning is whole-tree first: every rewrite is
+/// computed and judged before any byte is published, so
+/// a refusal leaves the output as found.
+fn pin_tree(
+    dir: &Path,
+    epoch: u64,
+    owner: Option<(u32, u32)>,
+) -> Result<(usize, Vec<String>), String> {
+    let PcTree {
+        dirs,
+        symlinks,
+        files,
+    } = pc_collect(dir)?;
+    if files.is_empty() {
+        return Err(format!(
+            "productcompose output {} is empty: no regular files; refusing",
+            dir.display()
+        ));
+    }
+    let mut rewrites: BTreeMap<PathBuf, PcRewrite> = BTreeMap::new();
+    let mut open_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    // Phase 1: modelled internal bytes except repomd
+    // (which records the pinned data files) and checksum
+    // sidecars (which record every pinned file).
+    for file in &files {
+        match file.kind {
+            PcKind::Iso => {
+                let patches = pc_pin_iso(&file.path, &file.rel, epoch)?;
+                if pc_iso_patches_differ(&file.path, &patches)? {
+                    rewrites.insert(file.path.clone(), PcRewrite::Iso(patches));
                 }
-            } else if child.is_dir() {
-                if top {
-                    set_mode(&child, 0o755)?;
+            }
+            PcKind::Report | PcKind::Media | PcKind::Content => {
+                let bytes = pc_read_bounded(&file.path, &file.rel)?;
+                let text = pc_utf8(&bytes, &file.rel)?;
+                let pinned = match file.kind {
+                    PcKind::Report => pc_pin_report(text, epoch, &file.rel)?,
+                    PcKind::Media => pc_pin_media(text, epoch, &file.rel)?,
+                    _ => pc_pin_content(text, epoch, &file.rel)?,
+                };
+                if pinned.as_bytes() != bytes.as_slice() {
+                    rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned.into_bytes()));
                 }
-                walk(&child, epoch, false, pinned, skipped)?;
-                set_mtime(&child, epoch)?;
-                *pinned += 1;
-            } else if child.is_file() {
-                if hardlinked(&child) {
-                    // The shared inode is the pool's; the
-                    // name stays exactly as found.
-                    if skipped.len() < 100 {
-                        skipped.push(format!(
-                            "{}: hardlinked, shared inode left as found",
-                            child.display()
-                        ));
+            }
+            PcKind::Repodata { gz, modelled } => {
+                let bytes = pc_read_bounded(&file.path, &file.rel)?;
+                if gz {
+                    let (open, canonical) = pc_gzip_open(&bytes, &file.rel, epoch)?;
+                    let pinned_open = if modelled {
+                        pc_pin_xml(
+                            pc_utf8(&open, &file.rel)?,
+                            epoch,
+                            PcXml::Repodata,
+                            &file.rel,
+                        )?
+                        .into_bytes()
+                    } else {
+                        open.clone()
+                    };
+                    let pinned =
+                        pc_gzip_pinned(&bytes, &pinned_open, canonical, epoch, pinned_open != open);
+                    open_bytes.insert(file.path.clone(), pinned_open);
+                    if pinned != bytes {
+                        rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned));
                     }
-                    continue;
+                } else {
+                    let pinned = pc_pin_xml(
+                        pc_utf8(&bytes, &file.rel)?,
+                        epoch,
+                        PcXml::Repodata,
+                        &file.rel,
+                    )?;
+                    if pinned.as_bytes() != bytes.as_slice() {
+                        rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned.into_bytes()));
+                    }
                 }
-                if top {
-                    set_mode(&child, 0o644)?;
+            }
+            PcKind::Plain | PcKind::Repomd { .. } | PcKind::Checksum(_) => {}
+        }
+    }
+    // Phase 2: repomd records the pinned data files:
+    // timestamp/revision pin, and each data entry naming
+    // a tree file regenerates its checksum, open
+    // checksum, and sizes over the pinned bytes.
+    for file in &files {
+        let PcKind::Repomd { gz } = file.kind else {
+            continue;
+        };
+        let bytes = pc_read_bounded(&file.path, &file.rel)?;
+        let (open, canonical) = if gz {
+            pc_gzip_open(&bytes, &file.rel, epoch)?
+        } else {
+            (bytes.clone(), true)
+        };
+        let pinned = pc_pin_xml(pc_utf8(&open, &file.rel)?, epoch, PcXml::Repomd, &file.rel)?;
+        let pinned = pc_repomd_data_updates(&pinned, file, &files, &rewrites, &open_bytes)?;
+        let pinned_open = pinned.into_bytes();
+        let pinned = if gz {
+            pc_gzip_pinned(&bytes, &pinned_open, canonical, epoch, pinned_open != open)
+        } else {
+            pinned_open
+        };
+        if pinned != bytes {
+            rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned));
+        }
+    }
+    // Phase 3: checksum sidecars naming a pinned file
+    // regenerate; an unmodelled shape naming one refuses.
+    // A sidecar naming another sidecar settles by
+    // iteration, bounded by the sidecar count.
+    let checksum_files: Vec<&PcFile> = files
+        .iter()
+        .filter(|file| matches!(file.kind, PcKind::Checksum(_)))
+        .collect();
+    for _ in 0..=checksum_files.len() {
+        let mut changed = false;
+        for file in &checksum_files {
+            let PcKind::Checksum(algo) = file.kind else {
+                unreachable!()
+            };
+            let original = pc_read_bounded(&file.path, &file.rel)?;
+            let planned = pc_pin_checksum(
+                pc_utf8(&original, &file.rel)?,
+                file,
+                algo,
+                &files,
+                &rewrites,
+            )?;
+            let current = match rewrites.get(&file.path) {
+                Some(PcRewrite::Bytes(bytes)) => bytes.clone(),
+                _ => original.clone(),
+            };
+            if planned != current {
+                changed = true;
+                if planned == original {
+                    rewrites.remove(&file.path);
+                } else {
+                    rewrites.insert(file.path.clone(), PcRewrite::Bytes(planned));
                 }
-                set_mtime(&child, epoch)?;
-                *pinned += 1;
-            } else {
-                skipped.push(format!("{name}: special file left as found"));
             }
         }
-        Ok(found)
+        if !changed {
+            break;
+        }
+    }
+    // A hardlinked file whose bytes would be rewritten
+    // cannot pin: the shared inode is the pool's, and
+    // replacing the name would break the pool shape the
+    // tree declares. Plain hardlinked files with no
+    // internal rewrite keep the pool mtime below.
+    for path in rewrites.keys() {
+        if let Some(file) = files.iter().find(|file| &file.path == path)
+            && file.hardlinked
+        {
+            return Err(format!(
+                "{}: hardlinked modelled file needs an internal rewrite; refusing",
+                file.rel
+            ));
+        }
+    }
+    // Publish the planned rewrites atomically, modes
+    // preserved; the stamp pass below pins top modes.
+    for (path, rewrite) in &rewrites {
+        let file = files
+            .iter()
+            .find(|file| &file.path == path)
+            .expect("rewrite names a collected file");
+        match rewrite {
+            PcRewrite::Bytes(bytes) => {
+                pc_write_atomic_mode(path, bytes, file.mode, owner)?;
+            }
+            PcRewrite::Iso(patches) => {
+                pc_publish_iso(path, patches, file.mode, owner)?;
+            }
+        }
     }
     let mut pinned = 0;
     let mut skipped = Vec::new();
-    if walk(dir, epoch, true, &mut pinned, &mut skipped)? == 0 {
-        skipped.push("no productcompose output pinned".to_owned());
+    for file in &files {
+        if file.hardlinked {
+            if skipped.len() < 100 {
+                skipped.push(format!(
+                    "{}: hardlinked, shared inode left as found",
+                    file.rel
+                ));
+            }
+            continue;
+        }
+        if file.top {
+            set_mode(&file.path, 0o644)?;
+        }
+        set_mtime(&file.path, epoch)?;
+        pinned += 1;
+    }
+    for link in &symlinks {
+        set_mtime(link, epoch)?;
+        pinned += 1;
+    }
+    let mut dirs = dirs;
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, top) in &dirs {
+        if *top {
+            set_mode(path, 0o755)?;
+        }
+        set_mtime(path, epoch)?;
+        pinned += 1;
     }
     set_mtime(dir, epoch)?;
     Ok((pinned, skipped))
+}
+
+// ===== productcompose internal pin (#206 slice B) =====
+// Clearly delimited new functions for the tree pin's
+// internal-byte modelling. Everything `pc_`-prefixed
+// below, up to `milestone_stamps`, is this slice; the
+// kiwi archive pin and the top-level pin keep their
+// recorded as-found behaviour untouched.
+
+/// Bound for one modelled text/gzip file, compressed
+/// and expanded alike. Repodata for a full product fits
+/// far below it; past it the shape refuses by name
+/// instead of growing memory without bound. Iso images
+/// stream and carry no size bound, only a patch bound.
+const PC_MODELLED_BOUND: u64 = 256 * 1024 * 1024;
+/// Bound for tree entries walked in one pin.
+const PC_TREE_ENTRY_BOUND: usize = 4_000_000;
+/// Bound for iso date patches collected in one image.
+const PC_ISO_PATCH_BOUND: usize = 4_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcAlgo {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl PcAlgo {
+    fn digest_len(self) -> usize {
+        match self {
+            PcAlgo::Md5 => 32,
+            PcAlgo::Sha1 => 40,
+            PcAlgo::Sha256 => 64,
+            PcAlgo::Sha512 => 128,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<PcAlgo> {
+        match name.to_ascii_lowercase().as_str() {
+            "md5" => Some(PcAlgo::Md5),
+            "sha1" => Some(PcAlgo::Sha1),
+            "sha256" => Some(PcAlgo::Sha256),
+            "sha512" => Some(PcAlgo::Sha512),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcKind {
+    Plain,
+    Iso,
+    Report,
+    Repomd { gz: bool },
+    Repodata { gz: bool, modelled: bool },
+    Media,
+    Content,
+    Checksum(PcAlgo),
+}
+
+#[derive(Debug)]
+struct PcFile {
+    path: PathBuf,
+    rel: String,
+    top: bool,
+    mode: u32,
+    hardlinked: bool,
+    kind: PcKind,
+}
+
+enum PcRewrite {
+    Bytes(Vec<u8>),
+    Iso(BTreeMap<u64, Vec<u8>>),
+}
+
+/// Walk the output tree once, judging every shape that
+/// cannot pin writer-owned. Returns directories (with
+/// their top-level flag), plain symlinks, and regular
+/// files classified by modelled shape.
+struct PcTree {
+    dirs: Vec<(PathBuf, bool)>,
+    symlinks: Vec<PathBuf>,
+    files: Vec<PcFile>,
+}
+
+fn pc_collect(dir: &Path) -> Result<PcTree, String> {
+    fn walk(
+        path: &Path,
+        rel: &str,
+        top: bool,
+        count: &mut usize,
+        dirs: &mut Vec<(PathBuf, bool)>,
+        symlinks: &mut Vec<PathBuf>,
+        files: &mut Vec<PcFile>,
+    ) -> Result<(), String> {
+        for name in entries(path)? {
+            *count += 1;
+            if *count > PC_TREE_ENTRY_BOUND {
+                return Err(format!(
+                    "productcompose output exceeds the {PC_TREE_ENTRY_BOUND} entry bound; refusing"
+                ));
+            }
+            let child = path.join(&name);
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let metadata = std::fs::symlink_metadata(&child)
+                .map_err(|error| io_error("cannot stat", &child, &error))?;
+            if metadata.file_type().is_symlink() {
+                if top {
+                    return Err(format!("{child_rel}: top-level symlink; refusing"));
+                }
+                if pc_classify(&child_rel, &name)? != PcKind::Plain {
+                    return Err(format!(
+                        "{child_rel}: symlink with a modelled internal shape; refusing"
+                    ));
+                }
+                symlinks.push(child);
+            } else if metadata.is_dir() {
+                dirs.push((child.clone(), top));
+                walk(&child, &child_rel, false, count, dirs, symlinks, files)?;
+            } else if metadata.is_file() {
+                let kind = pc_classify(&child_rel, &name)?;
+                let linked = hardlinked(&child);
+                if top && linked {
+                    return Err(format!(
+                        "{child_rel}: top-level hardlinked regular file; refusing"
+                    ));
+                }
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o7777
+                };
+                #[cfg(not(unix))]
+                let mode = 0o644;
+                files.push(PcFile {
+                    path: child,
+                    rel: child_rel,
+                    top,
+                    mode,
+                    hardlinked: linked,
+                    kind,
+                });
+            } else {
+                return Err(format!("{child_rel}: special file; refusing"));
+            }
+        }
+        Ok(())
+    }
+    let mut dirs = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut files = Vec::new();
+    walk(dir, "", true, &mut 0, &mut dirs, &mut symlinks, &mut files)?;
+    Ok(PcTree {
+        dirs,
+        symlinks,
+        files,
+    })
+}
+
+/// Classify one regular file by its modelled internal
+/// shape. A modelled repodata name under an unmodelled
+/// compression refuses by name instead of passing with
+/// its timestamps unpinned.
+fn pc_classify(rel: &str, name: &str) -> Result<PcKind, String> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "sha256sums" => return Ok(PcKind::Checksum(PcAlgo::Sha256)),
+        "sha512sums" => return Ok(PcKind::Checksum(PcAlgo::Sha512)),
+        "sha1sums" => return Ok(PcKind::Checksum(PcAlgo::Sha1)),
+        "md5sums" => return Ok(PcKind::Checksum(PcAlgo::Md5)),
+        _ => {}
+    }
+    for (suffix, algo) in [
+        (".sha256sum", PcAlgo::Sha256),
+        (".sha256", PcAlgo::Sha256),
+        (".sha512", PcAlgo::Sha512),
+        (".sha1", PcAlgo::Sha1),
+        (".md5", PcAlgo::Md5),
+    ] {
+        if lower.ends_with(suffix) {
+            return Ok(PcKind::Checksum(algo));
+        }
+    }
+    if lower.ends_with(".iso") {
+        return Ok(PcKind::Iso);
+    }
+    if lower.ends_with(".report") {
+        return Ok(PcKind::Report);
+    }
+    let components: Vec<&str> = rel.split('/').collect();
+    if components.len() >= 2 && components[components.len() - 2] == "repodata" {
+        let (base, gz) = match lower.strip_suffix(".gz") {
+            Some(base) => (base, true),
+            None => (lower.as_str(), false),
+        };
+        if let Some(stem) = base.strip_suffix(".xml") {
+            if stem == "repomd" {
+                return Ok(PcKind::Repomd { gz });
+            }
+            // Primary/filelists/other/updateinfo and any
+            // sibling repodata XML (susedata, appdata,
+            // group) pin the same modelled timestamp
+            // positions; changelog dates stand.
+            let _ = stem;
+            return Ok(PcKind::Repodata { gz, modelled: true });
+        }
+        let modelled_stem = ["repomd", "primary", "filelists", "other", "updateinfo"]
+            .iter()
+            .any(|kind| {
+                base == *kind
+                    || base.starts_with(&format!("{kind}."))
+                    || base.contains(&format!("-{kind}."))
+                    || base.contains(&format!("-{kind}-"))
+            });
+        if modelled_stem {
+            return Err(format!(
+                "{rel}: modelled repodata under an unmodelled compression; refusing"
+            ));
+        }
+        if gz {
+            // Another repodata gzip member: its header
+            // pins even where its content shape is not
+            // modelled.
+            return Ok(PcKind::Repodata {
+                gz: true,
+                modelled: false,
+            });
+        }
+        return Ok(PcKind::Plain);
+    }
+    if components.len() >= 2 && components[components.len() - 2] == "media.1" && lower == "media" {
+        return Ok(PcKind::Media);
+    }
+    if lower == "content" && components.len() <= 2 {
+        return Ok(PcKind::Content);
+    }
+    Ok(PcKind::Plain)
+}
+
+fn pc_read_bounded(path: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| io_error("cannot stat", path, &error))?;
+    if metadata.len() > PC_MODELLED_BOUND {
+        return Err(format!(
+            "{rel}: modelled file exceeds the {PC_MODELLED_BOUND} byte bound; refusing"
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| io_error("cannot read", path, &error))?;
+    if bytes.len() as u64 > PC_MODELLED_BOUND {
+        return Err(format!(
+            "{rel}: modelled file exceeds the {PC_MODELLED_BOUND} byte bound; refusing"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn pc_utf8<'a>(bytes: &'a [u8], rel: &str) -> Result<&'a str, String> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| format!("{rel}: modelled file is not UTF-8 text; refusing"))
+}
+
+/// Civil UTC components of an epoch: year, month, day,
+/// hour, minute, second, weekday (Sunday 0).
+fn pc_epoch_civil(epoch: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let days = (epoch / 86_400) as i64;
+    let secs = epoch % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year,
+        month,
+        day,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+        (days + 4).rem_euclid(7) as u32,
+    )
+}
+
+fn pc_valid_components(month: u32, day: u32, hour: u32, minute: u32, second: u32) -> bool {
+    (1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && minute < 60 && second < 61
+}
+
+/// Pin one timestamp value to the epoch, rendered in
+/// the shape it arrived in: epoch digits, a compact
+/// date/datetime, an ISO date/datetime, or an RFC 2822
+/// date. Another shape in a modelled timestamp position
+/// refuses by name instead of passing unpinned.
+fn pc_pin_time_value(value: &str, epoch: u64, rel: &str, what: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let lead = &value[..value.len() - value.trim_start().len()];
+    let trail = &value[value.trim_end().len()..];
+    let (year, month, day, hour, minute, second, weekday) = pc_epoch_civil(epoch);
+    let refuse = || format!("{rel}: unmodelled {what} timestamp value {trimmed:?}; refusing");
+    let rendered = if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let digits =
+            |range: std::ops::Range<usize>| -> u32 { trimmed[range].parse().unwrap_or(99) };
+        match trimmed.len() {
+            4 => format!("{year:04}"),
+            8 if pc_valid_components(digits(4..6), digits(6..8), 0, 0, 0) => {
+                format!("{year:04}{month:02}{day:02}")
+            }
+            9..=11 => epoch.to_string(),
+            14 if pc_valid_components(
+                digits(4..6),
+                digits(6..8),
+                digits(8..10),
+                digits(10..12),
+                digits(12..14),
+            ) =>
+            {
+                format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}")
+            }
+            16 if pc_valid_components(
+                digits(4..6),
+                digits(6..8),
+                digits(8..10),
+                digits(10..12),
+                digits(12..14),
+            ) =>
+            {
+                format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}00")
+            }
+            _ => return Err(refuse()),
+        }
+    } else if let Some(rendered) = pc_render_iso(trimmed, (year, month, day, hour, minute, second))
+    {
+        rendered
+    } else if trimmed.contains(',')
+        && [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+        .iter()
+        .any(|name| trimmed.contains(name))
+    {
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let zone = trimmed.rsplit(' ').next().unwrap_or("GMT");
+        let zone = if ["GMT", "UTC", "+0000", "-0000"].contains(&zone) {
+            zone
+        } else {
+            "GMT"
+        };
+        format!(
+            "{}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} {zone}",
+            weekdays[weekday as usize],
+            months[(month - 1) as usize]
+        )
+    } else {
+        return Err(refuse());
+    };
+    Ok(format!("{lead}{rendered}{trail}"))
+}
+
+/// Render the epoch in an ISO date/datetime value's
+/// shape, or `None` when the value is not that shape.
+fn pc_render_iso(value: &str, epoch: (i64, u32, u32, u32, u32, u32)) -> Option<String> {
+    let bytes = value.as_bytes();
+    let digit = |index: usize| bytes.get(index).is_some_and(|byte| byte.is_ascii_digit());
+    let number =
+        |start: usize, len: usize| -> Option<u32> { value.get(start..start + len)?.parse().ok() };
+    if bytes.len() < 10
+        || !(0..4).all(&digit)
+        || bytes[4] != b'-'
+        || !(5..7).all(&digit)
+        || bytes[7] != b'-'
+        || !(8..10).all(&digit)
+        || !pc_valid_components(number(5, 2)?, number(8, 2)?, 0, 0, 0)
+    {
+        return None;
+    }
+    let (year, month, day, hour, minute, second) = epoch;
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    if bytes.len() == 10 {
+        return Some(date);
+    }
+    if !(bytes[10] == b'T' || bytes[10] == b' ')
+        || bytes.len() < 16
+        || !(11..13).all(&digit)
+        || bytes[13] != b':'
+        || !(14..16).all(&digit)
+    {
+        return None;
+    }
+    let separator = bytes[10] as char;
+    let mut index = 16;
+    let mut has_seconds = false;
+    let mut fraction = 0usize;
+    if bytes.get(index) == Some(&b':') {
+        if bytes.len() < index + 3 || !(index + 1..index + 3).all(&digit) {
+            return None;
+        }
+        has_seconds = true;
+        index += 3;
+        if bytes.get(index) == Some(&b'.') {
+            let start = index + 1;
+            index = start;
+            while digit(index) {
+                index += 1;
+            }
+            if index == start {
+                return None;
+            }
+            fraction = index - start;
+        }
+    }
+    if !pc_valid_components(
+        number(5, 2)?,
+        number(8, 2)?,
+        number(11, 2)?,
+        number(14, 2)?,
+        if has_seconds { number(17, 2)? } else { 0 },
+    ) {
+        return None;
+    }
+    let zone = &value[index..];
+    let zone = match zone {
+        "" => "",
+        "Z" | "z" => "Z",
+        _ if (zone.starts_with('+') || zone.starts_with('-'))
+            && zone[1..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b':') =>
+        {
+            "Z"
+        }
+        _ => return None,
+    };
+    let mut rendered = format!("{date}{separator}{hour:02}:{minute:02}");
+    if has_seconds {
+        rendered.push_str(&format!(":{second:02}"));
+        if fraction > 0 {
+            rendered.push('.');
+            rendered.extend(std::iter::repeat_n('0', fraction));
+        }
+    }
+    rendered.push_str(zone);
+    Some(rendered)
+}
+
+/// Whether text carries an ISO date/datetime shape: a
+/// timestamp the modelled positions did not claim.
+fn pc_contains_timestamp_shape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digit = |index: usize| bytes.get(index).is_some_and(|byte| byte.is_ascii_digit());
+    (0..bytes.len().saturating_sub(9)).any(|index| {
+        (index..index + 4).all(&digit)
+            && bytes[index + 4] == b'-'
+            && (index + 5..index + 7).all(&digit)
+            && bytes[index + 7] == b'-'
+            && (index + 8..index + 10).all(&digit)
+            && (index == 0 || !digit(index - 1))
+            && bytes
+                .get(index + 10)
+                .is_none_or(|byte| !byte.is_ascii_digit())
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcXml {
+    Repomd,
+    Repodata,
+    Report,
+}
+
+fn pc_local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+fn pc_is_time_name(name: &str) -> bool {
+    matches!(
+        name,
+        "date"
+            | "time"
+            | "timestamp"
+            | "buildtime"
+            | "build_time"
+            | "created"
+            | "creation_time"
+            | "generated"
+            | "generation_time"
+            | "modified"
+            | "modification_time"
+    ) || name.contains("timestamp")
+        || name.ends_with("_date")
+        || name.ends_with("_time")
+}
+
+/// Pin the modelled timestamp attributes and elements
+/// of one XML document. The scanner judges plausible
+/// well-formed shapes and fails closed on malformed
+/// markup; it rewrites only the claimed values, every
+/// other byte stands. A report additionally refuses an
+/// ISO timestamp shape outside the claimed positions.
+/// Changelog dates in repodata are source-derived
+/// inputs and stand.
+fn pc_pin_xml(text: &str, epoch: u64, mode: PcXml, rel: &str) -> Result<String, String> {
+    let malformed = |what: &str| format!("{rel}: malformed XML ({what}); refusing");
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut stack: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            let end = text[index..]
+                .find('<')
+                .map(|offset| index + offset)
+                .unwrap_or(bytes.len());
+            let run = &text[index..end];
+            if mode == PcXml::Report && pc_contains_timestamp_shape(run) {
+                return Err(format!(
+                    "{rel}: unmodelled report timestamp in text; refusing"
+                ));
+            }
+            out.push_str(run);
+            index = end;
+            continue;
+        }
+        if text[index..].starts_with("<!--") {
+            let end = text[index + 4..]
+                .find("-->")
+                .map(|offset| index + 4 + offset + 3)
+                .ok_or_else(|| malformed("unclosed comment"))?;
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if text[index..].starts_with("<![CDATA[") {
+            let end = text[index + 9..]
+                .find("]]>")
+                .map(|offset| index + 9 + offset + 3)
+                .ok_or_else(|| malformed("unclosed CDATA"))?;
+            if mode == PcXml::Report && pc_contains_timestamp_shape(&text[index + 9..end - 3]) {
+                return Err(format!(
+                    "{rel}: unmodelled report timestamp in CDATA; refusing"
+                ));
+            }
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if text[index..].starts_with("<?") {
+            let end = text[index + 2..]
+                .find("?>")
+                .map(|offset| index + 2 + offset + 2)
+                .ok_or_else(|| malformed("unclosed processing instruction"))?;
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if text[index..].starts_with("<!") {
+            let end = text[index..]
+                .find('>')
+                .map(|offset| index + offset + 1)
+                .ok_or_else(|| malformed("unclosed declaration"))?;
+            if text[index..end].contains('[') {
+                return Err(format!(
+                    "{rel}: unmodelled XML declaration with an internal subset; refusing"
+                ));
+            }
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if text[index..].starts_with("</") {
+            let end = text[index..]
+                .find('>')
+                .map(|offset| index + offset + 1)
+                .ok_or_else(|| malformed("unclosed closing tag"))?;
+            let name = text[index + 2..end - 1].trim();
+            if stack.pop().as_deref() != Some(name) {
+                return Err(malformed("mismatched closing tag"));
+            }
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        // Start tag: parse the name and quoted attributes,
+        // keeping value spans so unclaimed bytes stand.
+        let mut cursor = index + 1;
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric()
+                || matches!(bytes[cursor], b'_' | b'-' | b'.' | b':'))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            return Err(malformed("tag with no name"));
+        }
+        let element = &text[name_start..cursor];
+        let mut attrs: Vec<(String, usize, usize)> = Vec::new();
+        let self_closing = loop {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if text[cursor..].starts_with("/>") {
+                cursor += 2;
+                break true;
+            }
+            if bytes.get(cursor) == Some(&b'>') {
+                cursor += 1;
+                break false;
+            }
+            let attr_start = cursor;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric()
+                    || matches!(bytes[cursor], b'_' | b'-' | b'.' | b':'))
+            {
+                cursor += 1;
+            }
+            if cursor == attr_start {
+                return Err(malformed("attribute with no name"));
+            }
+            let attr = text[attr_start..cursor].to_owned();
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if bytes.get(cursor) != Some(&b'=') {
+                return Err(malformed("attribute with no value"));
+            }
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let quote = *bytes
+                .get(cursor)
+                .ok_or_else(|| malformed("truncated tag"))?;
+            if quote != b'"' && quote != b'\'' {
+                return Err(malformed("unquoted attribute value"));
+            }
+            cursor += 1;
+            let value_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] != quote {
+                if bytes[cursor] == b'<' {
+                    return Err(malformed("markup in attribute value"));
+                }
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                return Err(malformed("unclosed attribute value"));
+            }
+            attrs.push((attr, value_start, cursor));
+            cursor += 1;
+        };
+        let tag_end = cursor;
+        let mut copied = index;
+        for (attr, value_start, value_end) in &attrs {
+            let value = &text[*value_start..*value_end];
+            let pinned = pc_pin_xml_attr(mode, element, attr, value, epoch, rel)?;
+            match pinned {
+                Some(pinned) => {
+                    out.push_str(&text[copied..*value_start]);
+                    out.push_str(&pinned);
+                    copied = *value_end;
+                }
+                None => {
+                    if mode == PcXml::Report && pc_contains_timestamp_shape(value) {
+                        return Err(format!(
+                            "{rel}: unmodelled report timestamp in attribute {attr}; refusing"
+                        ));
+                    }
+                }
+            }
+        }
+        out.push_str(&text[copied..tag_end]);
+        index = tag_end;
+        if self_closing {
+            continue;
+        }
+        // A modelled timestamp element pins its text
+        // whole; nested markup there is unmodelled.
+        let local = pc_local_name(element);
+        let text_pin = match mode {
+            PcXml::Repomd if local == "timestamp" => Some(false),
+            PcXml::Repomd if local == "revision" => Some(true),
+            PcXml::Repodata if local == "timestamp" => Some(false),
+            PcXml::Report if pc_is_time_name(&local) => Some(false),
+            _ => None,
+        };
+        if let Some(revision) = text_pin {
+            let close = format!("</{element}");
+            let close_start = text[index..]
+                .find(&close)
+                .map(|offset| index + offset)
+                .ok_or_else(|| malformed("unclosed timestamp element"))?;
+            let inner = &text[index..close_start];
+            if inner.contains('<') {
+                return Err(format!(
+                    "{rel}: unmodelled nested markup in <{element}>; refusing"
+                ));
+            }
+            if revision {
+                // A revision pins only when it is
+                // epoch-shaped; a version-shaped revision
+                // is a declared input and stands.
+                let trimmed = inner.trim();
+                let epoch_shaped = (9..=10).contains(&trimmed.len())
+                    && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+                    && trimmed
+                        .parse::<u64>()
+                        .is_ok_and(|value| (100_000_000..=4_102_444_800).contains(&value));
+                if epoch_shaped {
+                    out.push_str(&pc_pin_time_value(inner, epoch, rel, "revision")?);
+                } else {
+                    out.push_str(inner);
+                }
+            } else if inner.trim().is_empty() {
+                out.push_str(inner);
+            } else {
+                out.push_str(&pc_pin_time_value(inner, epoch, rel, &local)?);
+            }
+            index = close_start;
+        }
+        stack.push(element.to_owned());
+    }
+    if !stack.is_empty() {
+        return Err(malformed("unclosed element"));
+    }
+    Ok(out)
+}
+
+fn pc_pin_xml_attr(
+    mode: PcXml,
+    element: &str,
+    attr: &str,
+    value: &str,
+    epoch: u64,
+    rel: &str,
+) -> Result<Option<String>, String> {
+    let element = pc_local_name(element);
+    let attr_local = pc_local_name(attr);
+    let claimed = match mode {
+        PcXml::Repomd => attr_local == "timestamp",
+        PcXml::Repodata => {
+            element != "changelog"
+                && ((element == "time" && (attr_local == "file" || attr_local == "build"))
+                    || ((element == "issued" || element == "updated") && attr_local == "date")
+                    || attr_local == "timestamp")
+        }
+        PcXml::Report => {
+            pc_is_time_name(&attr_local) || (pc_is_time_name(&element) && attr_local == "value")
+        }
+    };
+    if claimed {
+        Ok(Some(pc_pin_time_value(value, epoch, rel, &attr_local)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn pc_map_lines(
+    text: &str,
+    mut map: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (line, "")
+        };
+        out.push_str(&map(body)?);
+        out.push_str(ending);
+    }
+    Ok(out)
+}
+
+/// Pin a labelled timestamp line (`TIMESTAMP value`,
+/// `date: value`, `build_time=value`), preserving the
+/// label and separator. Returns `None` for another line.
+fn pc_pin_labelled_line(
+    line: &str,
+    epoch: u64,
+    rel: &str,
+    labels: &[&str],
+) -> Result<Option<String>, String> {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let key_end = trimmed
+        .find(|character: char| character.is_whitespace() || character == ':' || character == '=')
+        .unwrap_or(trimmed.len());
+    let key = trimmed[..key_end].to_ascii_lowercase();
+    if !labels.contains(&key.as_str()) {
+        return Ok(None);
+    }
+    let rest = &trimmed[key_end..];
+    let value_start = rest
+        .find(|character: char| !character.is_whitespace() && character != ':' && character != '=')
+        .unwrap_or(rest.len());
+    let (prefix, value) = rest.split_at(value_start);
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{rel}: labelled timestamp line with no value; refusing"
+        ));
+    }
+    Ok(Some(format!(
+        "{indent}{}{prefix}{}",
+        &trimmed[..key_end],
+        pc_pin_time_value(value, epoch, rel, &key)?
+    )))
+}
+
+const PC_TIME_LABELS: &[&str] = &[
+    "timestamp",
+    "date",
+    "time",
+    "buildtime",
+    "build_time",
+    "created",
+    "generated",
+    "modified",
+];
+
+fn pc_pin_report(text: &str, epoch: u64, rel: &str) -> Result<String, String> {
+    if text.trim_start().starts_with('<') {
+        return pc_pin_xml(text, epoch, PcXml::Report, rel);
+    }
+    pc_map_lines(text, |line| {
+        if let Some(pinned) = pc_pin_labelled_line(line, epoch, rel, PC_TIME_LABELS)? {
+            return Ok(pinned);
+        }
+        if pc_contains_timestamp_shape(line) {
+            return Err(format!(
+                "{rel}: unmodelled report timestamp in text; refusing"
+            ));
+        }
+        Ok(line.to_owned())
+    })
+}
+
+/// `media.1/media`: vendor, product, medium number, and
+/// a timestamp line. The timestamp line pins in its own
+/// shape; another ISO timestamp shape refuses.
+fn pc_pin_media(text: &str, epoch: u64, rel: &str) -> Result<String, String> {
+    pc_map_lines(text, |line| {
+        if let Some(pinned) = pc_pin_labelled_line(line, epoch, rel, PC_TIME_LABELS)? {
+            return Ok(pinned);
+        }
+        let trimmed = line.trim();
+        let bare_stamp = (!trimmed.is_empty()
+            && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+            && matches!(trimmed.len(), 8 | 9..=11 | 14 | 16))
+            || pc_render_iso(trimmed, {
+                let (year, month, day, hour, minute, second, _) = pc_epoch_civil(epoch);
+                (year, month, day, hour, minute, second)
+            })
+            .is_some();
+        if bare_stamp {
+            return pc_pin_time_value(line, epoch, rel, "media");
+        }
+        if pc_contains_timestamp_shape(line) {
+            return Err(format!(
+                "{rel}: unmodelled media timestamp in text; refusing"
+            ));
+        }
+        Ok(line.to_owned())
+    })
+}
+
+/// The medium `content` file: `KEY value` lines, of
+/// which the timestamp keys pin.
+fn pc_pin_content(text: &str, epoch: u64, rel: &str) -> Result<String, String> {
+    pc_map_lines(text, |line| {
+        if let Some(pinned) = pc_pin_labelled_line(line, epoch, rel, PC_TIME_LABELS)? {
+            return Ok(pinned);
+        }
+        if pc_contains_timestamp_shape(line) {
+            return Err(format!(
+                "{rel}: unmodelled content timestamp in text; refusing"
+            ));
+        }
+        Ok(line.to_owned())
+    })
+}
+
+enum PcHasher {
+    Md5(md5::Md5),
+    Sha1(sha1::Sha1),
+    Sha256(Sha256),
+    Sha512(sha2::Sha512),
+}
+
+impl PcHasher {
+    fn new(algo: PcAlgo) -> PcHasher {
+        match algo {
+            PcAlgo::Md5 => PcHasher::Md5(md5::Md5::new()),
+            PcAlgo::Sha1 => PcHasher::Sha1(sha1::Sha1::new()),
+            PcAlgo::Sha256 => PcHasher::Sha256(Sha256::new()),
+            PcAlgo::Sha512 => PcHasher::Sha512(sha2::Sha512::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            PcHasher::Md5(hasher) => hasher.update(bytes),
+            PcHasher::Sha1(hasher) => hasher.update(bytes),
+            PcHasher::Sha256(hasher) => hasher.update(bytes),
+            PcHasher::Sha512(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        let digest: Vec<u8> = match self {
+            PcHasher::Md5(hasher) => hasher.finalize().to_vec(),
+            PcHasher::Sha1(hasher) => hasher.finalize().to_vec(),
+            PcHasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            PcHasher::Sha512(hasher) => hasher.finalize().to_vec(),
+        };
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+fn pc_digest_bytes(algo: PcAlgo, bytes: &[u8]) -> String {
+    let mut hasher = PcHasher::new(algo);
+    hasher.update(bytes);
+    hasher.finalize_hex()
+}
+
+/// Stream a file, applying iso date patches when given,
+/// into a sink. Bounded memory at any image size.
+fn pc_stream_patched(
+    path: &Path,
+    patches: Option<&BTreeMap<u64, Vec<u8>>>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| io_error("cannot open", path, &error))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut offset = 0u64;
+    let mut pending: Vec<(&u64, &Vec<u8>)> = patches
+        .map(|patches| patches.iter().collect())
+        .unwrap_or_default();
+    pending.reverse();
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &mut buffer[..read];
+        let chunk_end = offset + read as u64;
+        while let Some((patch_offset, patch)) = pending.last() {
+            let patch_end = *patch_offset + patch.len() as u64;
+            if patch_end <= offset {
+                pending.pop();
+                continue;
+            }
+            if **patch_offset >= chunk_end {
+                break;
+            }
+            let start = patch_offset.saturating_sub(offset) as usize;
+            let skip = offset.saturating_sub(**patch_offset) as usize;
+            let take = (patch.len() - skip).min(read - start);
+            chunk[start..start + take].copy_from_slice(&patch[skip..skip + take]);
+            if patch_end <= chunk_end {
+                pending.pop();
+            } else {
+                break;
+            }
+        }
+        sink(chunk)?;
+        offset = chunk_end;
+    }
+    Ok(())
+}
+
+fn pc_final_digest(
+    file: &PcFile,
+    algo: PcAlgo,
+    rewrites: &BTreeMap<PathBuf, PcRewrite>,
+) -> Result<String, String> {
+    match rewrites.get(&file.path) {
+        Some(PcRewrite::Bytes(bytes)) => Ok(pc_digest_bytes(algo, bytes)),
+        Some(PcRewrite::Iso(patches)) => {
+            let mut hasher = PcHasher::new(algo);
+            pc_stream_patched(&file.path, Some(patches), &mut |chunk| {
+                hasher.update(chunk);
+                Ok(())
+            })?;
+            Ok(hasher.finalize_hex())
+        }
+        None => {
+            let mut hasher = PcHasher::new(algo);
+            pc_stream_patched(&file.path, None, &mut |chunk| {
+                hasher.update(chunk);
+                Ok(())
+            })?;
+            Ok(hasher.finalize_hex())
+        }
+    }
+}
+
+fn pc_final_size(file: &PcFile, rewrites: &BTreeMap<PathBuf, PcRewrite>) -> Result<u64, String> {
+    match rewrites.get(&file.path) {
+        Some(PcRewrite::Bytes(bytes)) => Ok(bytes.len() as u64),
+        _ => std::fs::metadata(&file.path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| io_error("cannot stat", &file.path, &error)),
+    }
+}
+
+/// Decompress a gzip file whole under the modelled
+/// bound, judging every member header. Returns the open
+/// bytes and whether the file already is the canonical
+/// single member (epoch header mtime, no name, comment,
+/// or extra field) the pin would write.
+fn pc_gzip_open(bytes: &[u8], rel: &str, epoch: u64) -> Result<(Vec<u8>, bool), String> {
+    let mut remaining = bytes;
+    let mut open = Vec::new();
+    let mut canonical = true;
+    let mut members = 0usize;
+    while !remaining.is_empty() {
+        members += 1;
+        if members > 4096 {
+            return Err(format!(
+                "{rel}: gzip member count exceeds the 4096 bound; refusing"
+            ));
+        }
+        if remaining.len() < 18
+            || remaining[0] != 0x1f
+            || remaining[1] != 0x8b
+            || remaining[2] != 8
+            || remaining[3] & 0xe0 != 0
+        {
+            return Err(format!("{rel}: unmodelled gzip header shape; refusing"));
+        }
+        let mtime = u32::from_le_bytes(remaining[4..8].try_into().unwrap());
+        canonical &= remaining[3] == 0
+            && u64::from(mtime) == epoch
+            && remaining[8] == 0
+            && remaining[9] == 255;
+        let mut decoder = flate2::bufread::GzDecoder::new(remaining);
+        let allowance = PC_MODELLED_BOUND + 1 - open.len() as u64;
+        decoder
+            .by_ref()
+            .take(allowance)
+            .read_to_end(&mut open)
+            .map_err(|error| format!("{rel}: malformed gzip member: {error}; refusing"))?;
+        if open.len() as u64 > PC_MODELLED_BOUND {
+            return Err(format!(
+                "{rel}: expanded gzip exceeds the {PC_MODELLED_BOUND} byte bound; refusing"
+            ));
+        }
+        remaining = decoder.into_inner();
+    }
+    if members == 0 {
+        return Err(format!("{rel}: empty gzip file; refusing"));
+    }
+    Ok((open, canonical && members == 1))
+}
+
+/// The pinned gzip bytes: the original when it already
+/// is canonical and its content stands, otherwise one
+/// deterministic member (epoch header mtime, no name or
+/// comment) at the default compression level.
+fn pc_gzip_pinned(
+    original: &[u8],
+    pinned_open: &[u8],
+    canonical: bool,
+    epoch: u64,
+    open_changed: bool,
+) -> Vec<u8> {
+    if canonical && !open_changed {
+        return original.to_vec();
+    }
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(epoch.min(u64::from(u32::MAX)) as u32)
+        .write(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(pinned_open)
+        .expect("gzip into memory cannot fail");
+    encoder.finish().expect("gzip into memory cannot fail")
+}
+
+fn pc_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve a name a checksum or repomd entry carries to
+/// a collected tree file: relative to the naming file's
+/// directory, by basename beside it, or by tree-relative
+/// path.
+fn pc_resolve_named<'a>(naming: &PcFile, name: &str, files: &'a [PcFile]) -> Option<&'a PcFile> {
+    if name.contains("://") {
+        return None;
+    }
+    let dir = naming.path.parent().unwrap_or(Path::new("."));
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    for candidate in [
+        pc_normalize_path(&dir.join(name)),
+        pc_normalize_path(&dir.join(basename)),
+    ] {
+        if let Some(file) = files
+            .iter()
+            .find(|file| pc_normalize_path(&file.path) == candidate)
+        {
+            return Some(file);
+        }
+    }
+    let suffix = format!("/{name}");
+    let mut matches = files
+        .iter()
+        .filter(|file| file.rel == name || file.rel.ends_with(&suffix));
+    match (matches.next(), matches.next()) {
+        (Some(file), None) => Some(file),
+        _ => None,
+    }
+}
+
+/// Regenerate the checksum/size records of every repomd
+/// data entry naming a tree file, over its pinned
+/// bytes. An entry naming no tree file stands (its
+/// timestamp already pinned); an unmodelled checksum
+/// type on a named entry refuses.
+fn pc_repomd_data_updates(
+    text: &str,
+    repomd: &PcFile,
+    files: &[PcFile],
+    rewrites: &BTreeMap<PathBuf, PcRewrite>,
+    open_bytes: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(found) = text[cursor..].find("<data") {
+        let start = cursor + found;
+        let after = text[start + 5..].chars().next();
+        if !after.is_some_and(|character| character.is_whitespace() || character == '>') {
+            out.push_str(&text[cursor..start + 5]);
+            cursor = start + 5;
+            continue;
+        }
+        let end = text[start..]
+            .find("</data>")
+            .map(|offset| start + offset + "</data>".len())
+            .ok_or_else(|| format!("{}: malformed repomd data entry; refusing", repomd.rel))?;
+        let block = &text[start..end];
+        let href = ["href=\"", "href='"].iter().find_map(|needle| {
+            block.find(needle).and_then(|at| {
+                let rest = &block[at + needle.len()..];
+                rest.find(needle.chars().last().unwrap())
+                    .map(|close| rest[..close].to_owned())
+            })
+        });
+        let target = href
+            .as_deref()
+            .and_then(|href| pc_resolve_named(repomd, href, files));
+        out.push_str(&text[cursor..start]);
+        match target {
+            None => out.push_str(block),
+            Some(target) => {
+                let mut updated = block.to_owned();
+                for (element, open) in [("checksum", false), ("open-checksum", true)] {
+                    updated = pc_repomd_checksum_element(
+                        &updated, element, open, repomd, target, rewrites, open_bytes,
+                    )?;
+                }
+                for (element, open) in [("size", false), ("open-size", true)] {
+                    let size = if open {
+                        match open_bytes.get(&target.path) {
+                            Some(bytes) => bytes.len() as u64,
+                            None => pc_final_size(target, rewrites)?,
+                        }
+                    } else {
+                        pc_final_size(target, rewrites)?
+                    };
+                    updated =
+                        pc_replace_element_text(&updated, element, &size.to_string(), repomd)?;
+                }
+                out.push_str(&updated);
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+fn pc_replace_element_text(
+    block: &str,
+    element: &str,
+    value: &str,
+    repomd: &PcFile,
+) -> Result<String, String> {
+    let open = format!("<{element}");
+    let Some(start) = block.find(&open) else {
+        return Ok(block.to_owned());
+    };
+    let tag_end = block[start..]
+        .find('>')
+        .map(|offset| start + offset + 1)
+        .ok_or_else(|| format!("{}: malformed repomd <{element}>; refusing", repomd.rel))?;
+    if block[start..tag_end].ends_with("/>") {
+        return Err(format!(
+            "{}: unmodelled empty repomd <{element}/>; refusing",
+            repomd.rel
+        ));
+    }
+    let close = format!("</{element}>");
+    let close_start = block[tag_end..]
+        .find(&close)
+        .map(|offset| tag_end + offset)
+        .ok_or_else(|| format!("{}: malformed repomd <{element}>; refusing", repomd.rel))?;
+    Ok(format!(
+        "{}{}{}",
+        &block[..tag_end],
+        value,
+        &block[close_start..]
+    ))
+}
+
+fn pc_repomd_checksum_element(
+    block: &str,
+    element: &str,
+    open: bool,
+    repomd: &PcFile,
+    target: &PcFile,
+    rewrites: &BTreeMap<PathBuf, PcRewrite>,
+    open_bytes: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<String, String> {
+    let needle = format!("<{element}");
+    let Some(start) = block.find(&needle) else {
+        return Ok(block.to_owned());
+    };
+    let tag_end = block[start..]
+        .find('>')
+        .map(|offset| start + offset)
+        .ok_or_else(|| format!("{}: malformed repomd <{element}>; refusing", repomd.rel))?;
+    let tag = &block[start..tag_end];
+    let algo_name = ["type=\"", "type='"].iter().find_map(|needle| {
+        tag.find(needle).and_then(|at| {
+            let rest = &tag[at + needle.len()..];
+            rest.find(needle.chars().last().unwrap())
+                .map(|close| rest[..close].to_owned())
+        })
+    });
+    let algo = algo_name
+        .as_deref()
+        .and_then(PcAlgo::from_name)
+        .ok_or_else(|| {
+            format!(
+                "{}: unmodelled repomd checksum type {:?}; refusing",
+                repomd.rel, algo_name
+            )
+        })?;
+    let digest = if open {
+        match open_bytes.get(&target.path) {
+            Some(bytes) => pc_digest_bytes(algo, bytes),
+            None => pc_final_digest(target, algo, rewrites)?,
+        }
+    } else {
+        pc_final_digest(target, algo, rewrites)?
+    };
+    pc_replace_element_text(block, element, &digest, repomd)
+}
+
+/// Regenerate a checksum sidecar's records naming a
+/// modelled or rewritten file. Modelled shapes: the
+/// `sha256sum` line, the BSD line, a `name: digest`
+/// line, and a bare digest beside its file. An
+/// unmodelled line naming a pinned file refuses; a
+/// record naming only plain unchanged files stands.
+fn pc_pin_checksum(
+    text: &str,
+    file: &PcFile,
+    algo: PcAlgo,
+    files: &[PcFile],
+    rewrites: &BTreeMap<PathBuf, PcRewrite>,
+) -> Result<Vec<u8>, String> {
+    let name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = [".sha256sum", ".sha256", ".sha512", ".sha1", ".md5"]
+        .iter()
+        .find_map(|suffix| {
+            name.to_ascii_lowercase()
+                .strip_suffix(suffix)
+                .map(|_| name[..name.len() - suffix.len()].to_owned())
+        })
+        .unwrap_or_else(|| name.clone());
+    let dir = file.path.parent().unwrap_or(Path::new("."));
+    let stem_target = files
+        .iter()
+        .find(|candidate| candidate.path == dir.join(&stem) && candidate.path != file.path)
+        .or_else(|| {
+            let prefix = format!("{stem}.");
+            let mut matches = files.iter().filter(|candidate| {
+                candidate.path != file.path
+                    && candidate.path.parent() == Some(dir)
+                    && candidate
+                        .path
+                        .file_name()
+                        .is_some_and(|candidate| candidate.to_string_lossy().starts_with(&prefix))
+                    && candidate.kind != PcKind::Plain
+                    && !matches!(candidate.kind, PcKind::Checksum(_))
+            });
+            match (matches.next(), matches.next()) {
+                (Some(candidate), None) => Some(candidate),
+                _ => None,
+            }
+        });
+    let stem_modelled = stem_target.is_some_and(|target| target.kind != PcKind::Plain);
+    let modelled_names: Vec<String> = files
+        .iter()
+        .filter(|candidate| candidate.kind != PcKind::Plain)
+        .filter_map(|candidate| {
+            candidate
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    let is_hex = |value: &str| {
+        value.len() == algo.digest_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let pinned = pc_map_lines(text, |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(line.to_owned());
+        }
+        // Bare digest beside its file.
+        if is_hex(trimmed) {
+            return match stem_target {
+                Some(target)
+                    if target.kind != PcKind::Plain || rewrites.contains_key(&target.path) =>
+                {
+                    Ok(line.replacen(trimmed, &pc_final_digest(target, algo, rewrites)?, 1))
+                }
+                Some(_) => Ok(line.to_owned()),
+                None if stem.contains('.') => Err(format!(
+                    "{}: checksum for missing modelled file {stem}; refusing",
+                    file.rel
+                )),
+                None => Ok(line.to_owned()),
+            };
+        }
+        // BSD shape: SHA256 (name) = digest.
+        let bsd = (|| {
+            let open = trimmed.find(" (")?;
+            let close = trimmed.find(") = ")?;
+            let digest = &trimmed[close + 4..];
+            if PcAlgo::from_name(&trimmed[..open]) == Some(algo) && is_hex(digest.trim()) {
+                Some((
+                    digest.trim().to_owned(),
+                    trimmed[open + 2..close].to_owned(),
+                ))
+            } else {
+                None
+            }
+        })();
+        // sha256sum shape: digest, separator, name.
+        let standard = (|| {
+            let (digest, rest) = trimmed.split_once(char::is_whitespace)?;
+            let name = rest
+                .trim_start()
+                .strip_prefix('*')
+                .unwrap_or(rest.trim_start());
+            if is_hex(digest) && !name.is_empty() {
+                Some((digest.to_owned(), name.trim().to_owned()))
+            } else {
+                None
+            }
+        })();
+        // name: digest shape.
+        let colon = (|| {
+            let (name, digest) = trimmed.rsplit_once(": ")?;
+            if is_hex(digest.trim()) {
+                Some((digest.trim().to_owned(), name.trim().to_owned()))
+            } else {
+                None
+            }
+        })();
+        match bsd.or(standard).or(colon) {
+            Some((digest, named)) => match pc_resolve_named(file, &named, files) {
+                Some(target)
+                    if target.kind != PcKind::Plain || rewrites.contains_key(&target.path) =>
+                {
+                    Ok(line.replacen(&digest, &pc_final_digest(target, algo, rewrites)?, 1))
+                }
+                Some(_) => Ok(line.to_owned()),
+                None if stem_modelled
+                    || modelled_names
+                        .iter()
+                        .any(|modelled| named.rsplit('/').next() == Some(modelled)) =>
+                {
+                    Err(format!(
+                        "{}: checksum names missing modelled file {named}; refusing",
+                        file.rel
+                    ))
+                }
+                None => Ok(line.to_owned()),
+            },
+            None => {
+                if stem_modelled
+                    || modelled_names
+                        .iter()
+                        .any(|modelled| line.contains(modelled.as_str()))
+                {
+                    Err(format!(
+                        "{}: unmodelled checksum format naming a pinned file; refusing",
+                        file.rel
+                    ))
+                } else {
+                    Ok(line.to_owned())
+                }
+            }
+        }
+    })?;
+    Ok(pinned.into_bytes())
+}
+
+/// Publish bytes atomically at `path`, preserving its
+/// mode and handing it to the operation identity.
+fn pc_write_atomic_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (tmp, mut file) = exclusive_temp_file(dir, "write")
+        .map_err(|error| io_error("cannot write", path, &error))?;
+    let mut tmp = TempFile::new(tmp);
+    let write = (|| -> Result<(), String> {
+        file.write_all(bytes)
+            .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.sync_all()
+            .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
+        drop(file);
+        Ok(())
+    })();
+    write?;
+    let published = publish_temp(tmp.path(), path, owner);
+    if published.is_ok() {
+        tmp.disarm();
+    }
+    published
+}
+
+/// Publish the patched iso atomically: stream the
+/// original through the date patches into a same-dir
+/// temporary, mode preserved, then rename.
+fn pc_publish_iso(
+    path: &Path,
+    patches: &BTreeMap<u64, Vec<u8>>,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (tmp, mut file) = exclusive_temp_file(dir, "write")
+        .map_err(|error| io_error("cannot write", path, &error))?;
+    let mut tmp = TempFile::new(tmp);
+    let write = (|| -> Result<(), String> {
+        pc_stream_patched(path, Some(patches), &mut |chunk| {
+            file.write_all(chunk)
+                .map_err(|error| io_error("cannot write", tmp.path(), &error))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.sync_all()
+            .map_err(|error| io_error("cannot write", tmp.path(), &error))?;
+        drop(file);
+        Ok(())
+    })();
+    write?;
+    let published = publish_temp(tmp.path(), path, owner);
+    if published.is_ok() {
+        tmp.disarm();
+    }
+    published
+}
+
+fn pc_iso_patch(
+    patches: &mut BTreeMap<u64, Vec<u8>>,
+    offset: u64,
+    bytes: &[u8],
+    rel: &str,
+) -> Result<(), String> {
+    if patches.len() >= PC_ISO_PATCH_BOUND {
+        return Err(format!(
+            "{rel}: iso date patches exceed the {PC_ISO_PATCH_BOUND} bound; refusing"
+        ));
+    }
+    match patches.get(&offset) {
+        Some(existing) if existing.as_slice() != bytes => Err(format!(
+            "{rel}: conflicting iso date patches at {offset}; refusing"
+        )),
+        Some(_) => Ok(()),
+        None => {
+            patches.insert(offset, bytes.to_vec());
+            Ok(())
+        }
+    }
+}
+
+fn pc_iso_both32(bytes: &[u8], rel: &str, what: &str) -> Result<u32, String> {
+    let little = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let big = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    if little != big {
+        return Err(format!(
+            "{rel}: unmodelled iso {what} (both-endian halves disagree); refusing"
+        ));
+    }
+    Ok(little)
+}
+
+fn pc_iso_both16(bytes: &[u8], rel: &str, what: &str) -> Result<u16, String> {
+    let little = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+    let big = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+    if little != big {
+        return Err(format!(
+            "{rel}: unmodelled iso {what} (both-endian halves disagree); refusing"
+        ));
+    }
+    Ok(little)
+}
+
+/// Parse one iso directory record: pin its date and any
+/// Rock Ridge TF timestamps in its system use area,
+/// queue subdirectories and CE continuation areas, and
+/// judge the extent shape. The record bytes are the
+/// record alone; `absolute` is its file offset.
+#[allow(clippy::too_many_arguments)]
+fn pc_iso_record(
+    record: &[u8],
+    absolute: u64,
+    rel: &str,
+    file_len: u64,
+    record_date: &[u8; 7],
+    descriptor_date: &[u8; 17],
+    patches: &mut BTreeMap<u64, Vec<u8>>,
+    dirs: &mut Vec<(u32, u32)>,
+    continuations: &mut Vec<(u64, u64)>,
+    queue_directory: bool,
+) -> Result<(), String> {
+    if record.len() < 34 || usize::from(record[0]) != record.len() {
+        return Err(format!("{rel}: unmodelled iso directory record; refusing"));
+    }
+    let extent = pc_iso_both32(&record[2..10], rel, "record extent")?;
+    let size = pc_iso_both32(&record[10..18], rel, "record size")?;
+    pc_iso_both16(&record[28..32], rel, "record volume sequence")?;
+    if record[26] != 0 || record[27] != 0 {
+        return Err(format!("{rel}: unmodelled interleaved iso file; refusing"));
+    }
+    let name_len = usize::from(record[32]);
+    if name_len == 0 || 33 + name_len > record.len() {
+        return Err(format!("{rel}: unmodelled iso record name; refusing"));
+    }
+    let name = &record[33..33 + name_len];
+    pc_iso_patch(patches, absolute + 18, record_date, rel)?;
+    let flags = record[25];
+    if flags & 0b0000_0010 != 0 {
+        if size == 0 || size % 2048 != 0 {
+            return Err(format!(
+                "{rel}: unmodelled iso directory size {size}; refusing"
+            ));
+        }
+        if u64::from(extent) * 2048 + u64::from(size) > file_len {
+            return Err(format!("{rel}: truncated iso directory; refusing"));
+        }
+        if queue_directory || (name != [0] && name != [1]) {
+            dirs.push((extent, size));
+        }
+    } else if size > 0 && u64::from(extent) * 2048 + u64::from(size) > file_len {
+        return Err(format!("{rel}: truncated iso file extent; refusing"));
+    }
+    let system_use = 33 + name_len + usize::from(name_len % 2 == 0);
+    if system_use < record.len() {
+        pc_iso_system_use(
+            &record[system_use..],
+            absolute + system_use as u64,
+            rel,
+            record_date,
+            descriptor_date,
+            patches,
+            continuations,
+        )?;
+    }
+    Ok(())
+}
+
+/// Parse a Rock Ridge system use area: TF timestamps
+/// pin, CE continuation areas queue, every other entry
+/// skips by its declared length. Malformed entry shape
+/// refuses instead of guessing where timestamps hide.
+fn pc_iso_system_use(
+    area: &[u8],
+    absolute: u64,
+    rel: &str,
+    record_date: &[u8; 7],
+    descriptor_date: &[u8; 17],
+    patches: &mut BTreeMap<u64, Vec<u8>>,
+    continuations: &mut Vec<(u64, u64)>,
+) -> Result<(), String> {
+    let mut cursor = 0usize;
+    while cursor < area.len() {
+        if area[cursor..].iter().all(|byte| *byte == 0) {
+            break;
+        }
+        if area.len() - cursor < 4 {
+            return Err(format!("{rel}: unmodelled iso system use area; refusing"));
+        }
+        let signature = &area[cursor..cursor + 2];
+        let entry_len = usize::from(area[cursor + 2]);
+        if entry_len < 4 || cursor + entry_len > area.len() {
+            return Err(format!("{rel}: unmodelled iso system use entry; refusing"));
+        }
+        let entry = &area[cursor..cursor + entry_len];
+        match signature {
+            b"ST" => break,
+            b"TF" => {
+                if entry[3] != 1 || entry_len < 5 {
+                    return Err(format!("{rel}: unmodelled Rock Ridge TF entry; refusing"));
+                }
+                let flags = entry[4];
+                let count = (0..7).filter(|bit| flags & (1 << bit) != 0).count();
+                let stamp_len = if flags & 0x80 != 0 { 17 } else { 7 };
+                if entry_len != 5 + count * stamp_len {
+                    return Err(format!("{rel}: unmodelled Rock Ridge TF entry; refusing"));
+                }
+                for index in 0..count {
+                    let offset = absolute + (cursor + 5 + index * stamp_len) as u64;
+                    if stamp_len == 17 {
+                        pc_iso_patch(patches, offset, descriptor_date, rel)?;
+                    } else {
+                        pc_iso_patch(patches, offset, record_date, rel)?;
+                    }
+                }
+            }
+            b"CE" => {
+                if entry[3] != 1 || entry_len != 28 {
+                    return Err(format!("{rel}: unmodelled Rock Ridge CE entry; refusing"));
+                }
+                let block = pc_iso_both32(&entry[4..12], rel, "CE block")?;
+                let offset = pc_iso_both32(&entry[12..20], rel, "CE offset")?;
+                let length = pc_iso_both32(&entry[20..28], rel, "CE length")?;
+                continuations.push((
+                    u64::from(block) * 2048 + u64::from(offset),
+                    u64::from(length),
+                ));
+            }
+            _ => {}
+        }
+        cursor += entry_len;
+    }
+    Ok(())
+}
+
+/// Pin an iso image's internal dates: primary and
+/// supplementary (Joliet) volume descriptor creation,
+/// modification, expiration, and effective dates (an
+/// unspecified expiration/effective field stands),
+/// every directory record date in both trees, and Rock
+/// Ridge TF timestamps including CE continuation areas.
+/// Descriptor and record shape judges whole: bad magic,
+/// a truncated image, an unmodelled descriptor (UDF
+/// recognition included), or a malformed record refuses
+/// by name. Returns the date patches by file offset;
+/// the caller streams the patched image out atomically.
+fn pc_pin_iso(path: &Path, rel: &str, epoch: u64) -> Result<BTreeMap<u64, Vec<u8>>, String> {
+    use std::io::{Seek, SeekFrom};
+    let (year, month, day, hour, minute, second, _) = pc_epoch_civil(epoch);
+    if !(1900..=2155).contains(&year) {
+        return Err(format!(
+            "{rel}: epoch year {year} is outside the iso date range; refusing"
+        ));
+    }
+    let record_date: [u8; 7] = [
+        (year - 1900) as u8,
+        month as u8,
+        day as u8,
+        hour as u8,
+        minute as u8,
+        second as u8,
+        0,
+    ];
+    let mut descriptor_date = [0u8; 17];
+    descriptor_date[..16].copy_from_slice(
+        format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}00").as_bytes(),
+    );
+    let mut file =
+        std::fs::File::open(path).map_err(|error| io_error("cannot open", path, &error))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| io_error("cannot stat", path, &error))?
+        .len();
+    if file_len < 19 * 2048 || file_len % 2048 != 0 {
+        return Err(format!(
+            "{rel}: unmodelled iso shape (truncated or not sector-sized); refusing"
+        ));
+    }
+    let sectors = file_len / 2048;
+    let read_at = |file: &mut std::fs::File, offset: u64, len: usize| {
+        let mut buffer = vec![0u8; len];
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        file.read_exact(&mut buffer)
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        Ok::<Vec<u8>, String>(buffer)
+    };
+    let mut patches = BTreeMap::new();
+    let mut dirs: Vec<(u32, u32)> = Vec::new();
+    let mut continuations: Vec<(u64, u64)> = Vec::new();
+    let mut primary = false;
+    let mut terminated = false;
+    for sector in 16..sectors.min(16 + 256) {
+        let descriptor = read_at(&mut file, sector * 2048, 2048)?;
+        if &descriptor[1..6] != b"CD001" {
+            return Err(format!(
+                "{rel}: unmodelled iso volume descriptor {:?}; refusing",
+                String::from_utf8_lossy(&descriptor[1..6])
+            ));
+        }
+        if descriptor[6] != 1 {
+            return Err(format!(
+                "{rel}: unmodelled iso volume descriptor version {}; refusing",
+                descriptor[6]
+            ));
+        }
+        match descriptor[0] {
+            0 => {}
+            1 | 2 => {
+                if descriptor[0] == 1 {
+                    primary = true;
+                }
+                let volume_sectors = pc_iso_both32(&descriptor[80..88], rel, "volume size")?;
+                if u64::from(volume_sectors) > sectors {
+                    return Err(format!("{rel}: truncated iso volume; refusing"));
+                }
+                if pc_iso_both16(&descriptor[128..132], rel, "logical block size")? != 2048 {
+                    return Err(format!(
+                        "{rel}: unmodelled iso logical block size; refusing"
+                    ));
+                }
+                for (index, field) in [813usize, 830, 847, 864].iter().enumerate() {
+                    let current = &descriptor[*field..*field + 17];
+                    let unspecified =
+                        current[..16].iter().all(|byte| *byte == b'0') && current[16] == 0;
+                    // Creation and modification always
+                    // pin; an unspecified expiration or
+                    // effective date is a declared shape,
+                    // not a wall stamp, and stands.
+                    if index >= 2 && unspecified {
+                        continue;
+                    }
+                    pc_iso_patch(
+                        &mut patches,
+                        sector * 2048 + *field as u64,
+                        &descriptor_date,
+                        rel,
+                    )?;
+                }
+                let root_len = usize::from(descriptor[156]);
+                if root_len < 34 || 156 + root_len > 2048 {
+                    return Err(format!(
+                        "{rel}: unmodelled iso root directory record; refusing"
+                    ));
+                }
+                pc_iso_record(
+                    &descriptor[156..156 + root_len],
+                    sector * 2048 + 156,
+                    rel,
+                    file_len,
+                    &record_date,
+                    &descriptor_date,
+                    &mut patches,
+                    &mut dirs,
+                    &mut continuations,
+                    true,
+                )?;
+            }
+            255 => {
+                terminated = true;
+                break;
+            }
+            kind => {
+                return Err(format!(
+                    "{rel}: unmodelled iso volume descriptor type {kind}; refusing"
+                ));
+            }
+        }
+    }
+    if !primary || !terminated {
+        return Err(format!(
+            "{rel}: unmodelled iso shape (no primary descriptor or terminator); refusing"
+        ));
+    }
+    let mut visited: std::collections::BTreeSet<(u32, u32)> = Default::default();
+    while let Some((extent, size)) = dirs.pop() {
+        if !visited.insert((extent, size)) {
+            continue;
+        }
+        for sector_offset in (0..size).step_by(2048) {
+            let sector = read_at(
+                &mut file,
+                u64::from(extent) * 2048 + u64::from(sector_offset),
+                2048,
+            )?;
+            let mut cursor = 0usize;
+            while cursor < 2048 {
+                let record_len = usize::from(sector[cursor]);
+                if record_len == 0 {
+                    break;
+                }
+                if record_len < 34 || cursor + record_len > 2048 {
+                    return Err(format!("{rel}: unmodelled iso directory record; refusing"));
+                }
+                pc_iso_record(
+                    &sector[cursor..cursor + record_len],
+                    u64::from(extent) * 2048 + u64::from(sector_offset) + cursor as u64,
+                    rel,
+                    file_len,
+                    &record_date,
+                    &descriptor_date,
+                    &mut patches,
+                    &mut dirs,
+                    &mut continuations,
+                    false,
+                )?;
+                cursor += record_len;
+            }
+        }
+    }
+    let mut visited_continuations: std::collections::BTreeSet<(u64, u64)> = Default::default();
+    let mut continuation_bytes = 0u64;
+    while let Some((offset, length)) = continuations.pop() {
+        if !visited_continuations.insert((offset, length)) {
+            continue;
+        }
+        continuation_bytes += length;
+        if length > 16 * 1024 * 1024 || continuation_bytes > 64 * 1024 * 1024 {
+            return Err(format!(
+                "{rel}: iso continuation areas exceed the modelled bound; refusing"
+            ));
+        }
+        if offset + length > file_len {
+            return Err(format!("{rel}: truncated iso continuation area; refusing"));
+        }
+        let area = read_at(&mut file, offset, length as usize)?;
+        pc_iso_system_use(
+            &area,
+            offset,
+            rel,
+            &record_date,
+            &descriptor_date,
+            &mut patches,
+            &mut continuations,
+        )?;
+    }
+    Ok(patches)
+}
+
+fn pc_iso_patches_differ(path: &Path, patches: &BTreeMap<u64, Vec<u8>>) -> Result<bool, String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file =
+        std::fs::File::open(path).map_err(|error| io_error("cannot open", path, &error))?;
+    for (offset, patch) in patches {
+        let mut current = vec![0u8; patch.len()];
+        file.seek(SeekFrom::Start(*offset))
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        file.read_exact(&mut current)
+            .map_err(|error| io_error("cannot read", path, &error))?;
+        if current != *patch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn milestone_stamps(
@@ -3281,7 +5354,11 @@ echo ok
         let root = temp_root("pin");
         let other = root.join("OTHER");
         std::fs::create_dir_all(other.join("product")).unwrap();
-        std::fs::write(other.join("image.iso"), b"iso").unwrap();
+        std::fs::write(
+            other.join("image.iso"),
+            minimal_iso(124, "2024010203040500"),
+        )
+        .unwrap();
         std::fs::write(other.join("product/file"), b"data").unwrap();
         let env = BTreeMap::new();
         run_image_operation(
@@ -5030,5 +7107,478 @@ echo ok
                 let _ = std::fs::remove_dir_all(&root);
             }
         }
+    }
+    /// Minimal ISO9660 image: primary + Joliet
+    /// supplementary descriptors, a Rock Ridge TF
+    /// timestamp on the primary records, wall-clock
+    /// descriptor and record dates the pin must erase.
+    /// `year` is years since 1900; `stamp` is the
+    /// 16-digit descriptor date.
+    fn minimal_iso(year: u8, stamp: &str) -> Vec<u8> {
+        fn both32(out: &mut [u8], offset: usize, value: u32) {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            out[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+        }
+        fn both16(out: &mut [u8], offset: usize, value: u16) {
+            out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            out[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fn record(extent: u32, size: u32, flags: u8, name: &[u8], year: u8, tf: bool) -> Vec<u8> {
+            let mut rec = vec![0u8; 33 + name.len()];
+            rec[2..6].copy_from_slice(&extent.to_le_bytes());
+            rec[6..10].copy_from_slice(&extent.to_be_bytes());
+            rec[10..14].copy_from_slice(&size.to_le_bytes());
+            rec[14..18].copy_from_slice(&size.to_be_bytes());
+            rec[18..25].copy_from_slice(&[year, 1, 2, 3, 4, 5, 4]);
+            rec[25] = flags;
+            rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+            rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+            rec[32] = name.len() as u8;
+            rec[33..].copy_from_slice(name);
+            if rec.len() % 2 == 1 {
+                rec.push(0);
+            }
+            if tf {
+                rec.extend_from_slice(b"TF");
+                rec.push(12);
+                rec.push(1);
+                rec.push(0b0000_0010);
+                rec.extend_from_slice(&[year, 1, 2, 3, 4, 5, 4]);
+            }
+            rec[0] = rec.len() as u8;
+            rec
+        }
+        let mut iso = vec![0u8; 22 * 2048];
+        for (index, kind, root_extent) in [(16usize, 1u8, 19u32), (17, 2, 20)] {
+            let base = index * 2048;
+            iso[base] = kind;
+            iso[base + 1..base + 6].copy_from_slice(b"CD001");
+            iso[base + 6] = 1;
+            both32(&mut iso, base + 80, 22);
+            both16(&mut iso, base + 120, 1);
+            both16(&mut iso, base + 124, 1);
+            both16(&mut iso, base + 128, 2048);
+            both32(&mut iso, base + 132, 10);
+            let root = record(root_extent, 2048, 2, &[0], year, false);
+            iso[base + 156..base + 156 + root.len()].copy_from_slice(&root);
+            for field in [813usize, 830, 847, 864] {
+                iso[base + field..base + field + 16].copy_from_slice(stamp.as_bytes());
+                iso[base + field + 16] = 4;
+            }
+            if kind == 2 {
+                iso[base + 88..base + 91].copy_from_slice(b"%/@");
+            }
+        }
+        let term = 18 * 2048;
+        iso[term] = 255;
+        iso[term + 1..term + 6].copy_from_slice(b"CD001");
+        iso[term + 6] = 1;
+        // Primary root directory at sector 19.
+        let mut offset = 19 * 2048;
+        for rec in [
+            record(19, 2048, 2, &[0], year, true),
+            record(19, 2048, 2, &[1], year, true),
+            record(21, 5, 0, b"FILE.TXT;1", year, true),
+        ] {
+            iso[offset..offset + rec.len()].copy_from_slice(&rec);
+            offset += rec.len();
+        }
+        // Joliet root directory at sector 20.
+        let joliet_name: Vec<u8> = "file.txt"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        let mut offset = 20 * 2048;
+        for rec in [
+            record(20, 2048, 2, &[0], year, false),
+            record(20, 2048, 2, &[1], year, false),
+            record(21, 5, 0, &joliet_name, year, false),
+        ] {
+            iso[offset..offset + rec.len()].copy_from_slice(&rec);
+            offset += rec.len();
+        }
+        iso[21 * 2048..21 * 2048 + 5].copy_from_slice(b"hello");
+        iso
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn productcompose_tree_pin_internal_bytes_deterministic() {
+        use std::os::unix::fs::PermissionsExt;
+        // Two perturbed trees: every modelled internal
+        // timestamp differs, the pinned bytes must not.
+        let build = |name: &str, wall: u64, year: u8, stamp: &str| {
+            let root = temp_root(name);
+            let other = root.join("OTHER");
+            let repodata = other.join("product/repodata");
+            std::fs::create_dir_all(&repodata).unwrap();
+            std::fs::create_dir_all(other.join("product/media.1")).unwrap();
+            let primary = format!(
+                "<metadata packages=\"1\"><package><name>demo</name>\
+                 <time file=\"{wall}\" build=\"{wall}\"/></package></metadata>"
+            );
+            let mut encoder = flate2::GzBuilder::new()
+                .mtime(wall as u32)
+                .filename("primary.xml")
+                .comment("wall")
+                .write(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(primary.as_bytes()).unwrap();
+            std::fs::write(
+                repodata.join("abc-primary.xml.gz"),
+                encoder.finish().unwrap(),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                repodata.join("abc-primary.xml.gz"),
+                std::fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+            std::fs::write(
+                repodata.join("def-filelists.xml"),
+                format!(
+                    "<filelists packages=\"1\"><package><version ver=\"1\"/>\
+                     <time file=\"{wall}\" build=\"{wall}\"/></package></filelists>"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                repodata.join("repomd.xml"),
+                format!(
+                    "<repomd><revision>{wall}</revision>\
+                     <data type=\"primary\"><checksum type=\"sha256\">{}</checksum>\
+                     <open-checksum type=\"sha256\">{}</open-checksum>\
+                     <location href=\"repodata/abc-primary.xml.gz\"/>\
+                     <timestamp>{wall}</timestamp><size>1</size><open-size>2</open-size></data>\
+                     <data type=\"filelists\"><checksum type=\"sha256\">{}</checksum>\
+                     <location href=\"repodata/def-filelists.xml\"/>\
+                     <timestamp>{wall}</timestamp><size>3</size></data></repomd>",
+                    "0".repeat(64),
+                    "1".repeat(64),
+                    "2".repeat(64)
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                other.join("product/media.1/media"),
+                format!("openSUSE\nproduct\n1\n{wall}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                other.join("product/content"),
+                format!("PRODUCT product\nTIMESTAMP {wall}\n"),
+            )
+            .unwrap();
+            std::fs::write(other.join("disc.iso"), minimal_iso(year, stamp)).unwrap();
+            std::fs::write(
+                other.join("disc.iso.sha256"),
+                format!("{}  disc.iso\n", "0".repeat(64)),
+            )
+            .unwrap();
+            std::fs::write(
+                other.join("disc.iso.sha512"),
+                format!("{} *disc.iso\n", "0".repeat(128)),
+            )
+            .unwrap();
+            std::fs::write(other.join("disc.sha256"), format!("{}\n", "0".repeat(64))).unwrap();
+            std::fs::write(
+                other.join("summary.report"),
+                format!(
+                    "<report date=\"{wall}\"><timestamp>{wall}</timestamp>\
+                     <generated>{stamp}</generated></report>"
+                ),
+            )
+            .unwrap();
+            let pool = root.join("pool.rpm");
+            std::fs::write(&pool, b"rpm").unwrap();
+            set_mtime(&pool, wall).unwrap();
+            std::fs::hard_link(&pool, other.join("product/pool.rpm")).unwrap();
+            root
+        };
+        let collect = |dir: &Path| {
+            fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() && !is_symlink(&path) {
+                        walk(&path, base, out);
+                    } else if path.is_file() && !is_symlink(&path) {
+                        out.insert(
+                            path.strip_prefix(base)
+                                .unwrap()
+                                .to_string_lossy()
+                                .into_owned(),
+                            std::fs::read(&path).unwrap(),
+                        );
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            walk(dir, dir, &mut out);
+            out
+        };
+        let epoch = 1_767_225_600u64;
+        let mut pinned_trees = Vec::new();
+        for (name, wall, year, stamp) in [
+            (
+                "pin-internal-a",
+                1_700_000_000u64,
+                123u8,
+                "2023111422132000",
+            ),
+            ("pin-internal-b", 1_600_000_000, 120, "2020091312264000"),
+        ] {
+            let root = build(name, wall, year, stamp);
+            let log = run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                &root,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(log.contains("pool.rpm"), "{log}");
+            let other = root.join("OTHER");
+            // Pool inode untouched.
+            assert_eq!(
+                std::fs::metadata(root.join("pool.rpm"))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                wall
+            );
+            // Repomd regenerated over the pinned data.
+            let repomd =
+                std::fs::read_to_string(other.join("product/repodata/repomd.xml")).unwrap();
+            assert!(
+                repomd.contains(&format!("<revision>{epoch}</revision>")),
+                "{repomd}"
+            );
+            assert!(
+                repomd.contains(
+                    &sha256_hex(&other.join("product/repodata/abc-primary.xml.gz")).unwrap()
+                ),
+                "{repomd}"
+            );
+            // Sidecars regenerated over the pinned iso.
+            let sidecar = std::fs::read_to_string(other.join("disc.iso.sha256")).unwrap();
+            assert!(
+                sidecar.starts_with(&sha256_hex(&other.join("disc.iso")).unwrap()),
+                "{sidecar}"
+            );
+            let bare = std::fs::read_to_string(other.join("disc.sha256")).unwrap();
+            assert_eq!(
+                bare.trim(),
+                sha256_hex(&other.join("disc.iso")).unwrap(),
+                "bare digest sidecar regenerated"
+            );
+            // Gzip header pinned, no name or comment.
+            let gz = std::fs::read(other.join("product/repodata/abc-primary.xml.gz")).unwrap();
+            assert_eq!(&gz[3..4], &[0], "gzip flags");
+            assert_eq!(
+                u32::from_le_bytes(gz[4..8].try_into().unwrap()),
+                epoch as u32,
+                "gzip mtime"
+            );
+            let mut primary = String::new();
+            flate2::read::GzDecoder::new(gz.as_slice())
+                .read_to_string(&mut primary)
+                .unwrap();
+            assert!(primary.contains(&format!("file=\"{epoch}\"")), "{primary}");
+            // Tree mode preserved, top mode pinned.
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode(&other.join("product/repodata/abc-primary.xml.gz")),
+                0o640
+            );
+            assert_eq!(mode(&other.join("disc.iso")), 0o644);
+            pinned_trees.push(collect(&other));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        for (name, bytes) in &pinned_trees[0] {
+            let other = &pinned_trees[1][name];
+            assert!(
+                bytes == other,
+                "pinned bytes differ for {name}: lengths {} vs {}, first diff at {:?}",
+                bytes.len(),
+                other.len(),
+                bytes.iter().zip(other).position(|(a, b)| a != b)
+            );
+        }
+        let report = String::from_utf8(pinned_trees[0]["summary.report"].clone()).unwrap();
+        assert!(report.contains("1767225600"), "{report}");
+        assert!(report.contains("2026010100000000"), "{report}");
+        let iso = &pinned_trees[0]["disc.iso"];
+        assert!(
+            iso.windows(16).any(|window| window == b"2026010100000000"),
+            "iso descriptor date pinned"
+        );
+        assert!(
+            iso.windows(7)
+                .any(|window| window == [126, 1, 1, 0, 0, 0, 0]),
+            "iso record date pinned"
+        );
+    }
+
+    #[test]
+    fn productcompose_iso_ce_continuation_tf_pins() {
+        // A Rock Ridge TF entry carried in a CE
+        // continuation area pins like an in-record one.
+        let mut iso = minimal_iso(124, "2024010203040500");
+        fn record(extent: u32, size: u32, flags: u8, name: &[u8], system_use: &[u8]) -> Vec<u8> {
+            let mut rec = vec![0u8; 33 + name.len()];
+            rec[2..6].copy_from_slice(&extent.to_le_bytes());
+            rec[6..10].copy_from_slice(&extent.to_be_bytes());
+            rec[10..14].copy_from_slice(&size.to_le_bytes());
+            rec[14..18].copy_from_slice(&size.to_be_bytes());
+            rec[18..25].copy_from_slice(&[124, 1, 2, 3, 4, 5, 4]);
+            rec[25] = flags;
+            rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+            rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+            rec[32] = name.len() as u8;
+            rec[33..].copy_from_slice(name);
+            if rec.len() % 2 == 1 {
+                rec.push(0);
+            }
+            rec.extend_from_slice(system_use);
+            rec[0] = rec.len() as u8;
+            rec
+        }
+        let mut ce = b"CE".to_vec();
+        ce.push(28);
+        ce.push(1);
+        for value in [21u32, 100, 12] {
+            ce.extend_from_slice(&value.to_le_bytes());
+            ce.extend_from_slice(&value.to_be_bytes());
+        }
+        iso[19 * 2048..20 * 2048].fill(0);
+        let mut offset = 19 * 2048;
+        for rec in [
+            record(19, 2048, 2, &[0], &ce),
+            record(19, 2048, 2, &[1], &[]),
+            record(21, 5, 0, b"FILE.TXT;1", &[]),
+        ] {
+            iso[offset..offset + rec.len()].copy_from_slice(&rec);
+            offset += rec.len();
+        }
+        let tf_at = 21 * 2048 + 100;
+        iso[tf_at..tf_at + 2].copy_from_slice(b"TF");
+        iso[tf_at + 2] = 12;
+        iso[tf_at + 3] = 1;
+        iso[tf_at + 4] = 0b0000_0010;
+        iso[tf_at + 5..tf_at + 12].copy_from_slice(&[124, 1, 2, 3, 4, 5, 4]);
+        let root = temp_root("pin-iso-ce");
+        let path = root.join("disc.iso");
+        std::fs::write(&path, &iso).unwrap();
+        let patches = pc_pin_iso(&path, "disc.iso", 1_767_225_600).unwrap();
+        assert_eq!(
+            patches.get(&((tf_at + 5) as u64)).map(Vec::as_slice),
+            Some([126, 1, 1, 0, 0, 0, 0].as_slice()),
+            "CE TF timestamp pinned"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn productcompose_tree_pin_refuses_as_found_and_unmodelled() {
+        let epoch = 1_767_225_600u64;
+        let run = |root: &Path| {
+            run_image_operation(
+                &ImageOperation::OutputPin {
+                    dirs: vec![posix("/OTHER")],
+                    epoch,
+                    tree: true,
+                },
+                root,
+                &BTreeMap::new(),
+            )
+        };
+        let case = |name: &str, setup: &dyn Fn(&Path, &Path), needle: &str| {
+            let root = temp_root(name);
+            let other = root.join("OTHER");
+            std::fs::create_dir_all(&other).unwrap();
+            setup(&root, &other);
+            let error = run(&root).unwrap_err();
+            assert!(error.contains(needle), "{name}: {error}");
+            let _ = std::fs::remove_dir_all(&root);
+        };
+        case("pin-refuse-empty", &|_root, _other| {}, "empty");
+        case(
+            "pin-refuse-top-link",
+            &|_root, other| {
+                std::fs::write(other.join("disc.iso"), minimal_iso(124, "2024010203040500"))
+                    .unwrap();
+                std::os::unix::fs::symlink("disc.iso", other.join("link.iso")).unwrap();
+            },
+            "link.iso",
+        );
+        case(
+            "pin-refuse-top-hardlink",
+            &|root, other| {
+                let pool = root.join("pool.iso");
+                std::fs::write(&pool, minimal_iso(124, "2024010203040500")).unwrap();
+                std::fs::hard_link(&pool, other.join("disc.iso")).unwrap();
+            },
+            "disc.iso",
+        );
+        case(
+            "pin-refuse-fifo",
+            &|_root, other| {
+                std::fs::create_dir_all(other.join("product")).unwrap();
+                let status = std::process::Command::new("mkfifo")
+                    .arg(other.join("product/pipe"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            },
+            "pipe",
+        );
+        case(
+            "pin-refuse-bad-iso",
+            &|_root, other| {
+                std::fs::write(other.join("disc.iso"), b"not an iso").unwrap();
+            },
+            "disc.iso",
+        );
+        case(
+            "pin-refuse-hardlinked-repodata",
+            &|root, other| {
+                let repodata = other.join("product/repodata");
+                std::fs::create_dir_all(&repodata).unwrap();
+                let pool = root.join("primary.xml");
+                std::fs::write(
+                    &pool,
+                    "<metadata><package><time file=\"1700000000\" \
+                     build=\"1700000000\"/></package></metadata>",
+                )
+                .unwrap();
+                std::fs::hard_link(&pool, repodata.join("abc-primary.xml")).unwrap();
+            },
+            "abc-primary.xml",
+        );
+        case(
+            "pin-refuse-checksum-shape",
+            &|_root, other| {
+                std::fs::write(other.join("disc.iso"), minimal_iso(124, "2024010203040500"))
+                    .unwrap();
+                std::fs::write(other.join("disc.iso.sha256"), "not-a-digest disc.iso\n").unwrap();
+            },
+            "disc.iso.sha256",
+        );
+        case(
+            "pin-refuse-report-stamp",
+            &|_root, other| {
+                std::fs::write(
+                    other.join("summary.report"),
+                    "<report><note>2024-01-02T03:04:05Z</note></report>",
+                )
+                .unwrap();
+            },
+            "summary.report",
+        );
     }
 }

@@ -163,23 +163,27 @@
 //! the epoch mtime, removing any pre-existing stamp
 //! first so no ambient mode or symlink target survives
 //! the write. Between the composer and the milestone
-//! writer the writer-owned output shape pins: every
-//! output file, directory, and symlink mtime stamps
-//! at the epoch (a tree file hardlinked to the package
-//! pool keeps the pool mtime instead of mutating the
-//! shared inode), top-level iso/report/checksum files
-//! pin mode 0644 and the product directory 0755, and
-//! a special file anywhere in the output or a
-//! top-level symlink or hardlinked regular file pins
-//! as found, recorded by name instead of failing the
-//! pin or passing silent. The tree file contents, iso, and
-//! report bytes stay product-composer's own: a
-//! composer-internal timestamp or ordering inside
-//! them (repodata, iso volume and file timestamps,
-//! report stamps) the environment and umask do not
-//! reach is a gap; the perturbed-rerun gate detects it
-//! only when the chosen perturbations trigger it in the
-//! compared outputs.
+//! writer the output shape and the modelled internal
+//! bytes pin: every output file, directory, and
+//! symlink mtime stamps at the epoch (a tree file
+//! hardlinked to the package pool keeps the pool
+//! mtime instead of mutating the shared inode, and
+//! refuses when its bytes would be rewritten),
+//! top-level iso/report/checksum files pin mode 0644
+//! and the product directory 0755, repodata
+//! timestamps and gzip headers pin with repomd
+//! checksums and sizes regenerated over the pinned
+//! data, media and content timestamp lines pin,
+//! report date/time stamps pin, iso volume
+//! descriptor, directory record, and Rock Ridge TF
+//! dates pin, and checksum sidecars naming a pinned
+//! file regenerate. A special file anywhere in the
+//! output, a top-level symlink or hardlinked regular
+//! file, an empty output, and an unmodelled shape in
+//! a modelled position (a malformed iso, an
+//! unmodelled report stamp, a checksum shape naming
+//! a pinned file) refuse by name instead of passing
+//! with composer-internal bytes unpinned.
 //! An epoch-less plan is the stock shape exactly; no
 //! epoch is invented.
 
@@ -2140,11 +2144,13 @@ fn reproducible_step_env(
 /// symlink mtime in the output tree stamps at the
 /// epoch except a tree file hardlinked to the package
 /// pool, top-level regular files pin mode 0644 and
-/// top-level directories 0755. Shapes the pin cannot
-/// stamp writer-owned -- a top-level symlink or
-/// hardlinked regular file, a special file anywhere
-/// in the tree, an empty output -- record by name
-/// and leave as found instead of refusing.
+/// top-level directories 0755, and the modelled
+/// internal bytes (repodata, media/content, report,
+/// iso, checksum sidecars) pin to the epoch. Shapes
+/// the pin cannot stamp writer-owned -- a top-level
+/// symlink or hardlinked regular file, a special
+/// file anywhere in the tree, an empty output, an
+/// unmodelled internal shape -- refuse by name.
 fn output_pin_step(other: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
     operation_step(
         "productcompose-output-pin",
@@ -2916,10 +2922,11 @@ packagesets:
         // Writer-level proof: the output pin stamps every
         // file, directory, and symlink mtime at the epoch,
         // pins top-level file/directory modes, preserves
-        // tree file modes, and leaves a hardlinked pool
-        // file's shared inode untouched. A top-level
-        // symlink or hardlink, a special file, and an
-        // empty output record by name and leave as found.
+        // tree file modes, pins the modelled internal
+        // bytes, and leaves a hardlinked pool file's
+        // shared inode untouched. A top-level symlink
+        // or hardlink, a special file, and an empty
+        // output refuse by name.
         let text = format!("{RECIPE}milestone: Beta1\n");
         let (dir, request) = request_with(&text);
         let request = request.with_source_date_epoch(1_767_225_600).unwrap();
@@ -2946,13 +2953,78 @@ packagesets:
                 &dir,
             )
         };
+        // Minimal ISO9660 image with wall descriptor and
+        // record dates for the internal pin.
+        let minimal_iso = || {
+            fn both32(out: &mut [u8], offset: usize, value: u32) {
+                out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                out[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+            }
+            fn both16(out: &mut [u8], offset: usize, value: u16) {
+                out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                out[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            fn record(extent: u32, size: u32, flags: u8, name: &[u8]) -> Vec<u8> {
+                let mut rec = vec![0u8; 33 + name.len()];
+                rec[2..6].copy_from_slice(&extent.to_le_bytes());
+                rec[6..10].copy_from_slice(&extent.to_be_bytes());
+                rec[10..14].copy_from_slice(&size.to_le_bytes());
+                rec[14..18].copy_from_slice(&size.to_be_bytes());
+                rec[18..25].copy_from_slice(&[124, 1, 2, 3, 4, 5, 4]);
+                rec[25] = flags;
+                rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+                rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+                rec[32] = name.len() as u8;
+                rec[33..].copy_from_slice(name);
+                if rec.len() % 2 == 1 {
+                    rec.push(0);
+                }
+                rec[0] = rec.len() as u8;
+                rec
+            }
+            let mut iso = vec![0u8; 20 * 2048];
+            let base = 16 * 2048;
+            iso[base] = 1;
+            iso[base + 1..base + 6].copy_from_slice(b"CD001");
+            iso[base + 6] = 1;
+            both32(&mut iso, base + 80, 20);
+            both16(&mut iso, base + 128, 2048);
+            let root = record(18, 2048, 2, &[0]);
+            iso[base + 156..base + 156 + root.len()].copy_from_slice(&root);
+            for field in [813usize, 830, 847, 864] {
+                iso[base + field..base + field + 16].copy_from_slice(b"2024010203040500");
+                iso[base + field + 16] = 4;
+            }
+            let term = 17 * 2048;
+            iso[term] = 255;
+            iso[term + 1..term + 6].copy_from_slice(b"CD001");
+            iso[term + 6] = 1;
+            let mut offset = 18 * 2048;
+            for rec in [
+                record(18, 2048, 2, &[0]),
+                record(18, 2048, 2, &[1]),
+                record(19, 5, 0, b"FILE.TXT;1"),
+            ] {
+                iso[offset..offset + rec.len()].copy_from_slice(&rec);
+                offset += rec.len();
+            }
+            iso
+        };
         let other = dir.join("other");
         std::fs::create_dir_all(other.join("example/repodata")).unwrap();
-        std::fs::write(other.join("example/repodata/repomd.xml"), "<repomd/>").unwrap();
+        std::fs::write(
+            other.join("example/repodata/repomd.xml"),
+            "<repomd><revision>1700000000</revision></repomd>",
+        )
+        .unwrap();
         std::fs::write(other.join("example/boot.sh"), "#!/bin/sh\n").unwrap();
-        std::fs::write(other.join("disc.iso"), "iso").unwrap();
-        std::fs::write(other.join("-disc.iso"), "iso").unwrap();
-        std::fs::write(other.join("summary.report"), "report").unwrap();
+        std::fs::write(other.join("disc.iso"), minimal_iso()).unwrap();
+        std::fs::write(other.join("-disc.iso"), minimal_iso()).unwrap();
+        std::fs::write(
+            other.join("summary.report"),
+            "<report date=\"1700000000\"/>",
+        )
+        .unwrap();
         std::fs::write(other.join(".hidden"), "hidden").unwrap();
         std::os::unix::fs::symlink("repodata/repomd.xml", other.join("example/link.xml")).unwrap();
         let pool = dir.join("pool.rpm");
@@ -3054,23 +3126,36 @@ packagesets:
             pool_mtime,
             "hardlinked tree file keeps the pool mtime"
         );
-        // As-found shapes record by name instead of
-        // failing: a top-level symlink, a special file
-        // in the tree, and an empty output.
+        // Modelled internal bytes pin to the epoch.
+        let repomd = std::fs::read_to_string(other.join("example/repodata/repomd.xml")).unwrap();
+        assert!(
+            repomd.contains("<revision>1767225600</revision>"),
+            "{repomd}"
+        );
+        let report = std::fs::read_to_string(other.join("summary.report")).unwrap();
+        assert!(report.contains("1767225600"), "{report}");
+        let iso = std::fs::read(other.join("disc.iso")).unwrap();
+        assert!(
+            iso.windows(16).any(|window| window == b"2026010100000000"),
+            "iso descriptor date pinned"
+        );
+        // As-found shapes refuse by name: a top-level
+        // symlink, a special file in the tree, and an
+        // empty output.
         let as_found = |name: &str, setup: &dyn Fn(&std::path::Path), needle: &str| {
             let out = dir.join(name);
             std::fs::create_dir_all(&out).unwrap();
             setup(&out);
-            let log = run_pin(name).unwrap_or_else(|error| panic!("{name} records: {error}"));
-            assert!(log.contains(needle), "{name}: {log}");
+            let error = run_pin(name).unwrap_err();
+            assert!(error.contains(needle), "{name}: {error}");
         };
         as_found(
             "as-found-symlink",
             &|out| {
-                std::fs::write(out.join("disc.iso"), "iso").unwrap();
+                std::fs::write(out.join("disc.iso"), minimal_iso()).unwrap();
                 std::os::unix::fs::symlink("disc.iso", out.join("link.iso")).unwrap();
             },
-            "link.iso: top-level symlink left as found",
+            "link.iso: top-level symlink",
         );
         as_found(
             "as-found-fifo",
@@ -3082,22 +3167,18 @@ packagesets:
                     .unwrap();
                 assert!(status.success());
             },
-            "pipe: special file left as found",
+            "pipe: special file",
         );
-        as_found(
-            "as-found-empty",
-            &|_out| {},
-            "no productcompose output pinned",
-        );
-        // A top-level hardlink stays as found: chmod
-        // would mutate the shared pool inode and the
-        // mtime pin skips hardlinked files, so neither
-        // shape leg can pin it writer-owned.
+        as_found("as-found-empty", &|_out| {}, "empty");
+        // A top-level hardlink refuses: chmod would
+        // mutate the shared pool inode and the mtime
+        // pin skips hardlinked files, so neither shape
+        // leg can pin it writer-owned.
         let out = dir.join("as-found-hardlink");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::hard_link(&pool, out.join("disc.iso")).unwrap();
-        let log = run_pin("as-found-hardlink").expect("top-level hardlink records");
-        assert!(log.contains("hardlinked"), "{log}");
+        let error = run_pin("as-found-hardlink").unwrap_err();
+        assert!(error.contains("hardlinked"), "{error}");
         assert_eq!(mode_mtime(&pool).1, pool_mtime, "pool inode untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2081,12 +2081,13 @@ assert compare_mod.rpmcrab_json_problems(
         '"status": "pass"', '"status": "signal"'
     ).replace(
         '"exit_code": 0', '"exit_code": null, "signal": 0'),
-    FALLBACK_LOG)
+    FALLBACK_LOG) == ["rpmcrab.json rpmlint signal record shape"]
 assert compare_mod.rpmcrab_json_problems(
     FALLBACK_JSON.replace(
         '"status": "pass"', '"status": "error"'
     ).replace('"exit_code": 0, ', ''),
-    FALLBACK_LOG)
+    FALLBACK_LOG) == [
+        "rpmcrab.json rpmlint status disagrees with exit_code"]
 # A legitimate old-distro skip: the engine arm's machine
 # record is an absent status with exit 0 and its log is
 # just the note, beside the stock arm's full lint. The

@@ -1123,8 +1123,13 @@ impl RpmBackend {
         // capture files untouched), the raw log and
         // rpmlint's exit verdict are recorded — the
         // report is never parsed — and the build
-        // proceeds (`allow_failure`: rpmlint's exit is
-        // evidence, not a gate); both tools absent
+        // proceeds (`AllowExit`: rpmlint's exit is
+        // evidence, not a gate, but an executor error is
+        // indeterminate and fails \u2014 the container
+        // presence probe cannot prove rpmcrab absent, or
+        // rpmlint itself cannot be judged \u2014 never
+        // leaving the primary skip record with no
+        // verdict); both tools absent
         // publishes the explicit no-validator note.
         // New distros provision rpmcrab and get no
         // fallback step: absence there stays the
@@ -1159,7 +1164,7 @@ impl RpmBackend {
                 BuildCommand::new_typed("/usr/bin/rpmlint", rpmlint_args)?,
             )
             .with_output_capture(capture)
-            .with_allow_failure(true)
+            .with_failure_policy(buildcrab_core::install::FailurePolicy::AllowExit)
             .with_run_if_program_absent("/usr/bin/rpmcrab");
             if let Some(env) = &epoch_env {
                 step = step.with_env(env.clone());
@@ -3168,6 +3173,23 @@ stray prose
                 "post-mkbaselibs-checks",
                 "modulemd"
             ]
+        );
+        // The fallback's exit is advisory, its executor
+        // errors are not: an indeterminate presence
+        // probe must fail rather than leave the primary
+        // skip record standing with no verdict.
+        let fallback = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmlint-fallback")
+            .unwrap();
+        assert_eq!(
+            fallback.failure_policy,
+            buildcrab_core::install::FailurePolicy::AllowExit
+        );
+        assert_eq!(
+            fallback.run_if_program_absent.as_deref(),
+            Some("/usr/bin/rpmcrab")
         );
         // Hook steps run only regular executable files:
         // a subdirectory in a hook directory is searchable

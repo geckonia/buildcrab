@@ -4560,7 +4560,10 @@ fn baselibs_step(
 /// The post-build lintian step: typed argv `lintian -i`
 /// over the `.changes` file, findings recorded as a
 /// machine JSON record in the log and never failing the
-/// build. The stamped form names its `.changes` exactly;
+/// build (`AllowAny`: the step is wholly optional and
+/// owes no artifact, unlike a validator fallback owing
+/// a verdict record). The stamped form names its
+/// `.changes` exactly;
 /// the other forms glob `*.changes` through executor
 /// argv expansion. Runs as the build user, no login
 /// shell.
@@ -4573,7 +4576,7 @@ fn lintian_step(artifact_dir: &Path, exact_changes: Option<String>) -> Result<St
         "lintian",
         BuildCommand::new("lintian", vec!["-i".into(), changes])?,
     )
-    .with_allow_failure(true)
+    .with_failure_policy(buildcrab_core::install::FailurePolicy::AllowAny)
     .with_output_record("lintian")
     .with_expand_argv_globs(true);
     if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
@@ -9503,7 +9506,10 @@ mod tests {
         assert_eq!(steps[2].id, "deb-build-date-pin");
         assert_eq!(steps[3].id, "lintian");
         assert_eq!(steps[3].command.program(), "lintian");
-        assert!(steps[3].allow_failure);
+        assert_eq!(
+            steps[3].failure_policy,
+            buildcrab_core::install::FailurePolicy::AllowAny
+        );
         assert_eq!(steps[3].output_record.as_deref(), Some("lintian"));
         assert!(steps[3].expand_argv_globs);
         assert!(steps.iter().all(|step| !step.login_shell));

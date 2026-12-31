@@ -139,6 +139,26 @@ pub enum CaptureRender {
     RpmlintRecord,
 }
 
+impl CaptureRender {
+    /// Whether `exit_code` is a judged lint verdict for
+    /// this render: pass or findings, the exits whose
+    /// evidence is the captured report itself. A capture
+    /// problem beside a verdict exit fails the step with
+    /// exit 1 instead of leaving the verdict standing
+    /// over a lost report; a fatal tool exit already
+    /// carries its verdict and keeps it. rpmlint's
+    /// findings exits are 64 and 66, rpmcrab's is 64; a
+    /// verbatim capture has no findings verdict, only
+    /// success beside a lost report fails.
+    fn verdict_exit(self, exit_code: Option<i32>) -> bool {
+        match self {
+            CaptureRender::RpmlintRecord => matches!(exit_code, Some(0 | 64 | 66)),
+            CaptureRender::RpmcrabJson => matches!(exit_code, Some(0 | 64)),
+            CaptureRender::Verbatim => matches!(exit_code, Some(0)),
+        }
+    }
+}
+
 /// The judged state of a step program where the step
 /// would resolve it, shared by every executor so absent
 /// and present-but-broken mean the same in each.
@@ -569,6 +589,41 @@ impl StepOp {
     }
 }
 
+/// Which step failures execution continues past.
+///
+/// A judged outcome (an exit code or a signal) and an
+/// executor error (the step could not run, or a probe
+/// could not prove its condition) are different
+/// failures: the first is a verdict, the second is
+/// indeterminate \u2014 no verdict was reached and any
+/// artifact the step owed is missing. A step whose
+/// exit is advisory evidence but which owes a verdict
+/// or artifact declares `AllowExit`; only a wholly
+/// optional step, owing neither, declares `AllowAny`.
+/// A timeout is indeterminate under every policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FailurePolicy {
+    /// Any failure fails execution.
+    #[default]
+    Fail,
+    /// A judged exit/signal failure is recorded and
+    /// execution continues; an executor error fails.
+    AllowExit,
+    /// Exit and executor failures are both recorded
+    /// and execution continues.
+    AllowAny,
+}
+
+impl FailurePolicy {
+    fn allows_exit(self) -> bool {
+        !matches!(self, FailurePolicy::Fail)
+    }
+
+    fn allows_executor(self) -> bool {
+        matches!(self, FailurePolicy::AllowAny)
+    }
+}
+
 /// One plan step: typed argv run inside the prepared root,
 /// or on the engine host when it declares `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,8 +645,9 @@ pub struct Step {
     /// root. Use [`Step::effective_workdir`], the one
     /// definition of this rule.
     pub workdir: Option<PosixPath>,
-    /// A failing step is recorded and execution continues.
-    pub allow_failure: bool,
+    /// Which failures of this step execution continues
+    /// past (see [`FailurePolicy`]).
+    pub failure_policy: FailurePolicy,
     /// The step creates its own user namespace (flatpak's
     /// bubblewrap sandbox). The container executor disables
     /// the SELinux label and unmasks /proc for that invocation
@@ -614,8 +670,8 @@ pub struct Step {
     /// without `nested_userns` refuses there.
     /// Undeclared steps never get it.
     pub sys_chroot: bool,
-    /// The step runs even after an earlier step failed without
-    /// `allow_failure` (wrapup semantics: stock obs-build still
+    /// The step runs even after an earlier step failed
+    /// unallowed (wrapup semantics: stock obs-build still
     /// packs the compiler-cache archive after a failed build).
     /// The first failure remains the reported result; an
     /// always-run step's own failure is recorded in the
@@ -762,7 +818,7 @@ impl Step {
             run_as: RunAs::Root,
             env: BTreeMap::new(),
             workdir: None,
-            allow_failure: false,
+            failure_policy: FailurePolicy::Fail,
             nested_userns: false,
             sys_chroot: false,
             always_run: false,
@@ -820,8 +876,8 @@ impl Step {
         self.workdir.clone().unwrap_or_else(PosixPath::root)
     }
 
-    pub fn with_allow_failure(mut self, allow_failure: bool) -> Self {
-        self.allow_failure = allow_failure;
+    pub fn with_failure_policy(mut self, failure_policy: FailurePolicy) -> Self {
+        self.failure_policy = failure_policy;
         self
     }
 
@@ -2371,7 +2427,7 @@ impl PreparedOutputCapture {
                             report
                         }
                         Err(reason) => {
-                            if matches!(outcome.exit_code, Some(0) | Some(64)) {
+                            if self.capture.render.verdict_exit(outcome.exit_code) {
                                 problems.push(format!(
                                     "{}: rpmcrab present but broken: {reason}",
                                     self.step_id
@@ -2448,10 +2504,13 @@ impl PreparedOutputCapture {
         }
         self.cleanup_spool();
         let mut output = self.framed(&replay);
-        // Spool problems fail a lint verdict; a fatal
-        // tool exit already carries its verdict and keeps
-        // it, with the problem named. Render notes never
-        // change the verdict.
+        // Capture problems fail a lint verdict (see
+        // `CaptureRender::verdict_exit`); a fatal tool
+        // exit already carries its verdict and keeps it,
+        // with the problem named. No exit at all (a
+        // signal) leaves no verdict standing over a lost
+        // capture either. Render notes never change the
+        // verdict.
         let mut exit_code = outcome.exit_code;
         let mut signal = outcome.signal;
         for problem in notes.iter().chain(problems.iter()).chain(failures.iter()) {
@@ -2462,7 +2521,9 @@ impl PreparedOutputCapture {
             output.push('\n');
         }
         if !failures.is_empty()
-            || (!problems.is_empty() && matches!(outcome.exit_code, Some(0) | Some(64) | None))
+            || (!problems.is_empty()
+                && (outcome.exit_code.is_none()
+                    || self.capture.render.verdict_exit(outcome.exit_code)))
         {
             exit_code = Some(1);
             signal = None;
@@ -3199,8 +3260,8 @@ pub struct StepReport {
     /// a busy-spawn retry before it started.
     pub timed_out: bool,
     /// Executor failure for a step that could not run; set on an
-    /// allowed failure and on a post-failure always-run step,
-    /// where no exit code or signal exists.
+    /// allowed executor failure and on a post-failure always-run
+    /// step, where no exit code or signal exists.
     pub error: Option<ExecutorError>,
     pub duration: Duration,
     /// The step failed and the plan allowed continuing past it.
@@ -3436,8 +3497,9 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     inner(&pattern, &name)
 }
 
-/// Execute steps in order, failing on the first step that
-/// fails without `allow_failure`; later steps are skipped
+/// Execute steps in order, failing on the first step whose
+/// failure its [`FailurePolicy`] does not allow; later steps
+/// are skipped
 /// except `always_run` steps, which still execute (wrapup),
 /// with the first failure remaining the reported result. Each stage times itself through
 /// the shared stage timer; step results count by stage. `deadline`
@@ -3508,7 +3570,11 @@ pub fn execute_steps(
                             timed_out: true,
                             error: None,
                             duration: Duration::ZERO,
-                            allowed_failure: remaining.allow_failure,
+                            // Never ran: a timeout is
+                            // indeterminate under every
+                            // policy, never an allowed
+                            // failure.
+                            allowed_failure: false,
                         });
                     }
                 }
@@ -3537,8 +3603,15 @@ pub fn execute_steps(
             Ok(outcome) => outcome,
             Err(error) => {
                 metrics.increment(&format!("step.{}.executor_failed", step.stage.name()));
-                if step.allow_failure || first_failure.is_some() {
-                    if step.allow_failure {
+                // An executor error is indeterminate: only
+                // `AllowAny` continues past it. `AllowExit`
+                // covers the judged exit alone, so an
+                // unprovable condition (the fallback
+                // validator's presence probe) fails the
+                // execution instead of leaving the primary
+                // skip record standing with no verdict.
+                if step.failure_policy.allows_executor() || first_failure.is_some() {
+                    if step.failure_policy.allows_executor() {
                         metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
                     }
                     completed.push(StepReport {
@@ -3551,7 +3624,7 @@ pub fn execute_steps(
                         timed_out: false,
                         error: Some(error),
                         duration: step_started.elapsed(),
-                        allowed_failure: step.allow_failure,
+                        allowed_failure: step.failure_policy.allows_executor(),
                     });
                     continue;
                 }
@@ -3597,10 +3670,12 @@ pub fn execute_steps(
                 duration,
                 allowed_failure: false,
             });
-        } else if (step.allow_failure && !outcome.timed_out) || first_failure.is_some() {
+        } else if (step.failure_policy.allows_exit() && !outcome.timed_out)
+            || first_failure.is_some()
+        {
             if outcome.timed_out {
                 metrics.increment(&format!("step.{}.timed_out", step.stage.name()));
-            } else if step.allow_failure {
+            } else if step.failure_policy.allows_exit() {
                 metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
             } else {
                 // Post-failure always-run outcome counts too;
@@ -3617,7 +3692,7 @@ pub fn execute_steps(
                 timed_out: outcome.timed_out,
                 error: None,
                 duration,
-                allowed_failure: step.allow_failure,
+                allowed_failure: step.failure_policy.allows_exit() && !outcome.timed_out,
             });
         } else {
             metrics.increment(&format!(
@@ -4101,7 +4176,7 @@ mod tests {
     #[test]
     fn allowed_executor_failure_is_recorded_and_execution_continues() {
         let plan = InstallPlan::new(vec![
-            step("optional", InstallPhase::Scriptlet).with_allow_failure(true),
+            step("optional", InstallPhase::Scriptlet).with_failure_policy(FailurePolicy::AllowAny),
             step("finalize", InstallPhase::Finalize),
         ])
         .unwrap();
@@ -4126,10 +4201,10 @@ mod tests {
     }
 
     #[test]
-    fn allowed_failure_is_recorded_and_execution_continues() {
+    fn allowed_exit_failure_is_recorded_and_execution_continues() {
         let plan = InstallPlan::new(vec![
             step("bulk", InstallPhase::Bulk),
-            step("optional", InstallPhase::Scriptlet).with_allow_failure(true),
+            step("optional", InstallPhase::Scriptlet).with_failure_policy(FailurePolicy::AllowExit),
             step("finalize", InstallPhase::Finalize),
         ])
         .unwrap();
@@ -4144,6 +4219,121 @@ mod tests {
         assert!(report.steps[1].allowed_failure);
         assert_eq!(report.steps[1].exit_code, Some(1));
         assert_eq!(counter(&metrics, "step.scriptlet.failed_allowed"), 1);
+    }
+
+    #[test]
+    fn allow_exit_failure_does_not_suppress_executor_errors() {
+        // The fallback-validator shape: the primary step
+        // recorded its skip, the fallback's exit is
+        // advisory (`AllowExit`), but its presence probe
+        // could not prove the primary absent \u2014 an
+        // executor error, indeterminate. Execution fails
+        // with that error instead of succeeding on the
+        // skip record alone with no fallback verdict,
+        // and later steps do not run.
+        let steps = vec![
+            Step::build(
+                "rpmlint",
+                BuildCommand::new("/usr/bin/rpmcrab", Vec::new()).unwrap(),
+            ),
+            Step::build(
+                "rpmlint-fallback",
+                BuildCommand::new("/usr/bin/rpmlint", Vec::new()).unwrap(),
+            )
+            .with_failure_policy(FailurePolicy::AllowExit)
+            .with_run_if_program_absent("/usr/bin/rpmcrab"),
+            Step::build(
+                "baselibs",
+                BuildCommand::new("/usr/bin/mkbaselibs", Vec::new()).unwrap(),
+            ),
+        ];
+        let mut executor = ScriptedExecutor::new(vec![
+            Ok(StepOutcome::exited(0)),
+            Err(ExecutorError::other(
+                "cannot prove program \"/usr/bin/rpmcrab\" present or absent \
+                 in the container image: probe exited Some(2)"
+                    .to_owned(),
+            )),
+        ]);
+        let metrics = Metrics::new();
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(executor.ran, ["rpmlint", "rpmlint-fallback"]);
+        assert_eq!(error.step_id(), "rpmlint-fallback");
+        assert!(
+            matches!(error, StepsError::ExecutorFailed { .. }),
+            "{error:?}"
+        );
+        let completed: Vec<&str> = error.completed().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(completed, ["rpmlint"]);
+        assert_eq!(counter(&metrics, "step.build.executor_failed"), 1);
+        assert_eq!(counter(&metrics, "step.build.failed_allowed"), 0);
+    }
+
+    #[test]
+    fn failure_policy_signal_timeout_and_post_failure_edges() {
+        // A signal is a judged outcome: AllowExit
+        // continues past it.
+        let plan = InstallPlan::new(vec![
+            step("optional", InstallPhase::Scriptlet).with_failure_policy(FailurePolicy::AllowExit),
+            step("finalize", InstallPhase::Finalize),
+        ])
+        .unwrap();
+        let mut executor = ScriptedExecutor::new(vec![
+            Ok(StepOutcome {
+                exit_code: None,
+                signal: Some(9),
+                ..Default::default()
+            }),
+            Ok(StepOutcome::exited(0)),
+        ]);
+        let metrics = Metrics::new();
+        let report = execute_plan(&plan, &mut executor, &metrics).unwrap();
+        assert_eq!(executor.ran, ["optional", "finalize"]);
+        assert!(report.steps[0].allowed_failure);
+        assert_eq!(report.steps[0].signal, Some(9));
+        // A timeout is indeterminate under every policy,
+        // AllowAny included.
+        let plan = InstallPlan::new(vec![
+            step("optional", InstallPhase::Scriptlet).with_failure_policy(FailurePolicy::AllowAny),
+            step("finalize", InstallPhase::Finalize),
+        ])
+        .unwrap();
+        let mut executor = ScriptedExecutor::new(vec![Ok(StepOutcome {
+            exit_code: None,
+            timed_out: true,
+            ..Default::default()
+        })]);
+        let metrics = Metrics::new();
+        let error = execute_plan(&plan, &mut executor, &metrics).unwrap_err();
+        assert_eq!(executor.ran, ["optional"]);
+        assert!(matches!(
+            error,
+            StepsError::StepFailed {
+                timed_out: true,
+                ..
+            }
+        ));
+        // Post-failure, an always-run AllowExit step's
+        // executor error is recorded without replacing
+        // the primary failure, and is not an allowed
+        // failure.
+        let steps = vec![
+            step("build", InstallPhase::Bulk),
+            step("wrapup", InstallPhase::Finalize)
+                .with_always_run(true)
+                .with_failure_policy(FailurePolicy::AllowExit),
+        ];
+        let mut executor = ScriptedExecutor::new(vec![
+            Ok(StepOutcome::exited(2)),
+            Err(ExecutorError::other("probe indeterminate".to_owned())),
+        ]);
+        let metrics = Metrics::new();
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(error.step_id(), "build");
+        assert_eq!(error.completed().len(), 1);
+        assert_eq!(error.completed()[0].id, "wrapup");
+        assert!(error.completed()[0].error.is_some());
+        assert!(!error.completed()[0].allowed_failure);
     }
 
     #[test]
@@ -4784,6 +4974,36 @@ mod tests {
         assert_eq!(record["log"], "rpmlint.log");
         assert!(record.get("findings").is_none(), "{record}");
         assert!(record.get("summary").is_none(), "{record}");
+        // The same findings exit over an incomplete spool:
+        // the report is lost and the declared set clears,
+        // so the step reports the capture failure (exit 1),
+        // never the 66 verdict standing over no report.
+        // Every verdict exit (0, 64, 66) behaves alike; a
+        // fatal tool exit keeps its own verdict.
+        for (exit_code, reported) in [(0, 1), (64, 1), (66, 1), (3, 3)] {
+            std::fs::write(root.join("OTHER/rpmlint.log"), "stale\n").unwrap();
+            std::fs::write(root.join("OTHER/rpmcrab.json"), "stale\n").unwrap();
+            let capture = prepared_capture(&step, &root);
+            let outcome = capture.publish(StepOutcome {
+                exit_code: Some(exit_code),
+                output: "bounded replay\n".to_owned(),
+                spool_error: Some("cannot spool captured output: full".to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                outcome.exit_code,
+                Some(reported),
+                "{exit_code}: {}",
+                outcome.output
+            );
+            assert!(
+                outcome.output.contains("spool incomplete"),
+                "{}",
+                outcome.output
+            );
+            assert!(!root.join("OTHER/rpmlint.log").exists(), "{exit_code}");
+            assert!(!root.join("OTHER/rpmcrab.json").exists(), "{exit_code}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

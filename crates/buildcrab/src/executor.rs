@@ -2393,7 +2393,9 @@ impl StepExecutor for RootExecutor {
         // stale declared outputs cleared.
         let abort_capture = || {
             if let Some(capture) = &capture {
-                let _ = capture.abort();
+                for line in capture.abort() {
+                    eprintln!("{line}");
+                }
             }
         };
         // Exact identity (real and effective) runs directly;
@@ -2634,12 +2636,16 @@ impl StepExecutor for RootExecutor {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         timed_out = true;
                         kill_step(&mut child, step_cgroup.as_ref());
-                        break child.wait().map_err(|error| {
-                            ExecutorError::other(format!(
-                                "cannot wait for step {:?}: {error}",
-                                step.id
-                            ))
-                        })?;
+                        match child.wait() {
+                            Ok(status) => break status,
+                            Err(error) => {
+                                abort_capture();
+                                return Err(ExecutorError::other(format!(
+                                    "cannot wait for step {:?}: {error}",
+                                    step.id
+                                )));
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }

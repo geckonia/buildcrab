@@ -129,7 +129,7 @@ EOF
         buildcrab) printf '\n[dependencies]\nbuildcrab-backends = { version = "9.9.9", path = "../buildcrab-backends" }\nbuildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }\n' ;;
         buildcrab-backends) printf '\n[dependencies]\nbuildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }\n' ;;
         buildcrab-scheduler) printf 'publish = false\n' ;;
-        xtask) printf 'publish = false\n\n[dependencies]\nbuildcrab-core = { path = "../crates/buildcrab-core" }\n' ;;
+        xtask) printf 'publish = false\n\n[dependencies]\nbuildcrab-core = { version = "9.9.9", path = "../crates/buildcrab-core" }\n' ;;
       esac
     } > "$dir/$path/Cargo.toml"
   done
@@ -220,7 +220,7 @@ run_case() {
 # still inherit.
 assert_bumped() {
   local dir="$1" version="${2:-9.9.10}"
-  local manifest floor backends_floor core_floor locked core_locked backends_locked scheduler_locked xtask_locked
+  local manifest floor backends_floor core_floor locked core_locked backends_locked scheduler_locked xtask_locked xtask_floor
   manifest=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
   floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
   backends_floor=$(sed -n 's/^[[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
@@ -230,13 +230,14 @@ assert_bumped() {
   backends_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-backends"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   scheduler_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-scheduler"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   xtask_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"xtask"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
+  xtask_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/xtask/Cargo.toml" | head -1)
   if [ "$manifest" != "$version" ] || [ "$floor" != "$version" ] \
     || [ "$backends_floor" != "$version" ] || [ "$core_floor" != "$version" ] \
     || [ "$locked" != "$version" ] || [ "$core_locked" != "$version" ] \
     || [ "$backends_locked" != "$version" ] \
     || [ "$scheduler_locked" != "$version" ] \
-    || [ "$xtask_locked" != "$version" ]; then
-    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked/$xtask_locked, expected $version)" >&2
+    || [ "$xtask_locked" != "$version" ] || [ "$xtask_floor" != "$version" ]; then
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor/$xtask_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked/$xtask_locked, expected $version)" >&2
     failures=1
     return
   fi

@@ -4731,7 +4731,9 @@ impl StepExecutor for ContainerExecutor {
         };
         let abort_capture = || {
             if let Some(capture) = &capture {
-                let _ = capture.abort();
+                for line in capture.abort() {
+                    eprintln!("{line}");
+                }
             }
         };
         if let Some(capture) = &capture

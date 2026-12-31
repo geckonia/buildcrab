@@ -586,7 +586,7 @@ fn deb_build_date_pin(
                     if required {
                         "dpkg-buildpackage always writes the pair"
                     } else {
-                        "a build.script writes neither or the pair, never a partial pair"
+                        "a build.script writes neither or exactly one pair"
                     }
                 ));
             }
@@ -3696,10 +3696,14 @@ mod tests {
         run(&root).unwrap();
         let diff = gunzip_bytes(&std::fs::read(out.join("hello_1.0-1.diff.gz")).unwrap()).unwrap();
         assert!(
-            diff.windows(payload.len()).any(|window| window == payload)
-                || diff
-                    .windows(b"\xff\xfe binary\r\n".len())
-                    .any(|window| window == b"\xff\xfe binary\r\n"),
+            diff.windows(b"+line one\r\n".len())
+                .any(|window| window == b"+line one\r\n")
+                && diff
+                    .windows(b"+\xff\xfe binary\r\n".len())
+                    .any(|window| window == b"+\xff\xfe binary\r\n")
+                && diff
+                    .windows(b"+last no newline".len())
+                    .any(|window| window == b"+last no newline"),
             "diff lost exact bytes: {:?}",
             String::from_utf8_lossy(&diff)
         );

@@ -168,8 +168,11 @@ pub enum ImageOperation {
         epoch: u64,
         oci: bool,
     },
-    /// Pin every kiwi container archive in a directory
-    /// and the top-level artifact files beside them.
+    /// Pin every kiwi offline archive (docker, oci,
+    /// wsl, appx, tbz) in a directory, internal bytes
+    /// and wrapper alike, and the top-level artifact
+    /// files beside them. Unmodelled shapes refuse
+    /// by name; nothing pins as found.
     KiwiArchivePin { dir: PosixPath, epoch: u64 },
     /// Pin writer-owned output shape at an epoch:
     /// top-level regular files, or the whole product
@@ -2925,59 +2928,2119 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
     renamed
 }
 
-fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
+// ---- kiwi archive-internal pin (slice C) ----
+//
+// Pin-or-refuse internal pinning for the offline kiwi
+// archive types (docker, oci, wsl, appx, tbz) under a
+// judged epoch. Every archive shape the pin models
+// rewrites deterministically; every shape it does not
+// model refuses by name with the original bytes
+// standing. Nothing pins as found under the profile:
+// a recorded skip would publish unpinned bytes beside
+// a reproducible claim.
+//
+// Judgements declared here:
+// - Root/layer tar member order is filesystem order
+//   and stays; whiteout and hardlink semantics ride
+//   it. Member mtimes clamp to the epoch (older
+//   package timestamps are declared content and
+//   stay), owner uid/gid and modes (setuid/sticky
+//   included) are content and stay, uname/gname pin
+//   empty because a name lookup can leak the build
+//   host's passwd database. PAX mtime/atime/ctime
+//   clamp the same way, PAX uname/gname and comment
+//   drop, every other PAX record (xattrs, sparse,
+//   path) and every entry type (symlink, hardlink,
+//   device, fifo, sparse) carries verbatim through a
+//   raw header rewrite.
+// - Image config `created`, history `created`, the
+//   `org.opencontainers.image.created` label and
+//   descriptor annotation pin at the epoch exactly.
+//   Layer diff_ids, config/manifest digests, blob
+//   names, and descriptor sizes recompute over the
+//   pinned bytes; a digest or diff_id that does not
+//   match the bytes it names refuses instead of
+//   being silently re-pointed.
+// - Zip (appx/wsl) member order is not semantic and
+//   sorts bytewise; DOS timestamps and the UT/NTFS
+//   extra fields pin at the epoch, other extra
+//   fields and comments drop, external attributes
+//   and the stored/deflate choice stay, deflate
+//   recompresses at a fixed level. A nested root
+//   archive member (tar, tar.gz, tbz) pins through
+//   the same root pin; a signed appx shape refuses
+//   because pinning would invalidate the signature.
+// - gzip headers pin mtime at the epoch with no
+//   filename at a fixed level; bzip2 recompresses
+//   at a fixed level (the format carries no stamp).
+// - A top-level special or hardlinked file, and a
+//   symlinked, non-regular, or hardlinked archive,
+//   refuse by name. A top-level symlink pins its
+//   own mtime without following it.
+
+/// Epoch ceiling the internal formats carry exactly:
+/// 2100-01-01T00:00:00Z, the profile ceiling.
+const KIWI_PIN_MAX_EPOCH: u64 = 4_102_444_800;
+/// JSON documents (config, manifest, index, legacy
+/// image json) load whole; anything larger is not a
+/// modelled container document.
+const KIWI_PIN_JSON_CAP: u64 = 16 * 1024 * 1024;
+/// Member count bound for one archive, wrapper, root
+/// tar, or zip alike.
+const KIWI_PIN_MEMBER_CAP: usize = 2_000_000;
+/// Member name bound, bytes.
+const KIWI_PIN_NAME_CAP: usize = 4096;
+
+fn kiwi_pin_is_archive(name: &str) -> bool {
+    name.ends_with(".docker.tar")
+        || name.ends_with(".oci.tar")
+        || name.ends_with(".tbz")
+        || name.ends_with(".appx")
+        || name.ends_with(".wsl")
+}
+
+/// The kiwi archive pin: pin every offline archive in
+/// the directory internal bytes and wrapper alike,
+/// regenerate each travelling sha256 sidecar, then
+/// pin the top-level artifact files. All archives
+/// transform to same-directory temporaries first, so
+/// a refusal anywhere leaves every original archive
+/// standing; only then do the renames publish.
+fn kiwi_internal_archive_pin(
+    ctx: &mut Context<'_>,
+    dir: &PosixPath,
+    epoch: u64,
+) -> Result<(), String> {
+    if epoch > KIWI_PIN_MAX_EPOCH {
+        return Err(format!(
+            "kiwi archive pin epoch {epoch} is past the {KIWI_PIN_MAX_EPOCH} \
+             format ceiling; refusing"
+        ));
+    }
     let dir = ctx.resolve_dir(dir)?;
     if !dir.is_dir() {
         return Err(format!("target directory {} is missing", dir.display()));
     }
-    let archives = container_archives(&dir)?;
+    let names = entries(&dir)?;
+    let archives: Vec<String> = names
+        .iter()
+        .filter(|name| kiwi_pin_is_archive(name))
+        .cloned()
+        .collect();
     if archives.is_empty() {
         return Err(format!(
-            "no docker/oci container archive in {}",
+            "no kiwi archive (docker/oci/tbz/appx/wsl) in {}; refusing \
+             instead of pinning top-level files alone",
             dir.display()
         ));
     }
-    for archive in &archives {
-        // A symlinked, non-regular, or hardlinked
-        // archive name pins as found, recorded: retar
-        // and the sidecar never read or write through
-        // it out of the directory, open a special
-        // file, or replace a shared inode's name.
-        if is_symlink(archive) || ctx.contained(archive).is_err() {
-            record_archive_pin_skipped(
-                ctx,
-                archive,
-                "archive is a symlink or resolves outside the root".to_owned(),
-            );
+    // Judge every top-level shape before any byte
+    // moves: a special or hardlinked file refuses by
+    // name, an archive that is a symlink, non-regular,
+    // or hardlinked refuses, and a travelling sidecar
+    // in any of those shapes refuses instead of being
+    // written through.
+    for name in &names {
+        let path = dir.join(name);
+        let is_archive = kiwi_pin_is_archive(name);
+        if is_symlink(&path) {
+            if is_archive {
+                return Err(format!(
+                    "kiwi archive {name} is a symlink; refusing instead of \
+                     replacing the link or pinning through it"
+                ));
+            }
             continue;
         }
-        if let Some(detail) = archive_pin_skip_detail(archive) {
-            record_archive_pin_skipped(ctx, archive, detail.to_owned());
+        if path.is_dir() {
             continue;
         }
-        if let Err(error) = retar_pinned(archive, epoch) {
-            record_archive_pin_skipped(ctx, archive, error);
+        if !path.is_file() {
+            return Err(format!(
+                "top-level {name} is not a regular file; refusing instead \
+                 of leaving a special file unpinned"
+            ));
         }
-        let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
+        if hardlinked(&path) {
+            return Err(format!(
+                "top-level {name} is hardlinked; refusing instead of \
+                 pinning the shared inode through another name"
+            ));
+        }
+        if is_archive {
+            ctx.contained(&path)?;
+        }
+    }
+    let mut sidecars: Vec<String> = Vec::new();
+    for name in &archives {
+        let sidecar_name = format!("{name}.sha256");
+        let sidecar = dir.join(&sidecar_name);
         if sidecar.exists() || is_symlink(&sidecar) {
-            if !sidecar.is_file() || is_symlink(&sidecar) {
-                ctx.line(
-                    serde_json::json!({
-                        "record": "archive-pin",
-                        "sidecar": sidecar.file_name().map(|name| name.to_string_lossy().into_owned()),
-                        "sha256": "skipped-as-found",
-                        "detail": "sidecar is not a regular file",
-                    })
-                    .to_string(),
-                );
-            } else {
-                write_sha256_sidecar(archive, ctx.owner())?;
+            if is_symlink(&sidecar) || !sidecar.is_file() || hardlinked(&sidecar) {
+                return Err(format!(
+                    "sha256 sidecar {sidecar_name} is not a plain regular \
+                     file; refusing instead of writing through it"
+                ));
+            }
+            sidecars.push(sidecar_name);
+        }
+    }
+    // Transform phase: one exclusive temporary beside
+    // each archive, carrying the archive's own mode.
+    let mut staged: Vec<(String, TempFile)> = Vec::new();
+    for name in &archives {
+        let archive = dir.join(name);
+        let (tmp_path, tmp_file) = exclusive_temp_file(&dir, "kiwi-pin")
+            .map_err(|error| io_error("cannot create", &archive, &error))?;
+        let tmp = TempFile::new(tmp_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&archive)
+                .map(|meta| meta.permissions().mode() & 0o7777)
+                .unwrap_or(0o644);
+            tmp_file
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|error| io_error("cannot create", tmp.path(), &error))?;
+        }
+        kiwi_pin_archive_file(&archive, tmp_file, name, epoch)?;
+        staged.push((name.clone(), tmp));
+    }
+    // Publish phase: same-directory renames, sidecar
+    // regeneration over the pinned bytes, then the
+    // top-level pin.
+    for (name, mut tmp) in staged {
+        let archive = dir.join(&name);
+        std::fs::rename(tmp.path(), &archive)
+            .map_err(|error| io_error("cannot publish", &archive, &error))?;
+        tmp.disarm();
+        if sidecars.contains(&format!("{name}.sha256")) {
+            write_sha256_sidecar(&archive, ctx.owner())?;
+        }
+    }
+    let mut pinned = 0usize;
+    for name in entries(&dir)? {
+        let path = dir.join(&name);
+        if is_symlink(&path) {
+            // The link's own mtime pins without
+            // following it (the KIWIROOT link shape).
+            set_mtime(&path, epoch)?;
+            pinned += 1;
+        } else if path.is_dir() {
+            continue;
+        } else if path.is_file() {
+            if hardlinked(&path) {
+                return Err(format!(
+                    "top-level {name} is hardlinked; refusing instead of \
+                     pinning the shared inode through another name"
+                ));
+            }
+            pin_file(&path, epoch)?;
+            pinned += 1;
+        } else {
+            return Err(format!(
+                "top-level {name} is not a regular file; refusing instead \
+                 of leaving a special file unpinned"
+            ));
+        }
+    }
+    record_pin(ctx, &dir, pinned, Vec::new());
+    Ok(())
+}
+
+/// Pin one archive file's internal bytes into `out`
+/// by its kiwi type suffix, sniffing the appx/wsl
+/// container shape (zip package or root tar.gz).
+fn kiwi_pin_archive_file(
+    archive: &Path,
+    out: std::fs::File,
+    name: &str,
+    epoch: u64,
+) -> Result<(), String> {
+    if name.ends_with(".docker.tar") {
+        kiwi_pin_container(archive, out, epoch, false, name)
+    } else if name.ends_with(".oci.tar") {
+        kiwi_pin_container(archive, out, epoch, true, name)
+    } else if name.ends_with(".tbz") {
+        let magic = kiwi_sniff(archive, name)?;
+        if !(magic.starts_with(b"BZh") && magic.get(3).is_some_and(|b| (b'1'..=b'9').contains(b))) {
+            return Err(format!(
+                "kiwi archive {name} is not a bzip2 root archive; refusing \
+                 the unmodelled tbz shape"
+            ));
+        }
+        let file = std::fs::File::open(archive)
+            .map_err(|error| io_error("cannot open", archive, &error))?;
+        let decoder = bzip2::read::MultiBzDecoder::new(file);
+        let mut encoder = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(9));
+        kiwi_pin_root_tar(decoder, &mut encoder, epoch, name)?;
+        encoder
+            .finish()
+            .map_err(|error| format!("cannot recompress {name}: {error}"))?;
+        Ok(())
+    } else {
+        // appx/wsl: a zip package or a root tar.gz.
+        let magic = kiwi_sniff(archive, name)?;
+        if magic.starts_with(b"PK\x03\x04") || magic.starts_with(b"PK\x05\x06") {
+            kiwi_pin_zip(archive, out, epoch, name)
+        } else if magic.starts_with(&[0x1f, 0x8b]) {
+            let file = std::fs::File::open(archive)
+                .map_err(|error| io_error("cannot open", archive, &error))?;
+            kiwi_pin_root_tar_gz(file, out, epoch, name).map(|_| ())
+        } else {
+            Err(format!(
+                "kiwi archive {name} is neither a zip package nor a root \
+                 tar.gz; refusing the unmodelled shape"
+            ))
+        }
+    }
+}
+
+fn kiwi_sniff(archive: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let mut file =
+        std::fs::File::open(archive).map_err(|error| io_error("cannot open", archive, &error))?;
+    let mut magic = vec![0u8; 8];
+    let mut read = 0usize;
+    while read < magic.len() {
+        let count = file
+            .read(&mut magic[read..])
+            .map_err(|error| io_error("cannot read", archive, &error))?;
+        if count == 0 {
+            break;
+        }
+        read += count;
+    }
+    magic.truncate(read);
+    if magic.is_empty() {
+        return Err(format!("kiwi archive {name} is empty; refusing"));
+    }
+    Ok(magic)
+}
+
+/// Civil date/time for an epoch second, UTC.
+fn kiwi_civil(epoch: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = (epoch / 86_400) as i64;
+    let secs = epoch % 86_400;
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        y as u64,
+        m as u64,
+        d as u64,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60,
+    )
+}
+
+fn kiwi_epoch_rfc3339(epoch: u64) -> String {
+    let (year, month, day, hour, minute, second) = kiwi_civil(epoch);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// A reader that hashes and counts what passes.
+struct KiwiHashReader<R> {
+    inner: R,
+    hasher: Sha256,
+    total: u64,
+}
+
+impl<R: Read> Read for KiwiHashReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..read]);
+        self.total = self.total.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
+/// A writer that hashes and counts what passes.
+struct KiwiHashWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    total: u64,
+}
+
+impl<W: Write> Write for KiwiHashWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        self.total = self.total.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn kiwi_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Parse a tar numeric field: octal, or GNU base-256
+/// for values octal cannot carry.
+fn kiwi_tar_number(field: &[u8], label: &str) -> Result<u64, String> {
+    if field.first().is_some_and(|byte| byte & 0x80 != 0) {
+        if field[0] & 0x40 != 0 {
+            return Err(format!("{label}: negative tar numeric field; refusing"));
+        }
+        let mut value: u64 = u64::from(field[0] & 0x7f);
+        for byte in &field[1..] {
+            value = value
+                .checked_mul(256)
+                .and_then(|value| value.checked_add(u64::from(*byte)))
+                .ok_or_else(|| format!("{label}: tar numeric field overflows; refusing"))?;
+        }
+        return Ok(value);
+    }
+    let mut value: u64 = 0;
+    let mut seen = false;
+    for byte in field {
+        match byte {
+            b'0'..=b'7' => {
+                seen = true;
+                value = value
+                    .checked_mul(8)
+                    .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+                    .ok_or_else(|| format!("{label}: tar numeric field overflows; refusing"))?;
+            }
+            0 | b' ' if seen => break,
+            0 | b' ' => {}
+            _ => {
+                return Err(format!("{label}: tar numeric field is not octal; refusing"));
             }
         }
     }
-    let (pinned, skipped) = pin_top_level(&dir, epoch)?;
-    record_pin(ctx, &dir, pinned, skipped);
+    Ok(value)
+}
+
+/// Write a tar numeric field as zero-padded octal.
+fn kiwi_tar_write_number(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let text = format!("{value:0width$o}");
+    field[..width].copy_from_slice(&text.as_bytes()[text.len() - width..]);
+    field[width] = 0;
+}
+
+/// Recompute a tar header checksum in place.
+fn kiwi_tar_checksum(header: &mut [u8; 512]) {
+    header[148..156].fill(b' ');
+    let sum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
+    let text = format!("{sum:06o}");
+    header[148..154].copy_from_slice(text.as_bytes());
+    header[154] = 0;
+    header[155] = b' ';
+}
+
+/// Pin one PAX extended-header payload: timestamp
+/// records clamp to the epoch, uname/gname/comment
+/// records drop, every other record carries verbatim
+/// (xattrs, sparse maps, path/linkpath included).
+fn kiwi_pin_pax(payload: &[u8], epoch: u64, label: &str) -> Result<(Vec<u8>, Option<u64>), String> {
+    let mut out = Vec::new();
+    let mut size_override = None;
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let space = rest
+            .iter()
+            .position(|byte| *byte == b' ')
+            .ok_or_else(|| format!("{label}: malformed pax record; refusing"))?;
+        let length: usize = std::str::from_utf8(&rest[..space])
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| format!("{label}: malformed pax record length; refusing"))?;
+        if length <= space + 1 || length > rest.len() || rest[length - 1] != b'\n' {
+            return Err(format!("{label}: malformed pax record; refusing"));
+        }
+        let record = &rest[space + 1..length - 1];
+        let equals = record
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or_else(|| format!("{label}: pax record carries no key; refusing"))?;
+        let key = &record[..equals];
+        let value = &record[equals + 1..];
+        rest = &rest[length..];
+        match key {
+            b"uname" | b"gname" | b"comment" => continue,
+            b"size" => {
+                let text = std::str::from_utf8(value)
+                    .map_err(|_| format!("{label}: pax size is not text; refusing"))?;
+                size_override = Some(
+                    text.parse()
+                        .map_err(|_| format!("{label}: pax size {text:?}; refusing"))?,
+                );
+                kiwi_pax_record(&mut out, record);
+            }
+            b"mtime" | b"atime" | b"ctime" => {
+                let text = std::str::from_utf8(value)
+                    .map_err(|_| format!("{label}: pax timestamp is not text; refusing"))?;
+                let (whole, fraction) = match text.split_once('.') {
+                    Some((whole, fraction)) => (whole, fraction),
+                    None => (text, ""),
+                };
+                let whole: u64 = whole
+                    .parse()
+                    .map_err(|_| format!("{label}: pax timestamp {text:?}; refusing"))?;
+                let over =
+                    whole > epoch || (whole == epoch && fraction.bytes().any(|byte| byte != b'0'));
+                let pinned: Vec<u8> = if over {
+                    format!("{key}={epoch}", key = String::from_utf8_lossy(key)).into_bytes()
+                } else {
+                    record.to_vec()
+                };
+                kiwi_pax_record(&mut out, &pinned);
+            }
+            _ => kiwi_pax_record(&mut out, record),
+        }
+    }
+    Ok((out, size_override))
+}
+
+fn kiwi_pax_record(out: &mut Vec<u8>, record: &[u8]) {
+    // Record length includes its own decimal digits,
+    // the space, the record, and the newline.
+    let mut length = record.len() + 2;
+    loop {
+        let digits = length.to_string().len();
+        if record.len() + 2 + digits == length {
+            break;
+        }
+        length = record.len() + 2 + digits;
+    }
+    out.extend_from_slice(length.to_string().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(record);
+    out.push(b'\n');
+}
+
+/// Pin a root/layer tar stream raw: headers rewrite
+/// in place (mtime clamps to the epoch, uname/gname
+/// empty), payloads and entry shapes carry verbatim,
+/// the ending canonicalises to two zero blocks.
+/// Returns (input sha256, output sha256, output
+/// bytes) over the uncompressed tar streams.
+fn kiwi_pin_root_tar(
+    reader: impl Read,
+    writer: impl Write,
+    epoch: u64,
+    label: &str,
+) -> Result<(String, String, u64), String> {
+    let mut reader = KiwiHashReader {
+        inner: reader,
+        hasher: Sha256::new(),
+        total: 0,
+    };
+    let mut writer = KiwiHashWriter {
+        inner: writer,
+        hasher: Sha256::new(),
+        total: 0,
+    };
+    let mut members = 0usize;
+    // A pax `size` record overrides the next member's
+    // header size (the header field cannot carry it);
+    // the payload copies by the effective size.
+    let mut pending_size: Option<u64> = None;
+    loop {
+        let mut header = [0u8; 512];
+        let mut filled = 0usize;
+        while filled < 512 {
+            let read = reader
+                .read(&mut header[filled..])
+                .map_err(|error| format!("{label}: cannot read tar member: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            return Err(format!(
+                "{label}: tar stream ends without end blocks; refusing"
+            ));
+        }
+        if filled < 512 {
+            return Err(format!("{label}: truncated tar header; refusing"));
+        }
+        if reader.total > TOOL_FILE_CAP {
+            return Err(format!(
+                "{label}: tar expands past the {TOOL_FILE_CAP} byte bound; refusing"
+            ));
+        }
+        if header.iter().all(|byte| *byte == 0) {
+            // End blocks: the rest must be zero padding.
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = reader
+                    .read(&mut buffer)
+                    .map_err(|error| format!("{label}: cannot read tar tail: {error}"))?;
+                if read == 0 {
+                    break;
+                }
+                if reader.total > TOOL_FILE_CAP {
+                    return Err(format!(
+                        "{label}: tar expands past the {TOOL_FILE_CAP} byte bound; refusing"
+                    ));
+                }
+                if buffer[..read].iter().any(|byte| *byte != 0) {
+                    return Err(format!(
+                        "{label}: non-zero bytes after the tar end blocks; refusing"
+                    ));
+                }
+            }
+            if members == 0 {
+                return Err(format!("{label}: tar carries no members; refusing"));
+            }
+            writer
+                .write_all(&[0u8; 1024])
+                .map_err(|error| format!("{label}: cannot write tar end blocks: {error}"))?;
+            break;
+        }
+        members += 1;
+        if members > KIWI_PIN_MEMBER_CAP {
+            return Err(format!(
+                "{label}: tar carries over {KIWI_PIN_MEMBER_CAP} members; refusing"
+            ));
+        }
+        // Header checksum judges the shape whole before
+        // any field rewrites; the signed-byte variant
+        // old writers emitted judges too.
+        let stored = kiwi_tar_number(&header[148..156], label)?;
+        let unsigned: u64 = header
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| {
+                if (148..156).contains(&index) {
+                    u64::from(b' ')
+                } else {
+                    u64::from(*byte)
+                }
+            })
+            .sum();
+        let signed: i64 = header
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| {
+                if (148..156).contains(&index) {
+                    i64::from(b' ')
+                } else {
+                    i64::from(*byte as i8)
+                }
+            })
+            .sum();
+        if stored != unsigned && i64::try_from(stored).ok() != Some(signed) {
+            return Err(format!(
+                "{label}: tar member {members} header checksum does not \
+                 match; refusing the unmodelled shape"
+            ));
+        }
+        let size = kiwi_tar_number(&header[124..136], label)?;
+        let mtime = kiwi_tar_number(&header[136..148], label)?;
+        let typeflag = header[156];
+        let padded = size
+            .checked_add(511)
+            .map(|size| size / 512 * 512)
+            .ok_or_else(|| format!("{label}: tar member size overflows; refusing"))?;
+        if typeflag == b'x' || typeflag == b'g' {
+            if size > KIWI_PIN_JSON_CAP {
+                return Err(format!(
+                    "{label}: pax header over the {KIWI_PIN_JSON_CAP} byte \
+                     bound; refusing"
+                ));
+            }
+            let mut payload = vec![0u8; size as usize];
+            reader
+                .read_exact(&mut payload)
+                .map_err(|error| format!("{label}: truncated pax header: {error}"))?;
+            let mut padding = vec![0u8; (padded - size) as usize];
+            reader
+                .read_exact(&mut padding)
+                .map_err(|error| format!("{label}: truncated pax header: {error}"))?;
+            let (pinned, size_override) = kiwi_pin_pax(&payload, epoch, label)?;
+            kiwi_tar_write_number(&mut header[124..136], pinned.len() as u64);
+            kiwi_tar_write_number(&mut header[136..148], mtime.min(epoch));
+            header[265..297].fill(0);
+            header[297..329].fill(0);
+            kiwi_tar_checksum(&mut header);
+            writer
+                .write_all(&header)
+                .and_then(|_| writer.write_all(&pinned))
+                .map_err(|error| format!("{label}: cannot write pax header: {error}"))?;
+            let pad = (512 - pinned.len() % 512) % 512;
+            writer
+                .write_all(&vec![0u8; pad])
+                .map_err(|error| format!("{label}: cannot write pax header: {error}"))?;
+            if typeflag == b'x' {
+                pending_size = size_override;
+            }
+            continue;
+        }
+        let effective_size = pending_size.take().unwrap_or(size);
+        let padded = effective_size
+            .checked_add(511)
+            .map(|size| size / 512 * 512)
+            .ok_or_else(|| format!("{label}: tar member size overflows; refusing"))?;
+        kiwi_tar_write_number(&mut header[136..148], mtime.min(epoch));
+        header[265..297].fill(0);
+        header[297..329].fill(0);
+        // Old GNU headers carry atime/ctime where ustar
+        // carries the name prefix; pin those fields too
+        // when the GNU magic names them.
+        if &header[257..265] == b"ustar  \0" {
+            for range in [345..357, 357..369] {
+                if header[range.clone()].iter().any(|byte| *byte != 0) {
+                    let stamp = kiwi_tar_number(&header[range.clone()], label)?;
+                    kiwi_tar_write_number(&mut header[range], stamp.min(epoch));
+                }
+            }
+        }
+        kiwi_tar_checksum(&mut header);
+        writer
+            .write_all(&header)
+            .map_err(|error| format!("{label}: cannot write tar member: {error}"))?;
+        let copied = std::io::copy(&mut reader.by_ref().take(padded), &mut writer)
+            .map_err(|error| format!("{label}: cannot copy tar member payload: {error}"))?;
+        if copied != padded {
+            return Err(format!("{label}: truncated tar member payload; refusing"));
+        }
+        if reader.total > TOOL_FILE_CAP {
+            return Err(format!(
+                "{label}: tar expands past the {TOOL_FILE_CAP} byte bound; refusing"
+            ));
+        }
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("{label}: cannot finish tar stream: {error}"))?;
+    Ok((
+        kiwi_hex(&reader.hasher.finalize()),
+        kiwi_hex(&writer.hasher.finalize()),
+        writer.total,
+    ))
+}
+
+/// Pin a root tar.gz stream: gzip header mtime at
+/// the epoch, no filename, fixed level, root tar pin
+/// inside. Returns the root tar pin record.
+fn kiwi_pin_root_tar_gz(
+    reader: impl Read,
+    writer: impl Write,
+    epoch: u64,
+    label: &str,
+) -> Result<(String, String, u64), String> {
+    let decoder = flate2::read::MultiGzDecoder::new(reader);
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(epoch as u32)
+        .write(writer, flate2::Compression::new(6));
+    let record = kiwi_pin_root_tar(decoder, &mut encoder, epoch, label)?;
+    encoder
+        .finish()
+        .map_err(|error| format!("{label}: cannot recompress gzip: {error}"))?;
+    Ok(record)
+}
+
+/// Read one bounded JSON document from a spool file.
+fn kiwi_read_json(path: &Path, label: &str) -> Result<serde_json::Value, String> {
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size > KIWI_PIN_JSON_CAP {
+        return Err(format!(
+            "{label}: json document over the {KIWI_PIN_JSON_CAP} byte bound; refusing"
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| io_error("cannot read", path, &error))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{label}: json does not parse: {error}; refusing"))
+}
+
+/// Canonical JSON bytes: object keys sort bytewise at
+/// every depth, compact rendering. Key order and
+/// whitespace a writer perturbed converge.
+fn kiwi_canonical_json(value: &serde_json::Value) -> Vec<u8> {
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = serde_json::Map::new();
+                for key in keys {
+                    out.insert(key.clone(), sorted(&map[key]));
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sorted(value)).unwrap_or_default()
+}
+
+fn kiwi_json_object<'a>(
+    value: &'a mut serde_json::Value,
+    label: &str,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, String> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| format!("{label}: json document is not an object; refusing"))
+}
+
+/// Pin a `created` string field at the epoch when it
+/// travels; a non-string shape refuses by name.
+fn kiwi_pin_created_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    epoch: u64,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(value) = object.get_mut(key) {
+        if !value.is_string() {
+            return Err(format!(
+                "{label}: {key} is not a timestamp string; refusing"
+            ));
+        }
+        *value = serde_json::Value::String(kiwi_epoch_rfc3339(epoch));
+    }
     Ok(())
+}
+
+/// Pin the `org.opencontainers.image.created` entry
+/// of a labels/annotations map when it travels.
+fn kiwi_pin_created_annotation(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    epoch: u64,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(map) = object.get_mut(key) {
+        let map = map
+            .as_object_mut()
+            .ok_or_else(|| format!("{label}: {key} is not an object; refusing"))?;
+        kiwi_pin_created_field(map, "org.opencontainers.image.created", epoch, label)?;
+    }
+    Ok(())
+}
+
+/// Pin one image config document: created stamps at
+/// the epoch, diff_ids recomputed over the pinned
+/// layers. `diffs` pairs each layer's original
+/// diff_id with its pinned diff_id in manifest order;
+/// an original diff_id naming other bytes refuses.
+fn kiwi_pin_config(
+    value: &mut serde_json::Value,
+    epoch: u64,
+    diffs: &[(String, String)],
+    label: &str,
+) -> Result<(), String> {
+    let object = kiwi_json_object(value, label)?;
+    kiwi_pin_created_field(object, "created", epoch, label)?;
+    if let Some(config) = object.get_mut("config") {
+        let config = config
+            .as_object_mut()
+            .ok_or_else(|| format!("{label}: config is not an object; refusing"))?;
+        kiwi_pin_created_annotation(config, "Labels", epoch, label)?;
+    }
+    if let Some(history) = object.get_mut("history") {
+        let history = history
+            .as_array_mut()
+            .ok_or_else(|| format!("{label}: history is not an array; refusing"))?;
+        for entry in history {
+            let entry = entry
+                .as_object_mut()
+                .ok_or_else(|| format!("{label}: history entry is not an object; refusing"))?;
+            kiwi_pin_created_field(entry, "created", epoch, label)?;
+        }
+    }
+    if diffs.is_empty() && !object.contains_key("rootfs") {
+        return Ok(());
+    }
+    let rootfs = object
+        .get_mut("rootfs")
+        .ok_or_else(|| format!("{label}: config carries no rootfs for its layers; refusing"))?;
+    let rootfs = rootfs
+        .as_object_mut()
+        .ok_or_else(|| format!("{label}: rootfs is not an object; refusing"))?;
+    if let Some(kind) = rootfs.get("type")
+        && kind.as_str() != Some("layers")
+    {
+        return Err(format!(
+            "{label}: rootfs type {kind} is not layers; refusing"
+        ));
+    }
+    let diff_ids = rootfs
+        .get_mut("diff_ids")
+        .ok_or_else(|| format!("{label}: rootfs carries no diff_ids; refusing"))?;
+    let diff_ids = diff_ids
+        .as_array_mut()
+        .ok_or_else(|| format!("{label}: diff_ids is not an array; refusing"))?;
+    if diff_ids.len() != diffs.len() {
+        return Err(format!(
+            "{label}: config carries {} diff_ids for {} layers; refusing",
+            diff_ids.len(),
+            diffs.len()
+        ));
+    }
+    for (slot, (original, pinned)) in diff_ids.iter_mut().zip(diffs) {
+        let named = slot
+            .as_str()
+            .ok_or_else(|| format!("{label}: diff_id is not a string; refusing"))?;
+        if named != format!("sha256:{original}") {
+            return Err(format!(
+                "{label}: diff_id {named} does not name the layer bytes \
+                 sha256:{original}; refusing instead of re-pointing it"
+            ));
+        }
+        *slot = serde_json::Value::String(format!("sha256:{pinned}"));
+    }
+    Ok(())
+}
+
+/// One spooled container wrapper: member files on
+/// disk under a private temp directory, explicit
+/// directory members named.
+struct KiwiWrapper {
+    tmp: TempDir,
+    files: BTreeMap<String, PathBuf>,
+    dirs: std::collections::BTreeSet<String>,
+    counter: usize,
+}
+
+impl KiwiWrapper {
+    fn new_spool(&mut self) -> Result<PathBuf, String> {
+        self.counter += 1;
+        let path = self.tmp.0.join(format!("spool-{}", self.counter));
+        Ok(path)
+    }
+
+    fn spool_bytes(&mut self, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = self.new_spool()?;
+        std::fs::write(&path, bytes).map_err(|error| io_error("cannot create", &path, &error))?;
+        Ok(path)
+    }
+}
+
+/// Judge one wrapper member name: a bounded relative
+/// path of plain components, no escape, no backslash
+/// separator shape.
+fn kiwi_member_name(raw: &str, label: &str) -> Result<String, String> {
+    let mut name = raw;
+    while let Some(stripped) = name.strip_prefix("./") {
+        name = stripped;
+    }
+    let name = name.trim_end_matches('/');
+    if name.is_empty()
+        || name.len() > KIWI_PIN_NAME_CAP
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(format!(
+            "{label}: archive member {raw:?} is not a bounded relative \
+             member name; refusing"
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Spool a container wrapper tar whole, judging
+/// member shapes: regular files and directories
+/// only, duplicates refuse, sizes bounded.
+fn kiwi_spool_wrapper(archive: &Path, label: &str) -> Result<KiwiWrapper, String> {
+    let file =
+        std::fs::File::open(archive).map_err(|error| io_error("cannot open", archive, &error))?;
+    let mut reader = tar::Archive::new(file);
+    let tmp = TempDir::new("kiwi-wrapper")?;
+    let mut wrapper = KiwiWrapper {
+        tmp,
+        files: BTreeMap::new(),
+        dirs: std::collections::BTreeSet::new(),
+        counter: 0,
+    };
+    let mut total: u64 = 0;
+    let entries = reader
+        .entries()
+        .map_err(|error| format!("{label}: cannot list archive members: {error}"))?;
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|error| format!("{label}: cannot list archive members: {error}"))?;
+        let raw = entry
+            .path()
+            .map_err(|error| format!("{label}: archive member path: {error}; refusing"))?
+            .to_string_lossy()
+            .into_owned();
+        if raw == "." || raw == "./" {
+            continue;
+        }
+        let name = kiwi_member_name(&raw, label)?;
+        if wrapper.files.len() + wrapper.dirs.len() > KIWI_PIN_MEMBER_CAP {
+            return Err(format!(
+                "{label}: archive carries over {KIWI_PIN_MEMBER_CAP} members; refusing"
+            ));
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            if wrapper.files.contains_key(&name) || !wrapper.dirs.insert(name.clone()) {
+                return Err(format!(
+                    "{label}: archive carries duplicate member {name}; refusing"
+                ));
+            }
+        } else if entry_type.is_file() {
+            if wrapper.dirs.contains(&name) || wrapper.files.contains_key(&name) {
+                return Err(format!(
+                    "{label}: archive carries duplicate member {name}; refusing"
+                ));
+            }
+            total = total.saturating_add(entry.header().size().unwrap_or(0));
+            if total > TOOL_FILE_CAP {
+                return Err(format!(
+                    "{label}: archive members total past the {TOOL_FILE_CAP} \
+                     byte bound; refusing"
+                ));
+            }
+            let spool = wrapper.new_spool()?;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&spool)
+                .map_err(|error| io_error("cannot create", &spool, &error))?;
+            let copied = std::io::copy(&mut entry.by_ref().take(TOOL_FILE_CAP + 1), &mut out)
+                .map_err(|error| format!("{label}: cannot read member {name}: {error}"))?;
+            if copied > TOOL_FILE_CAP {
+                return Err(format!(
+                    "{label}: member {name} expands past the {TOOL_FILE_CAP} \
+                     byte bound; refusing"
+                ));
+            }
+            wrapper.files.insert(name, spool);
+        } else {
+            return Err(format!(
+                "{label}: archive member {name} is not a regular file or \
+                 directory; refusing the unmodelled member shape"
+            ));
+        }
+    }
+    if wrapper.files.is_empty() {
+        return Err(format!(
+            "{label}: archive carries no file members; refusing"
+        ));
+    }
+    Ok(wrapper)
+}
+
+/// Write the pinned wrapper: members sorted bytewise,
+/// owners zeroed, names empty, directory/file modes
+/// 0755/0644, member mtimes at the epoch. Parent
+/// directories derive from the file members; explicit
+/// empty directories carry.
+fn kiwi_write_wrapper(
+    files: &BTreeMap<String, PathBuf>,
+    dirs: &std::collections::BTreeSet<String>,
+    out: std::fs::File,
+    epoch: u64,
+    label: &str,
+) -> Result<(), String> {
+    let mut members: BTreeMap<String, Option<&PathBuf>> = BTreeMap::new();
+    for dir in dirs {
+        members.insert(dir.clone(), None);
+    }
+    for (name, spool) in files {
+        let mut parent = name.as_str();
+        while let Some((head, _)) = parent.rsplit_once('/') {
+            members.entry(head.to_owned()).or_insert(None);
+            parent = head;
+        }
+        members.insert(name.clone(), Some(spool));
+    }
+    let mut builder = tar::Builder::new(out);
+    for (name, spool) in &members {
+        let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(epoch);
+        header.set_username("").ok();
+        header.set_groupname("").ok();
+        match spool {
+            None => {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(0o755);
+                header.set_size(0);
+                builder
+                    .append_data(&mut header, format!("{name}/"), std::io::empty())
+                    .map_err(|error| format!("{label}: cannot retar member {name}: {error}"))?;
+            }
+            Some(spool) => {
+                let size = std::fs::metadata(spool).map(|meta| meta.len()).unwrap_or(0);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(size);
+                let mut payload = std::fs::File::open(spool)
+                    .map_err(|error| io_error("cannot open", spool, &error))?;
+                builder
+                    .append_data(&mut header, name, &mut payload)
+                    .map_err(|error| format!("{label}: cannot retar member {name}: {error}"))?;
+            }
+        }
+    }
+    builder
+        .finish()
+        .map_err(|error| format!("{label}: cannot finish archive: {error}"))
+}
+
+/// One pinned layer: original and pinned diff_ids,
+/// the pinned spool, whether the stored shape is
+/// gzip, and the stored bytes' digest and size.
+struct KiwiPinnedLayer {
+    diff_in: String,
+    diff_out: String,
+    spool: PathBuf,
+    gzip: bool,
+    stored_digest: String,
+    stored_size: u64,
+}
+
+/// Pin one layer spool into a fresh spool, preserving
+/// the stored compression shape (plain tar or
+/// tar+gzip); any other compression refuses by name.
+fn kiwi_pin_layer(
+    wrapper: &mut KiwiWrapper,
+    source: &Path,
+    epoch: u64,
+    label: &str,
+) -> Result<KiwiPinnedLayer, String> {
+    let magic = kiwi_sniff(source, label)?;
+    let spool = wrapper.new_spool()?;
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&spool)
+        .map_err(|error| io_error("cannot create", &spool, &error))?;
+    let file =
+        std::fs::File::open(source).map_err(|error| io_error("cannot open", source, &error))?;
+    let (diff_in, diff_out, gzip) = if magic.starts_with(&[0x1f, 0x8b]) {
+        let (diff_in, diff_out, _) = kiwi_pin_root_tar_gz(file, out, epoch, label)?;
+        (diff_in, diff_out, true)
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Err(format!(
+            "{label}: zstd-compressed layer has no modelled deterministic \
+             recompress; refusing"
+        ));
+    } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        return Err(format!(
+            "{label}: xz-compressed layer has no modelled deterministic \
+             recompress; refusing"
+        ));
+    } else if magic.starts_with(b"BZh") {
+        return Err(format!(
+            "{label}: bzip2-compressed layer is not a modelled container \
+             layer shape; refusing"
+        ));
+    } else {
+        let (diff_in, diff_out, _) = kiwi_pin_root_tar(file, out, epoch, label)?;
+        (diff_in, diff_out, false)
+    };
+    let stored_digest = sha256_hex(&spool)?;
+    let stored_size = std::fs::metadata(&spool)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    Ok(KiwiPinnedLayer {
+        diff_in,
+        diff_out,
+        spool,
+        gzip,
+        stored_digest,
+        stored_size,
+    })
+}
+
+/// Whether a member path names a content-addressed
+/// blob, returning its digest.
+fn kiwi_blob_digest(name: &str) -> Option<&str> {
+    let digest = name.strip_prefix("blobs/sha256/")?;
+    if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(digest)
+    } else {
+        None
+    }
+}
+
+/// Verify a blob member's bytes against the digest
+/// its name or descriptor carries.
+fn kiwi_verify_blob(
+    path: &Path,
+    digest: &str,
+    size: Option<u64>,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(size) = size {
+        let actual = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        if actual != size {
+            return Err(format!(
+                "{label}: blob sha256:{digest} carries {actual} bytes for a \
+                 {size} byte descriptor; refusing"
+            ));
+        }
+    }
+    let actual = sha256_hex(path)?;
+    if actual != digest {
+        return Err(format!(
+            "{label}: blob bytes hash to sha256:{actual}, not the named \
+             sha256:{digest}; refusing instead of re-pointing it"
+        ));
+    }
+    Ok(())
+}
+
+/// A descriptor digest string judged whole:
+/// `sha256:<64 hex>` only.
+fn kiwi_descriptor_digest(
+    value: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<String, String> {
+    let digest = value
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| format!("{label}: descriptor carries no digest string; refusing"))?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{label}: descriptor digest {digest} is not sha256; refusing"))?;
+    Ok(hex.to_owned())
+}
+
+fn kiwi_descriptor_size(value: Option<&serde_json::Value>, label: &str) -> Result<u64, String> {
+    value
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| format!("{label}: descriptor carries no size; refusing"))
+}
+
+/// Pin a docker/oci container archive: spool the
+/// wrapper, pin layers and configs, recompute every
+/// digest that names them, rewrite the wrapper
+/// sorted at the epoch.
+fn kiwi_pin_container(
+    archive: &Path,
+    out: std::fs::File,
+    epoch: u64,
+    oci: bool,
+    label: &str,
+) -> Result<(), String> {
+    let mut wrapper = kiwi_spool_wrapper(archive, label)?;
+    // A modern docker save carries both graphs
+    // (manifest.json beside index.json/oci-layout
+    // naming the same blobs); pin both and merge, so
+    // neither graph rides unpinned. A suffix naming
+    // one shape while the archive carries only the
+    // other refuses by name.
+    let has_docker = wrapper.files.contains_key("manifest.json");
+    let has_oci = wrapper.files.contains_key("index.json");
+    let files = match (has_docker, has_oci) {
+        (true, true) => {
+            let mut files = kiwi_pin_docker(&mut wrapper, epoch, label, true)?;
+            for (path, spool) in kiwi_pin_oci(&mut wrapper, epoch, label, true)? {
+                kiwi_insert_final(&mut files, path, spool, label)?;
+            }
+            files
+        }
+        (true, false) if !oci => kiwi_pin_docker(&mut wrapper, epoch, label, false)?,
+        (false, true) if oci => kiwi_pin_oci(&mut wrapper, epoch, label, false)?,
+        _ => {
+            return Err(format!(
+                "{label}: archive carries {} shape for a {} name; refusing",
+                if has_docker {
+                    "docker manifest.json"
+                } else if has_oci {
+                    "oci index.json"
+                } else {
+                    "neither docker nor oci"
+                },
+                if oci { "oci" } else { "docker" }
+            ));
+        }
+    };
+    kiwi_write_wrapper(&files, &wrapper.dirs, out, epoch, label)
+}
+
+/// Pin the layers one image references, each unique
+/// layer member once. Returns per-path pinned layers.
+fn kiwi_pin_layers(
+    wrapper: &mut KiwiWrapper,
+    paths: &[String],
+    epoch: u64,
+    label: &str,
+) -> Result<BTreeMap<String, std::rc::Rc<KiwiPinnedLayer>>, String> {
+    let mut pinned: BTreeMap<String, std::rc::Rc<KiwiPinnedLayer>> = BTreeMap::new();
+    for path in paths {
+        if pinned.contains_key(path) {
+            continue;
+        }
+        let source =
+            wrapper.files.get(path).cloned().ok_or_else(|| {
+                format!("{label}: archive carries no layer member {path}; refusing")
+            })?;
+        if let Some(digest) = kiwi_blob_digest(path) {
+            kiwi_verify_blob(&source, digest, None, label)?;
+        }
+        let layer = kiwi_pin_layer(wrapper, &source, epoch, &format!("{label} layer {path}"))?;
+        pinned.insert(path.clone(), std::rc::Rc::new(layer));
+    }
+    Ok(pinned)
+}
+
+/// The final member path for a pinned layer: a
+/// content-addressed blob renames to its pinned
+/// digest, any other path stands.
+fn kiwi_layer_final_path(path: &str, layer: &KiwiPinnedLayer) -> String {
+    if kiwi_blob_digest(path).is_some() {
+        format!("blobs/sha256/{}", layer.stored_digest)
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Pin one config member against its layers' diffs.
+/// Returns (final path, canonical bytes spool).
+fn kiwi_pin_config_member(
+    wrapper: &mut KiwiWrapper,
+    path: &str,
+    diffs: &[(String, String)],
+    epoch: u64,
+    label: &str,
+) -> Result<(String, PathBuf), String> {
+    let source = wrapper
+        .files
+        .get(path)
+        .cloned()
+        .ok_or_else(|| format!("{label}: archive carries no config member {path}; refusing"))?;
+    if let Some(digest) = kiwi_blob_digest(path) {
+        kiwi_verify_blob(&source, digest, None, label)?;
+    }
+    let mut config = kiwi_read_json(&source, &format!("{label} config {path}"))?;
+    kiwi_pin_config(&mut config, epoch, diffs, &format!("{label} config {path}"))?;
+    let bytes = kiwi_canonical_json(&config);
+    let digest = kiwi_hex(&Sha256::digest(&bytes));
+    let final_path = if kiwi_blob_digest(path).is_some() {
+        format!("blobs/sha256/{digest}")
+    } else {
+        // The docker config name is its digest:
+        // `<64 hex>.json` renames to the pinned digest,
+        // verified against the original bytes first.
+        let (dir, base) = match path.rsplit_once('/') {
+            Some((dir, base)) => (format!("{dir}/"), base),
+            None => (String::new(), path),
+        };
+        match base.strip_suffix(".json") {
+            Some(stem) if stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                kiwi_verify_blob(&source, stem, None, label)?;
+                format!("{dir}{digest}.json")
+            }
+            _ => path.to_owned(),
+        }
+    };
+    let spool = wrapper.spool_bytes(&bytes)?;
+    Ok((final_path, spool))
+}
+
+/// Insert one final member, judging convergence: two
+/// members landing on one path must carry one spool
+/// shape, never silently overwrite.
+fn kiwi_insert_final(
+    files: &mut BTreeMap<String, PathBuf>,
+    path: String,
+    spool: PathBuf,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(existing) = files.get(&path) {
+        if sha256_hex(existing)? != sha256_hex(&spool)? {
+            return Err(format!(
+                "{label}: two members pin onto {path} with different bytes; refusing"
+            ));
+        }
+        return Ok(());
+    }
+    files.insert(path, spool);
+    Ok(())
+}
+
+/// Docker save shape: manifest.json entries naming
+/// config and layer members, legacy layer `json`/
+/// `VERSION` and `repositories` members beside them.
+/// Every member must be accounted for; an unmodelled
+/// member refuses by name instead of riding unpinned.
+fn kiwi_pin_docker(
+    wrapper: &mut KiwiWrapper,
+    epoch: u64,
+    label: &str,
+    hybrid: bool,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let manifest_path = wrapper
+        .files
+        .get("manifest.json")
+        .cloned()
+        .ok_or_else(|| format!("{label}: docker archive carries no manifest.json; refusing"))?;
+    let mut manifest = kiwi_read_json(&manifest_path, &format!("{label} manifest.json"))?;
+    let entries = manifest
+        .as_array_mut()
+        .ok_or_else(|| format!("{label}: manifest.json is not an array; refusing"))?;
+    if entries.is_empty() {
+        return Err(format!("{label}: manifest.json names no image; refusing"));
+    }
+    // Judge the entries whole before pinning anything.
+    struct DockerEntry {
+        config: String,
+        layers: Vec<String>,
+    }
+    let mut judged: Vec<DockerEntry> = Vec::new();
+    let mut referenced: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::from(["manifest.json".to_owned()]);
+    for entry in entries.iter() {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| format!("{label}: manifest entry is not an object; refusing"))?;
+        if entry.contains_key("LayerSources") {
+            return Err(format!(
+                "{label}: manifest LayerSources descriptors are unmodelled; refusing"
+            ));
+        }
+        let config = entry
+            .get("Config")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| format!("{label}: manifest entry carries no Config; refusing"))?;
+        let config = kiwi_member_name(config, label)?;
+        let layers = entry
+            .get("Layers")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| format!("{label}: manifest entry carries no Layers; refusing"))?;
+        let mut layer_paths = Vec::new();
+        for layer in layers {
+            let layer = layer
+                .as_str()
+                .ok_or_else(|| format!("{label}: manifest layer is not a path; refusing"))?;
+            layer_paths.push(kiwi_member_name(layer, label)?);
+        }
+        referenced.insert(config.clone());
+        referenced.extend(layer_paths.iter().cloned());
+        judged.push(DockerEntry {
+            config,
+            layers: layer_paths,
+        });
+    }
+    // Unreferenced members: only the legacy shapes the
+    // pin models may ride.
+    for name in wrapper.files.keys() {
+        if referenced.contains(name) {
+            continue;
+        }
+        let legacy = name == "repositories"
+            || name.ends_with("/VERSION")
+            || name.ends_with("/json")
+            || (hybrid
+                && (name == "index.json"
+                    || name == "oci-layout"
+                    || kiwi_blob_digest(name).is_some()));
+        if !legacy {
+            return Err(format!(
+                "{label}: archive member {name} is not named by manifest.json \
+                 and is not a modelled legacy member; refusing"
+            ));
+        }
+    }
+    let all_layers: Vec<String> = judged
+        .iter()
+        .flat_map(|entry| entry.layers.iter().cloned())
+        .collect();
+    let pinned_layers = kiwi_pin_layers(wrapper, &all_layers, epoch, label)?;
+    // Configs pin once each; one config beside two
+    // different layer stacks refuses.
+    let mut pinned_configs: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    let mut config_diffs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for entry in &judged {
+        let diffs: Vec<(String, String)> = entry
+            .layers
+            .iter()
+            .map(|path| {
+                let layer = &pinned_layers[path];
+                (layer.diff_in.clone(), layer.diff_out.clone())
+            })
+            .collect();
+        if let Some(seen) = config_diffs.get(&entry.config) {
+            if *seen != diffs {
+                return Err(format!(
+                    "{label}: config {} names two different layer stacks; refusing",
+                    entry.config
+                ));
+            }
+            continue;
+        }
+        config_diffs.insert(entry.config.clone(), diffs.clone());
+        let pinned = kiwi_pin_config_member(wrapper, &entry.config, &diffs, epoch, label)?;
+        pinned_configs.insert(entry.config.clone(), pinned);
+    }
+    // Rewrite the manifest entries onto final paths.
+    for (entry, judged_entry) in entries.iter_mut().zip(&judged) {
+        let entry = entry.as_object_mut().expect("judged object");
+        entry.insert(
+            "Config".into(),
+            serde_json::Value::String(pinned_configs[&judged_entry.config].0.clone()),
+        );
+        entry.insert(
+            "Layers".into(),
+            serde_json::Value::Array(
+                judged_entry
+                    .layers
+                    .iter()
+                    .map(|path| {
+                        serde_json::Value::String(kiwi_layer_final_path(path, &pinned_layers[path]))
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (path, layer) in &pinned_layers {
+        kiwi_insert_final(
+            &mut files,
+            kiwi_layer_final_path(path, layer),
+            layer.spool.clone(),
+            label,
+        )?;
+    }
+    for (path, spool) in pinned_configs.values() {
+        kiwi_insert_final(&mut files, path.clone(), spool.clone(), label)?;
+    }
+    // Legacy members: `json` created stamps pin,
+    // VERSION and repositories carry as declared text.
+    let legacy: Vec<String> = wrapper
+        .files
+        .keys()
+        .filter(|name| !referenced.contains(*name))
+        .filter(|name| {
+            !(hybrid
+                && (name.as_str() == "index.json"
+                    || name.as_str() == "oci-layout"
+                    || kiwi_blob_digest(name).is_some()))
+        })
+        .cloned()
+        .collect();
+    for name in legacy {
+        let source = wrapper.files[&name].clone();
+        if name.ends_with("/json") {
+            let mut document = kiwi_read_json(&source, &format!("{label} member {name}"))?;
+            let object = kiwi_json_object(&mut document, &format!("{label} member {name}"))?;
+            kiwi_pin_created_field(object, "created", epoch, &format!("{label} member {name}"))?;
+            let spool = wrapper.spool_bytes(&kiwi_canonical_json(&document))?;
+            kiwi_insert_final(&mut files, name, spool, label)?;
+        } else {
+            kiwi_insert_final(&mut files, name, source, label)?;
+        }
+    }
+    let manifest_spool = wrapper.spool_bytes(&kiwi_canonical_json(&manifest))?;
+    kiwi_insert_final(&mut files, "manifest.json".into(), manifest_spool, label)?;
+    Ok(files)
+}
+
+/// OCI layout shape: index.json descriptors naming
+/// manifest blobs, each manifest naming config and
+/// layer blobs. Digests and sizes recompute bottom
+/// up; nested indexes, subjects, foreign layers, and
+/// unreferenced blobs refuse by name.
+fn kiwi_pin_oci(
+    wrapper: &mut KiwiWrapper,
+    epoch: u64,
+    label: &str,
+    hybrid: bool,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    const MANIFEST_TYPES: &[&str] = &[
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ];
+    const CONFIG_TYPES: &[&str] = &[
+        "application/vnd.oci.image.config.v1+json",
+        "application/vnd.docker.container.image.v1+json",
+    ];
+    let layout_path = wrapper
+        .files
+        .get("oci-layout")
+        .cloned()
+        .ok_or_else(|| format!("{label}: oci archive carries no oci-layout; refusing"))?;
+    let mut layout = kiwi_read_json(&layout_path, &format!("{label} oci-layout"))?;
+    let layout_object = kiwi_json_object(&mut layout, &format!("{label} oci-layout"))?;
+    if layout_object
+        .get("imageLayoutVersion")
+        .and_then(|value| value.as_str())
+        .is_none()
+    {
+        return Err(format!(
+            "{label}: oci-layout carries no imageLayoutVersion; refusing"
+        ));
+    }
+    let index_path = wrapper
+        .files
+        .get("index.json")
+        .cloned()
+        .ok_or_else(|| format!("{label}: oci archive carries no index.json; refusing"))?;
+    let mut index = kiwi_read_json(&index_path, &format!("{label} index.json"))?;
+    let index_object = kiwi_json_object(&mut index, &format!("{label} index.json"))?;
+    if index_object.get("schemaVersion").and_then(|v| v.as_u64()) != Some(2) {
+        return Err(format!(
+            "{label}: index.json schemaVersion is not 2; refusing"
+        ));
+    }
+    if let Some(media_type) = index_object.get("mediaType") {
+        let media_type = media_type.as_str().unwrap_or_default();
+        if !matches!(
+            media_type,
+            "application/vnd.oci.image.index.v1+json"
+                | "application/vnd.docker.distribution.manifest.list.v2+json"
+        ) {
+            return Err(format!(
+                "{label}: index mediaType {media_type} is unmodelled; refusing"
+            ));
+        }
+    }
+    if index_object.contains_key("subject") || index_object.contains_key("artifactType") {
+        return Err(format!(
+            "{label}: index subject/artifactType shapes are unmodelled; refusing"
+        ));
+    }
+    kiwi_pin_created_annotation(index_object, "annotations", epoch, label)?;
+    let descriptors = index_object
+        .get_mut("manifests")
+        .and_then(|value| value.as_array_mut())
+        .ok_or_else(|| format!("{label}: index.json carries no manifests; refusing"))?;
+    if descriptors.is_empty() {
+        return Err(format!("{label}: index.json names no manifest; refusing"));
+    }
+    // Judge and pin each manifest blob once.
+    let mut referenced: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::from(["oci-layout".to_owned(), "index.json".to_owned()]);
+    let mut pinned_manifests: BTreeMap<String, (String, u64, PathBuf)> = BTreeMap::new();
+    let mut final_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut descriptor_digests: Vec<String> = Vec::new();
+    for descriptor in descriptors.iter() {
+        let descriptor = descriptor
+            .as_object()
+            .ok_or_else(|| format!("{label}: index descriptor is not an object; refusing"))?;
+        let media_type = descriptor
+            .get("mediaType")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| format!("{label}: index descriptor carries no mediaType; refusing"))?;
+        if !MANIFEST_TYPES.contains(&media_type) {
+            return Err(format!(
+                "{label}: index descriptor mediaType {media_type} is not an \
+                 image manifest; refusing the unmodelled shape"
+            ));
+        }
+        if descriptor.contains_key("artifactType") {
+            return Err(format!(
+                "{label}: index descriptor artifactType is unmodelled; refusing"
+            ));
+        }
+        let digest = kiwi_descriptor_digest(descriptor.get("digest"), label)?;
+        let size = kiwi_descriptor_size(descriptor.get("size"), label)?;
+        descriptor_digests.push(digest.clone());
+        referenced.insert(format!("blobs/sha256/{digest}"));
+        if pinned_manifests.contains_key(&digest) {
+            continue;
+        }
+        let manifest_member = format!("blobs/sha256/{digest}");
+        let manifest_source = wrapper
+            .files
+            .get(&manifest_member)
+            .cloned()
+            .ok_or_else(|| {
+                format!("{label}: archive carries no manifest blob sha256:{digest}; refusing")
+            })?;
+        kiwi_verify_blob(&manifest_source, &digest, Some(size), label)?;
+        let mut manifest = kiwi_read_json(
+            &manifest_source,
+            &format!("{label} manifest sha256:{digest}"),
+        )?;
+        let manifest_label = format!("{label} manifest sha256:{digest}");
+        let manifest_object = kiwi_json_object(&mut manifest, &manifest_label)?;
+        if manifest_object
+            .get("schemaVersion")
+            .and_then(|v| v.as_u64())
+            != Some(2)
+        {
+            return Err(format!(
+                "{manifest_label}: schemaVersion is not 2; refusing"
+            ));
+        }
+        if manifest_object.contains_key("subject") || manifest_object.contains_key("artifactType") {
+            return Err(format!(
+                "{manifest_label}: subject/artifactType manifests are \
+                 unmodelled; refusing"
+            ));
+        }
+        kiwi_pin_created_annotation(manifest_object, "annotations", epoch, &manifest_label)?;
+        // Config descriptor.
+        let config_descriptor = manifest_object
+            .get("config")
+            .and_then(|value| value.as_object())
+            .ok_or_else(|| format!("{manifest_label}: carries no config descriptor; refusing"))?
+            .clone();
+        let config_type = config_descriptor
+            .get("mediaType")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        if !CONFIG_TYPES.contains(&config_type) {
+            return Err(format!(
+                "{manifest_label}: config mediaType {config_type} is \
+                 unmodelled; refusing"
+            ));
+        }
+        let config_digest =
+            kiwi_descriptor_digest(config_descriptor.get("digest"), &manifest_label)?;
+        let config_size = kiwi_descriptor_size(config_descriptor.get("size"), &manifest_label)?;
+        let config_member = format!("blobs/sha256/{config_digest}");
+        referenced.insert(config_member.clone());
+        let config_source = wrapper.files.get(&config_member).cloned().ok_or_else(|| {
+            format!(
+                "{manifest_label}: archive carries no config blob sha256:{config_digest}; refusing"
+            )
+        })?;
+        kiwi_verify_blob(
+            &config_source,
+            &config_digest,
+            Some(config_size),
+            &manifest_label,
+        )?;
+        // Layer descriptors, judged by media type.
+        let layer_descriptors = manifest_object
+            .get("layers")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| format!("{manifest_label}: carries no layers; refusing"))?
+            .clone();
+        struct OciLayer {
+            member: String,
+            gzip: bool,
+        }
+        let mut judged_layers: Vec<OciLayer> = Vec::new();
+        for layer in &layer_descriptors {
+            let layer = layer.as_object().ok_or_else(|| {
+                format!("{manifest_label}: layer descriptor is not an object; refusing")
+            })?;
+            let media_type = layer
+                .get("mediaType")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let gzip = match media_type {
+                "application/vnd.oci.image.layer.v1.tar"
+                | "application/vnd.docker.image.rootfs.diff.tar" => false,
+                "application/vnd.oci.image.layer.v1.tar+gzip"
+                | "application/vnd.docker.image.rootfs.diff.tar.gzip" => true,
+                other => {
+                    return Err(format!(
+                        "{manifest_label}: layer mediaType {other} is \
+                         unmodelled; refusing instead of carrying its \
+                         bytes unpinned"
+                    ));
+                }
+            };
+            if layer.contains_key("urls") {
+                return Err(format!(
+                    "{manifest_label}: foreign layer urls are unmodelled; refusing"
+                ));
+            }
+            let layer_digest = kiwi_descriptor_digest(layer.get("digest"), &manifest_label)?;
+            let layer_size = kiwi_descriptor_size(layer.get("size"), &manifest_label)?;
+            let member = format!("blobs/sha256/{layer_digest}");
+            referenced.insert(member.clone());
+            let source = wrapper.files.get(&member).cloned().ok_or_else(|| {
+                format!("{manifest_label}: archive carries no layer blob sha256:{layer_digest}; refusing")
+            })?;
+            kiwi_verify_blob(&source, &layer_digest, Some(layer_size), &manifest_label)?;
+            judged_layers.push(OciLayer { member, gzip });
+        }
+        let layer_paths: Vec<String> = judged_layers
+            .iter()
+            .map(|layer| layer.member.clone())
+            .collect();
+        let pinned_layers = kiwi_pin_layers(wrapper, &layer_paths, epoch, label)?;
+        for judged in &judged_layers {
+            let layer = &pinned_layers[&judged.member];
+            if layer.gzip != judged.gzip {
+                return Err(format!(
+                    "{manifest_label}: layer {} stored shape does not match \
+                     its mediaType; refusing",
+                    judged.member
+                ));
+            }
+            kiwi_insert_final(
+                &mut final_files,
+                kiwi_layer_final_path(&judged.member, layer),
+                layer.spool.clone(),
+                label,
+            )?;
+        }
+        let diffs: Vec<(String, String)> = layer_paths
+            .iter()
+            .map(|path| {
+                let layer = &pinned_layers[path];
+                (layer.diff_in.clone(), layer.diff_out.clone())
+            })
+            .collect();
+        let (config_final, config_spool) =
+            kiwi_pin_config_member(wrapper, &config_member, &diffs, epoch, label)?;
+        let config_final_digest = kiwi_blob_digest(&config_final)
+            .expect("oci config renames as a blob")
+            .to_owned();
+        let config_final_size = std::fs::metadata(&config_spool)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        kiwi_insert_final(&mut final_files, config_final, config_spool, label)?;
+        // Rewrite the manifest descriptors.
+        let manifest_object = kiwi_json_object(&mut manifest, &manifest_label)?;
+        if let Some(config) = manifest_object
+            .get_mut("config")
+            .and_then(|value| value.as_object_mut())
+        {
+            config.insert(
+                "digest".into(),
+                serde_json::Value::String(format!("sha256:{config_final_digest}")),
+            );
+            config.insert("size".into(), serde_json::Value::from(config_final_size));
+            kiwi_pin_created_annotation(config, "annotations", epoch, &manifest_label)?;
+        }
+        if let Some(layers) = manifest_object
+            .get_mut("layers")
+            .and_then(|value| value.as_array_mut())
+        {
+            for (slot, path) in layers.iter_mut().zip(&layer_paths) {
+                let layer = &pinned_layers[path];
+                if let Some(slot) = slot.as_object_mut() {
+                    slot.insert(
+                        "digest".into(),
+                        serde_json::Value::String(format!("sha256:{}", layer.stored_digest)),
+                    );
+                    slot.insert("size".into(), serde_json::Value::from(layer.stored_size));
+                    kiwi_pin_created_annotation(slot, "annotations", epoch, &manifest_label)?;
+                }
+            }
+        }
+        let manifest_bytes = kiwi_canonical_json(&manifest);
+        let manifest_digest = kiwi_hex(&Sha256::digest(&manifest_bytes));
+        let manifest_size = manifest_bytes.len() as u64;
+        let manifest_spool = wrapper.spool_bytes(&manifest_bytes)?;
+        kiwi_insert_final(
+            &mut final_files,
+            format!("blobs/sha256/{manifest_digest}"),
+            manifest_spool.clone(),
+            label,
+        )?;
+        pinned_manifests.insert(digest, (manifest_digest, manifest_size, manifest_spool));
+    }
+    for name in wrapper.files.keys() {
+        if !referenced.contains(name)
+            && !(hybrid && kiwi_blob_digest(name).is_none() && name != "index.json")
+        {
+            return Err(format!(
+                "{label}: archive member {name} is not named by index.json; \
+                 refusing instead of carrying it unpinned"
+            ));
+        }
+    }
+    // Rewrite the index descriptors onto pinned
+    // manifest digests and sizes.
+    let index_object = kiwi_json_object(&mut index, &format!("{label} index.json"))?;
+    if let Some(descriptors) = index_object
+        .get_mut("manifests")
+        .and_then(|value| value.as_array_mut())
+    {
+        for (slot, digest) in descriptors.iter_mut().zip(&descriptor_digests) {
+            let (final_digest, final_size, _) = &pinned_manifests[digest];
+            if let Some(slot) = slot.as_object_mut() {
+                slot.insert(
+                    "digest".into(),
+                    serde_json::Value::String(format!("sha256:{final_digest}")),
+                );
+                slot.insert("size".into(), serde_json::Value::from(*final_size));
+                kiwi_pin_created_annotation(slot, "annotations", epoch, label)?;
+            }
+        }
+    }
+    let layout_spool = wrapper.spool_bytes(&kiwi_canonical_json(&layout))?;
+    kiwi_insert_final(&mut final_files, "oci-layout".into(), layout_spool, label)?;
+    let index_spool = wrapper.spool_bytes(&kiwi_canonical_json(&index))?;
+    kiwi_insert_final(&mut final_files, "index.json".into(), index_spool, label)?;
+    Ok(final_files)
+}
+
+/// DOS date/time for an epoch, clamped to the DOS
+/// range (1980..2107); the UT/NTFS extras carry the
+/// exact epoch beside it.
+fn kiwi_dos_datetime(epoch: u64) -> zip::DateTime {
+    let clamped = epoch.clamp(315_532_800, 4_354_819_198);
+    let (year, month, day, hour, minute, second) = kiwi_civil(clamped);
+    zip::DateTime::from_date_and_time(
+        year as u16,
+        month as u8,
+        day as u8,
+        hour as u8,
+        minute as u8,
+        second as u8,
+    )
+    .unwrap_or_default()
+}
+
+/// Pin one nested archive member of a zip package
+/// into a fresh spool: root tar/tar.gz/tbz through
+/// the root pin, a plain gzip/bzip2 payload through
+/// a header-pinned recompress, a nested zip package
+/// refuses. Other members return `None` (carry).
+fn kiwi_pin_zip_nested(
+    tmp: &TempDir,
+    counter: &mut usize,
+    name: &str,
+    source: &Path,
+    epoch: u64,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
+    let lower = name.to_ascii_lowercase();
+    let nested_zip = lower.ends_with(".zip")
+        || lower.ends_with(".appx")
+        || lower.ends_with(".wsl")
+        || lower.ends_with(".jar");
+    if nested_zip {
+        return Err(format!(
+            "{label}: nested zip member {name} is unmodelled; refusing"
+        ));
+    }
+    let kind = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        "tar.gz"
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz") {
+        "tbz"
+    } else if lower.ends_with(".tar") {
+        "tar"
+    } else if lower.ends_with(".gz") {
+        "gz"
+    } else if lower.ends_with(".bz2") {
+        "bz2"
+    } else {
+        return Ok(None);
+    };
+    *counter += 1;
+    let spool = tmp.0.join(format!("nested-{counter}"));
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&spool)
+        .map_err(|error| io_error("cannot create", &spool, &error))?;
+    let file =
+        std::fs::File::open(source).map_err(|error| io_error("cannot open", source, &error))?;
+    let member_label = format!("{label} member {name}");
+    match kind {
+        "tar.gz" => {
+            kiwi_pin_root_tar_gz(file, out, epoch, &member_label)?;
+        }
+        "tar" => {
+            kiwi_pin_root_tar(file, out, epoch, &member_label)?;
+        }
+        "tbz" => {
+            let decoder = bzip2::read::MultiBzDecoder::new(file);
+            let mut encoder = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(9));
+            kiwi_pin_root_tar(decoder, &mut encoder, epoch, &member_label)?;
+            encoder
+                .finish()
+                .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+        }
+        "gz" => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(file);
+            let mut encoder = flate2::GzBuilder::new()
+                .mtime(epoch as u32)
+                .write(out, flate2::Compression::new(6));
+            copy_expanded_bounded(&mut decoder, &mut encoder, TOOL_FILE_CAP)
+                .map_err(|error| format!("{member_label}: {error}"))?;
+            encoder
+                .finish()
+                .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+        }
+        _ => {
+            let mut decoder = bzip2::read::MultiBzDecoder::new(file);
+            let mut encoder = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(9));
+            copy_expanded_bounded(&mut decoder, &mut encoder, TOOL_FILE_CAP)
+                .map_err(|error| format!("{member_label}: {error}"))?;
+            encoder
+                .finish()
+                .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
+        }
+    }
+    Ok(Some(spool))
+}
+
+/// Pin an appx/wsl zip package: members sort
+/// bytewise, DOS and UT/NTFS timestamps pin at the
+/// epoch, other extra fields and comments drop,
+/// external attributes and the stored/deflate choice
+/// stay, deflate recompresses at a fixed level, and
+/// nested root archives pin inside. Encrypted,
+/// unsupported-compression, special-file, duplicate,
+/// escaping, and signed-appx shapes refuse by name.
+/// Zip64 and data-descriptor inputs judge through
+/// the reader and rewrite canonical (zip64 only
+/// where a member size requires it).
+fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> Result<(), String> {
+    let file =
+        std::fs::File::open(archive).map_err(|error| io_error("cannot open", archive, &error))?;
+    let mut reader = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{label}: cannot read zip package: {error}; refusing"))?;
+    if reader.is_empty() {
+        return Err(format!("{label}: zip package carries no members; refusing"));
+    }
+    if reader.len() > KIWI_PIN_MEMBER_CAP {
+        return Err(format!(
+            "{label}: zip carries over {KIWI_PIN_MEMBER_CAP} members; refusing"
+        ));
+    }
+    struct ZipMember {
+        name: String,
+        spool: PathBuf,
+        method: zip::CompressionMethod,
+        external_attributes: u32,
+        system: zip::System,
+    }
+    let tmp = TempDir::new("kiwi-zip")?;
+    let mut counter = 0usize;
+    let mut members: Vec<ZipMember> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut total: u64 = 0;
+    for index in 0..reader.len() {
+        let mut member = reader
+            .by_index(index)
+            .map_err(|error| format!("{label}: cannot read zip member {index}: {error}"))?;
+        let raw = member.name_raw().to_vec();
+        let name = String::from_utf8(raw)
+            .map_err(|_| format!("{label}: zip member {index} name is not utf-8; refusing"))?;
+        let is_dir = name.ends_with('/');
+        let judged = kiwi_member_name(&name, label)?;
+        let name = if is_dir { format!("{judged}/") } else { judged };
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "{label}: zip carries duplicate member {name}; refusing"
+            ));
+        }
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        if matches!(
+            base,
+            "AppxSignature.p7x" | "AppxBlockMap.xml" | "CodeIntegrity.cat"
+        ) {
+            return Err(format!(
+                "{label}: signed appx member {name} is unmodelled; \
+                 pinning would invalidate the signature, refusing"
+            ));
+        }
+        if member.encrypted() {
+            return Err(format!("{label}: zip member {name} is encrypted; refusing"));
+        }
+        let method = member.compression();
+        if !matches!(
+            method,
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
+            return Err(format!(
+                "{label}: zip member {name} compression {method:?} is \
+                 unmodelled; refusing"
+            ));
+        }
+        if let Some(mode) = member.unix_mode() {
+            let kind = mode & 0o170000;
+            if kind != 0 && !matches!(kind, 0o100000 | 0o040000 | 0o120000) {
+                return Err(format!(
+                    "{label}: zip member {name} is a special file shape; refusing"
+                ));
+            }
+        }
+        total = total.saturating_add(member.size());
+        if total > TOOL_FILE_CAP {
+            return Err(format!(
+                "{label}: zip members total past the {TOOL_FILE_CAP} byte \
+                 bound; refusing"
+            ));
+        }
+        counter += 1;
+        let spool = tmp.0.join(format!("member-{counter}"));
+        {
+            let mut spool_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&spool)
+                .map_err(|error| io_error("cannot create", &spool, &error))?;
+            let copied = std::io::copy(
+                &mut member.by_ref().take(TOOL_FILE_CAP + 1),
+                &mut spool_file,
+            )
+            .map_err(|error| format!("{label}: cannot read zip member {name}: {error}"))?;
+            if copied > TOOL_FILE_CAP {
+                return Err(format!(
+                    "{label}: zip member {name} expands past the \
+                     {TOOL_FILE_CAP} byte bound; refusing"
+                ));
+            }
+        }
+        let external_attributes = member.external_attributes();
+        let system = member.system();
+        drop(member);
+        let spool = if is_dir {
+            spool
+        } else {
+            kiwi_pin_zip_nested(&tmp, &mut counter, &name, &spool, epoch, label)?.unwrap_or(spool)
+        };
+        members.push(ZipMember {
+            name,
+            spool,
+            method,
+            external_attributes,
+            system,
+        });
+    }
+    members.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let ntfs_ticks = (epoch + 11_644_473_600) * 10_000_000;
+    let mut writer = zip::ZipWriter::new(out).set_auto_large_file();
+    for member in &members {
+        let size = std::fs::metadata(&member.spool)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let mut options = zip::write::FullFileOptions::default()
+            .compression_method(member.method)
+            .last_modified_time(kiwi_dos_datetime(epoch))
+            .external_attributes(member.external_attributes)
+            .system(member.system)
+            .large_file(size >= u64::from(u32::MAX));
+        if member.method == zip::CompressionMethod::Deflated {
+            options = options.compression_level(Some(6));
+        }
+        let options = options
+            .with_extended_timestamp(Some(epoch as u32), None, None)
+            .and_then(|options| options.with_ntfs_times(ntfs_ticks, ntfs_ticks, ntfs_ticks))
+            .map_err(|error| format!("{label}: cannot pin zip member {}: {error}", member.name))?;
+        writer.start_file(&member.name, options).map_err(|error| {
+            format!("{label}: cannot write zip member {}: {error}", member.name)
+        })?;
+        let mut payload = std::fs::File::open(&member.spool)
+            .map_err(|error| io_error("cannot open", &member.spool, &error))?;
+        std::io::copy(&mut payload, &mut writer).map_err(|error| {
+            format!("{label}: cannot write zip member {}: {error}", member.name)
+        })?;
+    }
+    writer
+        .finish()
+        .map_err(|error| format!("{label}: cannot finish zip package: {error}"))?;
+    Ok(())
+}
+
+// ---- end kiwi archive-internal pin (slice C) ----
+
+fn kiwi_archive_pin(ctx: &mut Context<'_>, dir: &PosixPath, epoch: u64) -> Result<(), String> {
+    kiwi_internal_archive_pin(ctx, dir, epoch)
 }
 
 /// One machine record for a pin pass: what pinned and
@@ -6974,19 +9037,874 @@ echo ok
         }
     }
 
+    // ---- kiwi archive-internal pin (slice C) ----
+
+    const KIWI_EPOCH: u64 = 1_767_225_600;
+
+    fn kiwi_sha(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    struct KiwiMember {
+        name: &'static str,
+        mode: u32,
+        uid: u64,
+        mtime: u64,
+        uname: &'static str,
+        kind: tar::EntryType,
+        link: &'static str,
+        data: &'static [u8],
+    }
+
+    fn kiwi_member(name: &'static str, mtime: u64, data: &'static [u8]) -> KiwiMember {
+        KiwiMember {
+            name,
+            mode: 0o644,
+            uid: 0,
+            mtime,
+            uname: "root",
+            kind: tar::EntryType::Regular,
+            link: "",
+            data,
+        }
+    }
+
+    fn kiwi_tar(members: &[KiwiMember]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for member in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(member.mode);
+            header.set_uid(member.uid);
+            header.set_gid(member.uid);
+            header.set_mtime(member.mtime);
+            header.set_username(member.uname).unwrap();
+            header.set_groupname(member.uname).unwrap();
+            header.set_entry_type(member.kind);
+            if !member.link.is_empty() {
+                header.set_link_name(member.link).unwrap();
+            }
+            let data: &[u8] = if member.kind.is_file() {
+                member.data
+            } else {
+                &[]
+            };
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, member.name, data).unwrap();
+        }
+        builder.finish().unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn kiwi_layer(wall: u64, uname: &'static str) -> Vec<u8> {
+        let mut hostname = kiwi_member("etc/hostname", wall, b"host\n");
+        hostname.uid = 1000;
+        hostname.uname = uname;
+        let mut tool = kiwi_member("usr/bin/tool", 1_000_000_000, b"tool");
+        tool.mode = 0o4755;
+        let mut link = kiwi_member("etc/link", wall, b"");
+        link.kind = tar::EntryType::Symlink;
+        link.link = "hostname";
+        link.mode = 0o777;
+        let mut hard = kiwi_member("etc/hard", wall, b"");
+        hard.kind = tar::EntryType::Link;
+        hard.link = "etc/hostname";
+        kiwi_tar(&[hostname, tool, link, hard])
+    }
+
+    fn kiwi_gzip(data: &[u8], mtime: u32) -> Vec<u8> {
+        let mut encoder = flate2::GzBuilder::new()
+            .mtime(mtime)
+            .filename("layer.tar")
+            .write(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn kiwi_run_pin(root: &Path) -> Result<String, String> {
+        run_image_operation(
+            &ImageOperation::KiwiArchivePin {
+                dir: posix("/OTHER"),
+                epoch: KIWI_EPOCH,
+            },
+            root,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn kiwi_pin_dir(name: &str, archive_name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
+        let root = temp_root(name);
+        let dir = root.join("OTHER");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join(archive_name);
+        std::fs::write(&archive, bytes).unwrap();
+        (root, archive)
+    }
+
+    fn kiwi_wrapper_members(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        let mut archive = tar::Archive::new(bytes);
+        let mut members = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_dir() {
+                continue;
+            }
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            members.insert(path, data);
+        }
+        members
+    }
+
+    fn kiwi_docker_fixture(created: &str, wall: u64, uname: &'static str, flip: bool) -> Vec<u8> {
+        let layer = kiwi_layer(wall, uname);
+        let config = if flip {
+            format!(
+                "{{\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}},\
+                 \"history\":[{{\"created\":\"{created}\",\"created_by\":\"kiwi\"}}],\
+                 \"created\":\"{created}\",\"architecture\":\"x86_64\",\"os\":\"linux\",\
+                 \"config\":{{\"Labels\":{{\"org.opencontainers.image.created\":\"{created}\"}}}}}}",
+                kiwi_sha(&layer)
+            )
+        } else {
+            format!(
+                "{{\"architecture\":\"x86_64\",\"created\":\"{created}\",\"os\":\"linux\",\
+                 \"config\":{{\"Labels\":{{\"org.opencontainers.image.created\":\"{created}\"}} }},\
+                 \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}},\
+                 \"history\":[{{\"created_by\":\"kiwi\",\"created\":\"{created}\"}}]}}",
+                kiwi_sha(&layer)
+            )
+        };
+        let config_name = format!("{}.json", kiwi_sha(config.as_bytes()));
+        let manifest = format!(
+            "[{{\"Config\":\"{config_name}\",\"RepoTags\":[\"img:latest\"],\
+             \"Layers\":[\"layer1/layer.tar\"]}}]"
+        );
+        let legacy = format!("{{\"created\":\"{created}\",\"architecture\":\"x86_64\"}}");
+        let mut members = vec![
+            kiwi_member(
+                "manifest.json",
+                wall,
+                Box::leak(manifest.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(
+                Box::leak(config_name.into_boxed_str()),
+                wall,
+                Box::leak(config.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(
+                "layer1/layer.tar",
+                wall,
+                Box::leak(layer.into_boxed_slice()),
+            ),
+            kiwi_member("layer1/VERSION", wall, b"1.0\n"),
+            kiwi_member(
+                "layer1/json",
+                wall,
+                Box::leak(legacy.into_boxed_str()).as_bytes(),
+            ),
+        ];
+        if flip {
+            members.reverse();
+        }
+        kiwi_tar(&members)
+    }
+
+    #[test]
+    fn kiwi_internal_docker_pin_is_deterministic() {
+        let mut pinned = Vec::new();
+        for (index, fixture) in [
+            kiwi_docker_fixture("2027-06-01T12:00:00Z", 1_800_000_000, "alice", false),
+            kiwi_docker_fixture("2027-07-02T13:00:00.123456789Z", 1_810_000_000, "bob", true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-docker-{index}"), "img.docker.tar", fixture);
+            std::fs::write(
+                root.join("OTHER/img.docker.tar.sha256"),
+                "stale  img.docker.tar\n",
+            )
+            .unwrap();
+            kiwi_run_pin(&root).unwrap();
+            let bytes = std::fs::read(&archive).unwrap();
+            let sidecar =
+                std::fs::read_to_string(root.join("OTHER/img.docker.tar.sha256")).unwrap();
+            assert_eq!(
+                sidecar,
+                format!("{}  img.docker.tar\n", kiwi_sha(&bytes)),
+                "sidecar regenerated over pinned bytes"
+            );
+            pinned.push(bytes);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(
+            pinned[0], pinned[1],
+            "perturbed docker archives pin identical"
+        );
+        let members = kiwi_wrapper_members(&pinned[0]);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&members["manifest.json"]).unwrap();
+        let config_name = manifest[0]["Config"].as_str().unwrap();
+        let config_bytes = &members[config_name];
+        assert_eq!(
+            config_name,
+            format!("{}.json", kiwi_sha(config_bytes)),
+            "config member renamed to its pinned digest"
+        );
+        let config: serde_json::Value = serde_json::from_slice(config_bytes).unwrap();
+        assert_eq!(config["created"], "2026-01-01T00:00:00Z");
+        assert_eq!(config["history"][0]["created"], "2026-01-01T00:00:00Z");
+        assert_eq!(
+            config["config"]["Labels"]["org.opencontainers.image.created"],
+            "2026-01-01T00:00:00Z"
+        );
+        let layer = &members["layer1/layer.tar"];
+        assert_eq!(
+            config["rootfs"]["diff_ids"][0],
+            format!("sha256:{}", kiwi_sha(layer)),
+            "diff_id recomputed over pinned layer"
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&members["layer1/json"]).unwrap();
+        assert_eq!(legacy["created"], "2026-01-01T00:00:00Z");
+        let mut archive = tar::Archive::new(layer.as_slice());
+        let mut seen = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            seen.insert(
+                path,
+                (
+                    entry.header().mtime().unwrap(),
+                    entry.header().uid().unwrap(),
+                    entry.header().username().unwrap().unwrap_or("").to_owned(),
+                    entry.header().mode().unwrap(),
+                    entry.header().entry_type(),
+                    entry
+                        .header()
+                        .link_name()
+                        .unwrap()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                ),
+            );
+        }
+        assert_eq!(seen["etc/hostname"].0, KIWI_EPOCH, "wall mtime clamps");
+        assert_eq!(seen["etc/hostname"].1, 1000, "owner uid preserved");
+        assert_eq!(seen["etc/hostname"].2, "", "uname pinned empty");
+        assert_eq!(
+            seen["usr/bin/tool"].0, 1_000_000_000,
+            "older mtime preserved"
+        );
+        assert_eq!(seen["usr/bin/tool"].3, 0o4755, "mode preserved");
+        assert!(seen["etc/link"].4.is_symlink());
+        assert_eq!(seen["etc/link"].5.as_deref(), Some("hostname"));
+        assert!(seen["etc/hard"].4.is_hard_link());
+        assert_eq!(seen["etc/hard"].5.as_deref(), Some("etc/hostname"));
+    }
+
+    fn kiwi_oci_fixture(created: &str, wall: u64, uname: &'static str, flip: bool) -> Vec<u8> {
+        let layer = kiwi_layer(wall, uname);
+        let layer_gz = kiwi_gzip(&layer, wall as u32);
+        let config = format!(
+            "{{\"architecture\":\"x86_64\",\"created\":\"{created}\",\"os\":\"linux\",\
+             \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}},\
+             \"history\":[{{\"created\":\"{created}\"}}]}}",
+            kiwi_sha(&layer)
+        );
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\
+             \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":{}}},\
+             \"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\
+             \"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+            kiwi_sha(config.as_bytes()),
+            config.len(),
+            kiwi_sha(&layer_gz),
+            layer_gz.len()
+        );
+        let index = format!(
+            "{{\"schemaVersion\":2,\
+             \"mediaType\":\"application/vnd.oci.image.index.v1+json\",\
+             \"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":{},\
+             \"annotations\":{{\"org.opencontainers.image.created\":\"{created}\"}}}}]}}",
+            kiwi_sha(manifest.as_bytes()),
+            manifest.len()
+        );
+        let blob = |bytes: Vec<u8>| -> (&'static str, &'static [u8]) {
+            let name = format!("blobs/sha256/{}", kiwi_sha(&bytes));
+            (
+                Box::leak(name.into_boxed_str()),
+                Box::leak(bytes.into_boxed_slice()),
+            )
+        };
+        let (config_name, config_data) = blob(config.into_bytes());
+        let (layer_name, layer_data) = blob(layer_gz);
+        let (manifest_name, manifest_data) = blob(manifest.into_bytes());
+        let mut members = vec![
+            kiwi_member("oci-layout", wall, b"{\"imageLayoutVersion\":\"1.0.0\"}"),
+            kiwi_member(
+                "index.json",
+                wall,
+                Box::leak(index.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(config_name, wall, config_data),
+            kiwi_member(layer_name, wall, layer_data),
+            kiwi_member(manifest_name, wall, manifest_data),
+        ];
+        if flip {
+            members.reverse();
+        }
+        kiwi_tar(&members)
+    }
+
+    #[test]
+    fn kiwi_internal_oci_pin_is_deterministic() {
+        let mut pinned = Vec::new();
+        for (index, fixture) in [
+            kiwi_oci_fixture("2027-06-01T12:00:00Z", 1_800_000_000, "alice", false),
+            kiwi_oci_fixture("2027-07-02T13:00:00Z", 1_810_000_000, "bob", true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-oci-{index}"), "img.oci.tar", fixture);
+            kiwi_run_pin(&root).unwrap();
+            pinned.push(std::fs::read(&archive).unwrap());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(pinned[0], pinned[1], "perturbed oci archives pin identical");
+        let members = kiwi_wrapper_members(&pinned[0]);
+        let index: serde_json::Value = serde_json::from_slice(&members["index.json"]).unwrap();
+        let descriptor = &index["manifests"][0];
+        assert_eq!(
+            descriptor["annotations"]["org.opencontainers.image.created"],
+            "2026-01-01T00:00:00Z"
+        );
+        let manifest_name = format!(
+            "blobs/sha256/{}",
+            descriptor["digest"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("sha256:")
+                .unwrap()
+        );
+        let manifest_bytes = &members[&manifest_name];
+        assert_eq!(
+            descriptor["size"].as_u64().unwrap(),
+            manifest_bytes.len() as u64
+        );
+        let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes).unwrap();
+        {
+            let field = "config";
+            let digest = manifest[field]["digest"].as_str().unwrap();
+            let blob = &members[&format!("blobs/sha256/{}", &digest[7..])];
+            assert_eq!(kiwi_sha(blob), &digest[7..]);
+            assert_eq!(manifest[field]["size"].as_u64().unwrap(), blob.len() as u64);
+        }
+        let layer_digest = manifest["layers"][0]["digest"].as_str().unwrap();
+        let layer_gz = &members[&format!("blobs/sha256/{}", &layer_digest[7..])];
+        assert_eq!(kiwi_sha(layer_gz), &layer_digest[7..]);
+        assert_eq!(
+            manifest["layers"][0]["size"].as_u64().unwrap(),
+            layer_gz.len() as u64
+        );
+        assert_eq!(
+            &layer_gz[4..8],
+            &(KIWI_EPOCH as u32).to_le_bytes(),
+            "gzip mtime"
+        );
+        assert_eq!(layer_gz[3] & 0x08, 0, "gzip carries no filename");
+        let mut layer = Vec::new();
+        flate2::read::GzDecoder::new(layer_gz.as_slice())
+            .read_to_end(&mut layer)
+            .unwrap();
+        let config_digest = manifest["config"]["digest"].as_str().unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&members[&format!("blobs/sha256/{}", &config_digest[7..])])
+                .unwrap();
+        assert_eq!(config["created"], "2026-01-01T00:00:00Z");
+        assert_eq!(
+            config["rootfs"]["diff_ids"][0],
+            format!("sha256:{}", kiwi_sha(&layer))
+        );
+    }
+
+    #[test]
+    fn kiwi_internal_tbz_and_zip_pin_deterministic() {
+        // tbz: perturbed wall mtimes, owner names, and
+        // bzip2 level converge; member order is the
+        // declared root order and stays.
+        let mut pinned = Vec::new();
+        for (index, (wall, uname, level)) in
+            [(1_800_000_000u64, "alice", 1u32), (1_810_000_000, "bob", 9)]
+                .iter()
+                .enumerate()
+        {
+            let root_tar = kiwi_layer(*wall, uname);
+            let mut encoder =
+                bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(*level));
+            encoder.write_all(&root_tar).unwrap();
+            let fixture = encoder.finish().unwrap();
+            let (root, archive) = kiwi_pin_dir(&format!("kiwi-tbz-{index}"), "img.tbz", &fixture);
+            kiwi_run_pin(&root).unwrap();
+            pinned.push(std::fs::read(&archive).unwrap());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(pinned[0], pinned[1], "perturbed tbz archives pin identical");
+        let mut root_tar = Vec::new();
+        bzip2::read::BzDecoder::new(pinned[0].as_slice())
+            .read_to_end(&mut root_tar)
+            .unwrap();
+        let mut archive = tar::Archive::new(root_tar.as_slice());
+        let first = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(first.path().unwrap().to_string_lossy(), "etc/hostname");
+        assert_eq!(first.header().mtime().unwrap(), KIWI_EPOCH);
+
+        // appx zip: perturbed member order, DOS times,
+        // UT extras, and the nested root tar.gz converge.
+        let mut pinned = Vec::new();
+        for index in 0..2 {
+            let wall = if index == 0 {
+                1_800_000_000
+            } else {
+                1_810_000_000
+            };
+            let nested = kiwi_gzip(&kiwi_layer(wall, "alice"), wall as u32);
+            let manifest: &[u8] = b"<Package/>";
+            let logo: &[u8] = b"logo";
+            let entries: Vec<(&str, &[u8], zip::CompressionMethod)> = if index == 0 {
+                vec![
+                    ("install.tar.gz", &nested, zip::CompressionMethod::Deflated),
+                    (
+                        "AppxManifest.xml",
+                        manifest,
+                        zip::CompressionMethod::Deflated,
+                    ),
+                    ("assets/logo.txt", logo, zip::CompressionMethod::Stored),
+                ]
+            } else {
+                vec![
+                    ("assets/logo.txt", logo, zip::CompressionMethod::Stored),
+                    (
+                        "AppxManifest.xml",
+                        manifest,
+                        zip::CompressionMethod::Deflated,
+                    ),
+                    ("install.tar.gz", &nested, zip::CompressionMethod::Deflated),
+                ]
+            };
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, data, method) in entries {
+                let mut options = zip::write::FullFileOptions::default().compression_method(method);
+                if method == zip::CompressionMethod::Deflated {
+                    options = options.compression_level(Some(1));
+                }
+                let options = options
+                    .unix_permissions(0o644)
+                    .last_modified_time(
+                        zip::DateTime::from_date_and_time(2027, 6, 1 + index as u8, 12, 0, 0)
+                            .unwrap(),
+                    )
+                    .with_extended_timestamp(Some(wall as u32), None, None)
+                    .unwrap();
+                writer.start_file(name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            let fixture = writer.finish().unwrap().into_inner();
+            let (root, archive) = kiwi_pin_dir(&format!("kiwi-appx-{index}"), "img.appx", &fixture);
+            kiwi_run_pin(&root).unwrap();
+            pinned.push(std::fs::read(&archive).unwrap());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(
+            pinned[0], pinned[1],
+            "perturbed appx archives pin identical"
+        );
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(pinned[0].clone())).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["AppxManifest.xml", "assets/logo.txt", "install.tar.gz"],
+            "zip members sort bytewise"
+        );
+        for index in 0..archive.len() {
+            let member = archive.by_index(index).unwrap();
+            let modified = member.last_modified().unwrap();
+            assert_eq!(
+                (
+                    modified.year(),
+                    modified.month(),
+                    modified.day(),
+                    modified.hour(),
+                    modified.minute(),
+                    modified.second()
+                ),
+                (2026, 1, 1, 0, 0, 0),
+                "DOS timestamp pins at the epoch"
+            );
+            let ut = member.extra_data_fields().find_map(|field| match field {
+                zip::ExtraField::ExtendedTimestamp(timestamp) => timestamp.mod_time(),
+                _ => None,
+            });
+            assert_eq!(ut, Some(KIWI_EPOCH as u32), "UT extra pins at the epoch");
+            assert_eq!(member.unix_mode().unwrap() & 0o777, 0o644);
+        }
+        let mut nested = Vec::new();
+        archive
+            .by_name("install.tar.gz")
+            .unwrap()
+            .read_to_end(&mut nested)
+            .unwrap();
+        assert_eq!(&nested[4..8], &(KIWI_EPOCH as u32).to_le_bytes());
+        let mut root_tar = Vec::new();
+        flate2::read::GzDecoder::new(nested.as_slice())
+            .read_to_end(&mut root_tar)
+            .unwrap();
+        let mut tar = tar::Archive::new(root_tar.as_slice());
+        let first = tar.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(first.header().mtime().unwrap(), KIWI_EPOCH);
+
+        // wsl root tar.gz shape pins the same way.
+        let fixture = kiwi_gzip(&kiwi_layer(1_800_000_000, "alice"), 1_800_000_000);
+        let (root, archive) = kiwi_pin_dir("kiwi-wsl", "img.wsl", &fixture);
+        kiwi_run_pin(&root).unwrap();
+        let bytes = std::fs::read(&archive).unwrap();
+        assert_eq!(&bytes[4..8], &(KIWI_EPOCH as u32).to_le_bytes());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kiwi_internal_unmodelled_shapes_refuse_by_name() {
+        // Docker manifest naming a layer the archive
+        // does not carry.
+        let manifest = "[{\"Config\":\"cfg.json\",\"RepoTags\":null,\
+                        \"Layers\":[\"layer1/layer.tar\"]}]";
+        let config = "{\"architecture\":\"x86_64\",\"rootfs\":{\"type\":\"layers\",\
+                      \"diff_ids\":[\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"]}}";
+        let fixture = kiwi_tar(&[
+            kiwi_member("manifest.json", 1_800_000_000, manifest.as_bytes()),
+            kiwi_member("cfg.json", 1_800_000_000, config.as_bytes()),
+        ]);
+        let (root, archive) = kiwi_pin_dir("kiwi-refuse-docker", "img.docker.tar", &fixture);
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("layer1/layer.tar"), "{error}");
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            fixture,
+            "refusal leaves bytes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // OCI zstd layer: no deterministic recompress
+        // modelled, refuses by media type.
+        let layer = b"not-zstd";
+        let config = "{\"architecture\":\"x86_64\",\"rootfs\":{\"type\":\"layers\",\
+                      \"diff_ids\":[\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"]}}";
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":{}}},\
+             \"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+zstd\",\
+             \"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+            kiwi_sha(config.as_bytes()),
+            config.len(),
+            kiwi_sha(layer),
+            layer.len()
+        );
+        let index = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\
+             \"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+            kiwi_sha(manifest.as_bytes()),
+            manifest.len()
+        );
+        let blob = |bytes: &[u8]| -> &'static str {
+            Box::leak(format!("blobs/sha256/{}", kiwi_sha(bytes)).into_boxed_str())
+        };
+        let fixture = kiwi_tar(&[
+            kiwi_member(
+                "oci-layout",
+                1_800_000_000,
+                b"{\"imageLayoutVersion\":\"1.0.0\"}",
+            ),
+            kiwi_member(
+                "index.json",
+                1_800_000_000,
+                Box::leak(index.into_boxed_str()).as_bytes(),
+            ),
+            kiwi_member(blob(config.as_bytes()), 1_800_000_000, config.as_bytes()),
+            kiwi_member(blob(layer), 1_800_000_000, layer),
+            kiwi_member(
+                blob(manifest.as_bytes()),
+                1_800_000_000,
+                Box::leak(manifest.into_boxed_str()).as_bytes(),
+            ),
+        ]);
+        let (root, archive) = kiwi_pin_dir("kiwi-refuse-oci", "img.oci.tar", &fixture);
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("zstd"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), fixture);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Signed appx: pinning would invalidate the
+        // signature, so the shape refuses by name.
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "AppxSignature.p7x",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"sig").unwrap();
+        let fixture = writer.finish().unwrap().into_inner();
+        let (root, archive) = kiwi_pin_dir("kiwi-refuse-appx", "img.appx", &fixture);
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("AppxSignature.p7x"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), fixture);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A tbz that is not bzip2 refuses by name.
+        let (root, archive) = kiwi_pin_dir("kiwi-refuse-tbz", "img.tbz", b"plain");
+        let error = kiwi_run_pin(&root).unwrap_err();
+        assert!(error.contains("img.tbz"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"plain");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn kiwi_archive_pin_hardlinked_and_non_regular_record_as_found() {
+    fn kiwi_internal_top_level_special_and_hardlink_refuse() {
+        let root_tar = kiwi_layer(1_800_000_000, "alice");
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+        encoder.write_all(&root_tar).unwrap();
+        let fixture = encoder.finish().unwrap();
+        for shape in ["hardlink", "fifo"] {
+            let (root, archive) = kiwi_pin_dir(&format!("kiwi-top-{shape}"), "img.tbz", &fixture);
+            if shape == "hardlink" {
+                std::fs::write(root.join("pool"), b"pool").unwrap();
+                std::fs::hard_link(root.join("pool"), root.join("OTHER/img.packages")).unwrap();
+            } else {
+                let status = Command::new("mkfifo")
+                    .arg(root.join("OTHER/img.packages"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let error = kiwi_run_pin(&root).unwrap_err();
+            assert!(error.contains("img.packages"), "{shape}: {error}");
+            assert_eq!(
+                std::fs::read(&archive).unwrap(),
+                fixture,
+                "{shape}: refusal leaves the archive standing"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn kiwi_internal_pax_and_hybrid_shapes_pin() {
+        // PAX header: mtime clamps, uname drops, xattr
+        // records carry, and a pax size override (header
+        // size zero) still copies the payload whole.
+        fn raw_header(name: &str, size: u64, mtime: u64, typeflag: u8) -> [u8; 512] {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            let field = |header: &mut [u8; 512], range: std::ops::Range<usize>, value: u64| {
+                let width = range.end - range.start - 1;
+                let text = format!("{value:0width$o}");
+                header[range.start..range.start + width].copy_from_slice(text.as_bytes());
+            };
+            field(&mut header, 100..108, 0o644);
+            field(&mut header, 108..116, 1000);
+            field(&mut header, 116..124, 1000);
+            field(&mut header, 124..136, size);
+            field(&mut header, 136..148, mtime);
+            header[156] = typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            header[265..270].copy_from_slice(b"alice");
+            header[148..156].fill(b' ');
+            let sum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
+            header[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+            header[154] = 0;
+            header[155] = b' ';
+            header
+        }
+        let record = |text: &str| -> String {
+            let mut length = text.len() + 2;
+            loop {
+                let digits = length.to_string().len();
+                if text.len() + 2 + digits == length {
+                    break;
+                }
+                length = text.len() + 2 + digits;
+            }
+            format!("{length} {text}\n")
+        };
+        let pax = format!(
+            "{}{}{}{}",
+            record("mtime=1800000000.5"),
+            record("uname=alice"),
+            record("SCHILY.xattr.user.test=wallvalue"),
+            record("size=5")
+        );
+        let mut tar = Vec::new();
+        tar.extend(raw_header(
+            "PaxHeaders/hostname",
+            pax.len() as u64,
+            1_800_000_000,
+            b'x',
+        ));
+        tar.extend(pax.as_bytes());
+        tar.resize(tar.len() + (512 - pax.len() % 512) % 512, 0);
+        tar.extend(raw_header("etc/hostname", 0, 1_800_000_000, b'0'));
+        tar.extend(b"host\n");
+        tar.resize(tar.len() + 507, 0);
+        tar.extend([0u8; 1024]);
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+        encoder.write_all(&tar).unwrap();
+        let fixture = encoder.finish().unwrap();
+        let (root, archive) = kiwi_pin_dir("kiwi-pax", "img.tbz", &fixture);
+        kiwi_run_pin(&root).unwrap();
+        let mut pinned = Vec::new();
+        bzip2::read::BzDecoder::new(std::fs::read(&archive).unwrap().as_slice())
+            .read_to_end(&mut pinned)
+            .unwrap();
+        let text = String::from_utf8_lossy(&pinned);
+        assert!(text.contains("mtime=1767225600"), "{text}");
+        assert!(!text.contains("uname=alice"), "{text}");
+        assert!(text.contains("SCHILY.xattr.user.test=wallvalue"), "{text}");
+        assert!(text.contains("host\n"), "{text}");
+        assert!(!text.contains("alice"), "header uname pinned empty: {text}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Docker+OCI hybrid archive (modern docker
+        // save): manifest.json and index.json name the
+        // same config/layer blobs; both graphs pin and
+        // stay consistent, perturbed arms converge.
+        let mut pinned = Vec::new();
+        for (arm, (created, wall)) in [
+            ("2027-06-01T12:00:00Z", 1_800_000_000u64),
+            ("2027-07-02T13:00:00Z", 1_810_000_000),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let layer = kiwi_layer(*wall, "alice");
+            let layer_gz = kiwi_gzip(&layer, *wall as u32);
+            let config = format!(
+                "{{\"architecture\":\"x86_64\",\"created\":\"{created}\",\
+                 \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}}}}",
+                kiwi_sha(&layer)
+            );
+            let manifest = format!(
+                "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+                 \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+                 \"digest\":\"sha256:{}\",\"size\":{}}},\
+                 \"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\
+                 \"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+                kiwi_sha(config.as_bytes()),
+                config.len(),
+                kiwi_sha(&layer_gz),
+                layer_gz.len()
+            );
+            let index = format!(
+                "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\
+                 \"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+                 \"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+                kiwi_sha(manifest.as_bytes()),
+                manifest.len()
+            );
+            let docker_manifest = format!(
+                "[{{\"Config\":\"blobs/sha256/{}\",\"RepoTags\":[\"img:latest\"],\
+                 \"Layers\":[\"blobs/sha256/{}\"]}}]",
+                kiwi_sha(config.as_bytes()),
+                kiwi_sha(&layer_gz)
+            );
+            let blob = |bytes: Vec<u8>| -> (&'static str, &'static [u8]) {
+                let name = format!("blobs/sha256/{}", kiwi_sha(&bytes));
+                (
+                    Box::leak(name.into_boxed_str()),
+                    Box::leak(bytes.into_boxed_slice()),
+                )
+            };
+            let (config_name, config_data) = blob(config.into_bytes());
+            let (layer_name, layer_data) = blob(layer_gz);
+            let (manifest_name, manifest_data) = blob(manifest.into_bytes());
+            let fixture = kiwi_tar(&[
+                kiwi_member("oci-layout", *wall, b"{\"imageLayoutVersion\":\"1.0.0\"}"),
+                kiwi_member(
+                    "index.json",
+                    *wall,
+                    Box::leak(index.into_boxed_str()).as_bytes(),
+                ),
+                kiwi_member(
+                    "manifest.json",
+                    *wall,
+                    Box::leak(docker_manifest.into_boxed_str()).as_bytes(),
+                ),
+                kiwi_member(config_name, *wall, config_data),
+                kiwi_member(layer_name, *wall, layer_data),
+                kiwi_member(manifest_name, *wall, manifest_data),
+            ]);
+            let (root, archive) =
+                kiwi_pin_dir(&format!("kiwi-hybrid-{arm}"), "img.docker.tar", &fixture);
+            kiwi_run_pin(&root).unwrap();
+            pinned.push(std::fs::read(&archive).unwrap());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(
+            pinned[0], pinned[1],
+            "perturbed hybrid archives pin identical"
+        );
+        let members = kiwi_wrapper_members(&pinned[0]);
+        let docker_manifest: serde_json::Value =
+            serde_json::from_slice(&members["manifest.json"]).unwrap();
+        let config_path = docker_manifest[0]["Config"].as_str().unwrap();
+        assert_eq!(
+            config_path,
+            format!("blobs/sha256/{}", kiwi_sha(&members[config_path])),
+            "docker manifest config digest recomputed"
+        );
+        let layer_path = docker_manifest[0]["Layers"][0].as_str().unwrap();
+        assert_eq!(
+            layer_path,
+            format!("blobs/sha256/{}", kiwi_sha(&members[layer_path])),
+            "docker manifest layer digest recomputed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_archive_pin_hardlinked_and_non_regular_refuse() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        // The kiwi archive pin makes the same record:
-        // a hardlinked or non-regular archive is never
-        // retarred, opened, or replaced, and the plain
-        // artifact beside it still pins.
+        // Pin-or-refuse: a hardlinked or non-regular
+        // kiwi archive refuses by name instead of
+        // pinning as found; it is never opened or
+        // replaced, and the plain artifact beside it
+        // does not pin either.
         for shape in ["hardlink", "fifo"] {
             let root = temp_root(&format!("kiwi-pin-{shape}"));
             let dir = root.join("OTHER");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("plain"), b"x").unwrap();
+            set_mtime(&dir.join("plain"), 42).unwrap();
             let archive = dir.join("image.oci.tar");
             let outside = root.parent().unwrap().join(format!(
                 "{}-outside.tar",
@@ -7003,7 +9921,7 @@ echo ok
                 std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
                 set_mtime(&archive, 42).unwrap();
             }
-            let log = run_image_operation(
+            let error = run_image_operation(
                 &ImageOperation::KiwiArchivePin {
                     dir: posix("/OTHER"),
                     epoch: 1_767_225_600,
@@ -7011,10 +9929,10 @@ echo ok
                 &root,
                 &BTreeMap::new(),
             )
-            .unwrap();
-            assert!(log.contains("skipped-as-found"), "{shape}: {log}");
+            .unwrap_err();
+            assert!(error.contains("image.oci.tar"), "{shape}: {error}");
             if shape == "hardlink" {
-                assert!(log.contains("hardlinked"), "{shape}: {log}");
+                assert!(error.contains("hardlinked"), "{shape}: {error}");
                 assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
                 let outside_meta = std::fs::metadata(&outside).unwrap();
                 assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
@@ -7024,7 +9942,7 @@ echo ok
                     outside_meta.ino()
                 );
             } else {
-                assert!(log.contains("not a regular file"), "{shape}: {log}");
+                assert!(error.contains("not a regular file"), "{shape}: {error}");
                 let meta = std::fs::symlink_metadata(&archive).unwrap();
                 assert!(meta.file_type().is_fifo());
                 assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -7032,7 +9950,8 @@ echo ok
             }
             assert_eq!(
                 std::fs::metadata(dir.join("plain")).unwrap().mtime(),
-                1_767_225_600
+                42,
+                "{shape}: refusal pins nothing"
             );
             let _ = std::fs::remove_file(&outside);
             let _ = std::fs::remove_dir_all(&root);

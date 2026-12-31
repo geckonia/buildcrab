@@ -661,27 +661,33 @@ pub fn productcompose_profile_environment(
 /// `container-timestamp` flag epoch): the canonical
 /// build environment. The backend stamps it on the
 /// closure install steps (under the canonical umask),
-/// the kiwi-ng step, and every
-/// writer step beside it (container postprocess,
-/// package summaries, SBOM generation), and runs
-/// kiwi-ng under the
-/// canonical umask, so timezone, locale, hostname, and
-/// hash seeds travel beside `SOURCE_DATE_EPOCH` instead
+/// the kiwi-ng step, and every writer step beside it
+/// (container postprocess, package summaries, SBOM
+/// generation), and runs kiwi-ng under the canonical
+/// umask, so timezone, locale, hostname, and hash
+/// seeds travel beside `SOURCE_DATE_EPOCH` instead
 /// of leaking ambient host values into the image
-/// description build, and pins the writer-owned output
-/// shape after kiwi-ng (the docker/oci archive wrapper
-/// retarred sorted with zeroed owners, pinned modes,
-/// and epoch member mtimes; top-level artifact files
-/// pinned mode 0644 and epoch mtime). The profile arms
-/// only on the offline archive types; a declared epoch
+/// description build. After kiwi-ng the
+/// archive-internal bytes and writer-owned output
+/// shape pin pin-or-refuse: docker/oci config and
+/// history stamps at the epoch, layer and root tar
+/// members clamped to the epoch with owners and
+/// modes preserved, digests recomputed over the
+/// pinned bytes, the wrapper retarred sorted with
+/// zeroed owners and epoch member mtimes, tbz root
+/// archives under a fixed bzip2 recompress, and
+/// appx/wsl zip members sorted with DOS and UT/NTFS
+/// timestamps at the epoch; top-level artifact
+/// files pin mode 0644 and epoch mtime. A shape the
+/// pin does not model refuses by name with the
+/// original bytes standing. The profile arms only
+/// on the offline archive types; a declared epoch
 /// beside a mount-populated filesystem or disk type
-/// refuses by name. The bound is kiwi-ng itself: the
-/// archive-internal bytes it writes stay its own, so a
-/// kiwi-internal timestamp or ordering inside them the
-/// environment and umask do not reach is detected by
+/// refuses by name. Payload content a recipe embeds
+/// stays declared content: a wall-clock string in a
+/// file or an unknown config field is detected by
 /// the perturbed-rerun gate only when the chosen
-/// perturbations trigger it in the compared outputs; a
-/// clean rerun does not pin those bytes.
+/// perturbations trigger it in the compared outputs.
 pub fn kiwi_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }

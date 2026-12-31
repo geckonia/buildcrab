@@ -75,27 +75,42 @@
 //! build environment (epoch, timezone, locale, hostname,
 //! hash seeds), and the containerinfo/SBOM buildtime
 //! stamps are the judged epoch. Under the
-//! profile the writer-owned output shape pins after
-//! kiwi-ng: a docker/oci archive wrapper is retarred
-//! through the Rust tar implementation with sorted
-//! members, zeroed owners, pinned modes, and epoch
-//! member mtimes (member shape judged whole, the
-//! sha256 sidecar regenerated over the retarred
-//! bytes, SBOM generation reading the retarred
-//! archive); a wrapper shape the retar cannot carry
-//! (symlink, non-regular, hardlinked, unmodelled
-//! member) or a retar error pins as found, recorded
-//! skipped-as-found, and the original archive bytes
-//! remain. After every writer step
-//! every top-level regular artifact file, dotfiles
-//! included, pins mode 0644 and the epoch mtime; a
+//! profile the archive-internal bytes and the
+//! writer-owned output shape pin after kiwi-ng,
+//! pin-or-refuse: a docker/oci archive pins its
+//! image config `created`/history stamps at the
+//! epoch, its layer tar members (order preserved,
+//! mtimes clamped to the epoch, owners and modes
+//! preserved, owner names empty, gzip headers at
+//! the epoch), and every digest naming them
+//! (diff_ids, config/manifest digests, blob names,
+//! descriptor sizes; a hybrid archive carrying
+//! both the docker and oci graphs pins both), then
+//! retars the wrapper
+//! sorted with zeroed owners, pinned modes, and
+//! epoch member mtimes; a `tbz` root archive pins
+//! its tar members the same way under a fixed
+//! bzip2 recompress; an `appx`/`wsl` zip package
+//! sorts its members bytewise, pins DOS and
+//! UT/NTFS member timestamps at the epoch, and
+//! pins a nested root archive member inside, and
+//! a `wsl` root tar.gz pins as a layer does. The
+//! sha256 sidecar regenerates over the pinned
+//! bytes and SBOM generation reads the pinned
+//! archive. A shape the pin does not model (an
+//! unmodelled member, media type, compression, or
+//! signed appx shape; a digest or diff_id naming
+//! other bytes; a symlinked, non-regular, or
+//! hardlinked archive) refuses by name with the
+//! original bytes standing instead of pinning as
+//! found. After every writer step every top-level
+//! regular artifact file, dotfiles included, pins
+//! mode 0644 and the epoch mtime, a top-level
+//! symlink pins its own mtime, and a top-level
+//! special or hardlinked file refuses by name; a
 //! non-container archive type pins its top-level
 //! regular artifact files and the SBOM sidecar the
-//! same way. A top-level special or hardlinked file
-//! pins as found, recorded by name instead of failing
-//! the pin or passing silent. The archive-internal bytes
-//! (image config, layer and root archives, zip member
-//! order and timestamps) stay kiwi-ng's own. A declared
+//! same way. A declared
 //! epoch beside a mount-populated filesystem or disk
 //! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
 //! or an unmodelled type) refuses by name: an epoch alone
@@ -115,15 +130,13 @@
 //! unstamped as stock does; the `source_date_epoch`
 //! flag beside a mount-populated type is the same stock
 //! no-op, unstamped and unrefused, where a typed epoch
-//! alone there refuses. The unmodelled archive-internal
-//! shapes are exactly those bytes: image config, layer
-//! and root archives, and zip member order and
-//! timestamps. The perturbed-rerun gate detects only
-//! differences the chosen perturbations trigger in the
-//! compared outputs; it cannot establish that every
-//! source of archive-internal variation will be
-//! detected, and a clean rerun does not pin those
-//! shapes.
+//! alone there refuses. The modelled archive-internal
+//! shapes pin as above and the unmodelled ones refuse
+//! by name; payload content a recipe embeds (a
+//! wall-clock string in a file or an unknown config
+//! field) stays declared content the perturbed-rerun
+//! gate detects only when its perturbations trigger
+//! it in the compared outputs.
 //! Product type, repository and
 //! instsource elements, profiles anywhere,
 //! containerconfig, derived containers, include (the
@@ -1163,19 +1176,18 @@ fn container_postprocess_step(
     .with_host(true))
 }
 
-/// The container archive pin as a typed operation
-/// under a judged epoch, run after the container
-/// postprocess and before the package summaries: each
-/// docker/oci archive retars with member order sorted,
-/// owners zeroed, modes pinned, and member mtimes at
-/// the epoch, the sha256 sidecar regenerates over the
-/// retarred bytes when one travels, and every top-level
-/// regular artifact file pins mode 0644 and the epoch
-/// mtime. Host execution beside the postprocess.
-fn container_archive_pin_step(
-    target_dir: &std::path::Path,
-    epoch: u64,
-) -> Result<Step, BackendError> {
+/// The kiwi archive pin as a typed operation under a
+/// judged epoch: on the container types it runs
+/// after the container postprocess and before the
+/// package summaries, on the other offline archive
+/// types (wsl, appx, tbz) after the bundle. Each
+/// archive pins its internal bytes and wrapper
+/// pin-or-refuse, the sha256 sidecar regenerates
+/// over the pinned bytes when one travels, and every
+/// top-level regular artifact file pins mode 0644
+/// and the epoch mtime. Host execution beside the
+/// postprocess.
+fn archive_pin_step(target_dir: &std::path::Path, epoch: u64) -> Result<Step, BackendError> {
     Ok(operation_step(
         "kiwi-archive-pin",
         ImageOperation::KiwiArchivePin {
@@ -1870,15 +1882,14 @@ impl RecipeBackend for KiwiBackend {
                     .with_env(profile_env.clone()),
             );
             if let Some(epoch) = epoch.filter(|epoch| *epoch > 0) {
-                // The archive wrapper pins writer-owned
-                // shape before the SBOM generation and
-                // the summaries introspect the retarred
-                // archive; the epoch-less and
+                // The archive pin pins internal bytes
+                // and wrapper shape before the SBOM
+                // generation and the summaries
+                // introspect the pinned archive; the
+                // epoch-less and
                 // explicit-zero shapes keep the stock
                 // invocation exactly and pin nothing.
-                steps.push(
-                    container_archive_pin_step(&target_dir, epoch)?.with_env(profile_env.clone()),
-                );
+                steps.push(archive_pin_step(&target_dir, epoch)?.with_env(profile_env.clone()));
                 if !formats.is_empty() {
                     steps.push(
                         container_sbom_step(request, &recipe, &target_dir, &formats)?
@@ -1909,6 +1920,16 @@ impl RecipeBackend for KiwiBackend {
                     &format!("kiwi/*.{suffix}.json"),
                 )?);
             }
+        }
+        if !container_type(&recipe)
+            && offline_archive_type(&recipe)
+            && let Some(epoch) = epoch.filter(|epoch| *epoch > 0)
+        {
+            // The non-container offline archive
+            // (wsl/appx/tbz) pins its internal bytes
+            // after the bundle and before the SBOM
+            // and final output pin writers.
+            steps.push(archive_pin_step(&target_dir, epoch)?.with_env(profile_env.clone()));
         }
         if summaries {
             steps.push(pkgsummaries_step(&target_dir)?.with_env(profile_env.clone()));
@@ -2337,8 +2358,9 @@ mod tests {
             .with_source_date_epoch(1_767_225_600)
             .unwrap();
         let plan = assert_canonical(&request);
-        assert_eq!(plan.build_steps().len(), 4);
-        assert_eq!(plan.build_steps()[3].id, "kiwi-output-pin");
+        assert_eq!(plan.build_steps().len(), 5);
+        assert_eq!(plan.build_steps()[2].id, "kiwi-archive-pin");
+        assert_eq!(plan.build_steps()[4].id, "kiwi-output-pin");
         // Declared epoch, container type: postprocess and
         // summaries writers carry it too, and the
         // containerinfo/SBOM buildtime stamps are the
@@ -2661,7 +2683,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn profile_archive_pin_retars_perturbed_wrappers_identical() {
+    fn profile_archive_pin_pins_perturbed_archives_identical() {
         use std::os::unix::fs::PermissionsExt;
         // Plan shape: a judged epoch arms the archive pin
         // between postprocess and summaries; the
@@ -2705,17 +2727,19 @@ mod tests {
             );
         }
         // Writer-level perturbed rerun: two docker
-        // archives with the same members but differing
-        // member order, modes, and wall mtimes retar to
-        // identical bytes, the sha256 sidecar regenerates
-        // over the retarred bytes, and the top-level
-        // artifact files pin mode and mtime.
-        assert!(
-            plan.build_steps()
-                .iter()
-                .any(|step| step.id == "kiwi-archive-pin"),
-            "kiwi-archive-pin step"
-        );
+        // archives with the same image but differing
+        // wrapper order, member modes, wall mtimes, and
+        // config created stamps pin to identical bytes
+        // (internal config/layer included), the sha256
+        // sidecar regenerates over the pinned bytes, and
+        // the top-level artifact files pin mode and
+        // mtime.
+        let base = std::env::temp_dir().join(format!(
+            "buildcrab-kiwi-pin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
         let run_pin = |target: &std::path::Path| {
             let root = target.parent().unwrap();
             let name = target.file_name().unwrap().to_string_lossy();
@@ -2728,12 +2752,23 @@ mod tests {
                 None,
             )
         };
-        let base = std::env::temp_dir().join(format!(
-            "buildcrab-kiwi-pin-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let sha256 = |path: &std::path::Path| -> String {
+            let digest = std::process::Command::new("sha256sum")
+                .arg(path)
+                .output()
+                .unwrap_or_else(|_| {
+                    std::process::Command::new("shasum")
+                        .args(["-a", "256"])
+                        .arg(path)
+                        .output()
+                        .unwrap()
+                });
+            String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
         let mtime = |path: &std::path::Path| {
             std::fs::metadata(path)
                 .unwrap()
@@ -2743,38 +2778,81 @@ mod tests {
                 .unwrap()
                 .as_secs()
         };
+        // Build one docker archive fixture: a rootfs
+        // layer tar, a config naming its diff_id, and a
+        // manifest naming the config digest.
+        let docker_fixture = |staging: &std::path::Path, created: &str, stamp: &str| {
+            let rootfs = staging.join("rootfs/etc");
+            std::fs::create_dir_all(&rootfs).unwrap();
+            std::fs::write(rootfs.join("hostname"), "host\n").unwrap();
+            for file in [
+                staging.join("rootfs"),
+                staging.join("rootfs/etc"),
+                rootfs.join("hostname"),
+            ] {
+                let status = std::process::Command::new("touch")
+                    .args(["-t", stamp])
+                    .arg(&file)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            std::fs::create_dir_all(staging.join("layer1")).unwrap();
+            let status = std::process::Command::new("tar")
+                .arg("-cf")
+                .arg(staging.join("layer1/layer.tar"))
+                .arg("-C")
+                .arg(staging.join("rootfs"))
+                .arg("etc")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let config = format!(
+                "{{\"architecture\":\"x86_64\",\"created\":\"{created}\",\"os\":\"linux\",\
+                 \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{}\"]}},\
+                 \"history\":[{{\"created\":\"{created}\"}}]}}",
+                sha256(&staging.join("layer1/layer.tar"))
+            );
+            let config_name = format!("{}.json", {
+                let path = staging.join("config.tmp");
+                std::fs::write(&path, &config).unwrap();
+                let digest = sha256(&path);
+                std::fs::rename(&path, staging.join(format!("{digest}.json"))).unwrap();
+                digest
+            });
+            std::fs::write(
+                staging.join("manifest.json"),
+                format!(
+                    "[{{\"Config\":\"{config_name}\",\"RepoTags\":[\"img:latest\"],\
+                     \"Layers\":[\"layer1/layer.tar\"]}}]"
+                ),
+            )
+            .unwrap();
+            std::fs::write(staging.join("layer1/VERSION"), "1.0\n").unwrap();
+            config_name
+        };
         let mut pinned = Vec::new();
-        for (index, members) in [
-            vec!["manifest.json", "abc123", "config.json"],
-            vec!["config.json", "abc123", "manifest.json"],
+        for (index, (created, stamp)) in [
+            ("2027-06-01T12:00:00Z", "202706011200"),
+            ("2027-07-02T13:00:00Z", "202707021300"),
         ]
         .iter()
         .enumerate()
         {
             let staging = base.join(format!("staging{index}"));
-            std::fs::create_dir_all(staging.join("abc123")).unwrap();
-            std::fs::write(staging.join("manifest.json"), "{}").unwrap();
-            std::fs::write(staging.join("config.json"), "{}").unwrap();
-            std::fs::write(staging.join("abc123/layer.tar"), "layer").unwrap();
-            std::fs::write(staging.join("abc123/VERSION"), "1.0").unwrap();
-            // Perturb the wrapper shape the pin erases:
-            // member modes and mtimes differ per arm.
+            std::fs::create_dir_all(&staging).unwrap();
+            let config_name = docker_fixture(&staging, created, stamp);
             let mode = if index == 0 { 0o600 } else { 0o644 };
             for file in [
                 "manifest.json",
-                "config.json",
-                "abc123/layer.tar",
-                "abc123/VERSION",
+                &config_name,
+                "layer1/layer.tar",
+                "layer1/VERSION",
             ] {
                 std::fs::set_permissions(staging.join(file), std::fs::Permissions::from_mode(mode))
                     .unwrap();
                 let status = std::process::Command::new("touch")
-                    .arg("-t")
-                    .arg(if index == 0 {
-                        "202311142213"
-                    } else {
-                        "202311142230"
-                    })
+                    .args(["-t", stamp])
                     .arg(staging.join(file))
                     .status()
                     .unwrap();
@@ -2783,12 +2861,17 @@ mod tests {
             let target = base.join(format!("target{index}"));
             std::fs::create_dir_all(&target).unwrap();
             let archive = target.join("img.docker.tar");
+            let members: Vec<&str> = if index == 0 {
+                vec!["manifest.json", &config_name, "layer1"]
+            } else {
+                vec!["layer1", &config_name, "manifest.json"]
+            };
             let status = std::process::Command::new("tar")
                 .arg("-cf")
                 .arg(&archive)
                 .arg("-C")
                 .arg(&staging)
-                .args(members)
+                .args(&members)
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -2796,40 +2879,16 @@ mod tests {
             std::fs::write(target.join("img.docker.containerinfo"), "{}").unwrap();
             std::fs::write(target.join("img.packages"), "bash\n").unwrap();
             std::fs::write(target.join(".hidden"), "hidden\n").unwrap();
-            std::fs::set_permissions(
-                target.join(".hidden"),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-            std::fs::set_permissions(
-                target.join("img.docker.containerinfo"),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
             std::os::unix::fs::symlink("img.docker.tar", target.join("KIWIROOT-docker")).unwrap();
             let output = run_pin(&target);
             assert!(output.is_ok(), "pin run {index}: {output:?}");
             pinned.push(std::fs::read(&archive).unwrap());
-            // The sha256 sidecar names the retarred bytes,
-            // not the stale pre-pin archive.
             let sha = std::fs::read_to_string(target.join("img.docker.tar.sha256")).unwrap();
-            let digest = std::process::Command::new("sha256sum")
-                .arg(&archive)
-                .output()
-                .unwrap_or_else(|_| {
-                    std::process::Command::new("shasum")
-                        .args(["-a", "256"])
-                        .arg(&archive)
-                        .output()
-                        .unwrap()
-                });
-            let digest = String::from_utf8_lossy(&digest.stdout);
             assert_eq!(
-                sha.split_whitespace().next(),
-                digest.split_whitespace().next(),
-                "sha256 sidecar regenerated: {sha}"
+                sha,
+                format!("{}  img.docker.tar\n", sha256(&archive)),
+                "sha256 sidecar regenerated over pinned bytes"
             );
-            assert!(sha.ends_with("  img.docker.tar\n"), "{sha}");
             for file in [
                 "img.docker.tar",
                 "img.docker.tar.sha256",
@@ -2845,8 +2904,22 @@ mod tests {
                 );
                 assert_eq!(mtime(&path), 1_767_225_600, "{file} mtime");
             }
+            assert_eq!(
+                std::fs::symlink_metadata(target.join("KIWIROOT-docker"))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                1_767_225_600,
+                "top-level symlink mtime pins without following it"
+            );
         }
-        assert_eq!(pinned[0], pinned[1], "perturbed wrappers retar identical");
+        assert_eq!(
+            pinned[0], pinned[1],
+            "perturbed docker archives pin identical"
+        );
         let listing = std::process::Command::new("tar")
             .arg("-tvf")
             .arg(base.join("target0/img.docker.tar"))
@@ -2854,15 +2927,73 @@ mod tests {
             .unwrap();
         let listing = String::from_utf8_lossy(&listing.stdout);
         assert!(listing.contains("2026"), "{listing}");
-        assert!(!listing.contains("2023"), "{listing}");
-        // The oci shape judges its modelled layout and
-        // retars the same way.
+        assert!(!listing.contains("2027"), "{listing}");
+        // The oci shape pins its blobs and index the
+        // same way.
         let staging = base.join("staging-oci");
-        let blob = "a".repeat(64);
         std::fs::create_dir_all(staging.join("blobs/sha256")).unwrap();
-        std::fs::write(staging.join(format!("blobs/sha256/{blob}")), "blob").unwrap();
-        std::fs::write(staging.join("index.json"), "{}").unwrap();
-        std::fs::write(staging.join("oci-layout"), "{}").unwrap();
+        std::fs::create_dir_all(staging.join("rootfs/etc")).unwrap();
+        std::fs::write(staging.join("rootfs/etc/hostname"), "host\n").unwrap();
+        let layer_tmp = staging.join("layer.tmp");
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(&layer_tmp)
+            .arg("-C")
+            .arg(staging.join("rootfs"))
+            .arg("etc")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let layer_digest = sha256(&layer_tmp);
+        let layer_size = std::fs::metadata(&layer_tmp).unwrap().len();
+        std::fs::rename(
+            &layer_tmp,
+            staging.join(format!("blobs/sha256/{layer_digest}")),
+        )
+        .unwrap();
+        let config = format!(
+            "{{\"architecture\":\"x86_64\",\"created\":\"2027-06-01T12:00:00Z\",\
+             \"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{layer_digest}\"]}}}}"
+        );
+        let config_tmp = staging.join("config.tmp");
+        std::fs::write(&config_tmp, &config).unwrap();
+        let config_digest = sha256(&config_tmp);
+        std::fs::rename(
+            &config_tmp,
+            staging.join(format!("blobs/sha256/{config_digest}")),
+        )
+        .unwrap();
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{config_digest}\",\"size\":{}}},\
+             \"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\
+             \"digest\":\"sha256:{layer_digest}\",\"size\":{layer_size}}}]}}",
+            config.len()
+        );
+        let manifest_tmp = staging.join("manifest.tmp");
+        std::fs::write(&manifest_tmp, &manifest).unwrap();
+        let manifest_digest = sha256(&manifest_tmp);
+        std::fs::rename(
+            &manifest_tmp,
+            staging.join(format!("blobs/sha256/{manifest_digest}")),
+        )
+        .unwrap();
+        std::fs::write(
+            staging.join("index.json"),
+            format!(
+                "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\
+                 \"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+                 \"digest\":\"sha256:{manifest_digest}\",\"size\":{}}}]}}",
+                manifest.len()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            staging.join("oci-layout"),
+            "{\"imageLayoutVersion\":\"1.0.0\"}",
+        )
+        .unwrap();
         let target = base.join("target-oci");
         std::fs::create_dir_all(&target).unwrap();
         let status = std::process::Command::new("tar")
@@ -2876,47 +3007,40 @@ mod tests {
         assert!(status.success());
         let output = run_pin(&target);
         assert!(output.is_ok(), "oci pin: {output:?}");
-        // A symlink member pins as found, recorded,
-        // instead of publishing a wrapper shape the
-        // retar cannot carry or failing the pin; other
-        // member shapes retar as-is.
-        let refuse = |name: &str, staging: &std::path::Path, members: &[&str], archive: &str| {
-            let target = base.join(format!("target-{name}"));
-            std::fs::create_dir_all(&target).unwrap();
-            let status = std::process::Command::new("tar")
-                .arg("-cf")
-                .arg(target.join(archive))
-                .arg("-C")
-                .arg(staging)
-                .args(members)
-                .status()
-                .unwrap();
-            assert!(status.success(), "{name} fixture");
+        // Pin-or-refuse shapes: an unmodelled member, a
+        // sidecar directory, a hardlinked top-level
+        // artifact, and duplicate members refuse by
+        // name with the archive bytes standing.
+        let refuse = |name: &str, target: &std::path::Path, archive: &str| {
             let before = std::fs::read(target.join(archive)).unwrap();
-            let output = run_pin(&target);
-            let log = output.unwrap_or_else(|error| panic!("{name} pins as found: {error}"));
-            assert!(log.contains("skipped-as-found"), "{name}: {log}");
+            let error = run_pin(target).unwrap_err();
             assert_eq!(
                 std::fs::read(target.join(archive)).unwrap(),
                 before,
-                "{name} archive bytes untouched as found"
+                "{name} archive bytes untouched on refusal"
             );
+            error
         };
         let staging = base.join("staging-refuse");
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("config.json"), "{}").unwrap();
-        std::fs::write(staging.join("manifest.json"), "{}").unwrap();
-        std::fs::write(staging.join("bad name.json"), "{}").unwrap();
+        let config_name = docker_fixture(&staging, "2027-06-01T12:00:00Z", "202706011200");
         std::os::unix::fs::symlink("manifest.json", staging.join("link")).unwrap();
-        refuse(
-            "symlink-member",
-            &staging,
-            &["manifest.json", "link"],
-            "img.docker.tar",
-        );
-        // A sha256 sidecar that is a directory pins as
-        // found, recorded, instead of the regenerated
-        // sidecar landing inside it.
+        let target = base.join("target-symlink-member");
+        std::fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(target.join("img.docker.tar"))
+            .arg("-C")
+            .arg(&staging)
+            .args(["manifest.json", &config_name, "layer1", "link"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "symlink-member fixture");
+        let error = refuse("symlink-member", &target, "img.docker.tar");
+        assert!(error.contains("link"), "{error}");
+        // A sha256 sidecar that is a directory refuses
+        // instead of the regenerated sidecar landing
+        // inside it.
         let target = base.join("target-sha-dir");
         std::fs::create_dir_all(target.join("img.docker.tar.sha256")).unwrap();
         let status = std::process::Command::new("tar")
@@ -2924,15 +3048,15 @@ mod tests {
             .arg(target.join("img.docker.tar"))
             .arg("-C")
             .arg(&staging)
-            .args(["manifest.json", "config.json"])
+            .args(["manifest.json", &config_name, "layer1"])
             .status()
             .unwrap();
         assert!(status.success(), "sha-dir fixture");
-        let log = run_pin(&target).expect("sha256 sidecar directory records");
-        assert!(log.contains("skipped-as-found"), "{log}");
+        let error = refuse("sha-dir", &target, "img.docker.tar");
+        assert!(error.contains("img.docker.tar.sha256"), "{error}");
         assert!(target.join("img.docker.tar.sha256").is_dir());
-        // A hardlinked top-level artifact pins as found,
-        // recorded, instead of pinning the shared inode.
+        // A hardlinked top-level artifact refuses
+        // instead of pinning the shared inode.
         let target = base.join("target-hardlink");
         std::fs::create_dir_all(&target).unwrap();
         let status = std::process::Command::new("tar")
@@ -2940,15 +3064,15 @@ mod tests {
             .arg(target.join("img.docker.tar"))
             .arg("-C")
             .arg(&staging)
-            .args(["manifest.json", "config.json"])
+            .args(["manifest.json", &config_name, "layer1"])
             .status()
             .unwrap();
         assert!(status.success(), "hardlink fixture");
         std::fs::write(base.join("pool-file"), "pool\n").unwrap();
         std::fs::hard_link(base.join("pool-file"), target.join("img.packages")).unwrap();
-        let log = run_pin(&target).expect("hardlinked artifact records");
-        assert!(log.contains("img.packages: hardlinked"), "{log}");
-        // Duplicate members pin as found, recorded.
+        let error = refuse("hardlink", &target, "img.docker.tar");
+        assert!(error.contains("img.packages"), "{error}");
+        // Duplicate members refuse.
         let target = base.join("target-duplicate");
         std::fs::create_dir_all(&target).unwrap();
         for flag in ["-cf", "-rf"] {
@@ -2962,8 +3086,8 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
-        let log = run_pin(&target).expect("duplicate members record");
-        assert!(log.contains("skipped-as-found"), "{log}");
+        let error = refuse("duplicate", &target, "img.docker.tar");
+        assert!(error.contains("duplicate"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2982,8 +3106,17 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["kiwi-ng", "kiwi-bundle", "kiwi-output-pin"]);
+        assert_eq!(
+            ids,
+            [
+                "kiwi-ng",
+                "kiwi-bundle",
+                "kiwi-archive-pin",
+                "kiwi-output-pin"
+            ]
+        );
         assert!(plan.build_steps()[2].image_operation.is_some());
+        assert!(plan.build_steps()[3].image_operation.is_some());
         let base = std::env::temp_dir().join(format!(
             "buildcrab-kiwi-output-pin-{}-{:?}",
             std::process::id(),

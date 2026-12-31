@@ -8,13 +8,14 @@ behaviour, not a per-tuple claim: engine info carries no
 reproducibility axis, and no tuple needs a validation run
 before the behaviour applies. That invariant is not yet
 established everywhere it applies: where a backend tool
-writes bytes the profile does not pin — kiwi
-archive-internal bytes (below) — those bytes stay the
-tool's own and can
-still vary with a tool-internal timestamp or ordering the
-environment and umask do not reach. Such a shape is a gap
-to fix as found, not a bound on the invariant and not a
-reason to gate the tuple. The core surface is
+writes bytes inside its artifacts — productcompose tree,
+iso, and report contents, kiwi archive-internal bytes —
+the profile pins the modelled shapes to the epoch and
+refuses an unmodelled shape by name instead of passing
+bytes that can still vary with a tool-internal timestamp
+or ordering the environment and umask do not reach. Such
+a shape is a gap to fix as found, not a bound on the
+invariant and not a reason to gate the tuple. The core surface is
 `buildcrab-core::reproducible`; the rpm, deb, arch, apk,
 flatpak, preinstallimage, productcompose, and kiwi
 backends consume it as a profile (below). Where stock
@@ -552,32 +553,52 @@ stay executor-owned.
   `scm` flag on a mount-populated type passes judged
   and unstamped as stock does, as does a
   `source_date_epoch` flag naming the declared epoch
-  there. Under the profile the writer-owned output
-  shape pins after kiwi-ng: a docker/oci archive
-  wrapper retars with sorted members, zeroed owners,
-  pinned modes, and epoch member mtimes (member shape
-  judged whole, GNU tar required, the sha256 sidecar
-  regenerated over the retarred bytes, SBOM
-  generation reading the retarred archive), and after
-  every writer step every top-level regular artifact
-  file, dotfiles included, pins mode 0644 and the
-  epoch mtime; a non-container archive type pins its
+  there. Under the profile the archive-internal
+  bytes and writer-owned output shape pin after
+  kiwi-ng, pin-or-refuse: a
+  docker/oci archive pins its image config
+  `created`/history stamps and the
+  `org.opencontainers.image.created` label/annotation
+  at the epoch, its layer tar members (order
+  preserved, mtimes clamped to the epoch, owner
+  uid/gid and modes preserved, owner names empty,
+  gzip headers at the epoch with no filename), and
+  every digest naming them (layer diff_ids,
+  config/manifest digests, blob names, descriptor
+  sizes; a hybrid archive carrying both the docker
+  and oci graphs pins both), then retars the
+  wrapper sorted with
+  zeroed owners, pinned modes, and epoch member
+  mtimes (the sha256 sidecar regenerated over the
+  pinned bytes, SBOM generation reading the pinned
+  archive); a `tbz` root archive pins its tar
+  members the same way under a fixed-level bzip2
+  recompress; an `appx`/`wsl` zip package sorts
+  members bytewise, pins DOS and UT/NTFS member
+  timestamps at the epoch (other extra fields and
+  comments dropped, external attributes and the
+  stored/deflate choice preserved, deflate at a
+  fixed level), and pins a nested root archive
+  member inside, and a `wsl` root tar.gz pins as a
+  layer does. A shape the pin does not model — an
+  unmodelled member, media type, or compression
+  (zstd/xz layers included), a signed appx shape,
+  a digest or diff_id naming other bytes, a
+  symlinked, non-regular, or hardlinked archive —
+  refuses by name with the original bytes standing
+  instead of pinning as found. After every writer
+  step every top-level regular artifact file,
+  dotfiles included, pins mode 0644 and the epoch
+  mtime, a top-level symlink pins its own mtime,
+  and a top-level special or hardlinked file
+  refuses; a non-container archive type pins its
   top-level regular artifact files and the SBOM
-  sidecar the same way. A top-level special or
-  hardlinked file refuses. Bounds not pinned: the
-  archive-internal bytes (image config, layer and
-  root archives, zip member order and timestamps)
-  stay kiwi-ng's own, so a kiwi-internal timestamp or
-  ordering inside them the environment and umask do
-  not reach varies until that shape is modelled.
+  sidecar the same way. Payload content a recipe
+  embeds stays declared content, detected by the
+  perturbed rerun only when its perturbations
+  trigger it in the compared outputs.
   The closure install steps carry the canonical
   build environment under the canonical umask and the
   judged epoch, declared or flag-only alike; an
   explicit zero flag pin stamps `SOURCE_DATE_EPOCH=0`
   alone there, as on the build steps, and arms no pin.
-  The unmodelled kiwi-internal shapes are the
-  archive-internal bytes above; the perturbed rerun
-  detects only differences its chosen perturbations
-  trigger in the compared outputs, so a clean rerun
-  does not establish that every source of
-  archive-internal variation will be detected.

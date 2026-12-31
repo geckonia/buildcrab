@@ -8391,8 +8391,15 @@ fn finish(
         && let Err(message) = copy_typed_rpmcrab(&context.typed_records, &context.root)
     {
         eprintln!("{}", sanitize_log_field(&message));
-        verdict_document =
-            verdict_document.demote_to_failure(ErrorKind::Engine, message.clone(), RetryHint::None);
+        verdict_document = verdict_document.demote_to_failure(
+            ErrorKind::Engine,
+            message.clone(),
+            if root_filesystem_full(&context.root) {
+                RetryHint::Retry
+            } else {
+                RetryHint::None
+            },
+        );
         record_error = Some(message);
     }
     if verdict.is_some() {

@@ -3669,7 +3669,7 @@ def rpmcrab_json_problems(text, log_text):
             problems.append(
                 "rpmcrab.json status beside a log that is "
                 "not its note")
-        if not isinstance(document.get("exit_code"), int):
+        if type(document.get("exit_code")) is not int:
             problems.append(
                 "rpmcrab.json status carries no exit_code")
         return problems

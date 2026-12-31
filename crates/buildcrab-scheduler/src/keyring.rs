@@ -821,18 +821,14 @@ fn gnupg_candidates(name: &str) -> Vec<PathBuf> {
 /// file carrying an execute bit only for another user does
 /// not count; on Windows the candidate names the `.exe`
 /// itself and existence as a file is the shape.
+#[cfg(unix)]
 fn candidate_is_executable(candidate: &Path) -> bool {
-    if !candidate.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        rustix::fs::access(candidate, rustix::fs::Access::EXEC_OK).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    candidate.is_file() && rustix::fs::access(candidate, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn candidate_is_executable(candidate: &Path) -> bool {
+    candidate.is_file()
 }
 
 /// The first candidate that exists as an executable file, or

@@ -50,6 +50,7 @@ The full local gate (the same commands CI runs):
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --features gen -- -D warnings
+cargo clippy -p buildcrab-scheduler --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
 cargo test --locked
 cargo test --locked --features gen --bin buildcrab-gen
 cargo bench --locked --workspace --no-run

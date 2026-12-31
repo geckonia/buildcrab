@@ -305,10 +305,14 @@ mod unix {
     fn parse_int(value: &[u8], what: &str, radix: u32, maximum: u32) -> Result<u32, String> {
         let text = std::str::from_utf8(value).map_err(|_| format!("{what} is not an integer"))?;
         if text.is_empty() || text.len() > 16 {
+            // Preview by chars, never a byte slice: byte
+            // 32 can fall inside a multibyte char in a
+            // caller-supplied token, and slicing there
+            // panics instead of returning this error.
+            let preview: String = text.chars().take(32).collect();
             return Err(format!(
-                "{what} is out of range: {} bytes, starting {:?}",
-                text.len(),
-                &text[..text.len().min(32)]
+                "{what} is out of range: {} bytes, starting {preview:?}",
+                text.len()
             ));
         }
         let number = u32::from_str_radix(text, radix)
@@ -698,6 +702,19 @@ mod unix {
             let long = vec![b'9'; 4096];
             let error = parse_int(&long, "--args descriptor", 10, i32::MAX as u32).unwrap_err();
             assert!(error.contains("4096 bytes"), "{error}");
+            assert!(error.len() < 128, "diagnostic unbounded: {}", error.len());
+        }
+
+        #[test]
+        fn parse_int_diagnostic_preview_is_char_boundary_safe() {
+            // Byte 32 falls inside the 3-byte euro sign:
+            // a byte-slice preview panics instead of
+            // returning the named out-of-range error.
+            let token = format!("{}\u{20ac}", "9".repeat(31));
+            assert_eq!(token.len(), 34);
+            let error =
+                parse_int(token.as_bytes(), "--args descriptor", 10, i32::MAX as u32).unwrap_err();
+            assert!(error.contains("34 bytes"), "{error}");
             assert!(error.len() < 128, "diagnostic unbounded: {}", error.len());
         }
 

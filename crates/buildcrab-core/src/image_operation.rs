@@ -1206,7 +1206,9 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
     match result {
         Ok(()) => {
             // Staging now holds only the dropped
-            // `.changes.xz` shape, if any.
+            // `.changes.xz` shape, if any, and the
+            // `.bundle-backup` directory holding the
+            // replaced old target files.
             std::fs::remove_dir_all(&bundle_dir)
                 .map_err(|error| io_error("cannot remove", &bundle_dir, &error))
         }

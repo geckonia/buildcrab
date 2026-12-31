@@ -2677,7 +2677,7 @@ impl StepExecutor for RootExecutor {
         let mut stdout_text = String::new();
         let mut stderr_text = String::new();
         let grace = Instant::now() + READER_GRACE;
-        let (mut out_done, out_read_error) = collect_reader(
+        let (mut out_done, mut out_read_error) = collect_reader(
             &out_reader,
             "stdout",
             grace,
@@ -2695,7 +2695,6 @@ impl StepExecutor for RootExecutor {
         } else {
             (false, None)
         };
-        let mut out_read_error = out_read_error;
         if !out_done || !err_done {
             // The truncation note from the grace expiry is already
             // recorded; kill the group so the pipes close and any

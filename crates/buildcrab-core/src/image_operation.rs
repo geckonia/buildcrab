@@ -5526,7 +5526,12 @@ fn kiwi_pin_oci(
             })?;
         let config_final_size = std::fs::metadata(&config_spool)
             .map(|meta| meta.len())
-            .unwrap_or(0);
+            .map_err(|error| {
+                format!(
+                    "{manifest_label}: cannot size pinned config {config_final}: \
+                     {error}; refusing"
+                )
+            })?;
         kiwi_insert_final(&mut final_files, config_final, config_spool, label)?;
         // Rewrite the manifest descriptors.
         let manifest_object = kiwi_json_object(&mut manifest, &manifest_label)?;
@@ -5585,21 +5590,23 @@ fn kiwi_pin_oci(
     // Rewrite the index descriptors onto pinned
     // manifest digests and sizes.
     let index_object = kiwi_json_object(&mut index, &format!("{label} index.json"))?;
-    if let Some(descriptors) = index_object
+    let descriptors = index_object
         .get_mut("manifests")
         .and_then(|value| value.as_array_mut())
-    {
-        for (slot, digest) in descriptors.iter_mut().zip(&descriptor_digests) {
-            let (final_digest, final_size, _) = &pinned_manifests[digest];
-            if let Some(slot) = slot.as_object_mut() {
-                slot.insert(
-                    "digest".into(),
-                    serde_json::Value::String(format!("sha256:{final_digest}")),
-                );
-                slot.insert("size".into(), serde_json::Value::from(*final_size));
-                kiwi_pin_created_annotation(slot, "annotations", epoch, label)?;
-            }
-        }
+        .ok_or_else(|| format!("{label}: index.json manifests is not an array; refusing"))?;
+    for (slot, digest) in descriptors.iter_mut().zip(&descriptor_digests) {
+        let (final_digest, final_size, _) = pinned_manifests.get(digest).ok_or_else(|| {
+            format!("{label}: manifest sha256:{digest} carries no pinned form; refusing")
+        })?;
+        let slot = slot.as_object_mut().ok_or_else(|| {
+            format!("{label}: index descriptor for sha256:{digest} is not an object; refusing")
+        })?;
+        slot.insert(
+            "digest".into(),
+            serde_json::Value::String(format!("sha256:{final_digest}")),
+        );
+        slot.insert("size".into(), serde_json::Value::from(*final_size));
+        kiwi_pin_created_annotation(slot, "annotations", epoch, label)?;
     }
     let layout_spool = wrapper.spool_bytes(&kiwi_canonical_json(&layout))?;
     kiwi_insert_final(&mut final_files, "oci-layout".into(), layout_spool, label)?;

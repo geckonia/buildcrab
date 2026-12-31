@@ -1,18 +1,27 @@
 //! Scheduler and publisher decision core.
 //!
-//! Pure, deterministic decisions over typed inputs: which jobs in a
-//! dependency graph can run, which worker a ready job goes to, and
-//! whether a repository publish set changed. No I/O, no transport, no
-//! signing keys, and no repository-format writing live here; callers
-//! own those. Architecture names, capability names, and artifact
-//! kinds are opaque strings owned by the caller, matching the core
-//! crate's rule. See `docs/scheduler-publisher.md`.
+//! Pure, deterministic decisions over typed inputs: how typed
+//! recipe and buildconfig inputs expand into a job graph with
+//! per-job buildinfo, which jobs in that graph can run, which
+//! worker a ready job goes to, and whether a repository publish
+//! set changed. No I/O, no transport, no signing keys, and no
+//! repository-format writing live here; callers own those.
+//! Architecture names and artifact kinds are opaque strings owned
+//! by the caller, matching the core crate's rule; capability names
+//! and EVRs are judged by the shared spec-model grammar. See
+//! `docs/scheduler-publisher.md`.
 
 mod dispatch;
+mod expand;
 mod graph;
 mod publish;
 
 pub use dispatch::{Assignment, DispatchPlan, UnassignedReason, WorkerSpec, dispatch};
+pub use expand::{
+    BuildDependency, BuildInfo, CapabilityRef, Expansion, ExpansionHints, ExpansionInput,
+    RecipePackage, RepositoryPackage, Substitute, UnsatisfiableReason, UnsatisfiableRequirement,
+    VersionOp, expand,
+};
 pub use graph::{Constraints, JobId, JobOutcome, JobSpec, Schedule, solve};
 pub use publish::{Artifact, PublishDecision, PublishDiff, PublishSet, publish_decision};
 
@@ -49,6 +58,30 @@ pub enum SchedulerError {
     },
     /// A publish diff was asked across different targets.
     MismatchedPublishTarget,
+    /// Two recipes or two repository packages carry the
+    /// same name and arch at one EVR identity (EVR
+    /// spelling variants of one EVR duplicate), or two
+    /// build dependencies carry the same name and arch
+    /// at any EVR.
+    DuplicatePackage {
+        /// The package name named twice.
+        name: String,
+        /// The EVR named twice.
+        evr: String,
+        /// The arch named twice.
+        arch: String,
+    },
+    /// Two substitutes rewrite the same package name.
+    DuplicateSubstitute {
+        /// The package name rewritten twice.
+        package: String,
+    },
+    /// One job's provider search passed its node bound; expansion
+    /// refuses instead of searching without bound.
+    ExpansionSearchExhausted {
+        /// The job whose search was refused.
+        job: JobId,
+    },
 }
 
 impl std::fmt::Display for SchedulerError {
@@ -67,6 +100,15 @@ impl std::fmt::Display for SchedulerError {
             }
             SchedulerError::MismatchedPublishTarget => {
                 write!(f, "publish sets name different project/repository/arch")
+            }
+            SchedulerError::DuplicatePackage { name, evr, arch } => {
+                write!(f, "package {name} {evr} {arch} is named twice")
+            }
+            SchedulerError::DuplicateSubstitute { package } => {
+                write!(f, "substitute for {package} is named twice")
+            }
+            SchedulerError::ExpansionSearchExhausted { job } => {
+                write!(f, "provider search for job {job} passed its node bound")
             }
         }
     }

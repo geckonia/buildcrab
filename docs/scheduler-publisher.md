@@ -10,13 +10,66 @@ with transport and storage.
 
 | Decision | Input | Output |
 |---|---|---|
+| Dependency expansion (`expand`) | One target build arch; recipes with build requirements, provides, and conflicts; repository packages with provides and conflicts; buildconfig hints (`Substitute`, `Prefer`, `Conflict` groups) | Every recipe exactly once: an expanded job (dependencies naming selected recipe providers) with per-job buildinfo naming the exact selected build dependencies, or an `unsatisfiable` entry naming every requirement with no provider or no bound-satisfying provider, plus the deepest dead-end requirement when the rest conflict in every assignment |
 | Job graph solving (`solve`) | Jobs with dependencies, priorities, worker constraints; terminal outcomes from earlier rounds | Every pending job classified exactly once: `ready` (dispatch order: priority descending, then job id), `blocked` (naming unsatisfied dependencies), `failed_dependencies`, `unresolvable` (dependency neither in the graph nor in the outcomes), or `cyclic` (dependency cycle, including self-dependency) |
 | Dispatch (`dispatch`) | Ready jobs in dispatch order; workers with architecture, capabilities, memory, disk, busy state | One assignment per worker, best fit among free eligible workers (smallest memory, then disk, then worker id); every unassigned job names its reason: no worker for the architecture, missing capability, insufficient resources, or all eligible workers busy |
 | Publish decision (`publish_decision`) | Previous publish set (or none) and next publish set for one project/repository/arch target | `Publish` with the added/removed/changed/unchanged file lists, or `SkipUnchanged` when republishing would change nothing |
 
-Architecture names, capability names, project and repository names,
-and artifact kinds are opaque strings owned by the caller. Job ids
-are opaque; the caller composes them and the core never parses them.
+Architecture names, project and repository names, and artifact
+kinds are opaque strings owned by the caller. Job ids are opaque;
+the caller composes them and the core never parses them. Capability
+names and EVR spellings are the exception: expansion judges them
+with the shared `opensuse-spec-model` capability and EVR grammar,
+so a name or bound that grammar refuses is refused, never widened.
+Package names are judged by that capability grammar alone:
+spec-model exposes no public package-name predicate, so refusing a
+capability-shaped name that is not a package name is the caller's,
+never a charset hand-rolled in the scheduler.
+
+## Expansion model
+
+Expansion consumes typed inputs, never recipe or buildconfig text:
+the caller parses those into `RecipePackage`, `RepositoryPackage`,
+and `ExpansionHints`. A requirement is a capability name with an
+optional comparison and EVR bound; a provide is unversioned or
+bounded with `=`, beside the implicit `name = evr` every package
+carries. EVR ordering is RPM's — epoch, then version, then
+release — and a bound reads by dependency overlap: an unnamed
+release on either side overlaps, an unnamed epoch reads as 0. An
+unversioned provide satisfies only an unversioned requirement.
+
+`Substitute` rewrites a requirement name to every replacement,
+carrying the bound, repeating on replacements and refusing a
+cycle; hints are judged whole, so an unused substitute cycle or a
+duplicated name inside one `Prefer`, replacement, or `Conflict`
+group list is refused. Provider choice is deterministic
+backtracking: requirements in rendered order, candidates ranked by
+`Prefer` order, recipe in the input set over repository package,
+highest satisfying provide EVR, highest package EVR, name, exact
+arch over `noarch`, then identity; the first complete assignment
+with no conflict wins. Conflicts come from recipe and repository
+package `conflicts`, buildconfig `Conflict` groups, and two
+providers of one package name in a single selected set; a provider
+whose conflicts match its own provides is never selected (the
+versioned `Conflicts: foo < 2` in `foo 2` matches no own provide
+and stays selectable). The recipe output is not in its own
+selected set, so a bootstrap recipe may build-require its own
+name, and a `noarch` recipe draws build dependencies for the build
+arch; a round whose arch is `noarch` is refused. Duplicate recipe
+or repository identity (name, EVR, arch, judged on the parsed EVR
+so `0:1.0-1` duplicates `1.0-1`) is refused, while a recipe beside
+a repository package of the same identity is the bootstrap shape.
+A recipe that cannot expand is not a job and carries no buildinfo;
+a job depending on it keeps the edge, so `solve` classifies it
+`unresolvable`. `BuildInfo::canonical_text` renders the package
+line and sorted `bdep` lines deterministically and refuses
+duplicate build dependencies; input order never changes expansion
+output.
+
+Rich (boolean) dependencies, transitive install closure over
+repository packages, and non-RPM version orderings are unmodelled
+in this layer: the first two are caller work feeding expansion,
+the last is refused by the EVR grammar instead of guessed.
 
 ## Publisher metadata model
 
@@ -38,10 +91,10 @@ sorted by file name. Input order never changes the output.
   archrepo, apkrepo, modulemd) is written by format writers
   consuming `PublishSet`; the model carries no format-specific
   fields.
-- Dependency expansion from recipes and buildinfo — version
-  constraints, provides, conflicts, substitutes — produces the job
-  graph; the core solves the graph it is given and does not parse
-  recipes.
+- Recipe and buildconfig text parsing stays with the caller and
+  the backends; expansion consumes the typed result. Buildinfo
+  format writing (OBS buildinfo XML and friends) consumes
+  `BuildInfo` outside this crate, like publish format writers.
 - Transport, persistence, worker protocol, and the service loop
   that feeds outcomes back into `solve` are caller concerns.
 - A failed job's dependents do not run. Retrying is a caller

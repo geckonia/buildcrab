@@ -2286,9 +2286,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "opensuse-source-validator"
-version = "0.5.11"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29cafe49365b11e9a102da90596f3c18e8365ae831110f6e6953d00ad964cb3a"
+checksum = "d7d3050292414a8ce48e29ed5fa29da5265fa225e7ea324e2d13dede26ebad3e"
 dependencies = [
  "bzip2",
  "flate2",
@@ -2310,9 +2310,9 @@ dependencies = [
 
 [[package]]
 name = "opensuse-spec-model"
-version = "0.5.11"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d83a18951e84fadecd281da3100d917b7a1cda245517e6e6e0381dc620a9c30f"
+checksum = "82d2a62eb19a8f3fda80161687a4de234650f928e7f4fdb17c144610722613b3"
 dependencies = [
  "chardetng",
  "encoding_rs",

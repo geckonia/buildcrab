@@ -84,7 +84,14 @@ impl SigningAlgorithmFamily {
                     .any(|modern| segment.contains(modern))
                 || (segment.contains("dsa")
                     && index > 0
-                    && matches!(segments[index - 1], "ml" | "slh" | "fn"))
+                    && (matches!(segments[index - 1], "ml" | "slh" | "fn")
+                        // Documented sha...with... spelling: the
+                        // hyphen splits `sha256withml` from `dsa`,
+                        // so the modern prefix rides at the end of
+                        // the previous segment.
+                        || ["withml", "withslh", "withfn"]
+                            .iter()
+                            .any(|prefix| segments[index - 1].ends_with(prefix))))
             {
                 continue;
             }

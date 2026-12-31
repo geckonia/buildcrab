@@ -649,8 +649,32 @@ fn is_dependency_tag_line(line: &str, require_colon: bool) -> bool {
             if !require_colon {
                 return true;
             }
-            let Some(close) = after.find(')') else {
-                return false;
+            // A nested qualifier closes at its matching
+            // paren, not the first one: the parser reads
+            // `Requires((post)):` as a dependency value,
+            // so the guard must read it as one too. An
+            // unbalanced nested qualifier still carries
+            // the close-and-colon the parser reads the
+            // value after; no close at all opens nothing.
+            let mut depth = 1usize;
+            let mut close = None;
+            for (index, c) in after.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(index);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                return after
+                    .find(')')
+                    .is_some_and(|index| after[index..].contains(':'));
             };
             rest = after[close + 1..].trim_ascii_start();
         } else if let Some(after) = rest.strip_prefix('.') {
@@ -764,17 +788,25 @@ fn nesting_past_bound(source: &str) -> bool {
     }
     // The parser recurses on rich-dependency parentheses in
     // a dependency tag value, across the lines that value
-    // spans. Count cumulative depth from a dependency tag
-    // in declaration position (preamble or `%package` body)
+    // spans, and in a trigger header dependency after its
+    // `--` separator, on that line alone: the scriptlet
+    // body after it is not dependency input. Count
+    // cumulative depth from a dependency tag in
+    // declaration position (preamble or `%package` body)
     // until it closes; description, comment, and changelog
     // text is not parser recursion and does not count.
+    // Section headers read with the space/tab indent the
+    // parser reads them with, so an indented description
+    // ends declaration counting and an indented trigger
+    // header counts; VT/FF before `%` opens no section.
     let mut paren_depth = 0usize;
     let mut in_declaration = true;
     let mut counting = false;
     let mut depth = 0usize;
     for line in source.lines() {
         let trimmed = line.trim_start();
-        if let Some(rest) = line.strip_prefix('%') {
+        let header = line.trim_start_matches(is_separator_whitespace);
+        if let Some(rest) = header.strip_prefix('%') {
             let word_end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(rest.len());
@@ -782,6 +814,21 @@ fn nesting_past_bound(source: &str) -> bool {
                 in_declaration = section == "package";
                 counting = false;
                 depth = 0;
+                if section.contains("trigger")
+                    && let Some((_, value)) = split_trigger_dependency(header)
+                {
+                    let mut trigger_depth = 0usize;
+                    for byte in value.bytes() {
+                        match byte {
+                            b'(' => trigger_depth += 1,
+                            b')' => trigger_depth = trigger_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        if trigger_depth > 512 {
+                            return true;
+                        }
+                    }
+                }
                 continue;
             }
         }
@@ -1159,21 +1206,24 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
 }
 
 /// Split a trigger header at its standalone `--`
-/// separator: the token stands on space/tab boundaries
-/// (or the line ends), so a tab-separated header reads
-/// like a space-separated one and glued text (`dep--dep`,
-/// `--dep`, `dep--`) is capability text, never the
-/// separator. The head carries the separator and the
-/// whitespace after it as written; the value is empty
-/// when the separator ends the line.
+/// separator: the token stands on a space/tab boundary
+/// before it (or the line start) and space/tab/VT/FF
+/// whitespace after it (or the line end), as the parser
+/// reads the header, so a tab- or VT-separated
+/// dependency reads like a space-separated one and glued
+/// text (`dep--dep`, `--dep`, `dep--`) is capability
+/// text, never the separator. The head carries the
+/// separator and the whitespace after it as written; the
+/// value is empty when the separator ends the line.
 fn split_trigger_dependency(body: &str) -> Option<(&str, &str)> {
     for (index, _) in body.match_indices("--") {
         let before_ok = index == 0 || matches!(body.as_bytes()[index - 1], b' ' | b'\t');
         let after = index + 2;
-        let after_ok = after == body.len() || matches!(body.as_bytes()[after], b' ' | b'\t');
+        let after_ok = after == body.len()
+            || matches!(body.as_bytes()[after], b' ' | b'\t' | b'\x0b' | b'\x0c');
         if before_ok && after_ok {
             let value_start = body[after..]
-                .find(|c: char| c != ' ' && c != '\t')
+                .find(|c: char| !matches!(c, ' ' | '\t' | '\u{b}' | '\u{c}'))
                 .map_or(body.len(), |offset| after + offset);
             return Some((&body[..value_start], &body[value_start..]));
         }
@@ -3828,6 +3878,14 @@ echo gcc
                 "Name: demo\nVersion: 1\nRelease: 1\n%filetriggerin\t--\ttrig => 1\necho hi\n",
             ),
             (
+                "trig-vt-after",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin --\u{b}trig => 1\necho hi\n",
+            ),
+            (
+                "trig-ff-after",
+                "Name: demo\nVersion: 1\nRelease: 1\n%triggerin --\u{c}trig =< 2\necho hi\n",
+            ),
+            (
                 "chg",
                 "Name: demo\nVersion: 1\nRelease: 1\n%changelog\n* Wed Dec 31 2026 D <d@e.invalid> - 1-1\n- Requires: prose => x\n",
             ),
@@ -3896,8 +3954,11 @@ echo gcc
     #[test]
     fn trigger_dependency_split_boundaries() {
         // The separator is the standalone `--` token on
-        // space/tab boundaries, at either line end too;
-        // glued dashes are capability text.
+        // space/tab boundaries, at either line end too,
+        // with VT/FF whitespace read after it as the
+        // parser reads it; glued dashes are capability
+        // text, and VT/FF before the separator opens no
+        // dependency the parser recurses on.
         for (body, split) in [
             ("-- dep => 1", Some(("-- ", "dep => 1"))),
             ("%triggerin --", Some(("%triggerin --", ""))),
@@ -3914,6 +3975,17 @@ echo gcc
                 "%triggerin dep--dep -- real => 1",
                 Some(("%triggerin dep--dep -- ", "real => 1")),
             ),
+            (
+                "%triggerin --\u{b}dep => 1",
+                Some(("%triggerin --\u{b}", "dep => 1")),
+            ),
+            (
+                "%triggerin --\u{c}\t dep =< 2",
+                Some(("%triggerin --\u{c}\t ", "dep =< 2")),
+            ),
+            ("%triggerin --\u{b}", Some(("%triggerin --\u{b}", ""))),
+            ("%triggerin\u{b}-- dep => 1", None),
+            ("%triggerin\u{c}-- dep => 1", None),
             ("%triggerin dep--dep => 1", None),
             ("%triggerin --dep => 1", None),
             ("%triggerin dep-- => 1", None),
@@ -3941,6 +4013,8 @@ echo gcc
             "Requires.x86_64: foo",
             "Requires(post).x86_64: foo",
             "Requires.x86_64(post): foo",
+            "Requires((post)): foo",
+            "Requires((post): foo",
             "  BuildPreReq:\tfoo",
         ] {
             assert!(is_dependency_tag_line(line, true), "{line:?}");
@@ -3950,6 +4024,7 @@ echo gcc
             "Requires.x86_64 prose",
             "Requiresfoo: foo",
             "Requires2: foo",
+            "Requires(post: foo",
             "Summary: foo",
             "# Requires: foo",
         ] {
@@ -4545,6 +4620,7 @@ echo gcc
             format!("{HEAD}Requires.x86_64: café\n"),
             format!("{HEAD}%filetriggerin -- café\n"),
             format!("{HEAD}%transfiletriggerin\t--\tcafé\n"),
+            format!("{HEAD}Requires((post)): café\n"),
         ] {
             let error = parse_spec(&source).unwrap_err();
             assert!(
@@ -4600,6 +4676,11 @@ echo gcc
                 "(".repeat(512),
                 ")".repeat(512)
             ),
+            format!(
+                "{HEAD}%triggerin -- {}foo >= 1{}\necho hi\n",
+                "(".repeat(512),
+                ")".repeat(512)
+            ),
         ];
         for source in at_bound {
             // Conditional and rich-dependency nesting recurse
@@ -4628,6 +4709,13 @@ echo gcc
                 "{HEAD}BuildRequires: {}foo\n{}bar\n",
                 "(".repeat(300),
                 "(".repeat(300)
+            ),
+            // A trigger header dependency recurses in the
+            // parser like a tag value.
+            format!(
+                "{HEAD}%triggerin -- {}foo >= 1{}\necho hi\n",
+                "(".repeat(513),
+                ")".repeat(513)
             ),
         ];
         for source in &past_bound {
@@ -4666,9 +4754,97 @@ echo gcc
                 "(".repeat(300),
                 ")".repeat(300)
             ),
+            // Description prose does not nest, indented
+            // header included, and neither does a trigger
+            // scriptlet body.
+            format!("{HEAD}  %description\nRequires: {}foo\n", "(".repeat(600)),
+            format!("{HEAD}\t%description\nRequires: {}foo\n", "(".repeat(600)),
+            format!("{HEAD}%triggerin -- foo\necho {}\n", "(".repeat(600)),
         ] {
             parse_spec(&source).unwrap();
         }
+    }
+
+    #[test]
+    fn trigger_header_nesting_bound() {
+        // Every trigger header form counts its dependency
+        // parentheses past the bound and stands at it: the
+        // rich forms recurse in the parser, and the file,
+        // transfile, and bare forms read the same header
+        // shape, so no form is a leaf exemption.
+        for section in [
+            "trigger",
+            "triggerin",
+            "triggerprein",
+            "triggerun",
+            "triggerpostun",
+            "filetrigger",
+            "filetriggerin",
+            "filetriggerun",
+            "filetriggerpostun",
+            "transfiletrigger",
+            "transfiletriggerin",
+            "transfiletriggerun",
+            "transfiletriggerpostun",
+        ] {
+            let past = format!(
+                "{HEAD}%{section} -- {}foo >= 1{}\necho hi\n",
+                "(".repeat(513),
+                ")".repeat(513)
+            );
+            assert!(nesting_past_bound(&past), "{section} past bound");
+            let error = parse_spec(&past).unwrap_err();
+            assert!(
+                error.to_string().contains("macro nesting past 512"),
+                "{section}: {error}"
+            );
+            let at = format!(
+                "%{section} -- {}foo >= 1{}\n",
+                "(".repeat(512),
+                ")".repeat(512)
+            );
+            assert!(!nesting_past_bound(&at), "{section} at bound");
+        }
+        // Indented and case-variant headers, a subpackage
+        // flag, and VT/FF whitespace after the separator
+        // read the same dependency.
+        for header in [
+            "  %triggerin -- ",
+            "\t%triggerun -- ",
+            "%TriggerIn -- ",
+            "%triggerin -n sub -- ",
+            "%triggerin --\u{b}",
+            "%triggerin --\u{c}",
+        ] {
+            let past = format!("{header}{}foo >= 1{}\n", "(".repeat(513), ")".repeat(513));
+            assert!(nesting_past_bound(&past), "{header:?} past bound");
+        }
+        // Parentheses the parser does not recurse on do
+        // not count: before the separator, with no
+        // separator, in the scriptlet body, and in
+        // description prose under an indented header. A
+        // VT before `%description` opens no description,
+        // so the dependency line after it still counts.
+        for source in [
+            format!(
+                "%triggerin {}foo >= 1{} -- bar\n",
+                "(".repeat(600),
+                ")".repeat(600)
+            ),
+            format!(
+                "%triggerin {}foo >= 1{}\n",
+                "(".repeat(600),
+                ")".repeat(600)
+            ),
+            format!("%triggerin -- foo\necho {}\n", "(".repeat(600)),
+            format!("  %description\nRequires: {}foo\n", "(".repeat(600)),
+        ] {
+            assert!(!nesting_past_bound(&source), "{source:.60?}");
+        }
+        assert!(nesting_past_bound(&format!(
+            "\u{b}%description\nRequires: {}foo\n",
+            "(".repeat(513)
+        )));
     }
 
     #[test]

@@ -590,9 +590,11 @@ public key as required outputs. A declared
 `source_date_epoch` arms the reproducible profile on the
 abuild step and inserts a record step between keygen
 and abuild: root configuration assignments naming
-profile keys and the compressor lookup (`pigz` presence,
-the `gzip` symlink target) are recorded as a machine
-JSON record, and abuild then runs as found. The OBS adapter derives the
+profile keys are judged against the stamped values and
+a disagreeing assignment, an unjudged configuration,
+or `pigz` presence in the root refuses before abuild
+runs; agreeing assignments record as a machine JSON
+record. The OBS adapter derives the
 Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves

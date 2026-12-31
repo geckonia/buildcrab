@@ -25,10 +25,11 @@
 //! reproducible profile on the abuild step and inserts a
 //! record step before it: stock abuild reads its
 //! configuration files after the step environment and
-//! prefers `pigz` over `gzip`, so the typed op records
+//! prefers `pigz` over `gzip`, so the typed op judges
 //! configuration assignments against the profile values
-//! and any pigz in the root as a machine JSON record, and
-//! abuild then runs as found. `PACKAGER` needs no
+//! and refuses a disagreeing assignment, an unjudged
+//! configuration, or any pigz in the root before abuild
+//! runs. `PACKAGER` needs no
 //! recording: stock
 //! `readconfig` restores the environment value after
 //! the configuration sequence. Signing uses an ephemeral
@@ -377,9 +378,10 @@ impl RecipeBackend for ApkBackend {
         // abuild reads its configuration files after the step
         // environment, and prefers `pigz` over `gzip` when
         // the root carries it, so a typed record op between
-        // keygen and abuild records configuration assignments
-        // against the profile values and any pigz in the
-        // root; abuild then runs as found. `PACKAGER` is
+        // keygen and abuild judges configuration assignments
+        // against the profile values and refuses a
+        // disagreeing assignment, an unjudged
+        // configuration, or any pigz in the root. `PACKAGER` is
         // stamped but not recorded: stock `readconfig`
         // restores the environment value after the
         // configuration sequence, so an assignment there
@@ -773,12 +775,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reproducible_record_names_pigz_and_config_overrides() {
+    fn reproducible_record_refuses_pigz_and_config_overrides() {
         // The record op statically scans the configuration
         // files abuild reads for profile-key assignments and
-        // names pigz / the gzip symlink target in its JSON
-        // record; it always succeeds and abuild runs as
-        // found. Conditional or indirect assignments are
+        // refuses a disagreeing assignment or a
+        // pigz-carrying root before abuild runs. Conditional or indirect assignments are
         // not evaluated.
         let root = std::env::temp_dir().join(format!(
             "buildcrab-apk-record-{}-{:?}",
@@ -825,24 +826,33 @@ mod tests {
             ),
         ]);
         let outcome = buildcrab_core::step_op::run_op(&step, &root, &env, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("SOURCE_DATE_EPOCH=0"),
+            "{}",
+            outcome.output
+        );
+        std::fs::write(
+            root.join("etc/abuild.conf"),
+            "SOURCE_DATE_EPOCH=1767225600
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("SOURCES/.abuild"),
+            "HOSTNAME=reproducible
+",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("usr/bin/pigz")).unwrap();
+        std::fs::remove_file(root.join("usr/bin/gzip")).unwrap();
+        let outcome = buildcrab_core::step_op::run_op(&step, &root, &env, None).unwrap();
         assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
-        for needle in [
-            "\"record\":\"apk-repro-record\"",
-            "\"key\":\"SOURCE_DATE_EPOCH\"",
-            "\"value\":\"0\"",
-            "\"agrees\":false",
-            "\"key\":\"TZ\"",
-            "\"agrees\":true",
-            "\"key\":\"HOSTNAME\"",
-            "\"pigz\":\"usr/bin/pigz\"",
-            "\"gzip_symlink_target\":\"pigz\"",
-        ] {
-            assert!(
-                outcome.output.contains(needle),
-                "{needle}: {}",
-                outcome.output
-            );
-        }
+        assert!(
+            outcome.output.contains("\"agrees\":true"),
+            "{}",
+            outcome.output
+        );
         assert!(!outcome.output.contains("PACKAGER"), "{}", outcome.output);
         let _ = std::fs::remove_dir_all(root);
     }

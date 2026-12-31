@@ -2476,9 +2476,30 @@ fn apk_repro_record(
             }
         }
     }
+    if let Some(note) = notes.first() {
+        return Err(format!(
+            "apk reproducible profile: unjudged abuild configuration ({note}); refusing"
+        ));
+    }
+    for assignment in &assignments {
+        if assignment["agrees"] == serde_json::Value::Bool(false) {
+            return Err(format!(
+                "apk reproducible profile: {} assigns {}={} over the profile value {}; refusing",
+                assignment["config"].as_str().unwrap_or("abuild.conf"),
+                assignment["key"].as_str().unwrap_or("?"),
+                assignment["value"].as_str().unwrap_or("?"),
+                assignment["profile_value"].as_str().unwrap_or("?"),
+            ));
+        }
+    }
     let pigz = ["usr/bin/pigz", "bin/pigz", "usr/local/bin/pigz"]
         .into_iter()
         .find(|path| root.join(path).exists());
+    if let Some(pigz) = pigz {
+        return Err(format!(
+            "apk reproducible profile: root carries {pigz}, which abuild prefers over gzip and which threads over every online processor; refusing"
+        ));
+    }
     let gzip_target = std::fs::read_link(root.join("usr/bin/gzip"))
         .ok()
         .map(|target| target.to_string_lossy().into_owned());
@@ -4210,7 +4231,7 @@ mod tests {
     }
 
     #[test]
-    fn apk_record_names_overrides_and_pigz() {
+    fn apk_record_refuses_overrides_and_pigz() {
         let root = temp_root("apk-record");
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::create_dir_all(root.join("usr/bin")).unwrap();
@@ -4220,10 +4241,19 @@ mod tests {
             ("SOURCE_DATE_EPOCH".to_owned(), "10".to_owned()),
             ("TZ".to_owned(), "UTC".to_owned()),
         ]);
+        let error = apk_repro_record(&root, &PosixPath::root(), &env).unwrap_err();
+        assert!(error.contains("TZ=Europe/Prague"), "{error}");
+        std::fs::write(
+            root.join("etc/abuild.conf"),
+            "TZ=UTC
+",
+        )
+        .unwrap();
+        let error = apk_repro_record(&root, &PosixPath::root(), &env).unwrap_err();
+        assert!(error.contains("pigz"), "{error}");
+        std::fs::remove_file(root.join("usr/bin/pigz")).unwrap();
         let outcome = apk_repro_record(&root, &PosixPath::root(), &env).unwrap();
-        assert!(outcome.output.contains("\"key\":\"TZ\""));
-        assert!(outcome.output.contains("\"agrees\":false"));
-        assert!(outcome.output.contains("\"pigz\":\"usr/bin/pigz\""));
+        assert!(outcome.output.contains("\"agrees\":true"));
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
@@ -4731,24 +4761,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("resolves outside"), "{error}");
-        // Apk config symlink out is skipped, not read.
+        // Apk config symlink out is unjudged: refused,
+        // never read through.
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::write(outside.join("abuild.conf"), "TZ=Outside/Zone\n").unwrap();
         std::os::unix::fs::symlink(outside.join("abuild.conf"), root.join("etc/abuild.conf"))
             .unwrap();
         std::fs::create_dir_all(root.join("recipe")).unwrap();
-        let outcome =
-            apk_repro_record(&root, &PosixPath::new("/recipe").unwrap(), &BTreeMap::new()).unwrap();
-        assert!(
-            !outcome.output.contains("Outside/Zone"),
-            "{}",
-            outcome.output
-        );
-        assert!(
-            outcome.output.contains("config skipped"),
-            "{}",
-            outcome.output
-        );
+        let error = apk_repro_record(&root, &PosixPath::new("/recipe").unwrap(), &BTreeMap::new())
+            .unwrap_err();
+        assert!(!error.contains("Outside/Zone"), "{error}");
+        assert!(error.contains("unjudged"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
     }

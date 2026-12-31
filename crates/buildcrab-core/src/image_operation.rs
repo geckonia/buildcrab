@@ -7768,8 +7768,9 @@ fn pc_decode_href(href: &str) -> Option<String> {
 }
 
 /// End of the comment/CDATA/PI span containing `pos`,
-/// or `None` when `pos` is outside markup. An
-/// unterminated span runs to the end of the text.
+/// or `None` when `pos` is outside markup or the
+/// span is unterminated (unclosed markup is refused
+/// before attribute judging runs).
 fn pc_markup_span_end(text: &str, pos: usize) -> Option<usize> {
     let mut at = 0usize;
     while let Some(open) = text[at..].find("<").map(|offset| at + offset) {

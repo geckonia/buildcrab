@@ -3092,20 +3092,14 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let build = build_args(&request);
-        for stamp in [
-            "SOURCE_DATE_EPOCH=1767225600",
-            "TZ=UTC",
-            "LC_ALL=C.UTF-8",
-            "LANG=C.UTF-8",
-            "HOSTNAME=reproducible",
-            "PYTHONHASHSEED=0",
-            "PERL_HASH_SEED=0",
-            "PERL_PERTURB_KEYS=0",
-            "ZERO_AR_DATE=1",
-            "GOMAXPROCS=1",
-        ] {
+        for (key, value) in
+            buildcrab_core::reproducible::docker_profile_environment(1_767_225_600).unwrap()
+        {
+            let stamp = format!("{key}={value}");
             assert!(
-                build.windows(2).any(|pair| pair == ["--env", stamp]),
+                build
+                    .windows(2)
+                    .any(|pair| pair[0] == "--env" && pair[1] == stamp),
                 "--env {stamp} in {build:?}"
             );
         }

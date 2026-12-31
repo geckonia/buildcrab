@@ -748,16 +748,11 @@ mod tests {
         // environment, REPODEST/APK/MAKEFLAGS included.
         assert_eq!(judge.env, built.build_steps()[2].env);
         let env = &built.build_steps()[2].env;
-        for (key, expected) in [
-            ("SOURCE_DATE_EPOCH", "1767225600"),
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            ("PACKAGER", "buildcrab <abuild@buildcrab>"),
-            ("PYTHONHASHSEED", "0"),
-        ] {
+        for (key, expected) in
+            buildcrab_core::reproducible::apk_profile_environment(1_767_225_600).unwrap()
+        {
             assert_eq!(
-                env.get(key).map(|value| value.resolve("")),
+                env.get(&key).map(|value| value.resolve("")),
                 Some(expected.to_owned()),
                 "{key}"
             );
@@ -816,15 +811,11 @@ mod tests {
                 recipe_dir: PosixPath::new("/SOURCES").unwrap(),
             },
         );
-        let env = BTreeMap::from([
-            ("SOURCE_DATE_EPOCH".to_owned(), "1767225600".to_owned()),
-            ("TZ".to_owned(), "UTC".to_owned()),
-            ("HOSTNAME".to_owned(), "reproducible".to_owned()),
-            (
-                "ABUILD_USERDIR".to_owned(),
-                "/home/abuild/.config/abuild".to_owned(),
-            ),
-        ]);
+        let mut env = buildcrab_core::reproducible::apk_profile_environment(1_767_225_600).unwrap();
+        env.insert(
+            "ABUILD_USERDIR".to_owned(),
+            "/home/abuild/.config/abuild".to_owned(),
+        );
         let outcome = buildcrab_core::step_op::run_op(&step, &root, &env, None).unwrap();
         assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
         assert!(

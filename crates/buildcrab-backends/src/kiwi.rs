@@ -2308,17 +2308,8 @@ mod tests {
         // declared epoch on an offline archive type and
         // for a container-timestamp flag epoch alike; no
         // epoch, no invented profile.
-        let canonical = [
-            ("SOURCE_DATE_EPOCH", "1767225600"),
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("LANG", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            ("PYTHONHASHSEED", "0"),
-            ("PERL_HASH_SEED", "0"),
-            ("PERL_PERTURB_KEYS", "0"),
-            ("ZERO_AR_DATE", "1"),
-        ];
+        let canonical =
+            buildcrab_core::reproducible::kiwi_profile_environment(1_767_225_600).unwrap();
         // Closure dependencies so both install phases
         // exist: install scriptlets see the same judged
         // epoch environment as the build steps, including
@@ -2350,7 +2341,7 @@ mod tests {
             assert!(!plan.build_steps().is_empty());
             assert_eq!(plan.install().steps().len(), 2);
             for step in plan.install().steps().iter().chain(plan.build_steps()) {
-                for (key, expected) in canonical {
+                for (key, expected) in &canonical {
                     assert_eq!(
                         step.env.get(key).map(|value| value.resolve("")),
                         Some(expected.to_owned()),

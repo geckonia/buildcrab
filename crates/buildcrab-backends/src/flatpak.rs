@@ -3305,15 +3305,9 @@ modules:
                 .find(|step| step.id == "flatpak-bundle")
                 .unwrap();
             for step in [builder, bundle] {
-                for (key, expected) in [
-                    ("SOURCE_DATE_EPOCH", "1767225600"),
-                    ("TZ", "UTC"),
-                    ("LC_ALL", "C.UTF-8"),
-                    ("HOSTNAME", "reproducible"),
-                    ("PYTHONHASHSEED", "0"),
-                ] {
+                for (key, expected) in canonical_profile_pairs() {
                     assert_eq!(
-                        step.env.get(key).map(|value| value.resolve("")),
+                        step.env.get(&key).map(|value| value.resolve("")),
                         Some(expected.to_owned()),
                         "{mode:?} {} {key}",
                         step.id
@@ -4048,18 +4042,12 @@ modules:
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn canonical_profile_pairs() -> [(&'static str, &'static str); 9] {
-        [
-            ("SOURCE_DATE_EPOCH", "1767225600"),
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("LANG", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            ("PYTHONHASHSEED", "0"),
-            ("PERL_HASH_SEED", "0"),
-            ("PERL_PERTURB_KEYS", "0"),
-            ("ZERO_AR_DATE", "1"),
-        ]
+    fn canonical_profile_pairs() -> BTreeMap<String, String> {
+        // Derived from the shared canonical profile, never
+        // hand-listed: a new canonical key reaches the
+        // fixture scopes and the expected staged env with
+        // no second list to update.
+        buildcrab_core::reproducible::flatpak_profile_environment(1_767_225_600).unwrap()
     }
 
     fn canonical_env_manifest() -> String {
@@ -4165,7 +4153,7 @@ modules:
         let env = staged_env(&built.config_files()[0].contents, ManifestFormat::Yaml);
         assert_eq!(env["SOURCE_DATE_EPOCH"], serde_json::json!(1767225600));
         assert_eq!(env["TZ"], serde_json::json!("UTC"));
-        assert_eq!(env.len(), 9);
+        assert_eq!(env.len(), canonical_profile_pairs().len());
         std::fs::remove_dir_all(&dir).unwrap();
         // The JSON spelling stages the same carrier.
         let dir = std::env::temp_dir().join(format!(
@@ -4263,7 +4251,7 @@ modules:
             config.contents
         );
         let env = staged_env(&config.contents, ManifestFormat::Yaml);
-        assert_eq!(env.len(), 9);
+        assert_eq!(env.len(), canonical_profile_pairs().len());
         assert_eq!(env["LC_ALL"], serde_json::json!("C.UTF-8"));
         std::fs::remove_dir_all(&dir).unwrap();
         // Epoch-less, the URL rewrite stages no profile env.
@@ -4302,7 +4290,7 @@ modules:
         let carries = |env: &BTreeMap<String, serde_json::Value>, own: Option<&str>| {
             for (key, value) in canonical_profile_pairs() {
                 assert_eq!(
-                    env.get(key),
+                    env.get(&key),
                     Some(&serde_json::Value::String(value.to_owned())),
                     "{key} in {env:?}"
                 );
@@ -4462,10 +4450,7 @@ modules:
         // whole refuses naming the build-options carrier
         // instead of staging a manifest whose sandbox env
         // differs from the judged typed manifest.
-        let profile: BTreeMap<String, String> = canonical_profile_pairs()
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect();
+        let profile: BTreeMap<String, String> = canonical_profile_pairs();
         for (label, text, format) in [
             (
                 "both spellings",

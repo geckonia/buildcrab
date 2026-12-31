@@ -5143,20 +5143,22 @@ stray prose
                 "{define} missing from macros:\n{macros}\nargs: {args}"
             );
         }
-        for (key, value) in [
-            ("SOURCE_DATE_EPOCH", "1765972800"),
-            ("SOURCE_DATE_EPOCH_MTIME", "1765972801"),
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            ("PYTHONHASHSEED", "0"),
-        ] {
+        for (key, value) in
+            buildcrab_core::reproducible::canonical_build_environment(1_765_972_800).unwrap()
+        {
             assert_eq!(
-                rpmbuild.env.get(key).map(|v| v.resolve("/")),
+                rpmbuild.env.get(&key).map(|v| v.resolve("/")),
                 Some(value.to_owned()),
                 "{key}"
             );
         }
+        assert_eq!(
+            rpmbuild
+                .env
+                .get("SOURCE_DATE_EPOCH_MTIME")
+                .map(|v| v.resolve("/")),
+            Some("1765972801".to_owned())
+        );
         // No epoch: no profile invented.
         let plain = plan(&request).unwrap();
         let plain_macros = plain

@@ -12465,6 +12465,9 @@ echo ok
             let _ = std::fs::remove_dir_all(&root);
         };
         case("pin-refuse-empty", &|_root, _other| {}, "empty");
+        // A top-level symlink has no Windows spelling;
+        // the remaining cases stay cross-platform.
+        #[cfg(unix)]
         case(
             "pin-refuse-top-link",
             &|_root, other| {
@@ -12483,6 +12486,8 @@ echo ok
             },
             "disc.iso",
         );
+        // A fifo fixture needs mkfifo, unix-only.
+        #[cfg(unix)]
         case(
             "pin-refuse-fifo",
             &|_root, other| {

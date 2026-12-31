@@ -64,12 +64,71 @@ pub struct ToolIdentity {
 
 impl ToolIdentity {
     pub fn new(uid: u32, gid: u32, helper: Option<PathBuf>) -> Self {
-        Self { uid, gid, helper }
+        Self {
+            uid,
+            gid,
+            helper: helper.map(resolve_helper_program),
+        }
     }
 
     fn owner(&self) -> (u32, u32) {
         (self.uid, self.gid)
     }
+}
+
+/// Resolve a named identity-drop helper to the absolute
+/// program its launches exec. The helper spawn clears
+/// the environment, so no `PATH` reaches it, and the
+/// install-helper op copies the named file: a bare
+/// program name left as named resolves against neither
+/// and fails `NotFound` at launch, however findable it
+/// was on the embedder's `PATH`. A name carrying a
+/// separator canonicalizes as named; a bare name is
+/// searched on this process's `PATH` now, at naming
+/// time, and the found program canonicalizes. A name
+/// nothing resolves stays as named and fails closed at
+/// launch or copy, never silently launching a
+/// different program: an embedder naming a helper that
+/// does not exist yet names it by absolute path.
+pub fn resolve_helper_program(helper: PathBuf) -> PathBuf {
+    resolve_helper_program_on(helper, std::env::var_os("PATH"))
+}
+
+fn resolve_helper_program_on(helper: PathBuf, path: Option<std::ffi::OsString>) -> PathBuf {
+    let bare = helper
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty());
+    if !bare {
+        return std::fs::canonicalize(&helper).unwrap_or(helper);
+    }
+    let Some(path) = path else {
+        return helper;
+    };
+    for dir in std::env::split_paths(&path) {
+        // An empty PATH entry names the working
+        // directory, exactly as the exec search the
+        // embedder expected reads it.
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".").join(&helper)
+        } else {
+            dir.join(&helper)
+        };
+        let executable = std::fs::metadata(&candidate).is_ok_and(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.is_file()
+            }
+        });
+        if executable && let Ok(canonical) = std::fs::canonicalize(&candidate) {
+            return canonical;
+        }
+    }
+    helper
 }
 
 /// One typed image-backend operation. Paths are
@@ -1986,13 +2045,17 @@ struct RestoreOutcome {
 }
 
 /// Verify a restored regular file carries the
-/// captured contents, mode, and owner: a restore
-/// that landed different bytes or a different owner
-/// is a failed restore, never a reported success.
-fn verify_restored_file(
+/// captured contents and owner, before the captured
+/// mode lands: a mode with no read bit for the
+/// verifying identity (`0000`, write-only `0200`)
+/// makes the read-back itself fail, and a restore
+/// that landed exactly is never reported failed for
+/// carrying its captured mode. A restore that landed
+/// different bytes or a different owner is a failed
+/// restore, never a reported success.
+fn verify_restored_contents(
     path: &Path,
     bytes: &[u8],
-    mode: Option<u32>,
     owner: Option<(u32, u32)>,
     failures: &mut Vec<String>,
 ) {
@@ -2007,6 +2070,16 @@ fn verify_restored_file(
             path.display()
         )),
     }
+    verify_restored_owner(path, owner, failures);
+}
+
+/// Verify a restored regular file carries the
+/// captured mode, once that mode has landed: the
+/// metadata read needs no read bit on the file, so
+/// an unreadable captured mode still verifies.
+fn verify_restored_mode(path: &Path, mode: Option<u32>, failures: &mut Vec<String>) {
+    #[cfg(not(unix))]
+    let _ = (path, failures);
     if let Some(mode) = mode {
         #[cfg(unix)]
         {
@@ -2027,7 +2100,6 @@ fn verify_restored_file(
         #[cfg(not(unix))]
         let _ = mode;
     }
-    verify_restored_owner(path, owner, failures);
 }
 
 /// Verify a restored symlink points at the captured
@@ -2118,21 +2190,28 @@ fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
             Replaced::Bytes { bytes, mode, owner } => {
                 match write_atomic_as(&file.path, bytes, *owner) {
                     Ok(()) => {
-                        if let Some(mode) = mode
-                            && let Err(error) = set_mode(&file.path, *mode)
-                        {
-                            outcome.failures.push(format!(
-                                "cannot restore mode of {}: {error}",
-                                file.path.display()
-                            ));
+                        // Contents verify before the
+                        // captured mode lands: an
+                        // unreadable mode would fail the
+                        // read-back of a restore that
+                        // landed exactly.
+                        verify_restored_contents(&file.path, bytes, *owner, &mut outcome.failures);
+                        let mode_landed = match mode {
+                            Some(mode) => match set_mode(&file.path, *mode) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    outcome.failures.push(format!(
+                                        "cannot restore mode of {}: {error}",
+                                        file.path.display()
+                                    ));
+                                    false
+                                }
+                            },
+                            None => false,
+                        };
+                        if mode_landed {
+                            verify_restored_mode(&file.path, *mode, &mut outcome.failures);
                         }
-                        verify_restored_file(
-                            &file.path,
-                            bytes,
-                            *mode,
-                            *owner,
-                            &mut outcome.failures,
-                        );
                     }
                     Err(error) => outcome
                         .failures
@@ -4112,6 +4191,97 @@ mod tests {
         assert!(
             !root.join("image.cdx.json").exists(),
             "failed format absent"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_to_an_unreadable_mode_verifies_contents_first() {
+        use std::os::unix::fs::PermissionsExt;
+        // A captured sidecar mode with no read bit for
+        // its owner: the restore lands the bytes and
+        // the mode exactly, and the record says so.
+        // Verifying contents after the mode lands
+        // reads the file back through that mode and
+        // reports a landed restore failed.
+        for mode in [0o000, 0o200] {
+            let root = temp_root("rollback-unreadable-mode");
+            let sidecar = root.join("image.spdx.json");
+            std::fs::write(&sidecar, "new\n").unwrap();
+            let made = vec![MadeFile {
+                path: sidecar.clone(),
+                replaced: Replaced::Bytes {
+                    bytes: b"old\n".to_vec(),
+                    mode: Some(mode),
+                    owner: None,
+                },
+            }];
+            let outcome = restore_made(&made);
+            assert!(
+                outcome.failures.is_empty(),
+                "mode {mode:o}: {:?}",
+                outcome.failures
+            );
+            assert_eq!(outcome.restored.len(), 1, "mode {mode:o}");
+            assert!(outcome.failed.is_empty(), "mode {mode:o}");
+            let metadata = std::fs::symlink_metadata(&sidecar).unwrap();
+            assert_eq!(
+                metadata.permissions().mode() & 0o7777,
+                mode,
+                "mode restored"
+            );
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "old\n");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_program_resolution_canonicalizes_and_searches_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // The helper launches with a cleared
+        // environment and copies by name, so naming
+        // resolves to the absolute program now: a
+        // separator name canonicalizes, a bare name is
+        // found on PATH, and a name nothing resolves
+        // stays as named to fail closed at launch.
+        let root = temp_root("helper-resolution");
+        let program = root.join("named-helper");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = root.join("plain-file");
+        std::fs::write(&plain, "not a program\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("link-helper");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let canonical = std::fs::canonicalize(&program).unwrap();
+        let path = Some(root.clone().into_os_string());
+        assert_eq!(
+            resolve_helper_program_on(PathBuf::from("named-helper"), path.clone()),
+            canonical,
+            "bare name found on PATH"
+        );
+        assert_eq!(
+            resolve_helper_program_on(link, None),
+            canonical,
+            "separator name canonicalizes"
+        );
+        assert_eq!(
+            resolve_helper_program_on(PathBuf::from("plain-file"), path.clone()),
+            PathBuf::from("plain-file"),
+            "a non-executable PATH namesake is not the helper"
+        );
+        assert_eq!(
+            resolve_helper_program_on(PathBuf::from("absent-helper"), path),
+            PathBuf::from("absent-helper"),
+            "unresolvable stays as named"
+        );
+        assert_eq!(
+            resolve_helper_program_on(root.join("absent-helper"), None),
+            root.join("absent-helper"),
+            "a separator name that does not exist yet stays as named"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

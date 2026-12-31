@@ -848,16 +848,31 @@ mod unix {
             let dir = std::fs::File::open("/proc/self/fd").unwrap();
             let fds = inherited_fds_from(dir, &[known_fd]);
             assert!(!fds.contains(&known_fd), "owned fd excluded: {fds:?}");
-            // The entry snapshot predates descriptors
-            // the shim itself opens: one opened after
-            // the snapshot is absent from it while both
-            // are live, so the supervisor can never
-            // raw-close a shim-created descriptor.
-            let snapshot = inherited_fds();
+            // A descriptor the shim itself opens never
+            // reaches the release list: named in the
+            // exclusion list it is absent from the
+            // snapshot while both are live, so the
+            // supervisor can never raw-close it. The
+            // entry snapshot in `main` predates every
+            // shim-created descriptor by call order;
+            // that half is not asserted by number here,
+            // because this test process is shared with
+            // parallel tests whose closing descriptor
+            // frees its number for the next open to
+            // reuse, and a reused number in an earlier
+            // snapshot proves nothing about the new
+            // descriptor.
             let created = std::fs::File::open("/dev/null").unwrap();
+            let created_fd = created.as_raw_fd();
+            let dir = std::fs::File::open("/proc/self/fd").unwrap();
+            let snapshot = inherited_fds_from(dir, &[created_fd]);
             assert!(
-                !snapshot.contains(&created.as_raw_fd()),
+                !snapshot.contains(&created_fd),
                 "shim-created fd in snapshot: {snapshot:?}"
+            );
+            assert!(
+                snapshot.contains(&known_fd),
+                "known fd still listed beside the exclusion: {snapshot:?}"
             );
             drop(created);
             drop(known);

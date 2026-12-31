@@ -4744,7 +4744,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn rpmlint_record_parses_findings_in_verdict_shape() {
         let record: serde_json::Value = serde_json::from_str(&rpmlint_machine_record(
@@ -4765,6 +4764,7 @@ mod tests {
         assert_eq!(record["findings"].as_array().unwrap().len(), 3);
     }
 
+    #[cfg(unix)]
     fn rpmcrab_capture_step(missing_fails: bool) -> Step {
         let capture = OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
             .with_frame("\nRPMLINT report:\n===============\n", "\n")

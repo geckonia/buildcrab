@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Move every release-version surface to a new version in one step.
 # Usage: scripts/bump-version.sh X.Y.Z
-# [workspace.package] is the single source; every member (xtask
-# included) inherits it. Surfaces: that line,
+# [workspace.package] is the single source; every member
+# inherits it. Surfaces: that line,
 # internal dep floors, member Cargo.lock entries, generated man
 # pages/completions. Stale check greps release surfaces only.
 # Fails closed before editing on any shape it does not own;
@@ -45,7 +45,7 @@ fi
 # only regular files directly under man/ and completions/.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml Cargo.lock; do
+  crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
     exit 1
@@ -58,7 +58,7 @@ for asset_dir in man completions; do
   fi
 done
 for component in crates crates/buildcrab crates/buildcrab-core \
-  crates/buildcrab-backends crates/buildcrab-scheduler xtask; do
+  crates/buildcrab-backends crates/buildcrab-scheduler; do
   if [ -L "$component" ]; then
     echo "refusing to bump: $component is a symlink" >&2
     exit 1
@@ -88,7 +88,7 @@ fi
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
   Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml man completions)
+  crates/buildcrab-scheduler/Cargo.toml man completions)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
@@ -121,7 +121,7 @@ cleanup() {
     # not in the index (no Cargo.lock yet, say) restores neither.
     for surface in Cargo.toml crates/buildcrab/Cargo.toml \
       crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-      crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml Cargo.lock; do
+      crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
       git checkout -- "$surface" 2>/dev/null || true
     done
     if [ "$assets_touched" -eq 1 ]; then
@@ -156,12 +156,12 @@ inherits_workspace_version() {
   [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
 }
 
-# Internal dependency floors: exactly four entries across the
+# Internal dependency floors: exactly three entries across the
 # manifests checked below (the workspace root and every member,
-# scheduler and xtask included) may name a buildcrab crate as a dependency —
+# scheduler included) may name a buildcrab crate as a dependency —
 # the buildcrab-backends and buildcrab-core floors in
-# crates/buildcrab/Cargo.toml, the buildcrab-core floor in
-# crates/buildcrab-backends/Cargo.toml and in xtask/Cargo.toml
+# crates/buildcrab/Cargo.toml and the buildcrab-core floor in
+# crates/buildcrab-backends/Cargo.toml.
 # (a version floor, not path-only: cargo-deny bans wildcards).
 # The count is
 # taken from the parsed TOML, so every form counts: table, dotted,
@@ -172,7 +172,7 @@ internal_dep_count() {
   python3 - Cargo.toml crates/buildcrab/Cargo.toml \
     crates/buildcrab-core/Cargo.toml \
     crates/buildcrab-backends/Cargo.toml \
-    crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml <<'PYEOF'
+    crates/buildcrab-scheduler/Cargo.toml <<'PYEOF'
 import sys, tomllib
 count = 0
 def walk(node, counted=False):
@@ -180,11 +180,11 @@ def walk(node, counted=False):
     if isinstance(node, dict):
         if not counted and node.get("package") in (
             "buildcrab", "buildcrab-backends", "buildcrab-core",
-            "buildcrab-scheduler", "xtask"):
+            "buildcrab-scheduler"):
             count += 1
         for key, value in node.items():
             if key in ("buildcrab", "buildcrab-backends", "buildcrab-core",
-                    "buildcrab-scheduler", "xtask") \
+                    "buildcrab-scheduler") \
                     and isinstance(value, (dict, str)):
                 count += 1
                 walk(value, counted=True)
@@ -222,7 +222,7 @@ if [ "$(printf '%s' "$old" | grep -c . || true)" -ne 1 ] || ! [[ "$old" =~ $semv
   exit 1
 fi
 for manifest in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
-  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml; do
+  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml; do
   if ! inherits_workspace_version "$manifest"; then
     echo "$manifest does not inherit the workspace version (expected version.workspace = true in [package], no literal version)" >&2
     exit 1
@@ -231,30 +231,25 @@ done
 floor_old=$(floor_version buildcrab-core crates/buildcrab/Cargo.toml)
 backends_floor_old=$(floor_version buildcrab-backends crates/buildcrab/Cargo.toml)
 core_floor_old=$(floor_version buildcrab-core crates/buildcrab-backends/Cargo.toml)
-xtask_floor_old=$(floor_version buildcrab-core xtask/Cargo.toml)
 dep_count=$(internal_dep_count)
-if [ "$dep_count" -ne 4 ] \
+if [ "$dep_count" -ne 3 ] \
   || [ "$(printf '%s' "$floor_old" | grep -c . || true)" -ne 1 ] \
   || ! [[ "$floor_old" =~ $semver ]] \
   || [ "$(printf '%s' "$backends_floor_old" | grep -c . || true)" -ne 1 ] \
   || [ "$(printf '%s' "$core_floor_old" | grep -c . || true)" -ne 1 ] \
-  || [ "$(printf '%s' "$xtask_floor_old" | grep -c . || true)" -ne 1 ] \
-  || ! [[ "$xtask_floor_old" =~ $semver ]] \
   || ! [[ "$core_floor_old" =~ $semver ]] \
   || ! [[ "$backends_floor_old" =~ $semver ]]; then
-  echo "no single X.Y.Z internal dependency floors found (internal entries=$dep_count, expected 4) in Cargo.toml, crates/buildcrab/Cargo.toml, crates/buildcrab-core/Cargo.toml, crates/buildcrab-backends/Cargo.toml and crates/buildcrab-scheduler/Cargo.toml and xtask/Cargo.toml (got buildcrab-core='$floor_old' buildcrab-backends='$backends_floor_old' backends buildcrab-core='$core_floor_old' xtask buildcrab-core='$xtask_floor_old')" >&2
+  echo "no single X.Y.Z internal dependency floors found (internal entries=$dep_count, expected 3) in Cargo.toml, crates/buildcrab/Cargo.toml, crates/buildcrab-core/Cargo.toml, crates/buildcrab-backends/Cargo.toml and crates/buildcrab-scheduler/Cargo.toml (got buildcrab-core='$floor_old' buildcrab-backends='$backends_floor_old' backends buildcrab-core='$core_floor_old')" >&2
   exit 1
 fi
 locked_old=$(lock_version buildcrab)
 core_locked_old=$(lock_version buildcrab-core)
 backends_locked_old=$(lock_version buildcrab-backends)
 scheduler_locked_old=$(lock_version buildcrab-scheduler)
-xtask_locked_old=$(lock_version xtask)
 if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
   || ! [[ "$backends_locked_old" =~ $semver ]] \
-  || ! [[ "$scheduler_locked_old" =~ $semver ]] \
-  || ! [[ "$xtask_locked_old" =~ $semver ]]; then
-  echo "no X.Y.Z lock entries found in Cargo.lock (got buildcrab=$locked_old buildcrab-backends=$backends_locked_old buildcrab-core=$core_locked_old buildcrab-scheduler=$scheduler_locked_old xtask=$xtask_locked_old)" >&2
+  || ! [[ "$scheduler_locked_old" =~ $semver ]]; then
+  echo "no X.Y.Z lock entries found in Cargo.lock (got buildcrab=$locked_old buildcrab-backends=$backends_locked_old buildcrab-core=$core_locked_old buildcrab-scheduler=$scheduler_locked_old)" >&2
   exit 1
 fi
 
@@ -284,11 +279,9 @@ fi
 for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
   "crates/buildcrab/Cargo.toml buildcrab-backends floor:$backends_floor_old" \
   "crates/buildcrab-backends/Cargo.toml buildcrab-core floor:$core_floor_old" \
-  "xtask/Cargo.toml buildcrab-core floor:$xtask_floor_old" \
   "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
   "Cargo.lock buildcrab-backends:$backends_locked_old" \
-  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old" \
-  "Cargo.lock xtask:$xtask_locked_old"; do
+  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
@@ -313,20 +306,18 @@ old_re=${old//./\\.}
 floor_old_re=${floor_old//./\\.}
 backends_floor_old_re=${backends_floor_old//./\\.}
 core_floor_old_re=${core_floor_old//./\\.}
-xtask_floor_old_re=${xtask_floor_old//./\\.}
 
 edited=1
 subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$backends_floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$core_floor_old_re\"/\1\"$new\"/" crates/buildcrab-backends/Cargo.toml
-subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$xtask_floor_old_re\"/\1\"$new\"/" xtask/Cargo.toml
 
 # Updating only the workspace crates by name moves only their lock
 # entries; dependencies stay put. Anything more (a newer cargo
 # rewriting the lock format, say) is out of scope for a version bump.
 cargo update -p buildcrab -p buildcrab-backends -p buildcrab-core \
-  -p buildcrab-scheduler -p xtask --quiet
+  -p buildcrab-scheduler --quiet
 # Compare against HEAD, not the worktree: a staged pre-existing edit
 # would otherwise evade the check. Each surface must move exactly its
 # version line when it was not already at the target, and not at all
@@ -341,20 +332,16 @@ expected_buildcrab_floors=0
 [ "$backends_floor_old" != "$new" ] && expected_buildcrab_floors=$((expected_buildcrab_floors + 1))
 expected_core_floor=0
 [ "$core_floor_old" != "$new" ] && expected_core_floor=1
-expected_xtask_floor=0
-[ "$xtask_floor_old" != "$new" ] && expected_xtask_floor=1
 expected_lock=0
 [ "$locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 [ "$core_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 [ "$backends_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 [ "$scheduler_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
-[ "$xtask_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 toml_diff=$(diff_lines Cargo.toml)
 buildcrab_toml_diff=$(diff_lines crates/buildcrab/Cargo.toml)
 core_toml_diff=$(diff_lines crates/buildcrab-core/Cargo.toml)
 backends_toml_diff=$(diff_lines crates/buildcrab-backends/Cargo.toml)
 scheduler_toml_diff=$(diff_lines crates/buildcrab-scheduler/Cargo.toml)
-xtask_toml_diff=$(diff_lines xtask/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
@@ -363,10 +350,9 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$core_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$backends_toml_diff" != "$(printf '%s\t%s' "$expected_core_floor" "$expected_core_floor")" ] \
   || [ "$scheduler_toml_diff" != "$(printf '0\t0')" ] \
-  || [ "$xtask_toml_diff" != "$(printf '%s\t%s' "$expected_xtask_floor" "$expected_xtask_floor")" ] \
   || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff xtask/Cargo.toml=$xtask_toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml Cargo.lock >&2
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml Cargo.lock >&2
   exit 1
 fi
 
@@ -407,24 +393,20 @@ manifest=$(workspace_version)
 floor=$(floor_version buildcrab-core crates/buildcrab/Cargo.toml)
 backends_floor=$(floor_version buildcrab-backends crates/buildcrab/Cargo.toml)
 core_floor=$(floor_version buildcrab-core crates/buildcrab-backends/Cargo.toml)
-xtask_floor=$(floor_version buildcrab-core xtask/Cargo.toml)
 locked=$(lock_version buildcrab)
 core_locked=$(lock_version buildcrab-core)
 backends_locked=$(lock_version buildcrab-backends)
 scheduler_locked=$(lock_version buildcrab-scheduler)
-xtask_locked=$(lock_version xtask)
 if [ "$manifest" != "$new" ] || [ "$floor" != "$new" ] \
   || [ "$backends_floor" != "$new" ] || [ "$core_floor" != "$new" ] \
-  || [ "$xtask_floor" != "$new" ] \
   || [ "$locked" != "$new" ] || [ "$core_locked" != "$new" ] \
   || [ "$backends_locked" != "$new" ] \
-  || [ "$scheduler_locked" != "$new" ] \
-  || [ "$xtask_locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor/$xtask_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked/$xtask_locked (expected $new)" >&2
+  || [ "$scheduler_locked" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked (expected $new)" >&2
   exit 1
 fi
 for manifest_file in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
-  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml; do
+  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml; do
   if ! inherits_workspace_version "$manifest_file"; then
     echo "$manifest_file does not inherit the workspace version after the bump" >&2
     exit 1
@@ -535,9 +517,8 @@ check_stale_version() {
   stale_tmp=""
 }
 seen_olds=" "
-for check_old in "$old" "$floor_old" "$backends_floor_old" "$core_floor_old" "$xtask_floor_old" "$locked_old" \
-  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old" \
-  "$xtask_locked_old"; do
+for check_old in "$old" "$floor_old" "$backends_floor_old" "$core_floor_old" "$locked_old" \
+  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

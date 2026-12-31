@@ -22,7 +22,7 @@
 # the richer extra package.
 #
 # Cost shape: the dev loop is fixture validation only
-# (cargo xtask dev-validate, 5-minute bound); smoke is CI;
+# (the dev-validate bin, 5-minute bound); smoke is CI;
 # full corpus and stock reference run scheduled or
 # on-demand. Distro variants share this one
 # package/recipe/assertion set parameterised by variant

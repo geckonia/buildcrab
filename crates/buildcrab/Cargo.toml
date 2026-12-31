@@ -20,8 +20,17 @@ name = "buildcrab-gen"
 path = "src/bin/buildcrab-gen.rs"
 required-features = ["gen"]
 
+[[bin]]
+# Feature-gated host-side gates: the bounded fixture dev loop,
+# the embedded-shell allowlist gate, and the corpus table check.
+# Never linked into the shipped binary.
+name = "dev-validate"
+path = "src/bin/dev-validate.rs"
+required-features = ["dev-validate"]
+
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
+dev-validate = []
 # Harness-only seams (payload directory order perturbation,
 # corpus auxiliary macro judgement) for the obs-harness
 # legs. Never a default: the shipped binary carries

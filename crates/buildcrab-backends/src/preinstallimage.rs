@@ -2231,15 +2231,12 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         for step in plan.install().steps().iter().chain(plan.build_steps()) {
-            for (key, expected) in [
-                ("SOURCE_DATE_EPOCH", "1767225600"),
-                ("TZ", "UTC"),
-                ("LC_ALL", "C.UTF-8"),
-                ("HOSTNAME", "reproducible"),
-                ("PYTHONHASHSEED", "0"),
-            ] {
+            for (key, expected) in
+                buildcrab_core::reproducible::preinstallimage_profile_environment(1_767_225_600)
+                    .unwrap()
+            {
                 assert_eq!(
-                    step.env.get(key).map(|value| value.resolve("")),
+                    step.env.get(&key).map(|value| value.resolve("")),
                     Some(expected.to_owned()),
                     "{} {key}",
                     step.id

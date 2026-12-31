@@ -10701,15 +10701,11 @@ mod tests {
         let built = plan(&request).unwrap();
         assert_eq!(built.build_steps().len(), 3);
         for step in built.build_steps() {
-            for (key, expected) in [
-                ("SOURCE_DATE_EPOCH", "1767225600"),
-                ("TZ", "UTC"),
-                ("LC_ALL", "C.UTF-8"),
-                ("HOSTNAME", "reproducible"),
-                ("PYTHONHASHSEED", "0"),
-            ] {
+            for (key, expected) in
+                buildcrab_core::reproducible::arch_profile_environment(1_767_225_600).unwrap()
+            {
                 assert_eq!(
-                    step.env.get(key).map(|value| value.resolve("")),
+                    step.env.get(&key).map(|value| value.resolve("")),
                     Some(expected.to_owned()),
                     "{} {key}",
                     step.id

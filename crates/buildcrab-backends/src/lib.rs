@@ -2082,15 +2082,11 @@ mod tests {
             // command stays the stock rpm argv.
             assert_eq!(step.command.program(), "rpm", "{}", step.id);
             assert_eq!(step.umask, Some(0o022), "{} umask", step.id);
-            for (key, expected) in [
-                ("SOURCE_DATE_EPOCH", "1767225600"),
-                ("TZ", "UTC"),
-                ("LC_ALL", "C.UTF-8"),
-                ("HOSTNAME", "reproducible"),
-                ("PYTHONHASHSEED", "0"),
-            ] {
+            for (key, expected) in
+                buildcrab_core::reproducible::canonical_build_environment(1_767_225_600).unwrap()
+            {
                 assert_eq!(
-                    step.env.get(key).map(|value| value.resolve("")),
+                    step.env.get(&key).map(|value| value.resolve("")),
                     Some(expected.to_owned()),
                     "{} {key}",
                     step.id

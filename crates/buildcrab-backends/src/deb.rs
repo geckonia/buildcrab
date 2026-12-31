@@ -5715,18 +5715,9 @@ mod tests {
             .find(|step| step.id == "dpkg-buildpackage")
             .unwrap();
         assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"));
-        for (key, value) in [
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            (
-                "DEB_BUILD_MAINT_OPTIONS",
-                "reproducible=+timeless,+fixfilepath,+fixdebugpath",
-            ),
-            ("DPKG_DEB_THREADS_MAX", "1"),
-        ] {
+        for (key, value) in buildcrab_core::reproducible::deb_changelog_profile_environment() {
             assert_eq!(
-                step.env.get(key).map(|v| v.resolve("/")),
+                step.env.get(&key).map(|v| v.resolve("/")),
                 Some(value.to_owned()),
                 "{key}"
             );
@@ -5763,24 +5754,19 @@ mod tests {
             .iter()
             .find(|step| step.id == "dpkg-buildpackage")
             .unwrap();
-        for (key, value) in [
-            ("SOURCE_DATE_EPOCH", "1767225600"),
-            ("TZ", "UTC"),
-            ("LC_ALL", "C.UTF-8"),
-            ("HOSTNAME", "reproducible"),
-            (
-                "DEB_BUILD_MAINT_OPTIONS",
-                "reproducible=+timeless,+fixfilepath,+fixdebugpath",
-            ),
-            ("DPKG_DEB_THREADS_MAX", "1"),
-            ("DEB_BUILD_OPTIONS", "nocheck"),
-        ] {
+        for (key, value) in
+            buildcrab_core::reproducible::deb_profile_environment(1_767_225_600).unwrap()
+        {
             assert_eq!(
-                step.env.get(key).map(|v| v.resolve("/")),
+                step.env.get(&key).map(|v| v.resolve("/")),
                 Some(value.to_owned()),
                 "{key}"
             );
         }
+        assert_eq!(
+            step.env.get("DEB_BUILD_OPTIONS").map(|v| v.resolve("/")),
+            Some("nocheck".to_owned())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

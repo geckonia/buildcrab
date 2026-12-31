@@ -12219,17 +12219,42 @@ mod tests {
         assert!(error.contains("missing"), "{error}");
     }
 
+    /// The typed verdict document finish wrote at `path`,
+    /// deserialized and judged as a demoted success: a
+    /// failure outcome, an incomplete manifest, and a
+    /// failed Artifacts stage with no process exit code.
+    fn assert_demoted_verdict(path: &Path) -> Verdict {
+        let document: Verdict = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(document.outcome(), Outcome::Failure, "{document:?}");
+        assert!(!document.manifest().is_complete(), "{document:?}");
+        let artifacts = document
+            .stages()
+            .iter()
+            .find(|result| result.stage().known() == Some(Stage::Artifacts))
+            .expect("artifacts stage recorded");
+        assert_eq!(
+            artifacts.outcome(),
+            buildcrab_core::contract::StageOutcome::Failed
+        );
+        assert_eq!(artifacts.exit_code(), None);
+        document
+    }
+
     #[cfg(unix)]
     #[test]
     fn finish_staging_failure_fails_success_verdict_and_logs_it() {
         // Through finish, not only the staging helper: a
         // success verdict whose manifest artifact is missing
-        // at staging exits 1 (never the verdict's 0) and the
-        // log names the staging failure as a failed build.
+        // at staging exits 1 (never the verdict's 0), the
+        // log names the staging failure as a failed build,
+        // and the typed verdict document records the
+        // demotion instead of the staged success.
         let dir = tempfile::tempdir().unwrap();
         let root = marked_root(dir.path());
         let logfile = root.join(".build.log");
-        let context = test_context(root.clone(), logfile.clone(), RootState::Marked);
+        let mut context = test_context(root.clone(), logfile.clone(), RootState::Marked);
+        let verdict_path = dir.path().join("verdict.json");
+        context.typed_records.verdict = Some(verdict_path.clone());
         let args = parse_ok(&["--root", root.to_str().unwrap(), "demo.spec"]);
         let recipe = Recipe {
             build_type: BuildType::Spec,
@@ -12246,6 +12271,60 @@ mod tests {
         assert!(log.contains("missing"), "{log}");
         assert!(log.contains("failed \"build demo.spec\""), "{log}");
         assert!(!log.contains("finished \"build demo.spec\""), "{log}");
+        let document = assert_demoted_verdict(&verdict_path);
+        assert!(
+            document
+                .diagnostic()
+                .is_some_and(|diagnostic| diagnostic.contains(rpm_path)),
+            "{document:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_lint_copy_failure_demotes_success_verdict() {
+        // Layout staging succeeds and the manifest lists
+        // the rpmcrab document this invocation produced,
+        // but copying it to the worker-named path refuses
+        // (a planted symlink at the target): finish exits
+        // 1 and the typed verdict demotes the success,
+        // never publishing it beside a lint record that
+        // never landed.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let logfile = root.join(".build.log");
+        let mut context = test_context(root.clone(), logfile.clone(), RootState::Marked);
+        let verdict_path = dir.path().join("verdict.json");
+        let rpmcrab_path = dir.path().join("rpmcrab.json");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.json"), &rpmcrab_path).unwrap();
+        context.typed_records = TypedRecords {
+            verdict: Some(verdict_path.clone()),
+            rpmcrab: Some(rpmcrab_path),
+        };
+        let args = parse_ok(&["--root", root.to_str().unwrap(), "demo.spec"]);
+        let recipe = Recipe {
+            build_type: BuildType::Spec,
+            relative: PathBuf::from("demo.spec"),
+            file_name: "demo.spec".to_owned(),
+            sources: dir.path().to_owned(),
+        };
+        write_artifact(&root, "usr/src/packages/OTHER/rpmcrab.json");
+        let verdict = verdict_with_artifacts(&[("rpmcrab", "usr/src/packages/OTHER/rpmcrab.json")]);
+        let code = finish(&args, &context, &recipe, Some(&verdict), None);
+        assert_eq!(code, 1);
+        assert!(
+            !dir.path().join("elsewhere.json").exists(),
+            "lint copy wrote through the planted symlink"
+        );
+        let document = assert_demoted_verdict(&verdict_path);
+        assert!(
+            document
+                .diagnostic()
+                .is_some_and(|diagnostic| diagnostic.contains("rpmcrab")),
+            "{document:?}"
+        );
+        let log = fs::read_to_string(&logfile).unwrap();
+        assert!(log.contains("failed \"build demo.spec\""), "{log}");
     }
 
     #[test]

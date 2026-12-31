@@ -813,10 +813,16 @@ fn tar_segment_end(bytes: &[u8], offset: usize) -> Result<usize, String> {
             return Ok(cursor);
         }
         let size = tar_header_size(header)?;
-        let data_blocks = size.div_ceil(512);
+        // Base-256 sizes reach usize::MAX: the rounded
+        // block length is checked, never wrapping past
+        // the truncation check below.
+        let data_len = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or_else(|| "tar member size overflows".to_owned())?;
         cursor = cursor
             .checked_add(512)
-            .and_then(|next| next.checked_add(data_blocks * 512))
+            .and_then(|next| next.checked_add(data_len))
             .filter(|next| *next <= bytes.len())
             .ok_or_else(|| "truncated tar member".to_owned())?;
     }
@@ -3544,6 +3550,22 @@ mod tests {
         // is allocated.
         assert!(gunzip_bytes_bounded(&apk, 16).is_err());
         assert!(gunzip_bytes_bounded(&apk, plain.len() as u64).is_ok());
+    }
+
+    #[test]
+    fn tar_base256_huge_size_refuses_without_overflow() {
+        // A base-256 size at usize::MAX: rounding to
+        // 512-byte blocks must refuse as a parse error,
+        // never wrap into a small in-bounds length.
+        let mut header = [0u8; 512];
+        header[..4].copy_from_slice(b"demo");
+        header[124] = 0x80;
+        header[132..136].copy_from_slice(&[0xff; 4]);
+        header[128..132].copy_from_slice(&[0xff; 4]);
+        let Err(error) = read_tar(&header) else {
+            panic!("huge base-256 size accepted");
+        };
+        assert!(error.contains("overflows"), "{error}");
     }
 
     #[test]

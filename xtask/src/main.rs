@@ -2652,23 +2652,40 @@ tier_packages() {
     #[test]
     fn run_bounded_timeout_terminates_the_process_group() {
         let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("child-started");
         let marker = dir.path().join("child-survived");
+        // The grandchild proves it started (and the child
+        // waits for that proof) before either sleeps, so
+        // a Python that cannot start or a child that
+        // exits with an error cannot pass as a timeout:
+        // the diagnostic must name the bound and the
+        // started marker must exist.
         let script = format!(
-            "import subprocess, sys, time\n\
+            "import pathlib, subprocess, sys, time\n\
              subprocess.Popen([sys.executable, '-c', \
-             'import time, pathlib; time.sleep(2); \
+             'import time, pathlib; \
+             pathlib.Path({started:?}).write_text(\"x\"); \
+             time.sleep(4); \
              pathlib.Path({marker:?}).write_text(\"x\")'])\n\
+             while not pathlib.Path({started:?}).exists():\n\
+             \x20   time.sleep(0.01)\n\
              time.sleep(30)\n",
+            started = started.to_string_lossy(),
             marker = marker.to_string_lossy()
         );
         let result = run_bounded(
             dir.path(),
             "python3",
             &["-c", &script],
-            Duration::from_millis(300),
+            Duration::from_secs(2),
         );
-        assert!(result.is_err(), "{result:?}");
-        std::thread::sleep(Duration::from_millis(2500));
+        let error = result.expect_err("the bound must fire");
+        assert!(
+            error.contains("exceeded the 2s bound"),
+            "not the timeout diagnostic: {error}"
+        );
+        assert!(started.exists(), "grandchild never started");
+        std::thread::sleep(Duration::from_millis(3000));
         assert!(!marker.exists(), "harness child outlived the timeout");
     }
 }

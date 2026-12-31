@@ -687,16 +687,21 @@ impl BuildConfig {
     /// conflicting the stock tool says nothing about
     /// rpmcrab. The parsed config and its rendering stay
     /// stock verbatim; only the derived provisioning
-    /// hints translate, and only where the buildconfig
-    /// identity proves the distro provisions rpmcrab
-    /// (`sle_version` 150000+, `suse_version` 1500+:
-    /// Leap 15 / SLE 15 and later, Tumbleweed, SLFO).
-    /// An old identity (SLE 12, Leap 42 era) or no
-    /// identity carries no rpmcrab package to provision:
-    /// the stock names stay verbatim, matching the
-    /// noted-skip lint policy for those roots instead of
-    /// rewriting provisioning onto a package the distro
-    /// does not carry.
+    /// hints translate, and only where the identity
+    /// proves the distro provisions rpmcrab. Macro
+    /// identity decides first (`sle_version` 150000+,
+    /// `suse_version` 1500+: Leap 15 / SLE 15 and later,
+    /// Tumbleweed, SLFO); where the macros prove
+    /// neither, the distro identity is the fallback: a
+    /// Factory or Tumbleweed distro id provisions
+    /// rpmcrab, as does a Leap release in the 15..42
+    /// range. An old identity (SLE 12, Leap 42 era) or
+    /// an identity proving neither new nor old carries
+    /// no rpmcrab package to provision: the stock names
+    /// stay verbatim, matching the noted-skip lint
+    /// policy for those roots instead of rewriting
+    /// provisioning onto a package the distro does not
+    /// carry.
     pub fn solver_hints(&self, distro: &DistroConfig) -> SolverHints {
         let translate = self.rpmcrab_provisioned_identity(distro);
         let provisioned = |packages: &[String]| -> Vec<String> {

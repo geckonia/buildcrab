@@ -119,12 +119,11 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$edited" -eq 1 ]; then
     # One file at a time: a single checkout naming a surface that is
     # not in the index (no Cargo.lock yet, say) restores neither.
-    git checkout -- Cargo.toml 2>/dev/null || true
-    git checkout -- crates/buildcrab/Cargo.toml 2>/dev/null || true
-    git checkout -- crates/buildcrab-core/Cargo.toml 2>/dev/null || true
-    git checkout -- crates/buildcrab-backends/Cargo.toml 2>/dev/null || true
-    git checkout -- crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml 2>/dev/null || true
-    git checkout -- Cargo.lock 2>/dev/null || true
+    for surface in Cargo.toml crates/buildcrab/Cargo.toml \
+      crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
+      crates/buildcrab-scheduler/Cargo.toml xtask/Cargo.toml Cargo.lock; do
+      git checkout -- "$surface" 2>/dev/null || true
+    done
     if [ "$assets_touched" -eq 1 ]; then
       # The regenerated assets are restored the same way. The tree
       # was clean at entry (see the precondition above), so any
@@ -285,6 +284,7 @@ fi
 for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
   "crates/buildcrab/Cargo.toml buildcrab-backends floor:$backends_floor_old" \
   "crates/buildcrab-backends/Cargo.toml buildcrab-core floor:$core_floor_old" \
+  "xtask/Cargo.toml buildcrab-core floor:$xtask_floor_old" \
   "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
   "Cargo.lock buildcrab-backends:$backends_locked_old" \
   "Cargo.lock buildcrab-scheduler:$scheduler_locked_old" \

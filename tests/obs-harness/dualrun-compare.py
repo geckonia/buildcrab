@@ -3631,6 +3631,41 @@ def rpmlint_problems(text, label="stock"):
     return problems
 
 
+def rpmcrab_status_document(text):
+    """The parsed absent/broken status document, or None.
+
+    A status document is the machine record publish_note
+    writes when rpmcrab is absent or broken: program,
+    an absent/broken status, no summary, a note, and an
+    exit code. Anything else (a summary document, a
+    malformed shape) is not one, so the full-session
+    log validator and the log content comparison keep
+    applying beside it.
+    """
+    import json as _json
+
+    try:
+        document = _json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    if document.get("program") != "rpmcrab":
+        return None
+    if document.get("status") not in ("absent", "broken"):
+        return None
+    if document.get("summary") is not None:
+        return None
+    note = document.get("note")
+    if not isinstance(note, str) or not note.strip():
+        return None
+    if type(document.get("exit_code")) is not int:
+        return None
+    if document.get("findings") not in (None, []):
+        return None
+    return document
+
+
 def rpmcrab_json_problems(text, log_text):
     """Shape errors in the engine arm's rpmcrab.json.
 
@@ -3640,7 +3675,12 @@ def rpmcrab_json_problems(text, log_text):
     agree with the summary, and summary counts that
     agree with the log summary line. An absent/broken
     status document carries no summary and agrees with
-    a note log instead.
+    a note log instead. The document is judged on its
+    own shape first; agreement with the log is checked
+    only when a readable log is available (`log_text`
+    is None when rpmlint.log is unlisted or unreadable,
+    which diffs on its own), so listing the machine
+    file alone never bypasses its checks.
     """
     import json as _json
 
@@ -3665,13 +3705,16 @@ def rpmcrab_json_problems(text, log_text):
         note = document.get("note")
         if not isinstance(note, str) or not note.strip():
             problems.append("rpmcrab.json status carries no note")
-        elif log_text.strip() != note.strip():
+        elif log_text is not None and log_text.strip() != note.strip():
             problems.append(
                 "rpmcrab.json status beside a log that is "
                 "not its note")
         if type(document.get("exit_code")) is not int:
             problems.append(
                 "rpmcrab.json status carries no exit_code")
+        if document.get("findings") not in (None, []):
+            problems.append(
+                "rpmcrab.json status carries findings")
         return problems
     findings = document.get("findings")
     if not isinstance(findings, list) or not isinstance(summary, dict):
@@ -3690,14 +3733,16 @@ def rpmcrab_json_problems(text, log_text):
         if summary.get(key) != counts[level]:
             problems.append(
                 f"rpmcrab.json summary {key} disagrees with records")
-    match = re.search(
-        r" ([0-9]+) packages and ([0-9]+) specfiles checked; "
-        r"([0-9]+) errors, ([0-9]+) warnings, ([0-9]+) filtered;",
-        log_text,
-    )
-    if match is None:
+    match = None
+    if log_text is not None:
+        match = re.search(
+            r" ([0-9]+) packages and ([0-9]+) specfiles checked; "
+            r"([0-9]+) errors, ([0-9]+) warnings, ([0-9]+) filtered;",
+            log_text,
+        )
+    if log_text is not None and match is None:
         problems.append("rpmcrab.json beside a log with no summary")
-    else:
+    elif match is not None:
         logged = [int(value) for value in match.groups()]
         recorded = [
             summary.get(key)
@@ -10913,6 +10958,33 @@ def compare(
             variants.pop() if len(variants) == 1 else None
         )
 
+    # The machine record selects the lint validator: a
+    # legitimate old-distro skip (absent status, exit 0,
+    # the log carrying just its note) has no findings to
+    # compare against the stock arm's full lint, so the
+    # rpmlint.log content comparison below is waived for
+    # exactly that shape. An absent status that fails
+    # (enforced distro) or a broken status keeps the
+    # content comparison: neither is a clean skip.
+    engine_lint_skip = False
+    if backend == "rpm" and "rpmcrab.json" in engine["binaries"] \
+            and "rpmlint.log" in engine["binaries"]:
+        try:
+            status = rpmcrab_status_document(read_regular_text(
+                engine["dir"] / "files" / "rpmcrab.json"))
+            skip_log = read_regular_text(
+                engine["dir"] / "files" / "rpmlint.log")
+        except (OSError, ValueError):
+            status = None
+            skip_log = None
+        engine_lint_skip = (
+            status is not None
+            and status["status"] == "absent"
+            and status["exit_code"] == 0
+            and skip_log is not None
+            and skip_log.strip() == status["note"].strip()
+        )
+
     # Per-binary evidence for every identity either arm
     # produced, paired by normalized name so meta and
     # payload compare across the incarnation change.
@@ -11284,6 +11356,7 @@ def compare(
                 contents["stock"] is not None
                 and contents["engine"] is not None
                 and contents["stock"] != contents["engine"]
+                and not (identity == "rpmlint.log" and engine_lint_skip)
             ):
                 diffs.append(
                     f"artifact content differs for {identity!r}"
@@ -11310,63 +11383,93 @@ def compare(
         if backend == "rpm":
             for problem in ccache_archive_problems(snap):
                 diffs.append(f"{label} {problem}")
-        if backend == "rpm" and "rpmlint.log" in snap["binaries"]:
-            try:
-                rpmlint_text = read_regular_text(
-                    snap["dir"] / "files" / "rpmlint.log"
-                )
-            except (OSError, ValueError):
-                rpmlint_text = None
-            if rpmlint_text is not None:
-                for problem in rpmlint_problems(rpmlint_text, label):
-                    diffs.append(f"{label} {problem}")
-            else:
-                diffs.append(
-                    f"{label} binary 'rpmlint.log' listed but "
-                    "unreadable")
-            if label == "engine" and "rpmcrab.json" in snap["binaries"]:
+        if backend == "rpm":
+            # The log and the machine document are judged
+            # independently, each whenever listed: neither
+            # one's absence or unreadability skips the
+            # other's checks. An unreadable rpmlint.log is
+            # already reported by the normal binary loop,
+            # so it is not reported again here; agreement
+            # checks run only against a readable log.
+            rpmlint_text = None
+            if "rpmlint.log" in snap["binaries"]:
+                try:
+                    rpmlint_text = read_regular_text(
+                        snap["dir"] / "files" / "rpmlint.log"
+                    )
+                except (OSError, ValueError):
+                    rpmlint_text = None
+            json_text = None
+            if "rpmcrab.json" in snap["binaries"]:
                 # The machine document is excluded from
-                # normal binary validation, so it is judged
-                # here whole: a readable, nonempty regular
-                # file of the listed size, agreeing with
-                # the log. A failed read is a difference,
+                # normal binary validation in the engine
+                # arm, so it is judged here whole: a
+                # readable, nonempty regular file of the
+                # listed size and decodable shape,
+                # agreeing with the log when one is
+                # readable. A failed read is a difference,
                 # never a skipped comparison.
                 try:
                     json_bytes = read_regular_bytes(
                         snap["dir"] / "files" / "rpmcrab.json"
                     )
                 except (OSError, ValueError) as error:
-                    diffs.append(
-                        "engine binary 'rpmcrab.json' listed "
-                        f"but unreadable: {error}")
+                    if label == "engine":
+                        diffs.append(
+                            "engine binary 'rpmcrab.json' listed "
+                            f"but unreadable: {error}")
                     json_bytes = None
                 if json_bytes is not None:
                     listed_size = snap["binary_sizes"].get(
                         "rpmcrab.json")
-                    if not json_bytes:
+                    # Decoded even when a size/empty check
+                    # fails, so a status document still
+                    # selects the note validator below
+                    # instead of piling full-session frame
+                    # diffs onto the real one. The stock
+                    # arm's copy already diffs on the binary
+                    # list and the normal binary loop, so
+                    # only its shape is judged here, never
+                    # a second presence/size diagnostic.
+                    try:
+                        decoded = json_bytes.decode("utf-8")
+                    except ValueError:
+                        decoded = None
+                    if label == "engine" and not json_bytes:
                         diffs.append(
                             "engine binary 'rpmcrab.json' is empty")
-                    elif len(json_bytes) != listed_size:
+                    elif label == "engine" and \
+                            len(json_bytes) != listed_size:
                         diffs.append(
                             "engine binary 'rpmcrab.json' size "
                             f"{len(json_bytes)} does not match "
                             f"the binary list {listed_size}")
-                    elif rpmlint_text is None:
-                        diffs.append(
-                            "engine rpmcrab.json beside an "
-                            "unreadable rpmlint.log")
-                    else:
-                        try:
-                            json_text = json_bytes.decode("utf-8")
-                        except ValueError:
+                    elif decoded is None:
+                        if label == "engine":
                             diffs.append(
                                 "engine binary 'rpmcrab.json' "
                                 "is not UTF-8")
-                        else:
-                            for problem in rpmcrab_json_problems(
-                                json_text, rpmlint_text
-                            ):
-                                diffs.append(f"{label} {problem}")
+                    else:
+                        json_text = decoded
+                        for problem in rpmcrab_json_problems(
+                            json_text, rpmlint_text
+                        ):
+                            diffs.append(f"{label} {problem}")
+                    if json_text is None:
+                        json_text = decoded
+            if rpmlint_text is not None:
+                # The machine record selects the validator:
+                # an absent/broken status document requires
+                # a note-only log (judged by the agreement
+                # check above), never the full session
+                # banner/version/checks/summary frame.
+                status = (
+                    rpmcrab_status_document(json_text)
+                    if json_text is not None else None
+                )
+                if status is None:
+                    for problem in rpmlint_problems(rpmlint_text, label):
+                        diffs.append(f"{label} {problem}")
 
     skeys, sproblem = statistics_shape(stock, package, arch, backend)
     ekeys, eproblem = statistics_shape(engine, package, arch, backend)

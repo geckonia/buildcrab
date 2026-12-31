@@ -11,11 +11,11 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 ## Before pushing
 
 - Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
-- Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets --features gen -- -D warnings`, `cargo test --locked`, `cargo test --locked --features gen --bin buildcrab-gen` (plain workspace test silently skips the feature-gated generator), `cargo bench --locked --workspace --no-run`. All green before pushing; CI on the pushed head is the arbiter.
+- Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets --features gen,dev-validate -- -D warnings`, `cargo test --locked`, `cargo test --locked --features gen --bin buildcrab-gen`, `cargo test --locked --features dev-validate --bin dev-validate` (plain workspace test silently skips the feature-gated bins), `cargo bench --locked --workspace --no-run`. All green before pushing; CI on the pushed head is the arbiter.
 - Regenerate `man/` and `completions/` with the generator and commit the result; CI fails on drift. Generated files are listed in `.narration-allowlist`; a new generated file gets an entry there.
 - Version bumps go through `scripts/bump-version.sh X.Y.Z`; never edit version surfaces by hand.
 - New behaviour gets a test. Tests live at the proper level; don't duplicate coverage buildcrab already has.
-- Embedded shell is allowlisted in `xtask/shell-allowlist.txt` and only shrinks: engine logic is a typed argv invocation, a typed executor operation, or inherent recipe shell. `cargo xtask shell-gate` judges the counts; a removal shrinks its entry in the same change. Host-side harness judgement lives in the xtask (`compare`, `corpus-check`, `classify-argv`, `dev-validate`), not in new shell.
+- Embedded shell is allowlisted in `shell-allowlist.txt` and only shrinks: engine logic is a typed argv invocation, a typed executor operation, or inherent recipe shell. `cargo run -p buildcrab --features dev-validate --bin dev-validate -- shell-gate` judges the counts; a removal shrinks its entry in the same change. Host-side harness judgement lives in typed code (the feature-gated `dev-validate` bin: dev loop, `shell-gate`, `corpus-check`), not in new shell.
 
 ## Rules that bind this repo
 

@@ -43,10 +43,13 @@ jobs:
         run: python3 scripts/pin-bump-shared-ci-test.py
       # The dev loop is fixture-only and bounded; gating
       # it here keeps a corpus tier change from breaking
-      # it silently between local runs. The xtask loop also
+      # it silently between local runs. The loop also
       # judges the corpus tables and the embedded-shell
-      # allowlist, which only shrinks.
-      - run: cargo run --locked -p xtask -- dev-validate
+      # allowlist, which only shrinks. Its unit tests run
+      # first: the feature-gated bin is outside the plain
+      # workspace test leg below.
+      - run: cargo test --locked -p buildcrab --features dev-validate --bin dev-validate
+      - run: cargo run --locked -p buildcrab --features dev-validate --bin dev-validate
       # The bench leg runs here, on the runner and cache the
       # clippy --all-targets leg already warmed: benchmarks
       # compile in CI, and absolute timings on shared runners
@@ -60,7 +63,7 @@ jobs:
           components: rustfmt,clippy
           cache: "true"
           checks: fmt,clippy,test,bench
-          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
           bench-args: "--locked --workspace --no-run"
           gen-bin: buildcrab-gen
@@ -96,7 +99,7 @@ jobs:
           cache: "true"
           cache-restore-only: "true"
           checks: clippy,test
-          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
 
   rust-msrv:
@@ -119,7 +122,7 @@ jobs:
           cache: "true"
           cache-restore-only: "true"
           checks: check
-          check-args: "--all-targets --features gen --locked"
+          check-args: "--all-targets --features gen,dev-validate --locked"
 
   # Continue-on-error: a runner that never acquires the job
   # cancels it before any step runs, and that cancellation must
@@ -147,7 +150,7 @@ jobs:
           components: clippy
           cache: "true"
           checks: test,clippy
-          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"
       - id: outcome
         if: always()
@@ -185,5 +188,5 @@ jobs:
           components: clippy
           cache: "true"
           checks: test,clippy
-          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          clippy-args: "--all-targets --features gen,dev-validate --locked -- -D warnings"
           test-args: "--locked"

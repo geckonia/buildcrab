@@ -12,7 +12,7 @@
 //! The key file is the PKCS#8 DER encoding of the private key
 //! (ed25519-dalek `pkcs8` feature), never a hand-rolled seed
 //! format. The file is opened once, non-blocking and without
-//! following a symbolic link where the platform offers that, and
+//! following a symbolic link on Unix and Windows, and
 //! judged on the opened handle — regular file, size, and on Unix
 //! no group, other, or execute permission bits (`0600` as
 //! written by [`generate_ed25519_key_file`], or read-only `0400`
@@ -127,46 +127,19 @@ fn io_error(operation: &'static str, path: &Path, error: std::io::Error) -> Keyr
     }
 }
 
-/// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` values for the Unix
-/// platforms this deployment targets, so opening a FIFO or a
-/// symbolic link can neither hang nor redirect the load. Other
-/// Unix platforms get no flags and judge the opened handle; the
-/// crate takes no `libc` dependency for the constants.
+/// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` from the platform C
+/// library, so opening a FIFO or a symbolic link can neither
+/// hang nor redirect the load on any Unix target. A Unix target
+/// without these flags fails to compile rather than silently
+/// opening with weaker guarantees.
 #[cfg(unix)]
-const OPEN_FLAGS: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0o4000 | 0o400_000 | 0o2_000_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    ))]
-    {
-        0x0004 | 0x0100 | 0x0100_0000
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    )))]
-    {
-        0
-    }
-};
+const OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// Open `path` read-only without following a final symbolic
-/// link or blocking on a FIFO, where the platform offers that:
-/// `O_NONBLOCK | O_NOFOLLOW` on Unix, the reparse point itself
-/// on Windows (its handle metadata then reports a link, which
-/// the caller refuses before reading).
+/// link or blocking on a FIFO: `O_NONBLOCK | O_NOFOLLOW` on
+/// Unix, the reparse point itself on Windows (its handle
+/// metadata then reports a link, which the caller refuses
+/// before reading). Other platforms judge the opened handle.
 fn open_key_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -333,8 +306,8 @@ impl Ed25519FileSigner {
     /// private key; on Unix it must also carry no group, other, or
     /// execute permission bits, judged on the opened file before
     /// any seed byte is read. The open is non-blocking and does
-    /// not follow a symbolic link where the platform offers
-    /// that, so a FIFO, device, or link at `path` is refused
+    /// not follow a symbolic link on Unix and Windows, so a
+    /// FIFO, device, or link at `path` is refused
     /// rather than hung on or followed; Unix ACLs beyond the
     /// mode bits are the caller's custody concern.
     pub fn load(
@@ -553,61 +526,40 @@ pub fn generate_ed25519_key_file(
         }
     };
 
-    let written = (|| -> Result<(), KeyringError> {
-        #[cfg(unix)]
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| io_error("restrict seed file permissions", path, error))?;
-        let der =
-            signer
-                .signing_key
-                .to_pkcs8_der()
-                .map_err(|error| KeyringError::EntropyFailed {
+    let written =
+        (|| -> Result<(), KeyringError> {
+            #[cfg(unix)]
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| io_error("restrict seed file permissions", path, error))?;
+            let der = signer.signing_key.to_pkcs8_der().map_err(|error| {
+                KeyringError::EncodingFailed {
                     message: error.to_string(),
-                })?;
-        file.write_all(der.as_bytes())
-            .map_err(|error| io_error("write seed file", path, error))?;
-        file.sync_all()
-            .map_err(|error| io_error("sync seed file", path, error))?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            // The custody directory may itself be a link the
-            // operator placed, so it is followed; O_DIRECTORY
-            // and O_NONBLOCK keep a swapped-in FIFO or device
-            // from hanging the sync. The flag values ride on
-            // OPEN_FLAGS minus O_NOFOLLOW, plus O_DIRECTORY.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let flags = (OPEN_FLAGS & !0o400_000) | 0o200_000;
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos",
-                target_os = "watchos",
-                target_os = "visionos"
-            ))]
-            let flags = (OPEN_FLAGS & !0x0100) | 0x0010_0000;
-            #[cfg(not(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos",
-                target_os = "watchos",
-                target_os = "visionos"
-            )))]
-            let flags = OPEN_FLAGS;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(flags)
-                .open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| io_error("sync seed file directory", path, error))?;
-        }
-        Ok(())
-    })();
+                }
+            })?;
+            file.write_all(der.as_bytes())
+                .map_err(|error| io_error("write seed file", path, error))?;
+            file.sync_all()
+                .map_err(|error| io_error("sync seed file", path, error))?;
+            #[cfg(unix)]
+            {
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                // The custody directory may itself be a link the
+                // operator placed, so it is followed; O_DIRECTORY
+                // and O_NONBLOCK keep a swapped-in FIFO or device
+                // from hanging the sync.
+                let flags = (OPEN_FLAGS & !libc::O_NOFOLLOW) | libc::O_DIRECTORY;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags)
+                    .open(parent)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(|error| io_error("sync seed file directory", path, error))?;
+            }
+            Ok(())
+        })();
     wipe(&mut seed);
     if let Err(error) = written {
         // Best effort: a partial seed file must not be left
@@ -925,9 +877,13 @@ impl PublicKeyring {
 
     /// Parse the canonical text form. Anything that is not
     /// exactly what [`PublicKeyring::to_canonical_text`] emits —
-    /// unsorted or duplicate entries, reordered or extra lines,
-    /// non-canonical numbers, uppercase hex, a current key that
-    /// is unknown or revoked — is refused rather than normalized.
+    /// unsorted entries, reordered or extra lines, or
+    /// non-canonical numbers — is refused rather than
+    /// normalized as [`KeyringError::MalformedKeyring`]. A
+    /// semantically invalid keyring (duplicate entries, invalid
+    /// key material, a current key that is unknown or revoked)
+    /// keeps its typed [`PublicKeyring::new`] error, so the
+    /// operator corrects the field that is actually wrong.
     pub fn from_canonical_text(text: &str) -> Result<Self, KeyringError> {
         let malformed = |reason| KeyringError::MalformedKeyring(reason);
         // Every line, the last included, must be
@@ -1005,8 +961,7 @@ impl PublicKeyring {
             });
         }
 
-        let keyring = PublicKeyring::new(entries, current_key_id)
-            .map_err(|_| malformed("keyring entries are not valid"))?;
+        let keyring = PublicKeyring::new(entries, current_key_id)?;
         // Exactness: the input must be byte-identical to the
         // canonical serialization of the parsed keyring. This is
         // what refuses unsorted entries and non-canonical numbers
@@ -1069,6 +1024,13 @@ pub enum KeyringError {
     /// generation.
     EntropyFailed {
         /// The randomness source's report.
+        message: String,
+    },
+    /// Encoding a generated key as PKCS#8 DER failed. Distinct
+    /// from [`KeyringError::EntropyFailed`]: the key exists, its
+    /// serialization does not.
+    EncodingFailed {
+        /// The encoder's report.
         message: String,
     },
     /// A keyring entry names an algorithm this keyring does not
@@ -1180,6 +1142,9 @@ impl fmt::Display for KeyringError {
             }
             KeyringError::EntropyFailed { message } => {
                 write!(f, "key generation randomness failed: {message}")
+            }
+            KeyringError::EncodingFailed { message } => {
+                write!(f, "encoding the generated key failed: {message}")
             }
             KeyringError::UnsupportedAlgorithm { algorithm } => {
                 write!(f, "keyring holds no {algorithm} keys")

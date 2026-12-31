@@ -423,6 +423,16 @@ fn malformed_outcomes_are_quarantined_and_valid_ones_delivered() {
         "the directory entry is quarantined whole"
     );
     assert!(preserved.contains(&b"not json".to_vec()));
+    // Diagnostics render with single spaces throughout.
+    for file in &quarantined {
+        assert!(!file.reason.contains("  "), "{}", file.reason);
+    }
+    assert!(
+        quarantined
+            .iter()
+            .any(|file| file.reason.contains("over the 65536 byte bound")),
+        "{quarantined:?}"
+    );
     assert_eq!(json_files(&outcomes).len(), 1);
     assert!(outcomes.join("notes.txt").exists(), "non-intake is ignored");
     assert_eq!(transport.poll_outcomes().unwrap().len(), 1);
@@ -1149,10 +1159,15 @@ fn acknowledge_refuses_unreadable_intake_instead_of_claiming_success() {
     let error = transport.acknowledge_outcomes(&results).unwrap_err();
     assert!(matches!(error, DeploymentError::Io { .. }), "{error}");
     assert!(outcome_file.exists(), "unacknowledged intake stays");
+    assert_eq!(transport.quarantine_failures().len(), 1);
 
     fs::set_permissions(&outcome_file, fs::Permissions::from_mode(0o644)).unwrap();
     transport.acknowledge_outcomes(&results).unwrap();
     assert!(!outcome_file.exists());
+    assert!(
+        transport.quarantine_failures().is_empty(),
+        "an acknowledged file leaves no standing failure record"
+    );
 }
 
 #[cfg(unix)]
@@ -1415,4 +1430,106 @@ fn fifo_and_symlink_entries_are_refused_without_hanging_or_following() {
         store.save(&ServiceState::new()).unwrap_err(),
         DeploymentError::Corrupt { .. }
     ));
+}
+
+#[test]
+fn near_limit_outcome_name_is_quarantined_under_a_bounded_name() {
+    let dir = TempDir::new("quarantine-near-limit");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    // A 240-byte stem plus `.json` fits a 255-byte component
+    // limit; appending the quarantine suffix to the whole stem
+    // would not, and every poll would retry the same
+    // impossible rename.
+    let ascii = transport
+        .outcomes_dir()
+        .join(format!("{}.json", "a".repeat(240)));
+    fs::write(&ascii, b"not json").unwrap();
+    // The same byte length in multibyte characters: the
+    // bounded prefix must not split a character.
+    let multibyte = transport
+        .outcomes_dir()
+        .join(format!("{}.json", "é".repeat(120)));
+    fs::write(&multibyte, b"also not json").unwrap();
+
+    assert!(transport.poll_outcomes().unwrap().is_empty());
+    assert_eq!(transport.quarantined().len(), 2);
+    assert!(transport.quarantine_failures().is_empty());
+    assert!(!ascii.exists());
+    assert!(!multibyte.exists());
+    for file in transport.quarantined() {
+        let name = file.quarantine_path.file_name().unwrap();
+        assert!(
+            name.len() <= 255,
+            "quarantine name exceeds the component limit: {} bytes",
+            name.len()
+        );
+        assert!(file.quarantine_path.is_file());
+    }
+    // A second poll has nothing left to retry.
+    assert!(transport.poll_outcomes().unwrap().is_empty());
+    assert_eq!(transport.quarantined().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_entry_left_in_outcomes_does_not_wedge_the_loop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("ack-beside-unreadable");
+    let mut service = file_loop(&dir, vec![job("lib", &[])], 2);
+    let step = service.step(&[worker("w1")], None).unwrap();
+    assert_eq!(step.assignments, vec![assignment("lib", "w1", 1)]);
+
+    let root = dir.join("transport");
+    let worker_dir = WorkerDirectory::open(&root).unwrap();
+    worker_dir
+        .report_outcome(&report("lib", "w1", 1, JobOutcome::Succeeded))
+        .unwrap();
+    // An unreadable entry beside the valid report, with
+    // quarantine unable to accept it, so it remains in
+    // outcomes/ through the acknowledgement scan.
+    let unreadable = root.join("outcomes/unreadable.json");
+    fs::write(
+        &unreadable,
+        serde_json::to_string(&report("app", "w1", 1, JobOutcome::Failed)).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(root.join("quarantine"), fs::Permissions::from_mode(0o500)).unwrap();
+
+    // The step delivers, records, and acknowledges the valid
+    // report; the unreadable neighbour is recorded, not fatal.
+    let step = service.step(&[worker("w1")], None).unwrap();
+    assert_eq!(step.intake.len(), 1);
+    assert!(step.complete);
+    assert!(unreadable.exists(), "the unreadable entry remains");
+    assert_eq!(
+        json_files(&root.join("outcomes")),
+        vec![unreadable.clone()],
+        "the valid report was acknowledged away"
+    );
+    let transport = service.transport();
+    assert_eq!(transport.quarantine_failures().len(), 1);
+    assert!(
+        transport.quarantine_failures()[0]
+            .to_string()
+            .contains("unreadable.json"),
+        "{}",
+        transport.quarantine_failures()[0]
+    );
+
+    // Once quarantine can accept it, the next poll moves it
+    // and clears the standing failure.
+    fs::set_permissions(root.join("quarantine"), fs::Permissions::from_mode(0o700)).unwrap();
+    let step = service.step(&[worker("w1")], None).unwrap();
+    assert!(step.intake.is_empty());
+    assert!(!unreadable.exists());
+    assert_eq!(service.transport().quarantined().len(), 1);
+    assert!(service.transport().quarantine_failures().is_empty());
+    fs::set_permissions(
+        &service.transport().quarantined()[0].quarantine_path,
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
 }

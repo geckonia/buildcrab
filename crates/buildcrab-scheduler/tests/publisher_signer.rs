@@ -180,7 +180,6 @@ fn malformed_canonical_text_is_refused_not_normalized() {
         text.replace("signed_at=1500", "signed_at=01500"),
         text.replace("signed_at=1500", "signed_at=+1500"),
         text.replace("signed_at=1500", "signed_at=soon"),
-        text.replace(&record.signature, &record.signature.to_uppercase()),
         text.replace("key_id=test-key-1\n", ""),
         format!("{text}extra=line\n"),
         text.trim_end().to_owned(),
@@ -197,6 +196,18 @@ fn malformed_canonical_text_is_refused_not_normalized() {
             "accepted malformed record text: {broken:?}"
         );
     }
+
+    // A field breaking its shape rule keeps its typed reason
+    // instead of a generic malformed report.
+    assert_eq!(
+        SignatureRecord::from_canonical_text(
+            &text.replace(&record.signature, &record.signature.to_uppercase())
+        ),
+        Err(SigningError::Invalid(SchedulerError::InvalidField {
+            field: "signature",
+            reason: "must be non-empty lowercase hex of even length",
+        }))
+    );
 }
 
 #[test]

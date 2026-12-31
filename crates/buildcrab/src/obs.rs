@@ -12223,6 +12223,7 @@ mod tests {
     /// deserialized and judged as a demoted success: a
     /// failure outcome, an incomplete manifest, and a
     /// failed Artifacts stage with no process exit code.
+    #[cfg(unix)]
     fn assert_demoted_verdict(path: &Path) -> Verdict {
         let document: Verdict = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(document.outcome(), Outcome::Failure, "{document:?}");

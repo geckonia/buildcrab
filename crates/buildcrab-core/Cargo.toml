@@ -15,6 +15,11 @@ workspace = true
 # zstd- or gzip-compressed tar. The zstd decoder is the
 # pure-Rust ruzstd: the C zstd-sys build breaks the
 # windows-msvc check-only leg from a non-Windows host.
+# Kiwi tbz root archives pin in-process: bzip2's
+# default backend is the pure-Rust libbz2-rs-sys, and
+# the crate already rides the workspace lock through
+# opensuse-source-validator.
+bzip2 = "0.6"
 flate2 = "1"
 globset = "0.4"
 ruzstd = { version = "0.9", features = ["hash"] }

@@ -702,6 +702,7 @@ fn nesting_past_bound(source: &str) -> bool {
         "requires",
         "buildrequires",
         "buildprereq",
+        "prereq",
         "conflicts",
         "buildconflicts",
         "recommends",
@@ -1135,9 +1136,9 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
 }
 
 /// Dependency tags whose values read the legacy
-/// spellings. `BuildConflicts:` and `OrderWithRequires:`
-/// read plain through [`DependencyTag::from_name`]; the
-/// conversion is in the operator, not the tag.
+/// spellings. The conversion is in the operator, not
+/// the tag; [`DependencyTag::from_name`] still decides
+/// the zypp spellings each tag reads.
 const LEGACY_DEP_TAGS: &[&str] = &[
     "buildrequires",
     "buildprereq",
@@ -1270,11 +1271,19 @@ fn normalize_dependency_value(tag: DependencyTag, value: &str) -> Option<String>
         return None;
     }
     let mut rendered = Vec::new();
-    for entry in split_dependency_list(value) {
+    let entries = split_dependency_list(value);
+    let last = entries.len().saturating_sub(1);
+    for (index, entry) in entries.into_iter().enumerate() {
         if legacy(&entry) {
             rendered.push(RichDependency::parse_tagged(tag, &entry)?.to_string());
         } else if entry.trim().is_empty() {
-            return None;
+            // A trailing comma names no further
+            // dependency, as the modern spelling reads;
+            // an empty segment anywhere else is
+            // malformed and refuses.
+            if index != last {
+                return None;
+            }
         } else {
             rendered.push(entry);
         }
@@ -3756,6 +3765,10 @@ echo gcc
             (
                 "rich",
                 "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: (alpha => 1 or beta =< 2)\n",
+            ),
+            (
+                "trailing-comma",
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: glibc => 2.3,\n",
             ),
             (
                 "glued",

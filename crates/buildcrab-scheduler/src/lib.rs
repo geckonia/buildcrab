@@ -49,8 +49,9 @@ pub use formats::{
 };
 pub use graph::{Constraints, JobId, JobOutcome, JobSpec, Schedule, solve};
 pub use keyring::{
-    ED25519_ALGORITHM, Ed25519FileSigner, GeneratedEd25519Key, KeyringError, PublicKeyEntry,
-    PublicKeyring, generate_ed25519_key_file,
+    ED25519_ALGORITHM, Ed25519FileSigner, GeneratedEd25519Key, GeneratedKeyFile, KeyFileSigner,
+    KeyringError, PublicKeyEntry, PublicKeyring, SUPPORTED_KEY_ALGORITHMS,
+    generate_ed25519_key_file, generate_key_file,
 };
 /// The parsed rich dependency [`DependencyExpr`] converts
 /// from, re-exported so a caller holding spec-model text

@@ -214,11 +214,33 @@ candidate when the caller supplies one, and persists state.
 `sign_publish_set` signs the SHA-256 digest of the canonical
 index through a `Signer`; `verify_publish_set` judges a
 `SignatureRecord` against a publish set through a `Verifier`.
-The concrete custody is `Ed25519FileSigner` plus `PublicKeyring`:
-seed files are permission-judged before the seed is read, key
+The concrete custody is `KeyFileSigner` (with `Ed25519FileSigner`
+for callers that pin Ed25519) plus `PublicKeyring`:
+key files are permission-judged before the key is read, key
 generation never overwrites custody, the keyring carries rotation
-and revocation, and signing uses the keyring current key. The signed payload binds the key id,
-the algorithm, the signing time, and the index digest, so a
+and revocation, and signing uses the keyring current key. Which
+algorithms exist is a code-side allowlist
+(`SUPPORTED_KEY_ALGORITHMS`, currently Ed25519 only): entry
+validation, verification, key generation, and key-file loading
+dispatch per algorithm — the loader on the PKCS#8 OID inside the
+file — and an algorithm outside the allowlist fails closed at
+every entry point. The stored `public_key` is lowercase hex in
+the encoding its algorithm defines (Ed25519: the raw 32-byte
+key), deliberately not SPKI DER: the algorithm is already bound
+in the entry and in every signed payload, so an SPKI wrapper
+would duplicate that binding in a second place to cross-check,
+add an ASN.1 parser to the trust path, and break existing v1
+keyring entries. A future algorithm defines its own hex encoding
+under its own name inside the same v1 text, so adding one is an
+allowlist entry plus dispatch arms, not a format change.
+Duplicate key material is judged on the `(algorithm, public_key)`
+pair, and current-key signing takes any `Signer` and binds it to
+the current entry by id, algorithm, material, and validity
+window before signing. The keyring designates a single current
+key and produces one record; dual-signing through a rotation
+overlap and hybrid post-quantum signing are tracked in
+[#486](https://github.com/geckonia/buildcrab/issues/486). The signed payload
+binds the key id, the algorithm, the signing time, and the index digest, so a
 third party cannot alter those fields or transplant a record
 to another key or set. The binding does not prove when signing
 happened: the key holder can sign a payload claiming any
@@ -238,7 +260,7 @@ time and freshness remains consumer policy.
 
 ## Boundaries
 
-- Private seed material lives only in `Ed25519FileSigner` memory
+- Private key material lives only in file-signer memory
   and its permission-restricted file; it is never serialized,
   logged, or carried in errors. External signer services can
   implement the same `Signer`/`Verifier` traits.

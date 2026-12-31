@@ -1,13 +1,36 @@
-//! Concrete Ed25519 key custody for publisher signing.
+//! Concrete, algorithm-agile key custody for publisher signing.
 //!
 //! This is the production counterpart of the trait layer in
-//! `signer`: an [`Ed25519FileSigner`] holds one private key loaded
-//! from a permission-restricted seed file, and a [`PublicKeyring`]
+//! `signer`: a [`KeyFileSigner`] holds one private key loaded
+//! from a permission-restricted key file, and a [`PublicKeyring`]
 //! holds the public side of every key a consumer trusts, current
 //! and rotated-out alike. Signing goes through the keyring's
 //! current key; verification looks the record's key id up in the
 //! keyring, so records signed by an older key keep verifying after
 //! rotation.
+//!
+//! Which algorithms exist is a code-side allowlist,
+//! [`SUPPORTED_KEY_ALGORITHMS`]: validation, verification, and
+//! key-file loading all dispatch per algorithm through it, and an
+//! algorithm the allowlist does not name fails closed everywhere —
+//! an entry naming one does not validate, a record naming one does
+//! not verify, and a key file carrying its PKCS#8 OID does not
+//! load. Adding an algorithm is an allowlist entry plus its
+//! dispatch arms; nothing in the stored formats changes shape.
+//!
+//! The stored `public_key` is lowercase hex whose decoding the
+//! entry's `algorithm` selects, defined per algorithm (Ed25519:
+//! the raw 32-byte public key). It is deliberately not SPKI DER:
+//! the algorithm is already bound in the entry and in every signed
+//! payload, so an SPKI wrapper would only duplicate that binding
+//! in a second place that must then be cross-checked against the
+//! first, add an ASN.1 parser to the trust path, and break every
+//! existing v1 keyring entry. A future algorithm whose public key
+//! has no fixed raw form defines its own hex encoding (for
+//! example a DER structure) under its own algorithm name, inside
+//! the same v1 text; the decoder is chosen by the algorithm tag
+//! and refuses anything that is not exactly that algorithm's
+//! encoding.
 //!
 //! The key file is the PKCS#8 DER encoding of the private key
 //! (ed25519-dalek `pkcs8` feature), never a hand-rolled seed
@@ -58,8 +81,124 @@ use crate::{
 };
 
 /// Algorithm name recorded in signature records and keyring
-/// entries for every key this module holds.
+/// entries for Ed25519 keys.
 pub const ED25519_ALGORITHM: &str = "ed25519";
+
+/// Every signature algorithm the keyring holds, in code. This is
+/// the allowlist: an entry, record, or key file naming an
+/// algorithm outside it is refused, never negotiated down to a
+/// supported one. A new algorithm joins by appearing here with
+/// its dispatch arms; until then its name is just an unsupported
+/// string, however plausible.
+pub const SUPPORTED_KEY_ALGORITHMS: &[&str] = &[ED25519_ALGORITHM];
+
+/// One allowlisted algorithm and everything that varies by it:
+/// public-key shape and validation, signature verification, the
+/// PKCS#8 OID a key file carries, and the key-file size bound.
+/// Every per-algorithm decision in this module goes through this
+/// dispatch, so a new algorithm cannot be half-wired: each match
+/// here must gain its arm before the name can join
+/// [`SUPPORTED_KEY_ALGORITHMS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAlgorithm {
+    Ed25519,
+}
+
+impl KeyAlgorithm {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            ED25519_ALGORITHM => Some(KeyAlgorithm::Ed25519),
+            _ => None,
+        }
+    }
+
+    fn from_pkcs8_oid(oid: &str) -> Option<Self> {
+        match oid {
+            // id-Ed25519, RFC 8410.
+            "1.3.101.112" => Some(KeyAlgorithm::Ed25519),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            KeyAlgorithm::Ed25519 => ED25519_ALGORITHM,
+        }
+    }
+
+    /// Exact public-key length in bytes for the raw-hex encoding
+    /// this algorithm defines.
+    fn public_key_len(self) -> usize {
+        match self {
+            KeyAlgorithm::Ed25519 => PUBLIC_KEY_LEN,
+        }
+    }
+
+    /// Upper bound on this algorithm's PKCS#8 key file. The
+    /// Ed25519 encoding is 83 bytes; anything near the bound is
+    /// not a key file. Larger future keys carry their own bound
+    /// here rather than loosening every algorithm's.
+    fn max_key_file_bytes(self) -> usize {
+        match self {
+            KeyAlgorithm::Ed25519 => 1024,
+        }
+    }
+
+    /// Judge public key material: exactly this algorithm's
+    /// encoding, and a key that is safe to verify against. For
+    /// Ed25519 a weak (small-order) point is refused outright: it
+    /// can carry a signature that verifies for almost every
+    /// message.
+    fn validate_public_key(self, key_id: &str, public_key: &str) -> Result<(), KeyringError> {
+        let invalid = || KeyringError::InvalidPublicKey {
+            key_id: key_id.to_owned(),
+        };
+        match self {
+            KeyAlgorithm::Ed25519 => {
+                let bytes =
+                    decode_hex_exact(public_key, self.public_key_len()).ok_or_else(invalid)?;
+                let bytes: [u8; PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| invalid())?;
+                let key = VerifyingKey::from_bytes(&bytes).map_err(|_| invalid())?;
+                if key.is_weak() {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Strict verification under this algorithm. Malformed key
+    /// material or signature encodings are false, never a panic
+    /// or a pass.
+    fn verify(self, public_key: &str, payload: &[u8], signature: &[u8]) -> bool {
+        match self {
+            KeyAlgorithm::Ed25519 => {
+                let Some(bytes) = decode_hex_exact(public_key, self.public_key_len()) else {
+                    return false;
+                };
+                let Ok(bytes) = <[u8; PUBLIC_KEY_LEN]>::try_from(bytes) else {
+                    return false;
+                };
+                let Ok(key) = VerifyingKey::from_bytes(&bytes) else {
+                    return false;
+                };
+                if key.is_weak() {
+                    return false;
+                }
+                Signature::from_slice(signature)
+                    .is_ok_and(|signature| key.verify_strict(payload, &signature).is_ok())
+            }
+        }
+    }
+}
+
+/// The allowlisted algorithm `name` names, or the refusal every
+/// entry point shares for a name outside the allowlist.
+fn supported_algorithm(name: &str) -> Result<KeyAlgorithm, KeyringError> {
+    KeyAlgorithm::from_name(name).ok_or_else(|| KeyringError::UnsupportedAlgorithm {
+        algorithm: name.to_owned(),
+    })
+}
 
 /// First line of the canonical keyring text. A format change gets
 /// a new header, never a silent reinterpretation.
@@ -69,9 +208,12 @@ const KEYRING_HEADER: &str = "buildcrab-keyring-v1";
 /// generation; the file itself holds PKCS#8 DER.
 const SEED_LEN: usize = 32;
 
-/// Upper bound on a PKCS#8 key file read; the encoding is 83
-/// bytes, anything near this bound is not a key file.
-const MAX_KEY_FILE_BYTES: usize = 1024;
+/// Upper bound on a key file read before its algorithm is known,
+/// so the custody read stays bounded whatever OID the file
+/// claims. Each algorithm's own tighter bound is judged after
+/// the OID dispatch; this ceiling only has to cover the largest
+/// allowlisted key encoding.
+const MAX_KEY_FILE_BYTES: usize = 16 * 1024;
 
 /// Public key length in bytes.
 const PUBLIC_KEY_LEN: usize = 32;
@@ -95,9 +237,9 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Decode exactly `PUBLIC_KEY_LEN` bytes of lowercase hex.
-fn decode_public_key_hex(value: &str) -> Option<[u8; PUBLIC_KEY_LEN]> {
-    if value.len() != PUBLIC_KEY_LEN * 2 {
+/// Decode exactly `len` bytes of lowercase hex.
+fn decode_hex_exact(value: &str, len: usize) -> Option<Vec<u8>> {
+    if value.len() != len * 2 {
         return None;
     }
     let nibble = |b: u8| match b {
@@ -105,11 +247,13 @@ fn decode_public_key_hex(value: &str) -> Option<[u8; PUBLIC_KEY_LEN]> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
     };
-    let mut out = [0u8; PUBLIC_KEY_LEN];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        out[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(out)
+    value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect()
 }
 
 /// Wipe a secret buffer with the `zeroize` crate, the same
@@ -164,18 +308,19 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// The public side of one Ed25519 signing key: identity, public
-/// material, validity window, and revocation state. This is what
-/// a [`PublicKeyring`] publishes; it carries no secret.
+/// The public side of one signing key: identity, algorithm,
+/// public material, validity window, and revocation state. This
+/// is what a [`PublicKeyring`] publishes; it carries no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicKeyEntry {
     /// Opaque key identifier, as recorded in signature records.
     pub key_id: String,
-    /// Signature algorithm; always [`ED25519_ALGORITHM`] for a
-    /// valid entry.
+    /// Signature algorithm; one of [`SUPPORTED_KEY_ALGORITHMS`]
+    /// for a valid entry.
     pub algorithm: String,
-    /// Lowercase hex Ed25519 public key, 64 characters.
+    /// Lowercase hex public key in the encoding `algorithm`
+    /// defines (Ed25519: the raw 32-byte key, 64 characters).
     pub public_key: String,
     /// Validity window judged against a record's signing time.
     pub validity: KeyValidity,
@@ -186,15 +331,29 @@ pub struct PublicKeyEntry {
 }
 
 impl PublicKeyEntry {
-    /// A fresh, unrevoked entry for `public_key` (lowercase hex).
+    /// A fresh, unrevoked Ed25519 entry for `public_key`
+    /// (lowercase hex).
     pub fn new(
         key_id: impl Into<String>,
         public_key: impl Into<String>,
         validity: KeyValidity,
     ) -> Result<Self, KeyringError> {
+        Self::with_algorithm(key_id, ED25519_ALGORITHM, public_key, validity)
+    }
+
+    /// A fresh, unrevoked entry for `public_key` under
+    /// `algorithm`. An algorithm outside
+    /// [`SUPPORTED_KEY_ALGORITHMS`] is refused here, at
+    /// construction, not left to fail at verification time.
+    pub fn with_algorithm(
+        key_id: impl Into<String>,
+        algorithm: impl Into<String>,
+        public_key: impl Into<String>,
+        validity: KeyValidity,
+    ) -> Result<Self, KeyringError> {
         let entry = PublicKeyEntry {
             key_id: key_id.into(),
-            algorithm: ED25519_ALGORITHM.to_owned(),
+            algorithm: algorithm.into(),
             public_key: public_key.into(),
             validity,
             revoked_at: None,
@@ -203,32 +362,14 @@ impl PublicKeyEntry {
         Ok(entry)
     }
 
-    /// Check every field's shape, including that the public key
-    /// decodes to a non-weak Ed25519 point. A weak (small-order)
-    /// public key can carry a signature that verifies for almost
-    /// every message, so it is refused as key material outright.
+    /// Check every field's shape: the algorithm is allowlisted
+    /// and the public key is exactly that algorithm's encoding
+    /// of a key that is safe to verify against.
     pub fn validate(&self) -> Result<(), KeyringError> {
         validate_key_id(&self.key_id)?;
-        if self.algorithm != ED25519_ALGORITHM {
-            return Err(KeyringError::UnsupportedAlgorithm {
-                algorithm: self.algorithm.clone(),
-            });
-        }
+        let algorithm = supported_algorithm(&self.algorithm)?;
         validate_validity(self.validity)?;
-        self.verifying_key()?;
-        Ok(())
-    }
-
-    fn verifying_key(&self) -> Result<VerifyingKey, KeyringError> {
-        let invalid = || KeyringError::InvalidPublicKey {
-            key_id: self.key_id.clone(),
-        };
-        let bytes = decode_public_key_hex(&self.public_key).ok_or_else(invalid)?;
-        let key = VerifyingKey::from_bytes(&bytes).map_err(|_| invalid())?;
-        if key.is_weak() {
-            return Err(invalid());
-        }
-        Ok(key)
+        algorithm.validate_public_key(&self.key_id, &self.public_key)
     }
 
     /// True when the key is revoked at or before `signed_at`, so
@@ -273,21 +414,18 @@ impl Verifier for PublicKeyEntry {
         self.validity
     }
 
-    /// Strict verification: weak keys and non-canonical signature
-    /// encodings refuse. Revocation is not judged here — the
-    /// trait has no signing time to judge it against — so
-    /// production verification goes through
+    /// Strict verification under the entry's algorithm: an
+    /// algorithm outside the allowlist, weak keys, and
+    /// non-canonical signature encodings all refuse. Revocation
+    /// is not judged here — the trait has no signing time to
+    /// judge it against — so production verification goes through
     /// [`PublicKeyring::verify_publish_set`], which checks
     /// revocation before delegating to this.
     fn verify(&self, payload: &[u8], signature: &[u8]) -> bool {
-        if self.algorithm != ED25519_ALGORITHM {
-            return false;
-        }
-        let Ok(key) = self.verifying_key() else {
+        let Some(algorithm) = KeyAlgorithm::from_name(&self.algorithm) else {
             return false;
         };
-        Signature::from_slice(signature)
-            .is_ok_and(|signature| key.verify_strict(payload, &signature).is_ok())
+        algorithm.verify(&self.public_key, payload, signature)
     }
 }
 
@@ -319,79 +457,12 @@ impl Ed25519FileSigner {
         let key_id = key_id.into();
         validate_key_id(&key_id)?;
         validate_validity(validity)?;
-
-        let mut file = match open_key_file(path) {
-            Ok(file) => file,
-            Err(error) => {
-                // A refused link is a custody shape refusal, not
-                // an I/O failure: the no-follow open fails on a
-                // symbolic link, and the link itself is what is
-                // refused. The metadata probe only classifies
-                // the error; nothing is read through it.
-                if std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    return Err(KeyringError::NotRegularFile {
-                        path: path.to_path_buf(),
-                    });
-                }
-                return Err(io_error("open seed file", path, error));
-            }
-        };
-        let metadata = file
-            .metadata()
-            .map_err(|error| io_error("stat seed file", path, error))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(KeyringError::NotRegularFile {
-                path: path.to_path_buf(),
-            });
-        }
-        if metadata.len() > MAX_KEY_FILE_BYTES as u64 {
-            return Err(KeyringError::InvalidKeyFile {
-                path: path.to_path_buf(),
-                length: MAX_KEY_FILE_BYTES + 1,
-            });
-        }
-        #[cfg(unix)]
-        {
-            let mode = metadata.mode() & 0o7777;
-            if mode & !0o600 != 0 {
-                return Err(KeyringError::LoosePermissions {
-                    path: path.to_path_buf(),
-                    mode,
-                });
-            }
-        }
-
-        // Bounded read: one byte past the bound so an over-long
-        // file is refused on its actual shape, never truncated
-        // into acceptance.
-        let mut contents = Vec::new();
-        let read = std::io::Read::by_ref(&mut file)
-            .take((MAX_KEY_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut contents);
-        if let Err(error) = read {
-            wipe(&mut contents);
-            return Err(io_error("read seed file", path, error));
-        }
-        let signing_key = if contents.len() > MAX_KEY_FILE_BYTES {
-            None
-        } else {
-            SigningKey::from_pkcs8_der(&contents).ok()
-        };
-        let length = contents.len();
+        let mut contents = read_key_file(path)?;
+        let loaded = file_signer_from_pkcs8_der(path, key_id, validity, &contents);
         wipe(&mut contents);
-        let Some(signing_key) = signing_key else {
-            return Err(KeyringError::InvalidKeyFile {
-                path: path.to_path_buf(),
-                length,
-            });
-        };
-        Ok(Ed25519FileSigner {
-            key_id,
-            validity,
-            signing_key,
-        })
+        match loaded? {
+            KeyFileSigner::Ed25519(signer) => Ok(signer),
+        }
     }
 
     fn from_seed(key_id: String, validity: KeyValidity, seed: &[u8; SEED_LEN]) -> Self {
@@ -461,9 +532,229 @@ impl Signer for Ed25519FileSigner {
         self.validity
     }
 
+    fn public_key_hex(&self) -> Option<String> {
+        Some(to_hex(&self.public_key_bytes()))
+    }
+
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         use ed25519_dalek::Signer as _;
         Ok(self.signing_key.sign(payload).to_bytes().to_vec())
+    }
+}
+
+/// Read a key file under custody judgement: opened once,
+/// non-blocking and without following a symbolic link, judged on
+/// the opened handle — regular file, bounded size, and on Unix
+/// no group, other, or execute permission bits — before any key
+/// byte is read. The returned buffer holds secret material; the
+/// caller wipes it. Shared by every algorithm's loader so custody
+/// cannot drift per algorithm.
+fn read_key_file(path: &Path) -> Result<Vec<u8>, KeyringError> {
+    let mut file = match open_key_file(path) {
+        Ok(file) => file,
+        Err(error) => {
+            // A refused link is a custody shape refusal, not
+            // an I/O failure: the no-follow open fails on a
+            // symbolic link, and the link itself is what is
+            // refused. The metadata probe only classifies
+            // the error; nothing is read through it.
+            if std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(KeyringError::NotRegularFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Err(io_error("open seed file", path, error));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("stat seed file", path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(KeyringError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if metadata.len() > MAX_KEY_FILE_BYTES as u64 {
+        return Err(KeyringError::InvalidKeyFile {
+            path: path.to_path_buf(),
+            length: MAX_KEY_FILE_BYTES + 1,
+        });
+    }
+    #[cfg(unix)]
+    {
+        let mode = metadata.mode() & 0o7777;
+        if mode & !0o600 != 0 {
+            return Err(KeyringError::LoosePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+
+    // Bounded read: one byte past the bound so an over-long
+    // file is refused on its actual shape, never truncated
+    // into acceptance.
+    let mut contents = Vec::new();
+    let read = std::io::Read::by_ref(&mut file)
+        .take((MAX_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut contents);
+    if let Err(error) = read {
+        wipe(&mut contents);
+        return Err(io_error("read seed file", path, error));
+    }
+    if contents.len() > MAX_KEY_FILE_BYTES {
+        let length = contents.len();
+        wipe(&mut contents);
+        return Err(KeyringError::InvalidKeyFile {
+            path: path.to_path_buf(),
+            length,
+        });
+    }
+    Ok(contents)
+}
+
+/// Build the file signer a PKCS#8 DER key file holds, dispatching
+/// on the algorithm OID inside it. An OID outside the allowlist
+/// is refused by name; each allowlisted algorithm then judges
+/// its own parameters and size bound before its key is built, so
+/// a file cannot smuggle one algorithm's key under another's
+/// name or parameters.
+fn file_signer_from_pkcs8_der(
+    path: &Path,
+    key_id: String,
+    validity: KeyValidity,
+    der: &[u8],
+) -> Result<KeyFileSigner, KeyringError> {
+    let invalid = || KeyringError::InvalidKeyFile {
+        path: path.to_path_buf(),
+        length: der.len(),
+    };
+    use pkcs8::der::Decode as _;
+    let info = pkcs8::PrivateKeyInfoRef::from_der(der).map_err(|_| invalid())?;
+    let oid = info.algorithm.oid.to_string();
+    let algorithm =
+        KeyAlgorithm::from_pkcs8_oid(&oid).ok_or(KeyringError::UnsupportedKeyFileAlgorithm {
+            path: path.to_path_buf(),
+            oid,
+        })?;
+    if der.len() > algorithm.max_key_file_bytes() {
+        return Err(invalid());
+    }
+    match algorithm {
+        KeyAlgorithm::Ed25519 => {
+            // RFC 8410: the Ed25519 algorithm parameters must be
+            // absent; a file carrying parameters is not the key
+            // encoding this module writes or trusts.
+            if info.algorithm.parameters.is_some() {
+                return Err(invalid());
+            }
+            let signing_key = SigningKey::from_pkcs8_der(der).map_err(|_| invalid())?;
+            Ok(KeyFileSigner::Ed25519(Ed25519FileSigner {
+                key_id,
+                validity,
+                signing_key,
+            }))
+        }
+    }
+}
+
+/// One private key held in a key file, of whichever allowlisted
+/// algorithm the file's PKCS#8 OID names. This is the signer
+/// custody code loads when it does not know the algorithm ahead
+/// of time — during a rotation overlap the successor may be a
+/// different algorithm than the predecessor — and
+/// [`Ed25519FileSigner`] remains for callers that pin Ed25519.
+/// The secret never leaves the inner signer: not cloneable, not
+/// serializable, `Debug` redacted.
+#[derive(Debug)]
+pub enum KeyFileSigner {
+    /// An Ed25519 key file.
+    Ed25519(Ed25519FileSigner),
+}
+
+impl KeyFileSigner {
+    /// Load the signer for `key_id` from the key file at `path`,
+    /// dispatching on the PKCS#8 algorithm OID inside it. Custody
+    /// judgement is [`Ed25519FileSigner::load`]'s: regular file,
+    /// permission-restricted on Unix, judged on the opened handle
+    /// before any key byte is read.
+    pub fn load(
+        path: impl AsRef<Path>,
+        key_id: impl Into<String>,
+        validity: KeyValidity,
+    ) -> Result<Self, KeyringError> {
+        let path = path.as_ref();
+        let key_id = key_id.into();
+        validate_key_id(&key_id)?;
+        validate_validity(validity)?;
+        let mut contents = read_key_file(path)?;
+        let loaded = file_signer_from_pkcs8_der(path, key_id, validity, &contents);
+        wipe(&mut contents);
+        loaded
+    }
+
+    /// Opaque key identifier recorded in signature records.
+    pub fn key_id(&self) -> &str {
+        match self {
+            KeyFileSigner::Ed25519(signer) => signer.key_id(),
+        }
+    }
+
+    /// Algorithm name recorded in signature records and keyring
+    /// entries; always one of [`SUPPORTED_KEY_ALGORITHMS`].
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            KeyFileSigner::Ed25519(_) => KeyAlgorithm::Ed25519.name(),
+        }
+    }
+
+    /// Validity window judged against the signing time.
+    pub fn validity(&self) -> KeyValidity {
+        match self {
+            KeyFileSigner::Ed25519(signer) => signer.validity(),
+        }
+    }
+
+    /// The public key as lowercase hex, in the encoding the
+    /// algorithm defines, as keyring entries carry it.
+    pub fn public_key_hex(&self) -> String {
+        match self {
+            KeyFileSigner::Ed25519(signer) => signer.public_key_hex(),
+        }
+    }
+
+    /// The unrevoked public entry for this signer, ready to add
+    /// to a [`PublicKeyring`].
+    pub fn public_key_entry(&self) -> PublicKeyEntry {
+        match self {
+            KeyFileSigner::Ed25519(signer) => signer.public_key_entry(),
+        }
+    }
+}
+
+impl Signer for KeyFileSigner {
+    fn key_id(&self) -> &str {
+        KeyFileSigner::key_id(self)
+    }
+
+    fn algorithm(&self) -> &str {
+        KeyFileSigner::algorithm(self)
+    }
+
+    fn validity(&self) -> KeyValidity {
+        KeyFileSigner::validity(self)
+    }
+
+    fn public_key_hex(&self) -> Option<String> {
+        Some(KeyFileSigner::public_key_hex(self))
+    }
+
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            KeyFileSigner::Ed25519(signer) => signer.sign(payload),
+        }
     }
 }
 
@@ -590,6 +881,57 @@ pub fn generate_ed25519_key_file(
     Ok(GeneratedEd25519Key { signer, entry })
 }
 
+/// A freshly generated key file of an allowlisted algorithm: the
+/// signer holding the key and the public entry to publish.
+#[derive(Debug)]
+pub struct GeneratedKeyFile {
+    /// Signer for the generated key, as loaded from the file.
+    pub signer: KeyFileSigner,
+    /// Unrevoked public entry matching the signer.
+    pub entry: PublicKeyEntry,
+}
+
+/// Generate a new key of `algorithm` and write it to `path`,
+/// dispatching per algorithm. An algorithm outside
+/// [`SUPPORTED_KEY_ALGORITHMS`] is refused before anything is
+/// written. Custody of the written file is the per-algorithm
+/// generator's: created new, never overwriting, mode `0600` on
+/// Unix, synced before success.
+pub fn generate_key_file(
+    algorithm: &str,
+    path: impl AsRef<Path>,
+    key_id: impl Into<String>,
+    validity: KeyValidity,
+) -> Result<GeneratedKeyFile, KeyringError> {
+    match supported_algorithm(algorithm)? {
+        KeyAlgorithm::Ed25519 => {
+            let generated = generate_ed25519_key_file(path, key_id, validity)?;
+            Ok(GeneratedKeyFile {
+                signer: KeyFileSigner::Ed25519(generated.signer),
+                entry: generated.entry,
+            })
+        }
+    }
+}
+
+/// The held entry carrying `entry`'s key material under a
+/// different key id, when one exists. Material identity is the
+/// `(algorithm, public_key)` pair: the same hex under a different
+/// algorithm is a different key, while the same pair under two
+/// ids is the twin that would defeat revoking either. Material
+/// is validated lowercase hex, so string equality is material
+/// equality.
+fn duplicate_material<'a>(
+    held: &'a [PublicKeyEntry],
+    entry: &PublicKeyEntry,
+) -> Option<&'a PublicKeyEntry> {
+    held.iter().find(|held| {
+        held.algorithm == entry.algorithm
+            && held.public_key == entry.public_key
+            && held.key_id != entry.key_id
+    })
+}
+
 /// Every public key a consumer trusts, plus which of them is the
 /// current signing key. Entries are held sorted by key id; the
 /// current key, when set, is always one of the entries and never
@@ -627,13 +969,8 @@ impl PublicKeyring {
                 });
             }
         }
-        // Material is validated lowercase hex, so string
-        // equality is material equality.
         for (index, entry) in entries.iter().enumerate() {
-            if let Some(existing) = entries[..index]
-                .iter()
-                .find(|held| held.public_key == entry.public_key)
-            {
+            if let Some(existing) = duplicate_material(&entries[..index], entry) {
                 return Err(KeyringError::DuplicateKeyMaterial {
                     key_id: entry.key_id.clone(),
                     existing_key_id: existing.key_id.clone(),
@@ -687,11 +1024,7 @@ impl PublicKeyring {
     /// keep verifying after the held id is revoked.
     pub fn add_entry(&mut self, entry: PublicKeyEntry) -> Result<(), KeyringError> {
         entry.validate()?;
-        if let Some(existing) = self
-            .entries
-            .iter()
-            .find(|held| held.public_key == entry.public_key && held.key_id != entry.key_id)
-        {
+        if let Some(existing) = duplicate_material(&self.entries, &entry) {
             return Err(KeyringError::DuplicateKeyMaterial {
                 key_id: entry.key_id,
                 existing_key_id: existing.key_id.clone(),
@@ -767,14 +1100,17 @@ impl PublicKeyring {
     }
 
     /// Sign a publish set with the current key at `signed_at`.
-    /// The offered signer must be the current key in identity,
-    /// material, and validity window — a rotated-out signer, or
-    /// a different key wearing the current id, is refused before
-    /// anything is signed — and the signing time must fall inside
-    /// the key's validity window and before any revocation.
+    /// The offered signer — any [`Signer`], file custody or an
+    /// external service — must be the current key in identity,
+    /// algorithm, material, and validity window: a rotated-out
+    /// signer, a signer of a different algorithm, one that does
+    /// not expose its public material for the binding check, or a
+    /// different key wearing the current id is refused before
+    /// anything is signed. The signing time must fall inside the
+    /// key's validity window and before any revocation.
     pub fn sign_publish_set_with_current(
         &self,
-        signer: &Ed25519FileSigner,
+        signer: &dyn Signer,
         set: &PublishSet,
         signed_at: i64,
     ) -> Result<SignatureRecord, KeyringError> {
@@ -795,7 +1131,14 @@ impl PublicKeyring {
             .ok_or_else(|| KeyringError::UnknownKey {
                 key_id: current_key_id.to_owned(),
             })?;
-        if signer.public_key_hex() != entry.public_key {
+        if signer.algorithm() != entry.algorithm {
+            return Err(KeyringError::CurrentKeyAlgorithmMismatch {
+                key_id: current_key_id.to_owned(),
+                entry_algorithm: entry.algorithm.clone(),
+                signer_algorithm: signer.algorithm().to_owned(),
+            });
+        }
+        if signer.public_key_hex().as_deref() != Some(entry.public_key.as_str()) {
             return Err(KeyringError::CurrentKeyMaterialMismatch {
                 key_id: current_key_id.to_owned(),
             });
@@ -1007,8 +1350,8 @@ pub enum KeyringError {
         /// Permission bits found, including setuid/setgid/sticky.
         mode: u32,
     },
-    /// The key file does not hold a PKCS#8 DER Ed25519 private
-    /// key within the size bound.
+    /// The key file does not hold a PKCS#8 DER private key for an
+    /// allowlisted algorithm within that algorithm's size bound.
     InvalidKeyFile {
         /// Seed file path involved.
         path: PathBuf,
@@ -1033,14 +1376,22 @@ pub enum KeyringError {
         /// The encoder's report.
         message: String,
     },
-    /// A keyring entry names an algorithm this keyring does not
-    /// hold.
+    /// An entry or generation request names an algorithm outside
+    /// [`SUPPORTED_KEY_ALGORITHMS`].
     UnsupportedAlgorithm {
-        /// Algorithm named by the entry.
+        /// Algorithm named.
         algorithm: String,
     },
-    /// A keyring entry's public key is not a valid, non-weak
-    /// Ed25519 point in lowercase hex.
+    /// A key file's PKCS#8 algorithm OID names an algorithm
+    /// outside [`SUPPORTED_KEY_ALGORITHMS`].
+    UnsupportedKeyFileAlgorithm {
+        /// Key file path involved.
+        path: PathBuf,
+        /// Algorithm OID found, dotted form.
+        oid: String,
+    },
+    /// A keyring entry's public key is not a valid key in the
+    /// encoding its algorithm defines.
     InvalidPublicKey {
         /// Key id of the entry.
         key_id: String,
@@ -1072,8 +1423,19 @@ pub enum KeyringError {
         /// Key id of the signer offered.
         signer_key_id: String,
     },
-    /// The offered signer carries the current key id but
-    /// different key material than the keyring entry.
+    /// The offered signer carries the current key id but a
+    /// different algorithm than the keyring entry.
+    CurrentKeyAlgorithmMismatch {
+        /// Current key id.
+        key_id: String,
+        /// Algorithm the keyring entry names.
+        entry_algorithm: String,
+        /// Algorithm the signer offered.
+        signer_algorithm: String,
+    },
+    /// The offered signer carries the current key id and
+    /// algorithm but different key material than the keyring
+    /// entry, or exposes no material to bind against it.
     CurrentKeyMaterialMismatch {
         /// Current key id.
         key_id: String,
@@ -1134,7 +1496,8 @@ impl fmt::Display for KeyringError {
             ),
             KeyringError::InvalidKeyFile { path, length } => write!(
                 f,
-                "key file {} holds {length} bytes, not a PKCS#8 Ed25519 private key",
+                "key file {} holds {length} bytes, not a PKCS#8 private key \
+                 for a supported algorithm",
                 path.display()
             ),
             KeyringError::SeedFileExists { path } => {
@@ -1149,8 +1512,16 @@ impl fmt::Display for KeyringError {
             KeyringError::UnsupportedAlgorithm { algorithm } => {
                 write!(f, "keyring holds no {algorithm} keys")
             }
+            KeyringError::UnsupportedKeyFileAlgorithm { path, oid } => write!(
+                f,
+                "key file {} carries unsupported algorithm OID {oid}",
+                path.display()
+            ),
             KeyringError::InvalidPublicKey { key_id } => {
-                write!(f, "public key for {key_id} is not a valid Ed25519 key")
+                write!(
+                    f,
+                    "public key for {key_id} is not a valid key for its algorithm"
+                )
             }
             KeyringError::DuplicateKey { key_id } => {
                 write!(f, "key {key_id} is named twice in the keyring")
@@ -1174,6 +1545,15 @@ impl fmt::Display for KeyringError {
             } => write!(
                 f,
                 "current key is {current_key_id}, signer offered is {signer_key_id}"
+            ),
+            KeyringError::CurrentKeyAlgorithmMismatch {
+                key_id,
+                entry_algorithm,
+                signer_algorithm,
+            } => write!(
+                f,
+                "signer for current key {key_id} is {signer_algorithm}, \
+                 the keyring entry is {entry_algorithm}"
             ),
             KeyringError::CurrentKeyMaterialMismatch { key_id } => write!(
                 f,
@@ -1224,5 +1604,67 @@ impl From<SchedulerError> for KeyringError {
 impl From<SigningError> for KeyringError {
     fn from(error: SigningError) -> Self {
         KeyringError::Signing(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(key_id: &str, algorithm: &str, public_key: &str) -> PublicKeyEntry {
+        PublicKeyEntry {
+            key_id: key_id.to_owned(),
+            algorithm: algorithm.to_owned(),
+            public_key: public_key.to_owned(),
+            validity: KeyValidity {
+                not_before: 1_000,
+                not_after: 2_000,
+            },
+            revoked_at: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_material_is_keyed_by_algorithm_and_public_key() {
+        let held = vec![entry("key-old", ED25519_ALGORITHM, &"ab".repeat(32))];
+        // Same algorithm and material under a twin id duplicates.
+        let twin = entry("key-twin", ED25519_ALGORITHM, &"ab".repeat(32));
+        assert_eq!(
+            duplicate_material(&held, &twin).map(|held| held.key_id.as_str()),
+            Some("key-old")
+        );
+        // The same hex under a different algorithm is a different
+        // key, not a twin: material identity includes the
+        // algorithm that defines the encoding.
+        let other_algorithm = entry("key-twin", "ml-dsa-65+ed25519", &"ab".repeat(32));
+        assert_eq!(duplicate_material(&held, &other_algorithm), None);
+        // The same id re-offering its own material is the
+        // duplicate-id refusal's business, not this one's.
+        let itself = entry("key-old", ED25519_ALGORITHM, &"ab".repeat(32));
+        assert_eq!(duplicate_material(&held, &itself), None);
+    }
+
+    #[test]
+    fn pkcs8_parameters_refuse_for_ed25519() {
+        // PrivateKeyInfo naming id-Ed25519 but carrying NULL
+        // parameters, which RFC 8410 forbids: refused as an
+        // invalid key file, not parsed leniently.
+        let mut der = vec![
+            0x30, 0x30, 0x02, 0x01, 0x00, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00,
+            0x04, 0x22, 0x04, 0x20,
+        ];
+        der.extend_from_slice(&[7u8; 32]);
+        let validity = KeyValidity {
+            not_before: 1_000,
+            not_after: 2_000,
+        };
+        assert_eq!(
+            file_signer_from_pkcs8_der(Path::new("key.seed"), "key-1".to_owned(), validity, &der)
+                .unwrap_err(),
+            KeyringError::InvalidKeyFile {
+                path: PathBuf::from("key.seed"),
+                length: der.len(),
+            }
+        );
     }
 }

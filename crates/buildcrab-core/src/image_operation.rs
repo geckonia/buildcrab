@@ -7767,6 +7767,37 @@ fn pc_decode_href(href: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// End of the comment/CDATA/PI span containing `pos`,
+/// or `None` when `pos` is outside markup. An
+/// unterminated span runs to the end of the text.
+fn pc_markup_span_end(text: &str, pos: usize) -> Option<usize> {
+    let mut at = 0usize;
+    while let Some(open) = text[at..].find("<").map(|offset| at + offset) {
+        if open > pos {
+            return None;
+        }
+        let rest = &text[open..];
+        let span = if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| end + 3)
+        } else if rest.starts_with("<![CDATA[") {
+            rest.find("]]>").map(|end| end + 3)
+        } else if rest.starts_with("<?") {
+            rest.find("?>").map(|end| end + 2)
+        } else {
+            None
+        };
+        match span {
+            Some(len) if open + len > pos => return Some(open + len),
+            Some(len) => at = open + len,
+            None => at = open + 1,
+        }
+        if at > pos {
+            return None;
+        }
+    }
+    None
+}
+
 /// One attribute value of an XML block, judged at a
 /// real attribute position (whitespace before the
 /// name, outside comments), never a comment-embedded
@@ -7790,11 +7821,13 @@ fn pc_xml_attr(block: &str, attr: &str) -> Option<String> {
                 cursor = outside;
                 continue;
             }
-            // Only a decoy in this spelling: keep
-            // searching, a later candidate in another
-            // case may be the real attribute.
+            // Only a decoy in this spelling: skip the
+            // whole markup span holding it (a second
+            // decoy in another case inside the same span
+            // is still a decoy), then keep searching; a
+            // later candidate may be the real attribute.
             None => {
-                cursor = found + needle.len();
+                cursor = pc_markup_span_end(block, found).unwrap_or(found + needle.len());
                 continue;
             }
         }
@@ -12274,7 +12307,6 @@ echo ok
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn pc_xml_attr_skips_case_differing_markup_decoy() {
         let block = r#"<!-- href="decoy" --><location HREF = "repodata/primary.xml.gz"/>"#;
@@ -12283,8 +12315,20 @@ echo ok
             Some("repodata/primary.xml.gz")
         );
         assert_eq!(pc_xml_attr(r#"<!-- href="decoy" -->"#, "href"), None);
+        // Two decoys in different cases inside one span:
+        // neither is judged outside markup.
+        assert_eq!(pc_xml_attr(r#"<!-- href="a" HREF="b" -->"#, "href"), None);
+        assert_eq!(
+            pc_xml_attr(r#"<?pi href="a" HREF="b"?><location href="real"/>"#, "href").as_deref(),
+            Some("real")
+        );
+        assert_eq!(
+            pc_xml_attr(r#"<![CDATA[href="a" HREF="b"]]>"#, "href"),
+            None
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn productcompose_repomd_encoded_href_and_comment_positions() {
         // Percent-encoded and XML-entity hrefs resolve
@@ -12678,6 +12722,42 @@ echo ok
                 "blake2sums",
                 vec![("blake2sums", format!("{}  img.tbz\n", "0".repeat(64)))],
                 "blake2sums",
+            ),
+            (
+                "blake2b512",
+                vec![(
+                    "img.tbz.blake2b512",
+                    format!("{}  img.tbz\n", "0".repeat(64)),
+                )],
+                "img.tbz.blake2b512",
+            ),
+            (
+                "blake2b",
+                vec![("img.tbz.blake2b", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "img.tbz.blake2b",
+            ),
+            (
+                "blake2s256",
+                vec![(
+                    "img.tbz.blake2s256",
+                    format!("{}  img.tbz\n", "0".repeat(64)),
+                )],
+                "img.tbz.blake2s256",
+            ),
+            (
+                "blake2s",
+                vec![("img.tbz.blake2s", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "img.tbz.blake2s",
+            ),
+            (
+                "b2",
+                vec![("img.tbz.b2", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "img.tbz.b2",
+            ),
+            (
+                "b2sum",
+                vec![("img.tbz.b2sum", format!("{}  img.tbz\n", "0".repeat(64)))],
+                "img.tbz.b2sum",
             ),
         ] {
             let (root, archive) =

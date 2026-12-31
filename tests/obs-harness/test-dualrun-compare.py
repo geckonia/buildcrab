@@ -1887,22 +1887,17 @@ run_case(
 # The old-distro fallback end to end: rpmcrab absent,
 # the engine arm runs rpmlint itself, so its log is
 # rpmlint's own frame (badness and all) and the machine
-# record names program and validator rpmlint, with
-# rpmlint's own exit recorded. An I finding is
-# informational: recorded, never a warning. The stock
-# arm's identical rpmlint log compares clean.
+# record is only the exit verdict and the log pointer:
+# warnings alone exit 0, status pass, no parsed
+# findings or summary reinterpreted from the report.
+# The stock arm's identical rpmlint log compares clean.
 FALLBACK_LOG = RPMLINT.replace(
     " 2 packages and",
     "buildcrab-hello.noarch: I: detail\n 2 packages and")
 FALLBACK_JSON = (
     '{"program": "rpmlint", "validator": "rpmlint", '
-    '"status": "ran", "exit_code": 1, "findings": ['
-    '{"level": "W", "check": "no-url-tag", '
-    '"package": "buildcrab-hello.noarch", "details": []}, '
-    '{"level": "I", "check": "detail", '
-    '"package": "buildcrab-hello.noarch", "details": []}], '
-    '"summary": {"errors": 0, "warnings": 1, "filtered": 0, '
-    '"packages": 2, "specfiles": 0, "exit_code": 1}}\n'
+    '"status": "pass", "exit_code": 0, '
+    '"log": "rpmlint.log"}\n'
 )
 run_case(
     "rpmlint-fallback-record",
@@ -1931,6 +1926,108 @@ run_case(
     False,
     "lacks the rpmlint session banner",
 )
+# A fallback record carrying parsed findings or a
+# summary means something reinterpreted rpmlint's
+# report: off-schema, however consistent the counts.
+run_case(
+    "rpmlint-fallback-record-with-findings",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"log": "rpmlint.log"',
+            '"log": "rpmlint.log", "findings": [], '
+            '"summary": null'),
+    },
+    False,
+    "carries findings/summary",
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+# The log pointer names the raw report beside the
+# record, nothing else.
+run_case(
+    "rpmlint-fallback-record-wrong-log",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"log": "rpmlint.log"', '"log": "other.log"'),
+    },
+    False,
+    "log is not rpmlint.log",
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+# Status is the documented exit verdict: pass only at
+# 0, findings only at 64/66, error at 1 and any other
+# nonzero, interrupted at 2. A boolean is not an exit.
+for _name, _status, _exit in (
+    ("rpmlint-fallback-pass-at-64", "pass", "64"),
+    ("rpmlint-fallback-findings-at-0", "findings", "0"),
+    ("rpmlint-fallback-findings-at-1", "findings", "1"),
+    ("rpmlint-fallback-error-at-66", "error", "66"),
+    ("rpmlint-fallback-pass-bool-exit", "pass", "false"),
+):
+    run_case(
+        _name,
+        {
+            "rpmlint": FALLBACK_LOG,
+            "rpmcrab_json": FALLBACK_JSON.replace(
+                '"status": "pass"', f'"status": "{_status}"'
+            ).replace('"exit_code": 0', f'"exit_code": {_exit}'),
+        },
+        False,
+        "status disagrees with exit_code",
+        stock_overrides={"rpmlint": FALLBACK_LOG},
+    )
+# Findings at 64 beside the identical stock log is
+# the clean error verdict.
+run_case(
+    "rpmlint-fallback-findings-record",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"status": "pass"', '"status": "findings"'
+        ).replace('"exit_code": 0', '"exit_code": 64'),
+    },
+    True,
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+# Clean interrupted, error, signal, and no-exit error
+# records beside the identical stock log.
+for _name, _status, _exit in (
+        ("interrupted", "interrupted", 2),
+        ("error", "error", 1)):
+    run_case(
+        f"rpmlint-fallback-{_name}-record",
+        {
+            "rpmlint": FALLBACK_LOG,
+            "rpmcrab_json": FALLBACK_JSON.replace(
+                '"status": "pass"', f'"status": "{_status}"'
+            ).replace('"exit_code": 0', f'"exit_code": {_exit}'),
+        },
+        True,
+        stock_overrides={"rpmlint": FALLBACK_LOG},
+    )
+run_case(
+    "rpmlint-fallback-signal-record",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"status": "pass"', '"status": "signal"'
+        ).replace('"exit_code": 0', '"exit_code": null, "signal": 9'),
+    },
+    True,
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
+run_case(
+    "rpmlint-fallback-no-exit-error-record",
+    {
+        "rpmlint": FALLBACK_LOG,
+        "rpmcrab_json": FALLBACK_JSON.replace(
+            '"status": "pass"', '"status": "error"'
+        ).replace('"exit_code": 0', '"exit_code": null'),
+    },
+    True,
+    stock_overrides={"rpmlint": FALLBACK_LOG},
+)
 # Both tools absent on the fallback step: the rpmlint
 # status document beside its note log is the clean
 # skip, exactly as the rpmcrab absent status is.
@@ -1944,13 +2041,52 @@ run_case(
         "rpmcrab_json": (
             '{"program": "rpmlint", "validator": "rpmlint", '
             '"status": "absent", "exit_code": 0, '
-            '"findings": [], "summary": null, '
+            '"log": "rpmlint.log", '
             '"note": "rpmcrab and rpmlint both absent from '
             'build root; no validator ran"}\n'
         ),
     },
     True,
 )
+# Present-but-broken rpmlint on the fallback step: the
+# broken status document is a valid record shape, but
+# it is no clean skip, so the note log still diffs
+# against the stock arm's full lint.
+BROKEN_NOTE = "rpmlint: program present but broken: dangling symlink\n"
+run_case(
+    "rpmlint-fallback-broken",
+    {
+        "rpmlint": BROKEN_NOTE,
+        "rpmcrab_json": (
+            '{"program": "rpmlint", "validator": "rpmlint", '
+            '"status": "broken", "exit_code": 1, '
+            '"log": "rpmlint.log", '
+            '"note": "rpmlint: program present but broken: '
+            'dangling symlink"}\n'
+        ),
+    },
+    False,
+    want_text="artifact content differs for 'rpmlint.log'",
+)
+# Record-shape pins beside the broken case: broken is
+# shape-valid, signal 0 and a missing exit_code key
+# are not.
+assert compare_mod.rpmcrab_json_problems(
+    '{"program": "rpmlint", "validator": "rpmlint", '
+    '"status": "broken", "exit_code": 1, '
+    '"log": "rpmlint.log", "note": "broken"}\n',
+    "broken\n") == []
+assert compare_mod.rpmcrab_json_problems(
+    FALLBACK_JSON.replace(
+        '"status": "pass"', '"status": "signal"'
+    ).replace(
+        '"exit_code": 0', '"exit_code": null, "signal": 0'),
+    FALLBACK_LOG)
+assert compare_mod.rpmcrab_json_problems(
+    FALLBACK_JSON.replace(
+        '"status": "pass"', '"status": "error"'
+    ).replace('"exit_code": 0, ', ''),
+    FALLBACK_LOG)
 # A legitimate old-distro skip: the engine arm's machine
 # record is an absent status with exit 0 and its log is
 # just the note, beside the stock arm's full lint. The

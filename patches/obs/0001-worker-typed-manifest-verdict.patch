@@ -1,6 +1,6 @@
 --- a/src/backend/bs_worker
 +++ b/src/backend/bs_worker
-@@ -3907,6 +3907,233 @@
+@@ -3907,6 +3907,278 @@
  
  $Build::Kiwi::urlmapper = sub {return '_obsrepositories'}  unless $Build::Kiwi::urlmapper;
  
@@ -76,15 +76,18 @@
 +
 +sub buildcrab_count {
 +  my ($value) = @_;
-+  return defined $value && !ref($value) && $value =~ /^-?[0-9]+$/;
++  return defined $value && !ref($value) && $value =~ /^[0-9]+$/;
 +}
 +# The lint record identity, one judgement for both
 +# record shapes below: the primary rpmcrab document
-+# (program rpmcrab, validator absent or rpmcrab), and
-+# the old-distro fallback record and both status
-+# documents, which carry program and validator naming
-+# the same tool -- rpmlint where the fallback ran.
-+# A mismatched or unmodelled pair is off-schema.
++# (program rpmcrab, validator absent or rpmcrab, with
++# its findings and summary), and the old-distro
++# fallback record (program and validator rpmlint,
++# carrying only rpmlint's exit verdict and the raw
++# log pointer -- its report is never parsed, so no
++# findings or summary keys stand beside it). Status
++# documents name their tool the same way. A
++# mismatched or unmodelled pair is off-schema.
 +sub buildcrab_lint_record {
 +  my ($lint) = @_;
 +  return 0 unless $lint && ref($lint) eq 'HASH';
@@ -196,7 +199,48 @@
 +      JSON::XS::decode_json(readstr($lint_path));
 +    };
 +    my $summary = ($lint && ref($lint) eq 'HASH') ? $lint->{'summary'} : undef;
-+    if (buildcrab_lint_record($lint)
++    my $rpmlint_status = ($lint && ref($lint) eq 'HASH'
++        && defined $lint->{'status'} && !ref($lint->{'status'}))
++      ? $lint->{'status'} : '';
++    my $rpmlint_exit = ($lint && ref($lint) eq 'HASH'
++        && buildcrab_count($lint->{'exit_code'}))
++      ? $lint->{'exit_code'} : undef;
++    # rpmlint's documented exits: 0 pass, 64/66
++    # findings, 2 interrupted, 1 and any other nonzero
++    # error; absent/broken are the status documents.
++    # A signal record carries a null exit beside the
++    # signal number. Parsed findings or a summary
++    # beside the rpmlint identity are off-schema.
++    my $rpmlint_record = buildcrab_lint_record($lint)
++      && $lint->{'program'} eq 'rpmlint'
++      && !exists $lint->{'findings'} && !exists $lint->{'summary'}
++      && defined $lint->{'log'} && !ref($lint->{'log'})
++      && $lint->{'log'} eq 'rpmlint.log'
++      && (($rpmlint_status eq 'pass' && defined $rpmlint_exit && $rpmlint_exit == 0)
++        || ($rpmlint_status eq 'findings' && defined $rpmlint_exit
++            && ($rpmlint_exit == 64 || $rpmlint_exit == 66))
++        || ($rpmlint_status eq 'interrupted' && defined $rpmlint_exit && $rpmlint_exit == 2)
++        || ($rpmlint_status eq 'error' && defined $rpmlint_exit
++            && $rpmlint_exit != 0 && $rpmlint_exit != 2
++            && $rpmlint_exit != 64 && $rpmlint_exit != 66)
++        || ($rpmlint_status eq 'error' && exists $lint->{'exit_code'}
++            && !defined $lint->{'exit_code'}
++            && !exists $lint->{'signal'})
++        || ($rpmlint_status eq 'signal' && exists $lint->{'exit_code'}
++            && !defined $lint->{'exit_code'}
++            && buildcrab_count($lint->{'signal'}) && $lint->{'signal'} > 0)
++        || (($rpmlint_status eq 'absent' || $rpmlint_status eq 'broken')
++            && defined $rpmlint_exit
++            && defined $lint->{'note'} && !ref($lint->{'note'})
++            && length($lint->{'note'})));
++    if ($rpmlint_record) {
++      print "rpmcrab.json: validator rpmlint status $rpmlint_status"
++        . (defined $rpmlint_exit ? " exit_code $rpmlint_exit" : "")
++        . " log rpmlint.log\n";
++      buildcrab_collect($resultdir, $lint_path, 'rpmcrab.json')
++        if $lint_path ne "$resultdir/OTHER/rpmcrab.json";
++    } elsif (buildcrab_lint_record($lint)
++        && $lint->{'program'} eq 'rpmcrab'
 +        && ref($lint->{'findings'}) eq 'ARRAY'
 +        && ref($summary) eq 'HASH'
 +        && buildcrab_count($summary->{'errors'})
@@ -211,6 +255,7 @@
 +      buildcrab_collect($resultdir, $lint_path, 'rpmcrab.json')
 +        if $lint_path ne "$resultdir/OTHER/rpmcrab.json";
 +    } elsif (buildcrab_lint_record($lint)
++        && $lint->{'program'} eq 'rpmcrab'
 +        && ref($lint->{'findings'}) eq 'ARRAY'
 +        && !defined $summary
 +        && defined $lint->{'status'} && !ref($lint->{'status'})

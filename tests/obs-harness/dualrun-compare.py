@@ -3688,11 +3688,14 @@ def rpmcrab_status_document(text):
     writes when the validator is absent or broken —
     rpmcrab, or rpmlint on the fallback step where both
     tools are absent: program and validator naming the
-    tool, an absent/broken status, no summary, a note,
-    and an exit code. Anything else (a summary
-    document, a malformed shape) is not one, so the
-    full-session log validator and the log content
-    comparison keep applying beside it.
+    tool, an absent/broken status, a note, and an exit
+    code. The rpmlint shape carries the log pointer and
+    no findings or summary keys at all — its report is
+    never parsed; the rpmcrab shape keeps its null
+    summary and empty findings. Anything else (a
+    summary document, a malformed shape) is not one,
+    so the full-session log validator and the log
+    content comparison keep applying beside it.
     """
     import json as _json
 
@@ -3700,40 +3703,52 @@ def rpmcrab_status_document(text):
         document = _json.loads(text)
     except (ValueError, RecursionError):
         return None
-    if lint_record_validator(document) is None:
+    validator = lint_record_validator(document)
+    if validator is None:
         return None
     if document.get("status") not in ("absent", "broken"):
-        return None
-    if document.get("summary") is not None:
         return None
     note = document.get("note")
     if not isinstance(note, str) or not note.strip():
         return None
     if type(document.get("exit_code")) is not int:
         return None
-    if document.get("findings") not in (None, []):
-        return None
+    if validator == "rpmlint":
+        if document.get("log") != "rpmlint.log":
+            return None
+        if "findings" in document or "summary" in document:
+            return None
+    else:
+        if document.get("summary") is not None:
+            return None
+        if document.get("findings") not in (None, []):
+            return None
     return document
 
 
 def rpmcrab_json_problems(text, log_text):
     """Shape errors in the engine arm's rpmcrab.json.
 
-    The machine document is the records and typed
-    verdict summary beside rpmlint.log: the validator
-    identity (rpmcrab, or rpmlint on an old distro
-    where the fallback ran and the log is rpmlint's
-    own report), findings whose error/warning counts
-    agree with the summary — an I finding is
-    informational and counts as neither — and summary
-    counts that agree with the log summary line. An
-    absent/broken status document carries no summary
-    and agrees with a note log instead. The document
-    is judged on its own shape first; agreement with the log is checked
-    only when a readable log is available (`log_text`
-    is None when rpmlint.log is unlisted or unreadable,
-    which diffs on its own), so listing the machine
-    file alone never bypasses its checks.
+    The machine document beside rpmlint.log, by
+    validator. rpmcrab: the records and typed verdict
+    summary, findings whose error/warning counts agree
+    with the summary — an I finding is informational
+    and counts as neither — and summary counts that
+    agree with the log summary line. rpmlint (old
+    distro fallback): no parsed findings or summary at
+    all — the verdict is rpmlint's documented exit
+    code (0 pass, 64/66 findings, 1 or any other
+    nonzero error, 2 interrupted, a signal beside a
+    null exit) and the log pointer naming the raw
+    report, which is judged as rpmlint's own frame,
+    never reinterpreted here. An absent/broken status
+    document agrees with a note log instead. The
+    document is judged on its own shape first;
+    agreement with the log is checked only when a
+    readable log is available (`log_text` is None
+    when rpmlint.log is unlisted or unreadable, which
+    diffs on its own), so listing the machine file
+    alone never bypasses its checks.
     """
     import json as _json
 
@@ -3749,6 +3764,54 @@ def rpmcrab_json_problems(text, log_text):
         problems.append(
             "rpmcrab.json program/validator is not a "
             "modelled lint record")
+    if validator == "rpmlint":
+        # The fallback record is exit verdict + log
+        # pointer only. Parsed findings or a summary
+        # beside it mean something reinterpreted
+        # rpmlint's report: off-schema.
+        if "findings" in document or "summary" in document:
+            problems.append(
+                "rpmcrab.json rpmlint record carries "
+                "findings/summary")
+        if document.get("log") != "rpmlint.log":
+            problems.append(
+                "rpmcrab.json rpmlint record log is not "
+                "rpmlint.log")
+        status = document.get("status")
+        exit_code = document.get("exit_code")
+        if status in ("absent", "broken"):
+            note = document.get("note")
+            if not isinstance(note, str) or not note.strip():
+                problems.append("rpmcrab.json status carries no note")
+            elif log_text is not None and \
+                    log_text.strip() != note.strip():
+                problems.append(
+                    "rpmcrab.json status beside a log that "
+                    "is not its note")
+            if type(exit_code) is not int or exit_code < 0:
+                problems.append(
+                    "rpmcrab.json status carries no exit_code")
+            return problems
+        expected = {
+            0: "pass", 64: "findings", 66: "findings",
+            2: "interrupted",
+        }.get(exit_code, "error") \
+            if type(exit_code) is int else None
+        if status == "signal":
+            if exit_code is not None or \
+                    type(document.get("signal")) is not int or \
+                    document.get("signal", 0) < 1:
+                problems.append(
+                    "rpmcrab.json rpmlint signal record shape")
+        elif status == "error" and "exit_code" in document \
+                and exit_code is None and "signal" not in document:
+            # No exit and no signal: error, null exit_code.
+            pass
+        elif expected is None or status != expected:
+            problems.append(
+                "rpmcrab.json rpmlint status disagrees "
+                "with exit_code")
+        return problems
     summary = document.get("summary")
     if summary is None:
         if document.get("status") not in ("absent", "broken"):
@@ -3817,11 +3880,9 @@ def rpmcrab_json_problems(text, log_text):
         if logged != recorded:
             problems.append(
                 "rpmcrab.json summary disagrees with rpmlint.log")
-    # rpmcrab's verdict exits are 0 and 64. The
-    # fallback record carries rpmlint's own exit,
-    # recorded as evidence under allow-failure, so any
-    # integer stands there; the record's top-level
-    # exit_code is the same exit the summary carries.
+    # rpmcrab's verdict exits are 0 and 64; the
+    # record's top-level exit_code, when present, is
+    # the same exit the summary carries.
     if validator == "rpmcrab" and \
             summary.get("exit_code") not in (0, 64):
         problems.append("rpmcrab.json summary exit_code is not a "

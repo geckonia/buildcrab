@@ -65,13 +65,20 @@ Both patches touch only `src/backend/bs_worker`.
   `contract_version` 1, `outcome` `success`/`failure`,
   non-empty `stage`, `engine_version`; the lint record
   identity — `program` `rpmcrab` with `validator`
-  absent or `rpmcrab`, or `program` and `validator`
-  both `rpmlint` where the old-distro fallback ran —
-  with either a numeric
-  errors/warnings/filtered/packages/specfiles/exit_code
-  summary or the absent/broken status document (null
-  summary, `status`, numeric `exit_code`). A mismatched
-  program/validator pair is off-schema. A symlinked
+  absent or `rpmcrab`, carrying its findings and a
+  numeric errors/warnings/filtered/packages/specfiles/
+  exit_code summary (or the absent/broken status
+  document: null summary, `status`, numeric
+  `exit_code`); or `program` and `validator` both
+  `rpmlint` where the old-distro fallback ran,
+  carrying only rpmlint's exit verdict (`status`
+  pass/findings/error/interrupted/signal agreeing
+  with the documented exit code, or absent/broken
+  beside its note) and `log: rpmlint.log` — no
+  findings or summary keys, because rpmlint's report
+  is never parsed and the raw log beside the record
+  carries it whole. A mismatched program/validator
+  pair is off-schema. A symlinked
   `OTHER` refuses the copy; a symlinked or hardlinked
   collection target is unlinked first, never written
   through, and a directory at the collection target
@@ -86,9 +93,11 @@ Both patches touch only `src/backend/bs_worker`.
   standing, stated. Refusals are stated in the log,
   never silent.
 - A missing `rpmcrab.json` is stated and the `rpmlint.log`
-  fallback stands. The summary line prints
-  errors/warnings/filtered — the real summary fields; the
-  status document prints its status. `rpmlint.log` and
+  fallback stands. The rpmcrab summary line prints
+  errors/warnings/filtered — the real summary fields;
+  the rpmlint record prints validator, status, exit
+  code, and log pointer; the status document prints
+  its status. `rpmlint.log` and
   `TIME_rpmlint` are not renamed or removed by this
   patchset.
 - The build-result UI does not consume the typed records in

@@ -35,7 +35,7 @@ use crate::paths::{
 
 use sha2::{Digest, Sha256};
 
-use crate::runner::{PosixPath, kill_process_group};
+use crate::runner::{PosixPath, SPAWN_BUSY_WAIT, kill_process_group, spawn_retry_busy_until};
 
 /// Hidden first argv token selecting the identity-drop
 /// helper in the engine binary. The helper protocol is
@@ -947,7 +947,15 @@ pub(crate) fn run_bounded_tool_as(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match command.spawn() {
+    // Retry ETXTBSY like every other host spawn: a
+    // just-written tool (generate_sbom stub in tests, a
+    // replaced engine helper in production) whose write
+    // fd a forked sibling still holds refuses exec
+    // transiently. The retry counts against the tool
+    // timeout, never past it.
+    let spawn_started = Instant::now();
+    let retry_deadline = spawn_started.checked_add(SPAWN_BUSY_WAIT.min(timeout));
+    let mut child = match spawn_retry_busy_until(&mut command, retry_deadline) {
         Ok(child) => child,
         // The temp guards drop with the return,
         // removing the report and stdout temporary.
@@ -1051,7 +1059,7 @@ pub(crate) fn run_bounded_tool_as(
         receiver
     });
     let pid = child.id();
-    let deadline = Instant::now() + timeout;
+    let deadline = spawn_started + timeout;
     let mut failure: Option<String> = None;
     let mut exited_after_deadline = false;
     let status = loop {
@@ -3163,6 +3171,51 @@ mod tests {
 
     fn posix(path: &str) -> PosixPath {
         PosixPath::new(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tool_spawn_retries_text_file_busy() {
+        use std::os::unix::fs::PermissionsExt;
+        // A just-written tool whose write fd is still held
+        // (inherited by a forked sibling under parallel
+        // load) refuses exec with ETXTBSY transiently; the
+        // bounded-tool spawn retries like every other host
+        // spawn instead of failing the step.
+        let root = temp_root("image-tool-busy");
+        let stub = root.join("generate_sbom");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh
+echo ok
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&stub).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writer);
+        });
+        let output = run_bounded_tool(
+            stub.to_str().unwrap(),
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ok
+"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

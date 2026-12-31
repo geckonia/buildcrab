@@ -7511,7 +7511,7 @@ mod tests {
         )
         .with_output_capture(
             OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
-                .with_rpmlint_text(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
+                .with_rpmlint_record(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
         )
         .with_run_if_program_absent("/usr/bin/rpmcrab");
         let run = |outcomes: Vec<Result<ProcessOutcome, ProcessError>>| {
@@ -7584,6 +7584,11 @@ mod tests {
         let record = std::fs::read_to_string(other.join("rpmcrab.json")).unwrap();
         assert!(record.contains("\"program\":\"rpmlint\""), "{record}");
         assert!(record.contains("\"validator\":\"rpmlint\""), "{record}");
+        assert!(record.contains("\"status\":\"pass\""), "{record}");
+        assert!(record.contains("\"exit_code\":0"), "{record}");
+        assert!(record.contains("\"log\":\"rpmlint.log\""), "{record}");
+        assert!(!record.contains("findings"), "{record}");
+        assert!(!record.contains("summary"), "{record}");
         // Probe failure, timeout, and spawn failure
         // alike: an error, never a fallback run, and
         // the primary capture stands.

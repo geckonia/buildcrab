@@ -1120,13 +1120,15 @@ impl RpmBackend {
         // artifacts with `validator: rpmlint` in the
         // machine record. It runs only where rpmcrab is
         // absent (the executors skip it whole otherwise,
-        // capture files untouched), findings are
-        // recorded and the build proceeds
-        // (`allow_failure`: rpmlint's exit is evidence,
-        // not a gate), and both tools absent publishes
-        // the explicit no-validator note. New distros
-        // provision rpmcrab and get no fallback step:
-        // absence there stays the enforced failure.
+        // capture files untouched), the raw log and
+        // rpmlint's exit verdict are recorded — the
+        // report is never parsed — and the build
+        // proceeds (`allow_failure`: rpmlint's exit is
+        // evidence, not a gate); both tools absent
+        // publishes the explicit no-validator note.
+        // New distros provision rpmcrab and get no
+        // fallback step: absence there stays the
+        // enforced failure.
         let fallback_step = if fallback && !lint_files.is_empty() {
             let mut rpmlint_args = Vec::new();
             for (file, absolute) in &lint_files {
@@ -1145,7 +1147,7 @@ impl RpmBackend {
                     .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             )
             .with_frame("\nRPMLINT report:\n===============\n", "\n")
-            .with_rpmlint_text(
+            .with_rpmlint_record(
                 PosixPath::new(lint_json.clone())
                     .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             )

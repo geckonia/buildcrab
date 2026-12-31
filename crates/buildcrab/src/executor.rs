@@ -3567,7 +3567,7 @@ mod tests {
             )
             .with_output_capture(
                 OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
-                    .with_rpmlint_text(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
+                    .with_rpmlint_record(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
             )
             .with_run_if_program_absent(condition.to_str().unwrap())
         };
@@ -3612,6 +3612,12 @@ mod tests {
             std::fs::read_to_string(other.join("rpmlint.log")).unwrap(),
             "fallback ran\n"
         );
+        let record = std::fs::read_to_string(other.join("rpmcrab.json")).unwrap();
+        assert!(record.contains("\"validator\":\"rpmlint\""), "{record}");
+        assert!(record.contains("\"status\":\"pass\""), "{record}");
+        assert!(record.contains("\"log\":\"rpmlint.log\""), "{record}");
+        assert!(!record.contains("findings"), "{record}");
+        assert!(!record.contains("summary"), "{record}");
     }
 
     #[cfg(unix)]

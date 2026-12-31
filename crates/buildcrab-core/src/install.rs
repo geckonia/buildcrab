@@ -132,11 +132,11 @@ pub enum CaptureRender {
     RpmcrabJson,
     /// Stdout is an rpmlint text report: the primary
     /// file carries it verbatim and the machine artifact
-    /// records the parsed findings in the same verdict
-    /// shape as the rpmcrab document, naming
-    /// `validator: rpmlint` (see
-    /// [`rpmlint_machine_record`]).
-    RpmlintText,
+    /// records only rpmlint's exit verdict and a pointer
+    /// to that log, naming `validator: rpmlint` (see
+    /// [`rpmlint_machine_record`]). The report itself is
+    /// never parsed or reinterpreted.
+    RpmlintRecord,
 }
 
 /// The judged state of a step program where the step
@@ -379,11 +379,12 @@ impl OutputCapture {
 
     /// The step's stdout is an rpmlint text report
     /// published verbatim as the primary report; the
-    /// machine artifact at `machine_path` records its
-    /// parsed findings with `validator: rpmlint`.
-    pub fn with_rpmlint_text(mut self, machine_path: PosixPath) -> Self {
+    /// machine artifact at `machine_path` records only
+    /// rpmlint's exit verdict and the log pointer, with
+    /// `validator: rpmlint`.
+    pub fn with_rpmlint_record(mut self, machine_path: PosixPath) -> Self {
         self.machine_path = Some(machine_path);
-        self.render = CaptureRender::RpmlintText;
+        self.render = CaptureRender::RpmlintRecord;
         self
     }
 
@@ -1221,8 +1222,8 @@ fn validate_output_capture_step(step: &Step) -> Result<(), PlanError> {
         "the machine artifact naming the capture file itself"
     } else if capture.render == CaptureRender::RpmcrabJson && capture.machine_path.is_none() {
         "an rpmcrab JSON render with no machine artifact to publish it at"
-    } else if capture.render == CaptureRender::RpmlintText && capture.machine_path.is_none() {
-        "an rpmlint text render with no machine artifact to publish it at"
+    } else if capture.render == CaptureRender::RpmlintRecord && capture.machine_path.is_none() {
+        "an rpmlint record with no machine artifact to publish it at"
     } else if [
         capture.header.as_deref(),
         capture.footer.as_deref(),
@@ -2398,66 +2399,36 @@ impl PreparedOutputCapture {
                     replay,
                 )
             }
-            CaptureRender::RpmlintText => {
-                const RENDER_BOUND: u64 = 64 * 1024 * 1024;
-                // One byte past the published prefix
-                // proves truncation: a report of exactly
-                // the prefix length is complete, and an
-                // incomplete trailing character in it is
-                // an encoding problem, not the bound.
-                let (raw, truncated) = if spool {
-                    use std::io::Read;
-                    let mut bytes = Vec::new();
-                    match self.reopen_spool().and_then(|file| {
-                        file.take(RENDER_BOUND + 2)
-                            .read_to_end(&mut bytes)
-                            .map_err(|error| format!("cannot read capture spool: {error}"))
-                    }) {
-                        Ok(_) => {
-                            let truncated = bytes.len() as u64 > RENDER_BOUND + 1;
-                            bytes.truncate((RENDER_BOUND + 1) as usize);
-                            (bytes, truncated)
-                        }
+            CaptureRender::RpmlintRecord => {
+                // The log is rpmlint's own report: stdout
+                // whole and verbatim from the spool, then
+                // the bounded stderr retention every
+                // capture carries. Never decoded or
+                // parsed. The machine record carries only
+                // the exit verdict and the log pointer OBS
+                // needs.
+                let stderr = outcome.stderr.clone();
+                let primary: Box<dyn std::io::Read> = if spool {
+                    match self.reopen_spool() {
+                        Ok(file) => Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes()))),
                         Err(reason) => {
                             spool_incomplete = true;
                             problems.push(format!("{}: {reason}", self.step_id));
-                            (Vec::new(), false)
+                            Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                         }
                     }
                 } else {
-                    (outcome.output.clone().into_bytes(), false)
+                    // No spool (fake executors): the outcome
+                    // output already carries stdout+stderr.
+                    Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                 };
-                if raw.len() as u64 > RENDER_BOUND {
-                    notes.push(format!(
-                        "{}: rpmlint report past the {RENDER_BOUND} byte render \
-                         bound; the published report and machine record carry \
-                         the bounded prefix, named here instead of truncating \
-                         silently",
-                        self.step_id
-                    ));
-                }
-                if rpmlint_report_not_utf8(&raw, truncated) {
-                    notes.push(format!(
-                        "{}: rpmlint report is not UTF-8; the published report \
-                         carries replacement characters where bytes did not decode",
-                        self.step_id
-                    ));
-                }
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                let mut primary_text = text.clone();
-                if !primary_text.is_empty() && !primary_text.ends_with('\n') {
-                    primary_text.push('\n');
-                }
-                primary_text.push_str(&outcome.stderr);
-                let record = rpmlint_machine_record(&text, outcome.exit_code);
-                let mut bounded = BoundedStepOutput::new();
-                bounded.push(primary_text.as_bytes());
-                let replay = String::from_utf8_lossy(&bounded.finish()).into_owned();
+                let record =
+                    rpmlint_machine_record(outcome.exit_code, outcome.signal, &self.primary.leaf);
                 (
-                    Box::new(std::io::Cursor::new(primary_text.into_bytes())),
+                    primary,
                     Some(Box::new(std::io::Cursor::new(record.into_bytes()))
                         as Box<dyn std::io::Read>),
-                    replay,
+                    outcome.output.clone(),
                 )
             }
         };
@@ -2526,14 +2497,13 @@ impl PreparedOutputCapture {
         let mut machine_content: Option<std::io::Cursor<Vec<u8>>> = None;
         if let Some(_file) = &self.machine {
             let document = match self.capture.render {
-                CaptureRender::RpmlintText => {
+                CaptureRender::RpmlintRecord => {
                     serde_json::json!({
                         "program": "rpmlint",
                         "validator": "rpmlint",
                         "status": status,
                         "exit_code": exit_code,
-                        "findings": [],
-                        "summary": null,
+                        "log": self.primary.leaf,
                         "note": note.trim_end(),
                     })
                     .to_string()
@@ -2943,105 +2913,36 @@ struct StagedCapture {
     temp_path: std::path::PathBuf,
 }
 
-/// Whether an rpmlint report prefix carries bytes that
-/// do not decode as UTF-8. A truncated prefix (the
-/// bounded spool read) may split a valid multibyte
-/// character at its end: an incomplete trailing
-/// sequence there is the bound's doing, already named
-/// by the size note, never an encoding problem on top.
-/// Genuinely invalid bytes anywhere — including an
-/// invalid sequence before a split trailing character,
-/// which is where decoding stops first — still report,
-/// as does an incomplete trailing sequence in a report
-/// that was not truncated.
-fn rpmlint_report_not_utf8(raw: &[u8], truncated: bool) -> bool {
-    match std::str::from_utf8(raw) {
-        Ok(_) => false,
-        Err(error) => !(truncated && error.error_len().is_none()),
-    }
-}
-
-/// The machine verdict record for an rpmlint text
-/// report, in the rpmcrab document's shape: findings
-/// parsed from `package: E: check detail` /
-/// `package: W: check detail` lines, summary counts
-/// derived from them, `validator: rpmlint` naming the
-/// tool that actually ran. Lines in no finding shape
-/// stay in the primary report only; the record never
-/// invents a finding from them.
-pub fn rpmlint_machine_record(text: &str, exit_code: Option<i32>) -> String {
-    let mut findings = Vec::new();
-    let mut finding_packages = std::collections::BTreeSet::new();
-    let (mut errors, mut warnings) = (0u64, 0u64);
-    // rpmlint's own session summary, when present:
-    // `N packages and M specfiles checked; X errors, Y
-    // warnings.` Checked counts come from there, never
-    // from the finding packages alone.
-    let (mut checked_packages, mut checked_specfiles) = (None, None);
-    for line in text.lines() {
-        if let Some((packages, rest)) = line.split_once(" packages and ")
-            && let Some((specfiles, _)) = rest.split_once(" specfiles checked")
-            && let (Ok(packages), Ok(specfiles)) = (
-                packages.trim().parse::<u64>(),
-                specfiles.trim().parse::<u64>(),
-            )
-        {
-            checked_packages = Some(packages);
-            checked_specfiles = Some(specfiles);
-            continue;
-        }
-        let Some((package, rest)) = line.split_once(": ") else {
-            continue;
-        };
-        let Some((level, rest)) = rest.split_once(": ") else {
-            continue;
-        };
-        if package.is_empty()
-            || package.chars().any(char::is_whitespace)
-            || !matches!(level, "E" | "W" | "I")
-        {
-            continue;
-        }
-        let (check, detail) = match rest.split_once(char::is_whitespace) {
-            Some((check, detail)) => (check, detail.trim()),
-            None => (rest, ""),
-        };
-        if check.is_empty() {
-            continue;
-        }
-        // `I` is informational in the verdict shape:
-        // recorded as a finding, counted as neither an
-        // error nor a warning.
-        match level {
-            "E" => errors += 1,
-            "W" => warnings += 1,
-            _ => {}
-        }
-        finding_packages.insert(package.to_owned());
-        findings.push(serde_json::json!({
-            "level": level,
-            "check": check,
-            "package": package,
-            "details": if detail.is_empty() { Vec::new() } else { vec![detail] },
-        }));
-    }
-    serde_json::json!({
+/// The machine verdict record for an rpmlint run.
+/// rpmlint's report is not parsed: the verdict is its
+/// documented exit code alone — 0 no errors, 64 an
+/// error message printed, 66 badness threshold
+/// exceeded, 1 unspecified error, 2 interrupted; any
+/// other nonzero exit is a tool error, never findings.
+/// The record names the validator, that verdict, and
+/// the raw log beside it; OBS needs nothing else from
+/// the fallback, and the log carries the findings in
+/// rpmlint's own words.
+pub fn rpmlint_machine_record(exit_code: Option<i32>, signal: Option<i32>, log: &str) -> String {
+    let status = match (exit_code, signal) {
+        (Some(0), _) => "pass",
+        (Some(64 | 66), _) => "findings",
+        (Some(2), _) => "interrupted",
+        (Some(_), _) => "error",
+        (None, Some(_)) => "signal",
+        (None, None) => "error",
+    };
+    let mut record = serde_json::json!({
         "program": "rpmlint",
         "validator": "rpmlint",
-        "status": "ran",
+        "status": status,
         "exit_code": exit_code,
-        "findings": findings,
-        "summary": {
-            "errors": errors,
-            "warnings": warnings,
-            "filtered": 0,
-            "packages": checked_packages.unwrap_or(finding_packages.len() as u64),
-            "specfiles": checked_specfiles.unwrap_or(0),
-            "exit_code": exit_code,
-        },
-    })
-    .to_string()
-        + "\n"
+        "log": log,
+    });
+    if let Some(signal) = signal {
+        record["signal"] = serde_json::json!(signal);
+    }
+    record.to_string() + "\n"
 }
 
 /// Render the human lint report from an rpmcrab
@@ -4805,52 +4706,85 @@ mod tests {
     }
 
     #[test]
-    fn rpmlint_record_parses_findings_in_verdict_shape() {
-        let record: serde_json::Value = serde_json::from_str(&rpmlint_machine_record(
-            "demo.x86_64: E: no-url-tag\ndemo.x86_64: W: summary-too-long C summary\n\
-             other.noarch: W: no-documentation\ndemo.x86_64: I: detail\n\
-             3 packages and 1 specfiles checked; 1 errors, 2 warnings.\nnot a finding line\n",
-            Some(1),
-        ))
-        .unwrap();
-        assert_eq!(record["program"], "rpmlint");
-        assert_eq!(record["validator"], "rpmlint");
-        assert_eq!(record["status"], "ran");
-        assert_eq!(record["summary"]["errors"], 1);
-        assert_eq!(record["summary"]["warnings"], 2);
-        assert_eq!(record["summary"]["packages"], 3);
-        assert_eq!(record["summary"]["specfiles"], 1);
-        assert_eq!(record["findings"][0]["check"], "no-url-tag");
-        assert_eq!(record["findings"][1]["details"][0], "C summary");
-        assert_eq!(record["findings"].as_array().unwrap().len(), 4);
-        // The `I` row is a finding, not a warning: the
-        // summary above still counts two warnings.
-        assert_eq!(record["findings"][3]["level"], "I");
+    fn rpmlint_record_is_the_exit_verdict_and_log_pointer_only() {
+        // Documented rpmlint exits: 0 no errors, 64 an
+        // error message, 66 badness threshold, 1
+        // unspecified error, 2 interrupted. Anything
+        // else nonzero is a tool error, never findings,
+        // and a signal carries no exit code.
+        for (exit_code, signal, status) in [
+            (Some(0), None, "pass"),
+            (Some(64), None, "findings"),
+            (Some(66), None, "findings"),
+            (Some(1), None, "error"),
+            (Some(2), None, "interrupted"),
+            (Some(3), None, "error"),
+            (None, Some(9), "signal"),
+            (None, None, "error"),
+        ] {
+            let record: serde_json::Value =
+                serde_json::from_str(&rpmlint_machine_record(exit_code, signal, "rpmlint.log"))
+                    .unwrap();
+            assert_eq!(record["program"], "rpmlint", "{exit_code:?}");
+            assert_eq!(record["validator"], "rpmlint", "{exit_code:?}");
+            assert_eq!(record["status"], status, "{exit_code:?}");
+            assert_eq!(record["exit_code"], serde_json::json!(exit_code));
+            assert_eq!(record["log"], "rpmlint.log");
+            assert!(record.get("findings").is_none(), "{record}");
+            assert!(record.get("summary").is_none(), "{record}");
+            assert_eq!(
+                record.get("signal").cloned(),
+                signal.map(|signal| serde_json::json!(signal))
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rpmlint_truncated_prefix_split_character_is_not_an_encoding_problem() {
-        // A valid multibyte character split by the bound:
-        // the incomplete trailing sequence is the
-        // truncation, not an encoding problem.
-        let split = "demo: W: touch\u{e9}".as_bytes();
-        let split = &split[..split.len() - 1];
-        assert!(!rpmlint_report_not_utf8(split, true));
-        // The same bytes untruncated are a report that
-        // ends mid-character: an encoding problem.
-        assert!(rpmlint_report_not_utf8(split, false));
-        // Genuinely invalid bytes report either way, and
-        // an invalid byte before a split trailing
-        // character is where decoding stops, so the
-        // truncation never masks it.
-        assert!(rpmlint_report_not_utf8(b"demo: \xff\n", true));
-        let mut invalid_then_split = b"demo: \xff ".to_vec();
-        invalid_then_split.extend_from_slice(split);
-        assert!(rpmlint_report_not_utf8(&invalid_then_split, true));
-        assert!(!rpmlint_report_not_utf8(
-            "demo: W: touch\u{e9}\n".as_bytes(),
-            true
-        ));
+    fn rpmlint_capture_publishes_the_raw_log_verbatim() {
+        use std::io::Write as _;
+        let root = capture_root("rpmlint-raw");
+        let step = Step::build(
+            "rpmlint-fallback",
+            BuildCommand::new("/usr/bin/rpmlint", Vec::new()).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/rpmlint.log").unwrap())
+                .with_rpmlint_record(PosixPath::new("/OTHER/rpmcrab.json").unwrap()),
+        );
+        let capture = prepared_capture(&step, &root);
+        // Bytes no parser or decoder may touch: invalid
+        // UTF-8, no trailing newline, finding-shaped
+        // lines the record must not reinterpret.
+        let raw: &[u8] = b"demo: E: no-url-tag\xff\xfe no newline";
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(raw).unwrap();
+        }
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(66),
+            output: "bounded replay\n".to_owned(),
+            stderr: "diagnostic\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(66), "{}", outcome.output);
+        let mut published = raw.to_vec();
+        published.extend_from_slice(b"diagnostic\n");
+        assert_eq!(
+            std::fs::read(root.join("OTHER/rpmlint.log")).unwrap(),
+            published
+        );
+        let record: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("OTHER/rpmcrab.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["validator"], "rpmlint");
+        assert_eq!(record["status"], "findings");
+        assert_eq!(record["exit_code"], 66);
+        assert_eq!(record["log"], "rpmlint.log");
+        assert!(record.get("findings").is_none(), "{record}");
+        assert!(record.get("summary").is_none(), "{record}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

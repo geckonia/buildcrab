@@ -14,6 +14,7 @@ with transport and storage.
 | Job graph solving (`solve`) | Jobs with dependencies, priorities, worker constraints; terminal outcomes from earlier rounds | Every pending job classified exactly once: `ready` (dispatch order: priority descending, then job id), `blocked` (naming unsatisfied dependencies), `failed_dependencies`, `unresolvable` (dependency neither in the graph nor in the outcomes), or `cyclic` (dependency cycle, including self-dependency) |
 | Dispatch (`dispatch`) | Ready jobs in dispatch order; workers with architecture, capabilities, memory, disk, busy state | One assignment per worker, best fit among free eligible workers (smallest memory, then disk, then worker id); every unassigned job names its reason: no worker for the architecture, missing capability, insufficient resources, or all eligible workers busy |
 | Publish decision (`publish_decision`) | Previous publish set (or none) and next publish set for one project/repository/arch target | `Publish` with the added/removed/changed/unchanged file lists, or `SkipUnchanged` when republishing would change nothing |
+| rpmmd metadata (`write_rpmmd`) | Publish set plus one typed package-header input per artifact, a repomd revision, and a timestamp | Deterministic uncompressed `repomd.xml` and `primary.xml`; header inputs and the publish set must agree exactly or the write is refused |
 
 Architecture names, project and repository names, and artifact
 kinds are opaque strings owned by the caller. Job ids are opaque;
@@ -83,18 +84,44 @@ components in file names, and malformed checksums are refused.
 then one `file_name kind size_bytes sha256` line per artifact
 sorted by file name. Input order never changes the output.
 
+## Format writers
+
+Each repository format is a writer consuming `PublishSet` plus its
+own typed inputs; the model is extended per format need, never with
+speculative core fields. rpmmd is the first writer: `write_rpmmd`
+takes one `RpmmdPackage` header input per artifact (name, arch,
+epoch/version/release, summary, description, license, the
+provides/requires/conflicts/obsoletes, weak
+recommends/suggests/supplements/enhances, and orderwithrequires
+dependency entries, file list, and the other fields primary
+metadata carries) bound to its artifact by file name. Size and
+checksum come from the artifact, never restated in the header
+input. An artifact without a header input, a header input naming
+no artifact, a non-rpm artifact, a package arch outside the target
+arch and `noarch`, a header range ending past its artifact, and
+duplicate package identities are refused.
+
+The writer emits uncompressed `primary.xml` and the `repomd.xml`
+indexing it (checksum and size computed over the primary document),
+packages sorted by file name, dependency entries and file lists
+sorted and deduplicated, no clock reads: the caller supplies the
+revision and timestamp, places `primary.xml` under `repodata/` and
+the artifacts at the repository root, and owns compression and
+signing. The remaining formats (zypp, susetags, debrepo, archrepo,
+apkrepo, modulemd) are separate leaves on the same pattern.
+
 ## Boundaries
 
 - Signing keys never enter the core. A signer consumes the
   canonical index or the published artifacts outside this crate.
-- Repository-format metadata (rpmmd, zypp, susetags, debrepo,
-  archrepo, apkrepo, modulemd) is written by format writers
-  consuming `PublishSet`; the model carries no format-specific
-  fields.
 - Recipe and buildconfig text parsing stays with the caller and
   the backends; expansion consumes the typed result. Buildinfo
   format writing (OBS buildinfo XML and friends) consumes
   `BuildInfo` outside this crate, like publish format writers.
+- Repository-format metadata is written by format writers
+  consuming `PublishSet` with their own typed inputs; the model
+  carries no format-specific fields. rpmmd exists; zypp, susetags,
+  debrepo, archrepo, apkrepo, and modulemd do not yet.
 - Transport, persistence, worker protocol, and the service loop
   that feeds outcomes back into `solve` are caller concerns.
 - A failed job's dependents do not run. Retrying is a caller

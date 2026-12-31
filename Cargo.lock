@@ -488,8 +488,11 @@ name = "buildcrab-scheduler"
 version = "0.1.1"
 dependencies = [
  "opensuse-spec-model",
+ "quick-xml",
+ "roxmltree",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

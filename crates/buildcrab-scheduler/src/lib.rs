@@ -3,18 +3,19 @@
 //! Pure, deterministic decisions over typed inputs: how typed
 //! recipe and buildconfig inputs expand into a job graph with
 //! per-job buildinfo, which jobs in that graph can run, which
-//! worker a ready job goes to, and whether a repository publish
-//! set changed. No I/O, no transport, no signing keys, and no
-//! repository-format writing live here; callers own those.
-//! Architecture names and artifact kinds are opaque strings owned
-//! by the caller, matching the core crate's rule; capability names
-//! and EVRs are judged by the shared spec-model grammar. See
-//! `docs/scheduler-publisher.md`.
-
+//! worker a ready job goes to, whether a repository publish
+//! set changed, and the repository-format metadata written
+//! from a publish set with typed header inputs. No I/O, no
+//! transport, and no signing keys live here; callers own
+//! those. Architecture names and artifact kinds are opaque
+//! strings owned by the caller, matching the core crate's
+//! rule; capability names and EVRs are judged by the shared
+//! spec-model grammar. See `docs/scheduler-publisher.md`.
 mod dispatch;
 mod expand;
 mod graph;
 mod publish;
+mod rpmmd;
 
 pub use dispatch::{Assignment, DispatchPlan, UnassignedReason, WorkerSpec, dispatch};
 pub use expand::{
@@ -24,6 +25,10 @@ pub use expand::{
 };
 pub use graph::{Constraints, JobId, JobOutcome, JobSpec, Schedule, solve};
 pub use publish::{Artifact, PublishDecision, PublishDiff, PublishSet, publish_decision};
+pub use rpmmd::{
+    RpmmdDependency, RpmmdDependencyFlags, RpmmdHeaderRange, RpmmdInput, RpmmdMetadata,
+    RpmmdPackage, write_rpmmd,
+};
 
 /// A scheduler or publisher value that cannot be represented, or a
 /// decision input that is inconsistent.
@@ -82,6 +87,13 @@ pub enum SchedulerError {
         /// The job whose search was refused.
         job: JobId,
     },
+    /// Rpmmd header inputs and the publish set disagree.
+    RpmmdMismatch {
+        /// The file name the disagreement is about.
+        file_name: String,
+        /// How the header input and the publish set disagree.
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for SchedulerError {
@@ -110,22 +122,30 @@ impl std::fmt::Display for SchedulerError {
             SchedulerError::ExpansionSearchExhausted { job } => {
                 write!(f, "provider search for job {job} passed its node bound")
             }
+            SchedulerError::RpmmdMismatch { file_name, reason } => {
+                write!(f, "rpmmd package {file_name} {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for SchedulerError {}
 
-/// Opaque caller-owned name: non-empty, no whitespace or control
-/// characters, so it can ride in logs and index lines unescaped.
+/// Opaque caller-owned name: non-empty, no whitespace, control
+/// characters, or XML-illegal noncharacters, so it can ride in logs
+/// and index lines unescaped.
 pub(crate) fn validate_name(field: &'static str, value: &str) -> Result<(), SchedulerError> {
     if value.is_empty() {
         return Err(SchedulerError::EmptyField { field });
     }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\u{fffe}' || c == '\u{ffff}')
+    {
         return Err(SchedulerError::InvalidField {
             field,
-            reason: "must not contain whitespace or control characters",
+            reason: "must not contain whitespace, control characters, \
+                     or XML-illegal noncharacters",
         });
     }
     Ok(())

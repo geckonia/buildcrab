@@ -1640,6 +1640,60 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn canonical_environment_maps_are_pinned_exactly() {
+        // Literal maps, not derived from the profile
+        // constants: a drift in any key or value fails here
+        // once, at the shared layer every backend stamps.
+        let literal = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            canonical_environment(&derived(1_700_000_000)),
+            literal(&[
+                ("SOURCE_DATE_EPOCH", "1700000000"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("LANG", "C.UTF-8"),
+                ("HOME", "/home/abuild"),
+                ("USER", "abuild"),
+                ("LOGNAME", "abuild"),
+                ("HOSTNAME", "reproducible"),
+                ("HOST", "reproducible"),
+                ("TMPDIR", "/tmp"),
+                (
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                ),
+                ("PYTHONHASHSEED", "0"),
+                ("PYTHONDONTWRITEBYTECODE", "1"),
+                ("PERL_HASH_SEED", "0"),
+                ("PERL_PERTURB_KEYS", "0"),
+                ("ZERO_AR_DATE", "1"),
+            ])
+        );
+        assert_eq!(
+            canonical_build_environment(1_700_000_000).unwrap(),
+            literal(&[
+                ("SOURCE_DATE_EPOCH", "1700000000"),
+                ("TZ", "UTC"),
+                ("LC_ALL", "C.UTF-8"),
+                ("LANG", "C.UTF-8"),
+                ("HOSTNAME", "reproducible"),
+                ("HOST", "reproducible"),
+                ("PYTHONHASHSEED", "0"),
+                ("PYTHONDONTWRITEBYTECODE", "1"),
+                ("PERL_HASH_SEED", "0"),
+                ("PERL_PERTURB_KEYS", "0"),
+                ("ZERO_AR_DATE", "1"),
+            ])
+        );
+    }
+
     #[test]
     fn backend_profile_surface() {
         let env = canonical_build_environment(1_700_000_000).unwrap();

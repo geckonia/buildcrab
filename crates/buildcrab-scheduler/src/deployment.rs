@@ -35,27 +35,62 @@
 //!   report for the same attempt is a second file the loop judges
 //!   `Failed` first. Foreign writers may use any `*.json` name;
 //!   only `*.json` files are intake, anything else is ignored.
-//!   Polling delivers every parseable report and acknowledges
-//!   nothing; a report file is deleted only by
+//!   Polling delivers parseable reports — at most 1024 intake
+//!   files and 16 MiB of intake bytes per poll, in file-name
+//!   order, the remainder deferred to the next poll with the cap
+//!   refusal recorded in
+//!   [`DirectoryWorkerTransport::intake_refusal`] — and
+//!   acknowledges nothing; a report file is deleted only by
 //!   [`WorkerTransport::acknowledge_outcomes`], which the loop
 //!   calls after the intake judgement is durably persisted, so an
 //!   unacknowledged report redelivers after a crash and judges
 //!   `Duplicate` against the recorded history.
+<<<<<<< HEAD
 //! - `quarantine/` — malformed outcome files (unparseable, unknown
 //!   fields, oversized, a symbolic link, or not a regular
 //!   file) are moved here with
+=======
+//! - `quarantine/` — malformed outcome files (unparsable, unknown
+//!   fields, oversized, unreadable, a symbolic link, or not a
+//!   regular file) are moved here with
+>>>>>>> 57ddae9 (fix(scheduler): judge deployment and key files on opened handles)
 //!   their bytes preserved instead of being delivered or dropped,
 //!   and recorded in [`DirectoryWorkerTransport::quarantined`] for
-//!   the operator. A parseable report the loop refuses (unknown
-//!   job, wrong worker, conflicting replay) is not malformed: it
-//!   is delivered, judged, and acknowledged like any other.
+//!   the operator. A quarantine move that fails does not discard
+//!   the poll's parseable reports or wedge intake: the failure
+//!   is recorded in
+//!   [`DirectoryWorkerTransport::quarantine_failures`], the
+//!   malformed file stays for the next poll to retry, and the
+//!   parseable reports deliver. A parseable report the loop
+//!   refuses (unknown job, wrong worker, conflicting replay) is
+//!   not malformed: it is delivered, judged, and acknowledged
+//!   like any other.
 //!
 //! Durability: every file this module publishes is written to a
-//! private temporary file in the destination directory, fsynced,
-//! renamed over the destination, and the directory is fsynced, so
-//! a crash leaves either the previous file whole or the new file
-//! whole, never a torn mix. Deletions and quarantine moves fsync
-//! the affected directories before returning. Directory fsync
+//! private temporary file with an unpredictable name in the
+//! destination directory, fsynced, renamed over the destination,
+//! and the directory is fsynced, so a crash leaves either the
+//! previous file whole or the new file whole, never a torn mix.
+//! Creating a directory fsyncs its parent. Deletions and
+//! quarantine moves fsync the affected directories before
+//! returning. Opening a transport sweeps temporary files older
+//! than an hour from its directories, so a crashed writer's
+//! leavings do not accumulate; a fresh temporary file is an
+//! in-flight write and is left alone.
+//!
+//! The transport directories are shared with workers, so no
+//! path is trusted from a metadata check alone: every file is
+//! opened once — non-blocking and without following a final
+//! symbolic link where the platform offers that — judged
+//! regular and within its size bound on the opened handle, and
+//! read or synced through that handle, so a FIFO can neither
+//! hang a poll nor a swapped-in link redirect a read or a sync.
+//! Deletions and quarantine renames first verify, where the
+//! platform exposes it, that the path still names the judged
+//! file's device and inode. Directory components above the
+//! final one remain the operator's custody: the root may be a
+//! link the operator placed, and its subdirectories are refused
+//! as links at every layout check. Directory fsync
 //! uses a directory handle on Unix and on Windows
 //! (`FILE_FLAG_BACKUP_SEMANTICS`); the state file is mode `0600`
 //! on Unix, and a state parent directory this module creates is
@@ -78,8 +113,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -104,6 +142,35 @@ pub const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// malformed intake and is quarantined, or refused on the
 /// assignment side.
 pub const MAX_MESSAGE_FILE_BYTES: u64 = 64 * 1024;
+
+/// Most intake files one outcome poll processes. Further intake
+/// is deferred to the next poll, never loaded unbounded and
+/// never wedged: acknowledging the delivered batch drains the
+/// directory a batch at a time.
+const MAX_INTAKE_FILES_PER_POLL: usize = 1024;
+
+/// Most intake bytes one outcome poll reads, across all files
+/// it processes. The file that would cross the bound is
+/// deferred whole to the next poll.
+const MAX_INTAKE_BYTES_PER_POLL: u64 = 16 * 1024 * 1024;
+
+/// Most `*.json` entries one directory listing collects. A
+/// listing past this is truncated and surfaced as a scan-limit
+/// refusal rather than collecting paths without bound.
+const MAX_SCAN_ENTRIES: usize = 4096;
+
+/// Most assignment files one assignment scan reads, and most
+/// bytes across them. Past either bound the scan refuses with
+/// [`DeploymentError::ScanLimit`] instead of reading without
+/// bound; a deployment with more standing assignments than
+/// this is outside the directory transport's shape.
+const MAX_ASSIGNMENT_SCAN_FILES: usize = 4096;
+const MAX_ASSIGNMENT_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Age after which a `.tmp-*` file in a transport directory is
+/// a crashed writer's leaving and is swept on open. A younger
+/// one may be a write in flight.
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// A deployment storage, transport, or configuration failure.
 #[derive(Debug)]
@@ -164,6 +231,24 @@ pub enum DeploymentError {
         /// Why the configuration was refused.
         reason: &'static str,
     },
+    /// A directory scan reached its file or byte cap. On an
+    /// outcome poll the reports inside the cap still deliver
+    /// and this refusal is recorded on the transport, with the
+    /// remaining intake deferred to the next poll; an
+    /// assignment scan or an acknowledgement that could not
+    /// reach every file it needed returns it as the error.
+    ScanLimit {
+        /// Directory whose scan was capped.
+        path: PathBuf,
+        /// Intake files processed before the cap stopped it.
+        files: usize,
+        /// File cap in force.
+        file_limit: usize,
+        /// Intake bytes read before the cap stopped it.
+        bytes: u64,
+        /// Byte cap in force.
+        byte_limit: u64,
+    },
 }
 
 impl DeploymentError {
@@ -210,6 +295,17 @@ impl std::fmt::Display for DeploymentError {
             DeploymentError::InvalidConfig { reason } => {
                 write!(f, "invalid deployment configuration: {reason}")
             }
+            DeploymentError::ScanLimit {
+                path,
+                files,
+                file_limit,
+                bytes,
+                byte_limit,
+            } => write!(
+                f,
+                "{}: scan capped at {files} of {file_limit} files,                  {bytes} of {byte_limit} bytes; remaining intake deferred",
+                path.display()
+            ),
         }
     }
 }
@@ -285,31 +381,33 @@ impl StateStore for FileStateStore {
     type Error = DeploymentError;
 
     fn load(&mut self) -> Result<Option<ServiceState>, Self::Error> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(DeploymentError::io(&self.path, error)),
+        // Opened once, non-blocking and without following a
+        // link, and judged on the handle: a FIFO or link at the
+        // state path is refused, never hung on or followed.
+        let mut file = match open_regular(&self.path, MAX_STATE_FILE_BYTES)? {
+            RegularOpen::Missing => return Ok(None),
+            RegularOpen::Symlink { .. } => {
+                return Err(DeploymentError::corrupt(
+                    &self.path,
+                    "state file is a symbolic link",
+                ));
+            }
+            RegularOpen::NotRegular { .. } => {
+                return Err(DeploymentError::corrupt(
+                    &self.path,
+                    "state path is not a regular file",
+                ));
+            }
+            RegularOpen::TooLarge { size, .. } => {
+                return Err(DeploymentError::TooLarge {
+                    path: self.path.clone(),
+                    size,
+                    limit: MAX_STATE_FILE_BYTES,
+                });
+            }
+            RegularOpen::Opened { file, .. } => file,
         };
-        if metadata.file_type().is_symlink() {
-            return Err(DeploymentError::corrupt(
-                &self.path,
-                "state file is a symbolic link",
-            ));
-        }
-        if !metadata.is_file() {
-            return Err(DeploymentError::corrupt(
-                &self.path,
-                "state path is not a regular file",
-            ));
-        }
-        if metadata.len() > MAX_STATE_FILE_BYTES {
-            return Err(DeploymentError::TooLarge {
-                path: self.path.clone(),
-                size: metadata.len(),
-                limit: MAX_STATE_FILE_BYTES,
-            });
-        }
-        let bytes = read_bounded(&self.path, MAX_STATE_FILE_BYTES)?;
+        let bytes = read_opened(&mut file, &self.path, MAX_STATE_FILE_BYTES)?;
         if bytes.is_empty() {
             return Err(DeploymentError::corrupt(&self.path, "state file is empty"));
         }
@@ -333,6 +431,11 @@ impl StateStore for FileStateStore {
                 source,
             })?;
         ensure_dir(self.parent(), true, true)?;
+        // The standing entry is judged on the link itself and
+        // never opened: the publish rename replaces the entry,
+        // so a link swapped in after this check is replaced,
+        // never followed, and a directory or FIFO swapped in
+        // makes the rename fail rather than redirect it.
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
@@ -361,7 +464,7 @@ impl StateStore for FileStateStore {
                 limit: MAX_STATE_FILE_BYTES,
             });
         }
-        write_atomically(&self.path, &bytes, true)
+        write_atomically(&self.path, &bytes, true, false)
     }
 }
 
@@ -382,10 +485,14 @@ pub struct QuarantinedFile {
 /// Sending an assignment is durable before it returns and
 /// idempotent for the same job, worker, and attempt, so the
 /// crash-between-send-and-persist resend recreates nothing and
-/// duplicates nothing. Polling delivers every parseable outcome
-/// report in file-name order (the loop reorders intake
-/// deterministically) and quarantines malformed intake instead
-/// of delivering or dropping it. Acknowledging deletes exactly
+/// duplicates nothing. Polling delivers parseable outcome
+/// reports in file-name order (the loop reorders intake
+/// deterministically), capped per poll in files and bytes with
+/// the remainder deferred and the refusal recorded, and
+/// quarantines malformed intake instead of delivering or
+/// dropping it; a failed quarantine move is recorded and
+/// retried on the next poll, never discarding the parseable
+/// reports beside it. Acknowledging deletes exactly
 /// one outcome file per acknowledged report and prunes the
 /// matching assignment file when it still holds that assignment,
 /// fsyncing both directories; acknowledging a report with no
@@ -395,12 +502,15 @@ pub struct QuarantinedFile {
 pub struct DirectoryWorkerTransport {
     root: PathBuf,
     quarantined: Vec<QuarantinedFile>,
+    quarantine_failures: Vec<DeploymentError>,
+    intake_refusal: Option<DeploymentError>,
 }
 
 impl DirectoryWorkerTransport {
     /// Open the transport root, creating the root and its
     /// `assignments/`, `outcomes/`, and `quarantine/`
-    /// subdirectories when missing. An existing sub-directory
+    /// subdirectories when missing, and sweeping stale
+    /// temporary files from them. An existing sub-directory
     /// that is a symbolic link or not a directory is refused;
     /// the root itself may be a link to a directory.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, DeploymentError> {
@@ -413,8 +523,13 @@ impl DirectoryWorkerTransport {
         let transport = Self {
             root,
             quarantined: Vec::new(),
+            quarantine_failures: Vec::new(),
+            intake_refusal: None,
         };
         transport.ensure_layout()?;
+        sweep_stale_temps(&transport.assignments_dir());
+        sweep_stale_temps(&transport.outcomes_dir());
+        sweep_stale_temps(&transport.quarantine_dir());
         Ok(transport)
     }
 
@@ -450,6 +565,39 @@ impl DirectoryWorkerTransport {
         std::mem::take(&mut self.quarantined)
     }
 
+    /// Malformed outcome files whose quarantine move failed, in
+    /// first-failure order, one entry per standing file. The
+    /// parseable reports beside them still delivered; the
+    /// malformed file stays in `outcomes/` and the move is
+    /// retried on every poll, clearing its entry when it lands.
+    /// An operator surfaces these so a full or read-only
+    /// quarantine directory is fixed instead of silently
+    /// accumulating malformed intake.
+    pub fn quarantine_failures(&self) -> &[DeploymentError] {
+        &self.quarantine_failures
+    }
+
+    /// Drain the quarantine-failure record. A file still
+    /// standing malformed records a fresh failure on the next
+    /// poll that retries it.
+    pub fn take_quarantine_failures(&mut self) -> Vec<DeploymentError> {
+        std::mem::take(&mut self.quarantine_failures)
+    }
+
+    /// The scan-limit refusal of the most recent poll, when it
+    /// deferred intake past the per-poll file or byte cap. The
+    /// reports inside the cap delivered; acknowledging them
+    /// lets the next poll reach the remainder. `None` when the
+    /// last poll saw the whole intake.
+    pub fn intake_refusal(&self) -> Option<&DeploymentError> {
+        self.intake_refusal.as_ref()
+    }
+
+    /// Drain the recorded intake refusal.
+    pub fn take_intake_refusal(&mut self) -> Option<DeploymentError> {
+        self.intake_refusal.take()
+    }
+
     /// Assignment deliveries currently in `assignments/`, in
     /// job, worker, attempt order. A malformed assignment file
     /// is an error naming it, never silently skipped.
@@ -464,30 +612,47 @@ impl DirectoryWorkerTransport {
         ensure_dir(&self.quarantine_dir(), false, false)
     }
 
-    fn quarantine(&mut self, original: &Path, reason: String) -> Result<(), DeploymentError> {
+    /// Move one judged malformed entry to quarantine under an
+    /// unpredictable name, verifying the path still names the
+    /// judged file first. A vanished entry is already gone and
+    /// records nothing; a changed entry or a failed move is an
+    /// error the caller records as a quarantine failure while
+    /// still delivering the poll's parseable reports.
+    fn quarantine(
+        &mut self,
+        original: &Path,
+        reason: String,
+        identity: FileIdentity,
+    ) -> Result<(), DeploymentError> {
         let quarantine_dir = self.quarantine_dir();
         ensure_dir(&quarantine_dir, false, false)?;
-        let file_name = original
-            .file_name()
-            .ok_or_else(|| DeploymentError::corrupt(original, "outcome entry has no file name"))?
-            .to_os_string();
-        let mut target = quarantine_dir.join(&file_name);
-        if fs::symlink_metadata(&target).is_ok() {
-            let stem = original
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "outcome".to_owned());
-            loop {
-                let candidate = quarantine_dir.join(format!(
-                    "{stem}-{}-{}.json",
-                    std::process::id(),
-                    next_counter()
-                ));
-                if fs::symlink_metadata(&candidate).is_err() {
-                    target = candidate;
-                    break;
-                }
+        let stem = original
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "outcome".to_owned());
+        let mut target = None;
+        for _ in 0..128 {
+            let candidate = quarantine_dir.join(format!("{stem}-{}.json", random_hex(original)?));
+            if fs::symlink_metadata(&candidate).is_err() {
+                target = Some(candidate);
+                break;
             }
+        }
+        let Some(target) = target else {
+            return Err(DeploymentError::io(
+                original,
+                io::Error::new(io::ErrorKind::AlreadyExists, "no free quarantine file name"),
+            ));
+        };
+        match identity_state(original, identity)? {
+            IdentityState::Vanished => return Ok(()),
+            IdentityState::Changed => {
+                return Err(DeploymentError::Conflict {
+                    path: original.to_path_buf(),
+                    reason: "outcome entry changed identity before quarantine".to_owned(),
+                });
+            }
+            IdentityState::Same => {}
         }
         fs::rename(original, &target).map_err(|error| DeploymentError::io(original, error))?;
         self.quarantined.push(QuarantinedFile {
@@ -495,8 +660,31 @@ impl DirectoryWorkerTransport {
             quarantine_path: target,
             reason,
         });
-        sync_dir(&self.outcomes_dir())?;
-        sync_dir(&quarantine_dir)
+        self.quarantine_failures.retain(
+            |failure| !matches!(failure, DeploymentError::Corrupt { path, .. } if path == original),
+        );
+        sync_dir(&self.outcomes_dir(), true)?;
+        sync_dir(&quarantine_dir, true)
+    }
+
+    /// Quarantine one malformed entry, recording a failure
+    /// instead of discarding the poll: the entry stays for the
+    /// next poll to retry, one failure entry per standing file.
+    fn quarantine_or_record(&mut self, original: &Path, reason: String, identity: FileIdentity) {
+        if let Err(error) = self.quarantine(original, reason.clone(), identity) {
+            self.record_intake_failure(original, format!("{reason}; quarantine failed: {error}"));
+        }
+    }
+
+    /// Record one standing intake file's failure, once per
+    /// file however often polls retry it.
+    fn record_intake_failure(&mut self, original: &Path, reason: String) {
+        if !self.quarantine_failures.iter().any(
+            |failure| matches!(failure, DeploymentError::Corrupt { path, .. } if path == original),
+        ) {
+            self.quarantine_failures
+                .push(DeploymentError::corrupt(original, reason));
+        }
     }
 }
 
@@ -513,51 +701,143 @@ impl WorkerTransport for DirectoryWorkerTransport {
 
     fn poll_outcomes(&mut self) -> Result<Vec<OutcomeReport>, Self::Error> {
         self.ensure_layout()?;
+        self.intake_refusal = None;
+        let outcomes_dir = self.outcomes_dir();
+        let (entries, truncated) = list_json_entries(&outcomes_dir)?;
         let mut reports = Vec::new();
-        for entry in list_json_entries(&self.outcomes_dir())? {
-            let metadata = match fs::symlink_metadata(&entry) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(DeploymentError::io(&entry, error)),
-            };
-            if metadata.file_type().is_symlink() {
-                self.quarantine(&entry, "outcome entry is a symbolic link".to_owned())?;
-                continue;
+        let mut files = 0usize;
+        let mut bytes_read = 0u64;
+        let mut capped = truncated;
+        for entry in entries {
+            if files >= MAX_INTAKE_FILES_PER_POLL {
+                capped = true;
+                break;
             }
-            if !metadata.is_file() {
-                self.quarantine(&entry, "outcome entry is not a regular file".to_owned())?;
-                continue;
-            }
-            if metadata.len() > MAX_MESSAGE_FILE_BYTES {
-                self.quarantine(
-                    &entry,
-                    format!(
-                        "outcome file is {} bytes, over the {MAX_MESSAGE_FILE_BYTES} byte bound",
-                        metadata.len()
-                    ),
-                )?;
-                continue;
-            }
-            let bytes = match read_bounded(&entry, MAX_MESSAGE_FILE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(DeploymentError::TooLarge { size, .. }) => {
-                    self.quarantine(
+            // Each entry is opened once, non-blocking and
+            // without following a link, and judged on the
+            // handle; a per-entry failure quarantines or is
+            // recorded, never discarding the parseable reports
+            // already collected.
+            let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES) {
+                Ok(RegularOpen::Missing) => continue,
+                Ok(RegularOpen::Symlink { identity }) => {
+                    files += 1;
+                    self.quarantine_or_record(
                         &entry,
-                        format!(
-                            "outcome file grew to {size} bytes, over the \
-                             {MAX_MESSAGE_FILE_BYTES} byte bound"
-                        ),
-                    )?;
+                        "outcome entry is a symbolic link".to_owned(),
+                        identity,
+                    );
                     continue;
                 }
-                Err(error) => return Err(error),
+                Ok(RegularOpen::NotRegular { identity }) => {
+                    files += 1;
+                    self.quarantine_or_record(
+                        &entry,
+                        "outcome entry is not a regular file".to_owned(),
+                        identity,
+                    );
+                    continue;
+                }
+                Ok(RegularOpen::TooLarge { size, identity }) => {
+                    files += 1;
+                    self.quarantine_or_record(
+                        &entry,
+                        format!(
+                            "outcome file is {size} bytes, over the                              {MAX_MESSAGE_FILE_BYTES} byte bound"
+                        ),
+                        identity,
+                    );
+                    continue;
+                }
+                Ok(RegularOpen::Opened {
+                    file,
+                    size,
+                    identity,
+                }) => (file, size, identity),
+                Err(error) => {
+                    files += 1;
+                    if matches!(
+                        &error,
+                        DeploymentError::Io { source, .. }
+                            if source.kind() == io::ErrorKind::PermissionDenied
+                    ) {
+                        // Unreadable intake is malformed intake:
+                        // quarantine preserves its bytes for the
+                        // operator instead of wedging every poll
+                        // on it. Its identity comes from the link
+                        // itself, for the rename verification.
+                        let identity = fs::symlink_metadata(&entry)
+                            .map(|metadata| identity_of(&metadata))
+                            .unwrap_or(None);
+                        self.quarantine_or_record(
+                            &entry,
+                            format!("outcome file cannot be read: {error}"),
+                            identity,
+                        );
+                    } else {
+                        // A transient failure (descriptor
+                        // exhaustion, a device error) must not
+                        // quarantine a possibly parseable report:
+                        // record it, leave the file, and let the
+                        // next poll retry it.
+                        self.record_intake_failure(
+                            &entry,
+                            format!("outcome file cannot be read: {error}"),
+                        );
+                    }
+                    continue;
+                }
             };
+            if files > 0 && bytes_read.saturating_add(size) > MAX_INTAKE_BYTES_PER_POLL {
+                // Deferred whole to the next poll; the reports
+                // inside the cap still deliver.
+                capped = true;
+                break;
+            }
+            files += 1;
+            let bytes = match read_opened(&mut file, &entry, MAX_MESSAGE_FILE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(DeploymentError::TooLarge { size, .. }) => {
+                    self.quarantine_or_record(
+                        &entry,
+                        format!(
+                            "outcome file grew to {size} bytes, over the                              {MAX_MESSAGE_FILE_BYTES} byte bound"
+                        ),
+                        identity,
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    // As with a transient open failure, a read
+                    // failure leaves the file for the next poll
+                    // rather than quarantining it unjudged.
+                    self.record_intake_failure(
+                        &entry,
+                        format!("outcome file cannot be read: {error}"),
+                    );
+                    continue;
+                }
+            };
+            bytes_read = bytes_read.saturating_add(bytes.len() as u64);
             match serde_json::from_slice::<OutcomeReport>(&bytes) {
                 Ok(report) => reports.push(report),
                 Err(error) => {
-                    self.quarantine(&entry, format!("outcome does not parse: {error}"))?;
+                    self.quarantine_or_record(
+                        &entry,
+                        format!("outcome does not parse: {error}"),
+                        identity,
+                    );
                 }
             }
+        }
+        if capped {
+            self.intake_refusal = Some(DeploymentError::ScanLimit {
+                path: outcomes_dir,
+                files,
+                file_limit: MAX_INTAKE_FILES_PER_POLL,
+                bytes: bytes_read,
+                byte_limit: MAX_INTAKE_BYTES_PER_POLL,
+            });
         }
         Ok(reports)
     }
@@ -567,29 +847,51 @@ impl WorkerTransport for DirectoryWorkerTransport {
             return Ok(());
         }
         self.ensure_layout()?;
-        // One scan up front: each acknowledged report removes
-        // exactly one matching file, so foreign duplicate files
-        // for one report are removed one per acknowledgement,
-        // matching the in-memory transport.
-        let mut candidates: Vec<(PathBuf, OutcomeReport)> = Vec::new();
-        for entry in list_json_entries(&self.outcomes_dir())? {
-            let metadata = match fs::symlink_metadata(&entry) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(DeploymentError::io(&entry, error)),
-            };
-            if metadata.file_type().is_symlink()
-                || !metadata.is_file()
-                || metadata.len() > MAX_MESSAGE_FILE_BYTES
-            {
-                // Not acknowledgeable intake; the next poll
-                // quarantines it honestly.
-                continue;
+        // One capped scan up front: each acknowledged report
+        // removes exactly one matching file, so foreign
+        // duplicate files for one report are removed one per
+        // acknowledgement, matching the in-memory transport.
+        // The scan reads at most one poll's worth of intake;
+        // a report whose file the cap kept out of reach stays
+        // unacknowledged, redelivers, and is acknowledged on a
+        // later pass once the batch ahead of it has drained.
+        let outcomes_dir = self.outcomes_dir();
+        let (entries, truncated) = list_json_entries(&outcomes_dir)?;
+        let mut candidates: Vec<(PathBuf, FileIdentity, OutcomeReport)> = Vec::new();
+        let mut files = 0usize;
+        let mut bytes_read = 0u64;
+        let mut capped = truncated;
+        for entry in entries {
+            if files >= MAX_INTAKE_FILES_PER_POLL {
+                capped = true;
+                break;
             }
-            match read_bounded(&entry, MAX_MESSAGE_FILE_BYTES) {
+            let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES)? {
+                RegularOpen::Missing => continue,
+                RegularOpen::Symlink { .. }
+                | RegularOpen::NotRegular { .. }
+                | RegularOpen::TooLarge { .. } => {
+                    // Not acknowledgeable intake; the next poll
+                    // quarantines it honestly.
+                    files += 1;
+                    continue;
+                }
+                RegularOpen::Opened {
+                    file,
+                    size,
+                    identity,
+                } => (file, size, identity),
+            };
+            if files > 0 && bytes_read.saturating_add(size) > MAX_INTAKE_BYTES_PER_POLL {
+                capped = true;
+                break;
+            }
+            files += 1;
+            match read_opened(&mut file, &entry, MAX_MESSAGE_FILE_BYTES) {
                 Ok(bytes) => {
+                    bytes_read = bytes_read.saturating_add(bytes.len() as u64);
                     if let Ok(report) = serde_json::from_slice::<OutcomeReport>(&bytes) {
-                        candidates.push((entry, report));
+                        candidates.push((entry, identity, report));
                     }
                     // Unparseable intake is the next poll's to
                     // quarantine; it cannot be the report being
@@ -603,6 +905,7 @@ impl WorkerTransport for DirectoryWorkerTransport {
             }
         }
         let mut first_error: Option<DeploymentError> = None;
+        let mut unmatched = 0usize;
         for result in results {
             // Prune the assignment before deleting the outcome:
             // a crash between the two redelivers the outcome as
@@ -619,19 +922,30 @@ impl WorkerTransport for DirectoryWorkerTransport {
             }
             if let Some(index) = candidates
                 .iter()
-                .position(|(_, report)| report == &result.report)
+                .position(|(_, _, report)| report == &result.report)
             {
-                let (path, _) = candidates.remove(index);
-                if let Err(error) = remove_file_if_present(&path) {
+                let (path, identity, _) = candidates.remove(index);
+                if let Err(error) = delete_verified(&path, identity) {
                     first_error.get_or_insert(error);
                 }
+            } else {
+                unmatched += 1;
             }
+        }
+        if capped && unmatched > 0 {
+            first_error.get_or_insert(DeploymentError::ScanLimit {
+                path: outcomes_dir,
+                files,
+                file_limit: MAX_INTAKE_FILES_PER_POLL,
+                bytes: bytes_read,
+                byte_limit: MAX_INTAKE_BYTES_PER_POLL,
+            });
         }
         // Directory syncs run even after a removal failure, so
         // the removals that did land are durable; the first
         // failure is the one reported.
         for dir in [self.assignments_dir(), self.outcomes_dir()] {
-            if let Err(error) = sync_dir(&dir) {
+            if let Err(error) = sync_dir(&dir, true) {
                 first_error.get_or_insert(error);
             }
         }
@@ -646,29 +960,30 @@ impl DirectoryWorkerTransport {
     /// Remove the assignment delivery file when it still holds
     /// exactly this assignment. A missing, malformed, or
     /// different file is left standing: acknowledgement never
-    /// destroys evidence it cannot identify.
+    /// destroys evidence it cannot identify. The file is
+    /// judged on its opened handle and its identity verified
+    /// before deletion, so a replacement swapped in under the
+    /// delivery name is never deleted unjudged.
     fn prune_assignment(&self, assignment: &AssignmentMessage) -> Result<(), DeploymentError> {
         let target = self
             .assignments_dir()
             .join(assignment_file_name(assignment));
-        let metadata = match fs::symlink_metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(DeploymentError::io(&target, error)),
+        let (mut file, identity) = match open_regular(&target, MAX_MESSAGE_FILE_BYTES)? {
+            RegularOpen::Opened { file, identity, .. } => (file, identity),
+            RegularOpen::Missing
+            | RegularOpen::Symlink { .. }
+            | RegularOpen::NotRegular { .. }
+            | RegularOpen::TooLarge { .. } => return Ok(()),
         };
-        if metadata.file_type().is_symlink()
-            || !metadata.is_file()
-            || metadata.len() > MAX_MESSAGE_FILE_BYTES
-        {
-            return Ok(());
-        }
-        let bytes = match read_bounded(&target, MAX_MESSAGE_FILE_BYTES) {
+        let bytes = match read_opened(&mut file, &target, MAX_MESSAGE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(DeploymentError::TooLarge { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
         match serde_json::from_slice::<AssignmentMessage>(&bytes) {
-            Ok(existing) if existing == *assignment => remove_file_if_present(&target),
+            Ok(existing) if existing == *assignment => {
+                delete_verified(&target, identity).map(|_| ())
+            }
             _ => Ok(()),
         }
     }
@@ -695,7 +1010,7 @@ pub struct WorkerDirectory {
 impl WorkerDirectory {
     /// Open the worker side of `root`, creating the root and its
     /// `assignments/` and `outcomes/` subdirectories when
-    /// missing.
+    /// missing, and sweeping stale temporary files from them.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, DeploymentError> {
         let root = root.into();
         if root.as_os_str().is_empty() {
@@ -705,6 +1020,8 @@ impl WorkerDirectory {
         }
         let directory = Self { root };
         directory.ensure_layout()?;
+        sweep_stale_temps(&directory.root.join("assignments"));
+        sweep_stale_temps(&directory.root.join("outcomes"));
         Ok(directory)
     }
 
@@ -745,32 +1062,34 @@ impl WorkerDirectory {
     /// Remove one assignment delivery file after its outcome is
     /// reported. Returns whether a file was removed; a file
     /// holding a different or malformed message is refused and
-    /// left standing.
+    /// left standing. The file is judged on its opened handle
+    /// and its identity verified before deletion, so a
+    /// replacement swapped in under the delivery name is never
+    /// deleted unjudged.
     pub fn remove_assignment(&self, message: &AssignmentMessage) -> Result<bool, DeploymentError> {
         validate_assignment(message)?;
         let target = self
             .root
             .join("assignments")
             .join(assignment_file_name(message));
-        let metadata = match fs::symlink_metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(DeploymentError::io(&target, error)),
+        let (mut file, identity) = match open_regular(&target, MAX_MESSAGE_FILE_BYTES)? {
+            RegularOpen::Missing => return Ok(false),
+            RegularOpen::Symlink { .. } | RegularOpen::NotRegular { .. } => {
+                return Err(DeploymentError::corrupt(
+                    &target,
+                    "assignment entry is not a regular file",
+                ));
+            }
+            RegularOpen::TooLarge { size, .. } => {
+                return Err(DeploymentError::TooLarge {
+                    path: target,
+                    size,
+                    limit: MAX_MESSAGE_FILE_BYTES,
+                });
+            }
+            RegularOpen::Opened { file, identity, .. } => (file, identity),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DeploymentError::corrupt(
-                &target,
-                "assignment entry is not a regular file",
-            ));
-        }
-        if metadata.len() > MAX_MESSAGE_FILE_BYTES {
-            return Err(DeploymentError::TooLarge {
-                path: target,
-                size: metadata.len(),
-                limit: MAX_MESSAGE_FILE_BYTES,
-            });
-        }
-        let bytes = read_bounded(&target, MAX_MESSAGE_FILE_BYTES)?;
+        let bytes = read_opened(&mut file, &target, MAX_MESSAGE_FILE_BYTES)?;
         let existing: AssignmentMessage = serde_json::from_slice(&bytes).map_err(|error| {
             DeploymentError::corrupt(&target, format!("assignment does not parse: {error}"))
         })?;
@@ -780,9 +1099,9 @@ impl WorkerDirectory {
                 reason: "assignment file holds a different message".to_owned(),
             });
         }
-        remove_file_if_present(&target)?;
-        sync_dir(&self.root.join("assignments"))?;
-        Ok(true)
+        let removed = delete_verified(&target, identity)?;
+        sync_dir(&self.root.join("assignments"), true)?;
+        Ok(removed)
     }
 
     fn ensure_layout(&self) -> Result<(), DeploymentError> {
@@ -964,6 +1283,16 @@ impl Default for DriverConfig {
 /// [`ServiceLoop::mark_published`]. A publish error leaves the
 /// baseline unadvanced, so the next run re-decides `Publish` and
 /// retries instead of skipping work that never landed.
+///
+/// `publish` must therefore be idempotent for the same set:
+/// it can be called again with a set it already published —
+/// after its own error part-way through, after a crash or a
+/// mark-published failure between publishing and confirming,
+/// or on a later run that re-decides the same `Publish` — and
+/// republishing the identical set must converge on the same
+/// published state, not duplicate or corrupt it. The diff is
+/// against the last confirmed baseline, so a retry after a
+/// partially landed publish sees the same diff again.
 pub trait DriverHooks {
     /// Hook failure type.
     type Error;
@@ -974,8 +1303,11 @@ pub trait DriverHooks {
         &mut self,
         state: &ServiceState,
     ) -> Result<Option<PublishSet>, Self::Error>;
-    /// Publish `set` for real. `Ok` means published; the driver
-    /// then marks it as the baseline.
+    /// Publish `set` for real, idempotently: the same set can
+    /// be offered again after an error, a crash, or a failed
+    /// confirmation, and republishing it must converge.
+    /// `Ok` means published; the driver then marks it as the
+    /// baseline.
     fn publish(&mut self, set: &PublishSet, diff: &PublishDiff) -> Result<(), Self::Error>;
 }
 
@@ -1413,9 +1745,13 @@ fn serialize_json<T: Serialize>(path: &Path, value: &T) -> Result<Vec<u8>, Deplo
 }
 
 /// Publish `value` at `target` idempotently: an existing file
-/// holding the same value (any JSON formatting) is synced and
-/// accepted, a different or malformed existing file is refused
-/// untouched, and a missing file is written atomically.
+/// holding the same value (any JSON formatting) is synced
+/// through its opened handle and accepted, a different or
+/// malformed existing file is refused untouched, and a missing
+/// file is written atomically. The existing file is opened
+/// once, without following a link, and judged on the handle,
+/// so a swapped-in FIFO or link can neither hang the delivery
+/// nor redirect its sync.
 fn write_idempotent<T>(target: &Path, value: &T) -> Result<(), DeploymentError>
 where
     T: Serialize + DeserializeOwned + PartialEq,
@@ -1429,30 +1765,38 @@ where
             ),
         });
     }
-    match fs::symlink_metadata(target) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(DeploymentError::Conflict {
-                    path: target.to_path_buf(),
-                    reason: "delivery path is not a regular file".to_owned(),
-                });
-            }
-            if metadata.len() > MAX_MESSAGE_FILE_BYTES {
-                return Err(DeploymentError::corrupt(
-                    target,
-                    "existing delivery file exceeds the message bound",
-                ));
-            }
-            let existing = read_bounded(target, MAX_MESSAGE_FILE_BYTES)?;
-            if existing == bytes {
-                sync_file(target)?;
-                return sync_parent(target);
+    match open_regular(target, MAX_MESSAGE_FILE_BYTES)? {
+        RegularOpen::Missing => write_atomically(target, &bytes, false, true),
+        RegularOpen::Symlink { .. } | RegularOpen::NotRegular { .. } => {
+            Err(DeploymentError::Conflict {
+                path: target.to_path_buf(),
+                reason: "delivery path is not a regular file".to_owned(),
+            })
+        }
+        RegularOpen::TooLarge { .. } => Err(DeploymentError::corrupt(
+            target,
+            "existing delivery file exceeds the message bound",
+        )),
+        RegularOpen::Opened {
+            mut file, identity, ..
+        } => {
+            let existing = match read_opened(&mut file, target, MAX_MESSAGE_FILE_BYTES) {
+                Ok(existing) => existing,
+                Err(DeploymentError::TooLarge { .. }) => {
+                    return Err(DeploymentError::corrupt(
+                        target,
+                        "existing delivery file exceeds the message bound",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            let same = existing == bytes
+                || matches!(serde_json::from_slice::<T>(&existing), Ok(parsed) if parsed == *value);
+            if same {
+                sync_opened_file(&file, target, identity)?;
+                return sync_parent(target, true);
             }
             match serde_json::from_slice::<T>(&existing) {
-                Ok(parsed) if parsed == *value => {
-                    sync_file(target)?;
-                    sync_parent(target)
-                }
                 Ok(_) => Err(DeploymentError::Conflict {
                     path: target.to_path_buf(),
                     reason: "delivery file already holds a different message".to_owned(),
@@ -1463,24 +1807,30 @@ where
                 )),
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_atomically(target, &bytes, false)
-        }
-        Err(error) => Err(DeploymentError::io(target, error)),
     }
 }
 
-/// Write `bytes` to `target` whole or not at all: private
-/// temporary file in the same directory, fsync, rename over the
-/// target, fsync the directory. A failure before the rename
-/// removes the temporary file and leaves the target untouched.
-fn write_atomically(target: &Path, bytes: &[u8], private: bool) -> Result<(), DeploymentError> {
+/// Write `bytes` to `target` whole or not at all: a temporary
+/// file with an unpredictable name in the same directory,
+/// written and fsynced through its handle, verified still to
+/// be the file at the temporary path, renamed over the target,
+/// and the directory fsynced. A failure before the rename
+/// removes the temporary file — only while it is still the
+/// file this call created — and leaves the target untouched.
+/// The rename replaces a link at the target itself, never its
+/// target.
+fn write_atomically(
+    target: &Path,
+    bytes: &[u8],
+    private: bool,
+    dir_nofollow: bool,
+) -> Result<(), DeploymentError> {
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     for _ in 0..128 {
-        let temp = dir.join(format!(".tmp-{}-{}", std::process::id(), next_counter()));
+        let temp = dir.join(format!(".tmp-{}", random_hex(target)?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1493,6 +1843,11 @@ fn write_atomically(target: &Path, bytes: &[u8], private: bool) -> Result<(), De
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(DeploymentError::io(&temp, error)),
         };
+        let identity = identity_of(
+            &file
+                .metadata()
+                .map_err(|error| DeploymentError::io(&temp, error))?,
+        );
         let publish = (|| -> Result<(), DeploymentError> {
             file.write_all(bytes)
                 .map_err(|error| DeploymentError::io(&temp, error))?;
@@ -1506,14 +1861,21 @@ fn write_atomically(target: &Path, bytes: &[u8], private: bool) -> Result<(), De
             let _ = private;
             file.sync_all()
                 .map_err(|error| DeploymentError::io(&temp, error))?;
-            drop(file);
+            if identity_state(&temp, identity)? != IdentityState::Same {
+                return Err(DeploymentError::Conflict {
+                    path: temp.clone(),
+                    reason: "temporary file was replaced before publishing".to_owned(),
+                });
+            }
             fs::rename(&temp, target).map_err(|error| DeploymentError::io(target, error))?;
-            sync_dir(dir)
+            sync_dir(dir, dir_nofollow)
         })();
         if publish.is_err() {
-            // Best effort: after a landed rename this removes
-            // nothing, before it removes the temporary file.
-            let _ = fs::remove_file(&temp);
+            // Best effort, and only our own file: after a landed
+            // rename this removes nothing, before it removes
+            // the temporary file, and a swapped-in replacement
+            // is left standing.
+            let _ = delete_verified(&temp, identity);
         }
         return publish;
     }
@@ -1527,98 +1889,476 @@ fn write_atomically(target: &Path, bytes: &[u8], private: bool) -> Result<(), De
 }
 
 /// Ensure `path` is a directory, creating it (and parents) when
-/// missing. A created private directory is mode `0700` on Unix;
+/// missing, and fsyncing the parent of every directory created
+/// so the creation itself is durable. A created private
+/// directory is mode `0700` on Unix, set on its opened handle;
 /// an existing directory's permissions are never changed. A
-/// symbolic link is accepted only where `allow_symlink` says the
-/// operator may link the directory into place.
+/// symbolic link is accepted only where `allow_symlink` says
+/// the operator may link the directory into place, and the
+/// judgement is made on an opened directory handle, never on
+/// a metadata check alone.
 fn ensure_dir(path: &Path, private: bool, allow_symlink: bool) -> Result<(), DeploymentError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
+    match open_dir(path, !allow_symlink) {
+        Ok(dir) => {
+            let metadata = dir
+                .metadata()
+                .map_err(|error| DeploymentError::io(path, error))?;
             if metadata.file_type().is_symlink() {
-                if !allow_symlink {
+                return Err(DeploymentError::corrupt(
+                    path,
+                    "directory is a symbolic link",
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(DeploymentError::corrupt(path, "path is not a directory"));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            // Classify on the link itself: a refused link and a
+            // non-directory are shape refusals, anything else
+            // (permissions, a dangling operator link) is the
+            // I/O failure it is.
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                if metadata.file_type().is_symlink() && !allow_symlink {
                     return Err(DeploymentError::corrupt(
                         path,
                         "directory is a symbolic link",
                     ));
                 }
-                let followed =
-                    fs::metadata(path).map_err(|error| DeploymentError::io(path, error))?;
-                if !followed.is_dir() {
+                if !metadata.file_type().is_symlink() && !metadata.is_dir() {
                     return Err(DeploymentError::corrupt(path, "path is not a directory"));
                 }
-                return Ok(());
             }
-            if !metadata.is_dir() {
-                return Err(DeploymentError::corrupt(path, "path is not a directory"));
-            }
-            Ok(())
+            return Err(DeploymentError::io(path, error));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(path).map_err(|error| DeploymentError::io(path, error))?;
-            #[cfg(unix)]
-            if private {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                    .map_err(|error| DeploymentError::io(path, error))?;
-            }
-            #[cfg(not(unix))]
-            let _ = private;
-            Ok(())
-        }
-        Err(error) => Err(DeploymentError::io(path, error)),
     }
+
+    // Missing: remember every ancestor being created so each
+    // creation can be made durable in its parent.
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(dir) = cursor {
+        match fs::symlink_metadata(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                created.push(dir.to_path_buf());
+                cursor = dir.parent().filter(|parent| !parent.as_os_str().is_empty());
+            }
+            _ => break,
+        }
+    }
+    fs::create_dir_all(path).map_err(|error| DeploymentError::io(path, error))?;
+    // Judge what now stands there on a handle: a link swapped
+    // in during creation is refused where links are refused.
+    let dir = open_dir(path, !allow_symlink).map_err(|error| {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && !allow_symlink
+        {
+            DeploymentError::corrupt(path, "directory is a symbolic link")
+        } else {
+            DeploymentError::io(path, error)
+        }
+    })?;
+    let metadata = dir
+        .metadata()
+        .map_err(|error| DeploymentError::io(path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(DeploymentError::corrupt(path, "path is not a directory"));
+    }
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        for created_dir in &created {
+            let handle =
+                open_dir(created_dir, true).map_err(|error| DeploymentError::io(path, error))?;
+            handle
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|error| DeploymentError::io(created_dir, error))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    for created_dir in &created {
+        let parent = match created_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        // The parent may be an operator-placed link (the
+        // transport root, a state directory), so it is
+        // followed; the directory open still refuses a FIFO
+        // or device swapped into its place.
+        sync_dir(parent, false)?;
+    }
+    Ok(())
 }
 
-/// Fsync a directory so a rename or deletion inside it is
-/// durable.
-fn sync_dir(path: &Path) -> Result<(), DeploymentError> {
+/// Open a directory as a handle. On Unix `O_DIRECTORY` refuses
+/// a non-directory without blocking and `O_NOFOLLOW` (when
+/// `nofollow`) refuses a final link; on Windows
+/// `FILE_FLAG_BACKUP_SEMANTICS` opens the directory at all and
+/// the reparse-point flag opens a link itself for judgement.
+fn open_dir(path: &Path, nofollow: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
-        let dir = File::open(path).map_err(|error| DeploymentError::io(path, error))?;
-        dir.sync_all()
-            .map_err(|error| DeploymentError::io(path, error))
+        use std::os::unix::fs::OpenOptionsExt;
+        options.read(true);
+        options.custom_flags(if nofollow {
+            DIR_NOFOLLOW_FLAGS
+        } else {
+            DIR_FOLLOW_FLAGS
+        });
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_BACKUP_SEMANTICS: the flag that lets a
-        // directory be opened as a handle at all on Windows.
-        let dir = OpenOptions::new()
-            .write(true)
-            .custom_flags(0x0200_0000)
-            .open(path)
+        // Write access is what FlushFileBuffers requires;
+        // FILE_FLAG_BACKUP_SEMANTICS lets a directory be opened,
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself.
+        options.write(true);
+        options.custom_flags(0x0200_0000 | if nofollow { 0x0020_0000 } else { 0 });
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = nofollow;
+        options.read(true);
+    }
+    options.open(path)
+}
+
+/// Fsync a directory so a rename, creation, or deletion inside
+/// it is durable. Transport subdirectories are synced without
+/// following a link; an operator-placed root or state parent
+/// may be a link and is followed.
+fn sync_dir(path: &Path, nofollow: bool) -> Result<(), DeploymentError> {
+    #[cfg(any(unix, windows))]
+    {
+        let dir = open_dir(path, nofollow).map_err(|error| DeploymentError::io(path, error))?;
+        let metadata = dir
+            .metadata()
             .map_err(|error| DeploymentError::io(path, error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DeploymentError::corrupt(path, "path is not a directory"));
+        }
         dir.sync_all()
             .map_err(|error| DeploymentError::io(path, error))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (path, nofollow);
         Ok(())
     }
 }
 
-fn sync_file(path: &Path) -> Result<(), DeploymentError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|error| DeploymentError::io(path, error))?;
-    file.sync_all()
-        .map_err(|error| DeploymentError::io(path, error))
-}
-
-fn sync_parent(path: &Path) -> Result<(), DeploymentError> {
+fn sync_parent(path: &Path, nofollow: bool) -> Result<(), DeploymentError> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        _ => sync_dir(Path::new(".")),
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent, nofollow),
+        _ => sync_dir(Path::new("."), nofollow),
     }
 }
 
-/// Read a whole file, refusing past `limit` bytes. The metadata
-/// bound is checked by callers first; the read itself is capped
-/// so a file growing under the reader is still refused.
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, DeploymentError> {
-    let file = File::open(path).map_err(|error| DeploymentError::io(path, error))?;
+/// Fsync an already-opened, already-judged file through its
+/// handle. Where the platform refuses to flush a read handle
+/// (Windows), the file is reopened for writing without
+/// following a link and its identity verified against the
+/// judged handle before syncing, so a swapped-in target is
+/// never synced in the judged file's place.
+fn sync_opened_file(
+    file: &File,
+    path: &Path,
+    identity: FileIdentity,
+) -> Result<(), DeploymentError> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let writable =
+                open_no_follow(path, true).map_err(|error| DeploymentError::io(path, error))?;
+            let metadata = writable
+                .metadata()
+                .map_err(|error| DeploymentError::io(path, error))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(DeploymentError::Conflict {
+                    path: path.to_path_buf(),
+                    reason: "delivery path is not a regular file".to_owned(),
+                });
+            }
+            if let (Some(judged), Some(reopened)) = (identity, identity_of(&metadata))
+                && judged != reopened
+            {
+                return Err(DeploymentError::Conflict {
+                    path: path.to_path_buf(),
+                    reason: "delivery file changed identity before sync".to_owned(),
+                });
+            }
+            writable
+                .sync_all()
+                .map_err(|error| DeploymentError::io(path, error))
+        }
+        Err(error) => Err(DeploymentError::io(path, error)),
+    }
+}
+
+/// Device and inode of a file on Unix; `None` where `std`
+/// exposes no stable identity, and identity verification is
+/// then skipped rather than faked.
+type FileIdentity = Option<(u64, u64)>;
+
+fn identity_of(metadata: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityState {
+    /// The path still names the judged file (or identity is
+    /// unavailable on this platform).
+    Same,
+    /// Nothing stands at the path any more.
+    Vanished,
+    /// A different file stands at the path.
+    Changed,
+}
+
+/// Whether `path` still names the file `identity` was taken
+/// from, judged on the link itself so a swapped-in symbolic
+/// link is a change, never a match.
+fn identity_state(path: &Path, identity: FileIdentity) -> Result<IdentityState, DeploymentError> {
+    let Some(judged) = identity else {
+        return Ok(IdentityState::Same);
+    };
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(if identity_of(&metadata) == Some(judged) {
+            IdentityState::Same
+        } else {
+            IdentityState::Changed
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(IdentityState::Vanished),
+        Err(error) => Err(DeploymentError::io(path, error)),
+    }
+}
+
+/// Delete `path` only while it still names the judged file.
+/// Returns whether a file was removed; a vanished file is a
+/// no-op and a changed one is left standing as a conflict, so
+/// acknowledgement and cleanup never delete a replacement
+/// they did not judge.
+fn delete_verified(path: &Path, identity: FileIdentity) -> Result<bool, DeploymentError> {
+    match identity_state(path, identity)? {
+        IdentityState::Vanished => Ok(false),
+        IdentityState::Changed => Err(DeploymentError::Conflict {
+            path: path.to_path_buf(),
+            reason: "file changed identity before deletion".to_owned(),
+        }),
+        IdentityState::Same => match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(DeploymentError::io(path, error)),
+        },
+    }
+}
+
+/// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` and the directory
+/// variants, for the Unix platforms this deployment targets.
+/// Other Unix platforms get no flags and judge the opened
+/// handle; the crate takes no `libc` dependency for the
+/// constants.
+#[cfg(unix)]
+const FILE_FLAGS: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000 | 0o400_000 | 0o2_000_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        0x0004 | 0x0100 | 0x0100_0000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const DIR_NOFOLLOW_FLAGS: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        FILE_FLAGS | 0o200_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        FILE_FLAGS | 0x0010_0000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const DIR_FOLLOW_FLAGS: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        (FILE_FLAGS & !0o400_000) | 0o200_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        (FILE_FLAGS & !0x0100) | 0x0010_0000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        0
+    }
+};
+
+/// Open `path` without following a final symbolic link or
+/// blocking on a FIFO, where the platform offers that. With
+/// `write`, the handle is write-only, for syncing a judged
+/// file on platforms that refuse to flush a read handle.
+fn open_no_follow(path: &Path, write: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    if write {
+        options.write(true);
+    } else {
+        options.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAGS);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens the link itself,
+        // never its target, and FILE_FLAG_BACKUP_SEMANTICS lets
+        // a directory open so the caller judges it on the
+        // handle instead of failing the open.
+        options.custom_flags(0x0020_0000 | 0x0200_0000);
+    }
+    options.open(path)
+}
+
+/// The judgement of one path opened once and inspected on its
+/// handle. Every variant that found something carries the
+/// identity a later deletion or quarantine rename verifies.
+enum RegularOpen {
+    /// A regular file within the size bound, ready to read
+    /// through the handle.
+    Opened {
+        file: File,
+        size: u64,
+        identity: FileIdentity,
+    },
+    /// Nothing stands at the path.
+    Missing,
+    /// A symbolic link stands at the path; it was not followed.
+    Symlink { identity: FileIdentity },
+    /// A directory, FIFO, device, or other non-regular entry.
+    NotRegular { identity: FileIdentity },
+    /// A regular file past the size bound, not read.
+    TooLarge { size: u64, identity: FileIdentity },
+}
+
+/// Open `path` once, non-blocking and without following a
+/// final link, and judge regular-file shape and size on the
+/// handle. A permission failure is an I/O error naming the
+/// path; a link, a non-regular entry, and an oversized file
+/// are judgements the caller quarantines or refuses, with the
+/// identity of what was found.
+fn open_regular(path: &Path, limit: u64) -> Result<RegularOpen, DeploymentError> {
+    let file = match open_no_follow(path, false) {
+        Ok(file) => file,
+        Err(error) => {
+            // The no-follow open fails on a link; classify on
+            // the link itself. Nothing is read through this
+            // probe, so it cannot redirect the judgement.
+            return match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Ok(RegularOpen::Symlink {
+                    identity: identity_of(&metadata),
+                }),
+                Err(probe) if probe.kind() == io::ErrorKind::NotFound => Ok(RegularOpen::Missing),
+                _ if error.kind() == io::ErrorKind::NotFound => Ok(RegularOpen::Missing),
+                _ => Err(DeploymentError::io(path, error)),
+            };
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| DeploymentError::io(path, error))?;
+    let identity = identity_of(&metadata);
+    if metadata.file_type().is_symlink() {
+        return Ok(RegularOpen::Symlink { identity });
+    }
+    if !metadata.is_file() {
+        return Ok(RegularOpen::NotRegular { identity });
+    }
+    if metadata.len() > limit {
+        return Ok(RegularOpen::TooLarge {
+            size: metadata.len(),
+            identity,
+        });
+    }
+    Ok(RegularOpen::Opened {
+        file,
+        size: metadata.len(),
+        identity,
+    })
+}
+
+/// Read a whole opened file, refusing past `limit` bytes. The
+/// size was judged on the handle first; the read itself is
+/// capped so a file growing under the reader is still refused.
+fn read_opened(file: &mut File, path: &Path, limit: u64) -> Result<Vec<u8>, DeploymentError> {
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
@@ -1633,21 +2373,81 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, DeploymentError> {
     Ok(bytes)
 }
 
-fn remove_file_if_present(path: &Path) -> Result<(), DeploymentError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(DeploymentError::io(path, error)),
+/// An unpredictable hex suffix from operating-system
+/// randomness, for temporary and quarantine file names a
+/// shared-directory writer cannot pre-plant or guess.
+fn random_hex(context: &Path) -> Result<String, DeploymentError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        DeploymentError::io(
+            context,
+            io::Error::other(format!("temporary name randomness failed: {error}")),
+        )
+    })?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok(hex)
+}
+
+/// Remove `.tmp-*` files older than [`STALE_TEMP_AGE`] from a
+/// transport directory, best effort: a crashed writer's
+/// leavings are swept on open, a fresh temporary file is a
+/// write in flight and stands, and a sweep failure never
+/// blocks opening the transport. Only regular files and links
+/// are swept, each identity-verified before deletion, and the
+/// listing itself is capped.
+fn sweep_stale_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed = false;
+    for entry in entries.take(MAX_SCAN_ENTRIES) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_name().to_string_lossy().starts_with(".tmp-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_TEMP_AGE);
+        if stale && delete_verified(&path, identity_of(&metadata)).unwrap_or(false) {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = sync_dir(dir, true);
     }
 }
 
-/// `*.json` entries of a directory, in file-name order. Other
+/// `*.json` entries of a directory, in file-name order, with
+/// whether the listing was truncated at the scan cap. Other
 /// names (temporary files, operator notes) are not intake and
-/// are ignored.
-fn list_json_entries(dir: &Path) -> Result<Vec<PathBuf>, DeploymentError> {
+/// are ignored, but they still count toward the examined cap
+/// so a flooded directory cannot make the listing itself
+/// unbounded.
+fn list_json_entries(dir: &Path) -> Result<(Vec<PathBuf>, bool), DeploymentError> {
     let entries = fs::read_dir(dir).map_err(|error| DeploymentError::io(dir, error))?;
     let mut paths = Vec::new();
+    let mut examined = 0usize;
+    let mut truncated = false;
     for entry in entries {
+        examined += 1;
+        if examined > MAX_SCAN_ENTRIES {
+            truncated = true;
+            break;
+        }
         let entry = entry.map_err(|error| DeploymentError::io(dir, error))?;
         let path = entry.path();
         if path
@@ -1658,33 +2458,65 @@ fn list_json_entries(dir: &Path) -> Result<Vec<PathBuf>, DeploymentError> {
         }
     }
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    Ok(paths)
+    Ok((paths, truncated))
 }
 
 /// Every assignment delivery standing in `dir`, validated and
-/// deduplicated, in job, worker, attempt order.
+/// deduplicated, in job, worker, attempt order. The scan is
+/// capped in files and bytes and refuses past the cap rather
+/// than reading a flooded directory without bound.
 fn scan_assignments(dir: &Path) -> Result<Vec<AssignmentMessage>, DeploymentError> {
+    let (entries, truncated) = list_json_entries(dir)?;
+    if truncated {
+        return Err(DeploymentError::ScanLimit {
+            path: dir.to_path_buf(),
+            files: entries.len(),
+            file_limit: MAX_ASSIGNMENT_SCAN_FILES,
+            bytes: 0,
+            byte_limit: MAX_ASSIGNMENT_SCAN_BYTES,
+        });
+    }
     let mut messages: Vec<AssignmentMessage> = Vec::new();
-    for entry in list_json_entries(dir)? {
-        let metadata = match fs::symlink_metadata(&entry) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(DeploymentError::io(&entry, error)),
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DeploymentError::corrupt(
-                &entry,
-                "assignment entry is not a regular file",
-            ));
-        }
-        if metadata.len() > MAX_MESSAGE_FILE_BYTES {
-            return Err(DeploymentError::TooLarge {
-                path: entry,
-                size: metadata.len(),
-                limit: MAX_MESSAGE_FILE_BYTES,
+    let mut bytes_read = 0u64;
+    for (index, entry) in entries.into_iter().enumerate() {
+        if index >= MAX_ASSIGNMENT_SCAN_FILES {
+            return Err(DeploymentError::ScanLimit {
+                path: dir.to_path_buf(),
+                files: index,
+                file_limit: MAX_ASSIGNMENT_SCAN_FILES,
+                bytes: bytes_read,
+                byte_limit: MAX_ASSIGNMENT_SCAN_BYTES,
             });
         }
-        let bytes = read_bounded(&entry, MAX_MESSAGE_FILE_BYTES)?;
+        let files = index + 1;
+        let (mut file, size) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES)? {
+            RegularOpen::Missing => continue,
+            RegularOpen::Symlink { .. } | RegularOpen::NotRegular { .. } => {
+                return Err(DeploymentError::corrupt(
+                    &entry,
+                    "assignment entry is not a regular file",
+                ));
+            }
+            RegularOpen::TooLarge { size, .. } => {
+                return Err(DeploymentError::TooLarge {
+                    path: entry,
+                    size,
+                    limit: MAX_MESSAGE_FILE_BYTES,
+                });
+            }
+            RegularOpen::Opened { file, size, .. } => (file, size),
+        };
+        if bytes_read.saturating_add(size) > MAX_ASSIGNMENT_SCAN_BYTES {
+            return Err(DeploymentError::ScanLimit {
+                path: dir.to_path_buf(),
+                files,
+                file_limit: MAX_ASSIGNMENT_SCAN_FILES,
+                bytes: bytes_read,
+                byte_limit: MAX_ASSIGNMENT_SCAN_BYTES,
+            });
+        }
+        let bytes = read_opened(&mut file, &entry, MAX_MESSAGE_FILE_BYTES)?;
+        bytes_read = bytes_read.saturating_add(bytes.len() as u64);
         let message: AssignmentMessage = serde_json::from_slice(&bytes).map_err(|error| {
             DeploymentError::corrupt(&entry, format!("assignment does not parse: {error}"))
         })?;
@@ -1705,9 +2537,4 @@ fn scan_assignments(dir: &Path) -> Result<Vec<AssignmentMessage>, DeploymentErro
             .then_with(|| a.attempt.cmp(&b.attempt))
     });
     Ok(messages)
-}
-
-fn next_counter() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
 }

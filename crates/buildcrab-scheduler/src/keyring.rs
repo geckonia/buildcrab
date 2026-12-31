@@ -11,11 +11,14 @@
 //!
 //! The key file is the PKCS#8 DER encoding of the private key
 //! (ed25519-dalek `pkcs8` feature), never a hand-rolled seed
-//! format. On Unix the file must
-//! carry no group, other, or execute permission bits (`0600` as
+//! format. The file is opened once, non-blocking and without
+//! following a symbolic link where the platform offers that, and
+//! judged on the opened handle — regular file, size, and on Unix
+//! no group, other, or execute permission bits (`0600` as
 //! written by [`generate_ed25519_key_file`], or read-only `0400`
-//! for a mounted secret); anything looser is refused before the
-//! seed is read. On other platforms there is no mode to judge and
+//! for a mounted secret) — before any seed byte is read, so a
+//! FIFO or a swapped-in link can neither hang the load nor
+//! redirect it. On other platforms there is no mode to judge and
 //! the caller restricts the directory instead. The seed is never
 //! serialized, never appears in `Debug` output, and never appears
 //! in an error: errors name paths, key ids, lengths, and modes,
@@ -31,7 +34,10 @@
 //! here stops honest signers and records dated after the
 //! revocation (set the revocation time to the compromise time to
 //! refuse everything from then on); freshness and acceptance
-//! policy stay with the consumer, as in `signer`.
+//! policy stay with the consumer, as in `signer`. The same
+//! public key material under two key ids is refused outright:
+//! a twin id would let records keep verifying under the twin
+//! after the original is revoked, defeating revocation.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -63,7 +69,7 @@ const KEYRING_HEADER: &str = "buildcrab-keyring-v1";
 /// generation; the file itself holds PKCS#8 DER.
 const SEED_LEN: usize = 32;
 
-/// Upper bound on a PKCS#8 key file read; the encoding is 48
+/// Upper bound on a PKCS#8 key file read; the encoding is 83
 /// bytes, anything near this bound is not a key file.
 const MAX_KEY_FILE_BYTES: usize = 1024;
 
@@ -119,6 +125,70 @@ fn io_error(operation: &'static str, path: &Path, error: std::io::Error) -> Keyr
         kind: error.kind(),
         message: error.to_string(),
     }
+}
+
+/// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` values for the Unix
+/// platforms this deployment targets, so opening a FIFO or a
+/// symbolic link can neither hang nor redirect the load. Other
+/// Unix platforms get no flags and judge the opened handle; the
+/// crate takes no `libc` dependency for the constants.
+#[cfg(unix)]
+const OPEN_FLAGS: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000 | 0o400_000 | 0o2_000_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        0x0004 | 0x0100 | 0x0100_0000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        0
+    }
+};
+
+/// Open `path` read-only without following a final symbolic
+/// link or blocking on a FIFO, where the platform offers that:
+/// `O_NONBLOCK | O_NOFOLLOW` on Unix, the reparse point itself
+/// on Windows (its handle metadata then reports a link, which
+/// the caller refuses before reading).
+fn open_key_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(OPEN_FLAGS);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens the link itself,
+        // never its target, and FILE_FLAG_BACKUP_SEMANTICS lets
+        // a directory open so it is judged on the handle.
+        options.custom_flags(0x0020_0000 | 0x0200_0000);
+    }
+    options.open(path)
+}
+
+/// Device and inode of an opened file on Unix, for verifying a
+/// path still names the same file before deleting it. Other
+/// platforms expose no stable identity through `std`.
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
 }
 
 /// The public side of one Ed25519 signing key: identity, public
@@ -262,9 +332,11 @@ impl Ed25519FileSigner {
     /// The file must be a regular file holding the PKCS#8 DER
     /// private key; on Unix it must also carry no group, other, or
     /// execute permission bits, judged on the opened file before
-    /// any seed byte is read. A symlink is followed and its
-    /// target judged; Unix ACLs beyond the mode bits are the
-    /// caller's custody concern.
+    /// any seed byte is read. The open is non-blocking and does
+    /// not follow a symbolic link where the platform offers
+    /// that, so a FIFO, device, or link at `path` is refused
+    /// rather than hung on or followed; Unix ACLs beyond the
+    /// mode bits are the caller's custody concern.
     pub fn load(
         path: impl AsRef<Path>,
         key_id: impl Into<String>,
@@ -275,13 +347,36 @@ impl Ed25519FileSigner {
         validate_key_id(&key_id)?;
         validate_validity(validity)?;
 
-        let mut file = File::open(path).map_err(|error| io_error("open seed file", path, error))?;
+        let mut file = match open_key_file(path) {
+            Ok(file) => file,
+            Err(error) => {
+                // A refused link is a custody shape refusal, not
+                // an I/O failure: the no-follow open fails on a
+                // symbolic link, and the link itself is what is
+                // refused. The metadata probe only classifies
+                // the error; nothing is read through it.
+                if std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(KeyringError::NotRegularFile {
+                        path: path.to_path_buf(),
+                    });
+                }
+                return Err(io_error("open seed file", path, error));
+            }
+        };
         let metadata = file
             .metadata()
             .map_err(|error| io_error("stat seed file", path, error))?;
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(KeyringError::NotRegularFile {
                 path: path.to_path_buf(),
+            });
+        }
+        if metadata.len() > MAX_KEY_FILE_BYTES as u64 {
+            return Err(KeyringError::InvalidKeyFile {
+                path: path.to_path_buf(),
+                length: MAX_KEY_FILE_BYTES + 1,
             });
         }
         #[cfg(unix)]
@@ -479,7 +574,35 @@ pub fn generate_ed25519_key_file(
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            File::open(parent)
+            // The custody directory may itself be a link the
+            // operator placed, so it is followed; O_DIRECTORY
+            // and O_NONBLOCK keep a swapped-in FIFO or device
+            // from hanging the sync. The flag values ride on
+            // OPEN_FLAGS minus O_NOFOLLOW, plus O_DIRECTORY.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = (OPEN_FLAGS & !0o400_000) | 0o200_000;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            ))]
+            let flags = (OPEN_FLAGS & !0x0100) | 0x0010_0000;
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )))]
+            let flags = OPEN_FLAGS;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(parent)
                 .and_then(|directory| directory.sync_all())
                 .map_err(|error| io_error("sync seed file directory", path, error))?;
         }
@@ -487,9 +610,28 @@ pub fn generate_ed25519_key_file(
     })();
     wipe(&mut seed);
     if let Err(error) = written {
-        drop(file);
         // Best effort: a partial seed file must not be left
-        // looking like custody. The write error is the report.
+        // looking like custody, but only the file this call
+        // created is removed — on Unix the path must still name
+        // the opened file's device and inode, so a swapped-in
+        // replacement is never deleted. The write error is the
+        // report either way.
+        #[cfg(unix)]
+        let ours = file
+            .metadata()
+            .ok()
+            .map(|metadata| file_identity(&metadata));
+        drop(file);
+        #[cfg(unix)]
+        {
+            if let Some(identity) = ours
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| file_identity(&metadata) == identity)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(path);
         return Err(error);
     }
@@ -501,7 +643,9 @@ pub fn generate_ed25519_key_file(
 /// current key, when set, is always one of the entries and never
 /// a revoked one — revoking the current key clears the current
 /// designation, so a keyring with no current key signs nothing
-/// until rotation names a successor.
+/// until rotation names a successor. No two entries carry the
+/// same public key material: a twin id for one key would keep
+/// verifying records after the original id is revoked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKeyring {
     current_key_id: Option<String>,
@@ -511,9 +655,10 @@ pub struct PublicKeyring {
 impl PublicKeyring {
     /// A keyring over `entries` (any order; held sorted by key
     /// id) with `current_key_id` as the signing key, or `None`
-    /// for a verification-only keyring. Duplicate key ids, a
-    /// current key that is not an entry, and a revoked current
-    /// key are refused.
+    /// for a verification-only keyring. Duplicate key ids,
+    /// duplicate public key material under two ids, a current
+    /// key that is not an entry, and a revoked current key are
+    /// refused.
     pub fn new(
         entries: Vec<PublicKeyEntry>,
         current_key_id: Option<String>,
@@ -527,6 +672,19 @@ impl PublicKeyring {
             if pair[0].key_id == pair[1].key_id {
                 return Err(KeyringError::DuplicateKey {
                     key_id: pair[0].key_id.clone(),
+                });
+            }
+        }
+        // Material is validated lowercase hex, so string
+        // equality is material equality.
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(existing) = entries[..index]
+                .iter()
+                .find(|held| held.public_key == entry.public_key)
+            {
+                return Err(KeyringError::DuplicateKeyMaterial {
+                    key_id: entry.key_id.clone(),
+                    existing_key_id: existing.key_id.clone(),
                 });
             }
         }
@@ -572,9 +730,21 @@ impl PublicKeyring {
     /// Add an entry, keeping the keyring sorted. A key id
     /// already held is refused: replacing key material under an
     /// existing id would silently change what past records
-    /// verify against, so rotation always mints a new id.
+    /// verify against, so rotation always mints a new id. The
+    /// same material under a new id is refused too: it would
+    /// keep verifying after the held id is revoked.
     pub fn add_entry(&mut self, entry: PublicKeyEntry) -> Result<(), KeyringError> {
         entry.validate()?;
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|held| held.public_key == entry.public_key && held.key_id != entry.key_id)
+        {
+            return Err(KeyringError::DuplicateKeyMaterial {
+                key_id: entry.key_id,
+                existing_key_id: existing.key_id.clone(),
+            });
+        }
         match self
             .entries
             .binary_search_by(|held| held.key_id.cmp(&entry.key_id))
@@ -887,7 +1057,7 @@ pub enum KeyringError {
     InvalidKeyFile {
         /// Seed file path involved.
         path: PathBuf,
-        /// Length found, capped at one past the seed length.
+        /// Length found, capped at one past the size bound.
         length: usize,
     },
     /// Generation was asked to write over an existing file.
@@ -917,6 +1087,14 @@ pub enum KeyringError {
     DuplicateKey {
         /// Key id named twice.
         key_id: String,
+    },
+    /// Two entries carry the same public key material under
+    /// different key ids, which would defeat revoking either.
+    DuplicateKeyMaterial {
+        /// Key id being added.
+        key_id: String,
+        /// Key id already holding the same material.
+        existing_key_id: String,
     },
     /// No entry carries the named key id.
     UnknownKey {
@@ -1012,6 +1190,13 @@ impl fmt::Display for KeyringError {
             KeyringError::DuplicateKey { key_id } => {
                 write!(f, "key {key_id} is named twice in the keyring")
             }
+            KeyringError::DuplicateKeyMaterial {
+                key_id,
+                existing_key_id,
+            } => write!(
+                f,
+                "key {key_id} carries the same public key material as {existing_key_id}"
+            ),
             KeyringError::UnknownKey { key_id } => {
                 write!(f, "keyring holds no key {key_id}")
             }

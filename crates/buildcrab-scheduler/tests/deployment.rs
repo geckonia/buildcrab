@@ -1154,3 +1154,265 @@ fn acknowledge_refuses_unreadable_intake_instead_of_claiming_success() {
     transport.acknowledge_outcomes(&results).unwrap();
     assert!(!outcome_file.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn quarantine_failure_still_delivers_parseable_reports() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("quarantine-failure");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    let worker_dir = WorkerDirectory::open(&root).unwrap();
+    let valid = report("lib", "w1", 1, JobOutcome::Succeeded);
+    worker_dir.report_outcome(&valid).unwrap();
+    fs::write(transport.outcomes_dir().join("garbage.json"), b"not json").unwrap();
+
+    // Quarantine cannot accept the malformed file: the parseable
+    // report must still deliver instead of being discarded with
+    // the error, and intake must not wedge on the garbage.
+    fs::set_permissions(
+        transport.quarantine_dir(),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let delivered = transport.poll_outcomes().unwrap();
+    assert_eq!(delivered, vec![valid.clone()]);
+    // The failure is surfaced, naming the malformed file, once
+    // per standing file however often the poll retries it.
+    assert_eq!(transport.quarantine_failures().len(), 1);
+    assert!(
+        transport.quarantine_failures()[0]
+            .to_string()
+            .contains("garbage.json"),
+        "{}",
+        transport.quarantine_failures()[0]
+    );
+    assert_eq!(transport.poll_outcomes().unwrap(), vec![valid]);
+    assert_eq!(transport.quarantine_failures().len(), 1);
+
+    fs::set_permissions(
+        transport.quarantine_dir(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(transport.poll_outcomes().unwrap().len(), 1);
+    assert_eq!(transport.quarantined().len(), 1);
+    assert!(
+        transport.quarantine_failures().is_empty(),
+        "a landed quarantine clears its failure"
+    );
+    assert_eq!(json_files(&transport.outcomes_dir()).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_outcome_is_quarantined_and_valid_ones_delivered() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("unreadable-outcome");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    let worker_dir = WorkerDirectory::open(&root).unwrap();
+    let valid = report("lib", "w1", 1, JobOutcome::Succeeded);
+    worker_dir.report_outcome(&valid).unwrap();
+    let unreadable = transport.outcomes_dir().join("unreadable.json");
+    fs::write(
+        &unreadable,
+        serde_json::to_string(&report("app", "w1", 1, JobOutcome::Failed)).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+    assert_eq!(transport.poll_outcomes().unwrap(), vec![valid]);
+    assert_eq!(transport.quarantined().len(), 1);
+    let preserved = &transport.quarantined()[0].quarantine_path;
+    fs::set_permissions(preserved, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(fs::read_to_string(preserved).unwrap().contains("\"app\""));
+}
+
+#[test]
+fn intake_file_cap_batches_one_poll() {
+    let dir = TempDir::new("intake-file-cap");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    for index in 0..1025 {
+        let outcome = report(&format!("job-{index:04}"), "w1", 1, JobOutcome::Succeeded);
+        fs::write(
+            transport.outcomes_dir().join(format!("f{index:04}.json")),
+            serde_json::to_string(&outcome).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // One poll is capped; the remainder stays for the next poll
+    // instead of the whole intake loading unbounded or wedging.
+    let delivered = transport.poll_outcomes().unwrap();
+    assert_eq!(delivered.len(), 1024);
+    assert!(matches!(
+        transport.intake_refusal(),
+        Some(DeploymentError::ScanLimit {
+            files: 1024,
+            file_limit: 1024,
+            ..
+        })
+    ));
+    let results: Vec<IntakeResult> = delivered
+        .into_iter()
+        .map(|report| IntakeResult {
+            report,
+            verdict: IntakeVerdict::Recorded {
+                terminal: Some(JobOutcome::Succeeded),
+            },
+        })
+        .collect();
+    transport.acknowledge_outcomes(&results).unwrap();
+    let remaining = transport.poll_outcomes().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].job.as_str(), "job-1024");
+    assert!(transport.intake_refusal().is_none());
+}
+
+#[test]
+fn intake_byte_cap_batches_one_poll() {
+    let dir = TempDir::new("intake-byte-cap");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    for index in 0..257 {
+        let outcome = report(&format!("job-{index:04}"), "w1", 1, JobOutcome::Succeeded);
+        let mut bytes = serde_json::to_string(&outcome).unwrap().into_bytes();
+        bytes.resize(64 * 1024, b' ');
+        fs::write(
+            transport.outcomes_dir().join(format!("f{index:04}.json")),
+            bytes,
+        )
+        .unwrap();
+    }
+
+    // 256 files of 64 KiB reach the 16 MiB per-poll byte cap;
+    // the 257th is deferred, not read into the same poll.
+    let delivered = transport.poll_outcomes().unwrap();
+    assert_eq!(delivered.len(), 256);
+    assert!(matches!(
+        transport.intake_refusal(),
+        Some(DeploymentError::ScanLimit {
+            bytes: 16_777_216,
+            byte_limit: 16_777_216,
+            ..
+        })
+    ));
+    assert_eq!(json_files(&transport.outcomes_dir()).len(), 257);
+    assert!(transport.quarantined().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_temp_files_are_swept_on_open_and_fresh_ones_kept() {
+    let dir = TempDir::new("stale-temp-sweep");
+    let root = dir.join("transport");
+    let transport = DirectoryWorkerTransport::open(&root).unwrap();
+    let stale = transport.outcomes_dir().join(".tmp-stale");
+    let fresh = transport.outcomes_dir().join(".tmp-fresh");
+    fs::write(&stale, b"left by a crashed writer").unwrap();
+    fs::write(&fresh, b"in flight").unwrap();
+    let status = std::process::Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&stale)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(transport);
+
+    let mut reopened = DirectoryWorkerTransport::open(&root).unwrap();
+    assert!(!stale.exists(), "stale temporary file is swept");
+    assert!(fresh.exists(), "fresh temporary file is left alone");
+    assert!(reopened.poll_outcomes().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_and_symlink_entries_are_refused_without_hanging_or_following() {
+    let dir = TempDir::new("fifo-symlink-entries");
+    let root = dir.join("transport");
+    let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+    let worker_dir = WorkerDirectory::open(&root).unwrap();
+
+    // A FIFO outcome is quarantined whole, never opened for
+    // reading; a FIFO assignment refuses the worker scan.
+    let fifo_outcome = transport.outcomes_dir().join("fifo.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_outcome)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(transport.poll_outcomes().unwrap().is_empty());
+    assert_eq!(transport.quarantined().len(), 1);
+    assert!(!fifo_outcome.exists());
+
+    let fifo_assignment = transport.assignments_dir().join("fifo.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_assignment)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        worker_dir.assignments().unwrap_err(),
+        DeploymentError::Corrupt { .. }
+    ));
+    fs::remove_file(&fifo_assignment).unwrap();
+
+    // A delivery name occupied by a FIFO or a link conflicts;
+    // the link target is never synced through or overwritten.
+    let message = assignment("lib", "w1", 1);
+    transport.send_assignment(&message).unwrap();
+    let delivery = json_files(&transport.assignments_dir())[0].clone();
+    fs::remove_file(&delivery).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&delivery)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        transport.send_assignment(&message).unwrap_err(),
+        DeploymentError::Conflict { .. }
+    ));
+    fs::remove_file(&delivery).unwrap();
+    let elsewhere = dir.join("elsewhere.json");
+    fs::write(&elsewhere, "untouched").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &delivery).unwrap();
+    assert!(matches!(
+        transport.send_assignment(&message).unwrap_err(),
+        DeploymentError::Conflict { .. }
+    ));
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "untouched");
+    assert!(matches!(
+        worker_dir.remove_assignment(&message).unwrap_err(),
+        DeploymentError::Corrupt { .. }
+    ));
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "untouched");
+
+    // A FIFO at the state path refuses load and save.
+    let state_fifo = dir.join("state.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&state_fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut store = FileStateStore::new(&state_fifo).unwrap();
+    assert!(matches!(
+        store.load().unwrap_err(),
+        DeploymentError::Corrupt { .. }
+    ));
+    assert!(matches!(
+        store.save(&ServiceState::new()).unwrap_err(),
+        DeploymentError::Corrupt { .. }
+    ));
+}

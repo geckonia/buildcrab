@@ -831,3 +831,87 @@ fn file_and_text_round_trip_together_end_to_end() {
         ))
     ));
 }
+
+#[test]
+fn duplicate_public_key_material_under_two_ids_is_refused() {
+    let dir = TempDir::new();
+    let signer = dir.signer("key.seed", 7, "key-old", OLD_WINDOW);
+    let entry = signer.public_key_entry();
+    // The same material under a second id would defeat revoking
+    // the first id: records could simply name the twin.
+    let mut twin = entry.clone();
+    twin.key_id = "key-twin".to_owned();
+    assert_eq!(
+        PublicKeyring::new(vec![entry.clone(), twin.clone()], None),
+        Err(KeyringError::DuplicateKeyMaterial {
+            key_id: "key-twin".to_owned(),
+            existing_key_id: "key-old".to_owned(),
+        })
+    );
+    // A revoked original plus an unrevoked twin is the same
+    // bypass and refuses too.
+    let revoked = entry.clone().revoked(1_500).unwrap();
+    assert!(matches!(
+        PublicKeyring::new(vec![revoked, twin.clone()], None),
+        Err(KeyringError::DuplicateKeyMaterial { .. })
+    ));
+
+    let mut keyring = PublicKeyring::new(vec![entry.clone()], None).unwrap();
+    assert_eq!(
+        keyring.add_entry(twin),
+        Err(KeyringError::DuplicateKeyMaterial {
+            key_id: "key-twin".to_owned(),
+            existing_key_id: "key-old".to_owned(),
+        })
+    );
+    assert_eq!(keyring.entries(), std::slice::from_ref(&entry));
+
+    // Canonical text carrying the twin inherits the refusal.
+    let block = |key_id: &str| {
+        format!(
+            "key_id={key_id}\nalgorithm=ed25519\npublic_key={}\nnot_before=1000\nnot_after=2000\nrevoked_at=\n",
+            entry.public_key
+        )
+    };
+    let text = format!(
+        "buildcrab-keyring-v1\ncurrent=\n{}{}",
+        block("key-old"),
+        block("key-twin")
+    );
+    assert!(matches!(
+        PublicKeyring::from_canonical_text(&text),
+        Err(KeyringError::MalformedKeyring(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn load_refuses_a_symlinked_key_file() {
+    let dir = TempDir::new();
+    let path = dir.join("key.seed");
+    generate_ed25519_key_file(&path, "key-1", OLD_WINDOW).unwrap();
+    let link = dir.join("linked.seed");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert_eq!(
+        Ed25519FileSigner::load(&link, "key-1", OLD_WINDOW).unwrap_err(),
+        KeyringError::NotRegularFile { path: link.clone() }
+    );
+    // The target itself still loads directly.
+    Ed25519FileSigner::load(&path, "key-1", OLD_WINDOW).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn load_refuses_a_fifo_key_file_without_hanging() {
+    let dir = TempDir::new();
+    let fifo = dir.join("key.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        Ed25519FileSigner::load(&fifo, "key-1", OLD_WINDOW).unwrap_err(),
+        KeyringError::NotRegularFile { path: fifo.clone() }
+    );
+}

@@ -514,7 +514,7 @@ fn modelled_literal_define(
             // line; neither is modelled. An escaped `%%{` is
             // literal text, not generation.
             if lines[..index].iter().any(|line| {
-                line.trim_end().ends_with('\\')
+                line_continues(line)
                     || if rescan {
                         line.contains("%{")
                     } else {
@@ -692,6 +692,20 @@ fn is_dependency_tag_line(line: &str, require_colon: bool) -> bool {
     rest.starts_with(':')
 }
 
+/// Whether a declaration line continues onto the next:
+/// a trailing backslash, with any trailing whitespace
+/// after it trimmed before the check. The nesting
+/// bound and the modelled-define guard share this one
+/// shape, so a line the counting loop treats as
+/// continued is continued in both. The dependency
+/// continuation sites trim ASCII the same way; the
+/// text-value continuation stays exact-backslash,
+/// matching rpm, where backslash plus space does not
+/// continue.
+fn line_continues(line: &str) -> bool {
+    line.trim_end().ends_with('\\')
+}
+
 /// Whether nesting in `source` passes the bound the
 /// parser recursion is refused at: macro nesting,
 /// conditional nesting, or rich-dependency parentheses
@@ -863,17 +877,18 @@ fn nesting_past_bound(source: &str) -> bool {
                         return true;
                     }
                 }
-                if depth == 0 && !line.trim_end().ends_with('\\') {
+                if depth == 0 && !line_continues(line) {
                     counting = false;
                 }
             }
         }
         // A trailing backslash in declaration position
-        // continues the line, so the next line is
-        // continuation text and opens no section; in a
-        // section body it does not, and a following
-        // package header still opens.
-        continued = in_declaration && line.ends_with('\\');
+        // (trailing whitespace after it trimmed, the same
+        // predicate the counting loop uses) continues the
+        // line, so the next line is continuation text and
+        // opens no section; in a section body it does
+        // not, and a following package header still opens.
+        continued = in_declaration && line_continues(line);
     }
     false
 }
@@ -956,19 +971,20 @@ fn section_flag_args_open(tokens: &[&str], flags: &[&str]) -> bool {
 
 /// Whether `line` is a section header in a shape the
 /// parser provably opens, ending declaration position
-/// for the nesting bound: exact-case name, space/tab
-/// indent and delimiter (a glued `-token` only where the
-/// parser reads it as the subpackage), and the argument
-/// shapes each section family opens on. Every other
-/// header -- case variant, punctuation/VT/FF delimiter,
+/// for the nesting bound: column-0 exact-case name
+/// (section headers are column-0 only; an indented
+/// header is body text, as `scan.rs` models), space/tab
+/// delimiter (a glued `-token` only where the parser
+/// reads it as the subpackage), and the argument shapes
+/// each section family opens on. Every other header --
+/// indented, case variant, punctuation/VT/FF delimiter,
 /// arguments a no-argument section does not take, the
 /// bare `%trigger`/`%filetrigger`/`%transfiletrigger`/
 /// `%verifyscript` forms the parser reads as macro
 /// statements, and `%package` -- opens nothing here,
 /// and declaration counting runs through it.
 fn proven_section_open(line: &str) -> bool {
-    let header = line.trim_start_matches(is_separator_whitespace);
-    let Some(rest) = header.strip_prefix('%') else {
+    let Some(rest) = line.strip_prefix('%') else {
         return false;
     };
     let name_end = rest
@@ -5094,11 +5110,11 @@ echo gcc
                 "(".repeat(300),
                 ")".repeat(300)
             ),
-            // Description prose does not nest, indented
-            // header included, and neither does a trigger
-            // scriptlet body.
-            format!("{HEAD}  %description\nRequires: {}foo\n", "(".repeat(600)),
-            format!("{HEAD}\t%description\nRequires: {}foo\n", "(".repeat(600)),
+            // Description prose does not nest, and neither
+            // does a trigger scriptlet body. An indented
+            // header opens no section (column-0 only), so
+            // it is not prose here; see the nesting-bound
+            // tests below.
             format!("{HEAD}%triggerin -- foo\necho {}\n", "(".repeat(600)),
         ] {
             parse_spec(&source).unwrap();
@@ -5161,10 +5177,11 @@ echo gcc
         }
         // Parentheses the parser does not recurse on do
         // not count: before the separator, with no
-        // separator, in the scriptlet body, and in
-        // description prose under an indented header. A
-        // VT before `%description` opens no description,
-        // so the dependency line after it still counts.
+        // separator, and in the scriptlet body. An
+        // indented `%description` opens no description
+        // (section headers are column-0 only), and
+        // neither does a VT before it, so the dependency
+        // line after either still counts.
         for source in [
             format!(
                 "%triggerin {}foo >= 1{} -- bar\n",
@@ -5177,14 +5194,15 @@ echo gcc
                 ")".repeat(600)
             ),
             format!("%triggerin -- foo\necho {}\n", "(".repeat(600)),
-            format!("  %description\nRequires: {}foo\n", "(".repeat(600)),
         ] {
             assert!(!nesting_past_bound(&source), "{source:.60?}");
         }
-        assert!(nesting_past_bound(&format!(
-            "\u{b}%description\nRequires: {}foo\n",
-            "(".repeat(513)
-        )));
+        for header in ["  %description", "\t%description", "\u{b}%description"] {
+            assert!(
+                nesting_past_bound(&format!("{header}\nRequires: {}foo\n", "(".repeat(513))),
+                "{header:?} indented header counts"
+            );
+        }
     }
 
     #[test]
@@ -5235,10 +5253,12 @@ echo gcc
         // declaration: punctuation/VT/FF delimiters, case
         // variants, arguments a no-argument section does
         // not take, bare forms the parser reads as macro
-        // statements, and argument shapes it drops all
-        // leave the following dependency counting. A
-        // section line a declaration continuation
-        // consumes opens nothing either.
+        // statements, argument shapes it drops, and
+        // indented headers (column-0 only) all leave the
+        // following dependency counting. A section line
+        // a declaration continuation consumes -- backslash
+        // alone or backslash plus trailing whitespace --
+        // opens nothing either.
         for header in [
             "%description.foo",
             "%description:foo",
@@ -5277,6 +5297,21 @@ echo gcc
             "BuildRequires: foo \\\n%description",
             "# comment \\\n%description",
             "Summary: foo \\\n%triggerin -- bar\necho hi",
+            // A backslash followed by trailing whitespace
+            // continues the declaration line the same way,
+            // so the consumed section line opens nothing.
+            "Summary: foo \\ \n%description",
+            "BuildRequires: foo \\ \t\n%description",
+            "# comment \\  \n%description",
+            "Summary: foo \\ \n%triggerin -- bar\necho hi",
+            // Indented section headers are body text:
+            // counting runs through them to the later
+            // dependency.
+            "  %description",
+            "\t%description -n sub",
+            " %prep",
+            "\t%files -n sub",
+            "  %changelog",
         ] {
             let past = format!("{header}\nRequires: {}foo\n", "(".repeat(513));
             assert!(nesting_past_bound(&past), "{header:?} past bound");
@@ -5292,12 +5327,12 @@ echo gcc
         )));
 
         // Proven section shapes end declaration counting:
-        // exact-case name, space/tab indent and delimiter,
+        // column-0 exact-case name, space/tab delimiter,
         // and the argument shapes the parser opens on.
         for header in [
             "%description",
-            "  %description sub",
-            "\t%description -n sub",
+            "%description sub",
+            "%description -n sub",
             "%description-foo",
             "%description -foo",
             "%files -n sub",

@@ -1645,57 +1645,96 @@ enum Replaced {
     Backup(PathBuf),
 }
 
+/// Outcome of restoring the made set: the names that
+/// actually restored, the names whose restore failed,
+/// and one failure line per failed step. A name is
+/// never both restored and failed.
+struct RestoreOutcome {
+    restored: Vec<String>,
+    failed: Vec<String>,
+    failures: Vec<String>,
+}
+
 /// Restore the pre-run shape of every made file,
 /// returning each failure instead of discarding it: a
 /// backup that could not rename back is named, so the
 /// only copy of the old file is never silently lost.
-fn restore_made(made: &[MadeFile]) -> Vec<String> {
-    fn clear(path: &Path, failures: &mut Vec<String>) {
-        if let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            failures.push(format!("cannot clear {}: {error}", path.display()));
+fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
+    fn clear(path: &Path, failures: &mut Vec<String>) -> bool {
+        match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                failures.push(format!("cannot clear {}: {error}", path.display()));
+                false
+            }
         }
     }
-    let mut failures = Vec::new();
+    let mut outcome = RestoreOutcome {
+        restored: Vec::new(),
+        failed: Vec::new(),
+        failures: Vec::new(),
+    };
     for file in made.iter().rev() {
+        let name = file
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let failures_before = outcome.failures.len();
         match &file.replaced {
-            Replaced::Absent => clear(&file.path, &mut failures),
+            Replaced::Absent => {
+                clear(&file.path, &mut outcome.failures);
+            }
             Replaced::Bytes { bytes, mode } => match write_atomic(&file.path, bytes) {
                 Ok(()) => {
                     if let Some(mode) = mode
                         && let Err(error) = set_mode(&file.path, *mode)
                     {
-                        failures.push(format!(
+                        outcome.failures.push(format!(
                             "cannot restore mode of {}: {error}",
                             file.path.display()
                         ));
                     }
                 }
-                Err(error) => {
-                    failures.push(format!("cannot restore {}: {error}", file.path.display()))
-                }
+                Err(error) => outcome
+                    .failures
+                    .push(format!("cannot restore {}: {error}", file.path.display())),
             },
             Replaced::Symlink(target) => {
-                clear(&file.path, &mut failures);
-                #[cfg(unix)]
-                if let Err(error) = std::os::unix::fs::symlink(target, &file.path) {
-                    failures.push(format!(
-                        "cannot restore symlink {}: {error}",
-                        file.path.display()
+                if !clear(&file.path, &mut outcome.failures) {
+                    outcome.failures.push(format!(
+                        "cannot restore symlink {} to {}: name could not be cleared",
+                        file.path.display(),
+                        target.display()
+                    ));
+                } else {
+                    #[cfg(unix)]
+                    if let Err(error) = std::os::unix::fs::symlink(target, &file.path) {
+                        outcome.failures.push(format!(
+                            "cannot restore symlink {}: {error}",
+                            file.path.display()
+                        ));
+                    }
+                    #[cfg(not(unix))]
+                    outcome.failures.push(format!(
+                        "cannot restore symlink {} to {} on this platform",
+                        file.path.display(),
+                        target.display()
                     ));
                 }
-                #[cfg(not(unix))]
-                failures.push(format!(
-                    "cannot restore symlink {} to {} on this platform",
-                    file.path.display(),
-                    target.display()
-                ));
             }
             Replaced::Backup(backup) => {
-                clear(&file.path, &mut failures);
-                if let Err(error) = std::fs::rename(backup, &file.path) {
-                    failures.push(format!(
+                if !clear(&file.path, &mut outcome.failures) {
+                    // Name the backup still holding the
+                    // only copy of the old file.
+                    outcome.failures.push(format!(
+                        "cannot restore {} from backup {}: name could not be cleared",
+                        file.path.display(),
+                        backup.display()
+                    ));
+                } else if let Err(error) = std::fs::rename(backup, &file.path) {
+                    outcome.failures.push(format!(
                         "cannot restore {} from backup {}: {error}",
                         file.path.display(),
                         backup.display()
@@ -1703,8 +1742,33 @@ fn restore_made(made: &[MadeFile]) -> Vec<String> {
                 }
             }
         }
+        if outcome.failures.len() == failures_before {
+            outcome.restored.push(name);
+        } else {
+            outcome.failed.push(name);
+        }
     }
-    failures
+    outcome.restored.reverse();
+    outcome.failed.reverse();
+    outcome
+}
+
+/// Roll back the made set and emit its machine record:
+/// `restored` names only files whose restore actually
+/// succeeded, `restore_failed` the rest, so the record
+/// never claims a restore the error beside it refutes.
+/// Returns the failure lines for the caller's error.
+fn rollback_record(ctx: &mut Context<'_>, record: &str, made: &[MadeFile]) -> Vec<String> {
+    let outcome = restore_made(made);
+    ctx.line(
+        serde_json::json!({
+            "record": record,
+            "restored": outcome.restored,
+            "restore_failed": outcome.failed,
+        })
+        .to_string(),
+    );
+    outcome.failures
 }
 
 /// Success path for moved-aside originals: the backups
@@ -2032,17 +2096,7 @@ fn sbom_generate(
         // A later format failing restores any
         // pre-existing sidecar this run replaced and
         // removes sidecars it created new.
-        let rollback = restore_made(&made);
-        ctx.line(
-            serde_json::json!({
-                "record": "sbom-generate",
-                "restored": made
-                    .iter()
-                    .map(|file| file.path.file_name().map(|name| name.to_string_lossy().into_owned()))
-                    .collect::<Vec<_>>(),
-            })
-            .to_string(),
-        );
+        let rollback = rollback_record(ctx, "sbom-generate", &made);
         if !rollback.is_empty() {
             result = result
                 .map_err(|error| format!("{error}; rollback incomplete: {}", rollback.join("; ")));
@@ -2190,17 +2244,7 @@ fn kiwi_container_postprocess(
         Ok(())
     })();
     if result.is_err() && !made.is_empty() {
-        let rollback = restore_made(&made);
-        ctx.line(
-            serde_json::json!({
-                "record": "kiwi-container-postprocess",
-                "restored": made
-                    .iter()
-                    .map(|file| file.path.file_name().map(|name| name.to_string_lossy().into_owned()))
-                    .collect::<Vec<_>>(),
-            })
-            .to_string(),
-        );
+        let rollback = rollback_record(ctx, "kiwi-container-postprocess", &made);
         if !rollback.is_empty() {
             result = result
                 .map_err(|error| format!("{error}; rollback incomplete: {}", rollback.join("; ")));
@@ -2912,6 +2956,43 @@ mod tests {
             PathBuf::from("target.json")
         );
         assert_eq!(std::fs::read(dir.join("target.json")).unwrap(), b"existing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_restore_is_named_failed_never_restored() {
+        let root = temp_root("restore-failed");
+        std::fs::write(root.join("kept.json"), b"new").unwrap();
+        std::fs::write(root.join("gone.json"), b"new").unwrap();
+        let made = vec![
+            MadeFile {
+                path: root.join("kept.json"),
+                replaced: Replaced::Bytes {
+                    bytes: b"old".to_vec(),
+                    mode: None,
+                },
+            },
+            // The backup is missing, so this restore
+            // cannot succeed.
+            MadeFile {
+                path: root.join("gone.json"),
+                replaced: Replaced::Backup(root.join("gone.json.backup")),
+            },
+        ];
+        let env = BTreeMap::new();
+        let mut ctx = Context {
+            root: &root,
+            env: &env,
+            log: String::new(),
+        };
+        let failures = rollback_record(&mut ctx, "sbom-generate", &made);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("gone.json"), "{failures:?}");
+        let record: serde_json::Value =
+            serde_json::from_str(ctx.log.lines().next().unwrap()).unwrap();
+        assert_eq!(record["restored"], serde_json::json!(["kept.json"]));
+        assert_eq!(record["restore_failed"], serde_json::json!(["gone.json"]));
+        assert_eq!(std::fs::read(root.join("kept.json")).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&root);
     }
 

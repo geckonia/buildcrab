@@ -1558,3 +1558,32 @@ fn legacy_expired_certificate_judged_at_signing_time() {
     let _ = dir;
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn legacy_refusal_and_unsupported_algorithm_diagnostics_are_exact() {
+    assert_eq!(
+        SigningError::LegacyAlgorithmRefused {
+            algorithm: "openpgp-rsa".to_owned(),
+            project: "home:example".to_owned(),
+            repository: "standard".to_owned(),
+        }
+        .to_string(),
+        "legacy algorithm openpgp-rsa is refused for home:example/standard: \
+         only named old-distro or PTF targets may use it"
+    );
+    // The unsupported-algorithm diagnostic is context-neutral:
+    // generation refuses before any keyring exists, so it must
+    // not claim a keyring holds no such keys.
+    assert_eq!(
+        KeyringError::UnsupportedAlgorithm {
+            algorithm: "rsa".to_owned(),
+        }
+        .to_string(),
+        "unsupported key algorithm rsa"
+    );
+    let dir = TempDir::new();
+    let path = dir.join("never-written.seed");
+    let error = generate_key_file("rsa", &path, "key-x", OLD_WINDOW).unwrap_err();
+    assert_eq!(error.to_string(), "unsupported key algorithm rsa");
+    assert!(!path.exists());
+}

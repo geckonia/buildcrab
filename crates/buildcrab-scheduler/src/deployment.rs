@@ -190,6 +190,16 @@ pub enum DeploymentError {
         /// Why it was refused.
         reason: String,
     },
+    /// A filesystem sync failed after the operation it was
+    /// making durable had already landed, so only durability
+    /// is in doubt: the stored value is not corrupt and the
+    /// operation is not retried.
+    Durability {
+        /// Path of the file whose move or write landed.
+        path: PathBuf,
+        /// What landed and which sync failed.
+        reason: String,
+    },
     /// A state value broke the service-state invariants or carries
     /// an unsupported version. On save nothing was written; on
     /// load the stored file is left untouched.
@@ -273,6 +283,9 @@ impl std::fmt::Display for DeploymentError {
             }
             DeploymentError::Corrupt { path, reason } => {
                 write!(f, "{}: corrupt: {reason}", path.display())
+            }
+            DeploymentError::Durability { path, reason } => {
+                write!(f, "{}: durability: {reason}", path.display())
             }
             DeploymentError::InvalidState { path, source } => {
                 write!(f, "{}: {source}", path.display())
@@ -684,7 +697,13 @@ impl DirectoryWorkerTransport {
             ));
         };
         match identity_state(original, identity)? {
-            IdentityState::Vanished => return Ok(()),
+            IdentityState::Vanished => {
+                // Already gone: it may never be enumerated
+                // again, so a standing failure recorded for it
+                // clears here instead of promising a retry.
+                self.clear_intake_failure(original);
+                return Ok(());
+            }
             IdentityState::Changed => {
                 return Err(DeploymentError::Conflict {
                     path: original.to_path_buf(),
@@ -705,14 +724,14 @@ impl DirectoryWorkerTransport {
         // a quarantine failure: the rename already landed.
         for dir in [self.outcomes_dir(), quarantine_dir] {
             if let Err(error) = sync(&dir, true) {
-                self.durability_failures.push(DeploymentError::corrupt(
-                    original,
-                    format!(
+                self.durability_failures.push(DeploymentError::Durability {
+                    path: original.to_path_buf(),
+                    reason: format!(
                         "quarantined to {} but syncing {} failed: {error}",
                         target.display(),
                         dir.display()
                     ),
-                ));
+                });
             }
         }
         Ok(())
@@ -735,6 +754,24 @@ impl DirectoryWorkerTransport {
         self.quarantine_failures.retain(
             |failure| !matches!(failure, DeploymentError::Corrupt { path, .. } if path == original),
         );
+    }
+
+    /// Drop recorded failures for paths a complete listing of
+    /// `outcomes/` no longer enumerates: the file disappeared
+    /// between polls and may never be enumerated again, so its
+    /// failure would otherwise stand forever. Only a complete
+    /// (untruncated) listing confirms disappearance; a capped
+    /// listing proves nothing about the paths it did not reach.
+    fn clear_vanished_intake_failures(&mut self, entries: &[PathBuf]) {
+        if self.quarantine_failures.is_empty() {
+            return;
+        }
+        let standing: std::collections::HashSet<&Path> =
+            entries.iter().map(PathBuf::as_path).collect();
+        self.quarantine_failures.retain(|failure| match failure {
+            DeploymentError::Corrupt { path, .. } => standing.contains(path.as_path()),
+            _ => true,
+        });
     }
 
     /// Record one standing intake file's failure, once per
@@ -765,6 +802,9 @@ impl WorkerTransport for DirectoryWorkerTransport {
         self.intake_refusal = None;
         let outcomes_dir = self.outcomes_dir();
         let (entries, truncated) = list_json_entries(&outcomes_dir)?;
+        if !truncated {
+            self.clear_vanished_intake_failures(&entries);
+        }
         let mut reports = Vec::new();
         let mut files = 0usize;
         let mut bytes_read = 0u64;
@@ -780,7 +820,13 @@ impl WorkerTransport for DirectoryWorkerTransport {
             // recorded, never discarding the parseable reports
             // already collected.
             let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES) {
-                Ok(RegularOpen::Missing) => continue,
+                Ok(RegularOpen::Missing) => {
+                    // Enumerated, then vanished before the open:
+                    // disappearance is confirmed, so a standing
+                    // failure for it clears.
+                    self.clear_intake_failure(&entry);
+                    continue;
+                }
                 Ok(RegularOpen::Symlink { identity }) => {
                     files += 1;
                     self.quarantine_or_record(
@@ -921,6 +967,9 @@ impl WorkerTransport for DirectoryWorkerTransport {
         // later pass once the batch ahead of it has drained.
         let outcomes_dir = self.outcomes_dir();
         let (entries, truncated) = list_json_entries(&outcomes_dir)?;
+        if !truncated {
+            self.clear_vanished_intake_failures(&entries);
+        }
         let mut candidates: Vec<(PathBuf, FileIdentity, OutcomeReport)> = Vec::new();
         let mut files = 0usize;
         let mut bytes_read = 0u64;
@@ -939,7 +988,10 @@ impl WorkerTransport for DirectoryWorkerTransport {
                 break;
             }
             let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES) {
-                Ok(RegularOpen::Missing) => continue,
+                Ok(RegularOpen::Missing) => {
+                    self.clear_intake_failure(&entry);
+                    continue;
+                }
                 Ok(RegularOpen::Symlink { .. })
                 | Ok(RegularOpen::NotRegular { .. })
                 | Ok(RegularOpen::TooLarge { .. }) => {
@@ -2658,14 +2710,49 @@ mod tests {
         );
         assert_eq!(transport.durability_failures().len(), 1);
         assert!(
-            transport.durability_failures()[0]
-                .to_string()
-                .contains("syncing"),
-            "{}",
+            matches!(
+                transport.durability_failures()[0],
+                DeploymentError::Durability { .. }
+            ),
+            "a post-rename sync failure is durability, not corruption: {}",
             transport.durability_failures()[0]
         );
+        let rendered = transport.durability_failures()[0].to_string();
+        assert!(rendered.contains("durability:"), "{rendered}");
+        assert!(rendered.contains("syncing"), "{rendered}");
+        assert!(!rendered.contains("corrupt"), "{rendered}");
         assert_eq!(transport.take_durability_failures().len(), 1);
         assert!(transport.durability_failures().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_of_vanished_entry_clears_its_standing_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-quarantine-vanished",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+        let original = transport.outcomes_dir().join("garbage.json");
+        fs::write(&original, b"not json").unwrap();
+        let identity = identity_of(&fs::symlink_metadata(&original).unwrap());
+        transport.record_intake_failure(&original, "earlier failure".to_owned());
+        assert_eq!(transport.quarantine_failures().len(), 1);
+
+        // The entry vanishes after being judged, before the
+        // quarantine rename: nothing is quarantined and the
+        // standing failure clears with the disappearance.
+        fs::remove_file(&original).unwrap();
+        transport
+            .quarantine(&original, "outcome does not parse".to_owned(), identity)
+            .unwrap();
+        assert!(transport.quarantined().is_empty());
+        assert!(
+            transport.quarantine_failures().is_empty(),
+            "a vanished entry leaves no standing failure"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

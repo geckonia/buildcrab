@@ -2654,20 +2654,27 @@ tier_packages() {
         let dir = tempfile::tempdir().unwrap();
         let started = dir.path().join("child-started");
         let marker = dir.path().join("child-survived");
-        // The grandchild proves it started (and the child
-        // waits for that proof) before either sleeps, so
-        // a Python that cannot start or a child that
-        // exits with an error cannot pass as a timeout:
-        // the diagnostic must name the bound and the
-        // started marker must exist.
+        // The grandchild proves it started by recording
+        // its pid (and the child waits for that proof)
+        // before either sleeps, so a Python that cannot
+        // start or a child that exits with an error
+        // cannot pass as a timeout: the diagnostic must
+        // name the bound and the started marker must
+        // exist. Termination is then checked on the pid
+        // directly: the grandchild sleeps far past the
+        // poll deadline, so a survivor is still alive
+        // when the deadline expires whenever it started,
+        // instead of the assertion racing its marker
+        // delay against the timeout.
         let script = format!(
             "import pathlib, subprocess, sys, time\n\
              subprocess.Popen([sys.executable, '-c', \
-             'import time, pathlib; \
-             pathlib.Path({started:?}).write_text(\"x\"); \
-             time.sleep(4); \
+             'import os, time, pathlib; \
+             pathlib.Path({started:?}).write_text(str(os.getpid())); \
+             time.sleep(30); \
              pathlib.Path({marker:?}).write_text(\"x\")'])\n\
-             while not pathlib.Path({started:?}).exists():\n\
+             while not (pathlib.Path({started:?}).exists() \
+             and pathlib.Path({started:?}).read_text().strip()):\n\
              \x20   time.sleep(0.01)\n\
              time.sleep(30)\n",
             started = started.to_string_lossy(),
@@ -2684,8 +2691,35 @@ tier_packages() {
             error.contains("exceeded the 2s bound"),
             "not the timeout diagnostic: {error}"
         );
-        assert!(started.exists(), "grandchild never started");
-        std::thread::sleep(Duration::from_millis(3000));
+        let pid = std::fs::read_to_string(&started)
+            .unwrap_or_else(|error| panic!("grandchild never started: {error}"));
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "grandchild never started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // A zombie orphan not yet reaped still answers
+            // kill -0; its ps state gives it away.
+            let alive = match std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+            {
+                Ok(output) => {
+                    output.status.success()
+                        && !String::from_utf8_lossy(&output.stdout)
+                            .trim()
+                            .starts_with('Z')
+                }
+                Err(error) => panic!("ps failed: {error}"),
+            };
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "harness grandchild {pid} outlived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!marker.exists(), "harness child outlived the timeout");
     }
 }

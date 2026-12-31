@@ -29,7 +29,7 @@ Perl/shell. Consequences:
 A Rust engine implementing only the premise, sold as an obs-build
 worker-engine replacement — not an OBS backend replacement.
 The engine does not schedule, sign, or publish; the scheduler and
-publisher decision core is `buildcrab-scheduler`
+publisher implementation is `buildcrab-scheduler`
 ([`scheduler-publisher.md`](scheduler-publisher.md)) and signing
 stays with the signer. bs_worker is the OBS-side engine caller;
 geectl is the local caller surface specified in
@@ -118,7 +118,7 @@ table below is remaining scope.
 | Fleet deployment/scaling | Helm + Kubernetes |
 | Signing | OBS bs_signer, after worker return; engine never sees keys |
 | Publishing decision, publish-set model | `buildcrab-scheduler`; repo-format metadata writers consume the model |
-| Scheduling, dispatch, constraints | `buildcrab-scheduler` decision core and in-process service loop; deployment, storage, and transport are caller concerns |
+| Scheduling, dispatch, constraints | `buildcrab-scheduler` decision core, service loop, and concrete file deployment (atomic state store, directory worker transport, cadence driver) |
 | Source/binary transport, result upload | bs_worker |
 
 ### Spec document model boundary

@@ -5118,14 +5118,13 @@ fn kiwi_pin_docker(
     let mut pinned_configs: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut config_diffs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for entry in &judged {
-        let diffs: Vec<(String, String)> = entry
-            .layers
-            .iter()
-            .map(|path| {
-                let layer = &pinned_layers[path];
-                (layer.diff_in.clone(), layer.diff_out.clone())
-            })
-            .collect();
+        let mut diffs: Vec<(String, String)> = Vec::new();
+        for path in &entry.layers {
+            let layer = pinned_layers
+                .get(path)
+                .ok_or_else(|| format!("{label}: layer {path} carries no pinned form; refusing"))?;
+            diffs.push((layer.diff_in.clone(), layer.diff_out.clone()));
+        }
         if let Some(seen) = config_diffs.get(&entry.config) {
             if *seen != diffs {
                 return Err(format!(
@@ -5141,23 +5140,32 @@ fn kiwi_pin_docker(
     }
     // Rewrite the manifest entries onto final paths.
     for (entry, judged_entry) in entries.iter_mut().zip(&judged) {
-        let entry = entry.as_object_mut().expect("judged object");
-        entry.insert(
-            "Config".into(),
-            serde_json::Value::String(pinned_configs[&judged_entry.config].0.clone()),
-        );
-        entry.insert(
-            "Layers".into(),
-            serde_json::Value::Array(
-                judged_entry
-                    .layers
-                    .iter()
-                    .map(|path| {
-                        serde_json::Value::String(kiwi_layer_final_path(path, &pinned_layers[path]))
-                    })
-                    .collect(),
-            ),
-        );
+        let entry = entry.as_object_mut().ok_or_else(|| {
+            format!(
+                "{label}: manifest entry for config {} is not an object; refusing",
+                judged_entry.config
+            )
+        })?;
+        let config_final = pinned_configs
+            .get(&judged_entry.config)
+            .map(|pinned| pinned.0.clone())
+            .ok_or_else(|| {
+                format!(
+                    "{label}: config {} carries no pinned form; refusing",
+                    judged_entry.config
+                )
+            })?;
+        entry.insert("Config".into(), serde_json::Value::String(config_final));
+        let mut layer_finals = Vec::new();
+        for path in &judged_entry.layers {
+            let layer = pinned_layers
+                .get(path)
+                .ok_or_else(|| format!("{label}: layer {path} carries no pinned form; refusing"))?;
+            layer_finals.push(serde_json::Value::String(kiwi_layer_final_path(
+                path, layer,
+            )));
+        }
+        entry.insert("Layers".into(), serde_json::Value::Array(layer_finals));
     }
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (path, layer) in &pinned_layers {
@@ -5190,7 +5198,10 @@ fn kiwi_pin_docker(
         .cloned()
         .collect();
     for name in legacy {
-        let source = wrapper.files[&name].clone();
+        let source =
+            wrapper.files.get(&name).cloned().ok_or_else(|| {
+                format!("{label}: legacy member {name} carries no spool; refusing")
+            })?;
         let member_label = format!("{label} member {name}");
         if name.ends_with("/json") {
             let mut document = kiwi_read_json(&source, &member_label)?;
@@ -5476,7 +5487,12 @@ fn kiwi_pin_oci(
             .collect();
         let pinned_layers = kiwi_pin_layers(wrapper, &layer_paths, epoch, label)?;
         for judged in &judged_layers {
-            let layer = &pinned_layers[&judged.member];
+            let layer = pinned_layers.get(&judged.member).ok_or_else(|| {
+                format!(
+                    "{manifest_label}: layer {} carries no pinned form; refusing",
+                    judged.member
+                )
+            })?;
             if layer.gzip != judged.gzip {
                 return Err(format!(
                     "{manifest_label}: layer {} stored shape does not match \
@@ -5491,50 +5507,58 @@ fn kiwi_pin_oci(
                 label,
             )?;
         }
-        let diffs: Vec<(String, String)> = layer_paths
-            .iter()
-            .map(|path| {
-                let layer = &pinned_layers[path];
-                (layer.diff_in.clone(), layer.diff_out.clone())
-            })
-            .collect();
+        let mut diffs: Vec<(String, String)> = Vec::new();
+        for path in &layer_paths {
+            let layer = pinned_layers.get(path).ok_or_else(|| {
+                format!("{manifest_label}: layer {path} carries no pinned form; refusing")
+            })?;
+            diffs.push((layer.diff_in.clone(), layer.diff_out.clone()));
+        }
         let (config_final, config_spool) =
             kiwi_pin_config_member(wrapper, &config_member, &diffs, epoch, label)?;
         let config_final_digest = kiwi_blob_digest(&config_final)
-            .expect("oci config renames as a blob")
-            .to_owned();
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "{manifest_label}: pinned config {config_final} is not a blob \
+                     member; refusing"
+                )
+            })?;
         let config_final_size = std::fs::metadata(&config_spool)
             .map(|meta| meta.len())
             .unwrap_or(0);
         kiwi_insert_final(&mut final_files, config_final, config_spool, label)?;
         // Rewrite the manifest descriptors.
         let manifest_object = kiwi_json_object(&mut manifest, &manifest_label)?;
-        if let Some(config) = manifest_object
+        let config = manifest_object
             .get_mut("config")
             .and_then(|value| value.as_object_mut())
-        {
-            config.insert(
-                "digest".into(),
-                serde_json::Value::String(format!("sha256:{config_final_digest}")),
-            );
-            config.insert("size".into(), serde_json::Value::from(config_final_size));
-            kiwi_pin_created_annotation(config, "annotations", epoch, &manifest_label)?;
-        }
-        if let Some(layers) = manifest_object
+            .ok_or_else(|| {
+                format!("{manifest_label}: config descriptor is not an object; refusing")
+            })?;
+        config.insert(
+            "digest".into(),
+            serde_json::Value::String(format!("sha256:{config_final_digest}")),
+        );
+        config.insert("size".into(), serde_json::Value::from(config_final_size));
+        kiwi_pin_created_annotation(config, "annotations", epoch, &manifest_label)?;
+        let layers = manifest_object
             .get_mut("layers")
             .and_then(|value| value.as_array_mut())
-        {
-            for (slot, path) in layers.iter_mut().zip(&layer_paths) {
-                let layer = &pinned_layers[path];
-                if let Some(slot) = slot.as_object_mut() {
-                    slot.insert(
-                        "digest".into(),
-                        serde_json::Value::String(format!("sha256:{}", layer.stored_digest)),
-                    );
-                    slot.insert("size".into(), serde_json::Value::from(layer.stored_size));
-                    kiwi_pin_created_annotation(slot, "annotations", epoch, &manifest_label)?;
-                }
-            }
+            .ok_or_else(|| format!("{manifest_label}: layers is not an array; refusing"))?;
+        for (slot, path) in layers.iter_mut().zip(&layer_paths) {
+            let layer = pinned_layers.get(path).ok_or_else(|| {
+                format!("{manifest_label}: layer {path} carries no pinned form; refusing")
+            })?;
+            let slot = slot.as_object_mut().ok_or_else(|| {
+                format!("{manifest_label}: layer descriptor for {path} is not an object; refusing")
+            })?;
+            slot.insert(
+                "digest".into(),
+                serde_json::Value::String(format!("sha256:{}", layer.stored_digest)),
+            );
+            slot.insert("size".into(), serde_json::Value::from(layer.stored_size));
+            kiwi_pin_created_annotation(slot, "annotations", epoch, &manifest_label)?;
         }
         let manifest_bytes = kiwi_canonical_json(&manifest);
         let manifest_digest = kiwi_hex(&Sha256::digest(&manifest_bytes));
@@ -5829,7 +5853,12 @@ fn kiwi_pin_zip_nested(
                     .map_err(|error| format!("{member_label}: cannot recompress: {error}"))?;
             }
         }
-        _ => unreachable!("judged nested kind"),
+        other => {
+            return Err(format!(
+                "{label}: nested archive member {name} carries unmodelled \
+                 kind {other}; refusing"
+            ));
+        }
     }
     Ok(Some(spool))
 }
@@ -6278,8 +6307,14 @@ fn pin_tree(
                         &file.rel,
                     )?
                     .into_bytes();
-                    let pinned =
-                        pc_gzip_pinned(&bytes, &pinned_open, canonical, epoch, pinned_open != open);
+                    let pinned = pc_gzip_pinned(
+                        &bytes,
+                        &pinned_open,
+                        canonical,
+                        epoch,
+                        pinned_open != open,
+                        &file.rel,
+                    )?;
                     open_bytes.insert(file.path.clone(), pinned_open);
                     if pinned != bytes {
                         rewrites.insert(file.path.clone(), PcRewrite::Bytes(pinned));
@@ -6321,7 +6356,14 @@ fn pin_tree(
         let pinned = pc_repomd_data_updates(&pinned, file, &files, &rewrites, &open_bytes)?;
         let pinned_open = pinned.into_bytes();
         let pinned = if gz {
-            pc_gzip_pinned(&bytes, &pinned_open, canonical, epoch, pinned_open != open)
+            pc_gzip_pinned(
+                &bytes,
+                &pinned_open,
+                canonical,
+                epoch,
+                pinned_open != open,
+                &file.rel,
+            )?
         } else {
             pinned_open
         };
@@ -6354,7 +6396,10 @@ fn pin_tree(
         let mut changed = false;
         for file in &checksum_files {
             let PcKind::Checksum(algo) = file.kind else {
-                unreachable!()
+                return Err(format!(
+                    "{}: checksum sidecar carries an unmodelled kind; refusing",
+                    file.rel
+                ));
             };
             let original = pc_read_bounded(&file.path, &file.rel)?;
             let planned = pc_pin_checksum(
@@ -6416,7 +6461,12 @@ fn pin_tree(
         let file = files
             .iter()
             .find(|file| &file.path == path)
-            .expect("rewrite names a collected file");
+            .ok_or_else(|| {
+                format!(
+                    "{}: planned rewrite names no collected file; refusing",
+                    path.display()
+                )
+            })?;
         match rewrite {
             PcRewrite::Bytes(bytes) => {
                 pc_write_atomic_mode(path, bytes, file.mode, owner)?;
@@ -7602,7 +7652,11 @@ fn pc_gzip_open(bytes: &[u8], rel: &str, epoch: u64) -> Result<(Vec<u8>, bool), 
         {
             return Err(format!("{rel}: unmodelled gzip header shape; refusing"));
         }
-        let mtime = u32::from_le_bytes(remaining[4..8].try_into().unwrap());
+        let mtime = u32::from_le_bytes(
+            remaining[4..8]
+                .try_into()
+                .map_err(|_| format!("{rel}: unmodelled gzip header shape; refusing"))?,
+        );
         canonical &= remaining[3] == 0
             && u64::from(mtime) == epoch
             && remaining[8] == 0
@@ -7637,17 +7691,20 @@ fn pc_gzip_pinned(
     canonical: bool,
     epoch: u64,
     open_changed: bool,
-) -> Vec<u8> {
+    rel: &str,
+) -> Result<Vec<u8>, String> {
     if canonical && !open_changed {
-        return original.to_vec();
+        return Ok(original.to_vec());
     }
     let mut encoder = flate2::GzBuilder::new()
         .mtime(epoch.min(u64::from(u32::MAX)) as u32)
         .write(Vec::new(), flate2::Compression::default());
     encoder
         .write_all(pinned_open)
-        .expect("gzip into memory cannot fail");
-    encoder.finish().expect("gzip into memory cannot fail")
+        .map_err(|error| format!("{rel}: cannot recompress gzip member: {error}; refusing"))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("{rel}: cannot recompress gzip member: {error}; refusing"))
 }
 
 fn pc_normalize_path(path: &Path) -> PathBuf {
@@ -8377,9 +8434,23 @@ fn pc_iso_patch(
     }
 }
 
+fn pc_iso_field<'a, const N: usize>(
+    bytes: &'a [u8],
+    rel: &str,
+    what: &str,
+) -> Result<&'a [u8; N], String> {
+    bytes.try_into().map_err(|_| {
+        format!(
+            "{rel}: unmodelled iso {what} (field length {} != {N}); refusing",
+            bytes.len()
+        )
+    })
+}
+
 fn pc_iso_both32(bytes: &[u8], rel: &str, what: &str) -> Result<u32, String> {
-    let little = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let big = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    let bytes: &[u8; 8] = pc_iso_field(bytes, rel, what)?;
+    let little = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let big = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if little != big {
         return Err(format!(
             "{rel}: unmodelled iso {what} (both-endian halves disagree); refusing"
@@ -8389,8 +8460,9 @@ fn pc_iso_both32(bytes: &[u8], rel: &str, what: &str) -> Result<u32, String> {
 }
 
 fn pc_iso_both16(bytes: &[u8], rel: &str, what: &str) -> Result<u16, String> {
-    let little = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
-    let big = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+    let bytes: &[u8; 4] = pc_iso_field(bytes, rel, what)?;
+    let little = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let big = u16::from_be_bytes([bytes[2], bytes[3]]);
     if little != big {
         return Err(format!(
             "{rel}: unmodelled iso {what} (both-endian halves disagree); refusing"
@@ -13237,6 +13309,32 @@ echo ok
                 "{shape}: checksum regenerated: {repomd}"
             );
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn productcompose_iso_both_endian_field_length_diagnostic() {
+        // A field of the wrong length refuses with its
+        // actual length named, shorter or longer alike.
+        for (bytes, expected) in [
+            (&[0u8; 7][..], "field length 7 != 8"),
+            (&[0u8; 9][..], "field length 9 != 8"),
+        ] {
+            let error = pc_iso_both32(bytes, "disc.iso", "volume size").unwrap_err();
+            assert_eq!(
+                error,
+                format!("disc.iso: unmodelled iso volume size ({expected}); refusing")
+            );
+        }
+        for (bytes, expected) in [
+            (&[0u8; 3][..], "field length 3 != 4"),
+            (&[0u8; 5][..], "field length 5 != 4"),
+        ] {
+            let error = pc_iso_both16(bytes, "disc.iso", "logical block size").unwrap_err();
+            assert_eq!(
+                error,
+                format!("disc.iso: unmodelled iso logical block size ({expected}); refusing")
+            );
         }
     }
 }

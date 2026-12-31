@@ -151,12 +151,13 @@ pub fn judge_duplicate_json_keys(bytes: &[u8], label: &str) -> Result<(), String
                         let Some(key) = self.string() else {
                             return Ok(false);
                         };
-                        if !keys.insert(key.clone()) {
+                        if keys.contains(&key) {
                             return Err(format!(
                                 "{label}: duplicate json key {key:?}; refusing \
                                  instead of collapsing it in canonical rendering"
                             ));
                         }
+                        keys.insert(key);
                         if self.peek() != Some(b':') {
                             return Ok(false);
                         }
@@ -1861,5 +1862,97 @@ mod tests {
         ] {
             assert!(strip_payload_threads(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn duplicate_json_keys_judge_escape_equivalence() {
+        for document in [
+            br#"{"a":1,"a":2}"#.as_slice(),
+            br#"{"a":1,"\u0061":2}"#.as_slice(),
+            br#"{"a\nb":1,"a\u000ab":2}"#.as_slice(),
+            br#"{"a\/b":1,"a/b":2}"#.as_slice(),
+            br#"{"a\"b":1,"a\u0022b":2}"#.as_slice(),
+            r#"{"\ud83d\ude00":1,"😀":2}"#.as_bytes(),
+            br#"{"a":1,"a":}"#.as_slice(),
+        ] {
+            let error = judge_duplicate_json_keys(document, "manifest.json").unwrap_err();
+            assert!(
+                error.contains("manifest.json: duplicate json key"),
+                "{error}"
+            );
+        }
+        // Distinct keys that merely share a prefix, and
+        // key-shaped text inside a string value, stand.
+        for document in [
+            br#"{"a":1,"ab":2,"b":3}"#.as_slice(),
+            br#"{"a":"{\"a\":1,\"a\":2}"}"#.as_slice(),
+            br#"{"a":true,"b":null,"c":-1.5e10}"#.as_slice(),
+            br#"{}"#.as_slice(),
+            br#"[]"#.as_slice(),
+        ] {
+            judge_duplicate_json_keys(document, "manifest.json").unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_json_keys_scope_per_object() {
+        // The same name in sibling or nested objects is
+        // not a duplicate; only one object repeating a
+        // name refuses, at any nesting depth judged.
+        judge_duplicate_json_keys(
+            br#"{"a":{"a":1},"b":[{"a":2},{"a":3}],"c":{"b":{"a":4}}}"#,
+            "manifest.json",
+        )
+        .unwrap();
+        for document in [
+            br#"{"a":{"b":1,"b":2}}"#.as_slice(),
+            br#"[{"a":1},{"b":2,"b":3}]"#.as_slice(),
+            br#"{"a":[{"b":{"c":1,"c":2}}]}"#.as_slice(),
+        ] {
+            assert!(
+                judge_duplicate_json_keys(document, "manifest.json").is_err(),
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_json_keys_leave_malformed_to_the_parser() {
+        // The scan judges keys only: malformed JSON
+        // stands here and refuses at the parser, never
+        // as a duplicate-key error.
+        for document in [
+            br#"{"a":}"#.as_slice(),
+            br#"{"a" 1}"#.as_slice(),
+            br#"{"a":1"#.as_slice(),
+            br#"{"a":"unterminated}"#.as_slice(),
+            br#"{"a\xb":1}"#.as_slice(),
+            b"not json".as_slice(),
+            b"".as_slice(),
+            b"  ".as_slice(),
+        ] {
+            judge_duplicate_json_keys(document, "manifest.json").unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_json_keys_depth_cutoff() {
+        // A duplicate inside the judged depth refuses;
+        // past the depth cutoff the scan stands down
+        // instead of recursing without bound, and the
+        // parser's own nesting limit refuses the shape.
+        let nested = |depth: usize| {
+            format!(
+                "{}{}{}",
+                "[".repeat(depth),
+                r#"{"a":1,"a":2}"#,
+                "]".repeat(depth)
+            )
+        };
+        assert!(judge_duplicate_json_keys(nested(100).as_bytes(), "deep.json").is_err());
+        assert!(judge_duplicate_json_keys(nested(255).as_bytes(), "deep.json").is_err());
+        judge_duplicate_json_keys(nested(256).as_bytes(), "deep.json").unwrap();
+        judge_duplicate_json_keys(nested(300).as_bytes(), "deep.json").unwrap();
     }
 }

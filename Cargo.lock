@@ -481,6 +481,7 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+ "winapi-util",
  "zip",
 ]
 

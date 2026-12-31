@@ -7388,6 +7388,9 @@ mod tests {
         assert!(error.message.contains("host"), "{error}");
     }
 
+    // Bind-mount host roots are POSIX paths; the
+    // container executor refuses a Windows host root.
+    #[cfg(unix)]
     #[test]
     fn container_probes_and_invocation_share_one_deadline() {
         use crate::install::OutputCapture;

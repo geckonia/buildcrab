@@ -1006,7 +1006,7 @@ fn proven_section_open(line: &str) -> bool {
         // `-n` with its token.
         "description" | "sepolicy" => match tokens.as_slice() {
             [] => true,
-            [token] => *token != "-n" && plain_section_token(token),
+            [token] => !token.starts_with("-n") && plain_section_token(token),
             ["-n", token] => plain_section_token(token),
             _ => false,
         },
@@ -5260,6 +5260,10 @@ echo gcc
             "%filetrigger",
             "%transfiletrigger",
             "%description -n",
+            "%description -nfoo",
+            "%description-nfoo",
+            "%sepolicy -nfoo",
+            "%sepolicy-nfoo",
             "%description -n sub extra",
             "%description sub extra",
             "%description -- sub",

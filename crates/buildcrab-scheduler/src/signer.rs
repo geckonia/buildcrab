@@ -29,10 +29,6 @@ use crate::{PublishSet, SchedulerError, validate_name};
 /// A format change gets a new header, never a silent reinterpretation.
 const RECORD_HEADER: &str = "buildcrab-publish-signature-v1";
 
-/// Legacy OpenPGP algorithm names, judged by the target policy
-/// below. The keyring module owns their custody and encodings.
-pub(crate) const LEGACY_ALGORITHMS: [&str; 2] = ["openpgp-rsa", "openpgp-dsa"];
-
 /// Baked-in algorithm policy: which algorithms may sign or
 /// verify a publish target, judged from the target identity the
 /// signed index itself binds (`project`/`repository`).
@@ -55,7 +51,12 @@ pub fn algorithm_allowed_for_publish_target(
     project: &str,
     repository: &str,
 ) -> bool {
-    if !LEGACY_ALGORITHMS.contains(&algorithm) {
+    let normalized_algorithm: String = algorithm
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !matches!(normalized_algorithm.as_str(), "openpgprsa" | "openpgpdsa") {
         return true;
     }
     let tokens: Vec<String> = format!("{project} {repository}")
@@ -70,13 +71,17 @@ pub fn algorithm_allowed_for_publish_target(
             .windows(2)
             .any(|window| window[0] == first && window[1] == second)
     };
-    let modern = has("factory")
-        || has("tumbleweed")
-        || has("slowroll")
-        || has("leap16")
+    // Glued spellings (Factory2024, SLES16SP1, Leap160) name
+    // the same modern targets as separated ones; judge prefixes
+    // so spelling cannot flip the mixed-target refusal.
+    let glued = |prefix: &str| tokens.iter().any(|token| token.starts_with(prefix));
+    let modern = glued("factory")
+        || glued("tumbleweed")
+        || glued("slowroll")
+        || glued("leap16")
         || pair("leap", "16")
-        || has("sle16")
-        || has("sles16")
+        || glued("sle16")
+        || glued("sles16")
         || pair("sle", "16")
         || pair("sles", "16");
     if modern {
@@ -84,15 +89,15 @@ pub fn algorithm_allowed_for_publish_target(
     }
     has("ptf")
         || has("ptfs")
-        || has("sle11")
-        || has("sle12")
-        || has("sles11")
-        || has("sles12")
+        || glued("sle11")
+        || glued("sle12")
+        || glued("sles11")
+        || glued("sles12")
         || pair("sle", "11")
         || pair("sle", "12")
         || pair("sles", "11")
         || pair("sles", "12")
-        || has("leap15")
+        || glued("leap15")
         || pair("leap", "15")
 }
 
@@ -185,6 +190,12 @@ pub trait Verifier {
     /// True when `signature` is this key's signature over `payload`.
     /// A malformed signature is false, never a panic or a pass.
     fn verify(&self, payload: &[u8], signature: &[u8]) -> bool;
+    /// Verify judging key expiry/revocation at `signed_at`, for
+    /// verifiers whose material carries its own expiry. The
+    /// default judges as [`Verifier::verify`] does.
+    fn verify_at(&self, payload: &[u8], signature: &[u8], _signed_at: i64) -> bool {
+        self.verify(payload, signature)
+    }
 }
 
 /// One signature over one publish set's canonical index.
@@ -385,7 +396,7 @@ pub fn verify_publish_set<V: Verifier + ?Sized>(
     let Some(signature) = decode_hex(&record.signature) else {
         return Err(SigningError::SignatureInvalid);
     };
-    if verifier.verify(payload.as_bytes(), &signature) {
+    if verifier.verify_at(payload.as_bytes(), &signature, record.signed_at) {
         Ok(())
     } else {
         Err(SigningError::SignatureInvalid)

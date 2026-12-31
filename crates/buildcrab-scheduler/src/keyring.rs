@@ -23,7 +23,8 @@
 //!
 //! The stored `public_key` is lowercase hex whose decoding the
 //! entry's `algorithm` selects, defined per algorithm (Ed25519:
-//! the raw 32-byte public key). It is deliberately not SPKI DER:
+//! the raw 32-byte public key; legacy OpenPGP: the binary
+//! certificate). It is deliberately not SPKI DER:
 //! the algorithm is already bound in the entry and in every signed
 //! payload, so an SPKI wrapper would only duplicate that binding
 //! in a second place that must then be cross-checked against the
@@ -142,6 +143,10 @@ impl KeyAlgorithm {
         }
     }
 
+    fn is_legacy_openpgp(self) -> bool {
+        matches!(self, KeyAlgorithm::OpenPgpRsa | KeyAlgorithm::OpenPgpDsa)
+    }
+
     fn name(self) -> &'static str {
         match self {
             KeyAlgorithm::Ed25519 => ED25519_ALGORITHM,
@@ -231,7 +236,7 @@ impl KeyAlgorithm {
                 let Some(bytes) = decode_hex_bounded(public_key, MAX_OPENPGP_CERT_BYTES) else {
                     return false;
                 };
-                openpgp_verify(self, &bytes, payload, signature)
+                openpgp_verify_at(self, &bytes, payload, signature, None)
             }
         }
     }
@@ -499,6 +504,19 @@ impl Verifier for PublicKeyEntry {
         };
         algorithm.verify(&self.public_key, payload, signature)
     }
+
+    fn verify_at(&self, payload: &[u8], signature: &[u8], signed_at: i64) -> bool {
+        let Some(algorithm) = KeyAlgorithm::from_name(&self.algorithm) else {
+            return false;
+        };
+        if algorithm.is_legacy_openpgp() {
+            let Some(bytes) = decode_hex_bounded(&self.public_key, MAX_OPENPGP_CERT_BYTES) else {
+                return false;
+            };
+            return openpgp_verify_at(algorithm, &bytes, payload, signature, Some(signed_at));
+        }
+        algorithm.verify(&self.public_key, payload, signature)
+    }
 }
 
 /// One Ed25519 private key held in a seed file. The secret never
@@ -619,7 +637,9 @@ impl Signer for Ed25519FileSigner {
 struct ListedOpenPgpKey {
     record: String,
     trust: String,
+    bits: u32,
     algorithm_id: u32,
+    created: i64,
     capabilities: String,
     fingerprint: Option<String>,
 }
@@ -633,7 +653,9 @@ fn parse_openpgp_listing(text: &str) -> Vec<ListedOpenPgpKey> {
                 keys.push(ListedOpenPgpKey {
                     record: record.to_owned(),
                     trust: fields[1].to_owned(),
+                    bits: fields[2].parse().unwrap_or(0),
                     algorithm_id: fields[3].parse().unwrap_or(0),
+                    created: fields[5].parse().unwrap_or(0),
                     capabilities: fields[11].to_owned(),
                     fingerprint: None,
                 });
@@ -669,14 +691,13 @@ fn key_algorithm_from_openpgp_id(id: u32) -> Option<KeyAlgorithm> {
 }
 
 fn listed_key_can_sign(key: &ListedOpenPgpKey) -> bool {
-    // Primary lines aggregate capabilities in uppercase; subkey
-    // lines carry their own in lowercase. Revoked or expired keys
-    // never count, however capable they once were.
-    !matches!(key.trust.as_str(), "r" | "e")
-        && key
-            .capabilities
-            .bytes()
-            .any(|cap| cap == b's' || cap == b'S')
+    // Primary lines carry own capabilities in lowercase and the
+    // aggregate over subkeys in uppercase; only lowercase 's'
+    // is this key's own signing capability. Revoked keys never
+    // count. Expired keys still identify the certificate's
+    // algorithm and fingerprints: expiry is judged at signing
+    // time, so a record signed before expiry keeps verifying.
+    key.trust != "r" && key.capabilities.bytes().any(|cap| cap == b's')
 }
 
 /// A private temporary GnuPG home, removed on drop. Verification
@@ -716,6 +737,14 @@ impl TempGpgHome {
 
 impl Drop for TempGpgHome {
     fn drop(&mut self) {
+        // Stop the home's agent instead of leaving it to linger.
+        let _ = Command::new("gpgconf")
+            .arg("--homedir")
+            .arg(&self.path)
+            .args(["--kill", "agent"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -729,7 +758,17 @@ fn run_gpg(
     arguments: &[&str],
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
-    let mut command = Command::new("gpg");
+    // System GnuPG by absolute path where one exists, so a
+    // PATH-planted binary never judges signatures.
+    let program = [
+        "/usr/bin/gpg",
+        "/usr/local/bin/gpg",
+        "/opt/homebrew/bin/gpg",
+    ]
+    .into_iter()
+    .find(|candidate| Path::new(candidate).is_file())
+    .unwrap_or("gpg");
+    let mut command = Command::new(program);
     command
         .arg("--homedir")
         .arg(home)
@@ -751,9 +790,45 @@ fn run_gpg(
             .write_all(input)
             .map_err(|error| format!("cannot write to gpg: {error}"))?;
     }
-    child
-        .wait_with_output()
-        .map_err(|error| format!("cannot wait for gpg: {error}"))
+    // Bounded capture and a hard timeout: a wedged or spewing
+    // gpg fails closed instead of hanging custody or filling
+    // memory. Reader threads cap each stream.
+    fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = reader
+                .by_ref()
+                .take((MAX_OPENPGP_CERT_BYTES + MAX_OPENPGP_SIGNATURE_BYTES) as u64)
+                .read_to_end(&mut buffer);
+            buffer
+        })
+    }
+    let stdout = child.stdout.take().map(read_bounded);
+    let stderr = child.stderr.take().map(read_bounded);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("gpg timed out".to_owned());
+            }
+            Err(error) => return Err(format!("cannot wait for gpg: {error}")),
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default(),
+        stderr: stderr
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default(),
+    })
 }
 
 fn gpg_listing(home: &Path, arguments: &[&str]) -> Result<Vec<ListedOpenPgpKey>, String> {
@@ -790,9 +865,25 @@ fn inspect_openpgp_certificate(
     if keys.iter().filter(|key| key.record == "pub").count() != 1 {
         return None;
     }
-    let mut algorithms = keys
+    // Size floors: RSA below 2048 is refused even as legacy
+    // accommodation; DSA1024 is the named old-distro shape and
+    // stays, below that nothing counts.
+    let signing: Vec<&ListedOpenPgpKey> = keys
         .iter()
         .filter(|key| listed_key_can_sign(key))
+        .filter(|key| key_algorithm_from_openpgp_id(key.algorithm_id).is_some())
+        .collect();
+    if signing.iter().any(
+        |key| match key_algorithm_from_openpgp_id(key.algorithm_id) {
+            Some(KeyAlgorithm::OpenPgpRsa) => key.bits < 2048,
+            Some(KeyAlgorithm::OpenPgpDsa) => key.bits < 1024,
+            _ => true,
+        },
+    ) {
+        return None;
+    }
+    let mut algorithms = signing
+        .iter()
         .filter_map(|key| key_algorithm_from_openpgp_id(key.algorithm_id));
     let algorithm = algorithms.next()?;
     // A certificate mixing RSA and DSA signing keys would make
@@ -813,11 +904,12 @@ fn openpgp_certificate_algorithm(certificate: &[u8]) -> Option<KeyAlgorithm> {
 /// isolated GnuPG home. The signature must be a binary-document
 /// signature, SHA-256, under the entry's RSA or DSA algorithm,
 /// issued by a key in that certificate.
-fn openpgp_verify(
+fn openpgp_verify_at(
     algorithm: KeyAlgorithm,
     certificate: &[u8],
     payload: &[u8],
     signature: &[u8],
+    signed_at: Option<i64>,
 ) -> bool {
     if signature.is_empty() || signature.len() > MAX_OPENPGP_SIGNATURE_BYTES {
         return false;
@@ -855,19 +947,21 @@ fn openpgp_verify(
         Ok(output) if output.status.success() => {}
         _ => return false,
     }
-    let Ok(output) = run_gpg(
-        &home.path,
-        &[
-            "--trust-model",
-            "always",
-            "--status-fd",
-            "1",
-            "--verify",
-            sig,
-            data,
-        ],
-        None,
-    ) else {
+    // Judge expiry at signing time, matching the trait layer:
+    // a record signed before the certificate expired keeps
+    // verifying after it.
+    let faked_time;
+    let mut verify_args = vec!["--trust-model", "always", "--status-fd", "1"];
+    // Only fake the clock inside the certificate's own
+    // lifetime; a claimed time before creation is judged by
+    // the validity window, not by GnuPG's clock.
+    let cert_created = keys.iter().map(|key| key.created).min().unwrap_or(0);
+    if let Some(signed_at) = signed_at.filter(|signed_at| *signed_at >= cert_created) {
+        faked_time = signed_at.to_string();
+        verify_args.extend(["--faked-system-time", faked_time.as_str()]);
+    }
+    verify_args.extend(["--verify", sig, data]);
+    let Ok(output) = run_gpg(&home.path, &verify_args, None) else {
         return false;
     };
     if !output.status.success() {
@@ -938,10 +1032,29 @@ impl OpenPgpGpgSigner {
                 message: "signing key fingerprint must be 40 hex characters".to_owned(),
             });
         }
-        if !home.is_dir() {
+        // Custody home judged like seed-file custody: a real
+        // directory, never a link, and on Unix no group or other
+        // permission bits.
+        let metadata = std::fs::symlink_metadata(&home).map_err(|error| KeyringError::OpenPgp {
+            message: format!("gpg home {}: {error}", home.display()),
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(KeyringError::OpenPgp {
                 message: format!("gpg home {} is not a directory", home.display()),
             });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = metadata.mode() & 0o7777;
+            if mode & 0o077 != 0 {
+                return Err(KeyringError::OpenPgp {
+                    message: format!(
+                        "gpg home {} has loose permissions {mode:04o}; group and other bits must be clear",
+                        home.display()
+                    ),
+                });
+            }
         }
         let keys = gpg_listing(
             &home,
@@ -959,7 +1072,7 @@ impl OpenPgpGpgSigner {
                 message: format!("secret key {fingerprint} is not an RSA or DSA signing key"),
             }
         })?;
-        if !listed_key_can_sign(target) {
+        if !listed_key_can_sign(target) || target.trust == "e" {
             return Err(KeyringError::OpenPgp {
                 message: format!(
                     "secret key {fingerprint} is not signing-capable, or is revoked or expired"
@@ -1081,7 +1194,7 @@ impl Signer for OpenPgpGpgSigner {
         if signature.is_empty() || signature.len() > MAX_OPENPGP_SIGNATURE_BYTES {
             return Err("gpg produced an out-of-bound signature".to_owned());
         }
-        if !openpgp_verify(self.algorithm, &self.certificate, payload, &signature) {
+        if !openpgp_verify_at(self.algorithm, &self.certificate, payload, &signature, None) {
             return Err("gpg signature did not verify against the exported certificate".to_owned());
         }
         Ok(signature)
@@ -1484,11 +1597,41 @@ fn duplicate_material<'a>(
     held: &'a [PublicKeyEntry],
     entry: &PublicKeyEntry,
 ) -> Option<&'a PublicKeyEntry> {
+    // OpenPGP certificates are non-canonical: the same signing
+    // key exports different bytes after a UID is added, so
+    // legacy material identity is the signing-key fingerprint
+    // set, never certificate-byte equality. A twin id carrying
+    // any of the same signing keys would defeat revocation.
+    let entry_fingerprints = openpgp_signing_fingerprints(entry);
     held.iter().find(|held| {
-        held.algorithm == entry.algorithm
-            && held.public_key == entry.public_key
-            && held.key_id != entry.key_id
+        held.key_id != entry.key_id
+            && ((held.algorithm == entry.algorithm && held.public_key == entry.public_key)
+                || (!entry_fingerprints.is_empty()
+                    && openpgp_signing_fingerprints(held)
+                        .iter()
+                        .any(|fingerprint| entry_fingerprints.contains(fingerprint))))
     })
+}
+
+/// Signing-key fingerprints a legacy entry's certificate
+/// carries; empty for non-legacy or unjudgeable material.
+fn openpgp_signing_fingerprints(entry: &PublicKeyEntry) -> Vec<String> {
+    let Some(algorithm) = KeyAlgorithm::from_name(&entry.algorithm) else {
+        return Vec::new();
+    };
+    if !algorithm.is_legacy_openpgp() {
+        return Vec::new();
+    }
+    let Some(bytes) = decode_hex_bounded(&entry.public_key, MAX_OPENPGP_CERT_BYTES) else {
+        return Vec::new();
+    };
+    let Some((_, keys)) = inspect_openpgp_certificate(&bytes) else {
+        return Vec::new();
+    };
+    keys.iter()
+        .filter(|key| listed_key_can_sign(key))
+        .filter_map(|key| key.fingerprint.clone())
+        .collect()
 }
 
 /// Every public key a consumer trusts, plus which of them is the

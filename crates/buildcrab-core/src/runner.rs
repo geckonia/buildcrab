@@ -4523,9 +4523,14 @@ impl ContainerExecutor {
     /// buildcrab binary explicitly: a build-user image
     /// operation needing a UID change otherwise
     /// launches the embedder, and an install-helper op
-    /// installs it into the root.
+    /// installs it into the root. The name resolves
+    /// to an absolute program here
+    /// ([`crate::image_operation::resolve_helper_program`]):
+    /// the helper launches with a cleared environment,
+    /// so a bare name is searched on this process's
+    /// `PATH` at naming time, never at launch.
     pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
-        self.helper = Some(helper);
+        self.helper = Some(crate::image_operation::resolve_helper_program(helper));
         self
     }
 }

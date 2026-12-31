@@ -1574,10 +1574,17 @@ impl RootExecutor {
     /// binary explicitly, as the live e2e harness does inside
     /// the per-build container: the default re-executes the
     /// embedder's own binary with the helper token and fails
-    /// closed when it does not implement it.
+    /// closed when it does not implement it. The name
+    /// resolves to an absolute program here
+    /// ([`buildcrab_core::image_operation::resolve_helper_program`]):
+    /// the helper launches with a cleared environment, so a
+    /// bare name is searched on this process's `PATH` at
+    /// naming time, never at launch.
     #[cfg(target_os = "linux")]
     pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
-        self.helper = Some(helper);
+        self.helper = Some(buildcrab_core::image_operation::resolve_helper_program(
+            helper,
+        ));
         self
     }
 }

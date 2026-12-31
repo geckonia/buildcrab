@@ -37,6 +37,11 @@ tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 url = "2.5"
 
+[target."cfg(windows)".dependencies]
+# Hardlink count via GetFileInformationByHandle
+# behind a safe wrapper (unsafe is forbidden).
+winapi-util = "0.1"
+
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 # Descriptor-relative no-follow opens for the tar xattr

@@ -5862,8 +5862,7 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
         name: String,
         spool: PathBuf,
         method: zip::CompressionMethod,
-        external_attributes: u32,
-        system: zip::System,
+        mode: u32,
     }
     let tmp = TempDir::new("kiwi-zip")?;
     let mut counter = 0usize;
@@ -5943,8 +5942,20 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
                 ));
             }
         }
-        let external_attributes = member.external_attributes();
-        let system = member.system();
+        // Pin member mode deterministically: source
+        // system/attributes vary by host (a DOS-made
+        // member reads back 0664), so normalise to
+        // unix kind + exec bit only.
+        let source_mode = member.unix_mode().unwrap_or(0);
+        let mode = if is_dir {
+            0o040755
+        } else if source_mode & 0o170000 == 0o120000 {
+            0o120777
+        } else if source_mode & 0o111 != 0 {
+            0o100755
+        } else {
+            0o100644
+        };
         drop(member);
         let spool = if is_dir {
             spool
@@ -5955,8 +5966,7 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
             name,
             spool,
             method,
-            external_attributes,
-            system,
+            mode,
         });
     }
     members.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
@@ -5969,8 +5979,8 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
         let mut options = zip::write::FullFileOptions::default()
             .compression_method(member.method)
             .last_modified_time(kiwi_dos_datetime(epoch))
-            .external_attributes(member.external_attributes)
-            .system(member.system)
+            .external_attributes(member.mode << 16)
+            .system(zip::System::Unix)
             .large_file(size >= u64::from(u32::MAX));
         if member.method == zip::CompressionMethod::Deflated {
             options = options.compression_level(Some(6));
@@ -6028,7 +6038,16 @@ fn hardlinked(path: &Path) -> bool {
             .map(|meta| meta.nlink() > 1)
             .unwrap_or(false)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Fail closed: an unjudgeable link count
+        // refuses like a shared inode.
+        std::fs::File::open(path)
+            .and_then(|file| winapi_util::file::information(&file))
+            .map(|info| info.number_of_links() > 1)
+            .unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false

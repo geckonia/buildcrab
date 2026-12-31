@@ -1863,6 +1863,131 @@ run_case(
     False,
     "rpmcrab.json summary",
 )
+# A legitimate old-distro skip: the engine arm's machine
+# record is an absent status with exit 0 and its log is
+# just the note, beside the stock arm's full lint. The
+# machine record selects the note validator, so no
+# full-session frame is demanded of the note log, and
+# there are no engine findings to compare.
+SKIP_NOTE = "rpmcrab not installed in build root; skipping rpmcrab\n"
+run_case(
+    "rpmcrab-old-distro-skip",
+    {
+        "rpmlint": SKIP_NOTE,
+        "rpmcrab_json": (
+            '{"program": "rpmcrab", "status": "absent", '
+            '"exit_code": 0, "findings": [], "summary": null, '
+            '"note": "rpmcrab not installed in build root; '
+            'skipping rpmcrab"}\n'
+        ),
+    },
+    True,
+)
+# An absent status that fails (a distro that provisions
+# rpmcrab) is not a clean skip: the note log still
+# differs from the stock arm's lint.
+run_case(
+    "rpmcrab-absent-enforced-diffs",
+    {
+        "rpmlint": SKIP_NOTE,
+        "rpmcrab_json": (
+            '{"program": "rpmcrab", "status": "absent", '
+            '"exit_code": 1, "findings": [], "summary": null, '
+            '"note": "rpmcrab not installed in build root; '
+            'skipping rpmcrab"}\n'
+        ),
+    },
+    False,
+    "artifact content differs",
+)
+# A broken status beside its note log demands no
+# full-session frame either; the content difference
+# against the stock lint remains the diff.
+run_case(
+    "rpmcrab-broken-note-log",
+    {
+        "rpmlint": "rpmlint: program present but broken: dangling\n",
+        "rpmcrab_json": (
+            '{"program": "rpmcrab", "status": "broken", '
+            '"exit_code": 1, "findings": [], "summary": null, '
+            '"note": "rpmlint: program present but broken: '
+            'dangling"}\n'
+        ),
+    },
+    False,
+    "artifact content differs",
+)
+# A status document carrying findings is not the
+# publish_note shape and waives nothing.
+run_case(
+    "rpmcrab-status-with-findings",
+    {
+        "rpmlint": SKIP_NOTE,
+        "rpmcrab_json": (
+            '{"program": "rpmcrab", "status": "absent", '
+            '"exit_code": 0, "summary": null, '
+            '"findings": [{"level": "W", "check": "x", '
+            '"package": "demo"}], '
+            '"note": "rpmcrab not installed in build root; '
+            'skipping rpmcrab"}\n'
+        ),
+    },
+    False,
+    "status carries findings",
+)
+# The machine file is judged independently of the log
+# listing: listing rpmcrab.json alone (no rpmlint.log)
+# still runs its download, size, decoding, and shape
+# checks instead of bypassing them.
+JSON_ONLY_BINARIES = [
+    name for name in BINARIES if name != "rpmlint.log"
+] + ["rpmcrab.json"]
+run_case(
+    "rpmcrab-json-alone-missing-file",
+    {"binaries": JSON_ONLY_BINARIES, "omit_files": ("rpmcrab.json",)},
+    False,
+    "rpmcrab.json' listed but unreadable",
+)
+run_case(
+    "rpmcrab-json-alone-size-mismatch",
+    {
+        "binaries": JSON_ONLY_BINARIES,
+        "tsv_size_delta": {"rpmcrab.json": 1},
+    },
+    False,
+    "rpmcrab.json' size",
+)
+run_case(
+    "rpmcrab-json-alone-not-utf8",
+    {"binaries": JSON_ONLY_BINARIES, "rpmcrab_json": b"\xff\xfe\n"},
+    False,
+    "rpmcrab.json' is not UTF-8",
+)
+run_case(
+    "rpmcrab-json-alone-malformed",
+    {"binaries": JSON_ONLY_BINARIES, "rpmcrab_json": "not json\n"},
+    False,
+    "rpmcrab.json is not a JSON document",
+)
+# An unreadable rpmlint.log is one difference, reported
+# by the normal binary loop, never duplicated by the
+# machine-record checks beside it.
+_unreadable_tmp = Path(tempfile.mkdtemp())
+try:
+    _stock = write_snapshot(_unreadable_tmp / "stock", arm="stock")
+    _engine = write_snapshot(
+        _unreadable_tmp / "engine",
+        arm="engine",
+        rpmlint=b"\xff\xfe not utf-8\n",
+    )
+    _package, _diffs = compare_mod.compare(_stock, _engine)
+    _unreadable = [
+        diff for diff in _diffs if "rpmlint.log" in diff
+        and "unreadable" in diff
+    ]
+    assert len(_unreadable) == 1, _diffs
+finally:
+    shutil.rmtree(_unreadable_tmp)
 # A frame-shaped finding compares verbatim: a second
 # checks line in the findings is not canonicalized away.
 run_case(

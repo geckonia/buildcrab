@@ -2096,13 +2096,11 @@ impl PreparedOutputCapture {
             CaptureRender::Verbatim => {
                 let stderr = outcome.stderr.clone();
                 let primary: Box<dyn std::io::Read> = if spool {
-                    match self.open_spool() {
-                        Ok(Some(file)) => {
-                            Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes())))
-                        }
-                        Ok(None) | Err(_) => {
+                    match self.reopen_spool() {
+                        Ok(file) => Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes()))),
+                        Err(reason) => {
                             spool_incomplete = true;
-                            problems.push(format!("{}: cannot read capture spool", self.step_id));
+                            problems.push(format!("{}: {reason}", self.step_id));
                             Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                         }
                     }
@@ -2110,12 +2108,12 @@ impl PreparedOutputCapture {
                     Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
-                    (Some(file_decl), true) => match self.open_spool() {
-                        Ok(Some(file)) => Some(Box::new(file) as Box<dyn std::io::Read>),
-                        Ok(None) | Err(_) => {
+                    (Some(file_decl), true) => match self.reopen_spool() {
+                        Ok(file) => Some(Box::new(file) as Box<dyn std::io::Read>),
+                        Err(reason) => {
                             spool_incomplete = true;
                             failures.push(format!(
-                                "{}: cannot read capture spool for machine artifact {}",
+                                "{}: machine artifact {}: {reason}",
                                 self.step_id, file_decl.path
                             ));
                             None
@@ -2138,21 +2136,15 @@ impl PreparedOutputCapture {
                 let raw = if spool {
                     use std::io::Read;
                     let mut bytes = Vec::new();
-                    match self
-                        .open_spool()
-                        .and_then(|file| file.ok_or_else(|| "spool vanished".to_owned()))
-                        .and_then(|file| {
-                            file.take(RENDER_BOUND + 1)
-                                .read_to_end(&mut bytes)
-                                .map_err(|error| error.to_string())
-                        }) {
+                    match self.reopen_spool().and_then(|file| {
+                        file.take(RENDER_BOUND + 1)
+                            .read_to_end(&mut bytes)
+                            .map_err(|error| format!("cannot read capture spool: {error}"))
+                    }) {
                         Ok(_) => bytes,
-                        Err(error) => {
+                        Err(reason) => {
                             spool_incomplete = true;
-                            problems.push(format!(
-                                "{}: cannot read capture spool: {error}",
-                                self.step_id
-                            ));
+                            problems.push(format!("{}: {reason}", self.step_id));
                             Vec::new()
                         }
                     }
@@ -2160,12 +2152,12 @@ impl PreparedOutputCapture {
                     outcome.output.clone().into_bytes()
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
-                    (Some(file_decl), true) => match self.open_spool() {
-                        Ok(Some(file)) => Some(Box::new(file) as Box<dyn std::io::Read>),
-                        Ok(None) | Err(_) => {
+                    (Some(file_decl), true) => match self.reopen_spool() {
+                        Ok(file) => Some(Box::new(file) as Box<dyn std::io::Read>),
+                        Err(reason) => {
                             spool_incomplete = true;
                             failures.push(format!(
-                                "{}: cannot read capture spool for machine artifact {}",
+                                "{}: machine artifact {}: {reason}",
                                 self.step_id, file_decl.path
                             ));
                             None
@@ -2337,6 +2329,20 @@ impl PreparedOutputCapture {
             exit_code: Some(if failures.is_empty() { exit_code } else { 1 }),
             output,
             ..Default::default()
+        }
+    }
+
+    /// Reopen a spool the presence check already proved:
+    /// a spool that has since vanished and an open that
+    /// fails are different reasons, and the OS error
+    /// rides the diagnostic exactly once (open_spool
+    /// already carries the `cannot read capture spool`
+    /// prefix).
+    fn reopen_spool(&self) -> Result<std::fs::File, String> {
+        match self.open_spool() {
+            Ok(Some(file)) => Ok(file),
+            Ok(None) => Err("cannot read capture spool: spool missing".to_owned()),
+            Err(reason) => Err(reason),
         }
     }
 
@@ -4685,6 +4691,60 @@ mod tests {
         });
         assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
         assert!(!machine.exists(), "partial set left the machine artifact");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_reopen_failure_preserves_its_reason() {
+        use std::io::Write as _;
+        let root = capture_root("spool-reopen");
+        // No spool was ever created: missing, named as such.
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        let reason = capture.reopen_spool().unwrap_err();
+        assert!(reason.contains("spool missing"), "{reason}");
+        // A spool that vanished after creation is an open
+        // error carrying the OS reason, with the prefix
+        // exactly once, through publish as well: the
+        // stale set clears and the verdict fails.
+        let log = root.join("OTHER/rpmlint.log");
+        let machine = root.join("OTHER/rpmcrab.json");
+        std::fs::write(&log, "stale\n").unwrap();
+        std::fs::write(&machine, "stale\n").unwrap();
+        let capture = prepared_capture(&rpmcrab_capture_step(false), &root);
+        {
+            let writer = capture.spool_writer().unwrap();
+            writer.lock().unwrap().write_all(b"whole\n").unwrap();
+        }
+        let spool_name = capture
+            .spool
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("spool created")
+            .name
+            .clone();
+        std::fs::remove_file(root.join("OTHER").join(&spool_name)).unwrap();
+        let reason = capture.reopen_spool().unwrap_err();
+        assert!(!reason.contains("spool missing"), "{reason}");
+        assert_eq!(
+            reason.matches("cannot read capture spool").count(),
+            1,
+            "{reason}"
+        );
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "bounded replay\n".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
+        assert!(
+            outcome.output.contains(&reason),
+            "{} vs {reason}",
+            outcome.output
+        );
+        assert!(!log.exists(), "stale log survived a failed spool");
+        assert!(!machine.exists(), "stale machine artifact survived");
         let _ = std::fs::remove_dir_all(&root);
     }
 

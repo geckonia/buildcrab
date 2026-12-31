@@ -1171,6 +1171,26 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
     }
 }
 
+/// Copy an expanded stream to `out`, refusing once it
+/// grows past `limit` bytes in total. The reader is
+/// capped at `limit + 1`, so a multi-member archive is
+/// judged on its cumulative expansion and at most one
+/// byte past the bound ever lands on disk.
+fn copy_expanded_bounded(
+    reader: impl Read,
+    out: &mut impl Write,
+    limit: u64,
+) -> Result<u64, String> {
+    let copied =
+        std::io::copy(&mut reader.take(limit + 1), out).map_err(|error| error.to_string())?;
+    if copied > limit {
+        return Err(format!(
+            "expanded archive exceeds the {limit} byte bound; refusing"
+        ));
+    }
+    Ok(copied)
+}
+
 /// Introspect one container archive into package
 /// records through skopeo, umoci, and the image rpm.
 fn introspect(
@@ -1197,13 +1217,17 @@ fn introspect(
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let file = std::fs::File::open(archive)
             .map_err(|error| io_error("cannot open", archive, &error))?;
-        let mut decoder = flate2::read::MultiGzDecoder::new(file);
+        let decoder = flate2::read::MultiGzDecoder::new(file);
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&container)
             .map_err(|error| io_error("cannot create", &container, &error))?;
-        std::io::copy(&mut decoder, &mut out)
+        // Cumulative across every gzip member, at the
+        // same bound the xzdec tool path carries: an
+        // archive expanding past it stops here, before
+        // skopeo ever reads the container file.
+        copy_expanded_bounded(decoder, &mut out, TOOL_FILE_CAP)
             .map_err(|error| format!("cannot decompress {}: {error}", archive.display()))?;
     } else if name.ends_with(".tar") {
         let mut source = std::fs::File::open(archive)
@@ -2375,6 +2399,39 @@ mod tests {
 
     fn posix(path: &str) -> PosixPath {
         PosixPath::new(path).unwrap()
+    }
+
+    #[test]
+    fn expanded_copy_bound_is_cumulative_across_members() {
+        // Two gzip members, each under the bound alone,
+        // over it together: the cumulative expansion
+        // refuses, and exactly-at-bound passes whole.
+        let member = |data: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        };
+        let mut archive = member(&[b'a'; 600]);
+        archive.extend(member(&[b'b'; 600]));
+        let mut out = Vec::new();
+        let error = copy_expanded_bounded(
+            flate2::read::MultiGzDecoder::new(archive.as_slice()),
+            &mut out,
+            1000,
+        )
+        .unwrap_err();
+        assert!(error.contains("1000 byte bound"), "{error}");
+        assert_eq!(out.len(), 1001);
+        let mut out = Vec::new();
+        let copied = copy_expanded_bounded(
+            flate2::read::MultiGzDecoder::new(archive.as_slice()),
+            &mut out,
+            1200,
+        )
+        .unwrap();
+        assert_eq!(copied, 1200);
+        assert_eq!(out.len(), 1200);
     }
 
     #[test]

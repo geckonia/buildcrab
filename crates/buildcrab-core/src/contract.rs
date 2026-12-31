@@ -4694,7 +4694,10 @@ impl Verdict {
         for result in &mut self.stages {
             if result.stage.known() == Some(Stage::Artifacts) {
                 result.outcome = StageOutcome::Failed;
-                result.exit_code = Some(1);
+                // In-process engine error: no process ran,
+                // so no synthetic exit code is reported as
+                // observed evidence.
+                result.exit_code = None;
                 result.message = Some(
                     diagnostic
                         .lines()
@@ -6623,6 +6626,13 @@ mod tests {
         assert_eq!(demoted.retry(), RetryHint::Retry);
         assert!(!demoted.manifest().is_complete());
         assert_eq!(demoted.diagnostic(), Some("cannot stage layout"));
+        let artifacts = demoted
+            .stages()
+            .iter()
+            .find(|result| result.stage().known() == Some(Stage::Artifacts))
+            .expect("artifacts stage recorded");
+        assert_eq!(artifacts.outcome(), StageOutcome::Failed);
+        assert_eq!(artifacts.exit_code(), None);
         assert!(demoted.validate().is_ok());
         // A failure verdict stands.
         let again = demoted

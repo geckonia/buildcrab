@@ -1,20 +1,76 @@
-//! Scheduler and publisher decision core.
+//! Scheduler and publisher implementation.
 //!
-//! Pure, deterministic decisions over typed inputs: which jobs in a
-//! dependency graph can run, which worker a ready job goes to, and
-//! whether a repository publish set changed. No I/O, no transport, no
-//! signing keys, and no repository-format writing live here; callers
-//! own those. Architecture names, capability names, and artifact
-//! kinds are opaque strings owned by the caller, matching the core
-//! crate's rule. See `docs/scheduler-publisher.md`.
-
+//! Deterministic decisions over typed inputs: dependency expansion
+//! (rich dependencies and transitive closure included), job graph
+//! solving, dispatch, publish decisions, repository-format metadata
+//! writers, and publish signing. The service loop composes those
+//! decisions with persisted state and a typed worker protocol; the
+//! deployment module provides the concrete file store, directory
+//! worker transport, and cadence driver, and the keyring module
+//! provides Ed25519 file custody with rotation and revocation.
+//! Architecture names and artifact kinds are opaque strings owned
+//! by the caller, matching the core crate's rule; capability names
+//! and EVRs are judged by the shared spec-model grammar. See
+//! `docs/scheduler-publisher.md`.
+mod deployment;
 mod dispatch;
+mod expand;
+mod formats;
 mod graph;
+mod keyring;
 mod publish;
+mod rpmmd;
+mod service;
+mod signer;
 
+pub use deployment::{
+    Clock, DeploymentError, DirectoryWorkerTransport, DriverConfig, DriverError, DriverFailure,
+    DriverHooks, DriverReport, DriverResult, FileStateStore, MAX_MESSAGE_FILE_BYTES,
+    MAX_STATE_FILE_BYTES, QuarantinedFile, ServiceDriver, Sleeper, StopFlag, StopReason,
+    SystemClock, ThreadSleeper, WorkerDirectory,
+};
 pub use dispatch::{Assignment, DispatchPlan, UnassignedReason, WorkerSpec, dispatch};
+pub use expand::{
+    BuildDependency, BuildInfo, CapabilityRef, DependencyExpr, Expansion, ExpansionHints,
+    ExpansionInput, RecipePackage, RepositoryPackage, Substitute, SubstituteReplacement,
+    UnsatisfiableReason, UnsatisfiableRequirement, VersionOp, expand,
+};
+pub use formats::{
+    ApkPackage, ApkrepoInput, ApkrepoMetadata, ArchDependency, ArchOperator, ArchPackage,
+    ArchrepoEntry, ArchrepoInput, ArchrepoMetadata, DebDependency, DebMultiArch, DebOperator,
+    DebPackage, DebPackageRef, DebPriority, DebrepoInput, DebrepoMetadata, ModulemdArtifact,
+    ModulemdComponent, ModulemdDefaultProfiles, ModulemdDefaults, ModulemdDependencySet,
+    ModulemdInput, ModulemdMetadata, ModulemdModule, ModulemdProfile, ModulemdProfileTranslation,
+    ModulemdReferences, ModulemdServiceLevel, ModulemdStreamRef, ModulemdTranslation,
+    ModulemdTranslations, SusetagsDependency, SusetagsDiskUsage, SusetagsInput, SusetagsMetadata,
+    SusetagsOperator, SusetagsPackage, SusetagsSource, ZyppDistro, ZyppInput, ZyppKey,
+    ZyppMetadata, write_apkrepo, write_archrepo, write_debrepo, write_modulemd, write_susetags,
+    write_zypp,
+};
 pub use graph::{Constraints, JobId, JobOutcome, JobSpec, Schedule, solve};
+pub use keyring::{
+    ED25519_ALGORITHM, Ed25519FileSigner, GeneratedEd25519Key, KeyringError, PublicKeyEntry,
+    PublicKeyring, generate_ed25519_key_file,
+};
+/// The parsed rich dependency [`DependencyExpr`] converts
+/// from, re-exported so a caller holding spec-model text
+/// needs no second dependency to name the conversion.
+pub use opensuse_spec_model::capability::RichDependency;
 pub use publish::{Artifact, PublishDecision, PublishDiff, PublishSet, publish_decision};
+pub use rpmmd::{
+    RpmmdDependency, RpmmdDependencyFlags, RpmmdHeaderRange, RpmmdInput, RpmmdMetadata,
+    RpmmdPackage, write_rpmmd,
+};
+pub use service::{
+    AbandonOutcome, AbandonedAssignment, AssignmentMessage, InFlight, IntakeResult, IntakeVerdict,
+    MemoryStore, MemoryTransport, OutcomeRecord, OutcomeReport, RefusalReason, RetryPolicy,
+    SERVICE_STATE_VERSION, ServiceError, ServiceLoop, ServiceState, StateError, StateStore,
+    StepReport, WorkerTransport,
+};
+pub use signer::{
+    KeyValidity, SignatureRecord, Signer, SigningError, Verifier, publish_index_digest,
+    sign_publish_set, verify_publish_set,
+};
 
 /// A scheduler or publisher value that cannot be represented, or a
 /// decision input that is inconsistent.
@@ -49,6 +105,32 @@ pub enum SchedulerError {
     },
     /// A publish diff was asked across different targets.
     MismatchedPublishTarget,
+    /// Two recipes or two repository packages carry the
+    /// same name and arch at one EVR identity (EVR
+    /// spelling variants of one EVR duplicate), or two
+    /// build dependencies carry the same name and arch
+    /// at any EVR.
+    DuplicatePackage {
+        /// The package name named twice.
+        name: String,
+        /// The EVR named twice.
+        evr: String,
+        /// The arch named twice.
+        arch: String,
+    },
+    /// One job's provider search passed its node bound; expansion
+    /// refuses instead of searching without bound.
+    ExpansionSearchExhausted {
+        /// The job whose search was refused.
+        job: JobId,
+    },
+    /// Rpmmd header inputs and the publish set disagree.
+    RpmmdMismatch {
+        /// The file name the disagreement is about.
+        file_name: String,
+        /// How the header input and the publish set disagree.
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for SchedulerError {
@@ -68,22 +150,36 @@ impl std::fmt::Display for SchedulerError {
             SchedulerError::MismatchedPublishTarget => {
                 write!(f, "publish sets name different project/repository/arch")
             }
+            SchedulerError::DuplicatePackage { name, evr, arch } => {
+                write!(f, "package {name} {evr} {arch} is named twice")
+            }
+            SchedulerError::ExpansionSearchExhausted { job } => {
+                write!(f, "provider search for job {job} passed its node bound")
+            }
+            SchedulerError::RpmmdMismatch { file_name, reason } => {
+                write!(f, "rpmmd package {file_name} {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for SchedulerError {}
 
-/// Opaque caller-owned name: non-empty, no whitespace or control
-/// characters, so it can ride in logs and index lines unescaped.
+/// Opaque caller-owned name: non-empty, no whitespace, control
+/// characters, or XML-illegal noncharacters, so it can ride in logs
+/// and index lines unescaped.
 pub(crate) fn validate_name(field: &'static str, value: &str) -> Result<(), SchedulerError> {
     if value.is_empty() {
         return Err(SchedulerError::EmptyField { field });
     }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\u{fffe}' || c == '\u{ffff}')
+    {
         return Err(SchedulerError::InvalidField {
             field,
-            reason: "must not contain whitespace or control characters",
+            reason: "must not contain whitespace, control characters, \
+                     or XML-illegal noncharacters",
         });
     }
     Ok(())

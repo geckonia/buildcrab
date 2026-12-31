@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
+opensuse-spec-model = "0.5.11"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

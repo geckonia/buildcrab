@@ -196,6 +196,122 @@ pub fn classify_program_path(path: &std::path::Path) -> ProgramState {
     ProgramState::Present
 }
 
+/// Judge one program candidate in the root context it
+/// would execute in: with `root`, symlink components
+/// resolve inside that root, so a link to
+/// `/opt/tools/rpmcrab` judges the in-root target the
+/// chrooted exec would run, never the host path of the
+/// same spelling. Without a root the host judgement
+/// stands. A candidate outside the root keeps the host
+/// judgement.
+pub fn classify_program_path_in_root(
+    path: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> ProgramState {
+    let Some(root) = root else {
+        return classify_program_path(path);
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return classify_program_path(path);
+    };
+    use std::collections::VecDeque;
+    use std::path::Component;
+    // Each queued component remembers whether a symlink
+    // target supplied it: a missing component from a
+    // target is a dangling link, a missing original
+    // component is an absent candidate.
+    let mut queue: VecDeque<(std::ffi::OsString, bool)> = relative
+        .components()
+        .map(|component| (component.as_os_str().to_owned(), false))
+        .collect();
+    let mut current = root.to_path_buf();
+    let mut hops = 0usize;
+    while let Some((component, via_symlink)) = queue.pop_front() {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            if current != root {
+                current.pop();
+            }
+            continue;
+        }
+        let next = current.join(&component);
+        let metadata = match std::fs::symlink_metadata(&next) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return if via_symlink {
+                    ProgramState::Broken(format!(
+                        "program {} is a dangling symlink",
+                        path.display()
+                    ))
+                } else {
+                    ProgramState::Absent
+                };
+            }
+            Err(error) => {
+                return ProgramState::Broken(format!(
+                    "program {} cannot be judged: {error}",
+                    path.display()
+                ));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            hops += 1;
+            if hops > 40 {
+                return ProgramState::Broken(format!(
+                    "program {} symlink chain does not resolve",
+                    path.display()
+                ));
+            }
+            let target = match std::fs::read_link(&next) {
+                Ok(target) => target,
+                Err(error) => {
+                    return ProgramState::Broken(format!(
+                        "program {} cannot be judged: {error}",
+                        path.display()
+                    ));
+                }
+            };
+            if target.is_absolute() {
+                current = root.to_path_buf();
+            }
+            let mut rest: VecDeque<(std::ffi::OsString, bool)> = target
+                .components()
+                .filter(|component| !matches!(component, Component::RootDir))
+                .map(|component| (component.as_os_str().to_owned(), true))
+                .collect();
+            rest.extend(queue);
+            queue = rest;
+            continue;
+        }
+        current = next;
+    }
+    let metadata = match std::fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ProgramState::Absent;
+        }
+        Err(error) => {
+            return ProgramState::Broken(format!(
+                "program {} cannot be judged: {error}",
+                path.display()
+            ));
+        }
+    };
+    if !metadata.is_file() {
+        return ProgramState::Broken(format!("program {} is not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return ProgramState::Broken(format!("program {} is not executable", path.display()));
+        }
+    }
+    ProgramState::Present
+}
+
 impl OutputCapture {
     /// Capture to `path` below the prepared root, with no
     /// log framing and no missing-program note.
@@ -4802,6 +4918,33 @@ mod tests {
         // Directory: present, broken.
         assert!(matches!(
             classify_program_path(&root.join("OTHER")),
+            ProgramState::Broken(_)
+        ));
+        // An absolute symlink resolves inside the root
+        // it would execute in: /opt/tools/rpmcrab names
+        // the in-root target, not the host path.
+        std::fs::create_dir_all(root.join("opt/tools")).unwrap();
+        let in_root = root.join("opt/tools/rpmcrab");
+        std::fs::write(&in_root, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&in_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let absolute_link = root.join("rpmcrab-absolute");
+        std::os::unix::fs::symlink("/opt/tools/rpmcrab", &absolute_link).unwrap();
+        assert_eq!(
+            classify_program_path_in_root(&absolute_link, Some(&root)),
+            ProgramState::Present
+        );
+        // A dangling in-root target is broken, and a
+        // symlink loop never resolves.
+        let dangling = root.join("rpmcrab-dangling");
+        std::os::unix::fs::symlink("/opt/tools/gone", &dangling).unwrap();
+        assert!(matches!(
+            classify_program_path_in_root(&dangling, Some(&root)),
+            ProgramState::Broken(_)
+        ));
+        let loop_link = root.join("rpmcrab-loop");
+        std::os::unix::fs::symlink("/rpmcrab-loop", &loop_link).unwrap();
+        assert!(matches!(
+            classify_program_path_in_root(&loop_link, Some(&root)),
             ProgramState::Broken(_)
         ));
         let _ = std::fs::remove_dir_all(&root);

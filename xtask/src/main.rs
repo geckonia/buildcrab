@@ -677,6 +677,42 @@ fn head_concat_literals(text: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// The balanced-parenthesis span of a `concat!` at the
+/// head of `text`, string literals skipped whole so a
+/// parenthesis inside one never moves the depth. An
+/// unbalanced invocation spans the rest of the text.
+fn concat_span(text: &str) -> &str {
+    let Some(open) = text.find('(') else {
+        return text;
+    };
+    let mut depth = 0usize;
+    let mut index = open;
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[..=index];
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    text
+}
+
 /// Whether the expression at the head of `text` spells a
 /// shell program: a literal, a `concat!` join of literals
 /// (or a join carrying a shell fragment beside a
@@ -693,8 +729,13 @@ fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
         }
         // A join with a non-literal argument: any shell
         // fragment literal in it is shell spelled around
-        // the gate.
-        let mut rest = text;
+        // the gate. The scan stays inside the concat
+        // invocation's balanced parentheses, so a nested
+        // macro argument (`env!("PREFIX")`) neither ends
+        // the join early nor lets a later literal outside
+        // it count.
+        let span = concat_span(text);
+        let mut rest = span;
         while let Some(open) = rest.find('"') {
             let Some((literal, tail)) = head_literal(&rest[open..]) else {
                 break;
@@ -703,9 +744,6 @@ fn spells_shell(text: &str, bound: &BTreeSet<String>) -> bool {
                 return true;
             }
             rest = tail;
-            if rest.starts_with(')') {
-                break;
-            }
         }
         return false;
     }
@@ -2228,6 +2266,21 @@ mod tests {
 
     fn argv(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|token| (*token).to_owned()).collect()
+    }
+
+    #[test]
+    fn concat_with_nested_macro_still_spells_shell() {
+        // The first `)` closes env!, not the concat: the
+        // shell suffix after it still counts, and a
+        // literal outside the concat does not.
+        assert!(spells_shell(
+            "concat!(env!(\"PREFIX\"), \"/bin/sh\")",
+            &BTreeSet::new()
+        ));
+        assert!(!spells_shell(
+            "concat!(env!(\"PREFIX\"), \"tool\")",
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

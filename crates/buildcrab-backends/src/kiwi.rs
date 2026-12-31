@@ -3195,7 +3195,7 @@ mod tests {
             for sidecar in &sidecars {
                 assert_eq!(
                     std::fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
-                    0o644,
+                    0o666 & !buildcrab_core::image_operation::current_umask(),
                     "{sidecar:?} mode"
                 );
             }
@@ -3475,7 +3475,7 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777,
-                0o644,
+                0o666 & !buildcrab_core::image_operation::current_umask(),
                 "{name} mode"
             );
         }

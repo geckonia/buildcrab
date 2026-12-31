@@ -487,7 +487,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// (Linux `/proc/self/status`); the stock redirect mode
 /// for writer-owned sidecars is `0666 & ~umask`.
 #[cfg(unix)]
-fn current_umask() -> u32 {
+pub fn current_umask() -> u32 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -1131,17 +1131,63 @@ fn kiwi_bundle(ctx: &mut Context<'_>, target: &PosixPath, bundle_id: &str) -> Re
         if movable.is_empty() {
             return Err("kiwi bundle produced no files".into());
         }
-        // Every replacement name is judged before any
-        // target file is touched.
+        // Every replacement name and destination shape
+        // is judged before any target file is touched:
+        // an existing directory at a destination refuses
+        // here, never after an earlier rename already
+        // replaced its target.
         let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         for name in &movable {
             let from = sanitised_bare_join(&bundle_dir, name).map_err(|error| error.to_string())?;
             let to = sanitised_bare_join(&target_dir, name).map_err(|error| error.to_string())?;
+            if std::fs::symlink_metadata(&to)
+                .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "bundle destination {} is an existing directory; refusing",
+                    to.display()
+                ));
+            }
             moves.push((from, to));
         }
-        for (from, to) in &moves {
-            std::fs::rename(from, to)
-                .map_err(|error| io_error("cannot move bundle file", from, &error))?;
+        // Old target files move to a backup inside the
+        // staging directory first and replacements move
+        // in after: a failure part-way rolls every
+        // moved replacement back out and restores the
+        // old files, so the target never stands half
+        // replaced. The backup leaves with the staging
+        // directory on success.
+        let backup_dir = bundle_dir.join(".bundle-backup");
+        std::fs::create_dir(&backup_dir)
+            .map_err(|error| io_error("cannot create bundle backup in", &bundle_dir, &error))?;
+        let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_in: Vec<PathBuf> = Vec::new();
+        let commit = (|| -> Result<(), String> {
+            for (_, to) in &moves {
+                if std::fs::symlink_metadata(to).is_ok() {
+                    let backup =
+                        backup_dir.join(to.file_name().expect("bundle destination carries a name"));
+                    std::fs::rename(to, &backup)
+                        .map_err(|error| io_error("cannot back up bundle file", to, &error))?;
+                    backed_up.push((backup, to.clone()));
+                }
+            }
+            for (from, to) in &moves {
+                std::fs::rename(from, to)
+                    .map_err(|error| io_error("cannot move bundle file", from, &error))?;
+                moved_in.push(to.clone());
+            }
+            Ok(())
+        })();
+        if let Err(error) = commit {
+            for to in &moved_in {
+                let _ = std::fs::remove_file(to);
+            }
+            for (backup, to) in &backed_up {
+                let _ = std::fs::rename(backup, to);
+            }
+            return Err(error);
         }
         // Replacements stand; stale plain files the
         // bundle did not replace leave now, and only now.
@@ -1922,6 +1968,12 @@ fn kiwi_container_postprocess(
             let uncompress =
                 run_tool(ctx, "xzdec", &[], &[], Some(&xz), Some(&tar)).and_then(|_| {
                     if std::fs::metadata(&tar).map(|meta| meta.len()).unwrap_or(0) == 0 {
+                        // The tool already published the
+                        // empty output beside the .xz;
+                        // remove it so the pair does not
+                        // refuse the next run as both
+                        // present.
+                        let _ = std::fs::remove_file(&tar);
                         Err(format!(
                             "uncompressing {} produced an empty archive",
                             xz.display()
@@ -2806,6 +2858,88 @@ mod tests {
             std::fs::read(target.join("image.raw")).unwrap(),
             b"only copy"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiwi_bundle_conflict_on_second_member_preserves_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("bundle-conflict");
+        let target = root.join("kiwi");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.txt"), b"old a").unwrap();
+        std::fs::create_dir_all(target.join("b.txt")).unwrap();
+        // Stub kiwi-ng: write both bundle members into
+        // the --bundle-dir it is handed.
+        let stub_dir = root.join("stub");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub = stub_dir.join("kiwi-ng");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --bundle-dir ]; then dir=$2; fi\n  shift\ndone\nprintf 'new a' > \"$dir/a.txt\"\nprintf 'new b' > \"$dir/b.txt\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let error = run_image_operation(
+            &ImageOperation::KiwiBundle {
+                target: posix("/kiwi"),
+                bundle_id: "test".into(),
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("existing directory"), "{error}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"old a");
+        assert!(target.join("b.txt").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_postprocess_empty_xzdec_output_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("xzdec-empty");
+        let dir = root.join("OTHER/kiwi");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image.docker.tar.xz"), b"xz").unwrap();
+        let stub_dir = root.join("stub");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub = stub_dir.join("xzdec");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let error = run_image_operation(
+            &ImageOperation::KiwiContainerPostprocess {
+                dir: posix("/OTHER/kiwi"),
+                containerinfo: serde_json::json!({"name": "image"}),
+                sbom: None,
+            },
+            &root,
+            &env,
+        )
+        .unwrap_err();
+        assert!(error.contains("empty archive"), "{error}");
+        assert!(!dir.join("image.docker.tar").exists(), "empty tar removed");
+        assert!(dir.join("image.docker.tar.xz").exists(), "xz stands");
         let _ = std::fs::remove_dir_all(&root);
     }
 

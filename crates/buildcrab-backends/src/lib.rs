@@ -1721,8 +1721,14 @@ pub(crate) fn operation_step(
     .with_image_operation(operation))
 }
 
-/// Posix workdir for a root-relative directory.
+/// Posix workdir for a root-relative directory. The
+/// empty path and `.` name the root itself, represented
+/// explicitly as `/` instead of refusing through the
+/// component-clean path judgement.
 pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
+    if directory.as_os_str().is_empty() || directory.as_os_str() == "." {
+        return Ok(buildcrab_core::runner::PosixPath::root());
+    }
     buildcrab_core::runner::PosixPath::new(format!(
         "/{}",
         buildcrab_core::backend::posix_path(directory)?
@@ -2014,6 +2020,14 @@ mod tests {
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
         test_request("recipe", PathBuf::from("."), arch, distro)
+    }
+
+    #[test]
+    fn workdir_names_the_root_explicitly() {
+        assert_eq!(workdir(Path::new("")).unwrap().as_str(), "/");
+        assert_eq!(workdir(Path::new(".")).unwrap().as_str(), "/");
+        assert_eq!(workdir(Path::new("usr/src")).unwrap().as_str(), "/usr/src");
+        assert!(workdir(Path::new("../escape")).is_err());
     }
 
     #[test]
@@ -3018,6 +3032,12 @@ mod tests {
             assert!(
                 !outside.join("pwn").exists(),
                 "{case} wrote outside the destination"
+            );
+            // The `../escape` member would land beside
+            // the destination directory, not in outside/.
+            assert!(
+                !base.join("escape").exists(),
+                "{case} wrote beside the destination"
             );
             assert_eq!(
                 std::fs::read_to_string(outside.join("secret")).unwrap(),

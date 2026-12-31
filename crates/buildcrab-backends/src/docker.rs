@@ -205,13 +205,11 @@
 //! instead — a deliberate divergence, with an empty
 //! sidecar legitimate only when introspection ran
 //! over an image with no rpm packages. Stock
-//! introspects as root; the modelled step is a
-//! build-user step, so it unpacks rootless and
-//! chroots the image rpm inside a nested user
-//! namespace (both declared on the step: the
-//! container executor's cap-drop=ALL seccomp profile
-//! gates the chroot syscall even nested, so it scopes
-//! CAP_SYS_CHROOT to that invocation), the output
+//! introspects as root; the modelled step is a typed
+//! image operation the executor runs in the engine
+//! process as root, and the operation unpacks rootless
+//! and chroots the image rpm inside a nested user
+//! namespace (both declared on the job), the output
 //! shape unchanged. A chroot that cannot execute the
 //! image rpm (a foreign-arch image) falls back to the
 //! host rpm over the unpacked rootfs, as the kiwi
@@ -1984,7 +1982,12 @@ fn judge_profile_carriers(
 /// sorted, owners zeroed, modes pinned, and member
 /// mtimes at the epoch; a gzip docker archive's save
 /// already zeroes member mtimes, so only the archive
-/// file pins mode 0644 and the epoch mtime.
+/// file pins mode 0644 and the epoch mtime. An archive
+/// shape that cannot retar (a symlink, a non-regular
+/// or hardlinked file, an unmodelled wrapper) pins as
+/// found instead, recorded as a skipped-as-found
+/// archive-pin record, so the wrapper bytes can remain
+/// unchanged.
 fn archive_pin_step(
     archive: &std::path::Path,
     epoch: u64,
@@ -4572,15 +4575,43 @@ mod tests {
             };
             // Main and summaries introspect through the
             // travelled transport; the staged base archive
-            // stays docker-archive as stock saves it.
-            let packages = step_record_of("docker-packages");
-            assert!(
-                packages.contains(&format!("transport: \"{transport}\"")),
-                "{compression}: main archive transport {transport} travels: {packages}"
+            // stays docker-archive as stock saves it. The
+            // transport is asserted on the base job itself
+            // (the one writing .basepackages), never on
+            // the whole record: in the gzip case the main
+            // job also carries docker-archive.
+            let packages_step = plan
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "docker-packages")
+                .expect("packages step");
+            let jobs = match &packages_step.image_operation {
+                Some(ImageOperation::PackageLists { jobs }) => jobs,
+                other => panic!("packages operation: {other:?}"),
+            };
+            let archive_job = |job: &PackageListJob| match &job.source {
+                PackageSource::Archive { transport, .. } => Some(transport.clone()),
+                PackageSource::KiwiSummaries { .. } => None,
+            };
+            let base_job = jobs
+                .iter()
+                .find(|job| {
+                    job.output
+                        .as_ref()
+                        .is_some_and(|out| out.as_str().ends_with(".basepackages"))
+                })
+                .unwrap_or_else(|| panic!("{compression}: no base job in {jobs:?}"));
+            assert_eq!(
+                archive_job(base_job).as_deref(),
+                Some("docker-archive"),
+                "{compression}: base archive stays docker-archive: {base_job:?}"
             );
             assert!(
-                packages.contains("transport: \"docker-archive\""),
-                "{compression}: base archive stays docker-archive: {packages}"
+                jobs.iter()
+                    .filter(|job| !std::ptr::eq(*job, base_job))
+                    .all(|job| archive_job(job)
+                        .is_some_and(|job_transport| job_transport == transport)),
+                "{compression}: main archive transport {transport} travels: {jobs:?}"
             );
             let sbom = step_record_of("docker-sbom");
             assert!(
@@ -4765,7 +4796,7 @@ mod tests {
             // mode (0666 & ~umask).
             assert_eq!(
                 std::fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
-                0o644,
+                0o666 & !buildcrab_core::image_operation::current_umask(),
                 "{sidecar:?} mode"
             );
         }

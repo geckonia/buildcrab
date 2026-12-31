@@ -80,9 +80,9 @@ use std::time::{Duration, Instant};
 
 use buildcrab_core::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
-    ProgramState, Step, StepExecutor, StepOutcome, classify_program_path, expand_step_argv_globs,
-    normalize_step_tar_xattrs, prepare_output_capture, run_typed_step, step_combination_refusal,
-    typed_step_env,
+    ProgramState, Step, StepExecutor, StepOutcome, classify_program_path_in_root,
+    expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture, run_typed_step,
+    step_combination_refusal, typed_step_env,
 };
 use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
@@ -1877,14 +1877,17 @@ fn kill_step(child: &mut std::process::Child, cgroup: Option<&StepCgroup>) {
 }
 
 /// Collect one reader's output by `deadline`; a read error or an
-/// expired deadline is recorded in the output text.
+/// expired deadline is recorded in the output text. Returns
+/// whether the reader confirmed completion and any read
+/// error it reported: a capture publishes only on
+/// confirmed completion of both streams.
 fn collect_reader(
     receiver: &mpsc::Receiver<ReaderResult>,
     name: &str,
     deadline: Instant,
     output: &mut String,
     spool_error: &mut Option<String>,
-) -> bool {
+) -> (bool, Option<String>) {
     let wait = deadline.saturating_duration_since(Instant::now());
     match receiver.recv_timeout(wait) {
         Ok(Ok((bytes, error))) => {
@@ -1892,20 +1895,20 @@ fn collect_reader(
                 *spool_error = error;
             }
             output.push_str(&String::from_utf8_lossy(&bytes));
-            true
+            (true, None)
         }
         Ok(Err(error)) => {
             output.push_str(&format!(
                 "\n[buildcrab: reading step {name} failed: {error}]\n"
             ));
-            true
+            (true, Some(error))
         }
         Err(_) => {
             output.push_str(&format!(
                 "\n[buildcrab: step {name} output truncated: a process in the \
                  step's group held the pipe past the join bound]\n"
             ));
-            false
+            (false, None)
         }
     }
 }
@@ -1959,7 +1962,9 @@ impl RootExecutor {
         };
         let mut broken: Option<String> = None;
         for candidate in &candidates {
-            match classify_program_path(candidate) {
+            // A chrooted step resolves symlinks inside
+            // the root; a host step on the host.
+            match classify_program_path_in_root(candidate, chroot.then_some(self.root.as_path())) {
                 ProgramState::Present => return ProgramState::Present,
                 ProgramState::Broken(reason) => {
                     broken.get_or_insert(reason);
@@ -2672,14 +2677,14 @@ impl StepExecutor for RootExecutor {
         let mut stdout_text = String::new();
         let mut stderr_text = String::new();
         let grace = Instant::now() + READER_GRACE;
-        let out_done = collect_reader(
+        let (mut out_done, out_read_error) = collect_reader(
             &out_reader,
             "stdout",
             grace,
             &mut stdout_text,
             &mut spool_error,
         );
-        let err_done = if out_done {
+        let (mut err_done, mut err_read_error) = if out_done {
             collect_reader(
                 &err_reader,
                 "stderr",
@@ -2688,8 +2693,9 @@ impl StepExecutor for RootExecutor {
                 &mut spool_error,
             )
         } else {
-            false
+            (false, None)
         };
+        let mut out_read_error = out_read_error;
         if !out_done || !err_done {
             // The truncation note from the grace expiry is already
             // recorded; kill the group so the pipes close and any
@@ -2698,23 +2704,49 @@ impl StepExecutor for RootExecutor {
             kill_step(&mut child, step_cgroup.as_ref());
             let bound = Instant::now() + READER_JOIN_BOUND;
             if !out_done {
-                collect_late(
+                let (done, error) = collect_late(
                     &out_reader,
                     "stdout",
                     bound,
                     &mut stdout_text,
                     &mut spool_error,
                 );
+                out_done = done;
+                out_read_error = error;
             }
             if !err_done {
-                collect_late(
+                let (done, error) = collect_late(
                     &err_reader,
                     "stderr",
                     bound,
                     &mut stderr_text,
                     &mut spool_error,
                 );
+                err_done = done;
+                err_read_error = error;
             }
+        }
+        // A capture publishes only on confirmed
+        // completion of both streams: a reader that
+        // missed its join may still be writing the
+        // spool, and a read failure leaves the capture
+        // partial. Either records a spool error, which
+        // suppresses publication instead of publishing
+        // a partial file as complete.
+        if spool_error.is_none() {
+            spool_error = match (out_done, out_read_error, err_done, err_read_error) {
+                (false, _, _, _) => {
+                    Some("stdout reader did not confirm completion; capture is partial".to_owned())
+                }
+                (true, Some(error), _, _) => Some(format!("reading step stdout failed: {error}")),
+                (true, None, false, _) => {
+                    Some("stderr reader did not confirm completion; capture is partial".to_owned())
+                }
+                (true, None, true, Some(error)) => {
+                    Some(format!("reading step stderr failed: {error}"))
+                }
+                (true, None, true, None) => None,
+            };
         }
         let output = format!("{stdout_text}{stderr_text}");
         // No descendant outlives the step: kill cgroup
@@ -2810,7 +2842,7 @@ fn collect_late(
     deadline: Instant,
     output: &mut String,
     spool_error: &mut Option<String>,
-) {
+) -> (bool, Option<String>) {
     let note = format!(
         "\n[buildcrab: step {name} output truncated: a process in the \
          step's group held the pipe past the join bound]\n"
@@ -2829,13 +2861,18 @@ fn collect_late(
             } else {
                 output.push_str(&String::from_utf8_lossy(&bytes));
             }
+            (true, None)
         }
         Ok(Err(error)) => {
             output.push_str(&format!(
                 "[buildcrab: reading step {name} failed: {error}]\n"
             ));
+            (true, Some(error))
         }
-        Err(_) => {}
+        // The join expired again: the reader may still
+        // be writing the spool, so completion is
+        // unconfirmed and the caller must not publish.
+        Err(_) => (false, None),
     }
 }
 

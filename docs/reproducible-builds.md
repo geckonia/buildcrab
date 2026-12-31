@@ -60,7 +60,9 @@ declared input, and records it in the derivation.
 The canonical environment is fixed: hostname `reproducible`,
 user `abuild` (uid/gid 1000), `HOME=/home/abuild`, build path
 `/home/abuild/build`, `TZ=UTC`, `LC_ALL=C.UTF-8`, umask `022`,
-`PYTHONHASHSEED=0`, `PERL_HASH_SEED=0`, `PERL_PERTURB_KEYS=0`,
+`HOST=reproducible`, `PYTHONHASHSEED=0`,
+`PYTHONDONTWRITEBYTECODE=1` (bytecode caches embed source
+mtimes), `PERL_HASH_SEED=0`, `PERL_PERTURB_KEYS=0`,
 `ZERO_AR_DATE=1`, fixed `PATH` and `TMPDIR`. Scrubbing an
 outer environment keeps nothing ambient, including canonical
 keys carrying non-canonical values. A proposed environment

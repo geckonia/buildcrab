@@ -274,12 +274,14 @@ pub fn canonical_environment(sde: &DerivedSde) -> BTreeMap<String, String> {
         ("USER", CANONICAL_USER.to_owned()),
         ("LOGNAME", CANONICAL_USER.to_owned()),
         ("HOSTNAME", CANONICAL_HOSTNAME.to_owned()),
+        ("HOST", CANONICAL_HOSTNAME.to_owned()),
         ("TMPDIR", "/tmp".to_owned()),
         (
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
         ),
         ("PYTHONHASHSEED", "0".to_owned()),
+        ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
         ("PERL_HASH_SEED", "0".to_owned()),
         ("PERL_PERTURB_KEYS", "0".to_owned()),
         ("ZERO_AR_DATE", "1".to_owned()),
@@ -315,7 +317,9 @@ fn canonical_build_environment_without_epoch() -> BTreeMap<String, String> {
         ("LC_ALL", "C.UTF-8".to_owned()),
         ("LANG", "C.UTF-8".to_owned()),
         ("HOSTNAME", CANONICAL_HOSTNAME.to_owned()),
+        ("HOST", CANONICAL_HOSTNAME.to_owned()),
         ("PYTHONHASHSEED", "0".to_owned()),
+        ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
         ("PERL_HASH_SEED", "0".to_owned()),
         ("PERL_PERTURB_KEYS", "0".to_owned()),
         ("ZERO_AR_DATE", "1".to_owned()),
@@ -1261,6 +1265,8 @@ mod tests {
         let sde = derived(1_700_000_000);
         let outer_a: BTreeMap<String, String> = [
             ("HOSTNAME", "worker-a"),
+            ("HOST", "worker-a"),
+            ("PYTHONDONTWRITEBYTECODE", "0"),
             ("USER", "alice"),
             ("HOME", "/home/alice"),
             ("TZ", "Europe/London"),
@@ -1289,6 +1295,8 @@ mod tests {
         let scrubbed_b = scrub_environment(&outer_b, &sde);
         assert_eq!(scrubbed_a, scrubbed_b);
         assert_eq!(scrubbed_a["HOSTNAME"], CANONICAL_HOSTNAME);
+        assert_eq!(scrubbed_a["HOST"], CANONICAL_HOSTNAME);
+        assert_eq!(scrubbed_a["PYTHONDONTWRITEBYTECODE"], "1");
         assert_eq!(scrubbed_a["SOURCE_DATE_EPOCH"], "1700000000");
         assert_eq!(scrubbed_a["TZ"], "UTC");
         assert_eq!(scrubbed_a["LC_ALL"], "C.UTF-8");

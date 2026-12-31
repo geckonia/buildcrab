@@ -158,8 +158,11 @@ impl SignatureRecord {
 
     /// Parse the canonical text form. Anything that is not exactly
     /// what [`SignatureRecord::to_canonical_text`] emits — reordered
-    /// or extra lines, non-canonical numbers, uppercase hex — is
-    /// refused rather than normalized.
+    /// or extra lines or non-canonical numbers — is refused rather
+    /// than normalized as [`SigningError::MalformedRecord`]. A
+    /// field that breaks its shape rule (uppercase hex, an invalid
+    /// name) keeps its typed [`SignatureRecord::validate`] error,
+    /// so the operator corrects the field that is actually wrong.
     pub fn from_canonical_text(text: &str) -> Result<Self, SigningError> {
         let malformed = |reason| SigningError::MalformedRecord(reason);
         let mut lines = text.split_inclusive('\n');
@@ -195,11 +198,10 @@ impl SignatureRecord {
             index_sha256,
             signature,
         };
+        record.validate()?;
         // Exactness: the input must be byte-identical to the
         // canonical serialization of the parsed record.
-        let canonical = record
-            .to_canonical_text()
-            .map_err(|_| malformed("not in canonical form"))?;
+        let canonical = record.to_canonical_text()?;
         if canonical != text {
             return Err(malformed("not in canonical form"));
         }

@@ -646,20 +646,15 @@ fn canonical_text_is_deterministic_and_strict() {
     );
     for broken in [
         text.replace("buildcrab-keyring-v1", "other-header"),
-        text.replace("current=key-new", "current=key-unknown"),
-        text.replace("current=key-new", "current=key-old"), // revoked current
         text.replace("not_before=1500", "not_before=01500"),
         text.replace("not_before=1500", "not_before=+1500"),
         text.replace("revoked_at=1800", "revoked_at=soon"),
-        text.replace(&new_entry.public_key, &new_entry.public_key.to_uppercase()),
         text.replace("algorithm=ed25519\n", ""),
         format!("{text}extra=line\n"),
         text.trim_end().to_owned(),
         text.replace('\n', "\r\n"),
         // Entries out of key-id order.
         format!("buildcrab-keyring-v1\ncurrent=key-new\n{old_block}{new_block}"),
-        // A duplicated entry.
-        format!("buildcrab-keyring-v1\ncurrent=\n{new_block}{new_block}"),
         // A blank line between entries.
         format!("buildcrab-keyring-v1\ncurrent=key-new\n{new_block}\n{old_block}"),
         String::new(),
@@ -672,6 +667,40 @@ fn canonical_text_is_deterministic_and_strict() {
             "accepted malformed keyring text: {broken:?}"
         );
     }
+
+    // Semantically invalid keyrings keep their typed reason, so
+    // the operator corrects the field that is actually wrong:
+    // a current key that is unknown or revoked is not reported
+    // as invalid entries.
+    assert_eq!(
+        PublicKeyring::from_canonical_text(&text.replace("current=key-new", "current=key-unknown")),
+        Err(KeyringError::UnknownKey {
+            key_id: "key-unknown".to_owned()
+        })
+    );
+    assert_eq!(
+        PublicKeyring::from_canonical_text(&text.replace("current=key-new", "current=key-old")),
+        Err(KeyringError::CurrentKeyRevoked {
+            key_id: "key-old".to_owned(),
+            revoked_at: 1_800,
+        })
+    );
+    assert_eq!(
+        PublicKeyring::from_canonical_text(&format!(
+            "buildcrab-keyring-v1\ncurrent=\n{new_block}{new_block}"
+        )),
+        Err(KeyringError::DuplicateKey {
+            key_id: "key-new".to_owned()
+        })
+    );
+    assert_eq!(
+        PublicKeyring::from_canonical_text(
+            &text.replace(&new_entry.public_key, &new_entry.public_key.to_uppercase())
+        ),
+        Err(KeyringError::InvalidPublicKey {
+            key_id: "key-new".to_owned()
+        })
+    );
 }
 
 #[test]
@@ -866,7 +895,8 @@ fn duplicate_public_key_material_under_two_ids_is_refused() {
     );
     assert_eq!(keyring.entries(), std::slice::from_ref(&entry));
 
-    // Canonical text carrying the twin inherits the refusal.
+    // Canonical text carrying the twin inherits the refusal,
+    // with its typed reason preserved.
     let block = |key_id: &str| {
         format!(
             "key_id={key_id}\nalgorithm=ed25519\npublic_key={}\nnot_before=1000\nnot_after=2000\nrevoked_at=\n",
@@ -878,10 +908,13 @@ fn duplicate_public_key_material_under_two_ids_is_refused() {
         block("key-old"),
         block("key-twin")
     );
-    assert!(matches!(
+    assert_eq!(
         PublicKeyring::from_canonical_text(&text),
-        Err(KeyringError::MalformedKeyring(_))
-    ));
+        Err(KeyringError::DuplicateKeyMaterial {
+            key_id: "key-twin".to_owned(),
+            existing_key_id: "key-old".to_owned(),
+        })
+    );
 }
 
 #[cfg(unix)]
@@ -914,4 +947,22 @@ fn load_refuses_a_fifo_key_file_without_hanging() {
         Ed25519FileSigner::load(&fifo, "key-1", OLD_WINDOW).unwrap_err(),
         KeyringError::NotRegularFile { path: fifo.clone() }
     );
+}
+
+#[test]
+fn entropy_and_encoding_failures_report_distinct_causes() {
+    // A serialization failure must not send the operator to
+    // the randomness source, and vice versa.
+    let entropy = KeyringError::EntropyFailed {
+        message: "no randomness".to_owned(),
+    }
+    .to_string();
+    assert!(entropy.contains("randomness"), "{entropy}");
+    assert!(!entropy.contains("encoding"), "{entropy}");
+    let encoding = KeyringError::EncodingFailed {
+        message: "bad der".to_owned(),
+    }
+    .to_string();
+    assert!(encoding.contains("encoding"), "{encoding}");
+    assert!(!encoding.contains("randomness"), "{encoding}");
 }

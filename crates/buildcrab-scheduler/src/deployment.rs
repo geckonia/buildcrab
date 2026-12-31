@@ -55,8 +55,12 @@
 //!   is recorded in
 //!   [`DirectoryWorkerTransport::quarantine_failures`], the
 //!   malformed file stays for the next poll to retry, and the
-//!   parseable reports deliver. A parseable report the loop
-//!   refuses (unknown job, wrong worker, conflicting replay) is
+//!   parseable reports deliver. A directory sync that fails
+//!   after the quarantine rename has landed is not a failed
+//!   move: the file is quarantined, and the durability failure
+//!   is recorded separately in
+//!   [`DirectoryWorkerTransport::durability_failures`]. A
+//!   parseable report the loop refuses (unknown job, wrong worker, conflicting replay) is
 //!   not malformed: it is delivered, judged, and acknowledged
 //!   like any other.
 //!
@@ -75,7 +79,7 @@
 //! The transport directories are shared with workers, so no
 //! path is trusted from a metadata check alone: every file is
 //! opened once — non-blocking and without following a final
-//! symbolic link where the platform offers that — judged
+//! symbolic link on Unix and Windows — judged
 //! regular and within its size bound on the opened handle, and
 //! read or synced through that handle, so a FIFO can neither
 //! hang a poll nor a swapped-in link redirect a read or a sync.
@@ -297,7 +301,7 @@ impl std::fmt::Display for DeploymentError {
                 byte_limit,
             } => write!(
                 f,
-                "{}: scan capped at {files} of {file_limit} files,                  {bytes} of {byte_limit} bytes; remaining intake deferred",
+                "{}: scan capped at {files} of {file_limit} files, {bytes} of {byte_limit} bytes; remaining intake deferred",
                 path.display()
             ),
         }
@@ -497,6 +501,7 @@ pub struct DirectoryWorkerTransport {
     root: PathBuf,
     quarantined: Vec<QuarantinedFile>,
     quarantine_failures: Vec<DeploymentError>,
+    durability_failures: Vec<DeploymentError>,
     intake_refusal: Option<DeploymentError>,
 }
 
@@ -518,6 +523,7 @@ impl DirectoryWorkerTransport {
             root,
             quarantined: Vec::new(),
             quarantine_failures: Vec::new(),
+            durability_failures: Vec::new(),
             intake_refusal: None,
         };
         transport.ensure_layout()?;
@@ -578,6 +584,26 @@ impl DirectoryWorkerTransport {
         std::mem::take(&mut self.quarantine_failures)
     }
 
+    /// Directory syncs that failed after a quarantine rename
+    /// had already landed, in failure order. The malformed file
+    /// is in `quarantine/` and recorded in
+    /// [`quarantined`](DirectoryWorkerTransport::quarantined);
+    /// only the move's durability is in doubt, so these are
+    /// reported separately from
+    /// [`quarantine_failures`](DirectoryWorkerTransport::quarantine_failures),
+    /// whose files still stand in `outcomes/` for the next poll
+    /// to retry. An operator surfaces these so a failing
+    /// filesystem is fixed; nothing here is retried by polling,
+    /// because the renamed file is no longer intake.
+    pub fn durability_failures(&self) -> &[DeploymentError] {
+        &self.durability_failures
+    }
+
+    /// Drain the durability-failure record.
+    pub fn take_durability_failures(&mut self) -> Vec<DeploymentError> {
+        std::mem::take(&mut self.durability_failures)
+    }
+
     /// The scan-limit refusal of the most recent poll, when it
     /// deferred intake past the per-poll file or byte cap. The
     /// reports inside the cap delivered; acknowledging them
@@ -611,12 +637,30 @@ impl DirectoryWorkerTransport {
     /// judged file first. A vanished entry is already gone and
     /// records nothing; a changed entry or a failed move is an
     /// error the caller records as a quarantine failure while
-    /// still delivering the poll's parseable reports.
+    /// still delivering the poll's parseable reports. A
+    /// directory sync that fails after the rename has landed
+    /// is recorded in
+    /// [`durability_failures`](DirectoryWorkerTransport::durability_failures)
+    /// instead: the move succeeded, so reporting it as a
+    /// standing quarantine failure would promise a retry the
+    /// renamed file can never receive.
     fn quarantine(
         &mut self,
         original: &Path,
         reason: String,
         identity: FileIdentity,
+    ) -> Result<(), DeploymentError> {
+        self.quarantine_with_sync(original, reason, identity, &mut |path, nofollow| {
+            sync_dir(path, nofollow)
+        })
+    }
+
+    fn quarantine_with_sync(
+        &mut self,
+        original: &Path,
+        reason: String,
+        identity: FileIdentity,
+        sync: &mut dyn FnMut(&Path, bool) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
         let quarantine_dir = self.quarantine_dir();
         ensure_dir(&quarantine_dir, false, false)?;
@@ -626,7 +670,8 @@ impl DirectoryWorkerTransport {
             .unwrap_or_else(|| "outcome".to_owned());
         let mut target = None;
         for _ in 0..128 {
-            let candidate = quarantine_dir.join(format!("{stem}-{}.json", random_hex(original)?));
+            let candidate =
+                quarantine_dir.join(quarantine_file_name(&stem, &random_hex(original)?));
             if fs::symlink_metadata(&candidate).is_err() {
                 target = Some(candidate);
                 break;
@@ -651,14 +696,26 @@ impl DirectoryWorkerTransport {
         fs::rename(original, &target).map_err(|error| DeploymentError::io(original, error))?;
         self.quarantined.push(QuarantinedFile {
             original_path: original.to_path_buf(),
-            quarantine_path: target,
+            quarantine_path: target.clone(),
             reason,
         });
-        self.quarantine_failures.retain(
-            |failure| !matches!(failure, DeploymentError::Corrupt { path, .. } if path == original),
-        );
-        sync_dir(&self.outcomes_dir(), true)?;
-        sync_dir(&quarantine_dir, true)
+        self.clear_intake_failure(original);
+        // Both directories are synced even when the first sync
+        // fails, and each failure is a durability record, never
+        // a quarantine failure: the rename already landed.
+        for dir in [self.outcomes_dir(), quarantine_dir] {
+            if let Err(error) = sync(&dir, true) {
+                self.durability_failures.push(DeploymentError::corrupt(
+                    original,
+                    format!(
+                        "quarantined to {} but syncing {} failed: {error}",
+                        target.display(),
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Quarantine one malformed entry, recording a failure
@@ -668,6 +725,16 @@ impl DirectoryWorkerTransport {
         if let Err(error) = self.quarantine(original, reason.clone(), identity) {
             self.record_intake_failure(original, format!("{reason}; quarantine failed: {error}"));
         }
+    }
+
+    /// Drop a standing intake file's recorded failure once it
+    /// no longer stands unjudged in `outcomes/`: quarantined,
+    /// delivered parseable, or acknowledged away. A record left
+    /// behind would promise a retry that can never clear it.
+    fn clear_intake_failure(&mut self, original: &Path) {
+        self.quarantine_failures.retain(
+            |failure| !matches!(failure, DeploymentError::Corrupt { path, .. } if path == original),
+        );
     }
 
     /// Record one standing intake file's failure, once per
@@ -737,7 +804,7 @@ impl WorkerTransport for DirectoryWorkerTransport {
                     self.quarantine_or_record(
                         &entry,
                         format!(
-                            "outcome file is {size} bytes, over the                              {MAX_MESSAGE_FILE_BYTES} byte bound"
+                            "outcome file is {size} bytes, over the {MAX_MESSAGE_FILE_BYTES} byte bound"
                         ),
                         identity,
                     );
@@ -795,7 +862,7 @@ impl WorkerTransport for DirectoryWorkerTransport {
                     self.quarantine_or_record(
                         &entry,
                         format!(
-                            "outcome file grew to {size} bytes, over the                              {MAX_MESSAGE_FILE_BYTES} byte bound"
+                            "outcome file grew to {size} bytes, over the {MAX_MESSAGE_FILE_BYTES} byte bound"
                         ),
                         identity,
                     );
@@ -814,7 +881,10 @@ impl WorkerTransport for DirectoryWorkerTransport {
             };
             bytes_read = bytes_read.saturating_add(bytes.len() as u64);
             match serde_json::from_slice::<OutcomeReport>(&bytes) {
-                Ok(report) => reports.push(report),
+                Ok(report) => {
+                    self.clear_intake_failure(&entry);
+                    reports.push(report);
+                }
                 Err(error) => {
                     self.quarantine_or_record(
                         &entry,
@@ -855,26 +925,43 @@ impl WorkerTransport for DirectoryWorkerTransport {
         let mut files = 0usize;
         let mut bytes_read = 0u64;
         let mut capped = truncated;
+        // An unreadable entry the poll could not quarantine is
+        // recorded and skipped, exactly as polling records and
+        // skips it, so it cannot wedge every acknowledgement
+        // beside it. Its error is retained only when a result
+        // goes unmatched below: then the unreadable entry may
+        // be that result's file, and claiming success would
+        // lose the acknowledgement.
+        let mut scan_error: Option<DeploymentError> = None;
         for entry in entries {
             if files >= MAX_INTAKE_FILES_PER_POLL {
                 capped = true;
                 break;
             }
-            let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES)? {
-                RegularOpen::Missing => continue,
-                RegularOpen::Symlink { .. }
-                | RegularOpen::NotRegular { .. }
-                | RegularOpen::TooLarge { .. } => {
+            let (mut file, size, identity) = match open_regular(&entry, MAX_MESSAGE_FILE_BYTES) {
+                Ok(RegularOpen::Missing) => continue,
+                Ok(RegularOpen::Symlink { .. })
+                | Ok(RegularOpen::NotRegular { .. })
+                | Ok(RegularOpen::TooLarge { .. }) => {
                     // Not acknowledgeable intake; the next poll
                     // quarantines it honestly.
                     files += 1;
                     continue;
                 }
-                RegularOpen::Opened {
+                Ok(RegularOpen::Opened {
                     file,
                     size,
                     identity,
-                } => (file, size, identity),
+                }) => (file, size, identity),
+                Err(error) => {
+                    files += 1;
+                    self.record_intake_failure(
+                        &entry,
+                        format!("outcome file cannot be read: {error}"),
+                    );
+                    scan_error.get_or_insert(error);
+                    continue;
+                }
             };
             if files > 0 && bytes_read.saturating_add(size) > MAX_INTAKE_BYTES_PER_POLL {
                 capped = true;
@@ -895,7 +982,13 @@ impl WorkerTransport for DirectoryWorkerTransport {
                     // Grew past the bound under the scan; the
                     // next poll quarantines it.
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.record_intake_failure(
+                        &entry,
+                        format!("outcome file cannot be read: {error}"),
+                    );
+                    scan_error.get_or_insert(error);
+                }
             }
         }
         let mut first_error: Option<DeploymentError> = None;
@@ -919,12 +1012,20 @@ impl WorkerTransport for DirectoryWorkerTransport {
                 .position(|(_, _, report)| report == &result.report)
             {
                 let (path, identity, _) = candidates.remove(index);
-                if let Err(error) = delete_verified(&path, identity) {
-                    first_error.get_or_insert(error);
+                match delete_verified(&path, identity) {
+                    Ok(_) => self.clear_intake_failure(&path),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             } else {
                 unmatched += 1;
             }
+        }
+        if unmatched > 0
+            && let Some(error) = scan_error
+        {
+            first_error.get_or_insert(error);
         }
         if capped && unmatched > 0 {
             first_error.get_or_insert(DeploymentError::ScanLimit {
@@ -2160,102 +2261,21 @@ fn delete_verified(path: &Path, identity: FileIdentity) -> Result<bool, Deployme
 }
 
 /// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` and the directory
-/// variants, for the Unix platforms this deployment targets.
-/// Other Unix platforms get no flags and judge the opened
-/// handle; the crate takes no `libc` dependency for the
-/// constants.
+/// variants, from the platform C library, so every Unix
+/// target opens with the same guarantees. A Unix target
+/// without these flags fails to compile rather than silently
+/// opening with weaker ones.
 #[cfg(unix)]
-const FILE_FLAGS: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0o4000 | 0o400_000 | 0o2_000_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    ))]
-    {
-        0x0004 | 0x0100 | 0x0100_0000
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    )))]
-    {
-        0
-    }
-};
+const FILE_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 #[cfg(unix)]
-const DIR_NOFOLLOW_FLAGS: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        FILE_FLAGS | 0o200_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    ))]
-    {
-        FILE_FLAGS | 0x0010_0000
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    )))]
-    {
-        0
-    }
-};
+const DIR_NOFOLLOW_FLAGS: i32 = FILE_FLAGS | libc::O_DIRECTORY;
 
 #[cfg(unix)]
-const DIR_FOLLOW_FLAGS: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        (FILE_FLAGS & !0o400_000) | 0o200_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    ))]
-    {
-        (FILE_FLAGS & !0x0100) | 0x0010_0000
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    )))]
-    {
-        0
-    }
-};
+const DIR_FOLLOW_FLAGS: i32 = (FILE_FLAGS & !libc::O_NOFOLLOW) | libc::O_DIRECTORY;
 
 /// Open `path` without following a final symbolic link or
-/// blocking on a FIFO, where the platform offers that. With
+/// blocking on a FIFO, on Unix and Windows. With
 /// `write`, the handle is write-only, for syncing a judged
 /// file on platforms that refuse to flush a read handle.
 fn open_no_follow(path: &Path, write: bool) -> io::Result<File> {
@@ -2365,6 +2385,26 @@ fn read_opened(file: &mut File, path: &Path, limit: u64) -> Result<Vec<u8>, Depl
         });
     }
     Ok(bytes)
+}
+
+/// Quarantine destination name for one malformed entry: a
+/// bounded byte-length prefix of the original stem plus the
+/// unpredictable suffix. Appending the suffix to the whole
+/// stem could exceed the filesystem component limit for a
+/// near-limit source name (a 240-byte stem plus `.json` fits a
+/// 255-byte limit; the destination would not), wedging every
+/// poll on the same impossible rename. Leading dots are
+/// stripped so a `.tmp-` source cannot land under the stale
+/// temporary sweep's prefix in `quarantine/`.
+fn quarantine_file_name(stem: &str, random: &str) -> String {
+    const MAX_STEM_PREFIX_BYTES: usize = 64;
+    let stem = stem.trim_start_matches('.');
+    let mut end = stem.len().min(MAX_STEM_PREFIX_BYTES);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = if end == 0 { "outcome" } else { &stem[..end] };
+    format!("{prefix}-{random}.json")
 }
 
 /// An unpredictable hex suffix from operating-system
@@ -2531,4 +2571,101 @@ fn scan_assignments(dir: &Path) -> Result<Vec<AssignmentMessage>, DeploymentErro
             .then_with(|| a.attempt.cmp(&b.attempt))
     });
     Ok(messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_limit_diagnostic_has_single_spaces() {
+        let error = DeploymentError::ScanLimit {
+            path: PathBuf::from("outcomes"),
+            files: 3,
+            file_limit: 4,
+            bytes: 5,
+            byte_limit: 6,
+        };
+        assert_eq!(
+            error.to_string(),
+            "outcomes: scan capped at 3 of 4 files, 5 of 6 bytes; remaining intake deferred"
+        );
+    }
+
+    #[test]
+    fn quarantine_name_is_bounded_and_never_a_stale_temp() {
+        let random = "a".repeat(32);
+        // A near-limit stem keeps a bounded prefix: the whole
+        // destination stays far inside a 255-byte component.
+        let name = quarantine_file_name(&"a".repeat(240), &random);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.ends_with(&format!("-{random}.json")), "{name}");
+        // A multibyte stem is cut on a character boundary.
+        let name = quarantine_file_name(&"é".repeat(120), &random);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.starts_with(&"é".repeat(32)), "{name}");
+        // A `.tmp-` source cannot land under the stale-temp
+        // sweep prefix, and a dots-only stem still names a file.
+        assert!(!quarantine_file_name(".tmp-foo", &random).starts_with(".tmp-"));
+        assert_eq!(
+            quarantine_file_name("...", &random),
+            format!("outcome-{random}.json")
+        );
+    }
+
+    #[test]
+    fn post_rename_sync_failure_is_durability_not_a_failed_move() {
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-quarantine-sync",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut transport = DirectoryWorkerTransport::open(&root).unwrap();
+        let original = transport.outcomes_dir().join("garbage.json");
+        fs::write(&original, b"not json").unwrap();
+        let identity = identity_of(&fs::symlink_metadata(&original).unwrap());
+        // A standing failure record for the same file, as an
+        // earlier poll that could not move it would have left.
+        transport.record_intake_failure(&original, "earlier failure".to_owned());
+
+        // The outcomes sync fails after the rename lands; the
+        // quarantine sync is still attempted.
+        let outcomes_dir = transport.outcomes_dir();
+        let mut synced: Vec<PathBuf> = Vec::new();
+        transport
+            .quarantine_with_sync(
+                &original,
+                "outcome does not parse".to_owned(),
+                identity,
+                &mut |path, _nofollow| {
+                    synced.push(path.to_path_buf());
+                    if path == outcomes_dir {
+                        Err(DeploymentError::io(path, io::Error::other("sync failed")))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(synced.len(), 2, "both directories are synced");
+        assert!(!original.exists(), "the rename landed");
+        assert_eq!(transport.quarantined().len(), 1);
+        assert!(transport.quarantined()[0].quarantine_path.is_file());
+        assert!(
+            transport.quarantine_failures().is_empty(),
+            "a landed move is not a standing quarantine failure"
+        );
+        assert_eq!(transport.durability_failures().len(), 1);
+        assert!(
+            transport.durability_failures()[0]
+                .to_string()
+                .contains("syncing"),
+            "{}",
+            transport.durability_failures()[0]
+        );
+        assert_eq!(transport.take_durability_failures().len(), 1);
+        assert!(transport.durability_failures().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

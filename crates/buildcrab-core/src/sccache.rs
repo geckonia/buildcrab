@@ -1309,7 +1309,7 @@ mod tests {
         let wrapup = plain_plan.build_steps().last().unwrap();
         assert_eq!(wrapup.id, "sccache-wrapup");
         assert!(wrapup.always_run);
-        assert!(!wrapup.allow_failure);
+        assert_eq!(wrapup.failure_policy, crate::install::FailurePolicy::Fail);
     }
 
     #[test]

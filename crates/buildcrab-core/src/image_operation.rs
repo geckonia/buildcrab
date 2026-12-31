@@ -1676,11 +1676,10 @@ fn restore_made(made: &[MadeFile]) -> RestoreOutcome {
         failures: Vec::new(),
     };
     for file in made.iter().rev() {
-        let name = file
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Full path, not bare file name: duplicate
+        // basenames in different directories must stay
+        // distinguishable in the record.
+        let name = file.path.display().to_string();
         let failures_before = outcome.failures.len();
         match &file.replaced {
             Replaced::Absent => {
@@ -2962,11 +2961,13 @@ mod tests {
     #[test]
     fn failed_restore_is_named_failed_never_restored() {
         let root = temp_root("restore-failed");
-        std::fs::write(root.join("kept.json"), b"new").unwrap();
-        std::fs::write(root.join("gone.json"), b"new").unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/kept.json"), b"new").unwrap();
+        std::fs::write(root.join("b/kept.json"), b"new").unwrap();
         let made = vec![
             MadeFile {
-                path: root.join("kept.json"),
+                path: root.join("a/kept.json"),
                 replaced: Replaced::Bytes {
                     bytes: b"old".to_vec(),
                     mode: None,
@@ -2975,8 +2976,8 @@ mod tests {
             // The backup is missing, so this restore
             // cannot succeed.
             MadeFile {
-                path: root.join("gone.json"),
-                replaced: Replaced::Backup(root.join("gone.json.backup")),
+                path: root.join("b/kept.json"),
+                replaced: Replaced::Backup(root.join("b/kept.json.backup")),
             },
         ];
         let env = BTreeMap::new();
@@ -2987,12 +2988,18 @@ mod tests {
         };
         let failures = rollback_record(&mut ctx, "sbom-generate", &made);
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].contains("gone.json"), "{failures:?}");
+        assert!(failures[0].contains("b/kept.json"), "{failures:?}");
         let record: serde_json::Value =
             serde_json::from_str(ctx.log.lines().next().unwrap()).unwrap();
-        assert_eq!(record["restored"], serde_json::json!(["kept.json"]));
-        assert_eq!(record["restore_failed"], serde_json::json!(["gone.json"]));
-        assert_eq!(std::fs::read(root.join("kept.json")).unwrap(), b"old");
+        assert_eq!(
+            record["restored"],
+            serde_json::json!([root.join("a/kept.json").display().to_string()])
+        );
+        assert_eq!(
+            record["restore_failed"],
+            serde_json::json!([root.join("b/kept.json").display().to_string()])
+        );
+        assert_eq!(std::fs::read(root.join("a/kept.json")).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&root);
     }
 

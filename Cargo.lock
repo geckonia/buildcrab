@@ -487,12 +487,15 @@ dependencies = [
 name = "buildcrab-scheduler"
 version = "0.1.1"
 dependencies = [
+ "ed25519-dalek",
+ "getrandom",
  "opensuse-spec-model",
  "quick-xml",
  "roxmltree",
  "serde",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

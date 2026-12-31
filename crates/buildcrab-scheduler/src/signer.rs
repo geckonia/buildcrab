@@ -1,0 +1,458 @@
+//! Publisher signing over the canonical publish index.
+//!
+//! Key custody stays outside this crate: a [`Signer`] implementation
+//! owns the private key (a file, a service, an HSM) and only ever
+//! receives the deterministic payload bytes to sign. The core holds
+//! no key material and implements no signature algorithm; it fixes
+//! what is signed, how the record serializes, and when a signature
+//! counts as valid.
+//!
+//! Validity is judged at signing time. A signature is valid when
+//! `signed_at` falls inside the key's validity window; the key
+//! expiring later does not invalidate it, so verification takes no
+//! current-time input at all. `signed_at`, the key id, and the
+//! algorithm are part of the signed payload, so a third party
+//! cannot alter them or transplant a record to another key. The
+//! binding does not prove when signing happened: the key holder
+//! can sign a payload claiming any `signed_at` inside the window
+//! at any later time. This layer has no trusted timestamp,
+//! revocation, or freshness/rollback check; those belong to the
+//! custody and consumer layers that decide how keys are held and
+//! which records are accepted.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{PublishSet, SchedulerError, validate_name};
+
+/// First line of the signed payload and of the serialized record.
+/// A format change gets a new header, never a silent reinterpretation.
+const RECORD_HEADER: &str = "buildcrab-publish-signature-v1";
+
+/// Inclusive validity window of a signing key, in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyValidity {
+    /// Earliest signing time the key counts as valid, inclusive.
+    pub not_before: i64,
+    /// Latest signing time the key counts as valid, inclusive.
+    pub not_after: i64,
+}
+
+impl KeyValidity {
+    fn validate(&self) -> Result<(), SigningError> {
+        if self.not_before > self.not_after {
+            return Err(SigningError::InvalidValidityWindow {
+                not_before: self.not_before,
+                not_after: self.not_after,
+            });
+        }
+        Ok(())
+    }
+
+    /// True when `signed_at` falls inside the window, bounds included.
+    pub fn contains(&self, signed_at: i64) -> bool {
+        self.not_before <= signed_at && signed_at <= self.not_after
+    }
+
+    fn judge(&self, signed_at: i64) -> Result<(), SigningError> {
+        self.validate()?;
+        if self.contains(signed_at) {
+            Ok(())
+        } else {
+            Err(SigningError::KeyNotValidAtSigning {
+                signed_at,
+                not_before: self.not_before,
+                not_after: self.not_after,
+            })
+        }
+    }
+}
+
+/// A signing key held outside the core. Implementations own custody
+/// of the private key; the core passes only payload bytes in and
+/// takes signature bytes back.
+pub trait Signer {
+    /// Opaque key identifier recorded in the signature record.
+    fn key_id(&self) -> &str;
+    /// Opaque algorithm name recorded in the signature record.
+    fn algorithm(&self) -> &str;
+    /// Validity window judged against the signing time.
+    fn validity(&self) -> KeyValidity;
+    /// Sign the payload bytes. The error string is the signer's own
+    /// failure report (custody service down, key locked, …).
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// The verification side of a signing key: public material and the
+/// same validity window, so a consumer can judge a record without
+/// holding any private key.
+pub trait Verifier {
+    /// Opaque key identifier; must match the record's.
+    fn key_id(&self) -> &str;
+    /// Opaque algorithm name; must match the record's.
+    fn algorithm(&self) -> &str;
+    /// Validity window judged against the record's signing time.
+    fn validity(&self) -> KeyValidity;
+    /// True when `signature` is this key's signature over `payload`.
+    /// A malformed signature is false, never a panic or a pass.
+    fn verify(&self, payload: &[u8], signature: &[u8]) -> bool;
+}
+
+/// One signature over one publish set's canonical index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureRecord {
+    /// Key that produced the signature, opaque to the core.
+    pub key_id: String,
+    /// Signature algorithm, opaque to the core.
+    pub algorithm: String,
+    /// Signing time, Unix seconds. Judged against the key validity
+    /// window; part of the signed payload.
+    pub signed_at: i64,
+    /// Lowercase hex SHA-256 of the publish set's canonical index.
+    pub index_sha256: String,
+    /// Lowercase hex signature over the signing payload.
+    pub signature: String,
+}
+
+impl SignatureRecord {
+    /// Check every field's shape; does not judge the signature.
+    pub fn validate(&self) -> Result<(), SigningError> {
+        validate_name("key_id", &self.key_id)?;
+        validate_name("algorithm", &self.algorithm)?;
+        if !is_lower_hex(&self.index_sha256, Some(64)) {
+            return Err(SchedulerError::InvalidField {
+                field: "index_sha256",
+                reason: "must be 64 lowercase hex characters",
+            }
+            .into());
+        }
+        if self.signature.is_empty() || !is_lower_hex(&self.signature, None) {
+            return Err(SchedulerError::InvalidField {
+                field: "signature",
+                reason: "must be non-empty lowercase hex of even length",
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Deterministic text form: header line, then one
+    /// `field=value` line per field in declaration order, each line
+    /// newline-terminated. The same record always serializes to the
+    /// same bytes.
+    pub fn to_canonical_text(&self) -> Result<String, SigningError> {
+        self.validate()?;
+        Ok(format!(
+            "{}signature={}\n",
+            signing_payload(
+                &self.key_id,
+                &self.algorithm,
+                self.signed_at,
+                &self.index_sha256
+            ),
+            self.signature
+        ))
+    }
+
+    /// Parse the canonical text form. Anything that is not exactly
+    /// what [`SignatureRecord::to_canonical_text`] emits — reordered
+    /// or extra lines, non-canonical numbers, uppercase hex — is
+    /// refused rather than normalized.
+    pub fn from_canonical_text(text: &str) -> Result<Self, SigningError> {
+        let malformed = |reason| SigningError::MalformedRecord(reason);
+        let mut lines = text.split_inclusive('\n');
+        let mut next = |reason: &'static str| -> Result<&str, SigningError> {
+            lines
+                .next()
+                .and_then(|line| line.strip_suffix('\n'))
+                .ok_or_else(|| malformed(reason))
+        };
+        if next("missing header line")? != RECORD_HEADER {
+            return Err(malformed("unknown header line"));
+        }
+        let field = |line: &str, name: &str| -> Result<String, SigningError> {
+            line.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_owned)
+                .ok_or_else(|| malformed("field line out of order or missing"))
+        };
+        let key_id = field(next("missing key_id line")?, "key_id")?;
+        let algorithm = field(next("missing algorithm line")?, "algorithm")?;
+        let signed_at = field(next("missing signed_at line")?, "signed_at")?
+            .parse::<i64>()
+            .map_err(|_| malformed("signed_at is not an integer"))?;
+        let index_sha256 = field(next("missing index_sha256 line")?, "index_sha256")?;
+        let signature = field(next("missing signature line")?, "signature")?;
+        if lines.next().is_some() {
+            return Err(malformed("extra content after the signature line"));
+        }
+        let record = SignatureRecord {
+            key_id,
+            algorithm,
+            signed_at,
+            index_sha256,
+            signature,
+        };
+        // Exactness: the input must be byte-identical to the
+        // canonical serialization of the parsed record.
+        let canonical = record
+            .to_canonical_text()
+            .map_err(|_| malformed("not in canonical form"))?;
+        if canonical != text {
+            return Err(malformed("not in canonical form"));
+        }
+        Ok(record)
+    }
+}
+
+/// Lowercase hex SHA-256 of the publish set's canonical index: the
+/// digest a signature record binds.
+pub fn publish_index_digest(set: &PublishSet) -> Result<String, SigningError> {
+    let index = set.canonical_index()?;
+    Ok(Sha256::digest(index.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Sign a publish set at `signed_at`. Refused when the signing time
+/// falls outside the signer's validity window: an expired or
+/// not-yet-valid key produces no record.
+pub fn sign_publish_set<S: Signer + ?Sized>(
+    signer: &S,
+    set: &PublishSet,
+    signed_at: i64,
+) -> Result<SignatureRecord, SigningError> {
+    validate_name("key_id", signer.key_id())?;
+    validate_name("algorithm", signer.algorithm())?;
+    signer.validity().judge(signed_at)?;
+    let index_sha256 = publish_index_digest(set)?;
+    let payload = signing_payload(
+        signer.key_id(),
+        signer.algorithm(),
+        signed_at,
+        &index_sha256,
+    );
+    let signature = signer
+        .sign(payload.as_bytes())
+        .map_err(SigningError::SignerFailed)?;
+    if signature.is_empty() {
+        return Err(SigningError::EmptySignature);
+    }
+    Ok(SignatureRecord {
+        key_id: signer.key_id().to_owned(),
+        algorithm: signer.algorithm().to_owned(),
+        signed_at,
+        index_sha256,
+        signature: signature.iter().map(|byte| format!("{byte:02x}")).collect(),
+    })
+}
+
+/// Verify a signature record against a publish set. Every mismatch
+/// refuses: a different key or algorithm than the record names, a
+/// signing time outside the key's validity window, an index digest
+/// that is not this set's, or a signature that does not verify.
+/// The key having expired since signing is not a mismatch and is
+/// never consulted.
+pub fn verify_publish_set<V: Verifier + ?Sized>(
+    verifier: &V,
+    set: &PublishSet,
+    record: &SignatureRecord,
+) -> Result<(), SigningError> {
+    record.validate()?;
+    if verifier.key_id() != record.key_id {
+        return Err(SigningError::KeyMismatch {
+            record_key_id: record.key_id.clone(),
+            verifier_key_id: verifier.key_id().to_owned(),
+        });
+    }
+    if verifier.algorithm() != record.algorithm {
+        return Err(SigningError::AlgorithmMismatch {
+            record_algorithm: record.algorithm.clone(),
+            verifier_algorithm: verifier.algorithm().to_owned(),
+        });
+    }
+    verifier.validity().judge(record.signed_at)?;
+    let index_digest = publish_index_digest(set)?;
+    if index_digest != record.index_sha256 {
+        return Err(SigningError::IndexDigestMismatch {
+            record_digest: record.index_sha256.clone(),
+            index_digest,
+        });
+    }
+    let payload = signing_payload(
+        &record.key_id,
+        &record.algorithm,
+        record.signed_at,
+        &record.index_sha256,
+    );
+    // Field validation above already proved the encoding; a decode
+    // failure here is still a refusal, never a panic.
+    let Some(signature) = decode_hex(&record.signature) else {
+        return Err(SigningError::SignatureInvalid);
+    };
+    if verifier.verify(payload.as_bytes(), &signature) {
+        Ok(())
+    } else {
+        Err(SigningError::SignatureInvalid)
+    }
+}
+
+/// The exact bytes a signer signs: header, key id, algorithm,
+/// signing time, and index digest, one per line. Binding the
+/// signing time and key identity into the payload is what makes
+/// the validity-at-signing judgement unforgeable after the fact.
+fn signing_payload(key_id: &str, algorithm: &str, signed_at: i64, index_sha256: &str) -> String {
+    format!(
+        "{RECORD_HEADER}\nkey_id={key_id}\nalgorithm={algorithm}\nsigned_at={signed_at}\nindex_sha256={index_sha256}\n"
+    )
+}
+
+fn is_lower_hex(value: &str, exact_len: Option<usize>) -> bool {
+    exact_len.is_none_or(|len| value.len() == len)
+        && value.len().is_multiple_of(2)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !is_lower_hex(value, None) {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect()
+}
+
+/// Why signing or verification refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SigningError {
+    /// A publish set or record field is malformed.
+    Invalid(SchedulerError),
+    /// The key validity window ends before it starts.
+    InvalidValidityWindow {
+        /// Window start, Unix seconds.
+        not_before: i64,
+        /// Window end, Unix seconds.
+        not_after: i64,
+    },
+    /// The signing time falls outside the key validity window.
+    KeyNotValidAtSigning {
+        /// Signing time judged, Unix seconds.
+        signed_at: i64,
+        /// Window start, Unix seconds.
+        not_before: i64,
+        /// Window end, Unix seconds.
+        not_after: i64,
+    },
+    /// The verifier is not the key the record names.
+    KeyMismatch {
+        /// Key id in the record.
+        record_key_id: String,
+        /// Key id of the verifier offered.
+        verifier_key_id: String,
+    },
+    /// The verifier's algorithm is not the record's.
+    AlgorithmMismatch {
+        /// Algorithm in the record.
+        record_algorithm: String,
+        /// Algorithm of the verifier offered.
+        verifier_algorithm: String,
+    },
+    /// The record binds a different publish index than this set's:
+    /// the set changed after signing, or the record belongs to
+    /// another set.
+    IndexDigestMismatch {
+        /// Digest in the record.
+        record_digest: String,
+        /// Digest of the set offered.
+        index_digest: String,
+    },
+    /// The signature does not verify over the signing payload.
+    SignatureInvalid,
+    /// The external signer failed; carries its own report.
+    SignerFailed(String),
+    /// The external signer returned no signature bytes.
+    EmptySignature,
+    /// Canonical record text is not in canonical form.
+    MalformedRecord(&'static str),
+}
+
+impl std::fmt::Display for SigningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SigningError::Invalid(error) => write!(f, "{error}"),
+            SigningError::InvalidValidityWindow {
+                not_before,
+                not_after,
+            } => write!(
+                f,
+                "key validity window {not_before}..={not_after} ends before it starts"
+            ),
+            SigningError::KeyNotValidAtSigning {
+                signed_at,
+                not_before,
+                not_after,
+            } => write!(
+                f,
+                "key not valid at signing time {signed_at} (window {not_before}..={not_after})"
+            ),
+            SigningError::KeyMismatch {
+                record_key_id,
+                verifier_key_id,
+            } => write!(
+                f,
+                "record names key {record_key_id}, verifier is key {verifier_key_id}"
+            ),
+            SigningError::AlgorithmMismatch {
+                record_algorithm,
+                verifier_algorithm,
+            } => write!(
+                f,
+                "record names algorithm {record_algorithm}, verifier is {verifier_algorithm}"
+            ),
+            SigningError::IndexDigestMismatch {
+                record_digest,
+                index_digest,
+            } => write!(
+                f,
+                "record binds index {record_digest}, publish set index is {index_digest}"
+            ),
+            SigningError::SignatureInvalid => {
+                write!(f, "signature does not verify over the signing payload")
+            }
+            SigningError::SignerFailed(report) => write!(f, "signer failed: {report}"),
+            SigningError::EmptySignature => write!(f, "signer returned an empty signature"),
+            SigningError::MalformedRecord(reason) => {
+                write!(f, "malformed signature record: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SigningError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SigningError::Invalid(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<SchedulerError> for SigningError {
+    fn from(error: SchedulerError) -> Self {
+        SigningError::Invalid(error)
+    }
+}

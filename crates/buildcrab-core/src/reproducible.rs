@@ -590,11 +590,16 @@ pub fn arch_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, 
 /// locale, hostname, hash seeds) around it, and the
 /// backend stamps it on the rpm-closure install steps
 /// in the OBS closure shape, under the canonical umask.
-/// The bound is the sandbox: only the epoch reaches it,
-/// so sandbox defaults such as `LC_ALL=en_US.utf8` stay
-/// flatpak-builder's, not the canonical `C.UTF-8`, and
-/// step-environment inheritance into the sandbox
-/// (timezone, hash seeds) is a gap to fix.
+/// The whole profile reaches the module sandbox through
+/// the manifest `build-options.env` carrier, the only
+/// env carrier flatpak-builder spells: an engine-root
+/// plan stages a rewritten manifest injecting this map
+/// into the top-level env merged over the entries
+/// already there, and provider-owns-root, which stages
+/// nothing, refuses under a declared epoch unless the
+/// manifest already carries every key there. Sandbox
+/// defaults such as `LC_ALL=en_US.utf8` therefore never
+/// stand in for the canonical values.
 pub fn flatpak_profile_environment(epoch: u64) -> Result<BTreeMap<String, String>, ReproError> {
     canonical_build_environment(epoch)
 }
